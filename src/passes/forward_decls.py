@@ -54,8 +54,11 @@ class ForwardDeclPass(Pass):
 
         # ── Build call arg counts ──
         call_arg_counts: Dict[str, int] = {}
+        # Track which call targets have alternate returns (from call sites)
+        alt_return_targets: Set[str] = set()
         for hu in h_units:
             self._count_call_args(hu, call_arg_counts, gs)
+            self._collect_alt_return_targets(hu, alt_return_targets)
 
         # ── Build source file maps ──
         hs_sources: Dict[str, str] = {}
@@ -142,7 +145,7 @@ class ForwardDeclPass(Pass):
                 # Skip if locally defined (the function body provides the correct impl)
                 if name in h_unit_names:
                     continue
-                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules)
+                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules, alt_return_targets)
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
@@ -167,7 +170,7 @@ class ForwardDeclPass(Pass):
                         continue
                     if cname in struct_names:
                         continue
-                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules)
+                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules, alt_return_targets)
                 n_args = self._get_param_count(cname, h_units, call_arg_counts)
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
@@ -180,7 +183,8 @@ class ForwardDeclPass(Pass):
 
     @staticmethod
     def _resolve_ret_type(name: str, sym, gs: dict, impl_types: dict,
-                          h_units: list, file_rules: dict = None) -> str:
+                          h_units: list, file_rules: dict = None,
+                          alt_return_targets: Set[str] = None) -> str:
         """Determine the C++ return type for a function name."""
         from src.cpp_ir.cpp_types import CppStringType
 
@@ -205,6 +209,10 @@ class ForwardDeclPass(Pass):
                 for entry in getattr(hu, 'entries', []):
                     if entry.name.lower() == name:
                         return "void"
+
+        # 3b) Cross-file call target with alternate returns (detected from call sites)
+        if alt_return_targets and name in alt_return_targets:
+            return "f2c_integer"
 
         # 4) From implicit_types
         for (_fid, _uname), types in impl_types.items():
@@ -258,6 +266,29 @@ class ForwardDeclPass(Pass):
                     hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
                     return len(real_params) + hidden
         return call_arg_counts.get(name, 1)
+
+    @staticmethod
+    def _collect_alt_return_targets(hu, result: Set[str]):
+        """Collect names of call targets that have alternate return labels."""
+        from src.hir.nodes import HirCall, HirFunctionCall
+        def _scan(n):
+            if isinstance(n, HirCall) and n.alt_return_labels:
+                result.add(n.name.lower())
+            if hasattr(n, 'args'):
+                for a in n.args:
+                    _scan(a.expr if hasattr(a, 'expr') else a)
+            if hasattr(n, 'body') and isinstance(n.body, list):
+                for s in n.body: _scan(s)
+            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
+                for s in n.then_body: _scan(s)
+            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
+                for s in n.else_body: _scan(s)
+            if hasattr(n, 'target'): _scan(n.target)
+            if hasattr(n, 'value'): _scan(n.value)
+            if hasattr(n, 'start'): _scan(n.start)
+            if hasattr(n, 'end'): _scan(n.end)
+        for s in hu.body:
+            _scan(s)
 
     @staticmethod
     def _count_call_args(hu, result: dict, gs: dict = None):

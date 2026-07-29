@@ -461,25 +461,25 @@ struct arr {
     // ── slice_proxy arithmetic operators (return arr<T,1>) ──
     friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
-        arr<T, 1> result({n});
+        arr<T, 1> result(n);
         for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b._start[i];
         return result;
     }
     friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
-        arr<T, 1> result({n});
+        arr<T, 1> result(n);
         for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b._start[i];
         return result;
     }
     friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
-        arr<T, 1> result({n});
+        arr<T, 1> result(n);
         for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b._start[i];
         return result;
     }
     friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
         int n = std::min(a._count, b._count);
-        arr<T, 1> result({n});
+        arr<T, 1> result(n);
         for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b._start[i];
         return result;
     }
@@ -794,7 +794,7 @@ inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static
 // Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
 template<typename T, int N>
 inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>& idx) {
-    arr<T, 1> result({(int)idx.size()});
+    arr<T, 1> result(static_cast<int>(idx.size()));
     for (int i = 1; i <= (int)idx.size(); ++i) {
         result(i) = a(idx(i));
     }

@@ -127,8 +127,10 @@ class CommonDataInitPass(Pass):
                         type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
                         init="{}"))
 
-            # Emit F2C_COMMON binding
-            bind_names = [cbn for cbn in cb_names if cbn in common_data_names]
+            # Emit F2C_COMMON binding (iterate cb.members list, NOT cb_names set,
+            # to preserve declaration order from the original Fortran COMMON)
+            bind_names = [m.name.lower() for m in cb.members
+                          if hasattr(m, 'name') and m.name and m.name.lower() in common_data_names]
             if bind_names:
                 from src.cpp_ir.expressions import CppF2CCommonBind
                 existing_binding = any(

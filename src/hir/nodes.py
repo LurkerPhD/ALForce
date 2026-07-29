@@ -404,6 +404,8 @@ class HirIoStmt(HirStmt):
     form_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
+    # ── ADVANCE (non-advancing I/O) ──
+    advance: str = ""
     # ── NAMELIST ──
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)

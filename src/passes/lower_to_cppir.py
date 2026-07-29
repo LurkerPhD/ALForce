@@ -1442,7 +1442,10 @@ class LowerToCppIRPass(Pass):
                     self._collect_common_data(ctx, pair, target_base)
                 elif (not is_common and hu.kind not in
                       (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
-                      and pair.target == target_base and pair.value and not pair.array_values):
+                      and pair.target == target_base and pair.value
+                      and not pair.array_values
+                      and pair.target_substr_lo is None
+                      and pair.target_substr_hi is None):
                     lctx = self._build_lower_ctx()
                     val_cpp = lower_expr(pair.value, lctx)
                     if val_cpp is not None:

@@ -113,6 +113,21 @@ class ParamTypeResolutionPass(Pass):
                                 lbs.append(str(lb))
                             if lbs:
                                 dt.lower_bounds = lbs
+                            _new_extents = list(dt.extents)
+                            _changed = False
+                            for _ei, _ext in enumerate(_new_extents):
+                                _repl = gs.get(_ext.lower()) if _ext else None
+                                if _repl and _repl.cpp_name and _repl.cpp_name != _ext:
+                                    _new_extents[_ei] = _repl.cpp_name
+                                    _changed = True
+                            if _changed:
+                                dt = CppArrayType(
+                                    element_type=dt.element_type, extents=_new_extents,
+                                    lower_bounds=list(dt.lower_bounds),
+                                    is_view=dt.is_view,
+                                    is_assumed_size=dt.is_assumed_size,
+                                    is_assumed_shape=dt.is_assumed_shape,
+                                )
                         declared_types[vname] = dt
                     elif sym.fortran_type:
                         # DIMENSION-only declarations carry "DIMENSION" as

@@ -122,6 +122,40 @@ def _offset_str(offset_val: str, elem_sizeof: str) -> str:
     return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
 
 
+def _try_eval_dimensions(dimensions):
+    """Try to compute total element count from dimension HirDim list.
+    Returns (total, is_symbolic) where total is int if all-numeric,
+    or None if any dimension is a symbolic expression.
+    """
+    total = 1
+    is_symbolic = False
+    for d in dimensions:
+        ds = _dim_to_str(d)
+        try:
+            total *= int(ds)
+        except (ValueError, TypeError):
+            is_symbolic = True
+    if is_symbolic:
+        return None, True
+    return total, False
+
+
+def _compute_extent_expr(dimensions):
+    """Build a C++ expression string for product of all dimension extents.
+    Returns expression like '6*(6*2*n3dmax)' for mixed numeric/symbolic dims."""
+    parts = []
+    for d in dimensions:
+        ds = _dim_to_str(d)
+        try:
+            int(ds)
+            parts.append(ds)
+        except (ValueError, TypeError):
+            parts.append(f"({ds})")
+    if len(parts) == 1:
+        return parts[0]
+    return " * ".join(parts)
+
+
 def _linear_offset(indices, dims):
     """Compute linear (column-major) offset for Fortran 1-based indices.
     
@@ -304,14 +338,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             msym = symtab.lookup(mlow) if symtab else None
             if not (msym and msym.is_array and msym.dimensions):
                 continue
-            alias_total = 1
-            for d in msym.dimensions:
-                try:
-                    ds = _dim_to_str(d)
-                    alias_total *= int(ds)
-                except (ValueError, TypeError):
-                    alias_total = 0
-                    break
+            alias_total, is_symbolic = _try_eval_dimensions(msym.dimensions)
             try:
                 _p0_val = int(_expr_val(pidx[0])) if pidx else 1
                 _m0_val = int(_expr_val(midx[0])) if midx else 1
@@ -319,9 +346,12 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 continue
             alias_type = declared.get(mlow)
             alias_elem_size = _elem_byte_size(alias_type)
-            alias_byte_total = alias_total * alias_elem_size
+            alias_byte_total = (alias_total * alias_elem_size) if alias_total is not None else 0
             _byte_off = (_p0_val - 1) * prim_elem_size - (_m0_val - 1) * alias_elem_size
-            if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
+            _overflow_detected = (alias_total is None
+                                  or (_byte_off + alias_byte_total > prim_byte_extent)
+                                  or _byte_off < 0)
+            if _overflow_detected and (alias_total is None or alias_byte_total > 0):
                 # Skip buffer redirect & alias tracking for bridge primaries —
                 # the bridge alias mechanism redirects them to the backing
                 # primary's storage.
@@ -506,13 +536,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _cmsym = symtab.lookup(_cmn) if symtab else None
                     if not (_cmsym and _cmsym.is_array and _cmsym.dimensions):
                         continue
-                    _cat = 1
-                    for _d in _cmsym.dimensions:
-                        try:
-                            _cat *= int(_dim_to_str(_d))
-                        except (ValueError, TypeError):
-                            _cat = 0
-                            break
+                    _cat, _cat_is_sym = _try_eval_dimensions(_cmsym.dimensions)
                     try:
                         _p0 = int(_expr_val(_cg_prim_idx[0])) if _cg_prim_idx else 1
                         _m0 = int(_expr_val(_cmi[0])) if _cmi else 1
@@ -521,9 +545,18 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _cmn_type = declared.get(_cmn)
                     _cmn_elem_size = _elem_byte_size(_cmn_type)
                     _byte_off = (_p0 - 1) * _cg_prim_elem_size - (_m0 - 1) * _cmn_elem_size
-                    _byte_total = _cat * _cmn_elem_size
-                    _chain_low = min(_chain_low, _byte_off)
-                    _chain_high = max(_chain_high, _byte_off + _byte_total)
+                    if _cat is not None:
+                        _byte_total = _cat * _cmn_elem_size
+                        _chain_low = min(_chain_low, _byte_off)
+                        _chain_high = max(_chain_high, _byte_off + _byte_total)
+                    else:
+                        _cat_expr = _compute_extent_expr(_cmsym.dimensions)
+                        _byte_total_str = f"({_cat_expr}) * {_cmn_elem_size}"
+                        # For symbolic extents, use a large sentinel to ensure
+                        # the buffer is adequate — the actual extent expression
+                        # overrides _chain_extent later.
+                        _chain_low = min(_chain_low, _byte_off)
+                        _chain_high = max(_chain_high, _byte_off + _cmn_elem_size)
                     _chain_cpp_name = _cpp_type_name(
                         _cmn_type if _cmn_type else declared.get(_cgp, CppFundamentalType("f2c_integer", 4)))
                     if _chain_elem_size is None:
@@ -533,14 +566,64 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             _chain_extent = _chain_high - _chain_low
             if _chain_extent < 1:
                 _chain_extent = 1
+            # Check if any member has symbolic dimensions — if so, the extent
+            # must be computed from the dimension expression strings.
+            _has_symbolic_member = False
+            for _cg in equiv_groups:
+                if len(_cg) < 2:
+                    continue
+                _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
+                if _cgp not in _buffer_redirect_primaries:
+                    continue
+                for _cmem in _cg[1:]:
+                    _cmn = _cmem.get("name", "").lower() if isinstance(_cmem, dict) else ""
+                    _cmsym = symtab.lookup(_cmn) if symtab else None
+                    if _cmsym and _cmsym.is_array and _cmsym.dimensions:
+                        _, _sym = _try_eval_dimensions(_cmsym.dimensions)
+                        if _sym:
+                            _has_symbolic_member = True
+                            break
+                if _has_symbolic_member:
+                    break
+            # When symbolic dimensions are involved, compute the extent expression
+            # from the dimension strings rather than using a numeric approximation.
+            if _has_symbolic_member:
+                _sym_extents = []
+                for _cg in equiv_groups:
+                    if len(_cg) < 2:
+                        continue
+                    _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
+                    if _cgp not in _buffer_redirect_primaries:
+                        continue
+                    for _cmem in _cg[1:]:
+                        _cmn = _cmem.get("name", "").lower() if isinstance(_cmem, dict) else ""
+                        _cmsym = symtab.lookup(_cmn) if symtab else None
+                        if _cmsym and _cmsym.is_array and _cmsym.dimensions:
+                            _expr = _compute_extent_expr(_cmsym.dimensions)
+                            _cmn_type = declared.get(_cmn)
+                            _cmn_elem_size = _elem_byte_size(_cmn_type)
+                            _sym_extents.append(f"({_expr}) * {_cmn_elem_size}")
+                if _sym_extents:
+                    _chain_extent_str = " > ".join(_sym_extents)
+                    # Override _chain_extent for the _chain_buffers entry
+                    # so the buffer declaration uses the symbolic expression
+                    _chain_extent_str_override = _chain_extent_str
+                else:
+                    _chain_extent_str_override = str(_chain_extent)
+            else:
+                _chain_extent_str_override = str(_chain_extent)
             # When element types differ in the chain, force a char buffer.
             # A typed buffer would make the primary redirect use the wrong
             # element type for the view, causing incorrect element sizing.
+            # Also force char buffer for symbolic extents (typed buffer extent
+            # would need element count, but we have byte expression).
             _buf_cpp_name = _chain_cpp_name if _all_types_same else None
             if not _is_typed_equiv_type(_buf_cpp_name):
                 _buf_cpp_name = None
+            if _has_symbolic_member:
+                _buf_cpp_name = None
             _buf_name = f"_f2c_equiv_{_root}"
-            _chain_buffers[_bp] = (_buf_name, _buf_cpp_name, str(_chain_extent), str(_chain_low))
+            _chain_buffers[_bp] = (_buf_name, _buf_cpp_name, _chain_extent_str_override, str(_chain_low))
             # Build data() expression with offset for negative chain_low
             if _chain_low < 0:
                 _buf_data_expr = f"{_buf_name}.data() + {-_chain_low}"
@@ -551,11 +634,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if _buf_cpp_name:
                     _buf_type = CppArrayType(
                         element_type=CppFundamentalType(_buf_cpp_name, 0),
-                        extents=[str(_chain_extent)])
+                        extents=[_chain_extent_str_override])
                 else:
                     _buf_type = CppArrayType(
                         element_type=CppFundamentalType("char", 1),
-                        extents=[f"{_chain_extent} * sizeof({_buf_cpp_name})"] if _buf_cpp_name else [str(_chain_extent)])
+                        extents=[f"{_chain_extent_str_override} * sizeof({_buf_cpp_name})"] if _buf_cpp_name else [_chain_extent_str_override])
                 _redirect_decls.append(CppVarDecl(
                     name=_buf_name, type=_buf_type))
             # Redirect root primary to the shared buffer

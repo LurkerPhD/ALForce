@@ -6,6 +6,7 @@ constructor functions stored in ctx.blockdata_constructors.
 """
 
 from __future__ import annotations
+import re
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppFundamentalType
@@ -25,6 +26,41 @@ class BlockDataGenPass(Pass):
     requires: Set[str] = {"blockdata_inits"}
     produces: Set[str] = {"blockdata_constructors"}
 
+    @staticmethod
+    def _parse_var_name(var_name: str):
+        """Parse 'skip(1, 1)' → ('skip', [1, 1]), or 'x' → ('x', [])."""
+        m = re.match(r'^(\w[\w]*)\s*\((.*)\)\s*$', var_name.lower().strip())
+        if m:
+            base = m.group(1)
+            raw_indices = m.group(2)
+            indices = []
+            for part in raw_indices.split(','):
+                try:
+                    indices.append(int(part.strip()))
+                except ValueError:
+                    indices.append(0)
+            return base, indices
+        return var_name.lower().strip(), []
+
+    @staticmethod
+    def _element_offset(indices, dims, elem_size):
+        """Compute byte offset in column-major order for a subscripted array element."""
+        if not indices or not dims:
+            return 0
+        flat = 0
+        stride = 1
+        for k in range(len(indices)):
+            lo = dims[k][0] if len(dims[k]) > 0 else 1
+            hi = dims[k][-1] if len(dims[k]) >= 2 else lo
+            if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)):
+                lo, hi = 1, 0
+            extent = int(hi) - int(lo) + 1
+            if extent < 1:
+                extent = 1
+            flat += (int(indices[k]) - int(lo)) * stride
+            stride *= extent
+        return flat * elem_size
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         inits = ctx.blockdata_inits or []
         constructors = []
@@ -37,7 +73,7 @@ class BlockDataGenPass(Pass):
             if not data_inits or not cname:
                 continue
 
-            # Compute offsets
+            # Compute offsets per variable base name
             offsets = {}
             offset = 0
             for vname, vtype, vdims in vars_list:
@@ -61,12 +97,19 @@ class BlockDataGenPass(Pass):
             cb_sym = emit_abi_func_name(cname)
             init_stmts = []
             for var_name, init_val in data_inits.items():
-                var_offset = offsets.get(var_name.lower(), 0)
+                base_name, indices = self._parse_var_name(var_name)
+                var_offset = offsets.get(base_name, 0)
                 cpp_type_str = "f2c_integer"
-                for vn, vt, _ in vars_list:
-                    if vn == var_name.lower():
+                var_dims = None
+                elem_size = 4
+                for vn, vt, vd in vars_list:
+                    if vn == base_name:
                         cpp_type_str = self._cpp_type(vt)
+                        elem_size = self._type_size(vt)
+                        var_dims = vd
                         break
+                element_offset = self._element_offset(indices, var_dims, elem_size)
+                total_offset = var_offset + element_offset
                 is_char = cpp_type_str.startswith("f2c::fstring")
                 if is_char:
                     right_expr = CppStringLiteral(value=self._fortran_char_to_cpp(init_val))
@@ -79,7 +122,7 @@ class BlockDataGenPass(Pass):
                             inner=CppBinaryOp(
                                 left=CppVariableRef(name=cb_sym),
                                 op=" + ",
-                                right=CppLiteral(value=str(var_offset))))),
+                                right=CppLiteral(value=str(total_offset))))),
                         op=" = ",
                         right=right_expr))
                 )

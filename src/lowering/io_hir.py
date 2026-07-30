@@ -292,18 +292,35 @@ def lower_io(stmt, ctx: LowerContext,
     if internal_file is not None:
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
-            if _is_char_var(iname, ctx):
-                # Check for substring range
-                indices = getattr(internal_file, 'indices', None)
-                if indices and len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
-                    # Substring range: buf(lo:hi)
+            # Extract substring bounds from HirSubstringRef (has start/end attributes)
+            substring_lo = None
+            substring_hi = None
+            has_substring = hasattr(internal_file, 'start') and hasattr(internal_file, 'end')
+            if has_substring:
+                lo_node = internal_file.start
+                hi_node = internal_file.end
+                if lo_node is not None and hi_node is not None:
+                    if hasattr(lo_node, 'value') and hasattr(hi_node, 'value'):
+                        substring_lo = int(lo_node.value)
+                        substring_hi = int(hi_node.value)
+                    elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
+                        substring_lo = CppVariableRef(name=lo_node.name.lower())
+                        substring_hi = CppVariableRef(name=hi_node.name.lower())
+
+            if _is_char_var(iname, ctx) or _is_char_array(iname, ctx):
+                indices = getattr(internal_file, 'indices', None) or []
+                # Check if indices[0] is old-style substring range tuple
+                is_old_substr = (indices and len(indices) == 1
+                                 and isinstance(indices[0], (list, tuple))
+                                 and len(indices[0]) == 2)
+                if is_old_substr and not has_substring:
+                    # Old-style substring: buf(lo:hi)
                     lo_hir, hi_hir = indices[0]
                     if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
                         internal_file_lo = int(lo_hir.value)
                         internal_file_hi = int(hi_hir.value)
                         internal_file_str = iname
                     else:
-                        # Variable bounds: may be raw dicts or HIR nodes
                         lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
                         hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
                         if lo_name and hi_name:
@@ -311,7 +328,26 @@ def lower_io(stmt, ctx: LowerContext,
                             internal_file_hi = CppVariableRef(name=hi_name.lower())
                             internal_file_str = iname
                         else:
-                            internal_file_str = iname  # fallback: whole-string
+                            internal_file_str = iname
+                elif indices and len(indices) > 0:
+                    # Array element access: build expression with indices
+                    idx_strs = []
+                    for idx in indices:
+                        if hasattr(idx, 'name'):
+                            idx_strs.append(idx.name.lower())
+                        elif hasattr(idx, 'value'):
+                            idx_strs.append(str(idx.value))
+                        else:
+                            idx_strs.append(str(idx))
+                    internal_file_str = f"{iname}({', '.join(idx_strs)})"
+                    if substring_lo is not None:
+                        internal_file_lo = substring_lo
+                        internal_file_hi = substring_hi
+                elif substring_lo is not None:
+                    # Simple variable with substring range
+                    internal_file_str = iname
+                    internal_file_lo = substring_lo
+                    internal_file_hi = substring_hi
                 elif _is_char_array(iname, ctx):
                     internal_file_str = f"{iname}(1)"
                 else:

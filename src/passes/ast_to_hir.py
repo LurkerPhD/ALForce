@@ -597,6 +597,10 @@ class FortranASTToHIRPass(Pass):
             internal_file = node.get("internal_file", None)
             if not internal_file and isinstance(raw_unit, dict) and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
                 internal_file = raw_unit
+            if isinstance(internal_file, dict):
+                internal_file_hir = self._convert_expr(internal_file)
+                if internal_file_hir is not None:
+                    internal_file = internal_file_hir
 
             raw_file = node.get("file", "") or ""
             file_expr = None

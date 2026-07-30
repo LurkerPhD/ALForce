@@ -522,6 +522,13 @@ inline f2c_integer pow(f2c_integer x, f2c_integer m) {
 inline f2c_integer pow(int x, f2c_integer m) {
     return pow_int(static_cast<f2c_integer>(x), m);
 }
+// Disambiguates f2c::pow(num, 2) where num is f2c_integer and 2 is int.
+// Without this, pow(f2c_integer,f2c_integer), pow(int,f2c_integer), and
+// pow(int,int) all require at least one implicit conversion, making the
+// call ambiguous.
+inline f2c_integer pow(f2c_integer x, int m) {
+    return pow_int(x, static_cast<f2c_integer>(m));
+}
 // Disambiguates f2c::pow(2, 16) where both literal args are int.
 // Without this, overload resolution between pow(f2c_integer,f2c_integer)
 // and pow(int,f2c_integer) — plus pow(f2c_real,...) candidates — is ambiguous

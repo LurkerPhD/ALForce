@@ -179,6 +179,7 @@ class LowerToCppIRPass(Pass):
             param_assumed_size=ctx_pass.param_assumed_size or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
+            array_result_functions=ctx_pass.array_result_functions or set(),
         )
 
     # ── Analysis: survey HIR units before lowering ────────────────────
@@ -633,9 +634,12 @@ class LowerToCppIRPass(Pass):
         raw_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
         # Array result variables must NOT be remapped to _ret_<func>_ (scalar).
         # They need their own declaration as local arrays in the function body.
+        # Save the original result name for array-result handling later.
+        self._array_result_name = ''
         if raw_result_name:
             _rsym = ctx.global_symbols.get(raw_result_name)
             if _rsym and _rsym.is_array:
+                self._array_result_name = raw_result_name
                 raw_result_name = ''
         self._current_result_name = raw_result_name
         self._current_hu = hu
@@ -826,7 +830,9 @@ class LowerToCppIRPass(Pass):
                                  or s.name in stmt_func_safe))]
 
         # Add return variable if this is a function (mangled name: fun_)
-        if is_func:
+        array_result_funcs = ctx.array_result_functions or set()
+        is_array_ret = is_func and name in array_result_funcs
+        if is_func and not is_array_ret:
             ret_var_name = emit_abi_func_name(name)
             # The return variable name collides with the function's mangled
             # C name (fun_ = fun_). Prepend '_ret' to disambiguate.
@@ -1276,6 +1282,34 @@ class LowerToCppIRPass(Pass):
                         continue
                     fsv.init = dinit
 
+        # ── Array-valued function: replace result variable with hidden-param view ──
+        if is_array_ret and self._array_result_name:
+            _res_name = self._array_result_name
+            from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+            from src.cpp_ir.expressions import CppFunctionCall, CppReinterpretCast
+            from src.abi.types import type_to_string as _emit_type
+            _new_body = []
+            for _s in body:
+                if isinstance(_s, CppVarDecl) and _s.name.lower() == _res_name:
+                    if isinstance(_s.type, _ArrT):
+                        _safe_res_name = _s.name
+                        _elem_type = _emit_type(_s.type.element_type)
+                        _rank = len(_s.type.extents)
+                        _extents = _s.type.extents
+                        _dim_str = ', '.join(str(e) for e in _extents)
+                        _res_view_init = (
+                            f"f2c::arr<{_elem_type}>(static_cast<{_elem_type}*>(_p_result), "
+                            f"std::array<int, {_rank}>{{{_dim_str}}})"
+                        )
+                        _new_body.append(CppVarDecl(
+                            name=_safe_res_name, type=_s.type,
+                            init_expr=CppLiteral(value=_res_view_init)))
+                    else:
+                        _new_body.append(_s)
+                else:
+                    _new_body.append(_s)
+            body = _new_body
+
         # ── Parameters (hp.cpp_type + is_assumed_char pre-resolved by prior passes) ──
         # Skip unnamed (alternate return) params when using return-value mechanism
         params = []
@@ -1321,6 +1355,13 @@ class LowerToCppIRPass(Pass):
                 type=CppFundamentalType("f2c_len", 4),
                 is_void_ptr=False, is_assumed_char=False))
 
+        # ── Array-valued function result: add hidden result pointer param ──
+        if is_array_ret:
+            params.append(CppParam(
+                name=f"result",
+                type=CppFundamentalType("void", 0),
+                is_void_ptr=True, is_assumed_char=False))
+
         # Reorder params: move _f2c_len_ (hidden CHARACTER length) to end
         # to match native Fortran ABI (hidden lengths after all visible args).
         params = ([p for p in params if not p.name.startswith("_f2c_len_")]
@@ -1331,7 +1372,7 @@ class LowerToCppIRPass(Pass):
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
         if has_alt_return:
             ret_type = CppFundamentalType("f2c_integer", 4)
-        if is_assumed_char_ret:
+        if is_assumed_char_ret or is_array_ret:
             ret_type = CppFundamentalType("void", 0)
 
         func_name = "main" if is_prog else emit_abi_func_name(name)
@@ -1437,7 +1478,7 @@ class LowerToCppIRPass(Pass):
         # Only add if body doesn't already end with a return (avoid duplicates).
         is_assumed_char_ret = (is_func and isinstance(hu.return_type, CppStringType)
                                and hu.return_type.length == -1)
-        if is_func and not is_assumed_char_ret and not (body and isinstance(body[-1], CppReturn)):
+        if is_func and not is_assumed_char_ret and not is_array_ret and not (body and isinstance(body[-1], CppReturn)):
             body.append(CppReturn(value=f"_ret_{name}_"))
         elif has_alt_return and not (body and isinstance(body[-1], CppReturn)):
             body.append(CppReturn(value="0"))

@@ -27,6 +27,7 @@ from src.passes.format_collector import FormatCollectorPass
 from src.passes.namelist_resolve_pass import NamelistResolvePass
 from src.passes.cross_file_map import CrossFileMapPass
 from src.passes.char_len import CharLenPass
+from src.passes.array_result_pass import ArrayResultPass
 from src.passes.call_arg_count import CallArgCountPass
 
 from src.passes.common_lowering import CommonLoweringPass
@@ -100,32 +101,33 @@ def create_full_pipeline() -> PassPipeline:
             NamelistResolvePass(),         # 15 NAMELIST group → variable list resolution
             CrossFileMapPass(),            # 16 function → defining file mapping
             CharLenPass(),                 # 17 CHARACTER*(*) detection + HirSymbol
-            CallArgCountPass(),            # 18 max args per callee
-            CalleeSignaturePass(),         # 19 pre-compute callee parameter types
+            ArrayResultPass(),             # 18 array-valued function result detection
+            CallArgCountPass(),            # 19 max args per callee
+            CalleeSignaturePass(),         # 20 pre-compute callee parameter types
 
             # ── Phase 3: Flow & ABI analysis (6 passes) ──
-            OperatorOverloadResolvePass(), # 20 resolve operator/assignment overloads
-            FlowAnalysisPass(),            # 21 DO loop flow analysis
-            CallABIClassifierPass(),       # 22 classify call arg ABI → HirCallArg
-            GenericInterfaceResolvePass(), # 23 resolve generic interface calls
-            ForwardDeclPass(),             # 24 cross-file forward declarations
-            CrossFileIncludePass(),        # 25 cross-file #include directives
+            OperatorOverloadResolvePass(), # 21 resolve operator/assignment overloads
+            FlowAnalysisPass(),            # 22 DO loop flow analysis
+            CallABIClassifierPass(),       # 23 classify call arg ABI → HirCallArg
+            GenericInterfaceResolvePass(), # 24 resolve generic interface calls
+            ForwardDeclPass(),             # 25 cross-file forward declarations
+            CrossFileIncludePass(),        # 26 cross-file #include directives
 
             # ── Phase 4: Storage & lowering (6 passes) ──
-            SaveParamPass(),               # 26 SAVE/PARAMETER symtab registration
-            ParamCollectPass(),            # 27 PARAMETER constant collection
-            BlockDataGenPass(),            # 28 BlockData constructor generation
-            CharToHollerithPass(),         # 29 CHARACTER→INTEGER → Hollerith
-            HollerithResolvePass(),        # 30 HOLLERITH→CHARACTER for CHARACTER targets
-            LowerToCppIRPass(),            # 31 Fortran → CppIR lowering
+            SaveParamPass(),               # 27 SAVE/PARAMETER symtab registration
+            ParamCollectPass(),            # 28 PARAMETER constant collection
+            BlockDataGenPass(),            # 29 BlockData constructor generation
+            CharToHollerithPass(),         # 30 CHARACTER→INTEGER → Hollerith
+            HollerithResolvePass(),        # 31 HOLLERITH→CHARACTER for CHARACTER targets
+            LowerToCppIRPass(),            # 32 Fortran → CppIR lowering
 
             # ── Phase 5: Post-lowering fixups (3 passes) ──
-            CrayPointerFixupPass(),        # 32 Cray pointer fixup (post-lowering)
-            CommonDataInitPass(),          # 33 COMMON data initialization
-            WriteFuncHoistPass(),          # 34 hoist func calls from single-item WRITE
+            CrayPointerFixupPass(),        # 33 Cray pointer fixup (post-lowering)
+            CommonDataInitPass(),          # 34 COMMON data initialization
+            WriteFuncHoistPass(),          # 35 hoist func calls from single-item WRITE
 
             # ── Phase 6: Emission (1 pass) ──
-            EmitPass(),                    # 35 CppIR → .cpp/.h source text
+            EmitPass(),                    # 36 CppIR → .cpp/.h source text
         ]
     )
     # ── AST purge: after Phase 1 completes, raw dict AST is discarded ──

@@ -60,6 +60,7 @@ class LowerContext:
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
+    array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
 
     # ── Per-unit character variables ──
@@ -966,6 +967,14 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
             _buf_name = f"_f2c_retbuf_{name}"
             args_with_len.append(CppVariableRef(name=_buf_name))
             args_with_len.append(CppLiteral(value="0"))
+
+    # ── Array-valued function return: add hidden result pointer ──
+    if name in ctx.array_result_functions:
+        if ret_target_name:
+            args_with_len.append(CppDataRef(inner=CppVariableRef(name=ret_target_name)))
+        else:
+            _buf_name = f"_f2c_retbuf_{name}"
+            args_with_len.append(CppVariableRef(name=_buf_name))
 
     # ── Normal ABI call ──
     mod_name = ctx.module_proc_map.get(name, "")

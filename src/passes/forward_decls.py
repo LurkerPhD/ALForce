@@ -47,6 +47,7 @@ class ForwardDeclPass(Pass):
         h_units = ctx.hir_units or []
         impl_types = ctx.implicit_types or {}
         stmt_func_names = ctx.stmt_func_names or set()
+        array_result_funcs = ctx.array_result_functions or set()
         struct_names: Set[str] = set()
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
@@ -145,7 +146,7 @@ class ForwardDeclPass(Pass):
                 # Skip if locally defined (the function body provides the correct impl)
                 if name in h_unit_names:
                     continue
-                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules, alt_return_targets)
+                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules, alt_return_targets, array_result_funcs)
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
@@ -170,8 +171,8 @@ class ForwardDeclPass(Pass):
                         continue
                     if cname in struct_names:
                         continue
-                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules, alt_return_targets)
-                n_args = self._get_param_count(cname, h_units, call_arg_counts)
+                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules, alt_return_targets, array_result_funcs)
+                n_args = self._get_param_count(cname, h_units, call_arg_counts, array_result_funcs)
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
                 seen.add(sig)
@@ -184,9 +185,14 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _resolve_ret_type(name: str, sym, gs: dict, impl_types: dict,
                           h_units: list, file_rules: dict = None,
-                          alt_return_targets: Set[str] = None) -> str:
+                          alt_return_targets: Set[str] = None,
+                          array_result_funcs: Set[str] = None) -> str:
         """Determine the C++ return type for a function name."""
         from src.cpp_ir.cpp_types import CppStringType
+
+        # 0) Array-valued function → hidden-parameter ABI → void
+        if array_result_funcs and name in array_result_funcs:
+            return "void"
 
         # 1) From HirSymbol.cpp_type
         if sym and not is_void_cpp_type(sym.cpp_type):
@@ -238,7 +244,8 @@ class ForwardDeclPass(Pass):
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
 
     @staticmethod
-    def _get_param_count(name: str, h_units: list, call_arg_counts: dict) -> int:
+    def _get_param_count(name: str, h_units: list, call_arg_counts: dict,
+                         array_result_funcs: Set[str] = None) -> int:
         """Get param count for a function/subroutine from its definition.
 
         Uses the HirUnit definition when available, otherwise falls back
@@ -246,6 +253,8 @@ class ForwardDeclPass(Pass):
         and return buffer+length for CHARACTER*(*) functions.
         """
         from src.cpp_ir.cpp_types import CppStringType
+        if array_result_funcs is None:
+            array_result_funcs = set()
         name = name.lower()
         for hu in h_units:
             if hu.name and hu.name.lower() == name:
@@ -257,6 +266,8 @@ class ForwardDeclPass(Pass):
                         and isinstance(hu.return_type, CppStringType)
                         and hu.return_type.length == -1):
                     extra = 2  # hidden return buffer + length
+                if name in array_result_funcs:
+                    extra += 1  # hidden result pointer
                 return len(real_params) + hidden + extra
         for hu in h_units:
             for entry in getattr(hu, 'entries', []):

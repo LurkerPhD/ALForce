@@ -175,6 +175,15 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                 _call_expr = _lower_user_call(_callee, _raw_args, ctx,
                                               ret_target_name=_lhs_name)
                 return [CppExprStmt(expr_obj=_call_expr)]
+        # ── Array-valued function return: void call with LHS buffer ──
+        if _callee in ctx.array_result_functions:
+            if isinstance(stmt.target, HirVariable):
+                _lhs_name = stmt.target.name.lower()
+                from src.lowering.expr_hir import _call_args_exprs, _lower_user_call
+                _raw_args = _call_args_exprs(stmt.value.args)
+                _call_expr = _lower_user_call(_callee, _raw_args, ctx,
+                                              ret_target_name=_lhs_name)
+                return [CppExprStmt(expr_obj=_call_expr)]
 
     # Normal assignment: target = value
     tgt = lower_expr(stmt.target, ctx)

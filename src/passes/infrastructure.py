@@ -157,6 +157,7 @@ class PassContext:
     format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
+    array_result_functions: Set[str] = field(default_factory=set)
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     func_def_file: Dict[str, str] = field(default_factory=dict)
     file_id_to_header: Dict[str, str] = field(default_factory=dict)

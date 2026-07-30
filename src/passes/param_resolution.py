@@ -196,10 +196,9 @@ class ParamTypeResolutionPass(Pass):
 
         # ── Build call target names (params that are function pointers) ──
         call_target_names: set = set()
+        from src.passes.hir_utils import collect_func_calls
         for s in hu.body:
-            nm = type(s).__name__
-            if nm == 'HirCall' and hasattr(s, 'name'):
-                call_target_names.add(s.name.lower())
+            collect_func_calls(s, call_target_names)
 
         # ── Resolve each param ──
         for hp in hu.params:

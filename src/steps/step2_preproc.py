@@ -171,12 +171,12 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
     """
-    # Step 1: normalize, handle $, truncate at 72.
+    # Step 1: normalize, handle $, truncate at 132.
     # Tabs are kept as-is during truncation (they count as 1 char each).
-    # Tab expansion happens later in the lexer, AFTER column-72 truncation.
-    # Standard fixed-format is 72 (columns 73+ are ignored per F77 standard).
-    # Both gfortran and ifort warn about lines exceeding column 72.
-    _TRUNCATE_AT = 72
+    # Tab expansion happens later in the lexer, AFTER column-132 truncation.
+    # gfortran and ifort both default to 132-column fixed-form lines.
+    # The F77 standard specifies 72, but modern compilers extend this to 132.
+    _TRUNCATE_AT = 132
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')

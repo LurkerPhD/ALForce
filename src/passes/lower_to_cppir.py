@@ -960,8 +960,15 @@ class LowerToCppIRPass(Pass):
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
+        # Parent function name and ENTRY names are function names, not storage
+        # variables. Exclude them from all hoisting to avoid name clash with
+        # the mangled C function name (e.g. `ifunc_` as static vs function).
+        _entry_func_names: set = {hu.name.lower()} if hu.name else set()
+        _entry_func_names.update(e.name.lower() for e in hu.entries if e.name)
         if has_bare_save:
             for _vname in declared:
+                if _vname in _entry_func_names:
+                    continue
                 if _vname not in param_names and _vname not in entry_param_names:
                     local_save_vars.add(_vname)
         if ctx.fno_automatic:
@@ -970,8 +977,23 @@ class LowerToCppIRPass(Pass):
                     _gs_sym = gs.get(_vname)
                     if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
                         continue
+                    if _vname in _entry_func_names:
+                        continue
                     if _vname not in param_names and _vname not in entry_param_names:
                         local_save_vars.add(_vname)
+        # For units with ENTRY points, hoist ALL local variables to file-level
+        # statics so that each C++ entry function shares the same storage
+        # (Fortran semantics: ENTRY points share the parent subroutine's
+        # local variable stack frame).
+        if hu.entries:
+            for _vname in declared:
+                _gs_sym = gs.get(_vname)
+                if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
+                    continue
+                if _vname in _entry_func_names:
+                    continue
+                if _vname not in param_names and _vname not in entry_param_names:
+                    local_save_vars.add(_vname)
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
@@ -1016,10 +1038,12 @@ class LowerToCppIRPass(Pass):
             # Check if this is a SAVE'd variable via global_symbols
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
-            if not (gs_sym and getattr(gs_sym, 'is_save', False)):
+            is_save = gs_sym and getattr(gs_sym, 'is_save', False)
+            is_entry_shared = bool(hu.entries) and vname in local_save_vars
+            if not (is_save or is_entry_shared):
                 continue
             # Skip COMMON variables — they are handled by F2C_COMMON bindings
-            if gs_sym.is_common:
+            if gs_sym and gs_sym.is_common:
                 continue
             # global_symbols.is_save is flat — verify SAVE flag
             # originates from current unit, not from another unit

@@ -467,8 +467,15 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_body = entry_implicit_decls + _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──
-    from src.cpp_ir.transform import dedup_cpp_var_decls
+    from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits as _apply_data_inits
     entry_body = dedup_cpp_var_decls(entry_body)
+
+    # Apply DATA initializers to entry body variables (same as parent function)
+    # so that DATA-initialized variables (e.g. CHARACTER*8 TEMP with DATA init)
+    # are properly static-initialized in the entry function.
+    _local_data_inits = ctx._local_data_inits or {}
+    if _local_data_inits:
+        entry_body = _apply_data_inits(entry_body, _local_data_inits)
 
     # ── Remove unused CppVarDecls (e.g. parent return var not referenced in entry body) ──
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck2

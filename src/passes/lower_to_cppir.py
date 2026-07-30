@@ -866,14 +866,6 @@ class LowerToCppIRPass(Pass):
         # as local variables in the main body (matching Fortran semantics where
         # they are undefined when the main subroutine is entered directly).
         skip_implicit = set(declared.keys())
-        # Exclude statement function dummy arguments — they are lambda params, not local vars
-        stmt_func_dummy_args: set = set()
-        for _s in hu.body:
-            if getattr(_s, 'is_stmt_func', False) and hasattr(_s, 'target'):
-                for _idx in getattr(_s.target, 'indices', []):
-                    if hasattr(_idx, 'name') and _idx.name:
-                        stmt_func_dummy_args.add(_idx.name.lower())
-        skip_implicit |= stmt_func_dummy_args
         filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body

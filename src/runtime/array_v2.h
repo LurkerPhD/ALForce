@@ -246,6 +246,17 @@ struct arr {
     T& operator[](int i) { return _is_view() ? _view_ptr[i] : _data.data()[i]; }
     const T& operator[](int i) const { return _is_view() ? _view_ptr[i] : _data.data()[i]; }
 
+    // Cross-type array copy (e.g. arr<long>=arr<int> with element-wise conversion)
+    template<typename U, std::enable_if_t<!std::is_same_v<U, T>, int> = 0>
+    arr& operator=(const arr<U, N>& other) {
+        int cap = capacity();
+        int n = cap < other.capacity() ? cap : other.capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        const U* src = other._is_view() ? other._view_ptr : other._data.data();
+        for (int i = 0; i < n; i++) dest[i] = static_cast<T>(src[i]);
+        return *this;
+    }
+
     // Scalar assignment (copies value to all elements)
     template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
     void operator=(U val) {
@@ -275,6 +286,19 @@ struct arr {
     // Implied-DO assignment: fill array from f2c::ido(...)
     template<typename Func>
     arr& operator=(const implied_do<Func>& ido) {
+        int idx = 0;
+        int cap = capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        ido.for_each([&](auto val) {
+            if (idx < cap) {
+                dest[idx++] = static_cast<T>(val);
+            }
+        });
+        return *this;
+    }
+
+    template<typename ValT>
+    arr& operator=(const implied_do_ref<ValT>& ido) {
         int idx = 0;
         int cap = capacity();
         T* dest = _is_view() ? _view_ptr : _data.data();

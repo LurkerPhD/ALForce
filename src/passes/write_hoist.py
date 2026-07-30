@@ -52,7 +52,16 @@ class WriteFuncHoistPass(Pass):
         return False
 
     def _should_hoist(self, stmt: CppWriteStmt) -> bool:
-        """True if this write should be hoisted: single item, user func call."""
+        """True if this write should be hoisted: single item, user func call.
+
+        Skips internal writes (sprintf, i.e. WRITE to CHARACTER variable)
+        because:
+        1. The nested-I/O depth concern only applies to external WRITE
+        2. Hoisting into temp variables can cause C++ 'crosses initialization'
+           errors when GOTO jumps cross the temp declarations.
+        """
+        if stmt.internal_file:
+            return False
         if len(stmt.items) != 1:
             return False
         item = stmt.items[0]

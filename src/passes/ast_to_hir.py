@@ -1251,7 +1251,13 @@ class FortranASTToHIRPass(Pass):
             lit_type = node.get("lit_type", "INTEGER")
             value = node.get("value")
             if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
-                value = [self._convert_expr(v) for v in value]
+                converted = []
+                for v in value:
+                    if isinstance(v, str):
+                        converted.append(HirVariable(name=v.lower()))
+                    else:
+                        converted.append(self._convert_expr(v))
+                value = converted
             return HirLiteral(
                 value=value,
                 lit_type=lit_type,

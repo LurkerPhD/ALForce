@@ -91,13 +91,26 @@ class DeclResolutionPass(Pass):
         # types in CppArrayType using raw dimension expression strings.  After
         # cpp_name resolution above, replace any extent that matches a renamed
         # variable with its cpp_name (e.g. "dim" → "dim_" for intrinsic collision).
+        # Must copy the CppArrayType to avoid mutating types shared by reference
+        # with HirDeclaration's HirSymbol.
         for _sym in gs.values():
             _ct = getattr(_sym, 'cpp_type', None)
             if isinstance(_ct, CppArrayType) and _ct.extents:
-                for i, _ext in enumerate(_ct.extents):
+                _changed = False
+                _new_extents = list(_ct.extents)
+                for i, _ext in enumerate(_new_extents):
                     _repl = gs.get(_ext.lower()) if _ext else None
                     if _repl and _repl.cpp_name and _repl.cpp_name != _ext:
-                        _ct.extents[i] = _repl.cpp_name
+                        _new_extents[i] = _repl.cpp_name
+                        _changed = True
+                if _changed:
+                    _sym.cpp_type = CppArrayType(
+                        element_type=_ct.element_type, extents=_new_extents,
+                        lower_bounds=list(_ct.lower_bounds),
+                        is_view=_ct.is_view,
+                        is_assumed_size=_ct.is_assumed_size,
+                        is_assumed_shape=_ct.is_assumed_shape,
+                    )
 
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
@@ -131,15 +144,26 @@ class DeclResolutionPass(Pass):
                                                 is_assumed_size=is_assumed,
                                                 is_assumed_shape=is_assumed_shape_flag)
                 elif isinstance(sym.cpp_type, CppArrayType):
-                    if any(d.dim_expr == ":" for d in sym.dimensions):
-                        sym.cpp_type.is_assumed_shape = True
-                    if any(d.dim_expr == "*" for d in sym.dimensions):
-                        sym.cpp_type.is_assumed_size = True
+                    is_assumed_shape = any(d.dim_expr == ":" for d in sym.dimensions)
+                    is_assumed_size = any(d.dim_expr == "*" for d in sym.dimensions)
                     lbs = []
                     for d in sym.dimensions:
                         lb = d.lower if d.lower is not None else 1
                         lbs.append(str(lb))
-                    if lbs:
+                    # Create a new CppArrayType if any attribute changed, to avoid
+                    # mutating types shared by reference with HirDeclaration's
+                    # HirSymbol (set in SymbolCollectorPass).
+                    if is_assumed_shape != sym.cpp_type.is_assumed_shape \
+                            or is_assumed_size != sym.cpp_type.is_assumed_size \
+                            or (lbs and lbs != sym.cpp_type.lower_bounds):
+                        sym.cpp_type = CppArrayType(
+                            element_type=sym.cpp_type.element_type,
+                            extents=list(sym.cpp_type.extents),
+                            lower_bounds=lbs,
+                            is_assumed_shape=is_assumed_shape,
+                            is_assumed_size=is_assumed_size,
+                        )
+                    elif lbs:
                         sym.cpp_type.lower_bounds = lbs
 
         # ── Also handle arrays where cpp_type is None but fortran_type is set ──

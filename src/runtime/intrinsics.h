@@ -561,6 +561,19 @@ inline f2c_real pow(f2c_real x, f2c_integer m) {
 inline f2c_real pow(f2c_real x, int m) {
     return pow_int(x, static_cast<f2c_integer>(m));
 }
+
+// Disambiguates f2c::pow(cn, 3) where cn is f2c_complex and 3 is int.
+// Without this, overload resolution between pow(f2c_complex, f2c_real),
+// pow(f2c_complex, f2c_double), and pow(f2c_complex, f2c_integer) is
+// ambiguous because int→float/double/long_long are equally-ranked conversions.
+inline f2c_complex pow(f2c_complex x, int m) {
+    return pow_int(x, static_cast<f2c_integer>(m));
+}
+
+// Disambiguates f2c::pow(cn, 3) where cn is f2c_dcomplex and 3 is int.
+inline f2c_dcomplex pow(f2c_dcomplex x, int m) {
+    return pow_int(x, static_cast<f2c_integer>(m));
+}
 #endif
 
 // gfortran -r8: f2c_double = long double ≠ f2c_real = double, so these

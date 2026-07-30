@@ -84,12 +84,15 @@ class CalleeSignaturePass(Pass):
                         ptype = getattr(hp, 'cpp_type', None)
                         is_assumed = False
                         extents = []
+                        lower_bounds = []
                         if isinstance(ptype, CppArrayType):
                             is_assumed = getattr(ptype, 'is_assumed_size', False)
                             extents = ptype.extents
+                            lower_bounds = ptype.lower_bounds
                         param_assumed_size[(hu.name.lower(), hp.name.lower())] = {
                             "is_assumed_size": is_assumed,
                             "extents": extents,
+                            "lower_bounds": lower_bounds,
                         }
 
             # Recurse into CONTAINS for ENTRY/contained in modules

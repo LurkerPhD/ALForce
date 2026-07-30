@@ -456,35 +456,38 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         or (isinstance(_cpp_t, _CAT) and is_param)
     )
     if use_cstyle:
+        # Get lower bounds — prefer per-unit param info (more reliable
+        # than global_symbols which may be overwritten by other units).
+        _param_lbs: List[str] = []
+        _param_extents: List[str] = []
+        _param_is_arr = False
+        is_assumed_ptr = False
+        if is_param:
+            _psz = ctx.param_assumed_size.get((ctx.unit_name, name), {})
+            is_assumed_ptr = _psz.get("is_assumed_size", False)
+            _param_is_arr = bool(_psz.get("extents", []))
+            _param_extents = _psz.get("extents", [])
+            _param_lbs = _psz.get("lower_bounds", [])
+            if not is_assumed_ptr:
+                is_assumed_ptr = (
+                    isinstance(_cpp_t, _CAT)
+                    and getattr(_cpp_t, 'is_assumed_size', False)
+                )
+        lbs = _param_lbs or (getattr(_cpp_t, 'lower_bounds', [])
+                             if isinstance(_cpp_t, _CAT) else [])
         adj_indices = []
-        for idx in indices:
+        for i, idx in enumerate(indices):
             r = idx.render()
-            adj_indices.append(CppLiteral(value=f"({r} - 1)"))
+            lb = lbs[i] if i < len(lbs) else "1"
+            adj_indices.append(CppLiteral(value=f"({r} - {lb})"))
         # For parameters, use pointer arithmetic: (&name)[idx]
         # Use cpp_name (set by DeclResolutionPass) which adds _ suffix
         # for intrinsic collision avoidance (e.g. DATE → date_) to match
         # the void* deref block (expand_void_params uses _safe_param_name
         # which returns cpp_name).
-        # For assumed-size array params (raw T* pointer), use name[idx-1]
-        # directly instead of (&name)[idx-1].
-        _param_extents: List[str] = []
+        # For assumed-size array params (raw T* pointer), use name[idx-lb]
+        # directly instead of (&name)[idx-lb].
         if is_param:
-            # Check is_assumed_size from the param's HirParam.cpp_type
-            # (more reliable than the global_symbol which may be overwritten
-            # by a scalar declaration in a different unit).
-            is_assumed_ptr = False
-            _param_is_arr = False
-            _param_extents = []
-            _psz = ctx.param_assumed_size.get((ctx.unit_name, name), {})
-            is_assumed_ptr = _psz.get("is_assumed_size", False)
-            _param_is_arr = bool(_psz.get("extents", []))
-            _param_extents = _psz.get("extents", [])
-            if not is_assumed_ptr:
-                # Fallback: check global symbol
-                is_assumed_ptr = (
-                    isinstance(_cpp_t, _CAT)
-                    and getattr(_cpp_t, 'is_assumed_size', False)
-                )
             if is_assumed_ptr:
                 _ext = _param_extents or (getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else [])
                 return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))

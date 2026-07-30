@@ -238,7 +238,7 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             pname = idx.name.lower()
             params.append(pname)
             sym = gs.get(pname)
-            if sym and hasattr(sym, 'cpp_type') and sym.cpp_type:
+            if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
                 param_types[pname] = sym.cpp_type
             else:
                 first = pname[0] if pname else 'i'

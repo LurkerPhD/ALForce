@@ -878,13 +878,13 @@ class LowerToCppIRPass(Pass):
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
         # Register implicit var names in declared so SAVE hoisting can find them
-        for vname in filtered_implicit:
+        # ctx.global_symbols is flat across all units — a variable name may
+        # have array type from another unit's declaration (e.g. CONTAM's
+        # INTEGER A(600,600) contaminating the main program's scalar A).
+        # Use the per-unit implicit type which is correct for this unit.
+        for vname, cpp_type in filtered_implicit.items():
             if vname not in declared:
-                gs_sym = gs.get(vname)
-                if gs_sym and gs_sym.cpp_type and not is_void_cpp_type(gs_sym.cpp_type):
-                    declared[vname] = gs_sym.cpp_type
-                else:
-                    declared[vname] = filtered_implicit[vname]
+                declared[vname] = cpp_type
 
         # Add declarations for vars whose safe_ident differs from their declared name
         # (e.g., C++ keyword 'int' → 'int_') — these were skipped by _lower_hir_decl

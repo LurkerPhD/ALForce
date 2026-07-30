@@ -254,8 +254,16 @@ def lower_io(stmt, ctx: LowerContext,
                 fmt_raw = format_labels[label]
                 stmt.fmt_label = label
     else:
-        # Inline format: preserve original case (Hollerith strings etc.)
-        fmt_raw = fmt_raw_orig
+        # Not an ASSIGN target — could be inline format or variable reference.
+        # Format literals start with quote or paren; bare identifiers are
+        # variable names and must be lowercased for C++ variable access.
+        if (fmt_raw_orig and fmt_raw_orig != "*" and
+            not (fmt_raw_orig.startswith("'") or
+                 fmt_raw_orig.startswith('"') or
+                 fmt_raw_orig.startswith("("))):
+            fmt_raw = fmt_raw_orig.lower()
+        else:
+            fmt_raw = fmt_raw_orig
     # If fmt_expr is set (function-call-as-format), lower it and skip string resolution
     fmt_expr = None
     if stmt.fmt_expr is not None:

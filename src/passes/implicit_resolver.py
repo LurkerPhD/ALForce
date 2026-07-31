@@ -49,7 +49,7 @@ class ImplicitResolverPass(Pass):
     description = "Apply Fortran implicit typing rules (I-N→INTEGER, etc.)"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "hir_units"}
+    requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map"}
     produces: Set[str] = {"implicit_types", "unit_implicit_rules", "global_symbols"}
 
     def __init__(self):
@@ -63,12 +63,26 @@ class ImplicitResolverPass(Pass):
             name_suffix=ctx.name_suffix,
         )
 
+        # Cray pointer variables always hold addresses → INTEGER (f2c_i8),
+        # regardless of the implicit I-N rule (e.g. a pointer named
+        # dynworkoff0ptr must NOT become REAL because it starts with 'D').
+        cray_ptr_names = set()
+        for pname, ptr_name in (ctx._cray_pointer_map or {}).items():
+            if ptr_name:
+                cray_ptr_names.add(ptr_name.lower())
+        # Also collect from pointee symbols (CrayPointerResolverPass marks them)
+        for _sym in (ctx.global_symbols or {}).values():
+            _cpn = getattr(_sym, 'cray_pointer_name', None)
+            if _cpn:
+                cray_ptr_names.add(_cpn.lower())
+
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
         unit_rules: Dict[tuple, Dict[str, str]] = {}
         h_units = ctx.hir_units or []
 
         for hu in h_units:
-            self._resolve_hir_unit(hu, implicit_types, unit_rules, flags)
+            self._resolve_hir_unit(hu, implicit_types, unit_rules, flags,
+                                   cray_ptr_names)
 
         ctx.implicit_types = implicit_types
         ctx.unit_implicit_rules = unit_rules
@@ -115,9 +129,12 @@ class ImplicitResolverPass(Pass):
     def _resolve_hir_unit(self, hu,
                            result: Dict[tuple, Dict[str, CppType]],
                            unit_rules: Dict[tuple, Dict[str, str]],
-                           flags: TypeMappingFlags):
+                           flags: TypeMappingFlags,
+                           cray_ptr_names: set = None):
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
+        if cray_ptr_names is None:
+            cray_ptr_names = set()
 
         # Step 1: Collect IMPLICIT rules from HIR declarations
         rules = dict(_DEFAULT_IMPLICIT)
@@ -138,7 +155,8 @@ class ImplicitResolverPass(Pass):
         if is_implicit_none:
             result[key] = {}
             for child in getattr(hu, 'contains', []):
-                self._resolve_hir_unit(child, result, unit_rules, flags)
+                self._resolve_hir_unit(child, result, unit_rules, flags,
+                                       cray_ptr_names)
             return
 
         # Step 2: Collect explicitly declared variable names from HIR
@@ -172,6 +190,10 @@ class ImplicitResolverPass(Pass):
         for vname in sorted(all_refs):
             if vname in declared:
                 continue
+            if vname in cray_ptr_names:
+                # Cray pointer variable: stores an address, always INTEGER*8.
+                unit_types[vname] = CppFundamentalType("f2c_i8", 8)
+                continue
             first_letter = vname[0] if vname else 'i'
             fort_type = rules.get(first_letter, "REAL")
             cpp_type = self._fort_str_to_cpp(fort_type, flags)
@@ -197,7 +219,8 @@ class ImplicitResolverPass(Pass):
         result[key] = unit_types
 
         for child in getattr(hu, 'contains', []):
-            self._resolve_hir_unit(child, result, unit_rules, flags)
+            self._resolve_hir_unit(child, result, unit_rules, flags,
+                                   cray_ptr_names)
 
     @staticmethod
     def _collect_var_refs_from_body(body: list, result: Set[str]):

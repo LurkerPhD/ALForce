@@ -63,6 +63,12 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     call_args: List[CppExpression] = []
     hidden_args: List[CppExpression] = []
     temp_counter = 0
+    # Number of visible (non-hidden) ABI slots appended so far.  Each actual
+    # argument contributes its wrapped slot plus any assumed-shape dimension
+    # slots; hidden CHARACTER length slots are tracked separately.  Used to
+    # distinguish visible from hidden args when padding missing trailing
+    # arguments below.
+    n_present_visible = 0
 
     # Build callee param info for assumed-shape detection
     callee_info = ctx.callee_signatures.get(name, {})
@@ -98,6 +104,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
             callee_is_assumed_char=callee_is_ac)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
+        n_present_visible += 1
         if second is not None:
             hidden_args.append(second)
 
@@ -111,6 +118,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
                         name=f"{ea.name.lower()}.extent",
                         args=[CppLiteral(value=str(di))])
                     call_args.append(dim_call)
+                    n_present_visible += 1
 
     # Append hidden CHARACTER length args at end (Fortran ABI convention)
     call_args.extend(hidden_args)
@@ -140,17 +148,19 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         n_visible = len(real_params)
         n_hidden = sum(1 for hp in real_params if hp.is_assumed_char)
         if len(call_args) < n_visible + n_hidden:
-            expected = n_visible + n_hidden
+            # Pad a short argument list.  Split by the number of visible
+            # slots ACTUALLY passed (not the callee's declared param count):
+            # a hidden CHARACTER length produced for a present arg must not
+            # be mistaken for a missing visible arg.  Missing visible args
+            # become nullptr; missing hidden lengths become 0.
             old_args = list(call_args)
-            call_args = list(old_args[:n_visible])
-            while len(call_args) < n_visible:
-                call_args.append(_NULLPTR)
-            hidden_part = list(old_args[n_visible:])
+            visible_part = list(old_args[:n_present_visible])
+            while len(visible_part) < n_visible:
+                visible_part.append(_NULLPTR)
+            hidden_part = list(old_args[n_present_visible:])
             while len(hidden_part) < n_hidden:
                 hidden_part.append(CppLiteral(value="0"))
-            call_args.extend(hidden_part)
-            for remaining in old_args[n_visible + n_hidden:]:
-                call_args.append(remaining)
+            call_args = visible_part + hidden_part
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     for _ in range(max(0, max_args - len(call_args))):

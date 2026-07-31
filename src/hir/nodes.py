@@ -181,6 +181,7 @@ class HirCallArg:
       - "scalar"        → &var
       - "array"         → var.data()
       - "char_star"     → var.data() + hidden length param
+      - "char_star_null" → nullptr + zero length (non-CHARACTER arg to CHARACTER*(*))
       - "external_func" → reinterpret_cast<void*>(&func_)
       - "literal"       → f2c_arg(x)
       - "subroutine_dummy" → through function pointer

@@ -14,6 +14,8 @@ import re
 from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.hir_utils import collect_hir_var_names
+from src.cpp_ir.cpp_types import CppStringType as _CppStringType
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
@@ -49,7 +51,6 @@ class CallABIClassifierPass(Pass):
         # Also build full character param index (includes fixed-length CHARACTER)
         # char_index[callee_name] = {param_index: declared_char_len}
         char_index: Dict[str, Dict[int, int]] = {}
-        from src.cpp_ir.cpp_types import CppStringType as _CppStringType
         for hu in h_units:
             ac_set = {i for i, hp in enumerate(hu.params) if hp.is_assumed_char}
             if ac_set:
@@ -96,10 +97,15 @@ class CallABIClassifierPass(Pass):
                         local_arrays.add(vname)
                     if stmt.var_type not in ('EXTERNAL',):
                         local_vars.add(vname)
+        # Names used as variables in a definitive variable context (DATA
+        # targets, assignment targets, I/O list items, ...).  Call-argument
+        # positions are excluded: a name appearing ONLY there may be a
+        # procedure passed as a dummy argument, not a local variable.
+        local_var_refs = collect_hir_var_names(hu.body, include_call_args=False)
         for stmt in hu.body:
             self._classify_stmt(stmt, gs, unit_names, current_params, current_name,
                                 all_params, ac_index, char_index, current_entry_names,
-                                local_arrays, local_vars)
+                                local_arrays, local_vars, local_var_refs)
 
         # Also process contained procedures (module CONTAINS)
         for contained in (hu.contains or []):
@@ -108,7 +114,8 @@ class CallABIClassifierPass(Pass):
 
     def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
                         all_params, ac_index, char_index, entry_names: set = None,
-                        local_arrays: set = frozenset(), local_vars: set = frozenset()):
+                        local_arrays: set = frozenset(), local_vars: set = frozenset(),
+                        local_var_refs: set = frozenset()):
         if isinstance(node, HirCall):
             callee_char_dict = char_index.get(node.name.lower(), {})
             ac_set = ac_index.get(node.name.lower(), set())
@@ -122,7 +129,8 @@ class CallABIClassifierPass(Pass):
                                                 current_name=current_name,
                                                 entry_names=entry_names,
                                                 local_arrays=local_arrays,
-                                                local_vars=local_vars)
+                                                local_vars=local_vars,
+                                                local_var_refs=local_var_refs)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
 
@@ -139,7 +147,8 @@ class CallABIClassifierPass(Pass):
                                                 current_name=current_name,
                                                 entry_names=entry_names,
                                                 local_arrays=local_arrays,
-                                                local_vars=local_vars)
+                                                local_vars=local_vars,
+                                                local_var_refs=local_var_refs)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
 
@@ -149,7 +158,7 @@ class CallABIClassifierPass(Pass):
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,
                                     ac_index, char_index, entry_names,
-                                    local_arrays, local_vars)
+                                    local_arrays, local_vars, local_var_refs)
         if hasattr(node, 'args'):
             for a in node.args:
                 ea = a.expr if isinstance(a, HirCallArg) else a
@@ -157,14 +166,14 @@ class CallABIClassifierPass(Pass):
                     self._classify_stmt(ea, gs, unit_names,
                                         current_params, current_name, all_params,
                                         ac_index, char_index, entry_names,
-                                        local_arrays, local_vars)
+                                        local_arrays, local_vars, local_var_refs)
 
         # Also descend into HirAssignment values (which may contain HirFunctionCall)
         if hasattr(node, 'value') and node.value is not None:
             self._classify_stmt(node.value, gs, unit_names,
                                 current_params, current_name, all_params,
                                 ac_index, char_index, entry_names,
-                                local_arrays, local_vars)
+                                local_arrays, local_vars, local_var_refs)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
@@ -172,13 +181,20 @@ class CallABIClassifierPass(Pass):
                        current_name: str = "",
                        entry_names: set = None,
                        local_arrays: set = frozenset(),
-                       local_vars: set = frozenset()) -> str:
+                       local_vars: set = frozenset(),
+                       local_var_refs: set = frozenset()) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
 
         # CHARACTER*(*) param → char_star (assumed-length: need hidden len)
         if idx in ac_set:
+            # A non-character scalar passed to a CHARACTER*(*) dummy (the
+            # NASTRAN "pass 0 for empty string" trick) is ABI-passed as a
+            # null data pointer plus a zero hidden length — not as a string
+            # temporary (see wrap_call_arg "char_star_null").
+            if self._is_non_character_arg(expr, gs):
+                return "char_star_null"
             return "char_star"
 
         # Non-assumed CHARACTER param with non-trivial expression
@@ -206,7 +222,7 @@ class CallABIClassifierPass(Pass):
             # Distinguish variable shadowing from function-as-argument:
             # if the name is declared locally in this unit, it's a variable ref.
             # Otherwise it's a function being passed as an argument.
-            if name in current_params or name in local_vars:
+            if name in current_params or name in local_vars or name in local_var_refs:
                 return "scalar"
             return "external_func"
 
@@ -217,6 +233,35 @@ class CallABIClassifierPass(Pass):
 
         # Default: scalar (pass by pointer)
         return "scalar"
+
+    @staticmethod
+    def _is_non_character_arg(expr, gs) -> bool:
+        """Whether the actual argument is definitively NOT a CHARACTER expression.
+
+        Fortran compilers accept a non-character scalar where a
+        CHARACTER*(*) dummy is declared (the NASTRAN convention of passing
+        an integer 0 for an empty string).  Such an argument must be
+        ABI-passed as a null data pointer plus a zero hidden length.
+        When the type cannot be determined, returns False to keep the
+        default ``char_star`` handling (character expression path).
+        """
+        if isinstance(expr, HirLiteral):
+            return (expr.lit_type or "").upper() not in ("CHARACTER", "HOLLERITH")
+        if isinstance(expr, HirVariable):
+            sym = gs.get(expr.name.lower()) if gs else None
+            if sym is None or getattr(sym, 'is_array', False):
+                # Unknown type or array actual — keep the default char_star path.
+                return False
+            ct = getattr(sym, 'cpp_type', None)
+            if ct is None:
+                return False
+            if isinstance(ct, _CppStringType):
+                return False
+            ft = (getattr(sym, 'fortran_type', '') or '').upper()
+            if ft.startswith("CHARACTER"):
+                return False
+            return True
+        return False
 
     @staticmethod
     def _get_char_len(expr, gs, declared_char_len: int = 0) -> int:

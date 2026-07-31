@@ -8,7 +8,7 @@ from HIR trees.  No Pass state dependencies.
 from typing import Set, List
 
 
-def collect_hir_var_names(body: list) -> Set[str]:
+def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str]:
     """Collect all variable names referenced in an HIR statement body.
 
     Returns names of variables used as DATA targets, HirVariable refs,
@@ -16,6 +16,11 @@ def collect_hir_var_names(body: list) -> Set[str]:
     i.e. any name that is referenced as a *variable* (not as a function).
     This is used to detect variable names that shadow function/subroutine
     names in the same file.
+
+    When ``include_call_args`` is False, names appearing only as call
+    arguments are excluded — those are ambiguous (they may be procedure
+    names passed as dummy arguments).  The remaining set is the names
+    used as variables in a definitive variable context.
     """
     from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                                 HirSubstringRef, HirAssignment, HirCall,
@@ -32,7 +37,7 @@ def collect_hir_var_names(body: list) -> Set[str]:
                     names.add(tgt.lower())
 
         # HirCall argument names (variable references passed as args)
-        if isinstance(stmt, HirCall):
+        if isinstance(stmt, HirCall) and include_call_args:
             for arg in getattr(stmt, 'args', []):
                 if isinstance(arg, HirCallArg):
                     _visit_expr(arg.expr)

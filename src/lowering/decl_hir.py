@@ -66,8 +66,16 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         # this unit.
         per_unit_type = (unit_implicit.get(vname.lower())
                          if isinstance(unit_implicit, dict) else None)
-        cpp_type = (per_unit_type if per_unit_type is not None
-                    else (gs_sym.cpp_type if gs_sym else None))
+        # Cray pointee view types are computed per-unit by DeclResolutionPass
+        # from the POINTER statement dims.  The per-unit implicit type only
+        # knows the element type (e.g. f2c_real), not the array shape, so it
+        # must not override the resolved view type — otherwise array pointees
+        # (pointer(p, arr(3))) would be declared as scalars.
+        if vname.lower() in cray_pointee_names and gs_sym and gs_sym.cpp_type is not None:
+            cpp_type = gs_sym.cpp_type
+        else:
+            cpp_type = (per_unit_type if per_unit_type is not None
+                        else (gs_sym.cpp_type if gs_sym else None))
         if is_void_cpp_type(cpp_type):
             continue
 

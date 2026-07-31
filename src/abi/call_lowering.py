@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppFunctionCall,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
 
 
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
@@ -32,8 +32,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
     Args:
         abi: Fortran ABI classification (``"scalar"``, ``"array"``,
-             ``"char_star"``, ``"literal"``, ``"external_func"``,
-             ``"subroutine_dummy"``).
+             ``"char_star"``, ``"char_star_null"``, ``"literal"``,
+             ``"external_func"``, ``"subroutine_dummy"``).
         arg_expr: Already-lowered CppExpression for this argument.
         ea: Original HIR expression (needed for ``char_star`` temp detection).
         temp_counter: Running counter for temporary variable names.
@@ -61,14 +61,25 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             # Addressable lvalue: pass pointer into the actual storage.
             # No temporary copy needed — the callee reads/writes the original.
             wrapped = CppDataRef(inner=arg_expr)
-            if callee_is_assumed_char and char_len > 0:
-                # CHARACTER*(*) callee: explicitly pass the element length
-                # so the callee's resolve_len uses the correct stride.
-                second_arg = CppLiteral(value=str(char_len))
+            if callee_is_assumed_char:
+                if char_len > 0:
+                    # CHARACTER*(*) callee: explicitly pass the element length
+                    # so the callee's resolve_len uses the correct stride.
+                    second_arg = CppLiteral(value=str(char_len))
+                elif _is_simple_var(ea) and isinstance(arg_expr, CppVariableRef):
+                    # Assumed-length actual (e.g. a CHARACTER*(*) dummy or a
+                    # variable-length CHARACTER): only the runtime length is
+                    # known — pass the view's .size() so the callee's
+                    # resolve_len restores the actual argument's length.
+                    second_arg = CppFunctionCall(
+                        name=f"{arg_expr.safe_name}.size", args=[])
+                else:
+                    # Unresolvable actual length: pass no hidden length
+                    # (the callee falls back to its default).
+                    second_arg = None
             else:
-                # Fixed-length callee: no hidden length needed.
-                # For assumed-length callee with unknown actual length,
-                # the default = -1 causes resolve_len to use strlen.
+                # Fixed-length callee: no hidden length needed — the callee
+                # uses its own declared length.
                 second_arg = None
         else:
             # Non-addressable: need a temporary copy
@@ -96,6 +107,20 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                 wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
                 second_arg = CppFunctionCall(
                     name=f"{temp_name}.size", args=[])
+        return wrapped, extra_stmts, tc, second_arg
+
+    elif abi == "char_star_null":
+        # Non-character scalar passed to a CHARACTER*(*) dummy (NASTRAN
+        # "pass 0 for empty string" trick): pass a null data pointer plus
+        # a zero hidden length.  The callee sees a zero-length string.
+        tc += 1
+        temp_name = f"_f2c_cat_{tc}"
+        extra_stmts.append(CppVarDecl(
+            name=temp_name,
+            type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
+            init_expr=CppLiteral(value="nullptr")))
+        wrapped = CppVariableRef(name=temp_name)
+        second_arg = CppLiteral(value="0")
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "scalar":

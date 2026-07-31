@@ -20,6 +20,7 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 _PERMITTED = frozenset({
     "target.py", "mangle.py", "calling.py",
     "emitter.py", "infrastructure.py", "pipeline_def.py",
+    "decl_resolution.py",  # intrinsic name collision suffix
 })
 
 
@@ -72,12 +73,12 @@ def test_no_new_raw_mangling_in_passes():
 
 def test_no_raw_mangling_in_non_permitted_passes():
     """Passes (except known manglers) must not use name + '_' patterns."""
-    pattern = re.compile(r'[+=]\s*["\']_["\']|f["\']([{][^}]+[}])["\']_\s*')
     violations = []
     for pyfile in sorted((SRC / "passes").glob("*.py")):
         if pyfile.name in _PERMITTED:
             continue
-        violations.extend(_check_file_for_mangling(pyfile, pattern, "raw mangling"))
+        for lineno, line in _check_mangling_ast(pyfile):
+            violations.append(f"  {pyfile.name}:{lineno}: {line}")
     assert not violations, (
         f"passes/ must use emit_abi_func_name()/safe_ident()/param_void_ptr_name() "
         f"instead of manual name + '_' concatenation.  Violations:\n" + "\n".join(violations)

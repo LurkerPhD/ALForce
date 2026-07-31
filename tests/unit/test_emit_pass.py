@@ -32,7 +32,6 @@ class TestEmitEmpty:
     def test_empty_unit_emits_header_and_source(self):
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
         )
         cpp = emit_translation_unit(tu)
         hdr = emit_header(tu)
@@ -59,13 +58,12 @@ class TestEmitSingleFunction:
         )
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
             extern_c_blocks=[CppExternBlock(functions=[func])],
         )
         cpp = emit_translation_unit(tu)
 
         assert 'extern "C"' in cpp
-        assert "mysub_" in cpp
+        assert "mysub" in cpp
         assert "void*" in cpp
         assert "a_ = b_" in cpp
 
@@ -81,7 +79,6 @@ class TestEmitSingleFunction:
         )
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
             extern_c_blocks=[CppExternBlock(functions=[func])],
         )
         cpp = emit_translation_unit(tu)
@@ -99,7 +96,6 @@ class TestEmitSingleFunction:
         )
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
             extern_c_blocks=[CppExternBlock(functions=[func])],
         )
         cpp = emit_translation_unit(tu)
@@ -120,7 +116,6 @@ class TestEmitSingleFunction:
         )
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
             extern_c_blocks=[CppExternBlock(functions=[func])],
         )
         cpp = emit_translation_unit(tu)
@@ -135,7 +130,6 @@ class TestEmitHeader:
     def test_header_guard(self):
         tu = CppTranslationUnit(
             source_path="foo/bar.f", header_name="bar.h",
-            compiler="gfortran",
         )
         hdr = emit_header(tu)
 
@@ -144,7 +138,6 @@ class TestEmitHeader:
     def test_header_has_include_common(self):
         tu = CppTranslationUnit(
             source_path="test.f", header_name="test.h",
-            compiler="gfortran",
             includes=['"common.h"'],
         )
         hdr = emit_header(tu)

@@ -51,10 +51,10 @@ def gen_prompt(first_todo, prompt_lines, args_str) -> str:
         first_todo=first_todo,
         args=args_str)
     # If the entry contains config info in brackets, extract it for the prompt
-    # e.g. "gap_xxx [DIFF: i4_ifort] (测试案例 DIFF 失败)"
-    m = re.search(r'\[([^\]]+)\]', first_todo)
-    if m:
-        base += f"\n\n**配置信息**: {m.group(1)} — agent 需确保修复对指定编译配置生效。"
+    # e.g. "gap_xxx [DIFF: i4_ifort] [PASS: i4_gfortran] (测试案例 DIFF 失败)"
+    cfgs = re.findall(r'\[([^\]]+)\]', first_todo)
+    if cfgs:
+        base += f"\n\n**配置信息**: {' | '.join(cfgs)} — agent 需确保修复对指定编译配置生效。"
     return base
 
 

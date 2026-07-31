@@ -367,11 +367,11 @@ def _generate_todo(fc_filter: Optional[str] = None,
             return f" - [ ] {stem} [build: {', '.join(cfgs)}] (测试案例 BUILD 失败)\n"
         if cat == 'diff':
             cfgs = _todo_failing_configs(entry, 'diff')
-            extra = ''
+            pass_part = ''
             pc = _todo_passing_configs(entry)
             if pc:
-                extra = f' ✅ {", ".join(pc)}'
-            return f" - [ ] {stem} [DIFF: {', '.join(cfgs)}{extra}] (测试案例 DIFF 失败)\n"
+                pass_part = f" [PASS: {', '.join(pc)}]"
+            return f" - [ ] {stem} [DIFF: {', '.join(cfgs)}]{pass_part} (测试案例 DIFF 失败)\n"
         # pass
         return f" - [x] {stem}\n"
 

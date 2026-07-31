@@ -162,6 +162,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     Rules applied:
     - Columns 73+ are truncated (fixed-format ignores them)
     - Lines with non-blank, non-zero, non-tab in column 6 are continuations
+    - A line that ends inside an open character literal forces the next
+      non-blank, non-comment line to be a continuation (F77 char-context
+      rule) — blank and comment lines in between are skipped without
+      breaking the chain
     - Blank lines (cols 1-72 all spaces) are skipped — they don't break
       the continuation chain
     - Short lines (len < 7) are padded to at least 7 chars so column
@@ -170,6 +174,9 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     - Inline comments (!) are stripped from each logical line after joining,
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
+    - A continued character literal spans only columns 7-72 of each physical
+      line; columns 73+ (sequence-number field) never become part of the
+      literal value.
     """
     # Step 1: normalize, handle $, truncate at 132.
     # Tabs are kept as-is during truncation (they count as 1 char each).
@@ -199,6 +206,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     # Step 3: join continuations
     result = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
+    prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line in processed:
         # Check for comment line: C/c/* in column 1 — they must be detected
         # BEFORE padding, since padding pushes the comment char out of col 1.
@@ -227,8 +235,17 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             # marker out of position.
             line = line.ljust(7)
 
-        # Check if line is blank (cols 1-72 all spaces) — skip it
-        if line.rstrip(' ') == '':
+        # If the accumulated logical line still has an open character literal,
+        # the character context (not the column-6 marker) is the continuation
+        # indicator: the next non-blank, non-comment line keeps the literal
+        # going until its closing quote.  Blank and comment lines in between
+        # are skipped without breaking the chain.
+        prev_in_string = _is_inside_string(result[-1]) if result else False
+
+        # In a character context, columns 73+ belong to the sequence-number
+        # field and are ignored, so blank-line detection must look at cols 7-72.
+        check_line = line[:72] if prev_in_string else line
+        if check_line.rstrip(' ') == '':
             continue
 
         # Skip comment lines — they don't participate in the continuation chain
@@ -242,6 +259,17 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # must strip them when joining inside a string.
         orig_len = len(line)
 
+        # Character context: the continued literal only spans cols 7-72 of
+        # each physical line.  Cols 73+ are ignored (sequence-number field),
+        # so truncate before joining.
+        if prev_in_string and len(line) > 72:
+            line = line[:72]
+            cur_overflow = 0  # already excluded from the content
+        else:
+            # Cols 73+ of a non-truncated line stay in the joined text and
+            # must be trimmed when the next line joins in a character context.
+            cur_overflow = max(0, orig_len - 72)
+
         # Fixed-format: each physical line contributes columns 7-72
         # (66 chars). Lines shorter than 72 cols are padded with spaces
         # before concatenation — this is essential for token splitting
@@ -253,7 +281,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         cur_pad = max(0, 72 - orig_len)
 
         cont_char = line[5]
-        if cont_char not in (' ', '0', '\t') and result:
+        if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:
             # Continuation: check if previous logical line is inside a string
             # literal or a Hollerith constant.  In either case, do NOT strip
             # inline comments (!), and strip column-72 filler (ifort does not
@@ -264,6 +292,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             if not inside_string and not inside_hollerith:
                 stmt = _strip_inline_comment(stmt)
             else:
+                # Character context: cols 73+ (sequence area) of the previous
+                # physical line are never part of the literal value.
+                if prev_overflow > 0:
+                    result[-1] = result[-1][:-prev_overflow]
                 # Column-72 filler handling:
                 # - gfortran: preserve filler (standard F77 column padding)
                 # - ifort: strip filler (does not pad short lines)
@@ -279,8 +311,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             line = _strip_inline_comment(line)
             result.append(line)
             prev_pad = 0  # reset for new logical line
+            prev_overflow = 0
 
         prev_pad = cur_pad
+        prev_overflow = cur_overflow
 
     result = [l.rstrip(chr(36)) for l in result]
     return [l + '\n' for l in result]

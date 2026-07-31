@@ -428,6 +428,8 @@ public:
     char* data() { return data_; }
     size_t capacity() const { return len_; }
     size_t len() const { return len_; }
+    // size() — actual length (STL compatibility, mirrors fstring<N>::size())
+    size_t size() const { return len_; }
 
     // LEN_TRIM() — length without trailing spaces
     size_t len_trim() const {

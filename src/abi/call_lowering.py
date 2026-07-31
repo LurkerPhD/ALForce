@@ -84,12 +84,18 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                 wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
                 second_arg = CppLiteral(value=str(char_len)) if callee_is_assumed_char else None
             else:
+                # Unknown-length CHARACTER expression (e.g. TRIM, substring,
+                # concatenation): materialize into a temporary and pass the
+                # data pointer plus the runtime length.  `-1` is NOT usable
+                # here — the temp (std::string / fstring_view) is not a
+                # null-terminated C string, and `&temp` is not a char buffer.
                 extra_stmts.append(CppVarDecl(
                     name=temp_name,
                     type=CppFundamentalType("auto", 0),
                     init_expr=arg_expr))
-                wrapped = CppAddrOf(inner=CppVariableRef(name=temp_name))
-                second_arg = CppLiteral(value="-1")
+                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
+                second_arg = CppFunctionCall(
+                    name=f"{temp_name}.size", args=[])
         return wrapped, extra_stmts, tc, second_arg
 
     elif abi == "scalar":

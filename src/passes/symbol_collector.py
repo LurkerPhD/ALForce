@@ -405,8 +405,8 @@ class SymbolCollectorPass(Pass):
                             from src.type_mapping import fortran_to_cpp_type
                             ft_obj = FortranType.from_decl(ft, kind, length)
                             cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                        except Exception:
-                            pass
+                        except (ValueError, TypeError, AttributeError) as e:
+                            self._dc.note("N007", f"Type mapping failed for {vname}: {e}, using implicit rules")
                 if cpp_type is None:
                     imp_type = self._implicit_rules.get(vname[0]) if vname else "REAL"
                     if imp_type == "INTEGER":

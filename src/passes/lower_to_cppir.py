@@ -522,6 +522,145 @@ class LowerToCppIRPass(Pass):
 
         return cpp_units, errors
 
+    def _lower_module_body(self, hu, ctx: PassContext,
+                           file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
+        """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
+        from src.hir.nodes import HirDataStmt, HirArrayConstructor, HirDeclaration as _HirD
+        name = hu.name.lower() if hu.name else "unnamed"
+        mod_funcs: List[CppFunction] = []
+        declared: Dict[str, CppType] = {}
+
+        module_vars = ctx.module_vars or {}
+        mv_list = module_vars.get(name, [])
+        module_global_names = set()
+        param_global_names = {p[0].lower() for p in (ctx.param_globals or [])}
+
+        # First pass: collect DATA initial values
+        data_inits = {}
+        for stmt in hu.body:
+            if isinstance(stmt, HirDataStmt):
+                for pair in stmt.pairs:
+                    target_low = pair.target.lower()
+                    target_base = target_low.split('(')[0] if '(' in target_low else target_low
+                    if pair.value is not None and hasattr(pair.value, 'value'):
+                        data_inits[target_base] = str(pair.value.value)
+
+        # Second pass: emit globals with DATA inits
+        for mv_info in mv_list:
+            vname = mv_info["name"]
+            if vname in module_global_names:
+                continue
+            module_global_names.add(vname)
+            if vname in param_global_names:
+                declared[vname] = mv_info["cpp_type"]
+                continue
+            cpp_type = mv_info["cpp_type"]
+            init_val = mv_info.get("init_value")
+            init_str = data_inits.get(vname)
+            if init_str is None and init_val is not None:
+                if hasattr(init_val, 'value'):
+                    init_str = str(init_val.value)
+                elif isinstance(init_val, str):
+                    init_str = init_val
+                elif isinstance(init_val, HirArrayConstructor):
+                    parts = []
+                    for elem in init_val.elements:
+                        if hasattr(elem, 'value'):
+                            parts.append(str(elem.value))
+                        else:
+                            parts.append('0')
+                    init_str = '{' + ', '.join(parts) + '}'
+            if init_str:
+                cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
+                file_static_vars.append(CppGlobalVar(
+                    name=vname, type=cpp_type, is_static=False, init=cpp_init))
+            else:
+                file_static_vars.append(CppGlobalVar(
+                    name=vname, type=cpp_type, is_static=False, init="{0}"))
+            declared[vname] = cpp_type
+
+        for child_hu in hu.contains:
+            child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
+            for cf in child_funcs:
+                if not cf.module_name:
+                    cf.module_name = name
+            mod_funcs.extend(child_funcs)
+        if mod_funcs:
+            mod_funcs[0].comment = f"namespace {name}:"
+            mod_funcs[-1].comment = f"end namespace {name}"
+        return mod_funcs
+
+    @staticmethod
+    def _scan_goto_targets(stmts, targets: set):
+        """Collect GOTO/ArithmeticIf/alt-return label targets from a statement list."""
+        from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall, HirReturn)
+        for _s in stmts:
+            if isinstance(_s, HirGoto):
+                if _s.target_label:
+                    targets.add(_s.target_label)
+                if _s.computed_labels:
+                    targets.update(_s.computed_labels)
+            elif isinstance(_s, HirArithmeticIf):
+                targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
+            elif isinstance(_s, HirCall) and _s.alt_return_labels:
+                targets.update(_s.alt_return_labels)
+            if hasattr(_s, 'then_body') and isinstance(_s.then_body, list):
+                LowerToCppIRPass._scan_goto_targets(_s.then_body, targets)
+            if hasattr(_s, 'else_body') and isinstance(_s.else_body, list):
+                LowerToCppIRPass._scan_goto_targets(_s.else_body, targets)
+            if hasattr(_s, 'else_if_blocks') and isinstance(_s.else_if_blocks, list):
+                for _eif in _s.else_if_blocks:
+                    if hasattr(_eif, 'body') and isinstance(_eif.body, list):
+                        LowerToCppIRPass._scan_goto_targets(_eif.body, targets)
+            if hasattr(_s, 'body') and isinstance(_s.body, list):
+                LowerToCppIRPass._scan_goto_targets(_s.body, targets)
+            if hasattr(_s, 'cases') and isinstance(_s.cases, list):
+                for _c in _s.cases:
+                    if hasattr(_c, 'body') and isinstance(_c.body, list):
+                        LowerToCppIRPass._scan_goto_targets(_c.body, targets)
+
+    @staticmethod
+    def _prepare_main_body(hu) -> list:
+        """Trim the main body when ENTRY points exist.
+
+        Entry-specific functions are created separately by lower_entry().
+        This method excludes entry-only code from the main function body.
+        When no entries exist, returns the full body unchanged.
+        """
+        from src.hir.nodes import (HirDeclaration, HirEntry, HirReturn)
+        if not hu.entries:
+            return list(hu.body)
+
+        first_entry_idx = min(e.body_index for e in hu.entries)
+        main_body = list(hu.body[:first_entry_idx])
+        _has_stmts = any(not isinstance(_s, HirDeclaration) for _s in main_body)
+        _ends_with_return = main_body and isinstance(main_body[-1], HirReturn)
+        _extra_indices: set = set()
+        _visited: set = set()
+
+        if not _has_stmts:
+            _extra_indices = set(range(first_entry_idx, len(hu.body)))
+        elif not _ends_with_return:
+            _extra_indices = set(range(first_entry_idx, len(hu.body)))
+        else:
+            _main_goto_targets: set = set()
+            LowerToCppIRPass._scan_goto_targets(main_body, _main_goto_targets)
+            _changed = True
+            while _changed:
+                _changed = False
+                for _i in range(first_entry_idx, len(hu.body)):
+                    _lbl = getattr(hu.body[_i], 'label', 0)
+                    if _lbl in _main_goto_targets and _lbl not in _visited:
+                        _visited.add(_lbl)
+                        for _j in range(_i, len(hu.body)):
+                            _extra_indices.add(_j)
+                            LowerToCppIRPass._scan_goto_targets([hu.body[_j]], _main_goto_targets)
+                            if isinstance(hu.body[_j], HirReturn):
+                                break
+                        _changed = True
+        _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
+        return main_body + _extra
+
     def _lower_hir_unit_full(self, hu, ctx: PassContext,
                              equiv_groups: List[list],
                              common_blocks: List[CppCommonBlock],
@@ -546,79 +685,8 @@ class LowerToCppIRPass(Pass):
         # ── MODULE ──
         # Module itself is not a callable — process its CONTAINS subprograms
         # and wrap them in a namespace.
-        # Also emit module-level variables as file-scope globals.
         if is_mod:
-            from src.hir.nodes import HirDataStmt, HirArrayConstructor, HirDeclaration as _HirD
-            mod_funcs = []
-            # ── Emit module-level variables as file-scope globals ──
-            module_vars = ctx.module_vars or {}
-            mv_list = module_vars.get(name, [])
-            module_global_names = set()
-            # PARAMETER constants are already handled by ParamCollectPass →
-            # emitted at file level.  Skip them here to avoid duplicate defs.
-            param_global_names = {p[0].lower() for p in (ctx.param_globals or [])}
-            # First pass: collect DATA initial values
-            data_inits = {}
-            for stmt in hu.body:
-                if isinstance(stmt, HirDataStmt):
-                    for pair in stmt.pairs:
-                        target_low = pair.target.lower()
-                        target_base = target_low.split('(')[0] if '(' in target_low else target_low
-                        if pair.value is not None and hasattr(pair.value, 'value'):
-                            v = pair.value.value
-                            data_inits[target_base] = str(v)
-            # Second pass: emit globals with DATA inits where available
-            for mv_info in mv_list:
-                vname = mv_info["name"]
-                if vname in module_global_names:
-                    continue
-                module_global_names.add(vname)
-                # Skip PARAMETERs — already emitted by param_globals at file level
-                if vname in param_global_names:
-                    declared[vname] = mv_info["cpp_type"]
-                    continue
-                cpp_type = mv_info["cpp_type"]
-                init_val = mv_info.get("init_value")
-                # Check DATA init first (overrides default)
-                init_str = data_inits.get(vname)
-                if init_str is None and init_val is not None:
-                    if hasattr(init_val, 'value'):
-                        init_str = str(init_val.value)
-                    elif isinstance(init_val, str):
-                        init_str = init_val
-                    elif isinstance(init_val, HirArrayConstructor):
-                        parts = []
-                        for elem in init_val.elements:
-                            if hasattr(elem, 'value'):
-                                parts.append(str(elem.value))
-                            else:
-                                parts.append('0')
-                        init_str = '{' + ', '.join(parts) + '}'
-                if init_str:
-                    # Convert Fortran character literals to C++ string literals
-                    cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
-                    file_static_vars.append(CppGlobalVar(
-                        name=vname, type=cpp_type,
-                        is_static=False, init=cpp_init,
-                    ))
-                else:
-                    # Regular variable: file-scope global with zero-init
-                    file_static_vars.append(CppGlobalVar(
-                        name=vname, type=cpp_type,
-                        is_static=False, init="{0}",
-                    ))
-                # Register in declared so contained subprograms can see it
-                declared[vname] = cpp_type
-            for child_hu in hu.contains:
-                child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
-                for cf in child_funcs:
-                    if not cf.module_name:
-                        cf.module_name = name
-                mod_funcs.extend(child_funcs)
-            if mod_funcs:
-                mod_funcs[0].comment = f"namespace {name}:"
-                mod_funcs[-1].comment = f"end namespace {name}"
-            return mod_funcs
+            return self._lower_module_body(hu, ctx, file_static_vars)
 
         # Make global symbols available to LowerContext for lowering
         self._global_symbols = ctx.global_symbols
@@ -703,80 +771,7 @@ class LowerToCppIRPass(Pass):
         self._current_has_alt_return = has_alt_return
 
         # ── Lower body ──
-        # The main Fortran entry executes the entire body from start to end,
-        # falling through entry markers. Entry-specific functions are created
-        # separately by lower_entry() with bodies trimmed to their own range.
-        # When ENTRY points exist, trim the main body to exclude code that
-        # belongs exclusively to entry points (dead code in main context).
-        from src.hir.nodes import HirDeclaration as _HirDecl, HirEntry as _HirEntry
-        from src.hir.nodes import HirReturn as _HirReturn
-        from src.hir.nodes import HirGoto as _HirGoto
-        from src.hir.nodes import HirArithmeticIf as _HirArithIf
-        from src.hir.nodes import HirCall as _HirCall
-        if hu.entries:
-            first_entry_idx = min(e.body_index for e in hu.entries)
-            main_body = hu.body[:first_entry_idx]
-            _has_stmts = any(not isinstance(_s, _HirDecl) for _s in main_body)
-            _ends_with_return = main_body and isinstance(main_body[-1], _HirReturn)
-            _extra_indices: set = set()
-            _visited: set = set()
-            if not _has_stmts:
-                # Main entry has declarations only — include the entire shared body
-                _extra_indices = set(range(first_entry_idx, len(hu.body)))
-            elif not _ends_with_return:
-                # Main body has executable code but no return — execution falls
-                # through the entry marker into shared code.  Include all entry
-                # body code (entry functions handle their own trimmed ranges).
-                _extra_indices = set(range(first_entry_idx, len(hu.body)))
-            else:
-                # Main body ends with RETURN — entry-only code is unreachable
-                # from the main entry.  Only include shared code that is a GOTO
-                # target from statements in the main body.
-                def _scan_goto_targets(stmts, targets):
-                    for _s in stmts:
-                        if isinstance(_s, _HirGoto):
-                            if _s.target_label:
-                                targets.add(_s.target_label)
-                            if _s.computed_labels:
-                                targets.update(_s.computed_labels)
-                        elif isinstance(_s, _HirArithIf):
-                            targets.update([_s.neg_label, _s.zero_label, _s.pos_label])
-                        elif isinstance(_s, _HirCall) and _s.alt_return_labels:
-                            targets.update(_s.alt_return_labels)
-                        if hasattr(_s, 'then_body') and isinstance(_s.then_body, list):
-                            _scan_goto_targets(_s.then_body, targets)
-                        if hasattr(_s, 'else_body') and isinstance(_s.else_body, list):
-                            _scan_goto_targets(_s.else_body, targets)
-                        if hasattr(_s, 'else_if_blocks') and isinstance(_s.else_if_blocks, list):
-                            for _eif in _s.else_if_blocks:
-                                if hasattr(_eif, 'body') and isinstance(_eif.body, list):
-                                    _scan_goto_targets(_eif.body, targets)
-                        if hasattr(_s, 'body') and isinstance(_s.body, list):
-                            _scan_goto_targets(_s.body, targets)
-                        if hasattr(_s, 'cases') and isinstance(_s.cases, list):
-                            for _c in _s.cases:
-                                if hasattr(_c, 'body') and isinstance(_c.body, list):
-                                    _scan_goto_targets(_c.body, targets)
-                _main_goto_targets: set = set()
-                _scan_goto_targets(main_body, _main_goto_targets)
-                _changed = True
-                while _changed:
-                    _changed = False
-                    for _i in range(first_entry_idx, len(hu.body)):
-                        _lbl = getattr(hu.body[_i], 'label', 0)
-                        if _lbl in _main_goto_targets and _lbl not in _visited:
-                            _visited.add(_lbl)
-                            for _j in range(_i, len(hu.body)):
-                                _extra_indices.add(_j)
-                                _scan_goto_targets([hu.body[_j]], _main_goto_targets)
-                                if isinstance(hu.body[_j], _HirReturn):
-                                    break
-                            _changed = True
-            _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
-            main_body = main_body + _extra
-        else:
-            main_body = hu.body
-
+        main_body = self._prepare_main_body(hu)
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
         # Pre-scan for ASSIGN/assigned-GOTO → collect _f2c_assign_{var} names
@@ -1131,7 +1126,7 @@ class LowerToCppIRPass(Pass):
                             _init_s = ""
                             if _s.init_expr is not None:
                                 try: _init_s = _s.init_expr.render()
-                                except Exception: pass
+                                except (TypeError, AttributeError): _init_s = ""
                             file_static_vars.append(CppGlobalVar(
                                 name=_s.name, type=_s.type,
                                 is_static=True, is_extern=False, init=_init_s,

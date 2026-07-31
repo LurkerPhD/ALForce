@@ -10,6 +10,7 @@ from typing import List, Optional, Any
 import re
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppArrayType, CppStringType
 from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
 from src.ast_nodes import FortranType
@@ -31,8 +32,10 @@ class ParamCollectPass(Pass):
 
     def __init__(self):
         self._param_values = {}
+        self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
         result = []
         seen = set()
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
@@ -42,7 +45,7 @@ class ParamCollectPass(Pass):
             self._scan_hir_unit(hu, result, flags, ctx, seen)
 
         ctx.param_globals = result
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
                         ctx: PassContext = None, seen: set = None):
@@ -95,7 +98,8 @@ class ParamCollectPass(Pass):
                         try:
                             ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
                             cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                        except Exception:
+                        except (ValueError, TypeError, AttributeError) as e:
+                            self._dc.note("N010", f"Type mapping failed for param {vname} ({ft}): {e}, defaulting to f2c_integer")
                             cpp_type = CppFundamentalType("f2c_integer", 4)
 
                 init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)

@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import List, Optional, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement, CppWriteStmt)
 from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
@@ -48,11 +49,13 @@ class CrayPointerFixupPass(Pass):
     def __init__(self):
         super().__init__()
         self._gs: dict = {}
+        self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
         cpp_units: List[CppTranslationUnit] = ctx._cpp_units or []
         if not cpp_units:
-            return PassResult.success(input_data)
+            return PassResult.success(input_data, diagnostics=self._dc)
 
         self._gs = ctx.global_symbols
         # Find all Cray pointee→pointer pairs
@@ -60,14 +63,14 @@ class CrayPointerFixupPass(Pass):
                         for name, sym in self._gs.items()
                         if sym.is_cray_pointee and sym.cray_pointer_name]
         if not cray_entries:
-            return PassResult.success(input_data)
+            return PassResult.success(input_data, diagnostics=self._dc)
 
         for tu in cpp_units:
             for block in tu.extern_c_blocks:
                 for func in block.functions:
                     self._fixup_function_body(func.body, cray_entries)
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _fixup_function_body(self, body: List[CppStatement],
                              cray_entries: list):
@@ -485,8 +488,8 @@ class CrayPointerFixupPass(Pass):
                             _m = _mrd(_rendered)
                             if _m:
                                 equiv_primary_name = _m
-                        except Exception:
-                            pass
+                        except (ValueError, TypeError, AttributeError) as e:
+                            self._dc.note("N009", f"Cray pointer render/match failed for {ptr_lower}: {e}")
                 break
 
         if insert_pos is not None:

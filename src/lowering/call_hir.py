@@ -207,80 +207,103 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
 # ── Built-in runtime functions ────────────────────────────────────
 
+# Arg-wrapping strategies for builtin subroutine calls.
+# Maps builtin name → strategy identifier.
+_BUILTIN_STRATEGY = {
+    "free":           "passthrough",
+    "flush":          "flush_special",
+    "fortran_flush":  "flush_special",
+    "etime":          "addr_for_scalar",
+    "date":           "deref_string",
+    "time":           "deref_string",
+    "cpu_time":       "passthrough",
+    "getenv":         "passthrough",
+    "exit":           "passthrough_zero",
+    "random_number":  "passthrough",
+    "date_and_time":  "deref_array_or_char",
+    "itime":          "addr_for_scalar",
+    "idate":          "addr_for_scalar",
+    "getarg":         "passthrough",
+}
+
+
+def _wrap_arg_passthrough(a, ctx: LowerContext, _default=None):
+    """Simple passthrough: lower each arg expression directly."""
+    ea = a.expr if hasattr(a, 'expr') else a
+    return _lower_arg_expr(ea, ctx)
+
+
+def _wrap_arg_addr_for_scalar(a, ctx: LowerContext, _default=None):
+    """Non-array scalars get CppAddrOf; arrays get CppDataRef."""
+    ea = a.expr if hasattr(a, 'expr') else a
+    e = _lower_arg_expr(ea, ctx)
+    a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
+    return CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e)
+
+
+def _wrap_arg_deref_string(a, ctx: LowerContext, _default=None):
+    """String arg: emit CppDataRef + CppStringLen pair."""
+    ea = a.expr if hasattr(a, 'expr') else a
+    e = _lower_arg_expr(ea, ctx)
+    return (CppDataRef(inner=e), CppStringLen(inner=e))
+
+
+def _wrap_arg_deref_array_or_char(a, ctx: LowerContext, _default=None):
+    """Arrays and CHARACTER args get CppDataRef; others passthrough."""
+    ea = a.expr if hasattr(a, 'expr') else a
+    e = _lower_arg_expr(ea, ctx)
+    a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
+    is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
+    return CppDataRef(inner=e) if (a_gs and (a_gs.is_array or is_char)) else e
+
+
+_WRAPPERS = {
+    "passthrough":          _wrap_arg_passthrough,
+    "addr_for_scalar":      _wrap_arg_addr_for_scalar,
+    "deref_string":         _wrap_arg_deref_string,
+    "deref_array_or_char":  _wrap_arg_deref_array_or_char,
+}
+
+
 def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower special runtime calls to CppFunctionCall nodes. Returns None if not a builtin."""
 
-    def _expr(a):
-        return a.expr if hasattr(a, 'expr') else a
-
     from src.intrinsics import runtime_name as _rn
 
-    if name == "free":
-        args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("free"), args=args))]
-    if name in ("flush", "fortran_flush"):
+    strategy = _BUILTIN_STRATEGY.get(name)
+    if strategy is None:
+        return None
+
+    if strategy == "flush_special":
         if name not in ctx.all_unit_names:
-            u = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="6")
+            u = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="6")
             return [CppExprStmt(expr_obj=CppFunctionCall(
                 name="fflush", args=[CppFunctionCall(name="f2c::units().get_fp", args=[u])]))]
-    if name == "etime":
-        args = []
-        for a in stmt.args:
-            ea = _expr(a)
-            e = _lower_arg_expr(ea, ctx)
-            a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
-            args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("etime"), args=args))]
-    if name == "date":
-        e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=_rn("date"), args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
-    if name == "time":
-        e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=_rn("time"), args=[CppDataRef(inner=e), CppStringLen(inner=e)]))]
-    if name == "cpu_time":
-        e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("cpu_time"), args=[e]))]
-    if name == "getenv":
-        n = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        v = _lower_arg_expr(_expr(stmt.args[1]), ctx) if len(stmt.args) > 1 else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("getenv"), args=[n, v]))]
-    if name == "exit":
-        e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="0")
+        return None
+
+    if strategy == "passthrough_zero":
+        e = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="0")
         return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("exit"), args=[e]))]
-    if name == "random_number":
-        e = _lower_arg_expr(_expr(stmt.args[0]), ctx) if stmt.args else CppLiteral(value="")
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("random_number"), args=[e]))]
-    if name == "date_and_time":
-        args = []
-        for a in stmt.args:
-            ea = _expr(a)
-            e = _lower_arg_expr(ea, ctx)
-            a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
-            is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
-            args.append(CppDataRef(inner=e) if (a_gs and (a_gs.is_array or is_char)) else e)
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("date_and_time"), args=args))]
-    if name == "itime":
-        args = []
-        for a in stmt.args:
-            ea = _expr(a)
-            e = _lower_arg_expr(ea, ctx)
-            a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
-            args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("itime"), args=args))]
-    if name == "idate":
-        args = []
-        for a in stmt.args:
-            ea = _expr(a)
-            e = _lower_arg_expr(ea, ctx)
-            a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
-            args.append(CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e))
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("idate"), args=args))]
-    if name == "getarg":
-        args = [_lower_arg_expr(_expr(a), ctx) for a in stmt.args]
-        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("getarg"), args=args))]
-    return None
+
+    wrapper = _WRAPPERS[strategy]
+    if strategy == "deref_string":
+        # Emit arg as (data_ref, string_len) pair
+        if stmt.args:
+            results = wrapper(stmt.args[0], ctx)
+            args = [results[0], results[1]]
+        else:
+            args = [CppLiteral(value=""), CppStringLen(inner=CppLiteral(value=""))]
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn(name), args=args))]
+
+    # General: wrap each arg, collect into flat arg list
+    args = []
+    for a in stmt.args:
+        wrapped = wrapper(a, ctx)
+        if isinstance(wrapped, tuple):
+            args.extend(wrapped)
+        else:
+            args.append(wrapped)
+    return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn(name), args=args))]
 
 
 # ── ELEMENTAL function call expansion ──────────────────────────────

@@ -186,8 +186,7 @@ def scan_project(root: str) -> dict:
     """
     root_path = Path(root).resolve()
     if not root_path.is_dir():
-        print(f"ERROR: Project root not found: {root}", file=sys.stderr)
-        sys.exit(1)
+        raise ConfigError(f"Project root not found: {root}")
     
     f_files = []
     f90_files = []

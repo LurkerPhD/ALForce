@@ -48,8 +48,9 @@ def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
     for d in list(getattr(src, 'diagnostics', []) or []):
         try:
             dst.emit(d)
-        except Exception:
-            pass
+        except (TypeError, ValueError, AttributeError):
+            import sys
+            print(f"[WARN] Failed to absorb diagnostic: {d}", file=sys.stderr)
 
 if TYPE_CHECKING:
     from src.hir.nodes import HirUnit, HirSymbol
@@ -446,8 +447,9 @@ class PassPipeline:
         try:
             with open(fpath, 'w') as f:
                 json.dump(dump, f, indent=2, default=str)
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError) as e:
+            import sys
+            print(f"[WARN] Failed to write debug snapshot {fpath}: {e}", file=sys.stderr)
 
     def validate(self) -> List[str]:
         """Check that pass input/output types are compatible.

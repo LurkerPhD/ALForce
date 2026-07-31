@@ -6,7 +6,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import sys, os
 
 import argparse
-from src.pipeline_utils import read_json, write_json, setup_logging
+from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 
 
 def _generate_module_stub(unit: dict) -> str:
@@ -103,13 +103,7 @@ def run_transpile(work_dir, output_dir,
         import traceback
         traceback.print_exc()
         print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
-        errors = [(sp, str(e)) for sp in source_paths] or [("<pipeline>", str(e))]
-        emitted = ctx._emitted
-        shared = ctx._shared_headers
-        for sp, err in errors:
-            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
-        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
-        sys.exit(1)
+        raise StepError(f"Pipeline crashed: {e}") from e
 
     # parse_result is no longer needed — pipeline has ctx.hir_units
     del parse_result
@@ -138,7 +132,7 @@ def run_transpile(work_dir, output_dir,
         for sp, err in errors:
             print(f"  [WARN] {sp}: {err}", file=sys.stderr)
         print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
-        sys.exit(1)
+        raise StepError(f"{len(errors)} conversion error(s)")
 
     # ── Write output files ──
     result_files = []

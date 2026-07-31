@@ -25,6 +25,20 @@ from src.ast_nodes import (
 from src.parser._expr_mixin import _ExprMixin
 
 
+# ── Fortran kind constants (Fortran 2008 Table 7.2) ────────────────
+# KIND() returns:
+_KIND_CHARACTER = 1        # default character kind
+_KIND_DEFAULT_INT = 4      # default integer kind
+_KIND_SINGLE_REAL = 4      # default real (single precision) kind
+_KIND_DOUBLE = 8           # double precision kind
+# SELECTED_INT_KIND(P): returns kind such that -10^P < n < 10^P
+_INT_KIND_4_MAX_RANGE = 9
+_INT_KIND_8_MAX_RANGE = 18
+# SELECTED_REAL_KIND(P): returns kind with at least P decimal digits of precision
+_REAL_KIND_4_MAX_PREC = 6
+_REAL_KIND_8_MAX_PREC = 15
+
+
 class ParseError(Exception):
     def __init__(self, msg: str, token: Optional[Token] = None):
         if token:
@@ -96,18 +110,17 @@ class FortranParser(_ExprMixin):
                     if isinstance(a0, Literal):
                         lt = a0.lit_type.upper()
                         if lt == "DOUBLE":
-                            return 8  # double precision
+                            return _KIND_DOUBLE
                         elif lt == "REAL":
-                            return 4  # single precision
+                            return _KIND_SINGLE_REAL
                         elif lt == "INTEGER":
-                            return 4  # default integer kind
+                            return _KIND_DEFAULT_INT
                         elif lt == "CHARACTER":
-                            return 1  # default character kind
+                            return _KIND_CHARACTER
                     elif isinstance(a0, Identifier):
                         pass
                 return None
             elif name == "SELECTED_INT_KIND":
-                # selected_int_kind(P): returns 4 for P <= 9, 8 for P <= 18
                 if args:
                     a0 = args[0]
                     P = None
@@ -119,13 +132,12 @@ class FortranParser(_ExprMixin):
                     elif isinstance(a0, Identifier):
                         P = self._param_values.get(a0.name.lower())
                     if P is not None:
-                        if P <= 9:
-                            return 4
-                        elif P <= 18:
-                            return 8
+                        if P <= _INT_KIND_4_MAX_RANGE:
+                            return _KIND_DEFAULT_INT
+                        elif P <= _INT_KIND_8_MAX_RANGE:
+                            return _KIND_DOUBLE
                 return None
             elif name == "SELECTED_REAL_KIND":
-                # selected_real_kind(P): returns 4 for P <= 6, 8 for P <= 15
                 if args:
                     a0 = args[0]
                     P = None
@@ -137,10 +149,10 @@ class FortranParser(_ExprMixin):
                     elif isinstance(a0, Identifier):
                         P = self._param_values.get(a0.name.lower())
                     if P is not None:
-                        if P <= 6:
-                            return 4
-                        elif P <= 15:
-                            return 8
+                        if P <= _REAL_KIND_4_MAX_PREC:
+                            return _KIND_SINGLE_REAL
+                        elif P <= _REAL_KIND_8_MAX_PREC:
+                            return _KIND_DOUBLE
                 return None
         return None
 

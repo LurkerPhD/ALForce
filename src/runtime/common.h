@@ -594,10 +594,32 @@ struct common_binder {
 //
 //  The temporary's lifetime is extended to the end of the full
 //  expression, so the void* remains valid throughout the call.
+//
+//  For array views/temporaries that expose a data() pointer
+//  (f2c::arr, slice_proxy, f2c_ptr_array, ...), the underlying
+//  data buffer is passed instead of the view object's address —
+//  matching Fortran pass-by-reference of the array-section storage.
 // ═══════════════════════════════════════════════════════════════
+
+// Trait: type exposes a pointer-returning data() (array views/temporaries)
+template<typename T, typename = void>
+struct f2c_has_data_ptr : std::false_type {};
 template<typename T>
+struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
+    : std::is_pointer<decltype(std::declval<T&>().data())> {};
+
+// Plain scalar values → address of the value itself.
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
+}
+
+// Array views/temporaries (arr, slice_proxy, ...) → address of their data().
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0>
+inline void* f2c_arg(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(val.data()));
 }
 
 

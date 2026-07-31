@@ -925,7 +925,7 @@ class LowerToCppIRPass(Pass):
         # which variables are actually SAVE'd / DATA-initialized here.
         local_save_vars: Set[str] = set()
         has_bare_save = False
-        from src.hir.nodes import HirDataStmt as _HirDataStmt
+        from src.hir.nodes import HirDataStmt as _HirDataStmt, HirDeclaration as _HirDecl
         for _s in hu.body:
             if isinstance(_s, _HirDecl):
                 _vt = _s.var_type.upper()

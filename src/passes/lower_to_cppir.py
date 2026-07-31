@@ -938,8 +938,11 @@ class LowerToCppIRPass(Pass):
                                 local_save_vars.add(_sym.name.lower())
                 elif _vt not in ("SAVE", "PARAMETER", "EXTERNAL", "COMMON",
                                  "IMPLICIT", "NAMELIST", "DIMENSION"):
+                    _save_attr = "SAVE" in [a.upper() for a in _s.attributes]
                     for _sym in _s.variables:
-                        if _sym.init_value is not None and _sym.name:
+                        # F90 SAVE attribute on a type declaration (integer,save :: x)
+                        # or an F90 initialization (integer :: x = 1, implies SAVE).
+                        if _sym.name and (_save_attr or _sym.init_value is not None):
                             local_save_vars.add(_sym.name.lower())
             elif isinstance(_s, _HirDataStmt):
                 for _pair in _s.pairs:

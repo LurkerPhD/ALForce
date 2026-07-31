@@ -181,6 +181,50 @@ def _linear_offset(indices, dims):
     return offset
 
 
+def _byte_in_var(member, mtype, symtab=None, int_width=4):
+    """Byte offset of an EQUIVALENCE member's aligned byte within its own
+    variable storage, accounting for array element indices and CHARACTER
+    substring start.  Returns an int (0 if not statically computable).
+
+    Example: ``s2(2)(3:3)`` → ``(2-1)*3 + (3-1) = 5`` for a 3-byte element.
+    """
+    if not isinstance(member, dict):
+        return 0
+    off = 0
+    elem_sz = _elem_byte_size(mtype) or int_width
+    idx = member.get("indices") or []
+    if idx:
+        lin = None
+        name = member.get("name", "")
+        if symtab and name:
+            sym = symtab.lookup(name.lower())
+            if sym and sym.is_array and sym.dimensions:
+                dims = []
+                ok = True
+                for d in sym.dimensions:
+                    ds = _dim_to_str(d)
+                    try:
+                        dims.append(int(ds))
+                    except (ValueError, TypeError):
+                        ok = False
+                        break
+                if ok:
+                    lin = _linear_offset(idx, dims)
+        if lin is None:
+            try:
+                lin = int(_expr_val(idx[0])) - 1
+            except (ValueError, TypeError):
+                lin = 0
+        off += lin * elem_sz
+    ss = member.get("substr_start")
+    if isinstance(ss, dict):
+        try:
+            off += int(ss.get("value", "1")) - 1
+        except (ValueError, TypeError):
+            pass
+    return off
+
+
 def emit_equiv_aliases(body_stmts: List[CppStatement],
                        equiv_groups: List[list],
                        declared: Dict[str, CppType],
@@ -347,7 +391,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             alias_type = declared.get(mlow)
             alias_elem_size = _elem_byte_size(alias_type)
             alias_byte_total = (alias_total * alias_elem_size) if alias_total is not None else 0
-            _byte_off = (_p0_val - 1) * prim_elem_size - (_m0_val - 1) * alias_elem_size
+            _byte_off = (_byte_in_var(primary, ptype, symtab, int_width)
+                         - _byte_in_var(member, alias_type, symtab, int_width))
             _overflow_detected = (alias_total is None
                                   or (_byte_off + alias_byte_total > prim_byte_extent)
                                   or _byte_off < 0)
@@ -471,29 +516,133 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     # any group alias processing so all groups can reference the same buffer.
     _chain_buffers: Dict[str, tuple] = {}  # primary_low → (buf_name, cpp_name, buf_extent_str, low_offset_str)
     _redirect_decls: List[CppStatement] = []
+    # Per-variable byte offset inside the shared component buffer.
+    # Populated for every variable in a buffer-redirect equivalence component.
+    _equiv_var_offsets: Dict[str, int] = {}
     if _buffer_redirect_primaries:
+        # Union-find: group redirect primaries into connected components that
+        # share storage through group memberships.  A variable that is a member
+        # of one group and a primary of another links the two chains.
+        _uf_parent = {_p: _p for _p in _buffer_redirect_primaries}
+        def _uf_find(x):
+            while _uf_parent[x] != x:
+                _uf_parent[x] = _uf_parent[_uf_parent[x]]
+                x = _uf_parent[x]
+            return x
+        def _uf_union(a, b):
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                _uf_parent[rb] = ra
+        for _g in equiv_groups:
+            if len(_g) < 2:
+                continue
+            _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+            if not _gp or _gp not in _uf_parent:
+                continue
+            for _gm in _g[1:]:
+                _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                if _mn and _mn in _uf_parent and _mn != _gp:
+                    _uf_union(_gp, _mn)
+
+        # Precompute a byte layout (variable → buffer offset) per component.
+        # The layout is anchored on the component's root primary at offset 0
+        # and solved via BFS over the group constraints:
+        #   pos[member] = pos[primary] + (byte_in_var(primary) - byte_in_var(member))
         for _bp in list(_buffer_redirect_primaries):
             if _bp in _chain_buffers:
                 continue
-            # Find the root primary for this equivalence chain
-            _root = _bp
-            _changed = True
-            while _changed:
-                _changed = False
-                for _rg in equiv_groups:
-                    if len(_rg) < 2:
-                        continue
-                    _rprim = _rg[0].get("name", "").lower() if isinstance(_rg[0], dict) else ""
-                    if _rprim == _root:
-                        continue
-                    for _rmem in _rg[1:]:
-                        _rmn = _rmem.get("name", "").lower() if isinstance(_rmem, dict) else ""
-                        if _rmn == _root and _rprim in _buffer_redirect_primaries:
-                            _root = _rprim
-                            _changed = True
+            # Component members (all primaries connected to _bp).
+            _comp = sorted(p for p in _buffer_redirect_primaries
+                           if _uf_find(p) == _uf_find(_bp))
+            _root = _comp[0]
+            # The root is the primary that is never a member of another group
+            # in the component — its declaration is restored by the redirect.
+            _comp_members: set = set()
+            for _g in equiv_groups:
+                if len(_g) < 2:
+                    continue
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                if _gp in _comp:
+                    for _gm in _g[1:]:
+                        _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                        if _mn:
+                            _comp_members.add(_mn)
+            _sinks = [p for p in _comp if p not in _comp_members]
+            if _sinks:
+                # Prefer an array primary as root so a buffer redirect view
+                # (which restores its declaration) is always emitted.
+                _arr_sinks = [p for p in _sinks
+                              if (symtab.lookup(p) if symtab else None)
+                              and getattr(symtab.lookup(p), 'is_array', False)]
+                _root = (_arr_sinks or _sinks)[0]
+            else:
+                _arr_comp = [p for p in _comp
+                             if (symtab.lookup(p) if symtab else None)
+                             and getattr(symtab.lookup(p), 'is_array', False)]
+                _root = (_arr_comp or _comp)[0]
+
+            # Variables in this component: primaries + members of their groups.
+            _comp_vars = set(_comp)
+            _comp_groups = []
+            for _g in equiv_groups:
+                if len(_g) < 2:
+                    continue
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                if _gp in _comp_vars:
+                    _comp_groups.append(_g)
+                    for _gm in _g[1:]:
+                        _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                        if _mn:
+                            _comp_vars.add(_mn)
+
+            # Solve positions via BFS from the root primary at 0.
+            from collections import deque as _deque
+            _pos = {_root: 0}
+            _edges: Dict[str, list] = {}
+            for _g in _comp_groups:
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                _ptype = declared.get(_gp)
+                for _gm in _g[1:]:
+                    _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                    _mtype = declared.get(_mn)
+                    _delta = (_byte_in_var(_g[0], _ptype, symtab, int_width)
+                              - _byte_in_var(_gm, _mtype, symtab, int_width))
+                    _edges.setdefault(_gp, []).append((_mn, _delta))
+                    _edges.setdefault(_mn, []).append((_gp, -_delta))
+            _queue = _deque([_root])
+            _seen: set = set()
+            while _queue:
+                _v = _queue.popleft()
+                if _v in _seen:
+                    continue
+                _seen.add(_v)
+                for _w, _delta in _edges.get(_v, []):
+                    if _w not in _pos:
+                        _pos[_w] = _pos[_v] + _delta
+                        _queue.append(_w)
+            # Compute the byte span over all variables in the component.
+            _low = 0
+            _high = 0
+            for _v, _p in _pos.items():
+                _sz = _elem_byte_size(declared.get(_v))
+                if isinstance(declared.get(_v), CppArrayType) and declared.get(_v).extents:
+                    _ext = 1
+                    for _e in declared.get(_v).extents:
+                        try:
+                            _ext *= int(_e)
+                        except (ValueError, TypeError):
+                            _ext = 0
                             break
-                    if _changed:
-                        break
+                    _sz = _ext * _sz if _ext > 0 else _sz
+                _low = min(_low, _p)
+                _high = max(_high, _p + _sz)
+            _layout_extent = max(_high - _low, 1)
+            # Register the component buffer for every redirect primary and
+            # record each variable's byte offset inside the buffer.
+            _layout_low = _low
+            for _p in _comp:
+                _chain_buffers[_p] = (f"_f2c_equiv_{_root}", None, str(_layout_extent), str(_layout_low))
+
             # Compute total buffer byte extent: iterate all groups where
             # any chain-primary is the group's primary.
             # Track the lowest byte offset and highest byte extent to determine
@@ -507,7 +656,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if len(_cg) < 2:
                     continue
                 _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
-                if _cgp not in _buffer_redirect_primaries:
+                if not _cgp or _cgp not in _uf_parent or _uf_find(_cgp) != _uf_find(_bp):
                     continue
                 _cg_prim_ext = 1
                 _cg_ptype = declared.get(_cgp)
@@ -544,7 +693,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         continue
                     _cmn_type = declared.get(_cmn)
                     _cmn_elem_size = _elem_byte_size(_cmn_type)
-                    _byte_off = (_p0 - 1) * _cg_prim_elem_size - (_m0 - 1) * _cmn_elem_size
+                    _byte_off = (_byte_in_var(_cg[0], _cg_ptype, symtab, int_width)
+                                 - _byte_in_var(_cmem, _cmn_type, symtab, int_width))
                     if _cat is not None:
                         _byte_total = _cat * _cmn_elem_size
                         _chain_low = min(_chain_low, _byte_off)
@@ -623,7 +773,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if _has_symbolic_member:
                 _buf_cpp_name = None
             _buf_name = f"_f2c_equiv_{_root}"
-            _chain_buffers[_bp] = (_buf_name, _buf_cpp_name, _chain_extent_str_override, str(_chain_low))
+            # Overwrite the provisional BFS buffer registration with the
+            # authoritative extent (which also handles symbolic dimensions).
+            for _p in _comp:
+                _chain_buffers[_p] = (_buf_name, _buf_cpp_name, _chain_extent_str_override, str(_chain_low))
+            if not _has_symbolic_member:
+                for _v, _p in _pos.items():
+                    _equiv_var_offsets[_v] = _p - _chain_low
             # Build data() expression with offset for negative chain_low
             if _chain_low < 0:
                 _buf_data_expr = f"{_buf_name}.data() + {-_chain_low}"
@@ -798,8 +954,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                             ctor_args=[CppLiteral(value=d) for d in _dims])
                                     ])))
                         else:
+                            _base_sym2 = symtab.lookup(_base_prim) if symtab else None
                             if _base_is_common_ref:
                                 _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            elif _base_sym2 and _base_sym2.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
                             else:
                                 _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
                             alias_stmts.append(_make_ref_decl(
@@ -893,8 +1052,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                             ctor_args=[CppLiteral(value=d) for d in _dims])
                                     ])))
                         else:
+                            _base_sym2 = symtab.lookup(_base_prim) if symtab else None
                             if _base_is_common_ref:
                                 _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            elif _base_sym2 and _base_sym2.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
                             else:
                                 _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
                             alias_stmts.append(_make_ref_decl(
@@ -975,13 +1137,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     alias_type = declared.get(mlow)
                     alias_elem_size = _elem_byte_size(alias_type)
                     alias_byte_total = alias_total * alias_elem_size
-                    try:
-                        _p0v = int(p0)
-                        _m0v = int(m0)
-                    except (ValueError, TypeError):
-                        _p0v = 1
-                        _m0v = 1
-                    _byte_off = (_p0v - 1) * prim_elem_size - (_m0v - 1) * alias_elem_size
+                    _byte_off = (_byte_in_var(group[0], prim_type, symtab, int_width)
+                                 - _byte_in_var(member, alias_type, symtab, int_width))
                     if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
                         try:
                             buf_off = int(p0) - int(m0)
@@ -998,11 +1155,23 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _sb_name, _sb_cpp_name, _sb_extent, _sb_low = _shared_buf
                             buf_name = _sb_name
                             _use_typed = _is_typed_equiv_type(_sb_cpp_name) if _sb_cpp_name else False
-                            _sb_low_val = int(_sb_low) if _sb_low.lstrip('-').isdigit() else 0
-                            if _sb_low_val < 0:
-                                addr_prim = f"{buf_name}.data() + {-_sb_low_val}"
+                            # Position the member relative to the primary's byte
+                            # offset inside the shared component buffer.
+                            # (Typed buffers keep the legacy element-unit math.)
+                            _ppos = _equiv_var_offsets.get(primary_low)
+                            _mpos = _equiv_var_offsets.get(mlow)
+                            if (not _use_typed) and _ppos is not None and _mpos is not None:
+                                if _ppos:
+                                    addr_prim = f"{buf_name}.data() + {_ppos}"
+                                else:
+                                    addr_prim = f"{buf_name}.data()"
+                                _alias_off = str(_mpos - _ppos)
                             else:
-                                addr_prim = f"{buf_name}.data()"
+                                _sb_low_val = int(_sb_low) if _sb_low.lstrip('-').isdigit() else 0
+                                if _sb_low_val < 0:
+                                    addr_prim = f"{buf_name}.data() + {-_sb_low_val}"
+                                else:
+                                    addr_prim = f"{buf_name}.data()"
                         else:
                             buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
                             _use_typed = False  # byte-sized char buffer for cross-type equiv

@@ -58,7 +58,16 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             continue
 
         gs_sym = gs.get(vname.lower())
-        cpp_type = gs_sym.cpp_type if gs_sym else None
+        # Prefer the per-unit implicit type (from ImplicitResolverPass):
+        # global_symbols is a flat table shared across all units, so a
+        # same-named array in another unit (e.g. BASGLB's REAL T(9)) can
+        # contaminate this unit's implicit scalar (e.g. MAIN's T from a
+        # column-72 truncated TO(3,3)).  The per-unit type is correct for
+        # this unit.
+        per_unit_type = (unit_implicit.get(vname.lower())
+                         if isinstance(unit_implicit, dict) else None)
+        cpp_type = (per_unit_type if per_unit_type is not None
+                    else (gs_sym.cpp_type if gs_sym else None))
         if is_void_cpp_type(cpp_type):
             continue
 

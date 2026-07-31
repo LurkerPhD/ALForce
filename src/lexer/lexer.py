@@ -192,30 +192,11 @@ class FortranLexer:
             if comment_pos >= 0:
                 line = line[:comment_pos]
 
-            # Expand tabs (Fortran fixed-form: tabs advance to next 8-column boundary).
-            # Tabs inside string literals must be preserved as-is (literal tab characters).
-            if '\t' in line:
-                expanded = ""
-                in_str = False
-                str_q = ""
-                for ci, ch in enumerate(line):
-                    if in_str:
-                        if ch == str_q:
-                            if ci + 1 < len(line) and line[ci + 1] == str_q:
-                                # doubled quote inside string: skip (already handled by tokenizer)
-                                expanded += ch
-                                continue
-                            in_str = False
-                        expanded += ch
-                    elif ch in "'\"":
-                        in_str = True
-                        str_q = ch
-                        expanded += ch
-                    elif ch == '\t':
-                        expanded += ' ' * (8 - (len(expanded) % 8))
-                    else:
-                        expanded += ch
-                line = expanded
+            # Tabs were already expanded (per compiler rules) and the line was
+            # truncated at column 72 by the fixed-format preprocessor
+            # (step2_preproc._join_fixed_format).  The only tabs that can
+            # survive here are literal tab characters inside string literals,
+            # which the tokenizer preserves.
 
             # Check for continuation: non-blank in column 6
             continuation = False

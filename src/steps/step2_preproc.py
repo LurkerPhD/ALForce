@@ -149,6 +149,82 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
     return False
 
 
+def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
+    """Expand tabs in a fixed-form line using the compiler's column rules.
+
+    Fixed-form source treats tabs as source whitespace (not data), except
+    inside string literals where a tab is a literal character in the value.
+    The *effective* column of each character is what the compiler uses when
+    applying the fixed-form 72-column truncation, so tabs must be expanded
+    before truncation:
+
+    - ifort:    each tab counts as a single character.
+    - gfortran: a tab in columns 1-6 (the label/continuation field) advances
+      the following character to column 7 (the statement field); a tab at
+      column 7 or later counts as a single character.
+
+    Tabs inside string literals are preserved as literal tab characters and
+    still count toward the column position.  If *truncate_at* is non-zero,
+    characters whose effective column exceeds *truncate_at* are dropped
+    (fixed-form ignores columns 73+).
+    """
+    if '\t' not in line:
+        if truncate_at and len(line) > truncate_at:
+            return line[:truncate_at]
+        return line
+    out = []
+    col = 1
+    i = 0
+    n = len(line)
+    in_str = False
+    str_q = ''
+    while i < n:
+        if truncate_at and col > truncate_at:
+            break
+        ch = line[i]
+        if ch == '\t':
+            if in_str:
+                # Literal tab inside a string value: preserve the character,
+                # but still count it toward the column position.
+                out.append('\t')
+                if fc == "gfortran" and col <= 6:
+                    col = 7
+                else:
+                    col += 1
+            elif fc == "gfortran" and col <= 6:
+                # Tab in the label/continuation field: the following
+                # character starts the statement field at column 7.
+                out.append(' ' * (7 - col))
+                col = 7
+            else:
+                out.append(' ')
+                col += 1
+            i += 1
+        elif in_str:
+            out.append(ch)
+            col += 1
+            i += 1
+            if ch == str_q:
+                if i < n and line[i] == str_q:
+                    # Doubled quote: escaped quote inside a literal.
+                    out.append(line[i])
+                    col += 1
+                    i += 1
+                else:
+                    in_str = False
+        elif ch in "'\"":
+            in_str = True
+            str_q = ch
+            out.append(ch)
+            col += 1
+            i += 1
+        else:
+            out.append(ch)
+            col += 1
+            i += 1
+    return ''.join(out)
+
+
 def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     """Join fixed-format Fortran continuation lines.
 
@@ -160,7 +236,9 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     fixed-format lexer can still apply column rules.
 
     Rules applied:
-    - Columns 73+ are truncated (fixed-format ignores them)
+    - Columns 73+ are truncated (fixed-format ignores them); tabs are expanded
+      per the compiler's column rules (see _expand_fixed_form_tabs) before
+      truncation so the effective column is used
     - Lines with non-blank, non-zero, non-tab in column 6 are continuations
     - A line that ends inside an open character literal forces the next
       non-blank, non-comment line to be a continuation (F77 char-context
@@ -178,12 +256,11 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       line; columns 73+ (sequence-number field) never become part of the
       literal value.
     """
-    # Step 1: normalize, handle $, truncate at 132.
-    # Tabs are kept as-is during truncation (they count as 1 char each).
-    # Tab expansion happens later in the lexer, AFTER column-132 truncation.
-    # gfortran and ifort both default to 132-column fixed-form lines.
-    # The F77 standard specifies 72, but modern compilers extend this to 132.
-    _TRUNCATE_AT = 132
+    # Step 1: normalize, handle $, and apply fixed-form column rules.
+    # gfortran and ifort both truncate fixed-form lines at column 72
+    # (the F77 punch-card limit).  Tabs are expanded per the compiler's
+    # column rules BEFORE truncation so the effective column is used.
+    _TRUNCATE_AT = 72
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
@@ -195,9 +272,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         had_dollar = stripped.rstrip('\n\r').endswith('$')
         stripped = stripped.rstrip('\n\r').rstrip('$')
         # Fixed-format: cols beyond limit are ignored (unless $ was present)
-        if not had_dollar and len(stripped) > _TRUNCATE_AT:
-            stripped = stripped[:_TRUNCATE_AT]
-        processed.append(stripped)
+        if had_dollar:
+            processed.append(_expand_fixed_form_tabs(stripped, fc))
+        else:
+            processed.append(_expand_fixed_form_tabs(stripped, fc, truncate_at=_TRUNCATE_AT))
 
     # Step 2: remove trailing empty line
     while processed and processed[-1] == '':
@@ -213,21 +291,6 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # Also handle ! in column 1 (free-format comment convention commonly
         # used even in fixed-format files by modern Fortran compilers).
         is_comment = bool(line) and line[0] in 'Cc*!'
-
-        # Handle tab-format lines (DEC extension, enabled via -fdec):
-        # gfortran with -fdec treats tabs in columns 1-6 as tab-format.
-        # ifort does NOT use -fdec, so skip tab-format handling for ifort
-        # to avoid changing C++ output that would then DIFF against ifort's
-        # Fortran baseline.
-        if fc == "gfortran" and not is_comment:
-            tab_pos = line.find('\t')
-            if 0 <= tab_pos < 6:
-                # Tab-format: reconstruct with standard 6-column prefix
-                after_tab = line[tab_pos + 1:]
-                line = '      ' + after_tab  # 6 spaces + statement content
-                # Re-truncate after reconstruction
-                if len(line) > _TRUNCATE_AT:
-                    line = line[:_TRUNCATE_AT]
 
         if len(line) < 7:
             # Short line: pad to at least 7 chars by appending spaces on the right,

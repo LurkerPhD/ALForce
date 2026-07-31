@@ -10,6 +10,7 @@ ctx.assumed_char_params, etc.
 """
 
 from __future__ import annotations
+import re
 from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -234,6 +235,14 @@ class CallABIClassifierPass(Pass):
                 inner = s[1:-1]
                 inner = inner.replace(q * 2, q)
                 return len(inner)
+            return len(s)
+        if isinstance(expr, HirLiteral) and (expr.lit_type or "").upper() == "HOLLERITH":
+            # Hollerith constant passed to a CHARACTER dummy: the byte count
+            # (nH...) IS the character length of the resulting string.
+            s = str(expr.value)
+            m = re.match(r'(\d+)[Hh](.*)', s)
+            if m:
+                return int(m.group(1))
             return len(s)
         if isinstance(expr, HirVariable):
             sym = gs.get(expr.name.lower())

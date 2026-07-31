@@ -246,7 +246,7 @@ def main():
             cleaned = cleaned[3:]
         test_stem = cleaned.split()[0].split("(")[0].strip()
         run_args = [PYTHON_RUNNER, "run.py"] + cfg["tests"]["args"]
-        rc_test = subprocess.run(run_args + [test_stem], cwd=PROJECT_ROOT).returncode
+        rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
             print(f"[{ts()}] 案例 todo，直接打勾: {test_name}")

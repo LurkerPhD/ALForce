@@ -1200,6 +1200,7 @@ class FortranASTToHIRPass(Pass):
                 flags = TypeMappingFlags(
                     int_width=self._ctx.int_width,
                     real_width=self._ctx.real_width,
+                    compiler=self._ctx.fortran_compiler,
                 )
                 kind = node.get("kind", 0) or vi.get("kind", 0)
                 raw_length = node.get("length", 0)

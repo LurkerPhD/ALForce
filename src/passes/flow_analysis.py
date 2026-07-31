@@ -48,6 +48,9 @@ class FlowUnitInfo:
     do_loops: List[DoLoopFlowInfo] = field(default_factory=list)
     # ASSIGN target_label → set of possible label values
     assigned_targets: Dict[str, Set[int]] = field(default_factory=dict)
+    # label → 1-based code in order of first appearance in an ASSIGN stmt
+    # (matches the internal representation ifort -i8 stores in the variable)
+    assign_label_codes: Dict[int, int] = field(default_factory=dict)
     # Computed GOTO: index in body → (expr_str, label_list)
     computed_gotos: List[dict] = field(default_factory=list)
     # Alternate returns: index in body → (label_list)
@@ -222,6 +225,9 @@ class FlowAnalysisPass(Pass):
                     label_val = stmt.value.value
                     if isinstance(label_val, int):
                         info.assigned_targets.setdefault(var_name, set()).add(label_val)
+                        # Order of first appearance → 1-based code (ifort -i8 style)
+                        if label_val not in info.assign_label_codes:
+                            info.assign_label_codes[label_val] = len(info.assign_label_codes) + 1
             # Recurse into compound bodies
             for attr in ('body', 'then_body', 'else_body'):
                 nested = getattr(stmt, attr, None)

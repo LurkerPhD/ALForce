@@ -25,18 +25,18 @@ def type_to_string(t: CppType) -> str:
     both the emitter and the IR expression layer.  Never duplicate
     this logic elsewhere.
     """
+    # Lazy import: abi is imported by cpp_ir.emitter during package init,
+    # while type_mapping imports cpp_ir — a module-level import would cycle.
+    from src.type_mapping import fstring_type_name, arr_type_name
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
-        return f"f2c::fstring<{t.length}>"
+        return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)
-        prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
-        if t.is_assumed_size:
-            return f"{prefix}<{elem}, 0>"
-        if len(t.extents) == 1:
-            return f"{prefix}<{elem}>"
-        return f"{prefix}<{elem}, {len(t.extents)}>"
+        return arr_type_name(elem, len(t.extents), is_view=t.is_view,
+                             assumed_size=t.is_assumed_size,
+                             omit_rank=(len(t.extents) == 1 and not t.is_assumed_size))
     if isinstance(t, CppPointerType):
         if t.is_function:
             return t.signature

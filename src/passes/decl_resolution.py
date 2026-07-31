@@ -30,6 +30,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.abi.mangle import safe_ident
+from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
 
 
 class DeclResolutionPass(Pass):
@@ -171,7 +172,8 @@ class DeclResolutionPass(Pass):
         for vname, sym in gs.items():
             if (sym.is_array and sym.dimensions and sym.cpp_type is None
                     and sym.fortran_type):
-                flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+                flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                         compiler=ctx.fortran_compiler)
                 ft = FortranType.from_decl(sym.fortran_type, "", 0)
                 elem_type = fortran_to_cpp_type(ft, flags)
                 if not is_void_cpp_type(elem_type):
@@ -220,7 +222,7 @@ class DeclResolutionPass(Pass):
                 if isinstance(elem, CppArrayType):
                     elem = elem.element_type
                 if elem is None:
-                    elem = CppFundamentalType("f2c_integer", 4)
+                    elem = CppFundamentalType("f2c_integer", ctx.int_width)
                 extents = []
                 if sym.dimensions:
                     for d in sym.dimensions:
@@ -255,12 +257,12 @@ class DeclResolutionPass(Pass):
                     # Strip any array wrapper if present (keep element type)
                     if isinstance(sym.cpp_type, CppArrayType):
                         elem_str = type_to_string(sym.cpp_type.element_type)
-                    sym.cpp_type = CppNamedType(name=f"f2c::ptr_array<{elem_str}>")
+                    sym.cpp_type = CppNamedType(name=ptr_array_type_name(elem_str))
                     # ptr_array is self-contained — prevent re-wrapping by lowering
                     sym.is_array = False
                     sym.dimensions = []
                 else:
                     # Scalar pointer — use scalar_ptr<T>
-                    sym.cpp_type = CppNamedType(name=f"f2c::scalar_ptr<{elem_str}>")
+                    sym.cpp_type = CppNamedType(name=scalar_ptr_type_name(elem_str))
 
         return PassResult.success(input_data)

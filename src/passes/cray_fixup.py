@@ -240,7 +240,7 @@ class CrayPointerFixupPass(Pass):
 
         # Compute proper element type name for the reinterpret_cast target.
         # Unlike _get_pointee_type_name (which returns "char" for CppStringType
-        # for scalar deref), we need the full C++ type like "f2c::fstring<N>"
+        # for scalar deref), we need the full runtime fstring type name
         # so set_ptr's T* matches the array element type.
         pointee_type = getattr(sym, 'cpp_type', None)
         if isinstance(pointee_type, CppArrayType):

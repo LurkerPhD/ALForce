@@ -38,7 +38,8 @@ class ParamCollectPass(Pass):
         self._dc = DiagnosticCollector()
         result = []
         seen = set()
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler)
         self._param_values = {}
 
         for hu in ctx.hir_units:
@@ -100,7 +101,7 @@ class ParamCollectPass(Pass):
                             cpp_type = fortran_to_cpp_type(ft_obj, flags)
                         except (ValueError, TypeError, AttributeError) as e:
                             self._dc.note("N010", f"Type mapping failed for param {vname} ({ft}): {e}, defaulting to f2c_integer")
-                            cpp_type = CppFundamentalType("f2c_integer", 4)
+                            cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
 
                 init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
 

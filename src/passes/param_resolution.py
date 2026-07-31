@@ -160,7 +160,8 @@ class ParamTypeResolutionPass(Pass):
                             # share the same param name across multiple subroutines, where the
                             # flat global_symbols dict has its type overwritten by the last
                             # subroutine processed.
-                            flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+                            flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                                     compiler=ctx.fortran_compiler)
                             ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
                             resolved = fortran_to_cpp_type(ft, flags)
                         if not is_void_cpp_type(resolved):

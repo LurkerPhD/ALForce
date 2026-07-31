@@ -77,6 +77,7 @@ class SymbolCollectorPass(Pass):
             int_width=ctx.int_width,
             real_width=ctx.real_width,
             name_suffix=ctx.name_suffix,
+            compiler=ctx.fortran_compiler,
         )
 
         for hu in ctx.hir_units:
@@ -295,7 +296,8 @@ class SymbolCollectorPass(Pass):
                         from src.type_mapping import fortran_to_cpp_type
                         ft_obj = FortranType.from_decl(ft_sym, stmt.kind, stmt.length)
                         cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                    except Exception:
+                    except (ValueError, TypeError, AttributeError) as e:
+                        self._dc.note("N007", f"Type mapping failed for {vname}: {e}, using implicit rules")
                         cpp_type = None
                 if cpp_type is None:
                     imp_type = self._implicit_rules.get(vname[0], "REAL")

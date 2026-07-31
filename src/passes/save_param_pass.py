@@ -23,7 +23,7 @@ class SaveParamPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units"}
-    produces: Set[str] = set()
+    produces: Set[str] = {"global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         for hu in ctx.hir_units:

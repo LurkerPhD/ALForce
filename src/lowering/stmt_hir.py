@@ -148,20 +148,33 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if is_stmt_func:
         return _lower_hir_stmt_func(stmt, ctx)
 
-    # ASSIGN label TO var → _f2c_assign_var = label;
+    # ASSIGN label TO var → _f2c_assign_var = label;  (or var = label-code for ifort -i8)
     if stmt.is_assign_stmt:
+        if not isinstance(stmt.target, HirVariable):
+            return None
+        raw_name = stmt.target.name.lower()
+        if ctx.use_label_codes:
+            # ifort -i8 stores the 1-based label code directly in the variable,
+            # so reads of the variable (e.g. WRITE) reproduce ifort's value.
+            label_val = getattr(stmt.value, 'value', None)
+            code = ctx.assign_label_codes.get(label_val) if isinstance(label_val, int) else None
+            val = (CppLiteral(value=str(code)) if code is not None
+                   else lower_expr(stmt.value, ctx))
+            if val is None:
+                return None
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=raw_name),
+                op=" = ",
+                right=val))]
         val = lower_expr(stmt.value, ctx)
         if val is None:
             return None
-        if isinstance(stmt.target, HirVariable):
-            raw_name = stmt.target.name.lower()
-            assign_var = f"_f2c_assign_{raw_name}"
-            ctx.f2c_assign_vars.add(raw_name)
-            return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=CppVariableRef(name=assign_var),
-                op=" = ",
-                right=val))]
-        return None
+        assign_var = f"_f2c_assign_{raw_name}"
+        ctx.f2c_assign_vars.add(raw_name)
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=assign_var),
+            op=" = ",
+            right=val))]
 
     # ── CHARACTER*(*) return function call: void call with LHS buffer ──
     from src.hir.nodes import HirFunctionCall as _HirFuncCall
@@ -250,11 +263,15 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
                 param_types[pname] = sym.cpp_type
             else:
+                from src.ast_nodes import FortranType
+                from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
                 first = pname[0] if pname else 'i'
-                if first in 'ijklmn':
-                    param_types[pname] = CppFundamentalType("f2c_integer", ctx.int_width)
-                else:
-                    param_types[pname] = CppFundamentalType("f2c_real", ctx.real_width)
+                fort_type = ctx.implicit_rules.get(first, "REAL")
+                param_types[pname] = fortran_to_cpp_type(
+                    FortranType.from_decl(fort_type, kind=0, length=0),
+                    TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                     compiler=ctx.fortran_compiler),
+                )
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
@@ -895,6 +912,20 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── Assigned GOTO with label list: GOTO var, (L1, L2, ..., Ln) ──
     if stmt.is_assigned and stmt.computed_labels:
         label_var = (stmt.label_variable or "unknown").lower()
+        if ctx.use_label_codes:
+            # ifort -i8: variable holds a label code → switch on the variable,
+            # one case per label that was ever ASSIGNed (others are unreachable).
+            expr_obj = CppVariableRef(name=label_var)
+            cases = []
+            for lbl in stmt.computed_labels:
+                code = ctx.assign_label_codes.get(lbl)
+                if code is None:
+                    continue
+                cases.append(CppCase(
+                    value=str(code),
+                    body=[CppGoto(label=lbl), CppExprStmt(expr_obj=CppLiteral(value="break"))],
+                ))
+            return [CppSwitch(expr_obj=expr_obj, cases=cases)]
         assign_var = f"_f2c_assign_{label_var}"
         ctx.f2c_assign_vars.add(label_var)
         expr_obj = CppVariableRef(name=assign_var)
@@ -912,6 +943,21 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── Assigned GOTO without label list: GOTO var ──
     if stmt.is_assigned:
         label_var = (stmt.label_variable or "unknown").lower()
+        if ctx.use_label_codes:
+            expr_obj = CppVariableRef(name=label_var)
+            targets = ctx.assigned_targets.get(label_var, set())
+            cases = []
+            for lbl in sorted(targets):
+                code = ctx.assign_label_codes.get(lbl)
+                if code is None:
+                    continue
+                cases.append(CppCase(
+                    value=str(code),
+                    body=[CppGoto(label=lbl)],
+                ))
+            # Add default case with break to avoid empty-body C++ error
+            cases.append(CppCase(value="", body=[CppBreak()], is_default=True))
+            return [CppSwitch(expr_obj=expr_obj, cases=cases)]
         assign_var = f"_f2c_assign_{label_var}"
         ctx.f2c_assign_vars.add(label_var)
         expr_obj = CppVariableRef(name=assign_var)

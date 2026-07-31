@@ -26,8 +26,8 @@ def _is_fixed_format(filepath: str) -> bool:
         # positives.  Extract the leading alphabetic stem from the
         # first token so that e.g. ``complex(kind=8),`` is recognised
         # as the keyword COMPLEX rather than as a comment marker.
-        _C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
-                       'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
+        _FORT_C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
+                            'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
@@ -38,7 +38,7 @@ def _is_fixed_format(filepath: str) -> bool:
                         # ``COMPLEX(KIND=8),`` is reduced to ``COMPLEX``.
                         stem = re.match(r'[A-Z_]+', word)
                         keyword = stem.group(0) if stem else word
-                        if keyword not in _C_KEYWORDS:
+                        if keyword not in _FORT_C_KEYWORDS:
                             return True
         except OSError:
             pass

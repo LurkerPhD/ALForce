@@ -72,10 +72,11 @@ class SymbolTable:
 
     def _load_intrinsics(self):
         """Pre-populate all Fortran intrinsics."""
-        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import runtime_name as _rn
         for name in INTRINSIC_NAMES:
             low = name.lower()
-            c_name = FORTRAN_INTRINSIC_TO_C.get(name, f"f2c::{low}")
+            c_name = _rn(name)
             ret = "INTEGER"
             if "real" in c_name or "float" in c_name or c_name in (
                 "std::sin", "std::cos", "std::tan", "std::sqrt",

@@ -18,7 +18,7 @@ from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
 )
-from src.type_mapping import TypeMappingFlags
+from src.type_mapping import TypeMappingFlags, double_precision_size
 
 
 class CommonLoweringPass(Pass):
@@ -36,7 +36,8 @@ class CommonLoweringPass(Pass):
     produces: Set[str] = {"common_blocks_ir"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler)
         layouts = ctx.common_layouts or {}
         implicit_types = ctx.implicit_types or {}
         global_symbols = ctx.global_symbols
@@ -144,7 +145,7 @@ class CommonLoweringPass(Pass):
                 if ct.name in ('f2c_real',):
                     return flags.real_width
                 if ct.name in ('f2c_double',):
-                    return 8
+                    return double_precision_size(flags)
                 if ct.name in ('f2c_i8',):
                     return 8
         return flags.int_width
@@ -229,9 +230,13 @@ class CommonLoweringPass(Pass):
         if fort_type in ("REAL",):
             return CppFundamentalType("f2c_real", flags.real_width)
         if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-            return CppFundamentalType("f2c_double", 8)
+            return CppFundamentalType("f2c_double", double_precision_size(flags))
         if fort_type in ("COMPLEX",):
-            return CppFundamentalType("f2c_complex", flags.real_width * 2)
+            # Bare COMPLEX follows the real width: promoted to COMPLEX*16
+            # (f2c_dcomplex) under -r8, COMPLEX*8 (f2c_complex) otherwise.
+            if flags.real_width >= 8:
+                return CppFundamentalType("f2c_dcomplex", 16)
+            return CppFundamentalType("f2c_complex", 8)
         if fort_type in ("LOGICAL",):
             return CppFundamentalType("f2c_logical", flags.int_width)
         if fort_type.startswith("CHARACTER"):

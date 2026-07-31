@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Dict
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.type_mapping import TypeMappingFlags
+from src.type_mapping import TypeMappingFlags, double_precision_size
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirSymbol, HirDim
 
 
@@ -28,7 +28,8 @@ class CommonLayoutPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         layouts: Dict[str, dict] = {}
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler)
         symbols = ctx.global_symbols
 
         for hu in ctx.hir_units:
@@ -163,7 +164,7 @@ class CommonLayoutPass(Pass):
                     vtype = 'DOUBLE PRECISION'
                 elif cn in ('f2c_logical', 'bool'):
                     vtype = 'LOGICAL'
-                elif cn.startswith('f2c_complex'):
+                elif cn.startswith('f2c_complex') or cn in ('f2c_dcomplex', 'f2c_c32'):
                     vtype = 'COMPLEX'
                 elif cn.startswith('char'):
                     vtype = 'CHARACTER'
@@ -217,7 +218,7 @@ class CommonLayoutPass(Pass):
         if ftype in ("REAL",):
             return flags.real_width
         if ftype in ("DOUBLE PRECISION", "DOUBLE"):
-            return 8
+            return double_precision_size(flags)
         if ftype in ("COMPLEX",):
             return flags.real_width * 2
         if ftype in ("LOGICAL",):

@@ -23,6 +23,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT
 from src.abi.mangle import safe_ident as _safe_ident
 from src.intrinsics import runtime_name as _rn
+from src.type_mapping import hollerith_type_name
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -56,12 +57,14 @@ class LowerContext:
     # ── ABI / type system ──
     int_width: int = 4
     real_width: int = 4
+    fortran_compiler: str = "gfortran"
 
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
+    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first-letter → Fortran type (per unit)
 
     # ── Per-unit character variables ──
     unit_char_vars: Set[str] = field(default_factory=set)  # CHARACTER var names in current unit
@@ -72,6 +75,13 @@ class LowerContext:
     # ── ASSIGN statement tracking ──
     f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
     assigned_targets: Dict[str, Set[int]] = field(default_factory=dict)  # var_name → {label_N, ...}
+    assign_label_codes: Dict[int, int] = field(default_factory=dict)  # label → 1-based code (ifort -i8 style)
+
+    @property
+    def use_label_codes(self) -> bool:
+        """ifort -i8 stores a 1-based label code in the assigned variable
+        instead of keeping a separate tracking variable (gfortran / ifort -i4)."""
+        return self.fortran_compiler == "ifort" and self.int_width == 8
 
     # ── Derived type info for struct constructors ──
     struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
@@ -234,7 +244,7 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
             chars = m.group(2)[:count]
             chars = chars.replace("\\", "\\\\").replace('"', '\\"')
             return CppFunctionCall(
-                name=f"f2c::hollerith<{template_type}>",
+                name=hollerith_type_name(template_type),
                 args=[CppStringLiteral(value=f'"{chars}"')])
         # Fallback: treat as raw value
         return CppLiteral(value=str(value))

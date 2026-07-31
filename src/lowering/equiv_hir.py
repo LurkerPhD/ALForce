@@ -20,6 +20,7 @@ from src.cpp_ir.expressions import (
 )
 from src.abi.mangle import safe_ident
 from src.passes.infrastructure import is_void_cpp_type
+from src.type_mapping import fstring_type_name, ARR_VIEW_TEMPLATE
 
 
 def _elem_byte_size(t: Optional[CppType]) -> int:
@@ -43,9 +44,9 @@ def _cpp_type_name(t: CppType) -> str:
     if hasattr(t, 'name') and t.name:
         return t.name
     if isinstance(t, CppStringType):
-        return f"f2c::fstring<{t.length}>"
+        return fstring_type_name(t.length)
     if isinstance(t, CppArrayType) and isinstance(t.element_type, CppStringType):
-        return f"f2c::fstring<{t.element_type.length}>"
+        return fstring_type_name(t.element_type.length)
     if isinstance(t, CppArrayType) and hasattr(t.element_type, 'name'):
         return t.element_type.name
     if isinstance(t, CppArrayType):
@@ -708,7 +709,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         _chain_low = min(_chain_low, _byte_off)
                         _chain_high = max(_chain_high, _byte_off + _cmn_elem_size)
                     _chain_cpp_name = _cpp_type_name(
-                        _cmn_type if _cmn_type else declared.get(_cgp, CppFundamentalType("f2c_integer", 4)))
+                        _cmn_type if _cmn_type else declared.get(_cgp, CppFundamentalType("f2c_integer", int_width)))
                     if _chain_elem_size is None:
                         _chain_elem_size = _cmn_elem_size
                     elif _chain_elem_size != _cmn_elem_size:
@@ -807,7 +808,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         name=safe_ident(_root),
                         type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
-                            template_name="f2c::arr_view",
+                            template_name=ARR_VIEW_TEMPLATE,
                             template_args=[_buf_cpp_name, str(_rrank)],
                             ctor_args=[
                                 CppReinterpretCast(
@@ -826,7 +827,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         name=safe_ident(_root),
                         type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
-                            template_name="f2c::arr_view",
+                            template_name=ARR_VIEW_TEMPLATE,
                             template_args=[_prim_elem_name, str(_rrank)],
                             ctor_args=[
                                 CppReinterpretCast(
@@ -944,7 +945,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
-                                    template_name="f2c::arr_view",
+                                    template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[_ptype_name, str(_rank)],
                                     ctor_args=[
                                         _alias_ptr,
@@ -1042,7 +1043,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             alias_stmts.append(CppVarDecl(
                                 name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
-                                    template_name="f2c::arr_view",
+                                    template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[_ptype_name, str(_rank)],
                                     ctor_args=[
                                         _alias_ptr,
@@ -1212,7 +1213,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                             name=safe_primary_name,
                                             type=CppFundamentalType("auto", 0),
                                             init_expr=CppTemplateInstantiation(
-                                                template_name="f2c::arr_view",
+                                                template_name=ARR_VIEW_TEMPLATE,
                                                 template_args=[_prim_tname, str(_prim_rank)],
                                                 ctor_args=[
                                                     _prim_addr,
@@ -1242,7 +1243,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     name=safe_mlow,
                     type=CppFundamentalType("auto", 0),
                     init_expr=CppTemplateInstantiation(
-                        template_name="f2c::arr_view",
+                        template_name=ARR_VIEW_TEMPLATE,
                         template_args=[cpp_name, str(len(alias_dim_strs))],
                         ctor_args=[
                             _alias_ptr,
@@ -1290,7 +1291,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if prim_sym2 and prim_sym2.cpp_type:
                     pt = prim_sym2.cpp_type
                     if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'length'):
-                        stride_name = f"f2c::fstring<{pt.element_type.length}>"
+                        stride_name = fstring_type_name(pt.element_type.length)
                     elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
                         stride_name = pt.element_type.name
                 try:
@@ -1303,7 +1304,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     alias_stmts.append(CppVarDecl(
                         name=safe_mlow, type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
-                            template_name="f2c::arr_view",
+                            template_name=ARR_VIEW_TEMPLATE,
                             template_args=[cpp_name, str(rank)],
                             ctor_args=[
                                 CppReinterpretCast(
@@ -1331,7 +1332,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_stmts.append(CppVarDecl(
                             name=safe_mlow, type=CppFundamentalType("auto", 0),
                             init_expr=CppTemplateInstantiation(
-                                template_name="f2c::arr_view",
+                                template_name=ARR_VIEW_TEMPLATE,
                                 template_args=[cpp_name, str(rank)],
                                 ctor_args=[
                                     CppReinterpretCast(
@@ -1386,7 +1387,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 name=safe_mlow,
                                 type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
-                                    template_name="f2c::arr_view",
+                                    template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[cpp_name, str(rank)],
                                     ctor_args=[
                                         CppReinterpretCast(
@@ -1407,7 +1408,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 name=safe_mlow,
                                 type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
-                                    template_name="f2c::arr_view",
+                                    template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[cpp_name, str(rank)],
                                     ctor_args=[
                                         CppReinterpretCast(

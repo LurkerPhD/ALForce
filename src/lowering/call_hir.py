@@ -287,8 +287,7 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
     if strategy == "flush_special":
         if name not in ctx.all_unit_names:
             u = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="6")
-            return [CppExprStmt(expr_obj=CppFunctionCall(
-                name="fflush", args=[CppFunctionCall(name="f2c::units().get_fp", args=[u])]))]
+            return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("FLUSH"), args=[u]))]
         return None
 
     if strategy == "passthrough_zero":

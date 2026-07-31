@@ -7,7 +7,7 @@ block expansion used in every generated function body.
 """
 
 from typing import Set
-from src.abi.mangle import CXX_KEYWORDS
+from src.abi.mangle import DEFAULT_TARGET
 
 
 def param_void_ptr_name(p, used_names: set = None) -> str:
@@ -34,7 +34,7 @@ def _safe_param_name(p) -> str:
     """Return the C++-safe name for a parameter, using cpp_name if available."""
     if p.cpp_name:
         return p.cpp_name
-    return p.name if p.name not in CXX_KEYWORDS else p.name + "_"
+    return DEFAULT_TARGET.safe_ident(p.name)
 
 
 def expand_void_params(params) -> tuple:
@@ -45,6 +45,7 @@ def expand_void_params(params) -> tuple:
       - decl_lines: parameter declarations (e.g. "void* _p_a")
     """
     # Lazy import to avoid circular dependency: caller loads cpp_ir → emitter → calling
+    from src.type_mapping import arr_type_name
     from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
     from src.abi.types import type_to_string as _emit_type_str
 
@@ -117,13 +118,13 @@ def expand_void_params(params) -> tuple:
             if has_non_std_lb and len(lbs) == n:
                 lb_exprs = ", ".join(lbs)
                 deref_lines.append(
-                    f"f2c::arr<{elem_type}, {n}> "
+                    f"{arr_type_name(elem_type, n)} "
                     f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
                     f"std::array<int, {n}>{{{dim_args}}}, "
                     f"std::array<int, {n}>{{{lb_exprs}}});")
             else:
                 deref_lines.append(
-                    f"f2c::arr<{elem_type}, {n}> "
+                    f"{arr_type_name(elem_type, n)} "
                     f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
                     f"std::array<int, {n}>{{{dim_args}}});")
             continue
@@ -135,13 +136,13 @@ def expand_void_params(params) -> tuple:
         if has_non_std_lb and len(lbs) == n:
             lb_exprs = ", ".join(lbs)
             deref_lines.append(
-                f"f2c::arr<{elem_type}, {n}> "
+                f"{arr_type_name(elem_type, n)} "
                 f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
                 f"std::array<int, {n}>{{{dim_exprs}}}, "
                 f"std::array<int, {n}>{{{lb_exprs}}});")
         else:
             deref_lines.append(
-                f"f2c::arr<{elem_type}, {n}> "
+                f"{arr_type_name(elem_type, n)} "
                 f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
                 f"std::array<int, {n}>{{{dim_exprs}}});")
 

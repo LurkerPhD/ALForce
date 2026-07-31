@@ -61,6 +61,7 @@ class ImplicitResolverPass(Pass):
             int_width=ctx.int_width,
             real_width=ctx.real_width,
             name_suffix=ctx.name_suffix,
+            compiler=ctx.fortran_compiler,
         )
 
         # Cray pointer variables always hold addresses → INTEGER (f2c_i8),
@@ -110,19 +111,19 @@ class ImplicitResolverPass(Pass):
             first = hu.name[0].lower()
             ft = rules.get(first, "REAL")
             if ft == "INTEGER":
-                hu.return_type = CppFundamentalType("f2c_integer", 4)
+                hu.return_type = CppFundamentalType("f2c_integer", flags.int_width)
             elif ft == "REAL":
-                hu.return_type = CppFundamentalType("f2c_real", 4)
+                hu.return_type = CppFundamentalType("f2c_real", flags.real_width)
             elif ft == "COMPLEX":
                 hu.return_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
             elif ft in ("DOUBLE PRECISION", "DOUBLE"):
                 hu.return_type = CppFundamentalType("f2c_double", 8)
             elif ft == "LOGICAL":
-                hu.return_type = CppFundamentalType("f2c_logical", 4)
+                hu.return_type = CppFundamentalType("f2c_logical", flags.int_width)
             elif ft.startswith("CHARACTER"):
                 hu.return_type = CppStringType(length=1)
             else:
-                hu.return_type = CppFundamentalType("f2c_real", 4)
+                hu.return_type = CppFundamentalType("f2c_real", flags.real_width)
 
         return PassResult.success(input_data, diagnostics=self._dc)
 

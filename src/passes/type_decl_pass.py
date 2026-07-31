@@ -13,7 +13,7 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructMember
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, ptr_array_type_name
 from src.ast_nodes import FortranType
 from src.abi.types import type_to_string
 from src.hir.nodes import (
@@ -33,7 +33,8 @@ class TypeDeclPass(Pass):
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width)
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler)
         type_decls: Dict[tuple, Dict[str, CppType]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
@@ -173,7 +174,7 @@ class TypeDeclPass(Pass):
 
                 if m.is_pointer and extents:
                     elem_name = type_to_string(cpp_elem)
-                    ptr_type = CppNamedType(name=f"f2c::ptr_array<{elem_name}>")
+                    ptr_type = CppNamedType(name=ptr_array_type_name(elem_name))
                     members.append(CppStructMember(
                         name=m.name, type=ptr_type, array_extents=[], init=None,
                     ))

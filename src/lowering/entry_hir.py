@@ -529,7 +529,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
-        unit_common_block_names=entry_common_block_names)
+        unit_common_block_names=entry_common_block_names,
+        default_int_width=ctx.int_width)
     entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──
@@ -543,14 +544,16 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             if hasattr(s, 'label_variable') and s.label_variable:
                 f2c_assign_vars_entry.add(s.label_variable.lower())
     if f2c_assign_vars_entry:
-        for var_name in sorted(f2c_assign_vars_entry):
-            safe = f"_f2c_assign_{var_name}"
-            if not any(isinstance(s, CppVarDecl) and s.name == safe for s in entry_body):
-                entry_body.insert(0, CppVarDecl(
-                    name=safe,
-                    type=CppFundamentalType("f2c_integer", ctx.int_width),
-                    init="{0}",
-                ))
+        # ifort -i8 stores the label code directly in the variable (no tracking var).
+        if not (ctx.fortran_compiler == "ifort" and ctx.int_width == 8):
+            for var_name in sorted(f2c_assign_vars_entry):
+                safe = f"_f2c_assign_{var_name}"
+                if not any(isinstance(s, CppVarDecl) and s.name == safe for s in entry_body):
+                    entry_body.insert(0, CppVarDecl(
+                        name=safe,
+                        type=CppFundamentalType("f2c_integer", ctx.int_width),
+                        init="{0}",
+                    ))
 
     # ── Trailing return ──
     if is_func:

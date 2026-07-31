@@ -22,6 +22,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
     CppNamedType)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
+from src.type_mapping import common_ref_type_name
 
 
 class CommonDataInitPass(Pass):
@@ -55,7 +56,8 @@ class CommonDataInitPass(Pass):
                 for func in block.functions:
                     if func.is_program:
                         self._inject_common_data(func, common_data,
-                                                 common_blocks_ir, fc)
+                                                 common_blocks_ir, fc,
+                                                 int_width=ctx.int_width)
                         break
 
         return PassResult.success(input_data)
@@ -63,18 +65,18 @@ class CommonDataInitPass(Pass):
     def _inject_common_data(self, func: CppFunction,
                             common_data: dict,
                             common_blocks_ir: list,
-                            fortran_compiler: str = "gfortran"):
+                            fortran_compiler: str = "gfortran",
+                            int_width: int = 4):
         """Inject COMMON DATA declarations and init into main body.
 
         When multiple subprograms declare DATA for the same COMMON variable,
         the effective value is compiler-dependent:
-          gfortran → first DATA wins (idx 0)
-          ifort    → last  DATA wins (idx -1, default fallback)
+          gfortran → first DATA wins when every statement initializes only
+                     COMMON variables (BLOCK DATA style); otherwise the last
+                     DATA statement wins
+          ifort    → last  DATA wins
         """
         body = func.body
-
-        # Select compiler-appropriate value for each COMMON variable
-        pick_idx = 0 if fortran_compiler == "gfortran" else -1
 
         # Build DATA init prelude
         prelude: List[CppStatement] = []
@@ -82,7 +84,13 @@ class CommonDataInitPass(Pass):
         for vname, val_list in common_data.items():
             if not val_list:
                 continue
-            val_str = val_list[pick_idx] if pick_idx < len(val_list) else val_list[-1]
+            # Each entry is a (value, mixed) tuple; "mixed" marks DATA
+            # statements that also initialized local (non-COMMON) variables.
+            if fortran_compiler == "gfortran":
+                pick_idx = 0 if all(not m for _, m in val_list) else -1
+            else:
+                pick_idx = -1
+            val_str = val_list[pick_idx][0] if pick_idx < len(val_list) else val_list[-1][0]
             prelude.append(CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppVariableRef(name=vname),
                 op=" = ",
@@ -115,7 +123,7 @@ class CommonDataInitPass(Pass):
                 if mn not in common_data_names or mn in existing_names:
                     continue
                 if m.is_array and m.array_extents:
-                    elem = m.type or CppFundamentalType("f2c_integer", 4)
+                    elem = m.type or CppFundamentalType("f2c_integer", int_width)
                     data_common_body.append(CppVarDecl(
                         name=mn,
                         type=CppArrayType(element_type=elem,
@@ -124,7 +132,7 @@ class CommonDataInitPass(Pass):
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                     data_common_body.append(CppVarDecl(
                         name=mn,
-                        type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                        type=CppNamedType(name=common_ref_type_name(mt_name)),
                         init="{}"))
 
             # Emit F2C_COMMON binding (iterate cb.members list, NOT cb_names set,

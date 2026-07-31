@@ -29,6 +29,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
+from src.type_mapping import arr_type_name
 
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
@@ -104,7 +105,7 @@ class LowerToCppIRPass(Pass):
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names", "param_assumed_size",
     }
-    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init"}
+    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()
@@ -148,6 +149,12 @@ class LowerToCppIRPass(Pass):
             if _parent_unit_fmt:
                 fmt_labels = (ctx_pass.format_labels or {}).get(_parent_unit_fmt, {})
 
+        unit_key = (cur_file_id, cur_unit) if (cur_file_id and cur_unit) else None
+        unit_imp_rules = {}
+        if unit_key:
+            from src.passes.implicit_resolver import _DEFAULT_IMPLICIT as _default_imp
+            unit_imp_rules = (ctx_pass.unit_implicit_rules or {}).get(unit_key, _default_imp)
+
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
@@ -157,6 +164,7 @@ class LowerToCppIRPass(Pass):
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
             unit_char_vars=unit_char_vars,
+            implicit_rules=dict(unit_imp_rules),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
@@ -167,9 +175,11 @@ class LowerToCppIRPass(Pass):
             call_arg_counts=ctx_pass.call_arg_counts,
             int_width=ctx_pass.int_width,
             real_width=ctx_pass.real_width,
+            fortran_compiler=ctx_pass.fortran_compiler,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
+            assign_label_codes=getattr(unit_flow, 'assign_label_codes', {}) or {},
             struct_types=_build_struct_type_map(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
@@ -1255,7 +1265,7 @@ class LowerToCppIRPass(Pass):
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_declared_names, param_names,
             unit_common_block_names, unit_var_extents, unit_common_var_types,
-            exclude_vars=_exclude_vars)
+            exclude_vars=_exclude_vars, default_int_width=ctx.int_width)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1282,7 +1292,9 @@ class LowerToCppIRPass(Pass):
         body = dedup_cpp_var_decls(body)
 
         # ── ASSIGN tracking variable declarations ──
-        if f2c_assign_vars:
+        # ifort -i8 stores the label code directly in the variable (no tracking var).
+        use_label_codes = ctx.fortran_compiler == "ifort" and ctx.int_width == 8
+        if f2c_assign_vars and not use_label_codes:
             for var_name in sorted(f2c_assign_vars):
                 body = insert_assign_tracking_var(body, var_name)
 
@@ -1320,7 +1332,7 @@ class LowerToCppIRPass(Pass):
                         _extents = _s.type.extents
                         _dim_str = ', '.join(str(e) for e in _extents)
                         _res_view_init = (
-                            f"f2c::arr<{_elem_type}>(static_cast<{_elem_type}*>(_p_result), "
+                            f"{arr_type_name(_elem_type, _rank)}(static_cast<{_elem_type}*>(_p_result), "
                             f"std::array<int, {_rank}>{{{_dim_str}}})"
                         )
                         _new_body.append(CppVarDecl(
@@ -1393,7 +1405,7 @@ class LowerToCppIRPass(Pass):
 
         ret_type = hu.return_type if is_func and hu.return_type and not is_void_cpp_type(hu.return_type) else CppFundamentalType("void", 0)
         if has_alt_return:
-            ret_type = CppFundamentalType("f2c_integer", 4)
+            ret_type = CppFundamentalType("f2c_integer", ctx.int_width)
         if is_assumed_char_ret or is_array_ret:
             ret_type = CppFundamentalType("void", 0)
 
@@ -1587,14 +1599,22 @@ class LowerToCppIRPass(Pass):
 
         # ── DATA → COMMON collection (Pass concern) ──
         if isinstance(stmt, HirDataStmt):
+            gs = ctx.global_symbols
+            # Classify each pair of the DATA statement.  A statement is
+            # "mixed" when it initializes both a COMMON variable and at least
+            # one local (non-COMMON) variable; gfortran's effective COMMON
+            # value differs for such statements (see CommonDataInitPass).
+            pair_info = []
             for pair in stmt.pairs:
                 target_low = pair.target.lower()
                 target_base = target_low.split('(')[0] if '(' in target_low else target_low
-                gs = ctx.global_symbols
                 tsym = gs.get(target_base)
                 is_common = tsym is not None and getattr(tsym, 'is_common', False)
+                pair_info.append((pair, target_base, tsym, is_common))
+            stmt_mixed = any(not is_common for _, _, _, is_common in pair_info)
+            for pair, target_base, tsym, is_common in pair_info:
                 if is_common and hu.kind not in (HirUnitKind.PROGRAM, HirUnitKind.BLOCK_DATA):
-                    self._collect_common_data(ctx, pair, target_base)
+                    self._collect_common_data(ctx, pair, target_base, mixed=stmt_mixed)
                 elif (not is_common and hu.kind not in
                       (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
                       and pair.target == target_base and pair.value
@@ -1649,12 +1669,16 @@ class LowerToCppIRPass(Pass):
         from src.hir.nodes import HirVariable
         return isinstance(expr, HirVariable)
 
-    def _collect_common_data(self, ctx: PassContext, pair, target_base: str):
+    def _collect_common_data(self, ctx: PassContext, pair, target_base: str,
+                             mixed: bool = False):
         """Collect COMMON DATA init for emission in main().
 
-        Stores ALL values per COMMON variable in order (1st DATA = idx 0).
-        CommonDataInitPass selects the compiler-appropriate entry:
-          gfortran → idx 0 (first DATA wins)
+        Stores ALL values per COMMON variable in order (1st DATA = idx 0),
+        each tagged with whether its DATA statement also initialized local
+        (non-COMMON) variables ("mixed").  CommonDataInitPass selects the
+        compiler-appropriate entry:
+          gfortran → idx 0 when all entries are pure (COMMON-only, block-data
+                     style); otherwise idx -1 (last DATA wins)
           ifort    → idx -1 (last DATA wins, default)
         """
         from collections import defaultdict
@@ -1671,11 +1695,11 @@ class LowerToCppIRPass(Pass):
                 if vs:
                     val_strs.append(vs)
             if val_strs:
-                common_data[target_base].append("{" + ", ".join(val_strs) + "}")
+                common_data[target_base].append(("{" + ", ".join(val_strs) + "}", mixed))
         else:
             val_str = expr_to_str(pair.value, self._build_lower_ctx())
             if val_str:
-                common_data[target_base].append(val_str)
+                common_data[target_base].append((val_str, mixed))
 
 
     def _build_implicit_decls(self, unit_implicit, hir_body, body, ctx):
@@ -1687,11 +1711,13 @@ class LowerToCppIRPass(Pass):
                                unit_common_block_names=None,
                                unit_var_extents=None,
                                unit_var_types=None,
-                               exclude_vars=None):
+                               exclude_vars=None,
+                               default_int_width=4):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
                                       unit_common_block_names, unit_var_extents,
-                                      unit_var_types, exclude_vars)
+                                      unit_var_types, exclude_vars,
+                                      default_int_width=default_int_width)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

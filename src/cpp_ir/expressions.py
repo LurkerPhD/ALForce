@@ -92,14 +92,37 @@ class CppF2CArg(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         inner_str = self.inner.render(emit_type)
-        # Wrap bare integer literals in f2c_integer() to ensure the ABI
-        # temporary has the correct width (prevents int → f2c_integer
-        # size mismatch when F2C_INTEGER_IS_I8).
-        if self._is_integer_literal(inner_str):
+        # Widen pure integer-literal expressions to f2c_integer() so the ABI
+        # temporary has the correct width (prevents int → f2c_integer size
+        # mismatch when F2C_INTEGER_IS_I8).  Integer literals are the only
+        # C++ built-in-int operands in generated code — any variable or
+        # function operand is already f2c_*-typed and propagates the width.
+        if self._is_integer_literal_expr(self.inner):
             return f"f2c_arg(f2c_integer({inner_str}))"
         if self._is_float_literal(inner_str):
             return f"f2c_arg(f2c_real({inner_str}))"
         return f"f2c_arg({inner_str})"
+
+    @classmethod
+    def _is_integer_literal_expr(cls, e) -> bool:
+        """True if e is a CppIR expression built solely from integer literals.
+
+        Covers bare literals (5, -5) and arithmetic over them (2 * 5 - 4).
+        Once any non-literal operand is involved, the expression's C++ type
+        already carries the f2c_* width, so no cast is needed.
+        """
+        if e is None:
+            return False
+        if isinstance(e, CppLiteral):
+            return cls._is_integer_literal(e.value) and (not e.lit_type or e.lit_type == "INTEGER")
+        if isinstance(e, CppUnaryOp):
+            return e.op == "-" and cls._is_integer_literal_expr(e.operand)
+        if isinstance(e, CppBinaryOp):
+            return e.op in (" + ", " - ", " * ", " / ") and \
+                cls._is_integer_literal_expr(e.left) and cls._is_integer_literal_expr(e.right)
+        if isinstance(e, CppParenExpr):
+            return cls._is_integer_literal_expr(e.inner)
+        return False
 
     @staticmethod
     def _is_integer_literal(s: str) -> bool:
@@ -563,7 +586,7 @@ class CppFunctionPtrCall(CppExpression):
 @dataclass
 class CppTemplateInstantiation(CppExpression):
     """template_name<T, N>(args) — C++ template instantiation expression."""
-    template_name: str = ""     # e.g. "f2c::arr" or "std::array"
+    template_name: str = ""     # e.g. the runtime arr template or std::array
     template_args: List[str] = field(default_factory=list)  # e.g. ["f2c_integer", "1"]
     ctor_args: List[CppExpression] = field(default_factory=list)
 

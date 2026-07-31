@@ -19,6 +19,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
+from src.type_mapping import fstring_type_name
 
 
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
@@ -90,7 +91,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                     name=temp_name,
                     type=CppFundamentalType("auto", 0),
                     init_expr=CppFunctionCall(
-                        name=f"f2c::fstring<{char_len}>",
+                        name=fstring_type_name(char_len),
                         args=[arg_expr])))
                 wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
                 second_arg = CppLiteral(value=str(char_len)) if callee_is_assumed_char else None

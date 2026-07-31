@@ -265,6 +265,14 @@ inline f2c_logical operator!=(f2c_complex a, double s) { return f2c_logical(a.r 
 #endif
 inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+// gfortran -fdefault-real-8 promotes f2c_double to long double, so a plain
+// double literal needs double→long double (promotion) while f2c_dcomplex→double
+// (via operator f2c_r8) is equally valid — making operator==(f2c_dcomplex, double)
+// ambiguous without this overload.
+inline f2c_logical operator==(f2c_dcomplex a, double s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, double s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+#endif
 inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
@@ -635,7 +643,11 @@ inline void* f2c_arg(T&& val) {
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
 // Leading space matches Fortran list-directed spacing conventions.
 #ifndef F2C_FMT_INTEGER
-  #define F2C_FMT_INTEGER " %12d"       // 12-char right-aligned (gfortran I12)
+  #ifdef F2C_INTEGER_IS_I8
+    #define F2C_FMT_INTEGER " %20ld"    // 20-char right-aligned (gfortran I20, INTEGER*8)
+  #else
+    #define F2C_FMT_INTEGER " %12d"     // 12-char right-aligned (gfortran I12)
+  #endif
 #endif
 #ifndef F2C_FMT_REAL
   #define F2C_FMT_REAL    " %#.9g"      // list-directed: high precision

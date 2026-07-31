@@ -21,7 +21,8 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                           unit_common_block_names: Optional[Set[str]] = None,
                           unit_var_extents: Optional[Dict[str, List[str]]] = None,
                           unit_var_types: Optional[Dict[str, CppType]] = None,
-                          exclude_vars: Optional[Set[str]] = None) -> tuple:
+                          exclude_vars: Optional[Set[str]] = None,
+                          default_int_width: int = 4) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     When ``unit_common_block_names`` is provided, only COMMON blocks whose
@@ -103,7 +104,7 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 if isinstance(m.type, CppStringType):
                     elem = m.type
                 else:
-                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", 4)
+                    elem = m.type if (hasattr(m.type, 'name') and m.type.name) else CppFundamentalType("f2c_integer", default_int_width)
                 per_unit = (unit_var_types or {}).get(mname)
                 if per_unit is not None:
                     elem = per_unit
@@ -113,15 +114,16 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                         lower_bounds=list(getattr(m, 'lower_bounds', [])))))
             else:
                 from src.cpp_ir.cpp_types import CppStringType as _CppStringType
+                from src.type_mapping import fstring_type_name, common_ref_type_name
                 if isinstance(m.type, _CppStringType):
-                    mt_name = f"f2c::fstring<{m.type.length}>"
+                    mt_name = fstring_type_name(m.type.length)
                 else:
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                 per_unit = (unit_var_types or {}).get(mname)
                 if per_unit is not None:
                     mt_name = per_unit.name
                 var_decls.append(CppVarDecl(
-                    name=safe_mname, type=CppNamedType(name=f"f2c::common_ref<{mt_name}>"),
+                    name=safe_mname, type=CppNamedType(name=common_ref_type_name(mt_name)),
                     init="{}"))
             cb_bindings.append(safe_mname)
             safe_names.add(safe_mname)

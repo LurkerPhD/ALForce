@@ -1,0 +1,6 @@
+      PROGRAM MAIN
+      GO TO 50
+      WRITE (*,10)
+   10 FORMAT (9H' ENTRIES)
+   50 WRITE (*,*) 'AFTER-FORMAT-OK'
+      END

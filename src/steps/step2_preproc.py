@@ -11,6 +11,9 @@ from typing import List, Optional, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, text_sha256
 
 
+_FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
+
+
 def _is_fixed_format(filepath: str) -> bool:
     """Determine if a Fortran file uses fixed format based on extension and content."""
     import os
@@ -260,7 +263,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     # gfortran and ifort both truncate fixed-form lines at column 72
     # (the F77 punch-card limit).  Tabs are expanded per the compiler's
     # column rules BEFORE truncation so the effective column is used.
-    _TRUNCATE_AT = 72
+    _TRUNCATE_AT = _FIXED_FORM_COL_WIDTH
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
@@ -307,7 +310,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
 
         # In a character context, columns 73+ belong to the sequence-number
         # field and are ignored, so blank-line detection must look at cols 7-72.
-        check_line = line[:72] if prev_in_string else line
+        check_line = line[:_FIXED_FORM_COL_WIDTH] if prev_in_string else line
         if check_line.rstrip(' ') == '':
             continue
 
@@ -325,13 +328,13 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # Character context: the continued literal only spans cols 7-72 of
         # each physical line.  Cols 73+ are ignored (sequence-number field),
         # so truncate before joining.
-        if prev_in_string and len(line) > 72:
-            line = line[:72]
+        if prev_in_string and len(line) > _FIXED_FORM_COL_WIDTH:
+            line = line[:_FIXED_FORM_COL_WIDTH]
             cur_overflow = 0  # already excluded from the content
         else:
             # Cols 73+ of a non-truncated line stay in the joined text and
             # must be trimmed when the next line joins in a character context.
-            cur_overflow = max(0, orig_len - 72)
+            cur_overflow = max(0, orig_len - _FIXED_FORM_COL_WIDTH)
 
         # Fixed-format: each physical line contributes columns 7-72
         # (66 chars). Lines shorter than 72 cols are padded with spaces
@@ -339,9 +342,9 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # across continuation lines (e.g., DIMENSION + NUMS → DIMENSION NUMS).
         # Padding is always to 72 regardless of truncation limit, because
         # it's about continuation-line token alignment, not truncation.
-        if len(line) < 72:
-            line = line + ' ' * (72 - len(line))
-        cur_pad = max(0, 72 - orig_len)
+        if len(line) < _FIXED_FORM_COL_WIDTH:
+            line = line + ' ' * (_FIXED_FORM_COL_WIDTH - len(line))
+        cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len)
 
         cont_char = line[5]
         if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:

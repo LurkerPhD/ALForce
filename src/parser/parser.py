@@ -122,38 +122,40 @@ class FortranParser(_ExprMixin):
                 return None
             elif name == "SELECTED_INT_KIND":
                 if args:
-                    a0 = args[0]
-                    P = None
-                    if isinstance(a0, Literal):
-                        try:
-                            P = int(a0.value)
-                        except (ValueError, TypeError):
-                            pass
-                    elif isinstance(a0, Identifier):
-                        P = self._param_values.get(a0.name.lower())
-                    if P is not None:
-                        if P <= _INT_KIND_4_MAX_RANGE:
-                            return _KIND_DEFAULT_INT
-                        elif P <= _INT_KIND_8_MAX_RANGE:
-                            return _KIND_DOUBLE
+                    return self._eval_selected_kind(
+                        args[0],
+                        kind4=_KIND_DEFAULT_INT, kind8=_KIND_DOUBLE,
+                        range4=_INT_KIND_4_MAX_RANGE, range8=_INT_KIND_8_MAX_RANGE)
                 return None
             elif name == "SELECTED_REAL_KIND":
                 if args:
-                    a0 = args[0]
-                    P = None
-                    if isinstance(a0, Literal):
-                        try:
-                            P = int(a0.value)
-                        except (ValueError, TypeError):
-                            pass
-                    elif isinstance(a0, Identifier):
-                        P = self._param_values.get(a0.name.lower())
-                    if P is not None:
-                        if P <= _REAL_KIND_4_MAX_PREC:
-                            return _KIND_SINGLE_REAL
-                        elif P <= _REAL_KIND_8_MAX_PREC:
-                            return _KIND_DOUBLE
+                    return self._eval_selected_kind(
+                        args[0],
+                        kind4=_KIND_SINGLE_REAL, kind8=_KIND_DOUBLE,
+                        range4=_REAL_KIND_4_MAX_PREC, range8=_REAL_KIND_8_MAX_PREC)
                 return None
+        return None
+
+    def _eval_selected_kind(self, a0, kind4: int, kind8: int,
+                            range4: int, range8: int) -> Optional[int]:
+        """Evaluate SELECTED_INT_KIND/SELECTED_REAL_KIND's single range argument.
+
+        Returns the Fortran kind for the smallest byte width whose decimal
+        range/precision exceeds P, or None if P is not statically evaluable.
+        """
+        P = None
+        if isinstance(a0, Literal):
+            try:
+                P = int(a0.value)
+            except (ValueError, TypeError):
+                pass
+        elif isinstance(a0, Identifier):
+            P = self._param_values.get(a0.name.lower())
+        if P is not None:
+            if P <= range4:
+                return kind4
+            elif P <= range8:
+                return kind8
         return None
 
     def peek(self) -> Token:

@@ -1011,11 +1011,7 @@ class LowerToCppIRPass(Pass):
         for s in body:
             if isinstance(s, CppVarDecl):
                 if s.init_expr is not None:
-                    try:
-                        body_init_values[s.name.lower()] = s.init_expr.render()
-                    except Exception:
-                        self._dc.note("N006", f"SAVE variable {s.name} init expression render failed, using zero-init")
-                        body_init_values[s.name.lower()] = "{0}"
+                    body_init_values[s.name.lower()] = s.init_expr.render()
                 else:
                     body_init_values[s.name.lower()] = "{0}"
         # Collect EQUIVALENCE'd variable names — these will get aliases

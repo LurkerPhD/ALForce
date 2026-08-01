@@ -32,6 +32,15 @@ _OP_TO_INTERFACE = {
 
 
 class OperatorOverloadResolvePass(Pass):
+    """Resolve overloaded Fortran operators/assignment to concrete procedures.
+
+    Reads ``ctx.interface_map`` (generic interface → specific procedures) and
+    ``ctx.hir_units``.  For every binary operation, assignment, and function
+    call whose operator/name is overloaded, rewrites the HIR node in place to a
+    call of the specific procedure whose parameter types match the argument
+    types.  Writes ``ctx.hir_units`` in place; no new ctx fields produced.
+    """
+
     name = "operator-overload-resolve"
     description = "Resolve operator/assignment overloading to specific procedures"
     input_type = dict

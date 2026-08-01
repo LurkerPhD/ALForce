@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+# ── File I/O constants ─────────────────────────────────────────────
+
+_FILE_READ_BUFFER_SIZE = 8192  # bytes per chunk when hashing files
+
+
 # ── Pipeline Error Hierarchy ───────────────────────────────────────
 
 class PipelineError(Exception):
@@ -76,7 +81,7 @@ def file_sha256(filepath: str) -> str:
     """Compute SHA256 hash of a file."""
     h = hashlib.sha256()
     with open(filepath, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
+        for chunk in iter(lambda: f.read(_FILE_READ_BUFFER_SIZE), b""):
             h.update(chunk)
     return h.hexdigest()
 

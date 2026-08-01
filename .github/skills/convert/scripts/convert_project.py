@@ -27,6 +27,7 @@ import subprocess
 import argparse
 import json
 import time
+import threading
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
@@ -179,9 +180,37 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
 # Pipeline
 # ═══════════════════════════════════════════════════════════════
 
+def _stream_subprocess(cmd: list[str], logf, timeout: int) -> int:
+    """Run *cmd*, streaming stdout+stderr to *logf* and the console in
+    real time (no capture-then-flush).  Returns the exit code."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+    def _drain():
+        for line in proc.stdout:
+            logf.write(line)
+            logf.flush()
+            print(line, end='', flush=True)
+
+    t = threading.Thread(target=_drain, daemon=True)
+    t.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        t.join()
+        logf.write(f"# TIMEOUT after {timeout}s — killed\n")
+        logf.flush()
+        print(f"{_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
+        return -1
+    t.join()
+    return proc.returncode
+
+
 def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
                  timeout: int = 1800) -> Path:
-    """Convert ALL source files via run_pipeline.py. Returns log path."""
+    """Convert ALL source files via run_pipeline.py. Streams output to
+    pipeline.log in real time (tee). Returns log path."""
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"{_ts()} Running deepf2c pipeline on {len(sources)} source files ...")
     cmd = [
@@ -197,17 +226,17 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         cmd.append(arg)
     cmd += [str(s) for s in sources]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     log_path = output_dir.parent / 'pipeline.log'
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(
-        f"# deepf2c pipeline log\n"
-        f"# {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"# command: {' '.join(cmd)}\n"
-        f"# return code: {proc.returncode}\n\n"
-        f"=== STDOUT ===\n{proc.stdout}\n\n"
-        f"=== STDERR ===\n{proc.stderr}\n")
-    if proc.returncode != 0:
+    with log_path.open('w') as logf:
+        logf.write(
+            f"# deepf2c pipeline log\n"
+            f"# {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"# command: {' '.join(cmd)}\n")
+        logf.flush()
+        returncode = _stream_subprocess(cmd, logf, timeout)
+        logf.write(f"# return code: {returncode}\n")
+    if returncode != 0:
         print(f"{_ts()} {_C['red']}Pipeline failed!{_C['reset']} Full output written to {log_path}")
         sys.exit(1)
     print(f"{_ts()} Pipeline complete — log: {log_path}")

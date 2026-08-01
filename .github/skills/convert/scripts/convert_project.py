@@ -181,8 +181,10 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
 # ═══════════════════════════════════════════════════════════════
 
 def _stream_subprocess(cmd: list[str], logf, timeout: int) -> int:
-    """Run *cmd*, streaming stdout+stderr to *logf* and the console in
-    real time (no capture-then-flush).  Returns the exit code."""
+    """Run *cmd*, streaming stdout+stderr to *logf* in real time
+    (no capture-then-flush).  Returns the exit code.  The pipeline's raw
+    output goes ONLY to *logf* — the console stays clean and consistent
+    with edd_loop.log (edd_loop's own prints are the only thing on screen)."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
 
@@ -190,7 +192,6 @@ def _stream_subprocess(cmd: list[str], logf, timeout: int) -> int:
         for line in proc.stdout:
             logf.write(line)
             logf.flush()
-            print(line, end='', flush=True)
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()

@@ -1,0 +1,114 @@
+"""
+Unit tests for ``src/intrinsics.py`` — Fortran intrinsic → C++ runtime table.
+
+Verifies that every intrinsic mapping resolves to a C++ runtime name,
+that ``runtime_name()`` is case-insensitive, and that the table has no
+duplicate keys or obvious inconsistencies.
+"""
+
+import pytest
+
+from src.intrinsics import (
+    FORTRAN_INTRINSIC_TO_C,
+    INTRINSIC_NAMES,
+    runtime_name,
+)
+
+
+# ── runtime_name() ───────────────────────────────────────────────
+
+class TestRuntimeName:
+    def test_known_intrinsic(self):
+        assert runtime_name("ABS") == "f2c::abs"
+
+    def test_case_insensitive(self):
+        assert runtime_name("abs") == "f2c::abs"
+        assert runtime_name("Abs") == "f2c::abs"
+
+    def test_known_mapping_std(self):
+        assert runtime_name("SQRT") == "std::sqrt"
+
+    def test_unknown_returns_original(self):
+        assert runtime_name("FOOBAR") == "FOOBAR"
+
+    def test_unknown_lowercase_returns_original_case(self):
+        assert runtime_name("foobar") == "foobar"
+
+    def test_trim_in_names(self):
+        assert runtime_name("TRIM") == "f2c::trim"
+
+    def test_runtime_prefixed_function(self):
+        assert runtime_name("IABS") == "f2c::abs"
+
+
+# ── Table consistency ────────────────────────────────────────────
+
+class TestTableConsistency:
+    def test_keys_are_uppercase(self):
+        for key in FORTRAN_INTRINSIC_TO_C:
+            assert key == key.upper(), f"key not uppercase: {key}"
+
+    def test_no_empty_values(self):
+        for key, val in FORTRAN_INTRINSIC_TO_C.items():
+            assert val.strip(), f"empty value for {key}"
+
+    def test_all_values_reference_runtime_or_std(self):
+        for key, val in FORTRAN_INTRINSIC_TO_C.items():
+            # Values should be C++ expressions: either f2c::/std:: or a cast
+            assert any(pfx in val for pfx in ("f2c::", "std::", "static_cast",
+                                               "present_")), f"unusual value for {key}: {val}"
+
+    def test_duplicate_value_aliases(self):
+        # Several Fortran intrinsics map to the same runtime function — fine.
+        # Just ensure no key maps to itself (infinite recursion in lowering).
+        for key, val in FORTRAN_INTRINSIC_TO_C.items():
+            assert val.lower() != key.lower(), f"{key} maps to itself"
+
+    def test_intrinsic_names_are_superset_of_keys(self):
+        for key in FORTRAN_INTRINSIC_TO_C:
+            assert key in INTRINSIC_NAMES, f"{key} missing from INTRINSIC_NAMES"
+
+    def test_inline_intrinsics_in_names(self):
+        for name in ("TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT"):
+            assert name in INTRINSIC_NAMES
+
+
+# ── Specific mappings (spot checks) ─────────────────────────────
+
+class TestSpotChecks:
+    def test_trig_functions(self):
+        assert FORTRAN_INTRINSIC_TO_C["SIN"] == "std::sin"
+        assert FORTRAN_INTRINSIC_TO_C["DSIN"] == "std::sin"
+        assert FORTRAN_INTRINSIC_TO_C["COS"] == "std::cos"
+
+    def test_complex_functions(self):
+        assert FORTRAN_INTRINSIC_TO_C["CEXP"] == "f2c::cexp"
+        assert FORTRAN_INTRINSIC_TO_C["CSQRT"] == "f2c::csqrt"
+
+    def test_min_max_variants(self):
+        assert FORTRAN_INTRINSIC_TO_C["MAX"] == "f2c::max_double"
+        assert FORTRAN_INTRINSIC_TO_C["MAX0"] == "f2c::max0"
+        assert FORTRAN_INTRINSIC_TO_C["MIN0"] == "f2c::min0"
+
+    def test_io_runtime(self):
+        assert FORTRAN_INTRINSIC_TO_C["OPEN"] == "f2c::open"
+        assert FORTRAN_INTRINSIC_TO_C["WRITE"] == "f2c::write"
+        assert FORTRAN_INTRINSIC_TO_C["READ"] == "f2c::read"
+
+    def test_bitwise(self):
+        assert FORTRAN_INTRINSIC_TO_C["IAND"] == "f2c::bit_iand"
+        assert FORTRAN_INTRINSIC_TO_C["IOR"] == "f2c::bit_ior"
+        assert FORTRAN_INTRINSIC_TO_C["IEOR"] == "f2c::bit_ieor"
+
+    def test_array_reduction(self):
+        assert FORTRAN_INTRINSIC_TO_C["SUM"] == "f2c::sum"
+        assert FORTRAN_INTRINSIC_TO_C["PRODUCT"] == "f2c::product"
+        assert FORTRAN_INTRINSIC_TO_C["MAXVAL"] == "f2c::maxval"
+
+    def test_type_conversion(self):
+        assert FORTRAN_INTRINSIC_TO_C["INT"] == "static_cast<f2c_integer>"
+        assert FORTRAN_INTRINSIC_TO_C["REAL"] == "f2c::real"
+
+    def test_escape_is_uppercase_forward_consistent(self):
+        # 'LEN_TRIM' is both in the mapping and in INTRINSIC_NAMES
+        assert runtime_name("len_trim") == "f2c::len_trim"

@@ -98,7 +98,11 @@ def run_transpile(work_dir, output_dir,
     ctx.output_dir = output_dir
     pipeline = create_full_pipeline()
     try:
-        pipeline_result = pipeline.run(ctx, parse_result)
+        # fail_fast=False: a per-file lowering/validation failure must not
+        # abort the whole batch — EmitPass still runs and emits every file
+        # that converted successfully.  Individual failures are reported
+        # below and degraded to a fallback header + Fortran build.
+        pipeline_result = pipeline.run(ctx, parse_result, fail_fast=False)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -120,7 +124,7 @@ def run_transpile(work_dir, output_dir,
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted = ctx._emitted
     shared = ctx._shared_headers
-    lower_errors = ctx._lower_errors
+    lower_errors = getattr(ctx, "_lower_errors", None) or []
     errors = list(lower_errors)
 
     # Files that produced no output — log as errors
@@ -128,16 +132,13 @@ def run_transpile(work_dir, output_dir,
         if sp not in emitted and sp in file_parse_ok:
             errors.append((sp, "no output from pipeline"))
 
-    if errors:
-        for sp, err in errors:
-            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
-        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
-        raise StepError(f"{len(errors)} conversion error(s)")
-
     # ── Write output files ──
     result_files = []
     outputs = []
+    failed_sources = {sp for sp, _ in errors}
     for sp, src in emitted.items():
+        if sp in failed_sources:
+            continue  # failed file → fallback header only (see below)
         base = os.path.splitext(os.path.basename(sp))[0]
         cpp_src, hdr_src = src["cpp"], src["h"]
 
@@ -156,6 +157,25 @@ def run_transpile(work_dir, output_dir,
             "file": f"{base}.cpp", "header": f"{base}.h",
             "cpp_source": cpp_src, "header_source": hdr_src,
         })
+
+    # ── Per-file fallback: failed files get a header only, no .cpp ──
+    # A single file's conversion failure must NOT abort the batch.  The
+    # failed stem is logged with a "[FAIL] <rel>.cpp" marker so the bulk
+    # converter marks it F2C_FAIL and the build falls back to Fortran.
+    if errors:
+        from src.steps.step_fallback import _fallback_header, _scan_source, _rel_output_path
+        for sp, err in errors:
+            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
+            rel_base = _rel_output_path(sp)
+            hdr_path = os.path.join(output_dir, f"{rel_base}.h")
+            os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
+            func_names = _scan_source(sp)
+            with open(hdr_path, "w") as f:
+                f.write(_fallback_header(os.path.basename(sp), func_names))
+            outputs.append(hdr_path)
+            print(f"  [FAIL] {rel_base}.cpp — generator error, no .cpp produced",
+                  file=sys.stderr)
+        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
 
     # ── Shared headers ──
     for fname, content in shared.items():

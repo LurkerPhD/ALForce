@@ -103,13 +103,20 @@ user-invocable: true
   ```
 - **⚠️ 可自动化性：** 上述命令需手动替换 `<cfg>` 和 `<out>` 占位符，无法直接集成到 CI。审查时若频繁触发此检查，应将检测逻辑封装为 `scripts/check_determinism.py`。
 
-### 🔴 铁律 11 — lowering 中新建 CppIR 节点必须携带源位置 span
-- **检测模式：** lowering/ 中构造 `CppVarDecl`、`CppBinaryOp`、`CppCall` 等 IR 节点时，`span` 参数为 `None` 或未传入。丢失 span 导致
-  后续诊断（编译错误、验证失败）无法追溯到原始 Fortran 行号，使错误消息变成死信。
+### 🔴 铁律 11 — 诊断必须能追溯到 Fortran 源位置（外挂映射，不侵入节点）
+
+**背景：** CppIR 节点类（`CppVarDecl`、`CppBinaryOp`、`CppExprStmt` 等）**不包含** `span` 参数——这是有意的设计约束（CppIR 层只表达 C++ 语义，不承载 Fortran 位置）。因此"为 lowering 构造的每个节点传入 span"在架构上不可行，规范不得要求该模式。
+
+- **检测模式：**
+  1. CppIR 节点类被添加 `span` 参数 → 违例（破坏 CppIR 层语义纯净性，且需要 HIR 层先有行号）。
+  2. 诊断路径（`validation.py`、`emitter` 错误分支、lowering 的 `note()/error()`）在报告 V001-V005 或 lowering 错误时，若错误涉及某个具体 Fortran 构造而消息中不含该构造的源文件/行号 → 违例。正确做法是 lowering 在产生 CppIR 节点时，通过**外挂映射表**（例如 `Dict[CppIR节点id → Fortran位置]`）记录位置，诊断时用 `node` 查表回填。
+  3. 注意：HIR 层目前也**没有**行号字段（`HirUnit` 仅有 `source_file`）。若后续要为诊断提供精确行号，需先在 AST→HIR 转换时把 lexer 的 `Token.line` 带入 HIR 节点——这是前置工程，不得绕过。
 - **检测命令：**
   ```bash
-  # 搜索 lowering/ 中 IR 节点构造调用，检查是否缺少 span 参数
-  grep -rnE "Cpp(VarDecl|BinaryOp|Call|Assign|If|For|Return|ExprStmt)\(" src/lowering/ --include="*.py" | grep -v "span"
+  # 1) CppIR 节点类是否被错误添加 span 参数
+  grep -rnE "span.*=|def __init__.*span" src/cpp_ir/ --include="*.py"
+  # 2) 诊断消息是否全部不含任何位置信息（纯死信）
+  grep -rnE '_diag\("V\d|note\("N\d|error\("E\d' src/ --include="*.py" | head -30
   ```
 
 ### 🔴 铁律 12 — 类型映射表 Fortran KIND × flag 组合必须完整覆盖

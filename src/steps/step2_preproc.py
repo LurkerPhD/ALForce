@@ -98,25 +98,42 @@ def _strip_inline_comment(line: str) -> str:
 def _is_inside_string(text: str) -> bool:
     """Check if text ends inside an open string literal.
 
-    Tracks single-quote and double-quote state. Returns True if the
-    last quote in ``text`` is an opening quote (i.e., the string is
-    still open at the end of the text).
+    Tracks single-quote and double-quote state, ignoring quotes that
+    belong to Hollerith constants (nH...): Hollerith content is data,
+    so apostrophes inside it are not string delimiters.  Returns True if
+    the last quote outside a Hollerith constant is an opening quote
+    (i.e., the string is still open at the end of the text).
     """
     in_string = False
     sq = ''
     i = 0
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
         if in_string:
             if ch == sq:
                 # Check for escaped quote ('')
-                if i + 1 < len(text) and text[i + 1] == sq:
+                if i + 1 < n and text[i + 1] == sq:
                     i += 2
                     continue
                 in_string = False
         elif ch in "'\"":
             in_string = True
             sq = ch
+        elif ch.isdigit():
+            # Hollerith constant: <digits>H<chars>.  The n characters
+            # following the H are data — any quotes inside them are not
+            # string delimiters.
+            j = i
+            while j < n and text[j].isdigit():
+                j += 1
+            if j < n and text[j] in 'Hh':
+                try:
+                    count = int(text[i:j])
+                except ValueError:
+                    count = 0
+                i = j + 1 + count
+                continue
         i += 1
     return in_string
 

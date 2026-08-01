@@ -6,7 +6,7 @@ using the node types defined in ast_nodes.py.
 """
 
 from typing import Dict, List, Optional
-from src.lexer.lexer import Token, TokenKind
+from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
     Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
@@ -1645,6 +1645,35 @@ class FortranParser(_ExprMixin):
 
     # ── Statements ─────────────────────────────────────────────
 
+    def _reassemble_spaced_keyword(self) -> None:
+        """Collapse a run of adjacent identifier tokens into a keyword.
+
+        Fixed-format Fortran is whitespace-insensitive, so a statement like
+        ``C O N T I N U E`` (or ``CONTINU E``) lexes as separate identifier
+        tokens but is semantically the ``CONTINUE`` keyword.  When the token
+        at the current position is an identifier and the run of consecutive
+        identifier tokens spells a Fortran keyword, the run is replaced in
+        place by a single KEYWORD token.  Otherwise nothing changes.
+        """
+        toks = self.tokens
+        if self.pos >= len(toks) or toks[self.pos].kind != TokenKind.IDENTIFIER:
+            return
+        end = self.pos
+        chars = []
+        while end < len(toks) and toks[end].kind == TokenKind.IDENTIFIER:
+            chars.append(toks[end].value)
+            end += 1
+        if end - self.pos < 2:
+            return
+        joined = ''.join(chars).upper()
+        if joined not in FORTRAN_KEYWORDS:
+            return
+        first = toks[self.pos]
+        toks[self.pos] = Token(TokenKind.KEYWORD, joined,
+                               line=first.line, col=first.col,
+                               source_file=first.source_file)
+        del toks[self.pos + 1:end]
+
     def parse_statement(self) -> Optional[ASTNode]:
         """Parse a single statement."""
         # Drain any pending declarations from multi-block COMMON
@@ -1670,7 +1699,15 @@ class FortranParser(_ExprMixin):
 
         # Assignments: handle both IDENTIFIER and KEYWORD-as-identifier (e.g., FMT, UNIT, STAT)
         if tok.kind == TokenKind.IDENTIFIER:
-            return self.parse_assignment_or_call()
+            # Fixed-format Fortran is whitespace-insensitive: a run of adjacent
+            # identifier tokens can spell a keyword (e.g. "C O N T I N U E" for
+            # CONTINUE, "CONTINU E").  Reassemble such runs so the keyword
+            # statement dispatch below sees the intended keyword.
+            self._reassemble_spaced_keyword()
+            tok = self.tokens[self.pos]
+            value = tok.value.upper()
+            if tok.kind != TokenKind.KEYWORD:
+                return self.parse_assignment_or_call()
 
         # Handle INTERFACE blocks
         if value == "INTERFACE":

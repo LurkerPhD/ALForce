@@ -1,0 +1,150 @@
+"""
+Unit tests for ``src/diagnostics.py`` — unified diagnostic system.
+
+Covers SourceLocation, Diagnostic factories/formatting, DiagnosticCollector
+aggregation, and error-code registry.
+"""
+
+import pytest
+
+from src.diagnostics import (
+    SourceLocation, Diagnostic, DiagnosticSeverity, DiagnosticCollector,
+    unknown_location, E_LEX_INVALID_CHAR, E_PARSE_UNEXPECTED,
+)
+
+
+# ── SourceLocation ──────────────────────────────────────────────
+
+class TestSourceLocation:
+    def test_str_with_file(self):
+        assert str(SourceLocation(file="foo.f", line=10, col=5)) == "foo.f:10:5"
+
+    def test_str_unknown_file(self):
+        assert str(SourceLocation(line=1, col=1)) == "<unknown>:1:1"
+
+    def test_frozen(self):
+        loc = SourceLocation(file="f", line=1, col=2)
+        with pytest.raises(Exception):
+            loc.line = 99
+
+    def test_unknown_location_singleton(self):
+        assert unknown_location() is unknown_location()
+
+
+# ── Diagnostic factories ────────────────────────────────────────
+
+class TestDiagnostic:
+    def test_error_factory(self):
+        d = Diagnostic.error("E001", "boom")
+        assert d.severity == DiagnosticSeverity.ERROR
+        assert d.code == "E001"
+        assert d.location is unknown_location()
+
+    def test_warning_factory(self):
+        d = Diagnostic.warning("W001", "careful")
+        assert d.severity == DiagnosticSeverity.WARNING
+
+    def test_note_factory(self):
+        d = Diagnostic.note("N001", "info")
+        assert d.severity == DiagnosticSeverity.NOTE
+
+    def test_factory_with_location(self):
+        loc = SourceLocation(file="f", line=3, col=1)
+        d = Diagnostic.error("E1", "m", loc)
+        assert d.location is loc
+
+    def test_factory_with_hint(self):
+        d = Diagnostic.error("E1", "m", hint="try X")
+        assert d.hint == "try X"
+
+    def test_str_format(self):
+        d = Diagnostic.error("E001", "bad token",
+                             SourceLocation(file="f.f", line=4, col=2))
+        assert str(d) == "f.f:4:2: error[E001]: bad token"
+
+    def test_str_with_hint(self):
+        d = Diagnostic.error("E001", "m", hint="add a")
+        assert "hint: add a" in str(d)
+
+
+# ── DiagnosticCollector ─────────────────────────────────────────
+
+class TestCollector:
+    def test_emit(self):
+        c = DiagnosticCollector()
+        c.emit(Diagnostic.error("E1", "m"))
+        assert len(c.diagnostics) == 1
+
+    def test_error_shorthand(self):
+        c = DiagnosticCollector()
+        c.error("E1", "m")
+        assert c.error_count == 1
+
+    def test_warning_note_shorthands(self):
+        c = DiagnosticCollector()
+        c.warning("W1", "m")
+        c.note("N1", "m")
+        assert c.warning_count == 1
+        assert c.error_count == 0
+
+    def test_has_errors(self):
+        c = DiagnosticCollector()
+        assert not c.has_errors
+        c.error("E1", "m")
+        assert c.has_errors
+
+    def test_errors_iterator(self):
+        c = DiagnosticCollector()
+        c.error("E1", "m")
+        c.warning("W1", "m")
+        c.error("E2", "m")
+        assert len(list(c.errors())) == 2
+        assert len(list(c.warnings())) == 1
+
+    def test_report_truncates_errors(self):
+        c = DiagnosticCollector()
+        for i in range(60):
+            c.error(f"E{i}", "m")
+        report = c.report(max_errors=50)
+        assert "more errors" in report
+
+    def test_report_truncates_warnings(self):
+        c = DiagnosticCollector()
+        for i in range(60):
+            c.warning(f"W{i}", "m")
+        report = c.report(max_errors=50)
+        assert "more warnings" in report
+
+    def test_report_includes_note_always(self):
+        c = DiagnosticCollector()
+        c.note("N1", "info")
+        assert "info" in c.report()
+
+    def test_to_json(self):
+        c = DiagnosticCollector()
+        c.error("E001", "m", SourceLocation(file="f", line=1, col=2), hint="h")
+        j = c.to_json()
+        assert j[0]["code"] == "E001"
+        assert j[0]["severity"] == "error"
+        assert j[0]["line"] == 1
+        assert j[0]["hint"] == "h"
+
+
+# ── Error-code registry ─────────────────────────────────────────
+
+class TestErrorCodes:
+    def test_lexer_codes(self):
+        assert E_LEX_INVALID_CHAR == "E001"
+
+    def test_parser_codes(self):
+        assert E_PARSE_UNEXPECTED == "E010"
+
+    def test_codes_are_unique(self):
+        # All E/W code constants must be distinct
+        import src.diagnostics as D
+        seen = {}
+        for name in dir(D):
+            val = getattr(D, name)
+            if isinstance(val, str) and val.startswith(("E", "W")) and len(val) == 4:
+                assert val not in seen, f"duplicate code {val}"
+                seen[val] = name

@@ -298,9 +298,18 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     # Array → CppArrayType wrapping the element type
     if isinstance(ft, ArrayType) or ft.is_array:
         elem_ft = getattr(ft, 'element_type', None)
-        if elem_ft is None:
-            # Create a scalar FortranType for the element
-            elem_ft = FortranType(base=clean_base, kind=ft.kind, length=ft.length)
+        elem_base = getattr(elem_ft, 'base', '') if elem_ft is not None else ''
+        if elem_ft is None or not elem_base.strip():
+            # No explicit element type (or an empty default): derive a
+            # scalar FortranType from the array's own base.  Preserve any
+            # ``*N`` kind suffix (e.g. ``INTEGER*8`` → f2c_i8), since
+            # ``clean_base`` strips it.
+            elem_kind = ft.kind
+            if not elem_kind:
+                m_kind = re.match(r'(\w+)\*(\d+)', base)
+                if m_kind:
+                    elem_kind = int(m_kind.group(2))
+            elem_ft = FortranType(base=clean_base, kind=elem_kind, length=ft.length)
         elem_cpp = _map_type(elem_ft, flags)
         # Convert dimensions to string extents
         extents = []

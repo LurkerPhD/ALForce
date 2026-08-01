@@ -574,6 +574,13 @@ def _dataclass_to_dict(obj) -> dict:
 # Registry of CppStatement subclasses for from_dict dispatch
 _STMT_REGISTRY: dict = {}
 
+# Registry of CppExpression subclasses (from src/cpp_ir/expressions)
+_EXPR_REGISTRY: dict = {}
+
+# Registry of non-statement CppIR dataclasses (CppCase, CppElsewhere, ...)
+_AUX_REGISTRY: dict = {}
+
+
 def _register_stmt_subclasses():
     """Populate _STMT_REGISTRY with all CppStatement subclasses."""
     import sys
@@ -584,36 +591,78 @@ def _register_stmt_subclasses():
             _STMT_REGISTRY[cls.__name__] = cls
 
 
+def _register_expr_subclasses():
+    """Populate _EXPR_REGISTRY with all CppExpression subclasses."""
+    from src.cpp_ir import expressions as _e
+    for name in dir(_e):
+        cls = getattr(_e, name)
+        if isinstance(cls, type) and issubclass(cls, _e.CppExpression) \
+                and cls is not _e.CppExpression:
+            _EXPR_REGISTRY[cls.__name__] = cls
+
+
+def _register_aux_subclasses():
+    """Populate _AUX_REGISTRY with CppIR dataclasses that are neither
+    CppStatement nor CppExpression subclasses (CppCase, CppElsewhere,
+    CppForallIndex).  These are constructed from dicts during from_dict.
+    """
+    import sys
+    mod = sys.modules[__name__]
+    for name in dir(mod):
+        cls = getattr(mod, name)
+        if isinstance(cls, type) and cls.__module__ == __name__ \
+                and hasattr(cls, '__dataclass_fields__'):
+            if cls in _STMT_REGISTRY.values():
+                continue
+            _AUX_REGISTRY[cls.__name__] = cls
+
+
+def _ensure_registries():
+    if not _STMT_REGISTRY:
+        _register_stmt_subclasses()
+    if not _EXPR_REGISTRY:
+        _register_expr_subclasses()
+    if not _AUX_REGISTRY:
+        _register_aux_subclasses()
+
+
 def _dataclass_from_dict(data: dict):
     """Reconstruct a dataclass instance from a dict.
 
-    Uses ``__type__`` for dispatch.  Falls back to plain dict if
-    the type is not found in the registry.
+    Uses ``__type__`` for dispatch.  Handles four kinds of nodes:
+      - CppStatement subclasses (statement registry)
+      - CppExpression subclasses (expression registry)
+      - auxiliary dataclasses (CppCase, CppElsewhere, CppForallIndex, ...)
+      - CppType objects (delegated to ``cpp_type_from_dict``)
+
+    Falls back to plain dict if the type is not found in any registry.
     """
-    from dataclasses import fields, is_dataclass
+    from dataclasses import fields
+    from src.cpp_ir.cpp_types import cpp_type_from_dict
+
     if not isinstance(data, dict) or "__type__" not in data:
         if isinstance(data, list):
             return [_dataclass_from_dict(item) for item in data]
         return data
 
     type_name = data["__type__"]
-    if not _STMT_REGISTRY:
-        _register_stmt_subclasses()
+    _ensure_registries()
 
-    cls = _STMT_REGISTRY.get(type_name)
-    if cls is None:
-        return {k: _dataclass_from_dict(v) for k, v in data.items()}
+    cls = _STMT_REGISTRY.get(type_name) or _EXPR_REGISTRY.get(type_name) \
+        or _AUX_REGISTRY.get(type_name)
+    if cls is not None:
+        kwargs = {}
+        for key, val in data.items():
+            if key == "__type__":
+                continue
+            kwargs[key] = _dataclass_from_dict(val)
+        try:
+            return cls(**kwargs)
+        except TypeError:
+            return data
 
-    kwargs = {}
-    try:
-        field_types = {f.name: f.type for f in fields(cls)}
-    except TypeError:
-        field_types = {}
-    for key, val in data.items():
-        if key == "__type__":
-            continue
-        kwargs[key] = _dataclass_from_dict(val)
-    try:
-        return cls(**kwargs)
-    except TypeError:
-        return data
+    # Not a statement/expression/aux node — try the CppType deserializer.
+    rebuilt = cpp_type_from_dict(data)
+    if rebuilt is not data and not isinstance(rebuilt, dict):
+        return rebuilt
+    return {k: _dataclass_from_dict(v) for k, v in data.items()}

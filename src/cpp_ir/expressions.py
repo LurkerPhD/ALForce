@@ -91,7 +91,7 @@ class CppF2CArg(CppExpression):
     inner: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        inner_str = self.inner.render(emit_type)
+        inner_str = self.inner.render(emit_type) if self.inner is not None else ""
         # Widen pure integer-literal expressions to f2c_integer() so the ABI
         # temporary has the correct width (prevents int → f2c_integer size
         # mismatch when F2C_INTEGER_IS_I8).  Integer literals are the only
@@ -446,7 +446,8 @@ class CppReinterpretCast(CppExpression):
     inner: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"reinterpret_cast<{self.target_type}>({self.inner.render(emit_type)})"
+        inner = self.inner.render(emit_type) if self.inner is not None else ""
+        return f"reinterpret_cast<{self.target_type}>({inner})"
 
     def child_expressions(self) -> List['CppExpression']:
         """Return child expression nodes."""
@@ -473,7 +474,8 @@ class CppStringLen(CppExpression):
     inner: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"{self.inner.render(emit_type)}.len()"
+        inner = self.inner.render(emit_type) if self.inner is not None else ""
+        return f"{inner}.len()"
 
 
 @dataclass

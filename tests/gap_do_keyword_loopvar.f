@@ -1,0 +1,13 @@
+      PROGRAM MAIN
+      DIMENSION NAME8(15)
+      DATA NAME8 /1, 14*0/
+      GO TO 500
+      GO TO 700
+  500 DO 510 TYPE = 1, 15
+      IF (NAME8(INT(TYPE)) .EQ. 1) GO TO 520
+      GO TO 510
+  520 WRITE (*,*) 'HIT TYPE', TYPE
+  510 CONTINUE
+      GO TO 700
+  700 STOP
+      END

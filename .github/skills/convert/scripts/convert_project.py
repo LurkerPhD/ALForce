@@ -186,7 +186,7 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     print(f"{_ts()} Running deepf2c pipeline on {len(sources)} source files ...")
     cmd = [
         sys.executable, str(RUN_PIPELINE),
-        '--to-step', 'generate',
+        '--to-step', 'transpile',
         '--fc', cfg['fc'],
         '--output-dir', str(output_dir),
         '--force',

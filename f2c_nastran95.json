@@ -5,14 +5,14 @@
   "benchmark_script": ".github/skills/nastran95-benchmark/scripts/benchmark.py",
   "jobs": 16,
   "source_dirs": [
-    "benchmarks/nastran95/source/mis",
-    "benchmarks/nastran95/source/mds",
-    "benchmarks/nastran95/source/bd"
+    "benchmarks/NASTRAN-95/source/mis",
+    "benchmarks/NASTRAN-95/source/mds",
+    "benchmarks/NASTRAN-95/source/bd"
   ],
   "include_dirs": [
-    "benchmarks/nastran95/source/mis",
-    "benchmarks/nastran95/source/mds",
-    "benchmarks/nastran95/source/bd"
+    "benchmarks/NASTRAN-95/source/mis",
+    "benchmarks/NASTRAN-95/source/mds",
+    "benchmarks/NASTRAN-95/source/bd"
   ],
   "fc": "gfortran",
   "target_dir": "build_nastran",

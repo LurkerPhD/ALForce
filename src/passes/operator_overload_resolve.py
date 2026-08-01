@@ -1,3 +1,10 @@
+"""Resolve Fortran operator/assignment overloading (``INTERFACE OPERATOR``).
+
+Scans HIR units for binary operations, assignments, and calls whose
+operator/call name is overloaded via a generic interface, and rewrites
+them to the specific matched procedure based on argument types.
+"""
+
 from __future__ import annotations
 from typing import Dict, List, Optional, Set
 

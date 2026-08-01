@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
 from src.diagnostics import DiagnosticCollector, Diagnostic
+from src.cpp_ir.cpp_types import is_void_cpp_type
 
 
 def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
@@ -56,23 +57,6 @@ if TYPE_CHECKING:
     from src.hir.nodes import HirUnit, HirSymbol
     from src.cpp_ir.nodes import CppCommonBlock, CppTranslationUnit
     from src.passes.flow_analysis import FlowUnitInfo
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Utility
-# ═══════════════════════════════════════════════════════════════════
-
-def is_void_cpp_type(t) -> bool:
-    """Check if a CppType is void/None.
-
-    CppArrayType, CppStringType etc. do NOT have a ``.name`` attribute.
-    Only CppFundamentalType has ``.name``.  This helper handles both cases.
-    """
-    if t is None:
-        return True
-    if hasattr(t, 'name') and t.name in (None, 'void', ''):
-        return True
-    return False
 
 
 # ═══════════════════════════════════════════════════════════════════

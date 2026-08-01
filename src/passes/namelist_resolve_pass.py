@@ -1,3 +1,9 @@
+"""Resolve NAMELIST group references in I/O statements.
+
+Collects NAMELIST declarations and attaches the member variable list to
+READ/WRITE statements that reference the group by name.
+"""
+
 from __future__ import annotations
 from typing import Dict, List, Set
 

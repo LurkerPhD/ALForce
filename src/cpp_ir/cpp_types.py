@@ -19,6 +19,19 @@ class CppType:
     pass
 
 
+def is_void_cpp_type(t) -> bool:
+    """Check if a CppType is void/None.
+
+    CppArrayType, CppStringType etc. do NOT have a ``.name`` attribute.
+    Only CppFundamentalType has ``.name``.  This helper handles both cases.
+    """
+    if t is None:
+        return True
+    if hasattr(t, 'name') and t.name in (None, 'void', ''):
+        return True
+    return False
+
+
 # ── Fundamental types ───────────────────────────────────────────────
 
 @dataclass

@@ -11,17 +11,19 @@ these dependencies.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
     CppStatement, CppFunction, CppParam, CppVarDecl,
     CppCommonBlock, CppGlobalVar, CppLabel, CppReturn,
 )
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType,
+    CppType, CppFundamentalType, CppArrayType, is_void_cpp_type,
 )
 from src.cpp_ir.emitter import emit_abi_func_name
-from src.passes.infrastructure import PassContext, is_void_cpp_type
+
+if TYPE_CHECKING:
+    from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
 
 
@@ -357,7 +359,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         if not pname or pname in skip_names or pname in existing_var_names:
             continue
         ptype = hp.cpp_type
-        if ptype is None or (hasattr(ptype, 'name') and ptype.name == 'void'):
+        if is_void_cpp_type(ptype):
             gs_sym = gs.get(pname)
             if gs_sym and gs_sym.cpp_type:
                 ptype = gs_sym.cpp_type

@@ -1512,8 +1512,7 @@ def _all_numeric_dims(dimensions) -> bool:
 
 def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Optional[List[CppStatement]]:
     """Lower HirDeclaration to CppVarDecl list."""
-    from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType
-    from src.passes.infrastructure import is_void_cpp_type
+    from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType, is_void_cpp_type
 
     stmts = []
     param_names = ctx.unit_params

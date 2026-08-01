@@ -12,7 +12,7 @@ from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppNamedType
 from src.lowering.expr_hir import LowerContext
 from src.abi.mangle import safe_ident as _safe_ident
-from src.passes.infrastructure import is_void_cpp_type
+from src.cpp_ir.cpp_types import is_void_cpp_type
 
 
 def build_implicit_decls(unit_implicit: set, hir_body: list,

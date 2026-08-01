@@ -20,40 +20,56 @@ SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
 
 def _get_imports(filepath):
-    """Parse a Python file and extract all import statements as module names."""
+    """Parse a Python file and extract runtime import statements as module names.
+
+    Imports guarded by ``if TYPE_CHECKING:`` are type-only annotations
+    (never executed at runtime) and are excluded.
+    """
     text = filepath.read_text()
     tree = ast.parse(text)
     imports = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level and node.level > 0:
-                continue
-            if node.module:
-                imports.add(node.module)
+
+    def _collect(body):
+        for node in body:
+            if isinstance(node, ast.If):
+                test_name = ""
+                if isinstance(node.test, ast.Name):
+                    test_name = node.test.id
+                elif isinstance(node.test, ast.Compare):
+                    left = getattr(node.test, 'left', None)
+                    if isinstance(left, ast.Name):
+                        test_name = left.id
+                if test_name == "TYPE_CHECKING":
+                    continue  # type-only imports, not executed at runtime
+                _collect(node.body)
+                _collect(node.orelse)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    continue
+                if node.module:
+                    imports.add(node.module)
+
+    _collect(tree.body)
     return imports
 
 
 def test_lowering_never_imports_passes():
     """lowering/ must not import from passes/ — uses LowerContext instead.
 
-    Exception: ``src.passes.infrastructure`` utility functions like
-    ``is_void_cpp_type`` may be imported (they are type utilities,
-    not pass logic).  Full Pass classes and pass context must not
-    be imported.
+    Type utilities like ``is_void_cpp_type`` live in ``src.cpp_ir``,
+    so lowering has no reason to import from passes at all.
     """
     lowering_dir = SRC / "lowering"
     violations = []
     for fpath in sorted(lowering_dir.glob("*.py")):
         for imp in _get_imports(fpath):
-            if imp.startswith("src.passes") and "infrastructure" not in imp:
-                violations.append(f"{fpath.name} -> {imp}")
-            elif imp == "passes":
+            if imp.startswith("src.passes") or imp == "passes":
                 violations.append(f"{fpath.name} -> {imp}")
     assert not violations, (
-        f"lowering/ must not import from passes/ (except utilities).  "
+        f"lowering/ must not import from passes/.  "
         f"Use LowerContext instead.  "
         f"Violations: {violations}"
     )

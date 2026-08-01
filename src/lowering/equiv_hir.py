@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef,
 )
 from src.abi.mangle import safe_ident
-from src.passes.infrastructure import is_void_cpp_type
+from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.type_mapping import fstring_type_name, ARR_VIEW_TEMPLATE
 
 

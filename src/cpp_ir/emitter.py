@@ -11,7 +11,7 @@ from typing import List, Optional, Set
 
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType,
-    CppStringType, CppPointerType, CppNamedType,
+    CppStringType, CppPointerType, CppNamedType, is_void_cpp_type,
 )
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
@@ -754,7 +754,7 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
 
     # Ensure trailing return
     has_return = any(isinstance(s, CppReturn) for s in func.body)
-    is_void = isinstance(func.return_type, CppFundamentalType) and func.return_type.name == "void"
+    is_void = is_void_cpp_type(func.return_type)
     if is_void and not has_return:
         lines.append("    " * i + "return;")
     elif not is_void and not has_return:
@@ -1049,7 +1049,7 @@ def emit_fwd_decl(func, param_void_ptr_name) -> str:
     Pure function — no shared mutable state.
     """
     ret = "void"
-    if not (isinstance(func.return_type, CppFundamentalType) and func.return_type.name == "void"):
+    if not is_void_cpp_type(func.return_type):
         ret = emit_type(func.return_type)
     used_names = set()
     params = []

@@ -291,14 +291,10 @@ class SymbolCollectorPass(Pass):
                 cpp_type = None
                 imp_type = ""
                 if ft_sym and ft_sym not in ("", "INTEGER", "REAL"):
-                    try:
-                        from src.ast_nodes import FortranType
-                        from src.type_mapping import fortran_to_cpp_type
-                        ft_obj = FortranType.from_decl(ft_sym, stmt.kind, stmt.length)
-                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                    except (ValueError, TypeError, AttributeError) as e:
-                        self._dc.note("N007", f"Type mapping failed for {vname}: {e}, using implicit rules")
-                        cpp_type = None
+                    from src.ast_nodes import FortranType
+                    from src.type_mapping import fortran_to_cpp_type
+                    ft_obj = FortranType.from_decl(ft_sym, stmt.kind, stmt.length)
+                    cpp_type = fortran_to_cpp_type(ft_obj, flags)
                 if cpp_type is None:
                     imp_type = self._implicit_rules.get(vname[0], "REAL")
                     if imp_type == "INTEGER":
@@ -401,14 +397,10 @@ class SymbolCollectorPass(Pass):
                     # Map type to CppType
                     cpp_type = sym.cpp_type
                     if cpp_type is None and ft and ft.upper() not in ("DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
-                        ft_obj = None
-                        try:
-                            from src.ast_nodes import FortranType
-                            from src.type_mapping import fortran_to_cpp_type
-                            ft_obj = FortranType.from_decl(ft, kind, length)
-                            cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                        except (ValueError, TypeError, AttributeError) as e:
-                            self._dc.note("N007", f"Type mapping failed for {vname}: {e}, using implicit rules")
+                        from src.ast_nodes import FortranType
+                        from src.type_mapping import fortran_to_cpp_type
+                        ft_obj = FortranType.from_decl(ft, kind, length)
+                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
                 if cpp_type is None:
                     imp_type = self._implicit_rules.get(vname[0]) if vname else "REAL"
                     if imp_type == "INTEGER":

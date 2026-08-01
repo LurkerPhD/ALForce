@@ -1204,12 +1204,9 @@ class FortranASTToHIRPass(Pass):
                 )
                 kind = node.get("kind", 0) or vi.get("kind", 0)
                 raw_length = node.get("length", 0)
-                try:
-                    ft_obj = FortranType.from_decl(var_type, kind, raw_length,
-                                                   vi.get("dimension", []))
-                    cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                except (ValueError, TypeError, AttributeError) as e:
-                    self._dc.note("N008", f"FortranType.from_decl failed for {vname}: {e}")
+                ft_obj = FortranType.from_decl(var_type, kind, raw_length,
+                                               vi.get("dimension", []))
+                cpp_type = fortran_to_cpp_type(ft_obj, flags)
 
             decl.variables.append(HirSymbol(
                 name=vname,

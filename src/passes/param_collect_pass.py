@@ -96,12 +96,8 @@ class ParamCollectPass(Pass):
                             cl = sym.cpp_type.length
                         cpp_type = CppStringType(length=cl) if cl > 0 else CppFundamentalType("char", 1)
                     else:
-                        try:
-                            ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
-                            cpp_type = fortran_to_cpp_type(ft_obj, flags)
-                        except (ValueError, TypeError, AttributeError) as e:
-                            self._dc.note("N010", f"Type mapping failed for param {vname} ({ft}): {e}, defaulting to f2c_integer")
-                            cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
+                        ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
+                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
 
                 init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
 

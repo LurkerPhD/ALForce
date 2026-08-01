@@ -482,14 +482,11 @@ class CrayPointerFixupPass(Pass):
                 if isinstance(s.type, CppFundamentalType) and '&' in s.type.name:
                     equiv_alias_idx = j
                     if s.init_expr and hasattr(s.init_expr, 'render'):
-                        try:
-                            _rendered = s.init_expr.render() if callable(s.init_expr.render) else str(s.init_expr)
-                            from src.cpp_ir.transform import match_reinterpret_to_data as _mrd
-                            _m = _mrd(_rendered)
-                            if _m:
-                                equiv_primary_name = _m
-                        except (ValueError, TypeError, AttributeError) as e:
-                            self._dc.note("N009", f"Cray pointer render/match failed for {ptr_lower}: {e}")
+                        _rendered = s.init_expr.render() if callable(s.init_expr.render) else str(s.init_expr)
+                        from src.cpp_ir.transform import match_reinterpret_to_data as _mrd
+                        _m = _mrd(_rendered)
+                        if _m:
+                            equiv_primary_name = _m
                 break
 
         if insert_pos is not None:

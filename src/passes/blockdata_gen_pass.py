@@ -37,9 +37,10 @@ class BlockDataGenPass(Pass):
             raw_indices = m.group(2)
             indices = []
             for part in raw_indices.split(','):
-                try:
-                    indices.append(int(part.strip()))
-                except ValueError:
+                stripped = part.strip()
+                if stripped.isdigit() or (stripped.startswith('-') and stripped[1:].isdigit()):
+                    indices.append(int(stripped))
+                else:
                     indices.append(0)
             return base, indices
         return var_name.lower().strip(), []

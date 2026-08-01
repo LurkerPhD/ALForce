@@ -562,12 +562,9 @@ def _dataclass_to_dict(obj) -> dict:
         return obj
 
     result = {"__type__": type(obj).__name__}
-    try:
-        for f in fields(obj):
-            val = getattr(obj, f.name)
-            result[f.name] = _dataclass_to_dict(val)
-    except TypeError:
-        pass
+    for f in fields(obj):
+        val = getattr(obj, f.name)
+        result[f.name] = _dataclass_to_dict(val)
     return result
 
 
@@ -656,10 +653,7 @@ def _dataclass_from_dict(data: dict):
             if key == "__type__":
                 continue
             kwargs[key] = _dataclass_from_dict(val)
-        try:
-            return cls(**kwargs)
-        except TypeError:
-            return data
+        return cls(**kwargs)
 
     # Not a statement/expression/aux node — try the CppType deserializer.
     rebuilt = cpp_type_from_dict(data)

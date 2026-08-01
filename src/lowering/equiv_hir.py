@@ -23,6 +23,25 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.type_mapping import fstring_type_name, ARR_VIEW_TEMPLATE
 
 
+_INT_RE = re.compile(r'^[+-]?\d+$')
+
+
+def _try_int(s) -> Optional[int]:
+    """Parse ``s`` as a plain integer literal, or return None if symbolic.
+
+    Explicit type check replaces try/except probes so that a genuinely
+    malformed value propagates as a real error instead of being silently
+    treated as a symbol.
+    """
+    if isinstance(s, bool):
+        return None
+    if isinstance(s, int):
+        return s
+    if isinstance(s, str) and _INT_RE.match(s.strip()):
+        return int(s)
+    return None
+
+
 def _elem_byte_size(t: Optional[CppType]) -> int:
     """Get element byte size from a CppType. Falls back to 4 if unknown."""
     if t is None:
@@ -115,11 +134,8 @@ def _make_ref_decl(type_name: str, var_name: str, addr_expr) -> CppVarDecl:
 
 def _offset_str(offset_val: str, elem_sizeof: str) -> str:
     """Generate a byte offset expression, simplified to '0' for zero offset."""
-    try:
-        if int(offset_val) == 0:
-            return "0"
-    except (ValueError, TypeError):
-        pass
+    if _try_int(offset_val) == 0:
+        return "0"
     return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
 
 
@@ -132,10 +148,11 @@ def _try_eval_dimensions(dimensions):
     is_symbolic = False
     for d in dimensions:
         ds = _dim_to_str(d)
-        try:
-            total *= int(ds)
-        except (ValueError, TypeError):
+        dv = _try_int(ds)
+        if dv is None:
             is_symbolic = True
+        else:
+            total *= dv
     if is_symbolic:
         return None, True
     return total, False
@@ -147,11 +164,10 @@ def _compute_extent_expr(dimensions):
     parts = []
     for d in dimensions:
         ds = _dim_to_str(d)
-        try:
-            int(ds)
-            parts.append(ds)
-        except (ValueError, TypeError):
+        if _try_int(ds) is None:
             parts.append(f"({ds})")
+        else:
+            parts.append(ds)
     if len(parts) == 1:
         return parts[0]
     return " * ".join(parts)
@@ -168,16 +184,14 @@ def _linear_offset(indices, dims):
     offset = 0
     stride = 1
     for i in range(len(dims)):
-        try:
-            d = int(dims[i]) if not isinstance(dims[i], int) else dims[i]
-        except (ValueError, TypeError):
+        d = dims[i] if isinstance(dims[i], int) else _try_int(dims[i])
+        if d is None:
             return None
         if i < len(indices):
-            try:
-                idx = int(_expr_val(indices[i]))
-                offset += (idx - 1) * stride
-            except (ValueError, TypeError):
+            idx = _try_int(_expr_val(indices[i]))
+            if idx is None:
                 return None
+            offset += (idx - 1) * stride
         stride *= d
     return offset
 
@@ -204,25 +218,22 @@ def _byte_in_var(member, mtype, symtab=None, int_width=4):
                 ok = True
                 for d in sym.dimensions:
                     ds = _dim_to_str(d)
-                    try:
-                        dims.append(int(ds))
-                    except (ValueError, TypeError):
+                    dv = _try_int(ds)
+                    if dv is None:
                         ok = False
                         break
+                    dims.append(dv)
                 if ok:
                     lin = _linear_offset(idx, dims)
         if lin is None:
-            try:
-                lin = int(_expr_val(idx[0])) - 1
-            except (ValueError, TypeError):
-                lin = 0
+            iv = _try_int(_expr_val(idx[0]))
+            lin = (iv - 1) if iv is not None else 0
         off += lin * elem_sz
     ss = member.get("substr_start")
     if isinstance(ss, dict):
-        try:
-            off += int(ss.get("value", "1")) - 1
-        except (ValueError, TypeError):
-            pass
+        sv = _try_int(ss.get("value", "1"))
+        if sv is not None:
+            off += sv - 1
     return off
 
 
@@ -365,11 +376,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         prim_extent = 1
         if isinstance(ptype, CppArrayType) and ptype.extents:
             for e in ptype.extents:
-                try:
-                    prim_extent *= int(e)
-                except (ValueError, TypeError):
+                ev = _try_int(e)
+                if ev is None:
                     prim_extent = 0
                     break
+                prim_extent *= ev
         if prim_extent == 0:
             continue
         prim_elem_size = _elem_byte_size(ptype)
@@ -384,11 +395,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if not (msym and msym.is_array and msym.dimensions):
                 continue
             alias_total, is_symbolic = _try_eval_dimensions(msym.dimensions)
-            try:
-                _p0_val = int(_expr_val(pidx[0])) if pidx else 1
-                _m0_val = int(_expr_val(midx[0])) if midx else 1
-            except (ValueError, TypeError):
+            _p0v = _try_int(_expr_val(pidx[0])) if pidx else 1
+            _m0v = _try_int(_expr_val(midx[0])) if midx else 1
+            if _p0v is None or _m0v is None:
                 continue
+            _p0_val, _m0_val = _p0v, _m0v
             alias_type = declared.get(mlow)
             alias_elem_size = _elem_byte_size(alias_type)
             alias_byte_total = (alias_total * alias_elem_size) if alias_total is not None else 0
@@ -629,11 +640,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if isinstance(declared.get(_v), CppArrayType) and declared.get(_v).extents:
                     _ext = 1
                     for _e in declared.get(_v).extents:
-                        try:
-                            _ext *= int(_e)
-                        except (ValueError, TypeError):
+                        _ev = _try_int(_e)
+                        if _ev is None:
                             _ext = 0
                             break
+                        _ext *= _ev
                     _sz = _ext * _sz if _ext > 0 else _sz
                 _low = min(_low, _p)
                 _high = max(_high, _p + _sz)
@@ -663,11 +674,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 _cg_ptype = declared.get(_cgp)
                 if isinstance(_cg_ptype, CppArrayType) and _cg_ptype.extents:
                     for _e in _cg_ptype.extents:
-                        try:
-                            _cg_prim_ext *= int(_e)
-                        except (ValueError, TypeError):
+                        _ev = _try_int(_e)
+                        if _ev is None:
                             _cg_prim_ext = 0
                             break
+                        _cg_prim_ext *= _ev
                 _cg_prim_elem_size = _elem_byte_size(_cg_ptype)
                 _cg_prim_byte_extent = _cg_prim_ext * _cg_prim_elem_size
                 if _cg_prim_ext > 0:
@@ -687,10 +698,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     if not (_cmsym and _cmsym.is_array and _cmsym.dimensions):
                         continue
                     _cat, _cat_is_sym = _try_eval_dimensions(_cmsym.dimensions)
-                    try:
-                        _p0 = int(_expr_val(_cg_prim_idx[0])) if _cg_prim_idx else 1
-                        _m0 = int(_expr_val(_cmi[0])) if _cmi else 1
-                    except (ValueError, TypeError):
+                    _p0 = _try_int(_expr_val(_cg_prim_idx[0])) if _cg_prim_idx else 1
+                    _m0 = _try_int(_expr_val(_cmi[0])) if _cmi else 1
+                    if _p0 is None or _m0 is None:
                         continue
                     _cmn_type = declared.get(_cmn)
                     _cmn_elem_size = _elem_byte_size(_cmn_type)
@@ -886,20 +896,17 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if _bml in alias_member_base:
                     _base_prim, _bpi, _bmi = alias_member_base[_bml]
                     if _base_prim.lower() != primary_low:
-                        try:
-                            _pre_br_mlow = _bml
-                            _bpi_tmp, _bmi_tmp = _bpi, _bmi
-                            _curr_mi_tmp = _bm.get("indices", [])
-                            _pmi_tmp = primary_idx
-                        except (ValueError, TypeError):
-                            continue
+                        _pre_br_mlow = _bml
+                        _bpi_tmp, _bmi_tmp = _bpi, _bmi
+                        _curr_mi_tmp = _bm.get("indices", [])
+                        _pmi_tmp = primary_idx
                         # Linearize all index dimensions for correct multi-D offset
                         _bpsym_lo = symtab.lookup(_base_prim) if symtab else None
-                        _bpsym_dims_lo = [int(_dim_to_str(d)) for d in (_bpsym_lo.dimensions if _bpsym_lo and _bpsym_lo.is_array and _bpsym_lo.dimensions else [])]
+                        _bpsym_dims_lo = [_try_int(_dim_to_str(d)) for d in (_bpsym_lo.dimensions if _bpsym_lo and _bpsym_lo.is_array and _bpsym_lo.dimensions else [])]
                         _psym_lo = symtab.lookup(primary_low) if symtab else None
-                        _psym_dims_lo = [int(_dim_to_str(d)) for d in (_psym_lo.dimensions if _psym_lo and _psym_lo.is_array and _psym_lo.dimensions else [])]
+                        _psym_dims_lo = [_try_int(_dim_to_str(d)) for d in (_psym_lo.dimensions if _psym_lo and _psym_lo.is_array and _psym_lo.dimensions else [])]
                         _msym_lo = symtab.lookup(_bml) if symtab else None
-                        _msym_dims_lo = [int(_dim_to_str(d)) for d in (_msym_lo.dimensions if _msym_lo and _msym_lo.is_array and _msym_lo.dimensions else [])]
+                        _msym_dims_lo = [_try_int(_dim_to_str(d)) for d in (_msym_lo.dimensions if _msym_lo and _msym_lo.is_array and _msym_lo.dimensions else [])]
                         _bp_lin = _linear_offset(_bpi_tmp, _bpsym_dims_lo)
                         _p_lin = _linear_offset(_pmi_tmp, _psym_dims_lo)
                         _bm_lin = _linear_offset(_bmi_tmp, _msym_dims_lo)
@@ -907,11 +914,14 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         if _bp_lin is not None and _p_lin is not None and _bm_lin is not None and _m_lin is not None:
                             _byte_off = _bp_lin - _p_lin + _m_lin - _bm_lin
                         else:
-                            _bp0 = int(_expr_val(_bpi_tmp[0])) if _bpi_tmp else 1
-                            _bm0 = int(_expr_val(_bmi_tmp[0])) if _bmi_tmp else 1
-                            _m0 = int(_expr_val(_curr_mi_tmp[0])) if _curr_mi_tmp else 1
-                            _p0 = int(_expr_val(_pmi_tmp[0])) if _pmi_tmp else 1
-                            _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                            _bp0 = _try_int(_expr_val(_bpi_tmp[0])) if _bpi_tmp else 1
+                            _bm0 = _try_int(_expr_val(_bmi_tmp[0])) if _bmi_tmp else 1
+                            _m0 = _try_int(_expr_val(_curr_mi_tmp[0])) if _curr_mi_tmp else 1
+                            _p0 = _try_int(_expr_val(_pmi_tmp[0])) if _pmi_tmp else 1
+                            if _bp0 is None or _bm0 is None or _m0 is None or _p0 is None:
+                                _byte_off = 0
+                            else:
+                                _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
                         _member_elem_name = _cpp_type_name(declared.get(_pre_br_mlow)) if declared.get(_pre_br_mlow) else _ptype_name
@@ -985,19 +995,16 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if primary_low in bridge_primaries and not _pre_emitted_bridge and mlow in alias_member_base:
                     _base_prim, _bpi, _bmi = alias_member_base[mlow]
                     if _base_prim.lower() != primary_low:
-                        try:
-                            _bpi_tmp2, _bmi_tmp2 = _bpi, _bmi
-                            _curr_mi_tmp2 = member_idx
-                            _pmi_tmp2 = primary_idx
-                        except (ValueError, TypeError):
-                            continue
+                        _bpi_tmp2, _bmi_tmp2 = _bpi, _bmi
+                        _curr_mi_tmp2 = member_idx
+                        _pmi_tmp2 = primary_idx
                         # Linearize all index dimensions for correct multi-D offset
                         _bpsym_lo2 = symtab.lookup(_base_prim) if symtab else None
-                        _bpsym_dims_lo2 = [int(_dim_to_str(d)) for d in (_bpsym_lo2.dimensions if _bpsym_lo2 and _bpsym_lo2.is_array and _bpsym_lo2.dimensions else [])]
+                        _bpsym_dims_lo2 = [_try_int(_dim_to_str(d)) for d in (_bpsym_lo2.dimensions if _bpsym_lo2 and _bpsym_lo2.is_array and _bpsym_lo2.dimensions else [])]
                         _psym_lo2 = symtab.lookup(primary_low) if symtab else None
-                        _psym_dims_lo2 = [int(_dim_to_str(d)) for d in (_psym_lo2.dimensions if _psym_lo2 and _psym_lo2.is_array and _psym_lo2.dimensions else [])]
+                        _psym_dims_lo2 = [_try_int(_dim_to_str(d)) for d in (_psym_lo2.dimensions if _psym_lo2 and _psym_lo2.is_array and _psym_lo2.dimensions else [])]
                         _msym_lo2 = symtab.lookup(mlow) if symtab else None
-                        _msym_dims_lo2 = [int(_dim_to_str(d)) for d in (_msym_lo2.dimensions if _msym_lo2 and _msym_lo2.is_array and _msym_lo2.dimensions else [])]
+                        _msym_dims_lo2 = [_try_int(_dim_to_str(d)) for d in (_msym_lo2.dimensions if _msym_lo2 and _msym_lo2.is_array and _msym_lo2.dimensions else [])]
                         _bp_lin2 = _linear_offset(_bpi_tmp2, _bpsym_dims_lo2)
                         _p_lin2 = _linear_offset(_pmi_tmp2, _psym_dims_lo2)
                         _bm_lin2 = _linear_offset(_bmi_tmp2, _msym_dims_lo2)
@@ -1005,10 +1012,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         if _bp_lin2 is not None and _p_lin2 is not None and _bm_lin2 is not None and _m_lin2 is not None:
                             _byte_off = _bp_lin2 - _p_lin2 + _m_lin2 - _bm_lin2
                         else:
-                            _bp0 = int(_expr_val(_bpi_tmp2[0])) if _bpi_tmp2 else 1
-                            _bm0 = int(_expr_val(_bmi_tmp2[0])) if _bmi_tmp2 else 1
-                            _m0 = int(_expr_val(_curr_mi_tmp2[0])) if _curr_mi_tmp2 else 1
-                            _p0 = int(_expr_val(_pmi_tmp2[0])) if _pmi_tmp2 else 1
+                            _bp0 = _try_int(_expr_val(_bpi_tmp2[0])) if _bpi_tmp2 else 1
+                            _bm0 = _try_int(_expr_val(_bmi_tmp2[0])) if _bmi_tmp2 else 1
+                            _m0 = _try_int(_expr_val(_curr_mi_tmp2[0])) if _curr_mi_tmp2 else 1
+                            _p0 = _try_int(_expr_val(_pmi_tmp2[0])) if _pmi_tmp2 else 1
                             _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)
                         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
@@ -1109,15 +1116,16 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     addr_prim = f"&{primary_name}"
                 alias_total = 1
                 for ds in alias_dim_strs:
-                    try:
-                        alias_total *= int(ds)
-                    except (ValueError, TypeError):
+                    dv = _try_int(ds)
+                    if dv is None:
                         alias_total = 0
                         break
-                try:
-                    _off_val = int(p0) - int(m0)
-                    _alias_off = _offset_str(str(_off_val), cpp_name)
-                except (ValueError, TypeError):
+                    alias_total *= dv
+                _p0i = _try_int(p0)
+                _m0i = _try_int(m0)
+                if _p0i is not None and _m0i is not None:
+                    _alias_off = _offset_str(str(_p0i - _m0i), cpp_name)
+                else:
                     _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
                 _use_typed = False
                 if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
@@ -1126,11 +1134,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         pt = prim_sym2.cpp_type
                         if isinstance(pt, CppArrayType) and pt.extents:
                             for e in pt.extents:
-                                try:
-                                    prim_extent *= int(e)
-                                except (ValueError, TypeError):
+                                ev = _try_int(e)
+                                if ev is None:
                                     prim_extent = 0
                                     break
+                                prim_extent *= ev
                         elif isinstance(pt, CppArrayType):
                             prim_extent = 0
                     prim_elem_size = _elem_byte_size(pt) if pt else 4
@@ -1141,10 +1149,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     _byte_off = (_byte_in_var(group[0], prim_type, symtab, int_width)
                                  - _byte_in_var(member, alias_type, symtab, int_width))
                     if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
-                        try:
-                            buf_off = int(p0) - int(m0)
-                        except (ValueError, TypeError):
-                            buf_off = 0
+                        _p0i = _try_int(p0)
+                        _m0i = _try_int(m0)
+                        buf_off = (_p0i - _m0i) if (_p0i is not None and _m0i is not None) else 0
                         if _byte_off >= 0:
                             buf_needed_byte = max(prim_byte_extent, _byte_off + alias_byte_total)
                         else:
@@ -1294,9 +1301,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         stride_name = fstring_type_name(pt.element_type.length)
                     elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
                         stride_name = pt.element_type.name
-                try:
-                    _p0_off = _offset_str(str(int(p0) - 1), stride_name)
-                except (ValueError, TypeError):
+                _p0i = _try_int(p0)
+                if _p0i is not None:
+                    _p0_off = _offset_str(str(_p0i - 1), stride_name)
+                else:
                     _p0_off = f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))"
                 if alias_is_arr and alias_dims:
                     dim_strs = [_dim_to_str(d) for d in alias_dims]
@@ -1356,11 +1364,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                       if hasattr(_prim_type, 'length') else int_width)
                             _alias_total = 1
                             for _ds in dim_strs:
-                                try:
-                                    _alias_total *= int(_ds)
-                                except (ValueError, TypeError):
+                                _dv = _try_int(_ds)
+                                if _dv is None:
                                     _alias_total = 1
                                     break
+                                _alias_total *= _dv
                             _elem_sz = int_width
                             if isinstance(mtype, CppArrayType):
                                 _et = mtype.element_type
@@ -1591,9 +1599,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         _ptype = declared.get(_primary_low)
         _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
         _m0 = _expr_val(_mi[0])
-        try:
-            _m0_off = _offset_str(str(int(_m0) - 1), _mtype_name)
-        except (ValueError, TypeError):
+        _m0i = _try_int(_m0)
+        if _m0i is not None:
+            _m0_off = _offset_str(str(_m0i - 1), _mtype_name)
+        else:
             _m0_off = f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))"
         alias_stmts.append(_make_ref_decl(
             _ptype_name, _primary_low,

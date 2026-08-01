@@ -41,6 +41,20 @@ from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_func_calls
 
 
+_INT_RE = re.compile(r'^[+-]?\d+$')
+
+
+def _try_int(s) -> Optional[int]:
+    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
+    if isinstance(s, bool):
+        return None
+    if isinstance(s, int):
+        return s
+    if isinstance(s, str) and _INT_RE.match(s.strip()):
+        return int(s)
+    return None
+
+
 def _fortran_to_cpp_string(s: str) -> str:
     """Convert a Fortran character literal to a C++ string literal.
 
@@ -305,10 +319,9 @@ class LowerToCppIRPass(Pass):
         _cb_param_map = {}
         for _pn, _pt, _pi in (ctx.param_globals or []):
             if _pi:
-                try:
-                    _cb_param_map[_pn.lower()] = int(_pi)
-                except (ValueError, TypeError):
-                    pass
+                _iv = _try_int(_pi)
+                if _iv is not None:
+                    _cb_param_map[_pn.lower()] = _iv
         if _cb_param_map:
             for _cb in (ctx.common_blocks_ir or []):
                 if not hasattr(_cb, 'members'):
@@ -322,11 +335,11 @@ class LowerToCppIRPass(Pass):
                     _count = 1
                     _new_extents = []
                     for _e in _m.array_extents:
-                        try:
-                            _ev = int(_e)
+                        _ev = _try_int(_e)
+                        if _ev is not None:
                             _count *= _ev
                             _new_extents.append(str(_ev))
-                        except (ValueError, TypeError):
+                        else:
                             _resolved = _cb_param_map.get(_e.lower())
                             if _resolved is not None:
                                 _count *= _resolved
@@ -1134,8 +1147,7 @@ class LowerToCppIRPass(Pass):
                         if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):
                             _init_s = ""
                             if _s.init_expr is not None:
-                                try: _init_s = _s.init_expr.render()
-                                except (TypeError, AttributeError): _init_s = ""
+                                _init_s = _s.init_expr.render()
                             file_static_vars.append(CppGlobalVar(
                                 name=_s.name, type=_s.type,
                                 is_static=True, is_extern=False, init=_init_s,

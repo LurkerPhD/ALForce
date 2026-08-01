@@ -170,19 +170,15 @@ class CommonLoweringPass(Pass):
         if getattr(gs_sym, 'is_array', False) and getattr(gs_sym, 'dimensions', None):
             total_elems = 1
             for d in gs_sym.dimensions:
-                try:
-                    if d.upper is not None and d.lower is not None:
-                        sz = d.upper - d.lower + 1
-                    elif d.upper is not None:
-                        sz = d.upper
-                    else:
-                        sz = 1
-                    if sz < 1:
-                        sz = 1
-                    total_elems *= int(sz)
-                except (ValueError, TypeError):
-                    total_elems = 0
-                    break
+                if d.upper is not None and d.lower is not None:
+                    sz = d.upper - d.lower + 1
+                elif d.upper is not None:
+                    sz = d.upper
+                else:
+                    sz = 1
+                if sz < 1:
+                    sz = 1
+                total_elems *= sz
             if total_elems > 0:
                 return total_elems * elem_size
         return elem_size

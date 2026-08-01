@@ -7,6 +7,7 @@ All functions are pure — state is passed via parameters.
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any
+import re
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
@@ -27,6 +28,20 @@ from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_a
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
+
+
+_INT_RE = re.compile(r'^[+-]?\d+$')
+
+
+def _try_int(s) -> Optional[int]:
+    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
+    if isinstance(s, bool):
+        return None
+    if isinstance(s, int):
+        return s
+    if isinstance(s, str) and _INT_RE.match(s.strip()):
+        return int(s)
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -673,11 +688,11 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     # Detect negative step → use >= instead of <=
     is_neg_step = False
     if step_s is not None:
-        step_stripped = step_s.strip().lstrip("+")
-        try:
-            step_val = int(step_stripped)
+        step_val = _try_int(step_s.strip().lstrip("+"))
+        if step_val is not None:
             is_neg_step = step_val < 0
-        except (ValueError, TypeError):
+        else:
+            # Symbolic step: negative only if it is a unary-minus expression.
             is_neg_step = step_s.strip().startswith("-")
 
     comp_op = " >= " if is_neg_step else " <= "
@@ -1458,10 +1473,8 @@ def _lower_hir_data(stmt, hu, ctx: LowerContext) -> Optional[List[CppStatement]]
                 if use_element_assign:
                     arr_lb = 1
                     if tsym.cpp_type.lower_bounds:
-                        try:
-                            arr_lb = int(tsym.cpp_type.lower_bounds[0])
-                        except (ValueError, IndexError):
-                            arr_lb = 1
+                        lb = _try_int(tsym.cpp_type.lower_bounds[0])
+                        arr_lb = lb if lb is not None else 1
                     for vi, ve in enumerate(val_exprs):
                         idx = CppLiteral(value=str(arr_lb + vi), lit_type="INTEGER")
                         stmts.append(CppExprStmt(expr_obj=CppBinaryOp(

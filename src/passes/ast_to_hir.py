@@ -885,9 +885,9 @@ class FortranASTToHIRPass(Pass):
                             if isinstance(v, dict) and v.get("__type__") == "DataRepeatCount":
                                 cnt_name = v.get("count_name", "")
                                 cnt_val = self._param_values.get(cnt_name, 1)
-                                try:
-                                    cnt_val = int(cnt_val)
-                                except (ValueError, TypeError):
+                                if isinstance(cnt_val, str) and cnt_val.strip().lstrip('-').isdigit():
+                                    cnt_val = int(cnt_val.strip())
+                                elif not isinstance(cnt_val, int):
                                     cnt_val = 1
                                 inner_v = v.get("value")
                                 for _ in range(cnt_val):

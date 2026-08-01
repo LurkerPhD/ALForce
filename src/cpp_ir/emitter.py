@@ -29,7 +29,17 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.expressions import CppExpression
 from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
-from src.abi.types import type_to_string as emit_type
+
+
+# `emit_type` (type_to_string) is imported lazily inside each use site:
+# abi.types imports cpp_ir types, so a module-level import here would
+# create a cycle when `src.abi.types` is imported directly (the emitter
+# is loaded eagerly by src/cpp_ir/__init__.py).
+
+def emit_type(t) -> str:
+    """Lazy wrapper around ``src.abi.types.type_to_string``."""
+    from src.abi.types import type_to_string
+    return type_to_string(t)
 
 
 # ── Statement / body emission helpers ───────────────────────────

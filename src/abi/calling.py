@@ -74,8 +74,8 @@ def expand_void_params(params) -> tuple:
             continue
         if not p.name:
             continue  # unnamed param (alternate return) — no deref
-        if isinstance(p.type, CppArrayType) and p.type.extents:
-            continue  # arrays deferred to phase 2
+        if isinstance(p.type, CppArrayType):
+            continue  # ALL arrays deferred to phase 2 (fixed, assumed-size, assumed-shape)
         # Skip unconditional deref for OPTIONAL scalar params — they may be
         # nullptr. The deref happens inline where needed (via CppPtrDeref or
         # inside present_ checks).
@@ -94,7 +94,7 @@ def expand_void_params(params) -> tuple:
             continue
         if not p.name:
             continue
-        if not (isinstance(p.type, CppArrayType) and p.type.extents):
+        if not isinstance(p.type, CppArrayType):
             continue  # already handled in phase 1
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)

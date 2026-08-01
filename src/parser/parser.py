@@ -4141,7 +4141,12 @@ class FortranParser(_ExprMixin):
             label = 0
 
         # DO label var = start, end [, step]
-        if self.peek().kind == TokenKind.IDENTIFIER:
+        # Accept a keyword token as the loop variable when followed by '=',
+        # e.g. "DO 510 TYPE = 1,NNAME" where TYPE is a lexed keyword.
+        # Guard on the '=' lookahead so infinite-DO forms like
+        # "DO 510 CONTINUE" still fall through to the no-variable path.
+        if (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self._peek_next_kind() == TokenKind.OPERATOR):
             var_name = self.advance().value
             self.expect(TokenKind.OPERATOR, "=")
             start = self.parse_expression()

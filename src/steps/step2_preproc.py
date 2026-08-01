@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Step 2: PREPROCESS — Fortran source preprocessing.
+
+PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
 from typing import List, Optional, Tuple
@@ -25,8 +26,8 @@ def _is_fixed_format(filepath: str) -> bool:
         # positives.  Extract the leading alphabetic stem from the
         # first token so that e.g. ``complex(kind=8),`` is recognised
         # as the keyword COMPLEX rather than as a comment marker.
-        _C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
-                       'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
+        _FORT_C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
+                            'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
@@ -37,7 +38,7 @@ def _is_fixed_format(filepath: str) -> bool:
                         # ``COMPLEX(KIND=8),`` is reduced to ``COMPLEX``.
                         stem = re.match(r'[A-Z_]+', word)
                         keyword = stem.group(0) if stem else word
-                        if keyword not in _C_KEYWORDS:
+                        if keyword not in _FORT_C_KEYWORDS:
                             return True
         except OSError:
             pass
@@ -148,6 +149,82 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
     return False
 
 
+def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
+    """Expand tabs in a fixed-form line using the compiler's column rules.
+
+    Fixed-form source treats tabs as source whitespace (not data), except
+    inside string literals where a tab is a literal character in the value.
+    The *effective* column of each character is what the compiler uses when
+    applying the fixed-form 72-column truncation, so tabs must be expanded
+    before truncation:
+
+    - ifort:    each tab counts as a single character.
+    - gfortran: a tab in columns 1-6 (the label/continuation field) advances
+      the following character to column 7 (the statement field); a tab at
+      column 7 or later counts as a single character.
+
+    Tabs inside string literals are preserved as literal tab characters and
+    still count toward the column position.  If *truncate_at* is non-zero,
+    characters whose effective column exceeds *truncate_at* are dropped
+    (fixed-form ignores columns 73+).
+    """
+    if '\t' not in line:
+        if truncate_at and len(line) > truncate_at:
+            return line[:truncate_at]
+        return line
+    out = []
+    col = 1
+    i = 0
+    n = len(line)
+    in_str = False
+    str_q = ''
+    while i < n:
+        if truncate_at and col > truncate_at:
+            break
+        ch = line[i]
+        if ch == '\t':
+            if in_str:
+                # Literal tab inside a string value: preserve the character,
+                # but still count it toward the column position.
+                out.append('\t')
+                if fc == "gfortran" and col <= 6:
+                    col = 7
+                else:
+                    col += 1
+            elif fc == "gfortran" and col <= 6:
+                # Tab in the label/continuation field: the following
+                # character starts the statement field at column 7.
+                out.append(' ' * (7 - col))
+                col = 7
+            else:
+                out.append(' ')
+                col += 1
+            i += 1
+        elif in_str:
+            out.append(ch)
+            col += 1
+            i += 1
+            if ch == str_q:
+                if i < n and line[i] == str_q:
+                    # Doubled quote: escaped quote inside a literal.
+                    out.append(line[i])
+                    col += 1
+                    i += 1
+                else:
+                    in_str = False
+        elif ch in "'\"":
+            in_str = True
+            str_q = ch
+            out.append(ch)
+            col += 1
+            i += 1
+        else:
+            out.append(ch)
+            col += 1
+            i += 1
+    return ''.join(out)
+
+
 def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     """Join fixed-format Fortran continuation lines.
 
@@ -159,8 +236,14 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     fixed-format lexer can still apply column rules.
 
     Rules applied:
-    - Columns 73+ are truncated (fixed-format ignores them)
+    - Columns 73+ are truncated (fixed-format ignores them); tabs are expanded
+      per the compiler's column rules (see _expand_fixed_form_tabs) before
+      truncation so the effective column is used
     - Lines with non-blank, non-zero, non-tab in column 6 are continuations
+    - A line that ends inside an open character literal forces the next
+      non-blank, non-comment line to be a continuation (F77 char-context
+      rule) — blank and comment lines in between are skipped without
+      breaking the chain
     - Blank lines (cols 1-72 all spaces) are skipped — they don't break
       the continuation chain
     - Short lines (len < 7) are padded to at least 7 chars so column
@@ -169,25 +252,30 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     - Inline comments (!) are stripped from each logical line after joining,
       but continuation fragments that join within a string literal are not
       stripped (to avoid treating ! inside a string as an inline comment).
+    - A continued character literal spans only columns 7-72 of each physical
+      line; columns 73+ (sequence-number field) never become part of the
+      literal value.
     """
-    # Step 1: normalize, handle $, truncate at 72.
-    # Tabs are kept as-is during truncation (they count as 1 char each).
-    # Tab expansion happens later in the lexer, AFTER column-72 truncation.
-    _truncate_at_72 = True
+    # Step 1: normalize, handle $, and apply fixed-form column rules.
+    # gfortran and ifort both truncate fixed-form lines at column 72
+    # (the F77 punch-card limit).  Tabs are expanded per the compiler's
+    # column rules BEFORE truncation so the effective column is used.
+    _TRUNCATE_AT = 72
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
         # Strip VMS $ terminator at end of line (acts as statement separator
         # in VMS fixed-format Fortran). Only strip $ when it appears at the
         # end (possibly trailing whitespace), not inside string literals.
-        # When $ is present, skip the fixed-format 72-char truncation because
+        # When $ is present, skip the fixed-format truncation because
         # VMS systems didn't have the punch-card column limit.
         had_dollar = stripped.rstrip('\n\r').endswith('$')
         stripped = stripped.rstrip('\n\r').rstrip('$')
-        # Fixed-format: cols 73+ are ignored (unless $ was present)
-        if not had_dollar and len(stripped) > 72:
-            stripped = stripped[:72]
-        processed.append(stripped)
+        # Fixed-format: cols beyond limit are ignored (unless $ was present)
+        if had_dollar:
+            processed.append(_expand_fixed_form_tabs(stripped, fc))
+        else:
+            processed.append(_expand_fixed_form_tabs(stripped, fc, truncate_at=_TRUNCATE_AT))
 
     # Step 2: remove trailing empty line
     while processed and processed[-1] == '':
@@ -196,6 +284,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     # Step 3: join continuations
     result = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
+    prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line in processed:
         # Check for comment line: C/c/* in column 1 — they must be detected
         # BEFORE padding, since padding pushes the comment char out of col 1.
@@ -203,52 +292,59 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # used even in fixed-format files by modern Fortran compilers).
         is_comment = bool(line) and line[0] in 'Cc*!'
 
-        # Handle tab-format lines (DEC extension, enabled via -fdec):
-        # gfortran with -fdec treats tabs in columns 1-6 as tab-format.
-        # ifort does NOT use -fdec, so skip tab-format handling for ifort
-        # to avoid changing C++ output that would then DIFF against ifort's
-        # Fortran baseline.
-        if fc == "gfortran" and not is_comment:
-            tab_pos = line.find('\t')
-            if 0 <= tab_pos < 6:
-                # Tab-format: reconstruct with standard 6-column prefix
-                after_tab = line[tab_pos + 1:]
-                line = '      ' + after_tab  # 6 spaces + statement content
-                # Re-truncate at 72 after reconstruction
-                if len(line) > 72:
-                    line = line[:72]
-
         if len(line) < 7:
             # Short line: pad to at least 7 chars by appending spaces on the right,
             # NOT prepending on the left, which would shift the column-6 continuation
             # marker out of position.
             line = line.ljust(7)
 
-        # Check if line is blank (cols 1-72 all spaces) — skip it
-        if line.rstrip(' ') == '':
+        # If the accumulated logical line still has an open character literal,
+        # the character context (not the column-6 marker) is the continuation
+        # indicator: the next non-blank, non-comment line keeps the literal
+        # going until its closing quote.  Blank and comment lines in between
+        # are skipped without breaking the chain.
+        prev_in_string = _is_inside_string(result[-1]) if result else False
+
+        # In a character context, columns 73+ belong to the sequence-number
+        # field and are ignored, so blank-line detection must look at cols 7-72.
+        check_line = line[:72] if prev_in_string else line
+        if check_line.rstrip(' ') == '':
             continue
 
         # Skip comment lines — they don't participate in the continuation chain
         if is_comment:
             continue
 
-        # Save original length before column-72 padding so we can compute
-        # how much filler was added (72 - orig_len).  This matters for
+        # Save original length before padding so we can compute
+        # how much filler was added.  This matters for
         # string-literal continuations: ifort does NOT preserve trailing
         # column-filler spaces inside continued character literals, so we
         # must strip them when joining inside a string.
         orig_len = len(line)
 
+        # Character context: the continued literal only spans cols 7-72 of
+        # each physical line.  Cols 73+ are ignored (sequence-number field),
+        # so truncate before joining.
+        if prev_in_string and len(line) > 72:
+            line = line[:72]
+            cur_overflow = 0  # already excluded from the content
+        else:
+            # Cols 73+ of a non-truncated line stay in the joined text and
+            # must be trimmed when the next line joins in a character context.
+            cur_overflow = max(0, orig_len - 72)
+
         # Fixed-format: each physical line contributes columns 7-72
         # (66 chars). Lines shorter than 72 cols are padded with spaces
         # before concatenation — this is essential for token splitting
         # across continuation lines (e.g., DIMENSION + NUMS → DIMENSION NUMS).
+        # Padding is always to 72 regardless of truncation limit, because
+        # it's about continuation-line token alignment, not truncation.
         if len(line) < 72:
             line = line + ' ' * (72 - len(line))
-        cur_pad = 72 - orig_len
+        cur_pad = max(0, 72 - orig_len)
 
         cont_char = line[5]
-        if cont_char not in (' ', '0', '\t') and result:
+        if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:
             # Continuation: check if previous logical line is inside a string
             # literal or a Hollerith constant.  In either case, do NOT strip
             # inline comments (!), and strip column-72 filler (ifort does not
@@ -259,6 +355,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             if not inside_string and not inside_hollerith:
                 stmt = _strip_inline_comment(stmt)
             else:
+                # Character context: cols 73+ (sequence area) of the previous
+                # physical line are never part of the literal value.
+                if prev_overflow > 0:
+                    result[-1] = result[-1][:-prev_overflow]
                 # Column-72 filler handling:
                 # - gfortran: preserve filler (standard F77 column padding)
                 # - ifort: strip filler (does not pad short lines)
@@ -274,8 +374,10 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             line = _strip_inline_comment(line)
             result.append(line)
             prev_pad = 0  # reset for new logical line
+            prev_overflow = 0
 
         prev_pad = cur_pad
+        prev_overflow = cur_overflow
 
     result = [l.rstrip(chr(36)) for l in result]
     return [l + '\n' for l in result]

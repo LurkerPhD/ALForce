@@ -22,6 +22,23 @@ from src.ast_nodes import (
 )
 
 
+from src.parser._expr_mixin import _ExprMixin
+
+
+# ── Fortran kind constants (Fortran 2008 Table 7.2) ────────────────
+# KIND() returns:
+_KIND_CHARACTER = 1        # default character kind
+_KIND_DEFAULT_INT = 4      # default integer kind
+_KIND_SINGLE_REAL = 4      # default real (single precision) kind
+_KIND_DOUBLE = 8           # double precision kind
+# SELECTED_INT_KIND(P): returns kind such that -10^P < n < 10^P
+_INT_KIND_4_MAX_RANGE = 9
+_INT_KIND_8_MAX_RANGE = 18
+# SELECTED_REAL_KIND(P): returns kind with at least P decimal digits of precision
+_REAL_KIND_4_MAX_PREC = 6
+_REAL_KIND_8_MAX_PREC = 15
+
+
 class ParseError(Exception):
     def __init__(self, msg: str, token: Optional[Token] = None):
         if token:
@@ -29,14 +46,24 @@ class ParseError(Exception):
         super().__init__(msg)
 
 
-class FortranParser:
-    """Recursive descent parser for Fortran 77/90."""
+class FortranParser(_ExprMixin):
+    """Recursive descent parser for Fortran 77/90.
+    
+    Expression parsing is delegated to ``_ExprMixin`` (in ``_expr_mixin.py``)
+    via multiple inheritance.  All other parsing methods remain on this class.
+    """
 
-    def __init__(self, tokens: List[Token], source_file: str = ""):
+    def __init__(self, tokens: List[Token], source_file: str = "",
+                 diagnostics: 'DiagnosticCollector' = None):
         self.tokens = tokens
         self.pos = 0
         self.source_file = source_file
         self.errors: list = []  # non-fatal parse errors from error recovery
+        # Lazy import to avoid circular dependency
+        if diagnostics is None:
+            from src.diagnostics import DiagnosticCollector
+            diagnostics = DiagnosticCollector()
+        self.diagnostics = diagnostics
         # Accumulated PARAMETER values: name.lower() -> int
         self._param_values: Dict[str, int] = {}
         # Accumulated NAMELIST group names: group_name.lower() -> bool
@@ -83,18 +110,17 @@ class FortranParser:
                     if isinstance(a0, Literal):
                         lt = a0.lit_type.upper()
                         if lt == "DOUBLE":
-                            return 8  # double precision
+                            return _KIND_DOUBLE
                         elif lt == "REAL":
-                            return 4  # single precision
+                            return _KIND_SINGLE_REAL
                         elif lt == "INTEGER":
-                            return 4  # default integer kind
+                            return _KIND_DEFAULT_INT
                         elif lt == "CHARACTER":
-                            return 1  # default character kind
+                            return _KIND_CHARACTER
                     elif isinstance(a0, Identifier):
                         pass
                 return None
             elif name == "SELECTED_INT_KIND":
-                # selected_int_kind(P): returns 4 for P <= 9, 8 for P <= 18
                 if args:
                     a0 = args[0]
                     P = None
@@ -106,13 +132,12 @@ class FortranParser:
                     elif isinstance(a0, Identifier):
                         P = self._param_values.get(a0.name.lower())
                     if P is not None:
-                        if P <= 9:
-                            return 4
-                        elif P <= 18:
-                            return 8
+                        if P <= _INT_KIND_4_MAX_RANGE:
+                            return _KIND_DEFAULT_INT
+                        elif P <= _INT_KIND_8_MAX_RANGE:
+                            return _KIND_DOUBLE
                 return None
             elif name == "SELECTED_REAL_KIND":
-                # selected_real_kind(P): returns 4 for P <= 6, 8 for P <= 15
                 if args:
                     a0 = args[0]
                     P = None
@@ -124,10 +149,10 @@ class FortranParser:
                     elif isinstance(a0, Identifier):
                         P = self._param_values.get(a0.name.lower())
                     if P is not None:
-                        if P <= 6:
-                            return 4
-                        elif P <= 15:
-                            return 8
+                        if P <= _REAL_KIND_4_MAX_PREC:
+                            return _KIND_SINGLE_REAL
+                        elif P <= _REAL_KIND_8_MAX_PREC:
+                            return _KIND_DOUBLE
                 return None
         return None
 
@@ -144,10 +169,27 @@ class FortranParser:
     def expect(self, kind: TokenKind, value: Optional[str] = None) -> Token:
         tok = self.advance()
         if tok.kind != kind:
+            self._emit_parse_error(f"Expected {kind.name}, got {tok.kind.name}", tok)
             raise ParseError(f"Expected {kind.name}", tok)
         if value is not None and tok.value.upper() != value.upper():
+            self._emit_parse_error(f"Expected '{value}', got '{tok.value}'", tok)
             raise ParseError(f"Expected '{value}'", tok)
         return tok
+
+    def _token_location(self, token: Token) -> 'SourceLocation':
+        """Create a SourceLocation from a Token."""
+        from src.diagnostics import SourceLocation
+        return SourceLocation(
+            file=self.source_file,
+            line=token.line,
+            col=token.col,
+        )
+
+    def _emit_parse_error(self, message: str, token: Token):
+        """Emit a parse error to the DiagnosticCollector."""
+        from src.diagnostics import Diagnostic
+        loc = self._token_location(token)
+        self.diagnostics.emit(Diagnostic.error("E010", message, loc))
 
     def match(self, kind: TokenKind, value: Optional[str] = None) -> bool:
         tok = self.peek()
@@ -407,6 +449,9 @@ class FortranParser:
             return parse_method()
         except ParseError as e:
             self.errors.append(str(e))
+            # Emit to DiagnosticCollector if a token context is available
+            tok = self.peek()
+            self._emit_parse_error(str(e), tok)
             self.skip_to_eol()
             return None
 
@@ -503,13 +548,32 @@ class FortranParser:
             stmt = self.parse_statement()
             if stmt is not None:
                 if label:
-                    stmt.label = label
+                    if isinstance(stmt, DoLoop) and stmt.label:
+                        # Distinct statement label before a DO -- insert a
+                        # labeled CONTINUE so GOTOs have a target before
+                        # the loop, and don't overwrite the DO's label.
+                        # (e.g. "55 DO 56 I = 1, N": 55 is a statement label,
+                        #  56 is the DO's termination label).
+                        if stmt.label != label:
+                            cont = ASTNode(NodeType.CONTINUE)
+                            cont.label = label
+                            body.append(cont)
+                    else:
+                        stmt.label = label
                 if construct_name:
                     # Set construct_name on the parsed construct (DoLoop, etc.)
                     if isinstance(stmt, DoLoop):
                         stmt.construct_name = construct_name
                 body.append(stmt)
             else:
+                if label:
+                    # Labeled END statement (e.g. "99 END PROGRAM name").
+                    # parse_statement() doesn't handle END, but the label
+                    # needs a target for GOTO.  Create a CONTINUE node to
+                    # preserve the label.
+                    cont = ASTNode(NodeType.CONTINUE)
+                    cont.label = label
+                    body.append(cont)
                 self.skip_to_eol()
 
     def _parse_do_body(self, body: list, end_label: int = 0):
@@ -598,6 +662,65 @@ class FortranParser:
 
         prog = Program(name=name, source_file=self.source_file)
         self._parse_remaining_into_body(prog.body)
+        # Handle CONTAINS section (F90 nested subprograms)
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            self.advance()
+            self.skip_to_eol()
+            self.skip_eol()
+            while self.peek().kind not in (TokenKind.EOF,):
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                if self.peek().kind != TokenKind.KEYWORD:
+                    self.skip_to_eol()
+                    self.skip_eol()
+                    continue
+                is_elemental, is_recursive = self._skip_func_prefixes()
+                if self.peek().kind != TokenKind.KEYWORD:
+                    continue
+                kw = self.peek().value.upper()
+                if kw == "SUBROUTINE":
+                    child = self.parse_subroutine()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    prog.contains.append(child)
+                    self.skip_eol()
+                elif kw == "FUNCTION":
+                    child = self.parse_function()
+                    child.is_elemental = is_elemental
+                    child.is_recursive = child.is_recursive or is_recursive
+                    prog.contains.append(child)
+                    self.skip_eol()
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                    save = self.pos
+                    self.advance()
+                    is_func = False
+                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                        is_func = True
+                    self.pos = save
+                    if is_func:
+                        child = self._parse_typed_function()
+                        child.is_elemental = is_elemental
+                        child.is_recursive = child.is_recursive or is_recursive
+                        prog.contains.append(child)
+                        self.skip_eol()
+                    else:
+                        self.advance()
+                        self.skip_to_eol()
+                        self.skip_eol()
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            # Consume the END PROGRAM [name]
+            if self.match(TokenKind.KEYWORD, "END"):
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD:
+                    self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
+                self.skip_to_eol()
+                while self.peek().kind == TokenKind.IDENTIFIER:
+                    self.advance()
         return prog
 
     def _read_spaced_name(self) -> str:
@@ -1920,11 +2043,11 @@ class FortranParser:
                                 self.advance()
                                 dims.append([":"])
                             else:
-                                bound = self.parse_expression()
+                                bound = self._read_dim_expr()
                                 if bound is not None:
                                     if self.match(TokenKind.DELIMITER, ":"):
                                         self.advance()
-                                        upper = self.parse_expression()
+                                        upper = self._read_dim_expr()
                                         dims.append([bound, upper if upper is not None else ":"])
                                     else:
                                         dims.append([bound])
@@ -1958,6 +2081,13 @@ class FortranParser:
         # Parse variable list
         self._parse_variable_list(decl)
 
+        # Propagate declaration-level DIMENSION to per-variable dimensions
+        # (e.g., integer, dimension(3) :: num → each variable gets dims)
+        if decl.dimension:
+            for vi in decl.variables:
+                if not vi.dimension:
+                    vi.dimension = list(decl.dimension)
+
         # Store PARAMETER values for later KIND resolution
         if "PARAMETER" in captured_attrs:
             for _vi in decl.variables:
@@ -1983,6 +2113,22 @@ class FortranParser:
 
         return decl
 
+    def _read_dim_expr(self):
+        """Read dimension expression tokens until delimiter. Returns int or str."""
+        parts = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
+                break
+            parts.append(self.advance().value)
+        if not parts:
+            return None
+        combined = "".join(parts)
+        try:
+            return int(combined)
+        except ValueError:
+            return combined
+
     def _parse_variable_list(self, decl: Declaration):
         """Parse comma-separated variable list with optional dimensions."""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
@@ -2007,10 +2153,17 @@ class FortranParser:
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 # Fortran ignores spaces within identifiers: merge consecutive
                 # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                # BUT: two adjacent bare IDENTIFIER tokens are separate vars,
+                # e.g. "real*8 uvect0 sfdamvect1" has two variables.
+                _is_ident_name = name_tok.kind == TokenKind.IDENTIFIER
                 while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    if _is_ident_name and self.peek().kind == TokenKind.IDENTIFIER:
+                        break  # two bare identifiers = separate variables
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
+                    if _next.kind == TokenKind.KEYWORD:
+                        _is_ident_name = False
                 dims = []
                 # Helper to read a dimension bound expression until a delimiter
                 def _read_dim_expr():
@@ -2168,10 +2321,17 @@ class FortranParser:
                 name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
                 # Fortran ignores spaces within identifiers: merge consecutive
                 # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
+                # BUT: two adjacent bare IDENTIFIER tokens are separate vars,
+                # e.g. "real*8 uvect0 sfdamvect1" has two variables.
+                _is_ident_name = name_tok.kind == TokenKind.IDENTIFIER
                 while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+                    if _is_ident_name and self.peek().kind == TokenKind.IDENTIFIER:
+                        break  # two bare identifiers = separate variables
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
+                    if _next.kind == TokenKind.KEYWORD:
+                        _is_ident_name = False
                 dims = []
                 # Helper to read a dimension bound expression until a delimiter
                 def _read_dim_expr():
@@ -2499,7 +2659,12 @@ class FortranParser:
         if self.match(TokenKind.EOL) or self.match(TokenKind.EOF):
             self.skip_to_eol()
             # SAVE without list means save all eligible variables
-            return ASTNode(NodeType.DECLARATION)
+            from src.ast_nodes import Declaration as DeclNode
+            node = DeclNode()
+            node.__dict__["__type__"] = "Declaration"
+            node.__dict__["var_type"] = "SAVE"
+            node.__dict__["variables"] = []
+            return node
         # SAVE with list: save a, b, c
         from src.ast_nodes import Declaration as DeclNode
         vars_list = []
@@ -2948,7 +3113,8 @@ class FortranParser:
                             self.pos = saved_pos  # not a repeat count
                     if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                              TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
-                                             TokenKind.HEX_LIT):
+                                             TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                                             TokenKind.BINARY_LIT):
                         val_node = self.parse_literal()
                         if repeat_count_param:
                             ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": val_node})
@@ -2982,10 +3148,12 @@ class FortranParser:
                             self.advance()  # consume (
                             re_val, im_val = None, None
                             re_sign = ""
+                            re_is_double = False
                             if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                 re_sign = self.advance().value
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
+                                re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                 re_lit = self.parse_literal()
                                 re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
                             elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -2993,10 +3161,12 @@ class FortranParser:
                             if re_val is not None and self.match(TokenKind.DELIMITER, ","):
                                 self.advance()  # consume ,
                                 im_sign = ""
+                                im_is_double = False
                                 if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                     im_sign = self.advance().value
                                 if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                          TokenKind.DOUBLE_LIT):
+                                    im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                     im_lit = self.parse_literal()
                                     im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
                                 elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -3022,7 +3192,7 @@ class FortranParser:
                                             im_val = "-" + im_val
                                     else:
                                         im_val = -im_val
-                                    lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                    lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
                                     for _ in range(repeat_count):
                                         ds.values.append(Literal(
                                             value=(re_val, im_val),
@@ -3048,10 +3218,12 @@ class FortranParser:
                         re_val, im_val = None, None
                         # Handle optional sign before real part: (+1.2, ...) or (-1.2, ...)
                         re_sign = ""
+                        re_is_double = False
                         if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                             re_sign = self.advance().value
                         if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                  TokenKind.DOUBLE_LIT):
+                            re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                             re_lit = self.parse_literal()
                             re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
                         elif self.peek().kind == TokenKind.IDENTIFIER:
@@ -3060,17 +3232,19 @@ class FortranParser:
                             self.advance()  # consume ,
                             # Handle optional sign before imag part: (..., +3.4) or (..., -3.4)
                             im_sign = ""
+                            im_is_double = False
                             if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
                                 im_sign = self.advance().value
                             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                                      TokenKind.DOUBLE_LIT):
+                                im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
                                 im_lit = self.parse_literal()
                                 im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
                             elif self.peek().kind == TokenKind.IDENTIFIER:
                                 im_val = self.advance().value  # PARAMETER name
                             if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
                                 self.advance()  # consume )
-                                lit_type = "DOUBLE_COMPLEX" if ("d" in str(re_val).lower() or "d" in str(im_val).lower()) else "COMPLEX"
+                                lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
                                 for _ in range(repeat_count):
                                     ds.values.append(Literal(
                                         value=(re_val, im_val),
@@ -3189,10 +3363,8 @@ class FortranParser:
                 else:
                     end = start  # single char: (i:i)
                 self.expect(TokenKind.DELIMITER, ")")
-                if isinstance(target, dict):
-                    target["__type__"] = "SubstringRef"
-                    target["start"] = start
-                    target["end"] = end
+                from src.ast_nodes import SubstringRef
+                target = SubstringRef(target=target, start=start, end=end)
 
             # Check for assignment: target = expr
             if self.match(TokenKind.OPERATOR, "="):
@@ -3224,7 +3396,13 @@ class FortranParser:
     def parse_call(self) -> Call:
         """Parse CALL statement."""
         self.advance()  # CALL
-        name = self.advance().value
+        name_token = self.advance()
+        name = name_token.value
+        # Fortran ignores spaces in subroutine names: merge consecutive
+        # IDENTIFIER/KEYWORD/INTEGER_LIT tokens (e.g. "A4 2 K8" → "A42K8").
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
+            _next = self.advance()
+            name += _next.value
 
         args = []
         alt_labels = []
@@ -3358,21 +3536,19 @@ class FortranParser:
         # where it might be parsed without parens (just skip to end of statement).
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
-            # Read the first pointer name
-            name = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                name = self.advance().value
-            # Skip any remaining arguments (comma-separated)
-            while self.match(TokenKind.DELIMITER, ","):
+            names = []
+            # Collect all comma-separated pointer names
+            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                names.append(self.advance().value)
+                if not self.match(TokenKind.DELIMITER, ","):
+                    break
                 self.advance()
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    self.advance()
             self.expect(TokenKind.DELIMITER, ")")
-            return NullifyStmt(name=name)
+            return NullifyStmt(names=names)
         else:
             # No parens — just consume remaining tokens until EOL
             self.skip_to_eol()
-            return NullifyStmt(name="")
+            return NullifyStmt(names=[])
 
     # ── Control flow ───────────────────────────────────────────
 
@@ -4117,7 +4293,8 @@ class FortranParser:
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 # Check if identifier is followed by '(' → function call as format
                 save_pos = self.pos
-                fmt_name = self.advance().value
+                fmt_tok = self.advance()
+                fmt_name = fmt_tok.value.lower() if fmt_tok.kind == TokenKind.KEYWORD else fmt_tok.value
                 if self.match(TokenKind.DELIMITER, "("):
                     # Function call as format: print func(args), items
                     self.pos = save_pos
@@ -4222,6 +4399,8 @@ class FortranParser:
                         elif ident_value.lower() in self._namelist_groups:
                             # F77-style namelist group: write(unit, groupname)
                             io.nml_group = ident_value
+                        else:
+                            io.fmt = ident_value  # positional format variable
                     elif self.peek().kind == TokenKind.STRING_LIT:
                         io.fmt = self.advance().value
                     elif self.match(TokenKind.DELIMITER, ","):
@@ -4328,8 +4507,22 @@ class FortranParser:
 
     def _parse_io_specifier_value(self, io: IoStatement, spec: str):
         """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""
+        spec_map = {
+            "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
+            "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
+            "STATUS": "status", "ACCESS": "access", "FORM": "form",
+            "RECL": "recl", "BLANK": "blank", "POSITION": "position",
+            "ACTION": "action", "DELIM": "delim", "PAD": "pad",
+            "ADVANCE": "advance", "NML": "nml_group",
+            "POS": "pos",
+        }
+        attr = spec_map.get(spec, spec.lower())
         if self.peek().kind == TokenKind.STRING_LIT:
-            val = self.advance().value.strip("'\"")
+            val = self.advance().value
+            # For FILE/NAME, preserve Fortran quotes to distinguish string
+            # literals from variable references.
+            if attr not in ("file", "name"):
+                val = val.strip("'\"")
         elif self.peek().kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -4348,16 +4541,6 @@ class FortranParser:
         else:
             val = self.advance().value
 
-        spec_map = {
-            "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
-            "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
-            "STATUS": "status", "ACCESS": "access", "FORM": "form",
-            "RECL": "recl", "BLANK": "blank", "POSITION": "position",
-            "ACTION": "action", "DELIM": "delim", "PAD": "pad",
-            "ADVANCE": "advance", "NML": "nml_group",
-            "POS": "pos",
-        }
-        attr = spec_map.get(spec, spec.lower())
         setattr(io, attr, val)
 
     def _parse_inquire_specifier_value(self, io: IoStatement, spec: str):
@@ -4366,7 +4549,11 @@ class FortranParser:
         token_kind = self.peek().kind
 
         if token_kind == TokenKind.STRING_LIT:
-            val = self.advance().value.strip("'\"")
+            val = self.advance().value
+            # For FILE/NAME, preserve Fortran quotes to distinguish string
+            # literals from variable references (matching _parse_io_specifier_value).
+            if spec.upper() not in ("FILE", "NAME"):
+                val = val.strip("'\"")
         elif token_kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -4563,425 +4750,8 @@ class FortranParser:
         return fmt
 
     # ── Expressions ────────────────────────────────────────────
-
-    # Operator precedence (higher = tighter binding)
-    # Fortran: ** > * / > + - (binary) > // > comparisons > .NOT. > .AND. > .OR. > .EQV./.NEQV.
-    # = at lowest precedence for keyword=value in struct constructors
-    _PREC = {
-        "**": 10,
-        "*": 9, "/": 9,
-        "+": 8, "-": 8,
-        "//": 7,
-        ".EQ.": 6, ".NE.": 6, ".LT.": 6, ".LE.": 6, ".GT.": 6, ".GE.": 6,
-        "==": 6, "/=": 6, "<=": 6, ">=": 6, "<": 6, ">": 6,
-        ".NOT.": 5,
-        ".AND.": 4,
-        ".OR.": 3,
-        ".EQV.": 2, ".NEQV.": 2,
-        "=": 1,
-    }
-
-    # Logical operators that stop_at_logical should break on
-    _LOGICAL_OPS = {".AND.", ".OR.", ".EQV.", ".NEQV."}
-
-    # Comparison operators
-    _CMP_OPS = {".EQ.", ".NE.", ".LT.", ".LE.", ".GT.", ".GE.",
-                "==", "/=", "<=", ">=", "<", ">"}
-
-    def _get_prec(self, op: str) -> int:
-        return self._PREC.get(op.upper(), 0)
-
-    def parse_expression(self, *, stop_at_logical: bool = False,
-                         min_prec: int = 0) -> Optional[ASTNode]:
-        """Parse an expression using precedence climbing.
-        When stop_at_logical=True, stops before consuming .AND./.OR./.EQV./.NEQV.
-        """
-        tok = self.peek()
-        # Handle parenthesized expression
-        if tok.kind == TokenKind.DELIMITER and tok.value == "(":
-            self.advance()
-            left = self.parse_expression(stop_at_logical=stop_at_logical)
-            if left is None:
-                return None
-            # Check for complex literal: (real, imag) in assignment/expression context
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()  # consume ,
-                right = self.parse_expression(stop_at_logical=stop_at_logical)
-                self.expect(TokenKind.DELIMITER, ")")
-                # Both parts may be literals or expressions, store as tuple for codegen
-                return Literal(value=(left, right), lit_type="COMPLEX")
-            self.expect(TokenKind.DELIMITER, ")")
-        # Handle unary operators
-        elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
-            self.advance()
-            # In Fortran, ** binds tighter than unary -/+:  -1.3**2 = -(1.3**2)
-            # But unary -/+ binds tighter than * and +:  -A*B+C = ((-A)*B)+C
-            # Use min_prec = prec("**") so only ** binds inside the operand
-            unary_min_prec = max(min_prec, self._get_prec("**"))
-            operand = self.parse_expression(min_prec=unary_min_prec)
-            if operand is None:
-                return None
-            left = UnaryOp(op=tok.value, operand=operand)
-        elif tok.kind == TokenKind.OPERATOR and tok.value.upper() == ".NOT.":
-            self.advance()
-            operand = self.parse_expression(min_prec=self._get_prec(".NOT."))
-            if operand is None:
-                return None
-            left = UnaryOp(op=".NOT.", operand=operand)
-        else:
-            left = self.parse_primary()
-
-        if left is None:
-            return None
-
-        # ── Loop: interleave binary operators and % member access ──
-        while True:
-            # ── Precedence climbing for binary operators ──
-            while self.peek().kind == TokenKind.OPERATOR:
-                op_tok = self.peek()
-                op_val = op_tok.value.upper()
-                prec = self._get_prec(op_val)
-
-                # Stop if precedence too low for this context
-                if prec < min_prec:
-                    break
-
-                # In comparator context, stop at logical operators
-                if stop_at_logical and op_val in self._LOGICAL_OPS:
-                    break
-
-                # Only consume if it's a known binary operator
-                if prec == 0:
-                    break
-
-                self.advance()
-
-                # Right-associative for **, left for everything else
-                next_min_prec = prec if op_val == "**" else prec + 1
-
-                # Comparisons: right operand stops at .AND./.OR.
-                right_stop = op_val in self._CMP_OPS
-                right = self.parse_expression(stop_at_logical=right_stop,
-                                              min_prec=next_min_prec)
-                if right:
-                    left = BinaryOp(op=op_val, left=left, right=right)
-                else:
-                    break
-                continue  # stay in binary-operator loop for chaining
-
-            # Handle Fortran % or DEC STRUCTURE . member access (repeated for chaining)
-            if not self.match(TokenKind.DELIMITER, "%") and not self.match(TokenKind.DELIMITER, "."):
-                break  # no % or . → done
-
-            delim = self.advance().value  # consume % or .
-            member_name = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                member_name = self.advance().value
-            # Lowercase member names (Fortran is case-insensitive, but C++ struct members
-            # use lowercase from the declaration). Keywords like IN are tokenized uppercase.
-            member_name = member_name.lower()
-            left = MemberAccess(target=left, member=member_name)
-
-            # Check for array subscript after %member: o%member(1) or o%member(1:3)
-            # This handles both single indices and array slices with ':'
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # consume (
-                indices = self._parse_expression_list()
-                self.expect(TokenKind.DELIMITER, ")")
-
-                # Extract the original base variable name from the MemberAccess chain
-                base_name = member_name
-                if isinstance(left, MemberAccess):
-                    t = left.target
-                    while isinstance(t, MemberAccess):
-                        t = t.target
-                    if hasattr(t, 'name'):
-                        base_name = t.name
-                # Convert to MemberArrayRef dict (same pattern as parse_assignment_or_call)
-                left = {
-                    "__type__": "MemberArrayRef",
-                    "member": member_name,
-                    "indices": indices,
-                    "target_name": base_name,
-                }
-                # After MemberArrayRef, further %member chaining possible:
-                # o%items(1:3)%value — loop will handle the trailing %value
-
-        return left
-
-    def parse_primary(self) -> Optional[ASTNode]:
-        """Parse a primary expression."""
-        tok = self.peek()
-        # Logical literals: .TRUE., .FALSE.
-        if tok.kind == TokenKind.OPERATOR and tok.value.upper() in (".TRUE.", ".FALSE."):
-            self.advance()
-            return Literal(value=tok.value.upper() == ".TRUE.", lit_type="LOGICAL")
-        if tok.kind == TokenKind.HOLLERITH:
-            self.advance()
-            return Literal(value=tok.value, lit_type="HOLLERITH")
-        if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                        TokenKind.HEX_LIT):
-            return self.parse_literal()
-        if tok.kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
-                        TokenKind.HEX_LIT):
-            return self.parse_literal()
-        elif tok.kind == TokenKind.DELIMITER and tok.value == "[":
-            # F90 array constructor: [val, val, ...]
-            self.advance()
-            values = self._parse_expression_list()
-            if self.match(TokenKind.DELIMITER, "]"):
-                self.advance()
-            return ArrayConstructor(values=values)
-        elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name_tok = self.advance()
-            name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
-            # Fortran ignores spaces within identifiers: merge consecutive
-            # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name.
-            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-                _next = self.advance()
-                _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
-                name += _part
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # consume (
-                if self.match(TokenKind.DELIMITER, ":"):
-                    # name(:hi) — lower bound omitted, treat as whole range
-                    indices = [Literal(value=1, lit_type="INTEGER")]
-                    second = self.parse_expression()
-                    if second is not None:
-                        indices.append(second)
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        third = self.parse_expression()
-                        if third is not None:
-                            indices.append(third)
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return ArrayRef(name=name, indices=indices)
-                # Check for substring/array-slice: name(start:end) or name(start:end:stride)
-                # First, parse the first expression
-                first = self.parse_expression()
-                if first is None:
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return FunctionCall(name=name, args=[])
-                # Check if this is a range (substring/slice) or function call
-                if self.match(TokenKind.DELIMITER, ":"):
-                    # Substring or array slice: name(lo:hi) or name(lo:hi:step)
-                    # or name(lo:hi, j) — multi-dimensional array slice
-                    self.advance()  # consume ':'
-                    indices = []
-                    # Wrap first-dim range in a list [lo, hi] to match convention
-                    # used by subsequent dimensions (line 3591)
-                    first_range = [first if first is not None else Literal(value=1, lit_type="INTEGER")]
-                    second = self.parse_expression()
-                    if second is not None:
-                        first_range.append(second)
-                    else:
-                        first_range.append(None)
-                    # Check for stride: name(lo:hi:step)
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        third = self.parse_expression()
-                        if third is not None:
-                            first_range.append(third)
-                    indices.append(first_range)
-                    # Handle multi-dimensional slices: name(lo:hi, j) or name(lo:hi, j:k)
-                    while self.match(TokenKind.DELIMITER, ","):
-                        self.advance()  # consume ','
-                        dim_lo = self.parse_expression()
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            dim_hi = self.parse_expression()
-                            dim_range = [dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER")]
-                            dim_range.append(dim_hi if dim_hi is not None else None)
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                step = self.parse_expression()
-                                if step is not None:
-                                    dim_range.append(step)
-                            indices.append(dim_range)
-                        else:
-                            indices.append(dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER"))
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return ArrayRef(name=name, indices=indices)
-                elif self.match(TokenKind.DELIMITER, ","):
-                    # Multi-arg: could be function call or array ref with slices
-                    self.advance()  # consume ','
-                    rest = self._parse_expression_list()
-                    args = [first] + rest
-                    self.expect(TokenKind.DELIMITER, ")")
-                    # Check if any arg is a range (list) → ArrayRef
-                    has_range = any(isinstance(a, list) for a in args)
-                    if has_range:
-                        return ArrayRef(name=name, indices=args)
-                    result = FunctionCall(name=name, args=args)
-                    # Check for substring: name(args)(start:end)
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()
-                        start = self.parse_expression()
-                        end = start
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            end = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        result = SubstringRef(target=result, start=start, end=end)
-                    return result
-                else:
-                    # Single arg function call or array ref: name(expr)
-                    self.expect(TokenKind.DELIMITER, ")")
-                    # Single expression could be function call or array element
-                    # The semantic analyzer will disambiguate
-                    result = FunctionCall(name=name, args=[first])
-                    # Check for substring: name(arg)(start:end)
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()
-                        start = self.parse_expression()
-                        end = start
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            end = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        result = SubstringRef(target=result, start=start, end=end)
-                    return result
-            return Identifier(name=name)
-        # Array constructor: (/1, 2, 3, 4, 5/)
-        if tok.kind == TokenKind.DELIMITER and tok.value == "(/":
-            self.advance()  # consume (/
-            values = []
-            while not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == "/)"):
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
-                # Try implied-DO first: (expr-list, var=start, end [, step])
-                if (self.peek().kind == TokenKind.DELIMITER and
-                    self.peek().value == "("):
-                    ido = self._try_parse_implied_do()
-                    if ido is not None:
-                        values.append(ido)
-                    else:
-                        # Not an implied-DO, parse as parenthesized expression
-                        self.advance()  # consume (
-                        expr = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        if expr is not None:
-                            values.append(expr)
-                else:
-                    expr = self.parse_expression()
-                    if expr is not None:
-                        values.append(expr)
-                    else:
-                        break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-            if self.match(TokenKind.DELIMITER, "/)"):
-                self.advance()
-            return ArrayConstructor(values=values)
-        return None
-
-    def parse_literal(self) -> Literal:
-        """Parse a literal value."""
-        tok = self.advance()
-        lit_type = {
-            TokenKind.INTEGER_LIT: "INTEGER",
-            TokenKind.REAL_LIT: "REAL",
-            TokenKind.DOUBLE_LIT: "DOUBLE",
-            TokenKind.STRING_LIT: "CHARACTER",
-            TokenKind.HEX_LIT: "INTEGER",
-        }.get(tok.kind, "UNKNOWN")
-
-        if lit_type == "INTEGER":
-            try:
-                if tok.kind == TokenKind.HEX_LIT:
-                    # Hex literal: e.g. Z'1a', X'1a' or '1a'x → strip prefix/suffix and quotes → parse hex
-                    hex_raw = tok.value
-                    if hex_raw[0] in "'\"":
-                        # Suffix form: 'fe'x
-                        hex_raw = hex_raw.rstrip("xX").strip("'\"")
-                    else:
-                        # Prefix form: Z'fe' or X'fe'
-                        hex_raw = hex_raw[1:].strip("'\"")
-                    return Literal(value=int(hex_raw, 16), lit_type=lit_type, raw=f"0x{hex_raw}")
-                return Literal(value=int(tok.value), lit_type=lit_type)
-            except ValueError:
-                return Literal(value=tok.value, lit_type=lit_type)
-        elif lit_type in ("REAL", "DOUBLE"):
-            # Keep original string — converting to Python float would truncate.
-            # Fortran D/d exponents → C++ E/e for compatibility.
-            # Only replace d/D in the portion before any '_' (kind suffix).
-            parts = tok.value.split("_", 1)
-            clean = parts[0].replace("D", "E").replace("d", "e")
-            if len(parts) > 1:
-                clean = clean + "_" + parts[1]
-                # REAL*8 kind suffix: promote lit_type to DOUBLE so generator
-                # emits the literal without the single-precision 'f' suffix.
-                ks = parts[1].lower()
-                # Known double-precision kind suffixes
-                if ks in ("dp", "r8", "d", "q", "dk", "rd", "dble"):
-                    lit_type = "DOUBLE"
-            return Literal(value=clean, lit_type=lit_type)
-        else:
-            return Literal(value=tok.value, lit_type=lit_type)
-
-    def _parse_expression_list(self) -> list:
-        """Parse a list of expressions separated by commas, stopping at ) or EOL.
-        Also handles ':' for array slice ranges."""
-        exprs = []
-        depth = 0
-        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-            tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:
-                break
-            if tok.kind == TokenKind.DELIMITER and tok.value == "," and depth == 0:
-                self.advance()
-                continue
-            # Handle ':' as array slice range separator
-            if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
-                self.advance()
-                # ':' indicates this is an array slice, not a function call.
-                # Replace the last entry (lower bound) with a range pair [lo, hi]
-                lo = exprs[-1] if exprs else None
-                if exprs:
-                    exprs.pop()
-                # Parse the upper bound (may be omitted for whole dimension)
-                if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
-                   or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
-                    hi = self.parse_expression()
-                else:
-                    hi = None  # omitted bound, meaning whole dimension
-                exprs.append([lo, hi])  # Store range as a pair
-                continue
-            # Handle dotted operators as values (not expression separators)
-            if tok.kind == TokenKind.OPERATOR:
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break  # avoid infinite loop on unparseable operators
-            elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
-                            TokenKind.INTEGER_LIT,
-                            TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
-                            TokenKind.STRING_LIT, TokenKind.HEX_LIT):
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            # Handle array constructor starters: (/ ... /) and [ ... ]
-            elif (tok.kind == TokenKind.DELIMITER and
-                  tok.value in ("(/", "[")):
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            # Handle parenthesized sub-expression — delegate to parse_expression
-            # which correctly handles (expr) * const via Pratt precedence climbing.
-            elif tok.kind == TokenKind.DELIMITER and tok.value == "(":
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            else:
-                break
-        return exprs
+    # Expression parsing (Pratt precedence climbing) lives in _ExprMixin
+    # (src/parser/_expr_mixin.py).  FortranParser inherits these methods:
+    #   parse_expression(), parse_primary(), parse_literal(),
+    #   _parse_expression_list(), _get_prec()
+    # plus class variables _PREC, _LOGICAL_OPS, _CMP_OPS.

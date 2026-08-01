@@ -1,0 +1,649 @@
+"""
+HIR I/O statement lowering: HirIoStmt → CppStatement(s).
+
+Direct HIR processing — no dict-AST bridge.  Produces CppIR nodes
+with rich I/O semantics (typed specifiers, not raw strings).
+
+Covers: WRITE, PRINT, READ, OPEN, CLOSE, INQUIRE, REWIND, BACKSPACE, ENDFILE.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Optional, Union
+import re
+
+from src.cpp_ir.nodes import (
+    CppStatement, CppExprStmt, CppCompound, CppIf, CppGoto, CppVarDecl,
+    CppWriteStmt, CppReadStmt,
+    CppOpenStmt, CppCloseStmt, CppInquireStmt,
+    CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
+)
+from src.cpp_ir.expressions import (
+    CppFunctionCall, CppLiteral, CppStringLiteral, CppExpression,
+    CppVariableRef, CppDataRef, CppAddrOf,
+)
+from src.cpp_ir.cpp_types import CppFundamentalType
+from src.lowering.expr_hir import lower_expr, LowerContext
+
+
+# ── Fortran format string → C++ string literal conversion ─────────
+
+def fortran_fmt_to_cpp(fmt: str) -> str:
+    """Convert a Fortran format literal to a C++ string literal.
+
+    Fortran inline format strings use single quotes (e.g. ``'(i1)'``),
+    but C++ requires double quotes for string literals.  If *fmt* is
+    already a C string (double-quoted), a label number, or ``*``, it is
+    returned unchanged.
+
+    Parenthesized format strings from FORMAT labels (e.g. ``(13X,'...')``)
+    are wrapped in double quotes so the runtime parser receives them as
+    a C string literal.
+
+    This function was moved from ``src/cpp_ir/emitter.py._c_fmt`` to
+    the lowering layer so that CppIR stores C++-native format strings
+    and the emitter does not need Fortran syntax knowledge.
+    """
+    if not fmt or fmt == "*":
+        return fmt
+    if fmt.startswith('"') and fmt.endswith('"'):
+        return fmt
+    if fmt.startswith("'") and fmt.endswith("'"):
+        inner = fmt[1:-1]
+        # If inner starts with '(', it's an inline format specifier like '(I5)'.
+        # Strip the Fortran single quotes and wrap in C++ double quotes.
+        # If inner does NOT start with '(', it's a Hollerith literal like 'b'
+        # or 'dE' — preserve the single quotes as content so the runtime
+        # parses them as a FORMAT string literal and outputs the raw characters.
+        if inner.startswith('('):
+            inner = inner.replace("''", "'")
+            inner = inner.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + inner + '"'
+        else:
+            escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
+            return '"' + escaped + '"'
+    # Bare parenthesized format: wrap in double quotes (e.g. "(1H1,20A4)" → "\"(1H1,20A4)\"")
+    # Must C-escape backslashes and double quotes inside the format string
+    # so that e.g. ('Text with "quote" \ and \ backslashes.') becomes
+    # "('Text with \"quote\" \\ and \\ backslashes.')"
+    if fmt.startswith("(") and fmt.endswith(")"):
+        escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
+        return '"' + escaped + '"'
+    # Label number: return as-is (will be looked up later)
+    return fmt
+from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Hollerith FORMAT conversion
+# ═══════════════════════════════════════════════════════════════════
+
+def convert_hollerith_format(fmt: str) -> str:
+    """Convert Hollerith format specifiers like (3HXuW) to 'XuW'.
+
+    Iteratively replaces each ``nH<chars>`` pattern with just the
+    characters.  Nested parentheses and multi-descriptor formats
+    (containing commas) are left untouched — the runtime write.h
+    handles those via its H-format parser.
+
+    Returns the (possibly converted) format string.
+    """
+    if not fmt or not re.search(r'\d+[hH]', fmt):
+        return fmt
+
+    # Multi-descriptor format (has commas) → let runtime handle it
+    if ',' in fmt:
+        return fmt
+
+    # Nested parentheses → let runtime handle it
+    depth = 0
+    for ch in fmt:
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        if depth > 1:
+            return fmt
+
+    # Iteratively replace each nH token (handles multiple Holleriths)
+    result = fmt
+    while True:
+        m = re.search(r'(\d+)[hH]', result)
+        if not m:
+            break
+        count = int(m.group(1))
+        start = m.start()
+        after_h = m.end()
+        if after_h + count > len(result):
+            break  # malformed, bail
+        chars = result[after_h:after_h + count]
+        result = result[:start] + chars + result[after_h + count:]
+
+    # Strip ONE outer pair of parentheses
+    if result.startswith('(') and result.endswith(')'):
+        inner = result[1:-1]
+    else:
+        inner = result
+
+    # If the result is purely a number (from 1H1 → 1), preserve original
+    if inner.lstrip('-').isdigit():
+        return result
+
+    # If there are still format edit descriptors, return as quoted string
+    has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
+    if inner and not has_fmt and '/' not in inner and ',' not in inner:
+        return f"'{inner}'"
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Helpers
+# ═══════════════════════════════════════════════════════════════════
+
+def _unit_str(unit) -> str:
+    """Resolve I/O unit to a C++ string."""
+    if unit is None:
+        return "6"
+    if isinstance(unit, (int, float)):
+        return str(int(unit))
+    if isinstance(unit, str) and unit == "*":
+        return "6"          # * → stdout (unit 6 in gfortran)
+    if hasattr(unit, 'name'):
+        return unit.name.lower()
+    if isinstance(unit, str):
+        # Variable name as unit — lowercase to match C++ variable name
+        return unit.lower()
+    return str(unit)
+
+
+def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str]) -> str:
+    """Resolve a format specifier.  If a label reference, look up the format string.
+    Apply Hollerith conversion when possible."""
+    if fmt_label and format_labels:
+        resolved = format_labels.get(fmt_label)
+        if resolved:
+            return convert_hollerith_format(resolved)
+    raw = fmt or "*"
+    if raw and raw != "*":
+        # Strip outer Fortran-style single quotes before Hollerith conversion,
+        # so convert_hollerith_format always operates on a clean format spec.
+        # Inline format strings like '(1hb)' come from the parser WITH their
+        # outer quotes; we strip them here and let fortran_fmt_to_cpp
+        # re-add the C++ string delimiters.
+        clean = raw
+        if clean.startswith("'") and clean.endswith("'"):
+            clean = clean[1:-1].replace("''", "'")
+        elif clean.startswith('"') and clean.endswith('"'):
+            clean = clean[1:-1]
+        return convert_hollerith_format(clean)
+    return raw
+
+
+def _is_char_var(name: str, ctx: LowerContext) -> bool:
+    """Check if a name refers to a CHARACTER variable (for internal I/O disambiguation).
+
+    Checks per-unit ``unit_char_vars`` first (populated from HIR declarations),
+    then falls back to ``global_symbols`` (which is flat and may have its type
+    overwritten by other units).
+    """
+    if not name:
+        return False
+    name_low = name.lower()
+    # Per-unit declarations are authoritative (avoid global_symbols overwrite issue)
+    if name_low in ctx.unit_char_vars:
+        return True
+    gs = ctx.global_symbols
+    sym = gs.get(name_low)
+    if sym is None:
+        return False
+    cpp_type = getattr(sym, 'cpp_type', None)
+    if cpp_type is None:
+        return False
+    from src.cpp_ir.cpp_types import CppStringType
+    if isinstance(cpp_type, CppStringType):
+        return True
+    from src.cpp_ir.cpp_types import CppArrayType
+    if isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType):
+        return True
+    return False
+
+
+def _is_char_array(name: str, ctx: LowerContext) -> bool:
+    """Check if a name refers to a CHARACTER array (for internal I/O)."""
+    if not name:
+        return False
+    gs = ctx.global_symbols
+    sym = gs.get(name.lower())
+    if sym is None:
+        return False
+    cpp_type = getattr(sym, 'cpp_type', None)
+    if cpp_type is None:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+    return isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Main entry point
+# ═══════════════════════════════════════════════════════════════════
+
+def lower_io(stmt, ctx: LowerContext,
+             format_labels: dict = None,
+             cat_counter: int = 0,
+             hir_units: list = None) -> Optional[List[CppStatement]]:
+    """Lower a HirIoStmt to typed CppStatement(s).
+
+    Routes to the appropriate handler based on ``io_type``.
+    Each handler produces CppIR nodes — no raw C++ string building.
+    """
+    if format_labels is None:
+        format_labels = {}
+
+    io_type = stmt.io_type.upper()
+    unit = _unit_str(stmt.unit)
+    # Keep the original case for Hollerith string preservation; the
+    # assign-targets check needs lowercase (Fortran is case-insensitive).
+    fmt_raw_orig = stmt.fmt or "*"
+    fmt_raw = fmt_raw_orig.lower()
+    # Resolve ASSIGN-format variable to its compile-time format string
+    if (fmt_raw and fmt_raw != "*" and not stmt.fmt_label and
+        fmt_raw in ctx.assigned_targets):
+        targets = ctx.assigned_targets[fmt_raw]
+        if len(targets) == 1:
+            label = next(iter(targets))
+            if label in format_labels:
+                fmt_raw = format_labels[label]
+                stmt.fmt_label = label
+    else:
+        # Not an ASSIGN target — could be inline format or variable reference.
+        # Format literals start with quote or paren; bare identifiers are
+        # variable names and must be lowercased for C++ variable access.
+        if (fmt_raw_orig and fmt_raw_orig != "*" and
+            not (fmt_raw_orig.startswith("'") or
+                 fmt_raw_orig.startswith('"') or
+                 fmt_raw_orig.startswith("("))):
+            fmt_raw = fmt_raw_orig.lower()
+        else:
+            fmt_raw = fmt_raw_orig
+    # If fmt_expr is set (function-call-as-format), lower it and skip string resolution
+    fmt_expr = None
+    if stmt.fmt_expr is not None:
+        fmt_expr = lower_expr(stmt.fmt_expr, ctx)
+        fmt = ""  # fmt string is just the function name, not usable directly
+    else:
+        fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
+        fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
+    io_items = stmt.io_list or []
+
+    # ── Build item expressions ──
+    # READ context: implied-DO lambdas must capture by reference so that
+    # values are read INTO the original array elements.
+    if io_type == "READ":
+        ctx.is_read_context = True
+    item_exprs = [lower_expr(item, ctx) for item in io_items]
+    if io_type == "READ":
+        ctx.is_read_context = False
+    item_exprs = [e for e in item_exprs if e is not None]
+
+    # ── Internal file detection ──
+    internal_file = stmt.internal_file
+    internal_file_str = ""
+    internal_file_lo = None
+    internal_file_hi = None
+    if internal_file is not None:
+        if hasattr(internal_file, 'name'):
+            iname = internal_file.name.lower()
+            # Extract substring bounds from HirSubstringRef (has start/end attributes)
+            substring_lo = None
+            substring_hi = None
+            has_substring = hasattr(internal_file, 'start') and hasattr(internal_file, 'end')
+            if has_substring:
+                lo_node = internal_file.start
+                hi_node = internal_file.end
+                if lo_node is not None and hi_node is not None:
+                    if hasattr(lo_node, 'value') and hasattr(hi_node, 'value'):
+                        substring_lo = int(lo_node.value)
+                        substring_hi = int(hi_node.value)
+                    elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
+                        substring_lo = CppVariableRef(name=lo_node.name.lower())
+                        substring_hi = CppVariableRef(name=hi_node.name.lower())
+
+            if _is_char_var(iname, ctx) or _is_char_array(iname, ctx):
+                indices = getattr(internal_file, 'indices', None) or []
+                # Check if indices[0] is old-style substring range tuple
+                is_old_substr = (indices and len(indices) == 1
+                                 and isinstance(indices[0], (list, tuple))
+                                 and len(indices[0]) == 2)
+                if is_old_substr and not has_substring:
+                    # Old-style substring: buf(lo:hi)
+                    lo_hir, hi_hir = indices[0]
+                    if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
+                        internal_file_lo = int(lo_hir.value)
+                        internal_file_hi = int(hi_hir.value)
+                        internal_file_str = iname
+                    else:
+                        lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
+                        hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
+                        if lo_name and hi_name:
+                            internal_file_lo = CppVariableRef(name=lo_name.lower())
+                            internal_file_hi = CppVariableRef(name=hi_name.lower())
+                            internal_file_str = iname
+                        else:
+                            internal_file_str = iname
+                elif indices and len(indices) > 0:
+                    # Array element access: build expression with indices
+                    idx_strs = []
+                    for idx in indices:
+                        if hasattr(idx, 'name'):
+                            idx_strs.append(idx.name.lower())
+                        elif hasattr(idx, 'value'):
+                            idx_strs.append(str(idx.value))
+                        else:
+                            idx_strs.append(str(idx))
+                    internal_file_str = f"{iname}({', '.join(idx_strs)})"
+                    if substring_lo is not None:
+                        internal_file_lo = substring_lo
+                        internal_file_hi = substring_hi
+                elif substring_lo is not None:
+                    # Simple variable with substring range
+                    internal_file_str = iname
+                    internal_file_lo = substring_lo
+                    internal_file_hi = substring_hi
+                elif _is_char_array(iname, ctx):
+                    internal_file_str = f"{iname}(1)"
+                else:
+                    internal_file_str = iname
+            # else: INTEGER variable used as unit, not internal
+        elif isinstance(internal_file, dict):
+            # Raw AST dict from ast_to_hir — extract name via key lookup
+            iname = internal_file.get('name', '') or ''
+            if iname:
+                iname_lower = iname.lower()
+                if _is_char_var(iname_lower, ctx):
+                    # Check for substring range: ArrayRef with 2-element index
+                    indices = internal_file.get('indices', [])
+                    if len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
+                        lo_node, hi_node = indices[0]
+                        if isinstance(lo_node, dict) and isinstance(hi_node, dict) \
+                           and 'value' in lo_node and 'value' in hi_node:
+                            internal_file_lo = int(lo_node['value'])
+                            internal_file_hi = int(hi_node['value'])
+                            internal_file_str = iname_lower
+                        else:
+                            # Variable bounds: extract name from raw Identifier dict
+                            lo_name = lo_node.get('name', '') if isinstance(lo_node, dict) else ''
+                            hi_name = hi_node.get('name', '') if isinstance(hi_node, dict) else ''
+                            if lo_name and hi_name:
+                                internal_file_lo = CppVariableRef(name=lo_name.lower())
+                                internal_file_hi = CppVariableRef(name=hi_name.lower())
+                                internal_file_str = iname_lower
+                            else:
+                                internal_file_str = iname_lower  # fallback: whole-string
+                    elif _is_char_array(iname_lower, ctx):
+                        internal_file_str = f"{iname_lower}(1)"
+                    else:
+                        internal_file_str = iname_lower
+        elif isinstance(internal_file, str):
+            if _is_char_var(internal_file, ctx):
+                if _is_char_array(internal_file, ctx):
+                    internal_file_str = f"{internal_file.lower()}(1)"
+                else:
+                    internal_file_str = internal_file.lower()
+
+    # ── Extract specifier values ──
+    rec_raw = stmt.rec
+    rec_str = ""
+    if rec_raw is not None:
+        if hasattr(rec_raw, 'value'):
+            rec_str = str(rec_raw.value)
+        elif isinstance(rec_raw, (int, float)):
+            rec_str = str(int(rec_raw))
+        else:
+            rec_str = str(rec_raw)
+
+    iostat_var = stmt.iostat_var or ""
+    err_label = stmt.err_label or 0
+    end_label = stmt.end_label or 0
+    advance = getattr(stmt, 'advance', '') or ""
+
+    # ── Dispatch ──
+    if io_type in ("WRITE", "PRINT"):
+        return _lower_write(stmt, ctx, unit, fmt, item_exprs,
+                           iostat_var, err_label, end_label, advance,
+                           rec_str, internal_file_str,
+                           internal_file_lo, internal_file_hi,
+                           fmt_expr=fmt_expr)
+    elif io_type == "READ":
+        return _lower_read(stmt, ctx, unit, fmt, item_exprs,
+                          iostat_var, err_label, end_label,
+                          rec_str, internal_file_str)
+    elif io_type == "OPEN":
+        return _lower_open(stmt, unit, ctx)
+    elif io_type == "CLOSE":
+        return _lower_close(stmt, unit)
+    elif io_type == "INQUIRE":
+        return _lower_inquire(stmt, unit, ctx)
+    elif io_type == "REWIND":
+        return _lower_rewind(stmt, unit)
+    elif io_type == "BACKSPACE":
+        return _lower_backspace(stmt, unit)
+    elif io_type == "ENDFILE":
+        return _lower_endfile(stmt, unit)
+
+    # ── Generic runtime calls for unrecognized I/O ──
+    if io_type in FORTRAN_INTRINSIC_TO_C:
+        fn_name = FORTRAN_INTRINSIC_TO_C[io_type]
+        args = [CppLiteral(value=unit)]
+        for item in item_exprs:
+            args.append(item)
+        return [CppExprStmt(expr_obj=CppFunctionCall(name=fn_name, args=args))]
+
+    return None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WRITE / PRINT lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_write(stmt, ctx: LowerContext,
+                 unit: str, fmt: str,
+                 item_exprs: List[CppExpression],
+                 iostat_var: str, err_label: int,
+                 end_label: int, advance: str,
+                 rec_str: str, internal_file_str: str,
+                 internal_file_lo: Optional[Union[int, CppExpression]] = None,
+                 internal_file_hi: Optional[Union[int, CppExpression]] = None,
+                 fmt_expr: Optional[CppExpression] = None) -> List[CppStatement]:
+    """Lower WRITE/PRINT to CppWriteStmt."""
+    is_print = stmt.io_type.upper() == "PRINT"
+    actual_unit = "6" if is_print else unit
+
+    # Detect NAMELIST
+    nml_group = getattr(stmt, 'nml_group', '') or ''
+    namelist_vars = getattr(stmt, 'namelist_vars', []) or []
+
+    # Detect unformatted
+    unformatted = not fmt or fmt == "*"  # Only list-directed matters; empty fmt → unformatted
+    # Actually, unformatted means fmt="" and no "*"
+    if fmt_expr is not None:
+        unformatted = False  # Format expression → formatted output
+    elif fmt == "*" or (fmt.startswith("(") or fmt.startswith("'")):
+        unformatted = False
+    elif not fmt:
+        unformatted = True
+
+    return [CppWriteStmt(
+        unit=actual_unit,
+        fmt=fmt,
+        fmt_expr=fmt_expr,
+        items=item_exprs,
+        iostat_var=iostat_var if iostat_var else None,
+        err_label=err_label if err_label else None,
+        end_label=end_label if end_label else None,
+        advance=advance,
+        rec=rec_str if rec_str else None,
+        internal_file=internal_file_str if internal_file_str else None,
+        internal_file_lo=internal_file_lo,
+        internal_file_hi=internal_file_hi,
+        nml_group=nml_group,
+        namelist_vars=namelist_vars,
+        unformatted=unformatted,
+        is_print=is_print,
+    )]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# READ lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_read(stmt, ctx: LowerContext,
+                unit: str, fmt: str,
+                item_exprs: List[CppExpression],
+                iostat_var: str, err_label: int,
+                end_label: int, rec_str: str,
+                internal_file_str: str) -> List[CppStatement]:
+    """Lower READ to CppReadStmt."""
+    # Detect NAMELIST
+    nml_group = getattr(stmt, 'nml_group', '') or ''
+    namelist_vars = getattr(stmt, 'namelist_vars', []) or []
+
+    # Detect unformatted
+    unformatted = False
+    if not fmt:
+        unformatted = True
+
+    pos_raw = getattr(stmt, 'pos', None)
+    pos_str = ""
+    if pos_raw is not None:
+        if hasattr(pos_raw, 'value'):
+            pos_str = str(pos_raw.value)
+        else:
+            pos_str = str(pos_raw)
+
+    return [CppReadStmt(
+        unit=unit,
+        fmt=fmt,
+        items=item_exprs,
+        iostat_var=iostat_var if iostat_var else None,
+        err_label=err_label if err_label else None,
+        end_label=end_label if end_label else None,
+        rec=rec_str if rec_str else None,
+        pos=pos_str if pos_str else None,
+        internal_file=internal_file_str if internal_file_str else None,
+        nml_group=nml_group,
+        namelist_vars=namelist_vars,
+        unformatted=unformatted,
+    )]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# OPEN lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
+    """Lower OPEN to CppOpenStmt with all specifiers."""
+    file_expr = None
+    file_raw = getattr(stmt, 'file', '') or ''
+    if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
+        file_expr = lower_expr(stmt.file_expr, ctx)
+    return [CppOpenStmt(
+        unit=unit,
+        file=file_raw,
+        file_expr=file_expr,
+        status=getattr(stmt, 'status', '') or '',
+        access=getattr(stmt, 'access', '') or '',
+        form=getattr(stmt, 'form', '') or '',
+        recl=str(getattr(stmt, 'recl', '') or ''),
+        action=getattr(stmt, 'action', '') or '',
+        position=getattr(stmt, 'position', '') or '',
+        delim=getattr(stmt, 'delim', '') or '',
+        pad=getattr(stmt, 'pad', '') or '',
+        blank=getattr(stmt, 'blank', '') or '',
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        newunit_var=getattr(stmt, 'newunit', '') or '',
+        err_label=getattr(stmt, 'err_label', 0) or None,
+    )]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CLOSE lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_close(stmt, unit: str) -> List[CppStatement]:
+    """Lower CLOSE to CppCloseStmt."""
+    return [CppCloseStmt(
+        unit=unit,
+        status=getattr(stmt, 'status', '') or '',
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        err_label=getattr(stmt, 'err_label', 0) or None,
+    )]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# INQUIRE lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
+    """Lower INQUIRE to CppInquireStmt with all specifiers."""
+    def _var_name(val) -> str:
+        """Extract a variable name from a dict or HirExpr."""
+        if val is None:
+            return ""
+        if isinstance(val, dict):
+            return val.get("name", "")
+        if hasattr(val, 'name'):
+            return val.name.lower()
+        return str(val)
+
+    file_expr = None
+    file_raw = getattr(stmt, 'file', '') or ''
+    if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
+        file_expr = lower_expr(stmt.file_expr, ctx)
+
+    return [CppInquireStmt(
+        unit=unit,
+        file=file_raw,
+        file_expr=file_expr,
+        exist_var=_var_name(getattr(stmt, 'exist_var', None)),
+        opened_var=_var_name(getattr(stmt, 'opened_var', None)),
+        named_var=_var_name(getattr(stmt, 'named_var', None)),
+        number_var=_var_name(getattr(stmt, 'number_var', None)),
+        recl_var=_var_name(getattr(stmt, 'recl_var', None)),
+        nextrec_var=_var_name(getattr(stmt, 'nextrec_var', None)),
+        name_var=_var_name(getattr(stmt, 'name_var', None)),
+        sequential_var=_var_name(getattr(stmt, 'sequential_var', None)),
+        direct_var=_var_name(getattr(stmt, 'direct_var', None)),
+        access_var=_var_name(getattr(stmt, 'access_var', None)),
+        blank_var=_var_name(getattr(stmt, 'blank_var', None)),
+        formatted_var=_var_name(getattr(stmt, 'formatted_var', None)),
+        form_var=_var_name(getattr(stmt, 'form_var', None)),
+        err_label=getattr(stmt, 'err_label', 0) or None,
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+    )]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# REWIND / BACKSPACE / ENDFILE lowering
+# ═══════════════════════════════════════════════════════════════════
+
+def _lower_rewind(stmt, unit: str) -> List[CppStatement]:
+    return [CppRewindStmt(
+        unit=unit,
+        err_label=getattr(stmt, 'err_label', 0) or None,
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+    )]
+
+
+def _lower_backspace(stmt, unit: str) -> List[CppStatement]:
+    return [CppBackspaceStmt(
+        unit=unit,
+        err_label=getattr(stmt, 'err_label', 0) or None,
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+    )]
+
+
+def _lower_endfile(stmt, unit: str) -> List[CppStatement]:
+    return [CppEndfileStmt(
+        unit=unit,
+        err_label=getattr(stmt, 'err_label', 0) or None,
+        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+    )]

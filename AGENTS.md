@@ -2,6 +2,81 @@
 
 **Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
 
+## 0. LLVM Pass Architecture — Design First
+
+DeepF2C follows a **standard LLVM-style Pass pipeline**. All modifications must respect this architecture.
+
+### Pass Pipeline
+
+```
+Fortran .f → Lex → Parse → parse.json (dict AST)
+    → [33 Passes] → C++ .cpp/.h
+       ├─ Phase 1: AST → typed HIR     (6 analysis passes)
+       ├─ Phase 2: Cross-unit analysis (11 analysis passes)
+       ├─ Phase 3: Flow & ABI          (4 analysis passes)
+       ├─ Phase 4: Storage & Lowering   (4 transform passes)
+       ├─ Phase 5: Post-lowering fixups (2 transform passes)
+       └─ Phase 6: Emission            (1 emit pass)
+
+Each Pass:
+  1. Has a SINGLE responsibility (defined in `pipeline_def.py`).
+  2. Lives in its OWN file under `src/passes/`.
+  3. Reads/writes shared state via `PassContext` (LLVM-style AnalysisManager).
+  4. Declares `requires` and `preserves` for dependency tracking.
+  5. Returns `PassResult` — never swallows errors silently.
+```
+
+### IR Layer Separation (LLVM-style)
+
+```
+dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[emit]──→ C++ text
+  │                       │                    │
+  │ Fortran constructs    │ Fortran semantics  │ C++ semantics
+  │ (parse output)        │ made explicit      │ (typed nodes)
+```
+
+**Three layers, three responsibilities. Never cross them:**
+
+| Layer | Can | Must NOT |
+|-------|-----|----------|
+| `src/passes/` | Analyze AST/HIR, populate `ctx.*`, orchestrate lowering | Emit C++ syntax strings, build CppIR nodes directly |
+| `src/lowering/` | Translate HIR→CppIR node-by-node (one Fortran construct → one CppIR construct) | Do analysis (call graph, type inference), do CppIR-level optimization |
+| `src/cpp_ir/` | Represent C++ semantics (nodes, types, expressions), emit to text, analyze CppIR trees | Contain Fortran knowledge, reference HIR nodes |
+
+### Rules for Any Modification
+
+1. **Single-responsibility Pass**: Each file under `src/passes/` contains exactly ONE Pass class. No exceptions.
+2. **No string-concatenated runtime names**: All Fortran→C++ function mappings live in `src/intrinsics.py` (`FORTRAN_INTRINSIC_TO_C`). Lowering and emitter reference this table — never hardcode `f2c::xxx` strings.
+3. **CppIR nodes, not raw strings**: Lowering produces typed CppIR nodes (e.g. `CppWriteStmt`, `CppBinaryOp`). C++ syntax decisions live in `src/cpp_ir/emitter.py` only.
+4. **Emitter is stateless**: Every `emit_*` function is a pure function. No mutable state shared between calls.
+5. **Validation between stages**: `src/cpp_ir/validation.py` checks labels, types, and names. Validation errors are fatal (not warnings) — invalid IR stops the pipeline.
+6. **No circular layer dependencies**: Lowering imports from `cpp_ir` and `abi`, never the reverse. Passes import from `lowering` and `cpp_ir`, never the reverse.
+7. **Runtime naming convention**: `namespace f2c { void cexp(...); }` — no redundant `f2c_` or `fortran_` prefixes in the `f2c` namespace.
+
+### Analysis vs Transform vs Emit
+
+| Pass type | Reads | Writes | Example |
+|-----------|-------|--------|---------|
+| **Analysis** | AST/HIR + `ctx.*` | `ctx.<field>` | `SymbolCollectorPass`, `FlowAnalysisPass` |
+| **Transform** | HIR + `ctx.*` | CppIR nodes in `ctx._cpp_units` | `LowerToCppIRPass` |
+| **Emit** | CppIR nodes | `.cpp`/`.h` text in `ctx._emitted` | `EmitPass` |
+
+### Pass Metadata (`requires` / `produces` / `preserves`)
+
+**`produces` semantics (LLVM-style):** A pass must declare in `produces` every ctx field
+it writes — whether by assignment (`ctx.X = ...`) OR by in-place mutation
+(`ctx.X[key] = val`, `ctx.X.attr = val`).  In-place mutation IS writing.
+
+**`preserves` semantics:** Fields listed in `preserves` are NOT invalidated by this pass.
+If a pass reads but does NOT mutate a field, it must list it in `preserves`.
+Currently unused — reserved for future analysis-invalidation tracking.
+
+**Phase 1 invariant:** After the AST→HIR bridge (`FortranASTToHIRPass`), the raw dict AST
+is destroyed via `PassPipeline.purge_ast_after_n_passes=7`.  Any Phase 2+ pass that reads
+`input_data` gets `None` and must fail.  The only pass permitted to access the raw AST
+is `ast_to_hir.py`.  Enforcement: `test_only_ast_to_hir_reads_input_data()` in
+`tests/unit/test_pass_diagnostics.py`.
+
 ## 1. Think Before Coding
 
 **Don't assume. Don't hide confusion. Surface tradeoffs.**
@@ -62,7 +137,7 @@ For multi-step tasks, state a brief plan:
 **Never fix generated C++ directly. DeepF2C is the only correct fix point.**
 
 - Generated `.cpp` files may be modified **only for quick hypothesis validation** — never as the final solution.
-- The permanent fix **must always** be in `src/` (lexer, parser, analyzer, codegen, or runtime headers).
+- The permanent fix **must always** be in `src/` (lexer, parser, passes, lowering, or runtime headers).
 - Reason: generated code is ephemeral; regenerating from the same source must reproduce the fix.
 
 ## 6. Evidence-Based Reasoning Only
@@ -82,7 +157,7 @@ For multi-step tasks, state a brief plan:
 
 | Check | Command |
 |-------|---------|
-| Is generated code stale? | `test cpp_candidates/mis/bound.cpp -nt src/codegen/generator.py && echo current \|\| echo stale` |
+| Is generated code stale? | `test cpp_candidates/mis/bound.cpp -nt src/passes/pipeline_def.py && echo current \|\| echo stale` |
 | When was cpp_candidates last built? | `ls -lt build_nastran/cpp_candidates/_pipeline_done` |
 
 If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `edd_loop.py` triggered a rebuild (you'll see "deepf2c .py modified → purging cpp_candidates" in its output), it already handled the update.

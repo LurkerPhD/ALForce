@@ -36,7 +36,7 @@ class CppExpression:
 class CppLiteral(CppExpression):
     """A literal value (number, string, etc.)"""
     value: str = ""
-    lit_type: str = "INTEGER"
+    lit_type: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return self.value
@@ -44,12 +44,22 @@ class CppLiteral(CppExpression):
 
 @dataclass
 class CppVariableRef(CppExpression):
-    """Reference to a variable by name."""
+    """Reference to a variable by name.
+
+    ``safe_name`` is precomputed in ``__post_init__`` so that
+    ``render()`` does not call ``safe_ident`` on every invocation
+    (architecture audit N-7).
+    """
     name: str = ""
+    safe_name: str = ""
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        from src.transformer.transformer import _safe_ident
-        return _safe_ident(self.name)
+        return self.safe_name
 
 
 @dataclass
@@ -62,12 +72,82 @@ class CppVoidPtrRef(CppExpression):
 
 
 @dataclass
+class CppPtrDeref(CppExpression):
+    """*static_cast<T*>(ptr) — dereference a typed pointer from void*.
+    
+    Used for OPTIONAL parameters: preserves the void* for PRESENT()
+    checks while enabling type-safe dereference when the value is needed.
+    """
+    ptr_name: str = ""       # void* pointer name (e.g. "_p_y")
+    target_type: str = ""    # C++ type (e.g. "f2c_real")
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"*static_cast<{self.target_type}*>({self.ptr_name})"
+
+
+@dataclass
 class CppF2CArg(CppExpression):
     """f2c_arg(expr) — ABI argument wrapper for literals/expressions."""
     inner: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"f2c_arg({self.inner.render(emit_type)})"
+        inner_str = self.inner.render(emit_type)
+        # Widen pure integer-literal expressions to f2c_integer() so the ABI
+        # temporary has the correct width (prevents int → f2c_integer size
+        # mismatch when F2C_INTEGER_IS_I8).  Integer literals are the only
+        # C++ built-in-int operands in generated code — any variable or
+        # function operand is already f2c_*-typed and propagates the width.
+        if self._is_integer_literal_expr(self.inner):
+            return f"f2c_arg(f2c_integer({inner_str}))"
+        if self._is_float_literal(inner_str):
+            return f"f2c_arg(f2c_real({inner_str}))"
+        return f"f2c_arg({inner_str})"
+
+    @classmethod
+    def _is_integer_literal_expr(cls, e) -> bool:
+        """True if e is a CppIR expression built solely from integer literals.
+
+        Covers bare literals (5, -5) and arithmetic over them (2 * 5 - 4).
+        Once any non-literal operand is involved, the expression's C++ type
+        already carries the f2c_* width, so no cast is needed.
+        """
+        if e is None:
+            return False
+        if isinstance(e, CppLiteral):
+            return cls._is_integer_literal(e.value) and (not e.lit_type or e.lit_type == "INTEGER")
+        if isinstance(e, CppUnaryOp):
+            return e.op == "-" and cls._is_integer_literal_expr(e.operand)
+        if isinstance(e, CppBinaryOp):
+            return e.op in (" + ", " - ", " * ", " / ") and \
+                cls._is_integer_literal_expr(e.left) and cls._is_integer_literal_expr(e.right)
+        if isinstance(e, CppParenExpr):
+            return cls._is_integer_literal_expr(e.inner)
+        return False
+
+    @staticmethod
+    def _is_integer_literal(s: str) -> bool:
+        """Check if a string is a bare integer literal."""
+        if not s:
+            return False
+        if s[0] == '-':
+            s = s[1:]
+        return s.isdigit()
+
+    @staticmethod
+    def _is_float_literal(s: str) -> bool:
+        """Check if a string is a bare float literal (e.g. 5.0f, 1.5e-10f)."""
+        import re
+        return bool(re.match(r'^-?\d+\.\d+([eE][+-]?\d+)?f$', s.strip()))
+
+
+_CPP_BINOP_PRECEDENCE = {
+    " * ": 5, " / ": 5,  # multiplicative
+    " + ": 6, " - ": 6,  # additive
+    " < ": 10, " <= ": 10, " > ": 10, " >= ": 10,  # relational
+    " == ": 11, " != ": 11,  # equality
+    " && ": 14,  # logical AND
+    " || ": 15,  # logical OR
+}
 
 
 @dataclass
@@ -78,9 +158,28 @@ class CppBinaryOp(CppExpression):
     right: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        l = self.left.render(emit_type) if self.left else ""
-        r = self.right.render(emit_type) if self.right else ""
-        return f"({l}{self.op}{r})"
+        l = self._render_child(self.left, emit_type, side="left")
+        r = self._render_child(self.right, emit_type, side="right")
+        return f"{l}{self.op}{r}"
+
+    def _render_child(self, child: "CppExpression", emit_type: EmitTypeFn,
+                      side: str) -> str:
+        """Render child, wrapping in parens if needed for C++ precedence."""
+        if child is None:
+            return ""
+        text = child.render(emit_type)
+        if not isinstance(child, CppBinaryOp):
+            return text
+        child_prec = _CPP_BINOP_PRECEDENCE.get(child.op, 99)
+        my_prec = _CPP_BINOP_PRECEDENCE.get(self.op, 99)
+        # Wrap if child has lower precedence (e.g. `-` inside `/`)
+        # For right side, also wrap on equal precedence since C++ is
+        # left-associative for arithmetic ops.
+        if child_prec > my_prec:
+            return f"({text})"
+        if side == "right" and child_prec == my_prec:
+            return f"({text})"
+        return text
 
 
 @dataclass
@@ -108,12 +207,15 @@ class CppFunctionCall(CppExpression):
 
 @dataclass
 class CppF2CAbiCall(CppExpression):
-    """F2C_ABI_PROC(name)(args) — ABI-mangled function call."""
+    """F2C_ABI_PROC(name)(args) or F2C_ABI_MODULE(mod, name)(args) — ABI-mangled function call."""
     name: str = ""
     args: List[CppExpression] = field(default_factory=list)
+    mod_name: str = ""                   # parent module name (non-empty → F2C_ABI_MODULE)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
+        if self.mod_name:
+            return f"F2C_ABI_MODULE({self.mod_name}, {self.name})({', '.join(rendered_args)})"
         return f"F2C_ABI_PROC({self.name})({', '.join(rendered_args)})"
 
 
@@ -149,9 +251,349 @@ class CppStringLiteral(CppExpression):
 
 
 @dataclass
-class CppRawExpr(CppExpression):
-    """Fallback raw C++ expression string (temporary bridge)."""
-    text: str = ""
+class CppMemberAccess(CppExpression):
+    """Member access: obj.member (Fortran derived type `%`)."""
+    target: CppExpression = None
+    member: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return self.text
+        t = self.target.render(emit_type) if self.target else "/* ? */"
+        return f"{t}.{self.member}"
+
+
+@dataclass
+class CppSubstringRef(CppExpression):
+    """Character substring: s.substr(lo, hi) or s.substr_from(lo).
+
+    With indices: arr[i].substr(lo, hi) for character array element substring.
+    For array slices: .slice({lo, hi}) or .slice({lo, hi, step}) with stride.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    lo: Optional[CppExpression] = None   # 1-based start index
+    hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
+    step: Optional[CppExpression] = None  # stride for array section slices
+    is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
+    indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        sn = self.safe_name
+        lo_s = self.lo.render(emit_type) if self.lo else "1"
+        hi_s = self.hi.render(emit_type) if self.hi else None
+        step_s = self.step.render(emit_type) if self.step else None
+
+        # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
+        prefix = sn
+        if self.indices:
+            idx_strs = [idx.render(emit_type) for idx in self.indices]
+            # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
+            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
+            prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+
+        if self.is_char_array:
+            if lo_s and hi_s:
+                if step_s and step_s != "1":
+                    return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
+                return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
+            return prefix
+
+        if lo_s and hi_s:
+            return f"{prefix}.substr({lo_s}, {hi_s})"
+        elif lo_s:
+            return f"{sn}.substr_from({lo_s})"
+        elif hi_s:
+            return f"{sn}.substr(1, {hi_s})"
+        # Single character access
+        return f"{sn}({lo_s})"
+
+
+@dataclass
+class CppSubstringWrite(CppExpression):
+    """Substring write: name.write_substr(lo, hi, value).
+
+    The correct way to assign to a substring range (unlike CppSubstringRef
+    which is read-only).  Renders as: name.write_substr(lo, hi, value).
+    With array indices: arr[i-1].write_substr(lo, hi, value).
+    """
+    name: str = ""
+    safe_name: str = ""
+    lo: Optional[CppExpression] = None
+    hi: Optional[CppExpression] = None
+    value: CppExpression = None
+    indices: List[CppExpression] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        lo_s = self.lo.render(emit_type) if self.lo else "1"
+        hi_s = self.hi.render(emit_type) if self.hi else "1"
+        val_s = self.value.render(emit_type) if self.value else ""
+        prefix = self.safe_name
+        if self.indices:
+            idx_strs = [idx.render(emit_type) for idx in self.indices]
+            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
+            prefix = prefix + "".join(f"[{ci}]" for ci in c_indices)
+        return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
+
+
+@dataclass
+class CppSliceRef(CppExpression):
+    """Array slice: name.slice({lo1, hi1}, {lo2, hi2}, ...)."""
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    slices: List[str] = field(default_factory=list)  # Pre-formatted "{lo, hi}" strings
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"{self.safe_name}.slice({', '.join(self.slices)})"
+
+
+@dataclass
+class CppRowRef(CppExpression):
+    """2D array row access: name.row(i).
+
+    Writable row proxy — Fortran ``arr(i, :)`` maps to ``arr.row(i)``.
+    Runtime ``row_proxy`` supports assignment from initializer list and 1D arrays.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    row_index: Optional[CppExpression] = None
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        idx = self.row_index.render(emit_type) if self.row_index else "1"
+        return f"{self.safe_name}.row({idx})"
+
+
+@dataclass
+class CppColRef(CppExpression):
+    """2D array column access: name.col(j).
+
+    Writable column proxy — Fortran ``arr(:, j)`` maps to ``arr.col(j)``.
+    Runtime ``col_proxy`` supports assignment from initializer list and 1D arrays.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    col_index: Optional[CppExpression] = None
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        idx = self.col_index.render(emit_type) if self.col_index else "1"
+        return f"{self.safe_name}.col({idx})"
+
+
+@dataclass
+class CppInitializerList(CppExpression):
+    """Brace-enclosed initializer: {a, b, c}."""
+    elements: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        vals = [e.render(emit_type) for e in self.elements]
+        return "{" + ", ".join(vals) + "}"
+
+
+@dataclass
+class CppParenExpr(CppExpression):
+    """Parenthesized expression: (expr)."""
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"({self.inner.render(emit_type)})"
+
+
+@dataclass
+class CppDataRef(CppExpression):
+    """.data() — get raw pointer to array/string data."""
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"{self.inner.render(emit_type)}.data()"
+
+
+@dataclass
+class CppAddrOf(CppExpression):
+    """&expr — address-of operator."""
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"&{self.inner.render(emit_type)}"
+
+
+@dataclass
+class CppReinterpretCast(CppExpression):
+    """reinterpret_cast<T>(expr)."""
+    target_type: str = "void*"
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"reinterpret_cast<{self.target_type}>({self.inner.render(emit_type)})"
+
+    def child_expressions(self) -> List['CppExpression']:
+        """Return child expression nodes."""
+        return [self.inner] if self.inner else []
+
+
+@dataclass
+class CppStaticCast(CppExpression):
+    """static_cast<T>(expr) — for user-defined conversion operators."""
+    target_type: str = "void"
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"static_cast<{self.target_type}>({self.inner.render(emit_type)})"
+
+    def child_expressions(self) -> List['CppExpression']:
+        """Return child expression nodes."""
+        return [self.inner] if self.inner else []
+
+
+@dataclass
+class CppStringLen(CppExpression):
+    """.len() — string length (for CHARACTER*(*))."""
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"{self.inner.render(emit_type)}.len()"
+
+
+@dataclass
+class CppFortranArrayRef(CppExpression):
+    """Fortran-style array access: name(i, j) using operator().
+
+    Unlike CppArrayRef which uses C++ ``[]`` syntax, this uses ``()``
+    because the f2c runtime array wrapper overloads ``operator()``.
+    """
+    name: str = ""
+    safe_name: str = ""                  # precomputed in __post_init__
+    indices: List[CppExpression] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.safe_name:
+            from src.abi.mangle import safe_ident
+            self.safe_name = safe_ident(self.name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        idx_strs = [i.render(emit_type) for i in self.indices]
+        return f"{self.safe_name}({', '.join(idx_strs)})"
+
+
+@dataclass
+class CppF2CCommonBind(CppExpression):
+    """F2C_COMMON(block), member1, member2, ... — COMMON block binding macro."""
+    block_name: str = ""
+    safe_block: str = ""                 # precomputed in __post_init__
+    members: List[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.safe_block:
+            from src.abi.mangle import safe_ident
+            # Strip exactly ONE trailing underscore (the ABI suffix),
+            # so F2C_COMMON(x) → common_binder(x_) matches the symbol.
+            name = self.block_name
+            if name.endswith('_'):
+                name = name[:-1]
+            self.safe_block = safe_ident(name)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"F2C_COMMON({self.safe_block}), {', '.join(self.members)}"
+
+
+@dataclass
+class CppDeref(CppExpression):
+    """*expr — pointer dereference."""
+    inner: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"*{self.inner.render(emit_type)}"
+
+
+@dataclass
+class CppPtrAdd(CppExpression):
+    """ptr + offset — pointer arithmetic (used for COMMON offset access)."""
+    base: CppExpression = None
+    offset: str = "0"
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        return f"{self.base.render(emit_type)} + {self.offset}"
+
+
+@dataclass
+class CppLambdaExpr(CppExpression):
+    """Inline C++ lambda: [&](params) { return body; }.
+
+    Used for f2c::ido() and other cases where a runtime callable
+    argument is needed.  Captures by reference (``[&]``) by default.
+    """
+    capture: str = "&"
+    params: List[str] = field(default_factory=list)
+    body: Optional[CppExpression] = None
+    return_type: str = ""
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        param_str = ", ".join(self.params)
+        body_str = self.body.render(emit_type) if self.body else ""
+        ret = f" -> {self.return_type}" if self.return_type else ""
+        return f"[{self.capture}]({param_str}){ret}{{ return {body_str}; }}"
+
+
+@dataclass
+class CppCommaExpr(CppExpression):
+    """(a, b) — comma expression (for subroutine ENTRY calls returning void)."""
+    left: CppExpression = None
+    right: CppExpression = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        l = self.left.render(emit_type) if self.left else ""
+        r = self.right.render(emit_type) if self.right else ""
+        return f"({l}, {r})"
+
+
+@dataclass
+class CppFunctionPtrCall(CppExpression):
+    """(*reinterpret_cast<ret(*)(arg_types)>(ptr))(args) — call via function pointer in void* ABI."""
+    ptr_name: str = ""          # e.g. "_p_fun"
+    return_type: str = "void"   # e.g. "f2c_real"
+    n_args: int = 1             # number of void* args in the signature
+    call_args: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        void_sig = ", ".join(["void*"] * self.n_args) if self.n_args else ""
+        rendered = ", ".join(a.render(emit_type) for a in self.call_args)
+        return (f"(*reinterpret_cast<{self.return_type}(*)({void_sig})>"
+                f"({self.ptr_name}))({rendered})")
+
+
+@dataclass
+class CppTemplateInstantiation(CppExpression):
+    """template_name<T, N>(args) — C++ template instantiation expression."""
+    template_name: str = ""     # e.g. the runtime arr template or std::array
+    template_args: List[str] = field(default_factory=list)  # e.g. ["f2c_integer", "1"]
+    ctor_args: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        tpl = ", ".join(self.template_args)
+        cargs = ", ".join(a.render(emit_type) for a in self.ctor_args)
+        # std::array is an aggregate — must use brace initialization, not parens
+        if self.template_name == "std::array":
+            return f"{self.template_name}<{tpl}>{{{cargs}}}"
+        return f"{self.template_name}<{tpl}>({cargs})"

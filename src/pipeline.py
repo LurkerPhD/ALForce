@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
 DeepF2C — Fortran to C++ Transpiler Pipeline Scheduler.
+
+PYTHONPATH is set by the entry point (``run_pipeline.py``) so that
+``src.*`` imports resolve without per-file ``sys.path.insert`` hacks.
+Subprocesses inherit ``PYTHONPATH`` from the parent environment.
 """
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
 import subprocess
@@ -21,9 +24,7 @@ STEPS = [
     ("preproc",    "src.steps.step2_preproc"),
     ("parse",      "src.steps.step3_parse"),
     ("fallback",   "src.steps.step_fallback"),
-    ("analyze",    "src.steps.step4_analyze"),
-    ("transform",  "src.steps.step5_transform"),
-    ("generate",   "src.steps.step6_generate"),
+    ("transpile",  "src.steps.step6_transpile"),
     ("package",    "src.steps.step7_package"),
 ]
 
@@ -37,18 +38,15 @@ _STEP_SCRIPTS = {
     "preproc":    os.path.join(_PROJECT_ROOT, "src", "steps", "step2_preproc.py"),
     "parse":      os.path.join(_PROJECT_ROOT, "src", "steps", "step3_parse.py"),
     "fallback":   os.path.join(_PROJECT_ROOT, "src", "steps", "step_fallback.py"),
-    "analyze":    os.path.join(_PROJECT_ROOT, "src", "steps", "step4_analyze.py"),
-    "transform":  os.path.join(_PROJECT_ROOT, "src", "steps", "step5_transform.py"),
-    "generate":   os.path.join(_PROJECT_ROOT, "src", "steps", "step6_generate.py"),
+    "transpile":  os.path.join(_PROJECT_ROOT, "src", "steps", "step6_transpile.py"),
     "package":    os.path.join(_PROJECT_ROOT, "src", "steps", "step7_package.py"),
 }
 
 
 # In-memory step runners (avoid subprocess serialization)
 _IN_PROCESS_STEPS = {
-    "parse":    ("src.steps.step3_parse", "run_parse"),
-    "analyze":  ("src.steps.step4_analyze", "run_analyze"),
-    "generate": ("src.steps.step6_generate", "run_generate"),
+    "parse":     ("src.steps.step3_parse", "run_parse"),
+    "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
 
 
@@ -67,23 +65,20 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
-             quiet: bool = False, inplace: bool = False,
-             new_codegen: bool = False, new_codegen_force: bool = False):
+             quiet: bool = False, inplace: bool = False):
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
         kwargs = {"work_dir": work_dir}
-        if step_name == "generate":
+        if step_name == "transpile":
             kwargs["output_dir"] = output_dir
             kwargs["int8"] = int8
             kwargs["real8"] = real8
             kwargs["fno_automatic"] = fno_automatic
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
-            kwargs["new_codegen"] = new_codegen
-            kwargs["new_codegen_force"] = new_codegen_force
         result = step_fn(**kwargs)
         if not quiet:
             print(f"[DONE] {step_name}")
@@ -101,7 +96,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.extend(["--include-dir", d])
     if step_name == "preproc":
         cmd.extend(["--fc", fc])
-    if step_name == "generate":
+    if step_name == "transpile":
         cmd.extend(["--output-dir", output_dir])
         cmd.extend(["--fc", fc])
         if int8:
@@ -112,15 +107,6 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
-        if new_codegen:
-            cmd.append("--new-codegen")
-        if new_codegen_force:
-            cmd.append("--new-codegen-force")
-    if step_name == "transform":
-        if int8:
-            cmd.append("--int8")
-        if real8:
-            cmd.append("--real8")
     if step_name == "fallback":
         cmd.extend(["--output-dir", output_dir])
     if step_name == "package":
@@ -131,7 +117,12 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
     stdout_val = subprocess.DEVNULL if quiet else None
-    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val)
+    # Ensure subprocess inherits PYTHONPATH so `src.*` imports resolve
+    env = os.environ.copy()
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing}" if existing else project_root
+    result = subprocess.run(cmd, cwd=os.getcwd(), stdout=stdout_val, stderr=stdout_val, env=env)
     if result.returncode != 0:
         if not quiet:
             print(f"[FAIL] {step_name} exited with code {result.returncode}")
@@ -183,8 +174,8 @@ Examples:
   deepf2c --project /path/to/proj       # Scan project directory
   deepf2c --project /path --manifest m.json  # With manifest
   deepf2c --single path/to/a.f          # Single file (directory as project root)
-  deepf2c --to-step parse src/          # Only parse, don't generate
-  deepf2c --from-step generate          # Resume from code generation
+  deepf2c --to-step parse src/          # Only parse, don't transpile
+  deepf2c --from-step transpile         # Resume from transpilation
   deepf2c --step parse src/             # Run only the parse step
   deepf2c --status                      # Show pipeline status
   deepf2c --clean                       # Clean intermediate files
@@ -215,10 +206,6 @@ Examples:
                         help="All local variables are implicitly SAVE'd (gfortran -fno-automatic / ifort -save)")
     parser.add_argument("--inplace", action="store_true",
                         help="Generate .cpp/.h next to original .f source files")
-    parser.add_argument("--new-codegen", action="store_true",
-                        help="Use new transformer+emitter instead of old generator")
-    parser.add_argument("--new-codegen-force", action="store_true",
-                        help="Force new codegen, crash on error")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--quiet", "-q", action="store_true",
@@ -339,9 +326,7 @@ Examples:
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 quiet=args.quiet,
-                inplace=args.inplace,
-                new_codegen=args.new_codegen,
-                new_codegen_force=args.new_codegen_force)
+                inplace=args.inplace)
 
     if not args.quiet:
         print()

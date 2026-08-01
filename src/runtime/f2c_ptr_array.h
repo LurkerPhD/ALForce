@@ -14,9 +14,13 @@
 #pragma once
 #include <cstddef>
 #include <cassert>
+#include <algorithm>
 #include <new>        // for std::nothrow
+#include <initializer_list>
 
 namespace f2c {
+
+template<typename T, int N> struct arr;
 
 template<typename T>
 struct ptr_array {
@@ -42,10 +46,31 @@ struct ptr_array {
         return data_[i];
     }
 
+    // Fortran 1-based () indexing
+    T& operator()(int i) {
+        assert(data_ != nullptr || size_ == 0);
+        return data_[i - 1];
+    }
+    const T& operator()(int i) const {
+        assert(data_ != nullptr || size_ == 0);
+        return data_[i - 1];
+    }
+
     T* begin() { return data_; }
     T* end() { return data_ + size_; }
     const T* begin() const { return data_; }
     const T* end() const { return data_ + size_; }
+
+    // Fortran array constructor assignment: p = {1.0, 2.0, 3.0}
+    ptr_array& operator=(std::initializer_list<T> il) {
+        delete[] data_;
+        size_ = il.size();
+        data_ = new (std::nothrow) T[size_]();
+        if (data_) {
+            std::copy(il.begin(), il.end(), data_);
+        }
+        return *this;
+    }
 
     // Alias to [first, last) — non-owning view
     void assign(T* first, T* last) {
@@ -78,7 +103,76 @@ struct ptr_array {
         size_ = 0;
     }
 
-    // Shrink-to-fit no-op (compatibility with codegen nullify)
+    // Fortran F90 pointer assignment: p => target  →  p.bind_to(target)
+    void bind_to(T& target) {
+        data_ = &target;
+        size_ = 1;
+    }
+
+    // Fortran array pointer to array: p => arr  →  p.bind_to(arr)
+    template<int N>
+    void bind_to(arr<T, N>& target) {
+        data_ = target.data();
+        size_ = static_cast<std::size_t>(target.capacity());
+    }
+
+    // Fortran array pointer to slice: p => arr(lo:hi)  →  p.bind_slice(arr, {lo, hi})
+    // Accepts any type with .data() returning a pointer (f2c::arr<T>, std::vector, etc.)
+    // Expects initializer_list with [lo, hi]
+    template<typename U>
+    void bind_slice(U& arr, std::initializer_list<int> range) {
+        if (range.size() >= 2) {
+            auto it = range.begin();
+            int lo = *it++;
+            int hi = *it;
+            data_ = arr.data() + (lo - 1);  // Fortran is 1-based
+            size_ = static_cast<std::size_t>(hi - lo + 1);
+        }
+    }
+
+    // Alternative: bind to raw [first, last) — non-owning view (already exists as assign)
+    void bind_to(T* first, T* last) { assign(first, last); }
+
+    // Fortran NULLIFY: p => NULL()  →  p.nullify()
+    void nullify() {
+        data_ = nullptr;
+        size_ = 0;
+    }
+
+    // Fortran array slice view: p(2:4) → p.slice({2, 4}) returns slice_view.
+    // Compatible with write_builder generic template (has size() and operator[]).
+    struct slice_view {
+        T* _start;
+        int _count;
+        slice_view(T* start, int count) : _start(start), _count(count) {}
+        int size() const { return _count; }
+        T& operator[](int i) { return _start[i]; }
+        const T& operator[](int i) const { return _start[i]; }
+        T* data() { return _start; }
+        const T* data() const { return _start; }
+        slice_view& operator=(T val) {
+            for (int i = 0; i < _count; i++) _start[i] = val;
+            return *this;
+        }
+        slice_view& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _start);
+            return *this;
+        }
+    };
+
+    // 1D slice: p.slice({2, 4}) → elements 2..4 of the pointer array
+    slice_view slice(std::initializer_list<int> range) {
+        if (range.size() >= 2) {
+            auto it = range.begin();
+            int lo = *it++;
+            int hi = *it;
+            return {data_ + (lo - 1), hi - lo + 1};
+        }
+        return {nullptr, 0};
+    }
+
+    // Shrink-to-fit no-op (compatibility with codegen fallback)
     void shrink_to_fit() {}
 };
 

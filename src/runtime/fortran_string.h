@@ -19,6 +19,13 @@
 
 namespace f2c {
 
+// ── Helper: resolve CHARACTER length (used by generated code) ──
+/// If ``hint`` is not -1, returns hint.  Otherwise computes the length
+/// of the null-terminated string at ``ptr`` via ``strlen``.
+inline f2c_len resolve_len(const char* ptr, f2c_len hint) noexcept {
+    return (hint != -1) ? hint : static_cast<f2c_len>(std::strlen(ptr));
+}
+
 // ── Forward declaration of fstring_view (defined after fstring<N>) ──
 class fstring_view;
 
@@ -200,6 +207,9 @@ public:
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_; }
+
+    // Implicit conversion to void* (for deepf2c void* ABI, works for const too)
+    operator void*() const { return const_cast<char*>(data_); }
 
     // Bracket subscript (0-based, for generated code compatibility)
     char& operator[](size_t i) { return data_[i]; }
@@ -418,6 +428,8 @@ public:
     char* data() { return data_; }
     size_t capacity() const { return len_; }
     size_t len() const { return len_; }
+    // size() — actual length (STL compatibility, mirrors fstring<N>::size())
+    size_t size() const { return len_; }
 
     // LEN_TRIM() — length without trailing spaces
     size_t len_trim() const {
@@ -466,6 +478,18 @@ public:
         static char dummy = ' ';
         if (i < 1 || i > len_) return dummy;
         return data_[i - 1];
+    }
+
+    // ── Bracket indexing (0-based, for assumed-size character arrays) ──
+    // In CHARACTER*(*) arr(*), each element is len_ chars long.
+    // operator[] returns a mutable view of the i-th element.
+    fstring_view operator[](size_t i) {
+        char* ptr = data_ + i * len_;
+        return fstring_view(ptr, len_);
+    }
+    fstring_view operator[](size_t i) const {
+        const char* ptr = data_ + i * len_;
+        return fstring_view(const_cast<char*>(ptr), len_);
     }
 
     // ── Fortran assignment: copy src into this buffer, space-padded ──
@@ -854,6 +878,22 @@ inline size_t len_trim(const fstring<N>& s) {
     return s.len_trim();
 }
 
+// ── LEN() — Fortran LEN intrinsic ──
+// Returns the declared/actual length of a character variable.
+// For fstring<N>: compile-time constant N.
+// For fstring_view: runtime length from hidden parameter.
+// Fallback for const char*: strlen (for compatibility).
+inline f2c_len len(const fstring_view& s) {
+    return static_cast<f2c_len>(s.capacity());
+}
+template<size_t N>
+inline f2c_len len(const fstring<N>&) {
+    return static_cast<f2c_len>(N);
+}
+inline f2c_len len(const char* s) {
+    return static_cast<f2c_len>(std::strlen(s));
+}
+
 // ── Out-of-line fstring<N>::operator=(const fstring_view&) ─────
 // (must be defined after fstring_view is fully declared)
 
@@ -899,11 +939,17 @@ inline void getarg(f2c_integer idx, fstring_view buf) {
     }
 }
 
+// Template overload for fstring<N>& (compile-time known length)
+template<size_t N>
+inline void getarg(f2c_integer idx, fstring<N>& buf) {
+    getarg(idx, fstring_view(buf.data(), buf.capacity()));
+}
+
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().
 template<size_t N>
-inline f2c_integer fortran_system(f2c::fstring<N>& cmd) {
+inline f2c_integer system(f2c::fstring<N>& cmd) {
     std::string cmd_str = cmd.to_string();
     return static_cast<f2c_integer>(std::system(cmd_str.c_str()));
 }
@@ -1016,6 +1062,15 @@ inline void itime(void* m) {
     arr[0] = static_cast<f2c_integer>(tm->tm_hour);
     arr[1] = static_cast<f2c_integer>(tm->tm_min);
     arr[2] = static_cast<f2c_integer>(tm->tm_sec);
+}
+
+// ── TRIM() — free function for Fortran TRIM intrinsic ──
+inline fstring_view trim(const fstring_view& s) {
+    return s.trim();
+}
+template<size_t N>
+inline std::string trim(const fstring<N>& s) {
+    return std::string(s.data(), s.len_trim());
 }
 
 } // namespace f2c

@@ -19,6 +19,18 @@
 
 namespace f2c {
 
+// ── Range descriptor for array slicing ──
+//   arr.slice({1, 5})       → 1D: elements 1..5
+//   arr.slice({1, 3}, {2, 4}) → 2D: rows 1..3, cols 2..4
+struct range {
+    int start;
+    int end;
+    int step;
+    range() : start(1), end(0), step(1) {}             // empty range
+    range(int s, int e) : start(s), end(e), step(1) {} // {s, e} via init-list
+    range(int s, int e, int st) : start(s), end(e), step(st) {} // {s, e, st} strided
+};
+
 template<typename T, int N = 1> struct arr;
 
 // ── Trait: types compatible with Eigen storage ────────────────
@@ -66,7 +78,23 @@ struct arr {
     arr() { _lb.fill(1); }
     arr(const arr&) = default;
     arr(arr&&) = default;
-    arr& operator=(const arr&) = default;
+
+    arr& operator=(const arr& other) {
+        if ((const void*)this == (const void*)&other) return *this;
+        _dims = other._dims;
+        _lb = other._lb;
+        if (_is_view()) {
+            // View: write other's elements INTO the view's memory
+            int total = capacity();
+            const T* src = other._is_view() ? other._view_ptr : other._data.data();
+            std::copy(src, src + total, _view_ptr);
+        } else {
+            // Owning: deep-copy data
+            _data = other._data;
+            _view_ptr = nullptr;
+        }
+        return *this;
+    }
     arr& operator=(arr&&) = default;
 
     // Owning: construct with dimensions, zero-initialized
@@ -88,6 +116,30 @@ struct arr {
         else std::fill(_data.begin(), _data.end(), T{});
     }
 
+    // Fill constructor: create 1D array of given size, fill all elements with val
+    // Constrained to N==1 so multi-dim variadic constructor is not shadowed.
+    template<typename U = T, std::enable_if_t<_is_eigen_type_v<U> && N == 1, int> = 0>
+    arr(int d1, U fill_val) : _dims{d1} {
+        int s = d1;
+        _data.resize(s);
+        _lb.fill(1);
+        _data.setConstant(fill_val);
+    }
+    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
+    arr(int d1, const U& fill_val) : _dims{d1} {
+        int s = d1;
+        _data.resize(s);
+        _lb.fill(1);
+        std::fill(_data.begin(), _data.end(), fill_val);
+    }
+
+    // Initializer-list constructor (1D)
+    arr(std::initializer_list<T> il) : _dims{static_cast<int>(il.size())} {
+        _lb.fill(1);
+        _data.resize(il.size());
+        std::copy(il.begin(), il.end(), _data.data());
+    }
+
     // Owning: construct from const pointer + dims (copies data)
     arr(const T* src, std::array<int, N> dims) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;
@@ -100,6 +152,10 @@ struct arr {
     arr(T* src, std::array<int, N> dims)
         : _view_ptr(src), _dims(dims) { _lb.fill(1); }
 
+    // Non-owning: construct from pointer + dims + lower bounds (view, no copy)
+    arr(T* src, std::array<int, N> dims, std::array<int, N> lb)
+        : _view_ptr(src), _dims(dims), _lb(lb) {}
+
     // Move from storage (owning)
     arr(Storage&& data, std::array<int, N> dims)
         : _data(std::move(data)), _dims(dims) { _lb.fill(1); }
@@ -107,57 +163,99 @@ struct arr {
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
 
-    // ── 1-based Fortran indexing ──
+    // ── 1-based Fortran indexing (also provides flat access for any ND) ──
     T& operator()(int i) {
-        static_assert(N == 1, "1-arg call requires 1D array");
         int _idx = i - _lb[0];
-        if (_is_view()) {
-            if (_idx < 0) { static T _sink{}; return _sink; }
-            return _view_ptr[_idx];
-        }
         if (_idx < 0) { static T _sink{}; return _sink; }
+        if (_is_view()) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
     const T& operator()(int i) const {
-        static_assert(N == 1, "1-arg call requires 1D array");
         int _idx = i - _lb[0];
-        if (_is_view()) {
-            if (_idx < 0) { static T _sink{}; return _sink; }
-            return _view_ptr[_idx];
-        }
         if (_idx < 0) { static T _sink{}; return _sink; }
+        if (_is_view()) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
 
     T& operator()(int i, int j) {
         static_assert(N == 2, "2-arg call requires 2D array");
-        if (_is_view())
-            return _view_ptr[(j - _lb[1]) * _dims[0] + (i - _lb[0])];
-        return _data.data()[(j - 1) * _dims[0] + (i - 1)];
+        int _idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
     }
     const T& operator()(int i, int j) const {
         static_assert(N == 2, "2-arg call requires 2D array");
-        if (_is_view())
-            return _view_ptr[(j - _lb[1]) * _dims[0] + (i - _lb[0])];
-        return _data.data()[(j - 1) * _dims[0] + (i - 1)];
+        int _idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
     }
 
     T& operator()(int i, int j, int k) {
         static_assert(N == 3, "3-arg call requires 3D array");
-        if (_is_view())
-            return _view_ptr[((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
-        return _data.data()[((k - 1) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+        int _idx = ((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
     }
     const T& operator()(int i, int j, int k) const {
         static_assert(N == 3, "3-arg call requires 3D array");
-        if (_is_view())
-            return _view_ptr[((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0])];
-        return _data.data()[((k - 1) * _dims[1] + (j - 1)) * _dims[0] + (i - 1)];
+        int _idx = ((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+
+    T& operator()(int i, int j, int k, int l) {
+        static_assert(N == 4, "4-arg call requires 4D array");
+        int _idx = (((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+    const T& operator()(int i, int j, int k, int l) const {
+        static_assert(N == 4, "4-arg call requires 4D array");
+        int _idx = (((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+
+    T& operator()(int i, int j, int k, int l, int m) {
+        static_assert(N == 5, "5-arg call requires 5D array");
+        int _idx = ((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+    const T& operator()(int i, int j, int k, int l, int m) const {
+        static_assert(N == 5, "5-arg call requires 5D array");
+        int _idx = ((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+
+    T& operator()(int i, int j, int k, int l, int m, int n) {
+        static_assert(N == 6, "6-arg call requires 6D array");
+        int _idx = (((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
+    }
+    const T& operator()(int i, int j, int k, int l, int m, int n) const {
+        static_assert(N == 6, "6-arg call requires 6D array");
+        int _idx = (((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+        if (_is_view()) return _view_ptr[_idx];
+        return _data.data()[_idx];
     }
 
     // 0-based flat access (DEPRECATED — use operator() instead)
     T& operator[](int i) { return _is_view() ? _view_ptr[i] : _data.data()[i]; }
     const T& operator[](int i) const { return _is_view() ? _view_ptr[i] : _data.data()[i]; }
+
+    // Cross-type array copy (e.g. arr<long>=arr<int> with element-wise conversion)
+    template<typename U, std::enable_if_t<!std::is_same_v<U, T>, int> = 0>
+    arr& operator=(const arr<U, N>& other) {
+        int cap = capacity();
+        int n = cap < other.capacity() ? cap : other.capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        const U* src = other._is_view() ? other._view_ptr : other._data.data();
+        for (int i = 0; i < n; i++) dest[i] = static_cast<T>(src[i]);
+        return *this;
+    }
 
     // Scalar assignment (copies value to all elements)
     template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
@@ -185,6 +283,33 @@ struct arr {
         std::copy(il.begin(), il.begin() + n, dest);
     }
 
+    // Implied-DO assignment: fill array from f2c::ido(...)
+    template<typename Func>
+    arr& operator=(const implied_do<Func>& ido) {
+        int idx = 0;
+        int cap = capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        ido.for_each([&](auto val) {
+            if (idx < cap) {
+                dest[idx++] = static_cast<T>(val);
+            }
+        });
+        return *this;
+    }
+
+    template<typename ValT>
+    arr& operator=(const implied_do_ref<ValT>& ido) {
+        int idx = 0;
+        int cap = capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        ido.for_each([&](auto val) {
+            if (idx < cap) {
+                dest[idx++] = static_cast<T>(val);
+            }
+        });
+        return *this;
+    }
+
     // write.h compatibility
     int capacity() const {
         if (_is_view() || _data.size() == 0) {
@@ -195,6 +320,20 @@ struct arr {
     int size() const { return capacity(); }
     const T* data() const { return _is_view() ? _view_ptr : _data.data(); }
     T* data() { return _is_view() ? _view_ptr : _data.data(); }
+
+    // ── View pointer rebind (Cray pointer support) ──
+    // Update view pointer + dimensions to point to new memory.
+    // The array remains a non-owning view after this call.
+    void set_ptr(T* src, std::array<int, N> dims) {
+        _view_ptr = src;
+        _dims = dims;
+        _lb.fill(1);
+    }
+
+    // Overload: update view pointer only, keep existing dimensions.
+    void set_ptr(T* src) {
+        _view_ptr = src;
+    }
 
     // ── Resize (owning only) ──
     int resize(int n) {
@@ -215,8 +354,46 @@ struct arr {
         catch (...) { return 1; }
     }
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); } }
+
+    // Fortran NULLIFY: disassociate pointer (view or owning)
+    void deallocate() { clear(); }
+    void nullify() {
+        _view_ptr = nullptr;
+        _dims.fill(0);
+        _lb.fill(1);
+    }
+
+    // Fortran p => target: bind as non-owning view of another arr's data
+    void bind_to(const arr<T, N>& src) {
+        _view_ptr = const_cast<T*>(src.data());
+        _dims = src._dims;
+        _lb.fill(1);
+    }
+    // Fortran p => a(lo:hi): bind as non-owning view of array slice (1D only)
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    void bind_slice(arr<T, 1>& src, range r) {
+        int idx = r.start - src._lb[0];
+        int cnt = r.end - r.start + 1;
+        _view_ptr = src.data() + idx;
+        _dims = {cnt};
+        _lb.fill(1);
+    }
     void shrink_to_fit() {}
     void resize_if_needed(int n) { if (!_is_view() && _data.size() != n) _data.resize(n); }
+
+    // ── Multi-dim resize for ALLOCATE(a(5,3,4))
+    template<typename... Dims>
+    int resize(int first, Dims... rest) {
+        if (_is_view()) return 1;
+        try {
+            int dims[] = {first, static_cast<int>(rest)...};
+            int s = 1;
+            for (size_t i = 0; i < sizeof...(rest) + 1; ++i) s *= dims[i];
+            _data.resize(s);
+            for (size_t i = 0; i < sizeof...(rest) + 1; ++i) _dims[i] = dims[i];
+            return 0;
+        } catch (...) { return 1; }
+    }
 
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }
@@ -228,14 +405,17 @@ struct arr {
     T* operator&() { return data(); }
     const T* operator&() const { return data(); }
 
-    // ── COMMON block binding ──
+    // ── _bind: bind to COMMON block memory (for F2C_COMMON macro) ──
     void _bind(char* base, int& offset) {
-        int total = 1;
-        for (auto d : _dims) total *= d;
-        _view_ptr = reinterpret_cast<T*>(base + offset);
-        offset += static_cast<int>(sizeof(T) * total);
+        T* common_ptr = reinterpret_cast<T*>(base + offset);
+        if (_is_view()) {
+            _view_ptr = common_ptr;
+        } else {
+            // Convert to view: point to COMMON memory so writes go to shared storage
+            _view_ptr = common_ptr;
+        }
+        offset += static_cast<int>(sizeof(T)) * size();
     }
-    void _bind(T* ptr) { _view_ptr = ptr; }
 
     // ── Row/column proxy for strided assignment ──
     struct row_proxy {
@@ -249,7 +429,6 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
             return *this;
         }
-        // write.h compatibility: iterates element by element with operator[]
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _row_start; }
@@ -266,7 +445,6 @@ struct arr {
             std::copy(il.begin(), il.begin() + n, _col_start);
             return *this;
         }
-        // write.h compatibility
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _col_start; }
@@ -274,6 +452,160 @@ struct arr {
         T& operator[](int i) { return _col_start[i]; }
         const T& operator[](int i) const { return _col_start[i]; }
     };
+
+    // ── Slice proxy for range assignment ──
+    struct slice_proxy {
+        T* _start;
+        int _count;
+        slice_proxy(T* start, int count) : _start(start), _count(count) {}
+        slice_proxy& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            std::copy(il.begin(), il.begin() + n, _start);
+            return *this;
+        }
+        // Assign from a 1D array (result of element-wise expression like a(1:3) = b(1:3) + c(1:3))
+        slice_proxy& operator=(const arr<T, 1>& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _start[i] = src(i + 1);
+            return *this;
+        }
+        // Scalar assignment: arr(2:4) = val → broadcasts scalar to all elements
+        slice_proxy& operator=(T val) {
+            for (int i = 0; i < _count; i++) _start[i] = val;
+            return *this;
+        }
+        int size() const { return _count; }
+        int capacity() const { return _count; }
+        T* data() { return _start; }
+        const T* data() const { return _start; }
+        T& operator[](int i) { return _start[i]; }
+        const T& operator[](int i) const { return _start[i]; }
+    };
+
+    // ── slice_proxy arithmetic operators (return arr<T,1>) ──
+    friend arr<T, 1> operator-(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator+(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator*(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator/(const slice_proxy& a, const slice_proxy& b) {
+        int n = std::min(a._count, b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b._start[i];
+        return result;
+    }
+
+    // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous)
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    slice_proxy slice(range r) {
+        int idx = r.start - _lb[0];
+        int cnt = r.end - r.start + 1;
+        if (_is_view()) return {_view_ptr + idx, cnt};
+        return {_data.data() + idx, cnt};
+    }
+
+    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    arr<T, 1> slice_stride(range r) {
+        int cnt = (r.end - r.start) / r.step + 1;
+        arr<T, 1> result(cnt);
+        int out = 0;
+        for (int i = r.start; i <= r.end; i += r.step) {
+            int flat = i - _lb[0];
+            result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
+        }
+        return result;
+    }
+
+    // Multi-dimensional slice: arr.slice({1, 3}, {2, 4})
+    // Returns a flat view over the selected region (column-major).
+    // For multi-D slices in write context, emit the full array elements
+    // that fall within the slice ranges.
+    template<int M = N, std::enable_if_t<M >= 2, int> = 0>
+    arr<T, 1> slice(range r0, range r1) {
+        int cnt0 = r0.end - r0.start + 1;
+        int cnt1 = r1.end - r1.start + 1;
+        arr<T, 1> result(cnt0 * cnt1);
+        int out_idx = 0;
+        for (int j = r1.start; j <= r1.end; ++j) {
+            for (int i = r0.start; i <= r0.end; ++i) {
+                int idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
+                if (_is_view()) {
+                    result(++out_idx) = _view_ptr[idx];
+                } else {
+                    result(++out_idx) = _data.data()[idx];
+                }
+            }
+        }
+        return result;
+    }
+
+    // 3D slice: arr.slice({1, 3}, {2, 4}, {5, 6})
+    template<int M = N, std::enable_if_t<M >= 3, int> = 0>
+    arr<T, 1> slice(range r0, range r1, range r2) {
+        int cnt0 = r0.end - r0.start + 1;
+        int cnt1 = r1.end - r1.start + 1;
+        int cnt2 = r2.end - r2.start + 1;
+        arr<T, 1> result(cnt0 * cnt1 * cnt2);
+        int out_idx = 0;
+        for (int k = r2.start; k <= r2.end; ++k) {
+            for (int j = r1.start; j <= r1.end; ++j) {
+                for (int i = r0.start; i <= r0.end; ++i) {
+                    int idx = (k - _lb[2]) * _dims[1] * _dims[0]
+                            + (j - _lb[1]) * _dims[0]
+                            + (i - _lb[0]);
+                    if (_is_view()) {
+                        result(++out_idx) = _view_ptr[idx];
+                    } else {
+                        result(++out_idx) = _data.data()[idx];
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    // 4D slice: arr.slice({1, 3}, {2, 4}, {5, 6}, {7, 8})
+    template<int M = N, std::enable_if_t<M >= 4, int> = 0>
+    arr<T, 1> slice(range r0, range r1, range r2, range r3) {
+        int cnt0 = r0.end - r0.start + 1;
+        int cnt1 = r1.end - r1.start + 1;
+        int cnt2 = r2.end - r2.start + 1;
+        int cnt3 = r3.end - r3.start + 1;
+        arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
+        int out_idx = 0;
+        for (int l = r3.start; l <= r3.end; ++l) {
+            for (int k = r2.start; k <= r2.end; ++k) {
+                for (int j = r1.start; j <= r1.end; ++j) {
+                    for (int i = r0.start; i <= r0.end; ++i) {
+                        int idx = (l - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
+                                + (k - _lb[2]) * _dims[1] * _dims[0]
+                                + (j - _lb[1]) * _dims[0]
+                                + (i - _lb[0]);
+                        if (_is_view()) {
+                            result(++out_idx) = _view_ptr[idx];
+                        } else {
+                            result(++out_idx) = _data.data()[idx];
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
 
     // Fortran 1-based row/column access (2D only)
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
@@ -482,6 +814,17 @@ template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
 
+// ── Vector subscript: gather elements at positions from idx array ──
+// Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
+template<typename T, int N>
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>& idx) {
+    arr<T, 1> result(static_cast<int>(idx.size()));
+    for (int i = 1; i <= (int)idx.size(); ++i) {
+        result(i) = a(idx(i));
+    }
+    return result;
+}
+
 // ── arr_view alias (kept for backward compatibility) ──
 template<typename T, int N = 1> using arr_view = arr<T, N>;
 
@@ -492,5 +835,22 @@ template<typename T> using arr3d_v2 = arr<T, 3>;
 template<typename T> using arr_view1d = arr<T, 1>;
 template<typename T> using arr_view2d = arr<T, 2>;
 template<typename T> using arr_view3d = arr<T, 3>;
+
+// ── ASSOCIATED intrinsic for f2c::arr ──
+// Returns true if arr has allocated storage (capacity > 0)
+template<typename T, int N>
+inline f2c_logical associated(const arr<T, N>& a) {
+    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+}
+
+// ── EQUIVALENCE: wire a non-owning view into an owning array ──
+template<typename T>
+inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem, int count) {
+    view.set_ptr(source.data() + (start_elem - 1), std::array<int, 1>{count});
+}
+template<typename T>
+inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
+    view.set_ptr(source.data() + (start_elem - 1));
+}
 
 } // namespace f2c

@@ -1,0 +1,337 @@
+"""
+Implicit type resolution pass.
+
+Fortran's implicit typing rules (I-N → INTEGER, A-H/O-Z → REAL, ...)
+are applied here.  This pass walks all HIR units, collects IMPLICIT
+statements, identifies undeclared variables, and assigns explicit
+C++ types.  Reads from ``ctx.hir_units`` — no raw AST access.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Any, Optional, Set
+from dataclasses import dataclass, field
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.cpp_ir.cpp_types import (
+    CppType, CppFundamentalType, CppStringType,
+)
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.ast_nodes import FortranType
+from src.abi.mangle import safe_ident
+from src.hir.nodes import (
+    HirUnitKind, HirDeclaration, HirStmt, HirExpr,
+    HirAssignment, HirCall, HirFunctionCall, HirDoLoop,
+    HirDataStmt, HirIoStmt, HirIf, HirArithmeticIf,
+    HirSelectCase, HirWhere, HirForall, HirAllocate,
+    HirPointerAssignment, HirVariable, HirBinaryOp,
+    HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
+    HirImpliedDo, HirLiteral, HirSymbol,
+)
+
+
+_DEFAULT_IMPLICIT: Dict[str, str] = {}
+for _c in range(ord('a'), ord('z') + 1):
+    _letter = chr(_c)
+    if _letter in 'ijklmn':
+        _DEFAULT_IMPLICIT[_letter] = "INTEGER"
+    else:
+        _DEFAULT_IMPLICIT[_letter] = "REAL"
+
+
+class ImplicitResolverPass(Pass):
+    """Resolve implicit types for all Fortran variables.
+
+    Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
+    """
+
+    name = "implicit-resolver"
+    description = "Apply Fortran implicit typing rules (I-N→INTEGER, etc.)"
+    input_type = dict
+    output_type = dict
+    requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map"}
+    produces: Set[str] = {"implicit_types", "unit_implicit_rules", "global_symbols"}
+
+    def __init__(self):
+        self._dc = DiagnosticCollector()
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
+        flags = TypeMappingFlags(
+            int_width=ctx.int_width,
+            real_width=ctx.real_width,
+            name_suffix=ctx.name_suffix,
+            compiler=ctx.fortran_compiler,
+        )
+
+        # Cray pointer variables always hold addresses → INTEGER (f2c_i8),
+        # regardless of the implicit I-N rule (e.g. a pointer named
+        # dynworkoff0ptr must NOT become REAL because it starts with 'D').
+        cray_ptr_names = set()
+        for pname, ptr_name in (ctx._cray_pointer_map or {}).items():
+            if ptr_name:
+                cray_ptr_names.add(ptr_name.lower())
+        # Also collect from pointee symbols (CrayPointerResolverPass marks them)
+        for _sym in (ctx.global_symbols or {}).values():
+            _cpn = getattr(_sym, 'cray_pointer_name', None)
+            if _cpn:
+                cray_ptr_names.add(_cpn.lower())
+
+        implicit_types: Dict[tuple, Dict[str, CppType]] = {}
+        unit_rules: Dict[tuple, Dict[str, str]] = {}
+        h_units = ctx.hir_units or []
+
+        for hu in h_units:
+            self._resolve_hir_unit(hu, implicit_types, unit_rules, flags,
+                                   cray_ptr_names)
+
+        ctx.implicit_types = implicit_types
+        ctx.unit_implicit_rules = unit_rules
+
+        # ── Write implicit types into ctx.global_symbols ──
+        gs = ctx.global_symbols
+        for (file_id, uname), var_types in implicit_types.items():
+            for vname, cpp_type in var_types.items():
+                sym = gs.get(vname)
+                if sym is None:
+                    sym = HirSymbol(
+                        name=vname, cpp_name=safe_ident(vname),
+                        cpp_type=cpp_type,
+                    )
+                    gs[vname] = sym
+                elif sym.cpp_type is None:
+                    sym.cpp_type = cpp_type
+
+        # ── Resolve function return types using IMPLICIT rules ──
+        for hu in h_units:
+            if hu.kind.name != 'FUNCTION' or hu.return_type is not None or not hu.name:
+                continue
+            key = (hu.file_id, hu.name.lower())
+            rules = unit_rules.get(key, _DEFAULT_IMPLICIT)
+            first = hu.name[0].lower()
+            ft = rules.get(first, "REAL")
+            if ft == "INTEGER":
+                hu.return_type = CppFundamentalType("f2c_integer", flags.int_width)
+            elif ft == "REAL":
+                hu.return_type = CppFundamentalType("f2c_real", flags.real_width)
+            elif ft == "COMPLEX":
+                hu.return_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
+            elif ft in ("DOUBLE PRECISION", "DOUBLE"):
+                hu.return_type = CppFundamentalType("f2c_double", 8)
+            elif ft == "LOGICAL":
+                hu.return_type = CppFundamentalType("f2c_logical", flags.int_width)
+            elif ft.startswith("CHARACTER"):
+                hu.return_type = CppStringType(length=1)
+            else:
+                hu.return_type = CppFundamentalType("f2c_real", flags.real_width)
+
+        return PassResult.success(input_data, diagnostics=self._dc)
+
+    def _resolve_hir_unit(self, hu,
+                           result: Dict[tuple, Dict[str, CppType]],
+                           unit_rules: Dict[tuple, Dict[str, str]],
+                           flags: TypeMappingFlags,
+                           cray_ptr_names: set = None):
+        """Resolve implicit types for a single HIR unit."""
+        key = (hu.file_id, hu.name.lower())
+        if cray_ptr_names is None:
+            cray_ptr_names = set()
+
+        # Step 1: Collect IMPLICIT rules from HIR declarations
+        rules = dict(_DEFAULT_IMPLICIT)
+        is_implicit_none = False
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if stmt.var_type == "IMPLICIT":
+                ir = stmt.implicit_rules
+                if isinstance(ir, (list, dict)) and len(ir) == 0:
+                    is_implicit_none = True
+                    rules = {}
+                elif isinstance(ir, dict) and ir:
+                    rules.update(ir)
+
+        unit_rules[key] = dict(rules)
+
+        if is_implicit_none:
+            result[key] = {}
+            for child in getattr(hu, 'contains', []):
+                self._resolve_hir_unit(child, result, unit_rules, flags,
+                                       cray_ptr_names)
+            return
+
+        # Step 2: Collect explicitly declared variable names from HIR
+        declared: Set[str] = set()
+        for p in hu.params:
+            if p.name and not p.is_alternate_return:
+                declared.add(p.name.lower())
+        # Also add the function name itself (it can be used as return variable)
+        if hu.name:
+            declared.add(hu.name.lower())
+
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            vt = stmt.var_type
+            if vt in ("COMMON",):
+                for sym in stmt.variables:
+                    if sym.name:
+                        declared.add(sym.name.lower())
+            elif vt not in ("PARAMETER", "IMPLICIT", "", "SAVE"):
+                for sym in stmt.variables:
+                    if sym.name:
+                        declared.add(sym.name.lower())
+
+        # Step 3: Collect all variable references in HIR body
+        all_refs: Set[str] = set()
+        self._collect_var_refs_from_body(hu.body, all_refs)
+
+        # Step 4: Compute implicit types for undeclared variables
+        unit_types: Dict[str, CppType] = {}
+        for vname in sorted(all_refs):
+            if vname in declared:
+                continue
+            if vname in cray_ptr_names:
+                # Cray pointer variable: stores an address, always INTEGER*8.
+                unit_types[vname] = CppFundamentalType("f2c_i8", 8)
+                continue
+            first_letter = vname[0] if vname else 'i'
+            fort_type = rules.get(first_letter, "REAL")
+            cpp_type = self._fort_str_to_cpp(fort_type, flags)
+            unit_types[vname] = cpp_type
+            self._dc.warning(
+                "W001",
+                f"Implicitly typed variable '{vname}' as {fort_type}",
+                SourceLocation(file=hu.source_file),
+            )
+
+        # Step 5: Compute implicit types for params (needed by
+        # ParamTypeResolutionPass step 6, which reads unit_types for
+        # params whose global_symbols entry is contaminated by another
+        # unit's same-named variable).
+        for _p in hu.params:
+            if _p.name and not _p.is_alternate_return:
+                _pname = _p.name.lower()
+                if _pname not in unit_types:
+                    _first = _pname[0] if _pname else 'i'
+                    _ft = rules.get(_first, "REAL")
+                    unit_types[_pname] = self._fort_str_to_cpp(_ft, flags)
+
+        result[key] = unit_types
+
+        for child in getattr(hu, 'contains', []):
+            self._resolve_hir_unit(child, result, unit_rules, flags,
+                                   cray_ptr_names)
+
+    @staticmethod
+    def _collect_var_refs_from_body(body: list, result: Set[str]):
+        """Recursively collect variable name references from HIR body."""
+        for stmt in body:
+            if not isinstance(stmt, HirStmt):
+                continue
+
+            # Direct variable name extraction
+            if isinstance(stmt, HirAssignment):
+                ImplicitResolverPass._collect_from_expr(stmt.target, result)
+                ImplicitResolverPass._collect_from_expr(stmt.value, result)
+
+            elif isinstance(stmt, HirCall):
+                for arg in stmt.args:
+                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result)
+
+            elif isinstance(stmt, HirFunctionCall):
+                for arg in stmt.args:
+                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result)
+
+            elif isinstance(stmt, HirDoLoop):
+                if stmt.var_name:
+                    result.add(stmt.var_name.lower())
+                ImplicitResolverPass._collect_from_expr(stmt.start, result)
+                ImplicitResolverPass._collect_from_expr(stmt.end, result)
+                ImplicitResolverPass._collect_from_expr(stmt.step, result)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result)
+
+            elif isinstance(stmt, HirIf):
+                ImplicitResolverPass._collect_from_expr(stmt.condition, result)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.then_body, result)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.else_body, result)
+
+            elif isinstance(stmt, HirArithmeticIf):
+                ImplicitResolverPass._collect_from_expr(stmt.condition, result)
+
+            elif isinstance(stmt, HirSelectCase):
+                ImplicitResolverPass._collect_from_expr(getattr(stmt, 'expression', None), result)
+                for case in stmt.cases:
+                    ImplicitResolverPass._collect_var_refs_from_body(case.body, result)
+
+            elif isinstance(stmt, (HirWhere, HirForall)):
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result)
+
+            elif isinstance(stmt, HirDataStmt):
+                for pair in stmt.pairs:
+                    if pair.target:
+                        name = pair.target.lower().split('(')[0]
+                        result.add(name)
+
+            elif isinstance(stmt, HirIoStmt):
+                for item in stmt.io_list:
+                    ImplicitResolverPass._collect_from_expr(item, result)
+                if stmt.io_list:
+                    for item in stmt.io_list:
+                        ImplicitResolverPass._collect_from_expr(item, result)
+
+            elif isinstance(stmt, HirAllocate):
+                for alloc in stmt.allocations:
+                    if alloc.name:
+                        result.add(alloc.name.lower())
+
+            elif isinstance(stmt, HirPointerAssignment):
+                if stmt.pointer_name:
+                    result.add(stmt.pointer_name.lower())
+
+    @staticmethod
+    def _collect_from_expr(expr, result: Set[str]):
+        """Recursively collect variable names from a HIR expression tree."""
+        if expr is None:
+            return
+        if isinstance(expr, HirVariable):
+            if expr.name:
+                result.add(expr.name.lower())
+        elif isinstance(expr, HirArrayRef):
+            if expr.name:
+                result.add(expr.name.lower())
+            for idx in expr.indices:
+                ImplicitResolverPass._collect_from_expr(idx, result)
+        elif isinstance(expr, HirSubstringRef):
+            if expr.name:
+                result.add(expr.name.lower())
+        elif isinstance(expr, HirBinaryOp):
+            ImplicitResolverPass._collect_from_expr(expr.left, result)
+            ImplicitResolverPass._collect_from_expr(expr.right, result)
+        elif isinstance(expr, HirUnaryOp):
+            ImplicitResolverPass._collect_from_expr(expr.operand, result)
+        elif isinstance(expr, HirFunctionCall):
+            for arg in expr.args:
+                ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result)
+        elif isinstance(expr, HirMemberAccess):
+            ImplicitResolverPass._collect_from_expr(expr.target, result)
+        elif isinstance(expr, HirImpliedDo):
+            for item in expr.body:
+                ImplicitResolverPass._collect_from_expr(item, result)
+
+    @staticmethod
+    def _fort_str_to_cpp(fort_type: str, flags: TypeMappingFlags) -> CppType:
+        if fort_type == "INTEGER":
+            return CppFundamentalType("f2c_integer", flags.int_width)
+        if fort_type == "REAL":
+            return CppFundamentalType("f2c_real", flags.real_width)
+        if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
+            return CppFundamentalType("f2c_double", 8)
+        if fort_type == "COMPLEX":
+            return CppFundamentalType("f2c_complex", flags.real_width * 2)
+        if fort_type == "LOGICAL":
+            return CppFundamentalType("f2c_logical", flags.int_width)
+        if fort_type == "CHARACTER":
+            return CppFundamentalType("char", 1)
+        ft = FortranType.from_decl(fort_type, kind=0, length=0)
+        return fortran_to_cpp_type(ft, flags)

@@ -26,6 +26,8 @@ class TokenKind(Enum):
     STRING_LIT = auto()
     HOLLERITH = auto()
     HEX_LIT = auto()
+    OCTAL_LIT = auto()
+    BINARY_LIT = auto()
     OPERATOR = auto()
     DELIMITER = auto()
     LABEL = auto()
@@ -190,30 +192,11 @@ class FortranLexer:
             if comment_pos >= 0:
                 line = line[:comment_pos]
 
-            # Expand tabs (Fortran fixed-form: tabs advance to next 8-column boundary).
-            # Tabs inside string literals must be preserved as-is (literal tab characters).
-            if '\t' in line:
-                expanded = ""
-                in_str = False
-                str_q = ""
-                for ci, ch in enumerate(line):
-                    if in_str:
-                        if ch == str_q:
-                            if ci + 1 < len(line) and line[ci + 1] == str_q:
-                                # doubled quote inside string: skip (already handled by tokenizer)
-                                expanded += ch
-                                continue
-                            in_str = False
-                        expanded += ch
-                    elif ch in "'\"":
-                        in_str = True
-                        str_q = ch
-                        expanded += ch
-                    elif ch == '\t':
-                        expanded += ' ' * (8 - (len(expanded) % 8))
-                    else:
-                        expanded += ch
-                line = expanded
+            # Tabs were already expanded (per compiler rules) and the line was
+            # truncated at column 72 by the fixed-format preprocessor
+            # (step2_preproc._join_fixed_format).  The only tabs that can
+            # survive here are literal tab characters inside string literals,
+            # which the tokenizer preserves.
 
             # Check for continuation: non-blank in column 6
             continuation = False
@@ -414,6 +397,30 @@ class FortranLexer:
                     i = j + 1
                     continue
 
+            # Octal: O'77' or O"77"
+            if c.upper() == "O" and i + 1 < len(text) and text[i + 1] in "'\"":
+                quote = text[i + 1]
+                j = i + 2
+                while j < len(text) and text[j] != quote:
+                    j += 1
+                if j < len(text):
+                    oct_val = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.OCTAL_LIT, oct_val, line, col, self.source_file))
+                    i = j + 1
+                    continue
+
+            # Binary: B'101' or B"101"
+            if c.upper() == "B" and i + 1 < len(text) and text[i + 1] in "'\"":
+                quote = text[i + 1]
+                j = i + 2
+                while j < len(text) and text[j] != quote:
+                    j += 1
+                if j < len(text):
+                    bin_val = text[i:j + 1]
+                    self.tokens.append(Token(TokenKind.BINARY_LIT, bin_val, line, col, self.source_file))
+                    i = j + 1
+                    continue
+
             # Numbers (integer, real, double)
             if c.isdigit() or (c == "." and i + 1 < len(text) and text[i + 1].isdigit()):
                 tok, end_pos = self._lex_number(text, i, line, col)
@@ -441,7 +448,16 @@ class FortranLexer:
                     continue
 
                 # If the full word is not a keyword, extend it across internal
-                # spaces (Fortran ignores spaces in names: "CNT 1" → "CNT1").
+                # spaces — but ONLY when the next segment is a keyword or a
+                # digit suffix (which Fortran treats as part of the same name,
+                # e.g. "GOTO 10" → GOTO10, "END IF" → ENDIF, "DIMENSION I" →
+                # DIMENSIONI is NOT correct — it's DIMENSION + I).
+                # Two bare IDENTIFIERs separated by whitespace are always
+                # separate tokens (e.g. "real*8 uvect0 sfdamvect1,psfdamvect1").
+                # Track initial word to detect soft-keyword + keyword merges
+                # that produce invalid compounds (e.g. "case default" →
+                # "casedefault" is not a valid keyword).
+                _initial_j = j
                 while True:
                     k = j
                     while k < len(text) and text[k] in ' \t':
@@ -452,9 +468,14 @@ class FortranLexer:
                         j2 = k
                         while j2 < len(text) and (text[j2].isalnum() or text[j2] == "_"):
                             j2 += 1
-                        if text[k:j2].upper() in FORTRAN_KEYWORDS:
+                        next_word = text[k:j2]
+                        # Only merge if the next segment is a keyword or all
+                        # digits (Fortran suffix like "CNT1" from "CNT 1").
+                        # Two bare identifiers are separate variables.
+                        if next_word.upper() in FORTRAN_KEYWORDS or next_word.isdigit():
+                            j = j2
+                        else:
                             break
-                        j = j2
                     else:
                         break
                 word = text[i:j]
@@ -462,6 +483,15 @@ class FortranLexer:
                 upper = word.upper().replace(' ', '')
                 word = word.replace(' ', '')
                 upper = word.upper()
+                # Roll back merge if a soft keyword was extended with a hard
+                # keyword but the result is not itself a known keyword.
+                # e.g. "case default" → "casedefault" is invalid.
+                if upper not in FORTRAN_KEYWORDS and _initial_j > i:
+                    _initial_word = text[i:_initial_j].upper()
+                    if _initial_word in SOFT_KEYWORDS:
+                        j = _initial_j
+                        word = text[i:j]
+                        upper = word.upper()
 
                 # Check for .KEYWORD. operators
                 if upper in ("EQ", "NE", "LT", "LE", "GT", "GE", "NOT", "AND", "OR", "EQV", "NEQV"):

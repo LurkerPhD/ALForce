@@ -8,7 +8,9 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
+if TYPE_CHECKING:
+    from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
 
 
@@ -38,7 +40,6 @@ class CppTranslationUnit:
     """A single ``.cpp`` file."""
     source_path: str = ""                # original .f path (for header comment)
     header_name: str = ""                # corresponding .h file basename
-    compiler: str = "gfortran"           # Fortran compiler name (gfortran, ifort)
     includes: List[str] = field(default_factory=list)
     extern_c_blocks: List[CppExternBlock] = field(default_factory=list)
     global_vars: List[CppGlobalVar] = field(default_factory=list)
@@ -67,18 +68,23 @@ class CppFunction:
     body: List[CppStatement] = field(default_factory=list)
     early_decls: List[CppStatement] = field(default_factory=list)  # emitted BEFORE void* dereference
     is_entry: bool = False               # True for ENTRY-point wrapper
+    is_program: bool = False             # True for PROGRAM units (main)
     entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
+    module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)
 
 
 @dataclass
 class CppParam:
     """A function parameter (always ``void*`` for ABI, with typed alias)."""
     name: str = ""
+    cpp_name: str = ""                   # resolved C++ variable name (handles intrinsic collisions)
     type: CppType = field(default_factory=lambda: CppFundamentalType("void", 0))
     is_void_ptr: bool = True             # wrapped in void* for ABI
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
+    is_optional: bool = False            # OPTIONAL attribute (may be nullptr)
+    default_value: Optional[str] = None  # default value in function signature
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -86,8 +92,28 @@ class CppParam:
 # ═══════════════════════════════════════════════════════════════════
 
 class CppStatement:
-    """Base class for all C++ statements."""
-    pass
+    """Base class for all C++ statements.
+
+    Provides ``to_dict()`` / ``from_dict()`` for uniform serialization
+    across the entire CppIR node hierarchy (see architecture audit M-4).
+    """
+
+    def to_dict(self) -> dict:
+        """Recursively serialize this node and its children to a plain dict.
+
+        The dict contains ``__type__`` set to the class name, plus all
+        dataclass fields recursively converted.  Circular references
+        are NOT handled — CppIR trees are acyclic by construction.
+        """
+        return _dataclass_to_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CppStatement':
+        """Reconstruct a CppStatement from a dict produced by ``to_dict()``.
+
+        The ``__type__`` key is used to dispatch to the correct subclass.
+        """
+        return _dataclass_from_dict(data)
 
 
 @dataclass
@@ -98,45 +124,65 @@ class CppCompound(CppStatement):
 
 @dataclass
 class CppVarDecl(CppStatement):
-    """A variable declaration (with optional initializer)."""
+    """A variable declaration (with optional initializer).
+
+    ``init_expr`` is the canonical initializer — a typed ``CppExpression``.
+    ``init`` (raw string) is auto-converted to ``CppLiteral`` in ``__post_init__``
+    for backward compatibility (architecture audit M-1b).
+    """
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
-    init: Optional[str] = None           # initializer expression text
+    init: Optional[str] = None           # raw string (auto-converted to init_expr)
+    init_expr: Optional['CppExpression'] = None  # canonical typed initializer
     is_static: bool = False
     is_const: bool = False
+    is_constexpr: bool = False
     is_extern: bool = False
     comment: str = ""                    # Fortran variable name for annotation
+
+    def __post_init__(self):
+        # Auto-convert legacy string init to CppLiteral init_expr
+        if self.init is not None and self.init_expr is None:
+            from src.cpp_ir.expressions import CppLiteral
+            self.init_expr = CppLiteral(value=self.init)
+            self.init = None  # clear legacy field to avoid confusion
 
 
 @dataclass
 class CppExprStmt(CppStatement):
     """An expression statement (e.g. ``a = b + c;``).
 
-    ``expr_obj`` is the canonical typed expression used for IR-level analysis
-    and rendering. ``expr`` is a cached string for backward-compatible pattern
-    matching in the transformer (e.g. checking for alt-return suffixes).
-
-    Construction: ``CppExprStmt(expr="foo")`` auto-derives ``expr_obj`` from
-    ``expr``, while ``CppExprStmt(expr_obj=some_obj)`` auto-derives ``expr``
-    from the object.  When both are given, ``expr_obj`` takes precedence.
+    ``expr_obj`` is a typed ``CppExpression`` node rendered to C++ text.
     """
-    expr: str = ""
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
     def __post_init__(self):
-        from src.cpp_ir.expressions import CppRawExpr
-        if self.expr_obj is None and self.expr:
-            self.expr_obj = CppRawExpr(text=self.expr)
-        elif self.expr_obj is None:
-            self.expr_obj = CppRawExpr(text="")
-        else:
-            self.expr = self.expr_obj.render(None)
+        from src.cpp_ir.expressions import CppLiteral
+        if self.expr_obj is None:
+            self.expr_obj = CppLiteral(value="")
+        elif isinstance(self.expr_obj, str):
+            self.expr_obj = CppLiteral(value=self.expr_obj)
 
 
 @dataclass
 class CppReturn(CppStatement):
-    """``return [value];``."""
-    value: str = ""
+    """``return [value_expr];``.
+
+    ``value_expr`` is the canonical return value — a typed ``CppExpression``.
+    ``value`` (raw string) is auto-converted to ``CppLiteral`` in
+    ``__post_init__``, except when empty (``""`` = bare ``return;``).
+    (architecture audit M-1c).
+    """
+    value: str = ""                              # raw string (auto-converted)
+    value_expr: Optional['CppExpression'] = None  # canonical typed expression
+
+    def __post_init__(self):
+        # Auto-convert legacy string value to CppLiteral value_expr.
+        # Empty string = bare "return;" (no value).
+        if self.value and self.value_expr is None:
+            from src.cpp_ir.expressions import CppLiteral
+            self.value_expr = CppLiteral(value=self.value)
+            self.value = ""  # clear legacy field
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -144,42 +190,63 @@ class CppReturn(CppStatement):
 # ═══════════════════════════════════════════════════════════════════
 
 @dataclass
+class CppWhile(CppStatement):
+    """``while (cond_obj) { body }``."""
+    cond_obj: CppExpression = None
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
 class CppFor(CppStatement):
-    """``for (init; cond; incr) { body }``."""
+    """``for (init; cond_obj; incr) { body }``.
+
+    ``init`` and ``incr`` are raw C++ syntax fragments (may include
+    declarations like ``f2c_integer i = 1``).  ``cond_obj`` is a typed
+    CppExpression (architecture audit N-3).
+    """
     init: str = ""
-    cond: str = ""
+    cond_obj: CppExpression = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
-    cond_obj: Optional[CppExpression] = None
 
 
 @dataclass
 class CppIf(CppStatement):
-    """``if (cond) { then_body } [else { else_body }]``."""
-    cond: str = ""
+    """``if (cond_obj) { then_body } [else { else_body }]``."""
+    cond_obj: CppExpression = None
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
-    cond_obj: Optional[CppExpression] = None
 
 
 @dataclass
 class CppGoto(CppStatement):
-    """``goto label_N;``."""
+    """``goto label_N;`` or ``goto name;``."""
     label: int = 0
+    name: str = ""             # non-empty for construct-name or string targets
+
+
+@dataclass
+class CppContinue(CppStatement):
+    """``continue;`` — Fortran CYCLE equivalent for unnamed loops."""
+
+
+@dataclass
+class CppBreak(CppStatement):
+    """``break;`` — Fortran EXIT equivalent for unnamed loops."""
 
 
 @dataclass
 class CppLabel(CppStatement):
-    """``label_N:;`` — a label for goto targets."""
+    """``label_N:;`` — a numeric label for goto targets, or a named label."""
     label: int = 0
+    name: str = ""             # non-empty for construct-name labels like "f2c_exit_outer"
 
 
 @dataclass
 class CppSwitch(CppStatement):
-    """``switch (expr) { case ... }``."""
-    expr: str = ""
+    """``switch (expr_obj) { case ... }``."""
+    expr_obj: CppExpression = None
     cases: List[CppCase] = field(default_factory=list)
-    expr_obj: Optional[CppExpression] = None
 
 
 @dataclass
@@ -188,17 +255,6 @@ class CppCase:
     value: str = ""                      # case value expression
     body: List[CppStatement] = field(default_factory=list)
     is_default: bool = False
-
-
-# ═══════════════════════════════════════════════════════════════════
-# I/O
-# ═══════════════════════════════════════════════════════════════════
-
-@dataclass
-class CppIoStmt(CppStatement):
-    """Fortran I/O statement (WRITE, READ, PRINT, OPEN, CLOSE, etc.)."""
-    kind: str = ""                       # "write", "read", "print", "open", "close", etc.
-    args: List[str] = field(default_factory=list)  # expression text per argument
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -212,6 +268,7 @@ class CppGlobalVar:
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
     is_extern: bool = True
     is_static: bool = False  # file-scope static (for entry shared locals)
+    is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
     init: Optional[str] = None
 
 
@@ -219,27 +276,24 @@ class CppGlobalVar:
 class CppCommonBlock:
     """A COMMON block memory region.
 
-    Generated as ``extern char _f2c_common_NAME_[SIZE];`` plus
-    per-file anonymous-namespace accessors via ``reinterpret_cast``.
+    Emitted as weak storage + per-function F2C_COMMON bindings.
+    Storage: ``__attribute__((weak)) char NAME_[SIZE] = {0};``
     """
-    name: str = ""                       # COMMON block name (e.g., "foo")
-    cpp_name: str = ""                   # mangled C++ name (e.g., "foo_")
+    name: str = ""                       # COMMON block name (e.g., "system")
+    cpp_name: str = ""                   # mangled C++ name (e.g., "system_")
     size: int = 0                        # total bytes
     members: List[CppCommonMember] = field(default_factory=list)
 
 
 @dataclass
 class CppCommonMember:
-    """A single variable within a COMMON block.
-
-    Emitted as::
-        auto& x = *reinterpret_cast<f2c_real*>(_f2c_common_foo_ + 8);
-    """
+    """A single variable within a COMMON block."""
     name: str = ""
     type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
     offset: int = 0
     is_array: bool = False
     array_extents: List[str] = field(default_factory=list)
+    lower_bounds: List[str] = field(default_factory=list)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -266,3 +320,300 @@ class CppDataInit(CppStatement):
     target: str = ""                     # variable name or address expression
     value: str = ""                      # initializer value expression
     count: int = 1                       # repeat count
+
+
+# ═══════════════════════════════════════════════════════════════════
+# I/O statements (typed CppIR nodes, architecture audit)
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppWriteStmt(CppStatement):
+    """A WRITE / PRINT I/O statement — retains I/O semantics in CppIR.
+
+    Fields:
+        unit: I/O unit number (e.g. "6" for stdout).
+        fmt: Format specifier or "*" for list-directed.
+        items: Expressions to output.
+        iostat_var: Optional IOSTAT variable name.
+        err_label: Optional ERR label for error handling.
+        advance: ADVANCE specifier ("YES"/"NO").
+        rec: Direct-access record number (REC=).
+        internal_file: CHARACTER variable for internal WRITE.
+        nml_group: NAMELIST group name.
+        namelist_vars: Variable names for NAMELIST output.
+        unformatted: True for unformatted I/O.
+        is_print: True for PRINT (forces unit=6, different semantics).
+        end_label: Optional END label (rare for WRITE, included for symmetry).
+    """
+    unit: str = "6"
+    fmt: str = "*"
+    fmt_expr: Optional['CppExpression'] = None
+    items: List['CppExpression'] = field(default_factory=list)
+    iostat_var: Optional[str] = None
+    err_label: Optional[int] = None
+    end_label: Optional[int] = None
+    advance: str = ""
+    rec: Optional[str] = None
+    internal_file: Optional[str] = None
+    internal_file_lo: Union[int, 'CppExpression', None] = None  # substring range start (1-based)
+    internal_file_hi: Union[int, 'CppExpression', None] = None  # substring range end (1-based, inclusive)
+    nml_group: str = ""
+    namelist_vars: List[str] = field(default_factory=list)
+    unformatted: bool = False
+    is_print: bool = False
+
+
+@dataclass
+class CppReadStmt(CppStatement):
+    """A READ I/O statement — retains I/O semantics in CppIR.
+
+    Fields:
+        unit: I/O unit number.
+        fmt: Format specifier or "*" for list-directed.
+        items: Expressions to read into.
+        iostat_var: Optional IOSTAT variable name.
+        err_label: Optional ERR label.
+        end_label: Optional END label for end-of-file.
+        rec: Direct-access record number (REC=).
+        pos: Stream position (POS=, stream I/O).
+        internal_file: CHARACTER variable for internal READ.
+        nml_group: NAMELIST group name.
+        namelist_vars: Variable names for NAMELIST input.
+        unformatted: True for unformatted I/O.
+    """
+    unit: str = ""
+    fmt: str = "*"
+    items: List['CppExpression'] = field(default_factory=list)
+    iostat_var: Optional[str] = None
+    err_label: Optional[int] = None
+    end_label: Optional[int] = None
+    rec: Optional[str] = None
+    pos: Optional[str] = None
+    internal_file: Optional[str] = None
+    nml_group: str = ""
+    namelist_vars: List[str] = field(default_factory=list)
+    unformatted: bool = False
+
+
+@dataclass
+class CppOpenStmt(CppStatement):
+    """OPEN statement — typed specifiers for file opening.
+
+    The emitter generates: f2c::open(unit).file("name").status("old")...;
+
+    ``file`` holds string literal filenames (emitted with quotes).
+    ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
+    Only one should be set at a time; ``file_expr`` takes precedence.
+    """
+    unit: str = ""
+    file: str = ""
+    file_expr: Optional['CppExpression'] = None
+    status: str = ""
+    access: str = ""
+    form: str = ""
+    recl: Optional[str] = None
+    action: str = ""
+    position: str = ""
+    delim: str = ""
+    pad: str = ""
+    blank: str = ""
+    iostat_var: str = ""
+    newunit_var: str = ""
+    err_label: Optional[int] = None
+
+
+@dataclass
+class CppCloseStmt(CppStatement):
+    """CLOSE statement."""
+    unit: str = ""
+    status: str = ""
+    iostat_var: str = ""
+    err_label: Optional[int] = None
+
+
+@dataclass
+class CppInquireStmt(CppStatement):
+    """INQUIRE statement — typed specifiers for file/unit inquiry.
+
+    The emitter generates: f2c::inquire(unit).exist(x).opened(y)...;
+
+    ``file`` holds string literal filenames (emitted with quotes).
+    ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
+    Only one should be set at a time; ``file_expr`` takes precedence.
+    """
+    unit: str = ""
+    file: str = ""
+    file_expr: Optional['CppExpression'] = None
+    # Boolean/INTEGER specifiers
+    exist_var: str = ""
+    opened_var: str = ""
+    named_var: str = ""
+    number_var: str = ""
+    recl_var: str = ""
+    nextrec_var: str = ""
+    # String/CHARACTER specifiers
+    name_var: str = ""
+    sequential_var: str = ""
+    direct_var: str = ""
+    access_var: str = ""
+    blank_var: str = ""
+    formatted_var: str = ""
+    form_var: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppRewindStmt(CppStatement):
+    """REWIND statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppBackspaceStmt(CppStatement):
+    """BACKSPACE statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+@dataclass
+class CppEndfileStmt(CppStatement):
+    """ENDFILE statement."""
+    unit: str = ""
+    err_label: Optional[int] = None
+    iostat_var: str = ""
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WHERE / FORALL constructs
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class CppWhereStmt(CppStatement):
+    """WHERE construct — element-wise masked array assignment.
+
+    Generates::
+        for (i = 1; i <= N; i++) if (mask[i]) { body[i]; }
+
+    When ``loop_bound`` is empty (nested WHERE), the loop is omitted
+    and only the if-else chain is emitted.
+    """
+    loop_bound: str = ""              # _f2c_where_n = <this expression> (empty = nested WHERE)
+    mask_var: str = ""                # element-wise mask expression (inside the loop)
+    loop_var: str = "_f2c_wi"         # loop index variable name
+    body: List[CppStatement] = field(default_factory=list)
+    elsewhere: List['CppElsewhere'] = field(default_factory=list)
+
+
+@dataclass
+class CppElsewhere:
+    """ELSEWHERE [mask] branch within a WHERE construct."""
+    mask: Optional[str] = None        # mask expression (None = ELSEWHERE)
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppForallStmt(CppStatement):
+    """FORALL construct — nested loop with optional mask.
+
+    Generates::
+        for (i = start; i <= end; i += step) {
+            for (j = start; j <= end; j += step) {
+                if (mask) { body; }
+            }
+        }
+    """
+    indices: List['CppForallIndex'] = field(default_factory=list)
+    mask_var: Optional[str] = None     # mask expression variable
+    body: List[CppStatement] = field(default_factory=list)
+
+
+@dataclass
+class CppForallIndex:
+    """A single FORALL index dimension."""
+    var: str = ""
+    start: str = "1"
+    end: str = "1"
+    step: str = "1"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Serialization helpers (architecture audit M-4)
+# ═══════════════════════════════════════════════════════════════════
+
+def _dataclass_to_dict(obj) -> dict:
+    """Recursively convert a dataclass instance to a plain dict.
+
+    Each dict includes ``__type__`` set to the class name.
+    Lists, dicts, and nested dataclasses are handled recursively.
+    Primitive types (str, int, float, bool, None) pass through.
+    """
+    from dataclasses import fields, is_dataclass
+    if not is_dataclass(obj):
+        if isinstance(obj, list):
+            return [_dataclass_to_dict(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _dataclass_to_dict(v) for k, v in obj.items()}
+        if hasattr(obj, 'to_dict'):
+            return obj.to_dict()
+        return obj
+
+    result = {"__type__": type(obj).__name__}
+    try:
+        for f in fields(obj):
+            val = getattr(obj, f.name)
+            result[f.name] = _dataclass_to_dict(val)
+    except TypeError:
+        pass
+    return result
+
+
+# Registry of CppStatement subclasses for from_dict dispatch
+_STMT_REGISTRY: dict = {}
+
+def _register_stmt_subclasses():
+    """Populate _STMT_REGISTRY with all CppStatement subclasses."""
+    import sys
+    mod = sys.modules[__name__]
+    for name in dir(mod):
+        cls = getattr(mod, name)
+        if isinstance(cls, type) and issubclass(cls, CppStatement) and cls is not CppStatement:
+            _STMT_REGISTRY[cls.__name__] = cls
+
+
+def _dataclass_from_dict(data: dict):
+    """Reconstruct a dataclass instance from a dict.
+
+    Uses ``__type__`` for dispatch.  Falls back to plain dict if
+    the type is not found in the registry.
+    """
+    from dataclasses import fields, is_dataclass
+    if not isinstance(data, dict) or "__type__" not in data:
+        if isinstance(data, list):
+            return [_dataclass_from_dict(item) for item in data]
+        return data
+
+    type_name = data["__type__"]
+    if not _STMT_REGISTRY:
+        _register_stmt_subclasses()
+
+    cls = _STMT_REGISTRY.get(type_name)
+    if cls is None:
+        return {k: _dataclass_from_dict(v) for k, v in data.items()}
+
+    kwargs = {}
+    try:
+        field_types = {f.name: f.type for f in fields(cls)}
+    except TypeError:
+        field_types = {}
+    for key, val in data.items():
+        if key == "__type__":
+            continue
+        kwargs[key] = _dataclass_from_dict(val)
+    try:
+        return cls(**kwargs)
+    except TypeError:
+        return data

@@ -30,6 +30,7 @@ class TypeMappingFlags:
     int_width: int = 4      # 4 or 8 (-i4 / -i8)
     real_width: int = 4     # 4 or 8 (-r8)
     name_suffix: str = "_"  # trailing underscore for COMMON block names
+    compiler: str = "gfortran"  # Fortran compiler (affects f2c_double width)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -108,6 +109,11 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     if base == "REAL":
         return "f2c_real"
     if base == "COMPLEX":
+        # With -r8 (F2C_REAL_IS_DOUBLE), bare COMPLEX is promoted to COMPLEX*16
+        # effective_width is component width (real_width, 4 or 8).
+        # Promoting when >= 8 gives f2c_dcomplex for -r8, f2c_complex for default.
+        if effective_width >= 8:
+            return "f2c_dcomplex"
         return "f2c_complex"
     if base == "DOUBLE PRECISION":
         return "f2c_double"
@@ -118,14 +124,14 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     return name
 
 
-def _fundamental_size(base: str, effective_width: int) -> int:
+def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags = None) -> int:
     """Return the byte size for a given Fortran base type + width."""
     if base in ("INTEGER",):
         return effective_width
     if base == "REAL":
         return effective_width
     if base == "DOUBLE PRECISION":
-        return 8
+        return double_precision_size(flags)
     if base == "COMPLEX":
         return effective_width * 2
     if base == "LOGICAL":
@@ -133,9 +139,76 @@ def _fundamental_size(base: str, effective_width: int) -> int:
     return _SIZE_MAP.get(base, 4)
 
 
+def double_precision_size(flags: TypeMappingFlags = None) -> int:
+    """Byte size of DOUBLE PRECISION / ``f2c_double`` under the given flags.
+
+    Mirrors ``src/runtime/common.h``: gfortran -fdefault-real-8 (-r8)
+    promotes DOUBLE PRECISION to 16 bytes (long double); ifort -r8 and
+    all i4 configs keep it at 8 bytes.
+    """
+    flags = flags or TypeMappingFlags()
+    if flags.compiler == "gfortran" and flags.real_width == 8:
+        return 16
+    return 8
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════
+# Runtime C++ type name helpers — single source of truth
+# ═══════════════════════════════════════════════════════════════
+
+# Template identifiers for runtime array wrappers (used without <args>).
+ARR_TEMPLATE = "f2c::arr"
+ARR_VIEW_TEMPLATE = "f2c::arr_view"
+
+
+def fstring_type_name(length: int) -> str:
+    """C++ runtime type name for a fixed-length Fortran string."""
+    return f"f2c::fstring<{length}>"
+
+
+def arr_type_name(elem_name: str, ndim: int, is_view: bool = False,
+                  assumed_size: bool = False, omit_rank: bool = False) -> str:
+    """C++ runtime array type name (f2c::arr / f2c::arr_view).
+
+    ``assumed_size`` emits a 0 rank (unknown extent); ``omit_rank`` emits
+    the single-argument form ``f2c::arr<elem>`` (default rank template arg).
+    """
+    prefix = ARR_VIEW_TEMPLATE if is_view else ARR_TEMPLATE
+    if assumed_size:
+        return f"{prefix}<{elem_name}, 0>"
+    if omit_rank:
+        return f"{prefix}<{elem_name}>"
+    return f"{prefix}<{elem_name}, {ndim}>"
+
+
+def common_ref_type_name(inner_name: str) -> str:
+    """C++ runtime type name for a COMMON block reference member."""
+    return f"f2c::common_ref<{inner_name}>"
+
+
+def ptr_array_type_name(elem_name: str) -> str:
+    """C++ runtime type name for a Fortran POINTER array."""
+    return f"f2c::ptr_array<{elem_name}>"
+
+
+def scalar_ptr_type_name(elem_name: str) -> str:
+    """C++ runtime type name for a Fortran POINTER scalar."""
+    return f"f2c::scalar_ptr<{elem_name}>"
+
+
+def hollerith_type_name(inner_name: str) -> str:
+    """C++ runtime type name for a HOLLERITH literal wrapper."""
+    return f"f2c::hollerith<{inner_name}>"
+
+
+def is_fstring_type_name(name: str) -> bool:
+    """True if a C++ type string names the runtime fstring template."""
+    return name.startswith("f2c::fstring<")
+
 
 def fortran_to_cpp_type(ft: FortranType, flags: TypeMappingFlags = None) -> CppType:
     """Convert a ``FortranType`` to the corresponding ``CppType``.
@@ -157,7 +230,7 @@ def fortran_type_str_to_cpp(fort_type: str, flags: TypeMappingFlags = None,
     """Legacy helper: map a Fortran type string to a C++ type *string*.
 
     This is a bridge for callers that don't have a ``FortranType`` object yet.
-    Preserves the exact output of ``generator._c_type`` for backward compat.
+    Fortran→C++ type mapping for backward compatibility.
     Prefer ``fortran_to_cpp_type`` for new code.
     """
     import re
@@ -168,7 +241,7 @@ def fortran_type_str_to_cpp(fort_type: str, flags: TypeMappingFlags = None,
     if upper.startswith("CHARACTER*"):
         m = re.match(r'CHARACTER\*(\d+)', upper)
         if m:
-            return f"f2c::fstring<{m.group(1)}>"
+            return fstring_type_name(int(m.group(1)))
     if upper.startswith("TYPE("):
         m = re.match(r'TYPE\((\w+)\)', fort_type, re.IGNORECASE)
         return m.group(1) if m else "f2c_integer"
@@ -209,6 +282,10 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
             if m:
                 return CppStringType(length=int(m.group(1)))
             # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1
+            if ft.length < 0:
+                # CHARACTER*(*) — assumed-length (dynamic); use length=0
+                # so call_site generates std::string temp + .size() hidden param.
+                return CppStringType(length=0)
             length = ft.length if ft.length > 0 else 1
             return CppStringType(length=length)
 
@@ -237,26 +314,33 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
                 if last_str in (":", "*"):
                     extents.append("0")  # unknown extent: emit 0 (allocatable needs resize)
                 else:
-                    extents.append(last_str if len(d) <= 2 else str(d))
+                    # Lowercase so Fortran identifiers like N become n
+                    extents.append(last_str.lower() if len(d) <= 2 else str(d).lower())
             else:
                 d_str = str(d).strip()
                 if d_str in (":", "*"):
                     extents.append("0")  # unknown extent
                 else:
-                    extents.append(str(d))
+                    extents.append(d_str.lower())
         return CppArrayType(element_type=elem_cpp, extents=extents)
 
     # Scalar → CppFundamentalType
     # If kind is explicitly set (e.g. INTEGER*2, REAL*8), use it directly.
     if ft.kind:
-        kind_key = f"{clean_base}*{ft.kind}"
+        # For COMPLEX, the kind field stores the component kind (e.g. kind=8 for
+        # COMPLEX*16), but _BASE_MAP/_SIZE_MAP keys use total byte size
+        # (e.g. "COMPLEX*16"). Multiply by 2 to get the correct lookup key.
+        if clean_base == "COMPLEX":
+            kind_key = f"COMPLEX*{ft.kind * 2}"
+        else:
+            kind_key = f"{clean_base}*{ft.kind}"
         cpp_name = _BASE_MAP.get(kind_key)
         cpp_size = _SIZE_MAP.get(kind_key)
         if cpp_name and cpp_size:
             return CppFundamentalType(name=cpp_name, size=cpp_size)
     eff_w = _resolve_width(clean_base, flags)
     cpp_name = _fundamental_name(clean_base, eff_w)
-    cpp_size = _fundamental_size(clean_base, eff_w)
+    cpp_size = _fundamental_size(clean_base, eff_w, flags)
     return CppFundamentalType(name=cpp_name, size=cpp_size)
 
 
@@ -265,14 +349,12 @@ def _cpp_type_to_name(t: CppType) -> str:
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
-        return f"f2c::fstring<{t.length}>"
+        return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = _cpp_type_to_name(t.element_type)
         # f2c::arr<elem, N>  or  f2c::arr_view<elem, N>
-        prefix = "f2c::arr_view" if t.is_view else "f2c::arr"
-        if t.is_assumed_size:
-            return f"{prefix}<{elem}, 0>"  # 0 = unknown rank
-        return f"{prefix}<{elem}, {len(t.extents)}>"
+        return arr_type_name(elem, len(t.extents), is_view=t.is_view,
+                             assumed_size=t.is_assumed_size)
     if isinstance(t, CppPointerType):
         if t.is_function:
             return t.signature

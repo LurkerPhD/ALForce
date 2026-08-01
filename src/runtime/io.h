@@ -107,7 +107,7 @@ struct open_builder {
     std::string filename_;
     const char* status_   = "UNKNOWN";
     const char* access_   = "SEQUENTIAL";
-    const char* form_     = "FORMATTED";
+    const char* form_     = nullptr;
     const char* blank_    = nullptr;
     const char* position_ = nullptr;
     const char* action_   = nullptr;
@@ -175,8 +175,13 @@ public:
     open_builder& pad(const char* p)    { pad_ = p;     return *this; }
 
     ~open_builder() {
+        // Resolve Fortran default for FORM:
+        //   - ACCESS='DIRECT' → default 'UNFORMATTED'
+        //   - Otherwise → default 'FORMATTED'
+        const char* _form = form_ ? form_
+                           : (strcasecmp(access_, "DIRECT") == 0 ? "UNFORMATTED" : "FORMATTED");
         bool _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                     access_, form_, status_, action_,
+                                     access_, _form, status_, action_,
                                      blank_, position_, recl_, delim_, pad_);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
@@ -184,14 +189,14 @@ public:
                 std::string _s = status_ ? status_ : "";
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
                 if (_s == "NEW") {
-#ifdef F2C_FC_GFORTRAN
+#ifdef F2C_COMPILER_GFORTRAN
                     iostat_ptr_.assign(17);        // file exists (gfortran: 17)
 #else
                     iostat_ptr_.assign(10);        // file exists (ifort: 10)
 #endif
                 }
                 else if (_s == "OLD") {
-#ifdef F2C_FC_GFORTRAN
+#ifdef F2C_COMPILER_GFORTRAN
                     iostat_ptr_.assign(2);         // file not found (gfortran: 2)
 #else
                     iostat_ptr_.assign(29);        // file not found (ifort: 29)
@@ -220,6 +225,7 @@ inline open_builder open() {
 struct close_builder {
     int unit;
     const char* status_ = nullptr;
+    mutable iostat_var iostat_ptr_;
 
     explicit close_builder(int u) : unit(u) {}
     close_builder(const close_builder&) = delete;
@@ -227,8 +233,12 @@ struct close_builder {
 
     close_builder& status(const char* s) { status_ = s; return *this; }
 
+    template<typename T>
+    close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
+
     ~close_builder() {
         units().close_unit(unit, status_);
+        iostat_ptr_.assign(0);
     }
 };
 
@@ -241,10 +251,34 @@ inline close_builder close(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct rewind_builder {
     int unit;
+    int err_label = 0;
+    iostat_var iostat_ptr;
+    bool _executed = false;
+    bool _ok = true;
+
     explicit rewind_builder(int u) : unit(u) {}
     rewind_builder(const rewind_builder&) = delete;
     rewind_builder& operator=(const rewind_builder&) = delete;
-    ~rewind_builder() { units().rewind_unit(unit); }
+
+    rewind_builder& err(int lbl) { err_label = lbl; return *this; }
+    template<typename T>
+    rewind_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+
+    /// Execute rewind silently and return success.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = units().rewind_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        return _ok;
+    }
+
+    ~rewind_builder() {
+        if (!_executed) {
+            _ok = units().rewind_unit(unit);
+            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        }
+    }
 };
 
 inline rewind_builder rewind(int unit) {
@@ -256,10 +290,34 @@ inline rewind_builder rewind(int unit) {
 // ═══════════════════════════════════════════════════════════════
 struct backspace_builder {
     int unit;
+    int err_label = 0;
+    iostat_var iostat_ptr;
+    bool _executed = false;
+    bool _ok = true;
+
     explicit backspace_builder(int u) : unit(u) {}
     backspace_builder(const backspace_builder&) = delete;
     backspace_builder& operator=(const backspace_builder&) = delete;
-    ~backspace_builder() { units().backspace_unit(unit); }
+
+    backspace_builder& err(int lbl) { err_label = lbl; return *this; }
+    template<typename T>
+    backspace_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+
+    /// Execute backspace silently and return success.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
+        _ok = units().backspace_unit(unit);
+        if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        return _ok;
+    }
+
+    ~backspace_builder() {
+        if (!_executed) {
+            _ok = units().backspace_unit(unit);
+            if (iostat_ptr.is_bound()) iostat_ptr.assign(_ok ? 0 : 5001);
+        }
+    }
 };
 
 inline backspace_builder backspace(int unit) {
@@ -514,13 +572,19 @@ struct read_builder {
             size_t _got = fread(_record_buf, 1, _rlen, fp);
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
-                if (!end_of_file) read_error = true;
+                if (!end_of_file) {
+                    read_error = true;
+                    iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                }
             } else {
                 clearerr(fp);
             }
         } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
             end_of_file = feof(fp) != 0;
-            if (!end_of_file) read_error = true;
+            if (!end_of_file) {
+                read_error = true;
+                iostat_ptr.assign(5005);
+            }
         } else {
             // Success: strip newline and clear EOF
             size_t len = strlen(_record_buf);
@@ -546,14 +610,20 @@ struct read_builder {
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
                 if (end_of_file) iostat_ptr.assign(-1);
-                else read_error = true;
+                else {
+                    read_error = true;
+                    iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                }
                 return false;
             }
             clearerr(fp);
         } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
             end_of_file = feof(fp) != 0;
             if (end_of_file) iostat_ptr.assign(-1);
-            else read_error = true;
+            else {
+                read_error = true;
+                iostat_ptr.assign(5005);
+            }
             return false;
         } else {
             clearerr(fp);
@@ -564,13 +634,13 @@ struct read_builder {
         return true;
     }
 
-    read_builder& rec(int r) { rec_num = r; return *this; }
-    read_builder& pos(f2c_integer p) { 
+    read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
+    read_builder&& pos(f2c_integer p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
-        return *this; 
+        return std::move(*this); 
     }
-    read_builder& unformatted() { is_unformatted = true; return *this; }
+    read_builder&& unformatted() { is_unformatted = true; return std::move(*this); }
 
     // ── Before reading unformatted data: read the header marker (4-byte data size) ──
     // STREAM access has no record markers — skip entirely.
@@ -588,10 +658,10 @@ struct read_builder {
         _unformatted_rec_start_pos = ftell(fp);  // position right after header marker
         if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
     }
-    read_builder& end(int lbl) { end_label = lbl; return *this; }
-    read_builder& err(int lbl) { err_label = lbl; return *this; }
+    read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
+    read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
     template<typename T>
-    read_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
+    read_builder&& iostat(T& v) { iostat_ptr.bind(v); return std::move(*this); }
 
     // ── Direct-access seek ──
     void _seek_to_record() {
@@ -647,7 +717,7 @@ struct read_builder {
             // No file attached: reading from an unopened unit.
             // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
             // ifort:   always → ERR= branch (read_error)
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
             if (rec_num == 0) {
                 end_of_file = true;
                 read_error = false;
@@ -763,7 +833,10 @@ struct read_builder {
                         iostat_ptr.assign(-1);
                     } else {
                         // Non-EOF read error (e.g., reading from write-only file)
+                        // Assign iostat immediately (not just in destructor) so
+                        // that the caller's ios != 0 check works before ~read_builder.
                         read_error = true;
+                        iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
                     }
                     return *this;
                 }
@@ -787,7 +860,7 @@ struct read_builder {
                 if (_next) {
                     _record_offset = _x_skip;
                 } else {
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                     // gfortran internal files: no more records → re-read from
                     // the existing buffer (padding with spaces). Set offset
                     // past end so all subsequent reads get full padding.
@@ -843,7 +916,7 @@ struct read_builder {
                         // ifort: always rightmost cap chars.
                         // gfortran: if field was padded (copy_len < w) → leftmost;
                         //           if not padded → rightmost (Fortran standard).
-#if defined(F2C_FC_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
+#if defined(F2C_COMPILER_GFORTRAN) && !defined(F2C_COMPILER_IFORT)
                         if (copy_len < w)
                             std::memcpy(val.data(), _field, cap);
                         else
@@ -959,7 +1032,7 @@ struct read_builder {
                             } else {
                                 // gfortran internal files: all-blank field from
                                 // padding is treated as zero, not an error.
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                                 if (unit_num == 0 && processed[0] == '\0') {
                                     val = static_cast<T>(0);
                                     n = 1;
@@ -1181,7 +1254,7 @@ struct read_builder {
                 // gfortran internal files: EOF after successful reads is NOT an error.
                 // The records are padded with spaces (PAD='YES'), so reads succeed
                 // even if the underlying stream is exhausted.
-#if defined(F2C_FC_GFORTRAN)
+#if defined(F2C_COMPILER_GFORTRAN)
                 if (unit_num == 0 && !read_error) {
                     iostat_ptr.assign(0);
                 } else
@@ -1207,8 +1280,19 @@ struct read_builder {
 };
 
 // ── Factory functions ──
+inline read_builder read(int unit, const char* fmt) {
+    return read_builder(units().get_fp(unit), fmt, unit);
+}
+
 inline read_builder read(int unit) {
-    return read_builder(units().get_fp(unit), unit);
+    auto r = read_builder(units().get_fp(unit), unit);
+    // Auto-detect unformatted mode from unit info
+    try {
+        auto& _i = units().get_info(unit);
+        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0)
+            r.is_unformatted = true;
+    } catch (...) {}
+    return r;
 }
 
 // Read from internal file (CHARACTER variable)
@@ -1249,10 +1333,6 @@ inline read_builder read_str(const std::string& buf, const char* fmt = nullptr) 
     }
 }
 
-inline read_builder read(int unit, const char* fmt) {
-    return read_builder(units().get_fp(unit), fmt, unit);
-}
-
 // ═══════════════════════════════════════════════════════════════
 // INQUIRE builders — by unit or by file
 //
@@ -1282,6 +1362,9 @@ struct inquire_unit_builder {
     int   formatted_len = 0;
     int*  recl_    = nullptr;
     int*  nextrec_ = nullptr;
+    iostat_var iostat_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     explicit inquire_unit_builder(int u) : unit(u) {}
     inquire_unit_builder(const inquire_unit_builder&) = delete;
@@ -1311,6 +1394,8 @@ struct inquire_unit_builder {
     inquire_unit_builder& direct(char* buf, int len) { direct_ = buf; direct_len = len; return *this; }
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
     inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
+    template<typename T>
+    inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
         if (!buf || buflen <= 0) return;
@@ -1319,8 +1404,12 @@ struct inquire_unit_builder {
         std::memset(buf + copy, ' ', buflen - copy);  // ensure null termination for safety
     }
 
-    ~inquire_unit_builder() {
+    /// Execute the inquire operation and return success status.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
         auto& info = units().get_info(unit);
+        _ok = true;
         if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
         if (number_) *number_ = unit;
@@ -1350,10 +1439,6 @@ struct inquire_unit_builder {
         if (recl_) {
             auto& info2 = units().get_info(unit);
             *recl_ = info2.recl;
-#ifdef F2C_COMPILER_IFORT
-            // ifort uses 4-byte words for RECL; divide bytes by 4
-            *recl_ /= 4;
-#endif
             if (*recl_ <= 0) *recl_ = 40;  // default from test case
         }
         if (nextrec_) {
@@ -1371,6 +1456,14 @@ struct inquire_unit_builder {
             std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
             _inq_copy(formatted_, formatted_len, val);
         }
+        if (iostat_ptr_.is_bound()) {
+            iostat_ptr_.assign(_ok ? 0 : 5001);
+        }
+        return _ok;
+    }
+
+    ~inquire_unit_builder() {
+        if (!_executed) exec();
     }
 };
 
@@ -1400,6 +1493,9 @@ struct inquire_file_builder {
     int   blank_len  = 0;
     char* formatted_buf = nullptr;
     int   formatted_len = 0;
+    iostat_var iostat_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     inquire_file_builder(const char* f) : filename(f) {}
     inquire_file_builder(const fstring_view& f) : filename(f.data()) {}
@@ -1431,6 +1527,8 @@ struct inquire_file_builder {
     inquire_file_builder& sequential(char* buf, int len) { sequential_buf = buf; sequential_len = len; return *this; }
     inquire_file_builder& blank(char* buf, int len)  { blank_buf = buf; blank_len = len; return *this; }
     inquire_file_builder& formatted(char* buf, int len) { formatted_buf = buf; formatted_len = len; return *this; }
+    template<typename T>
+    inquire_file_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     // Copy a string value into a fixed-length buffer (space-padded)
     static void _inq_copy(char* buf, int buflen, const std::string& val) {
@@ -1446,12 +1544,15 @@ struct inquire_file_builder {
     static std::string _norm_path(const std::string& p) {
 #ifdef _POSIX_C_SOURCE
         char* rp = realpath(p.c_str(), nullptr);
-        if (rp) { std::string s(rp); free(rp); return s; }
+        if (rp) { std::string s(rp); ::free(rp); return s; }
 #endif
         return p;
     }
 
-    ~inquire_file_builder() {
+    /// Execute the inquire operation and return success status.
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
         bool found = false;
         int unit_num = -1;
         std::string query_path = _norm_path(filename ? filename : "");
@@ -1471,6 +1572,7 @@ struct inquire_file_builder {
             FILE* f = fopen(filename, "r");
             if (f) { found = true; fclose(f); }
         }
+        _ok = found;
         if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
         if (named_)  *named_  = f2c_logical(filename && *filename ? -1 : 0);
@@ -1509,6 +1611,14 @@ struct inquire_file_builder {
             _inq_copy(blank_buf, blank_len, "UNDEFINED");
             _inq_copy(formatted_buf, formatted_len, "UNDEFINED");
         }
+        if (iostat_ptr_.is_bound()) {
+            iostat_ptr_.assign(0);
+        }
+        return _ok;
+    }
+
+    ~inquire_file_builder() {
+        if (!_executed) exec();
     }
 };
 

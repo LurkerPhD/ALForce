@@ -4,8 +4,8 @@ Unified symbol table for the deepf2c transformer.
 Single source of truth for variable types, function signatures,
 COMMON block membership, SAVE status, and implicit typing.
 
-Initialized from ``analyze.json`` and augmented per-file during
-transformation.
+Initialized from intrinsic tables and augmented per-file during
+lowering.
 """
 
 from __future__ import annotations
@@ -63,23 +63,20 @@ class SymbolTable:
             symtab.exit_scope()
     """
 
-    def __init__(self, analyze_result: dict = None,
-                 type_flags: TypeMappingFlags = None):
+    def __init__(self, type_flags: TypeMappingFlags = None):
         self._scopes: List[Dict[str, VarSymbol]] = [{}]  # stack; index 0 = global
         self._type_flags = type_flags or TypeMappingFlags()
-
         self._load_intrinsics()
-        if analyze_result:
-            self._load_from_analyze(analyze_result)
 
     # ── Loading ───────────────────────────────────────────────────
 
     def _load_intrinsics(self):
         """Pre-populate all Fortran intrinsics."""
-        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import runtime_name as _rn
         for name in INTRINSIC_NAMES:
             low = name.lower()
-            c_name = FORTRAN_INTRINSIC_TO_C.get(name, f"f2c::{low}")
+            c_name = _rn(name)
             ret = "INTEGER"
             if "real" in c_name or "float" in c_name or c_name in (
                 "std::sin", "std::cos", "std::tan", "std::sqrt",
@@ -98,47 +95,6 @@ class SymbolTable:
                 ) if ret else None,
             )
 
-    def _load_from_analyze(self, analyze_result: dict):
-        """Load symbols from the semantic analyzer output into global scope."""
-        self._load_intrinsics()
-        gs = analyze_result.get("global_symbols", {})
-        for sym in gs.get("subroutines", []):
-            name = sym.get("name", "").lower()
-            if name:
-                self._scopes[0][name] = VarSymbol(
-                    name=name, sym_type="SUBROUTINE",
-                    file_id=sym.get("file_id", ""),
-                )
-
-        for sym in gs.get("functions", []):
-            name = sym.get("name", "").lower()
-            if name:
-                rt = sym.get("type", "")
-                self._scopes[0][name] = VarSymbol(
-                    name=name, sym_type="FUNCTION",
-                    return_type=rt,
-                    cpp_type=self._fort_str_to_cpp(rt) if rt else None,
-                    file_id=sym.get("file_id", ""),
-                )
-
-        for sym in gs.get("variables", []):
-            name = sym.get("name", "").lower()
-            if not name:
-                continue
-            ft = sym.get("type", "")
-            is_save = ft == "SAVE"
-            cn = sym.get("common_name", "")
-            self._scopes[0][name] = VarSymbol(
-                name=name, sym_type="VARIABLE",
-                fortran_type=ft if not is_save else "",
-                is_array=sym.get("is_array", False),
-                is_save=is_save,
-                is_common=bool(cn),
-                common_name=cn,
-                cpp_type=self._fort_str_to_cpp(ft) if ft and not is_save else None,
-                file_id=sym.get("file_id", ""),
-            )
-
     def _fort_str_to_cpp(self, fort_type: str) -> Optional[CppType]:
         """Map a Fortran type string to CppType."""
         ft = FortranType.from_decl(fort_type, kind=0, length=0)
@@ -151,7 +107,7 @@ class SymbolTable:
                 dimensions: list = None, is_save: bool = False,
                 is_parameter: bool = False, char_len: int = 0,
                 is_common: bool = False, common_name: str = "",
-                is_pointer: bool = False):
+                is_pointer: bool = False, cpp_name: str = ""):
         """Declare a variable in the current scope.
         For parameters with no explicit type, applies implicit typing."""
         low = name.lower()
@@ -165,11 +121,12 @@ class SymbolTable:
         if cpp_type is None and is_parameter:
             first = low[0] if low else 'i'
             is_int = first in 'ijklmn'
-            cpp_name = "f2c_integer" if is_int else "f2c_real"
-            cpp_type = CppFundamentalType(name=cpp_name, size=4)
+            type_name = "f2c_integer" if is_int else "f2c_real"
+            cpp_type = CppFundamentalType(name=type_name, size=4)
         self._current[low] = VarSymbol(
             name=low,
             cpp_type=cpp_type,
+            cpp_name=cpp_name,
             fortran_type=fortran_type,
             is_array=is_array,
             dimensions=dimensions or [],

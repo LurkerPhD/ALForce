@@ -134,10 +134,6 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
             break()
         endif()
     endforeach()
-    # Default to new codegen unless F2C_CODEGEN=old is set
-    if(NOT DEFINED ENV{F2C_CODEGEN} OR NOT "$ENV{F2C_CODEGEN}" STREQUAL "old")
-        list(APPEND cmd "--new-codegen")
-    endif()
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")

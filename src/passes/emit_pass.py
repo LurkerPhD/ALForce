@@ -1,0 +1,51 @@
+"""
+EmitPass — CppIR → C++ source text emission.
+
+Runs as the final pass in the pipeline, converting ``CppTranslationUnit``
+nodes into ``.cpp``/``.h`` source text stored in ``ctx._emitted``.
+
+Previously this logic lived outside the pipeline in step6 (now step6_transpile.py).
+"""
+
+from __future__ import annotations
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.emitter import emit_translation_unit, emit_header
+
+
+class EmitPass(Pass):
+    """Emit CppTranslationUnit nodes to C++ source text.
+
+    Input:  ctx.hir_units (typed HIR nodes)
+    Output: same dict (side effect: ctx._emitted populated)
+
+    After this pass, ``ctx._emitted`` contains::
+
+        {source_path: {"cpp": str, "h": str}}
+    """
+
+    name = "emit"
+    description = "Emit CppIR → .cpp/.h source text"
+    input_type = dict
+    output_type = dict
+    requires: Set[str] = {"_cpp_units"}
+    produces: Set[str] = {"_emitted"}
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        cpp_units = ctx._cpp_units
+        emitted = {}
+
+        for tu in cpp_units:
+            sp = tu.source_path
+            emitted[sp] = {
+                "cpp": emit_translation_unit(
+                    tu,
+                    compiler=ctx.fortran_compiler,
+                    int_width=ctx.int_width,
+                    real_width=ctx.real_width,
+                ),
+                "h": emit_header(tu),
+            }
+
+        ctx._emitted = emitted
+        return PassResult.success(input_data)

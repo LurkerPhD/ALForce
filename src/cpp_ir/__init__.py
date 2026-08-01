@@ -32,7 +32,6 @@ from src.cpp_ir.nodes import (
     CppLabel,
     CppSwitch,
     CppCase,
-    CppIoStmt,
     CppGlobalVar,
     CppCommonBlock,
     CppCommonMember,
@@ -47,6 +46,7 @@ from src.cpp_ir.expressions import (
     CppLiteral,
     CppVariableRef,
     CppVoidPtrRef,
+    CppPtrDeref,
     CppF2CArg,
     CppBinaryOp,
     CppUnaryOp,
@@ -55,7 +55,13 @@ from src.cpp_ir.expressions import (
     CppArrayRef,
     CppVoidPtrCast,
     CppStringLiteral,
-    CppRawExpr,
+    CppFortranArrayRef,
+    CppF2CCommonBind,
+    CppDeref,
+    CppPtrAdd,
+    CppCommaExpr,
+    CppFunctionPtrCall,
+    CppTemplateInstantiation,
 )
 
 from src.cpp_ir.emitter import CppEmitter

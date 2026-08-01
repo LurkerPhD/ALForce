@@ -10,9 +10,10 @@ Also generates an empty .cpp so the build system can track the artifact.
 
 Input:  survey.json, parse.json
 Output: fallback.json (manifest of generated headers)
+
+PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import sys, os, re
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import argparse
 from pathlib import Path
@@ -29,7 +30,7 @@ _RE_FUNC_TYPED = re.compile(
 def _rel_output_path(source_path: str) -> str:
     """Compute relative output path preserving /source/ subdirectory structure.
     
-    Matches CppGenerator._output_filename(): mis/alg.f → mis/alg.
+    Matches output filename convention: mis/alg.f → mis/alg.
     """
     normalized = source_path.replace(os.sep, '/')
     if '/source/' in normalized:

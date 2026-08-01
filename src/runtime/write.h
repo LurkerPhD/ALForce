@@ -38,11 +38,7 @@ constexpr int F2C_SIGD_R8 = 15;
 static thread_local int f2c_write_depth = 0;
 
 // ── Nested-write detection for record advance ──
-// When a function call in an I/O list performs a nested write (depth > 1),
-// this flag is set so the outer write_builder can advance the record
-// (emit newline) before writing the function's return value, matching
-// ifort's behavior of starting a new record after a nested I/O call.
-static thread_local bool f2c_nested_write_occurred = false;
+
 
 // ── Fortran list-directed real formatting ─────────────────────
 // Matches gfortran's list-directed REAL output format.
@@ -619,8 +615,8 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 if (c == ',') { p++; continue; }
                 // Slash: newline
                 if (c == '/') { result += "\n"; p++; continue; }
-                // Colon: stop if no more items (runtime handles this)
-                if (c == ':') { p++; continue; }
+                // Colon: stop if no more items (runtime handles via \x05 marker)
+                if (c == ':') { result += '\x05'; p++; continue; }
                 // Dollar: suppress newline
                 if (c == '$') { p++; continue; }
 
@@ -1207,7 +1203,7 @@ struct write_builder {
     const char* advance_val = "YES";
     bool is_unformatted = false;
     bool fmt_parsed = false;             // have we parsed fmt into specs yet?
-    bool _nested = false;                // true → this is a nested (suppressed) write
+
 
     // ── List-directed state ──
     bool first = true;
@@ -1245,6 +1241,10 @@ struct write_builder {
     int ngroups = 0;                     // number of tracked groups
     int cur_group = 0;                   // current group index being processed
     int group_item_count = 0;            // items consumed in current group
+    // Colon tracking: colon_spec is the spec index AFTER a ':' position.
+    // colon_satisfied = true if items arrived and consumed that spec.
+    int colon_spec = -1;
+    bool colon_satisfied = false;
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
@@ -1259,6 +1259,9 @@ struct write_builder {
 
     // ── Unformatted record markers ──
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
+
+    bool _moved_out = false;  // true after move construction — destructor skips file ops
+    bool _suppressed = false;  // nested write (depth>1) — suppress output per ifort convention
 
     bool _is_stream() const {
         if (unit_num <= 0) return false;
@@ -1294,21 +1297,80 @@ struct write_builder {
             }
         }
         f2c_write_depth++;
-        if (f2c_write_depth > 1) {
-            _nested = true;
+        if (f2c_write_depth > 1) _suppressed = true;
+        // Check write access at construction time (not just destructor) so that
+        // ok() and iostat are available before the full expression ends.
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
         }
     }
 
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
         f2c_write_depth++;
-        if (f2c_write_depth > 1) {
-            _nested = true;
+        if (f2c_write_depth > 1) _suppressed = true;
+        // Check write access at construction time
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
+        }
+    }
+
+    // ── List-directed constructor (with unformatted flag) ──
+    explicit write_builder(FILE* f, int u, bool uf) : fp(f), unit_num(u), is_unformatted(uf) {
+        f2c_write_depth++;
+        if (f2c_write_depth > 1) _suppressed = true;
+        // Check write access at construction time
+        if (f && u > 0 && !units().can_write(u)) {
+            write_error = true;
         }
     }
 
     write_builder(const write_builder&) = delete;
     write_builder& operator=(const write_builder&) = delete;
+
+    // ── Move constructor ──
+    write_builder(write_builder&& other) noexcept
+        : fp(other.fp), unit_num(other.unit_num), fmt(other.fmt),
+          advance_val(other.advance_val), is_unformatted(other.is_unformatted),
+          fmt_parsed(other.fmt_parsed),
+          first(other.first), prev_char(other.prev_char),
+          item_index(other.item_index), col_pos(other.col_pos),
+          pf_full(std::move(other.pf_full)),
+          nspec(other.nspec), _fmt_no_data(other._fmt_no_data),
+          trailing(std::move(other.trailing)),
+          trailing_emitted(other.trailing_emitted),
+          ever_wrapped(other.ever_wrapped),
+          data_spec_start(other.data_spec_start),
+          skip_prefix(other.skip_prefix),
+          _outer_prefix(std::move(other._outer_prefix)),
+          group_break_spec(other.group_break_spec),
+          group_break2_spec(other.group_break2_spec),
+          has_repeat_group(other.has_repeat_group),
+          group_start_spec(other.group_start_spec),
+          group_size(other.group_size),
+          iter_trailing(std::move(other.iter_trailing)),
+          ngroups(other.ngroups), cur_group(other.cur_group),
+          group_item_count(other.group_item_count),
+          iostat_ptr(other.iostat_ptr),
+          write_error(other.write_error),
+          rec_num(other.rec_num),
+          direct_seek_done(other.direct_seek_done),
+          _unformatted_data_start(other._unformatted_data_start),
+          _suppressed(other._suppressed)
+    {
+        // Move specs arrays
+        for (int i = 0; i < 32; i++) {
+            specs[i] = std::move(other.specs[i]);
+            spec_prefixes[i] = std::move(other.spec_prefixes[i]);
+        }
+        for (int i = 0; i < 16; i++) {
+            group_trailing[i] = std::move(other.group_trailing[i]);
+        }
+        // Mark source as moved-out so its destructor won't do file I/O
+        other.fp = nullptr;
+        other._moved_out = true;
+        other.iostat_ptr = {};
+    }
 
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
@@ -1415,7 +1477,7 @@ struct write_builder {
             std::string current_prefix;
             const char* s = pf_full.c_str();
             // First collect any prefix before first % or special markers
-            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+            while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
             while (*s && nspec < 32) {
                 if (*s == '%') {
                     const char* start = s++;
@@ -1454,7 +1516,7 @@ struct write_builder {
                     // The outer prefix must only appear on the first record, not
                     // on wrapped records.
                     _outer_prefix = current_prefix;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x03') {
                     // Group start marker: top-level group with repeat=1.
                     // The LAST top-level group is always the reversion point,
@@ -1464,21 +1526,21 @@ struct write_builder {
                     group_start_spec = nspec;
                     group_size = 0;
                     _outer_prefix = current_prefix;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06') current_prefix += *s++;
                 } else if (*s == '\x06') {
                     // Group start marker: nested group with repeat=1.
                     // Never serves as a reversion point.
                     s++;
                     group_start_spec = nspec;
                     group_size = 0;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x07') {
                     // Group start marker: nested group with repeat>1.
                     // Not used as format reversion point (would skip outer items).
                     s++;
                     group_start_spec = nspec;
                     group_size = 0;
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else if (*s == '\x04') {
                     // Between-iteration boundary marker: save iteration trailing
                     // for group completion output on wrapped records.
@@ -1487,7 +1549,13 @@ struct write_builder {
                         iter_trailing = current_prefix;
                         group_size = nspec - group_start_spec;
                     }
-                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
+                } else if (*s == '\x05') {
+                    // Colon marker: record the spec index where colon appears
+                    // (the colon is just before spec `nspec`).
+                    s++;
+                    if (colon_spec < 0) colon_spec = nspec;
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
                 } else {
                     current_prefix += *s;
                     s++;
@@ -1516,6 +1584,10 @@ struct write_builder {
         }
 
         if (item_index < nspec) {
+            // Colon check: if we're about to consume the spec AFTER the colon,
+            // items have passed the colon point — mark colon_satisfied.
+            if (colon_spec >= 0 && item_index == colon_spec)
+                colon_satisfied = true;
             if (!skip_prefix) {
                 if (item_index == 0 && !spec_prefixes[0].empty())
                     fprintf(fp, "%s", spec_prefixes[0].c_str());
@@ -2006,7 +2078,7 @@ struct write_builder {
     // ── Array write (Fortran DIMENSION) ──
     template<typename T, size_t N>
     write_builder& operator,(const T (&arr)[N]) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(arr, sizeof(T), N, fp);
@@ -2025,7 +2097,7 @@ struct write_builder {
     // ── operator, for std::vector (allocatable arrays) ──
     template<typename T>
     write_builder& operator,(const std::vector<T>& vec) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(vec.data(), sizeof(T), vec.size(), fp);
@@ -2044,7 +2116,7 @@ struct write_builder {
     // ── operator, for f2c::arr (unified Eigen-based array type, owns or view) ──
     template<typename T, int N>
     write_builder& operator,(const f2c::arr<T, N>& arr) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
@@ -2064,7 +2136,7 @@ struct write_builder {
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     write_builder& operator,(const f2c::ptr_array<T>& parr) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(parr.data(), sizeof(T), parr.size(), fp);
@@ -2080,10 +2152,27 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for f2c::scalar_ptr (F90 scalar POINTER) ──
+    // Auto-dereference to the underlying value for write.
+    template<typename T>
+    write_builder& operator,(const f2c::scalar_ptr<T>& ptr) {
+        if (!fp || _suppressed) return *this;
+        const T& val = *static_cast<const T*>(ptr.data());
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            fwrite(&val, sizeof(T), 1, fp);
+        } else if (fmt) {
+            write_one_fmt(val);
+        } else {
+            write_one_default(val);
+        }
+        return *this;
+    }
+
     // ── operator, for implied-DO with external var ref ──
     template<typename T>
     write_builder& operator,(const implied_do_ref<T>& ido) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const T& val) { fwrite(&val, sizeof(T), 1, fp); });
@@ -2100,7 +2189,7 @@ struct write_builder {
     // ── operator, for implied-DO (formatted mode) ──
     template<typename F>
     write_builder& operator,(const implied_do<F>& ido) {
-        if (!fp) return *this;
+        if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
@@ -2145,17 +2234,7 @@ struct write_builder {
     // subsequent writes (gap_xcsa_2 cross-file type mismatch).
     template<typename T>
     write_builder& operator,(T val) {
-        if (!fp || _nested) return *this;
-        // If a nested write occurred since the last comma (e.g. from a
-        // function call in the I/O list), advance the record to match
-        // ifort behavior where the outer write starts a new record.
-        if (f2c_nested_write_occurred) {
-            f2c_nested_write_occurred = false;
-            write_end_record_fp(fp);
-            first = true;
-            col_pos = 0;
-            prev_char = false;
-        }
+        if (!fp || write_error || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             if constexpr (std::is_array_v<std::decay_t<T>>) {
@@ -2209,14 +2288,7 @@ struct write_builder {
 
     template<size_t N>
     write_builder& operator,(const char (&val)[N]) {
-        if (!fp || _nested) return *this;
-        if (f2c_nested_write_occurred) {
-            f2c_nested_write_occurred = false;
-            write_end_record_fp(fp);
-            first = true;
-            col_pos = 0;
-            prev_char = false;
-        }
+        if (!fp || write_error || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
             fwrite(val, 1, N - 1, fp);
@@ -2242,9 +2314,18 @@ struct write_builder {
     // ── Destructor: finalize output ──
     ~write_builder() {
         f2c_write_depth--;
-        if (_nested) {
-            f2c_nested_write_occurred = true;
-            iostat_ptr.assign(0);
+        if (_moved_out) { return; }
+        if (_suppressed) {
+            // Nested write (depth > 1): output newline for record break
+            // but skip all other finalization.  This matches ifort behavior
+            // where I/O statements inside function calls within WRITE create
+            // a record break without outputting values.
+            if (fp && !fmt) {
+                write_end_record_fp(fp);
+            } else if (fp) {
+                fprintf(fp, "\n");
+            }
+            if (fp) fflush(fp);
             return;
         }
         if (!fp) { write_error = true; iostat_ptr.assign(5007); return; }
@@ -2326,7 +2407,7 @@ struct write_builder {
                     std::string clean;
                     for (size_t _i = 0; _i < pf_full.size(); ) {
                         char c = pf_full[_i];
-                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x06' || c == '\x07') {
+                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
                             _i++;
                         } else if (c == '%') {
                             // Skip the entire printf format specifier: %[flags][width][.precision]spec
@@ -2363,37 +2444,45 @@ struct write_builder {
                 if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
-                // Output any remaining spec's prefix since Fortran always
-                // outputs string literals that precede an unfilled data
-                // descriptor — regardless of wrap state. The old guard
-                // When there are remaining (unfilled) format specifiers, output
-                // the next spec's prefix. For non-grouped formats (group_size==0),
-                // always output the prefix for any remaining spec (matches
-                // Fortran reversion where all remaining prefixes are emitted).
-                // For grouped formats, only emit the prefix at iteration
-                // boundaries (consumed % group_size == 0), since partial
-                // group iterations should not emit the next spec's prefix.
-                // Additionally, skip the prefix if it matches iter_trailing
-                // (literal text that will be output separately), to avoid
-                // duplicating it in the destructor.
-                bool _at_group_boundary = (group_size == 0) ||
-                    ((item_index - data_spec_start) % group_size == 0);
-                if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
-                    bool _is_iter_literal = !iter_trailing.empty() &&
-                        spec_prefixes[item_index] == iter_trailing &&
-                        group_size > 0;
-                    if (!_is_iter_literal)
-                        fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                // Colon check: if we consumed up to the colon but no items
+                // arrived to satisfy it (colon_satisfied=false), the colon
+                // stops format processing — skip remaining prefix/trailing.
+                if (colon_spec >= 0 && !colon_satisfied && item_index == colon_spec) {
+                    // Colon triggered: no more items after colon → stop.
+                    // Do NOT output any remaining prefixes or trailing text.
+                } else {
+                    // Output any remaining spec's prefix since Fortran always
+                    // outputs string literals that precede an unfilled data
+                    // descriptor — regardless of wrap state. The old guard
+                    // When there are remaining (unfilled) format specifiers, output
+                    // the next spec's prefix. For non-grouped formats (group_size==0),
+                    // always output the prefix for any remaining spec (matches
+                    // Fortran reversion where all remaining prefixes are emitted).
+                    // For grouped formats, only emit the prefix at iteration
+                    // boundaries (consumed % group_size == 0), since partial
+                    // group iterations should not emit the next spec's prefix.
+                    // Additionally, skip the prefix if it matches iter_trailing
+                    // (literal text that will be output separately), to avoid
+                    // duplicating it in the destructor.
+                    bool _at_group_boundary = (group_size == 0) ||
+                        ((item_index - data_spec_start) % group_size == 0);
+                    if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
+                        bool _is_iter_literal = !iter_trailing.empty() &&
+                            spec_prefixes[item_index] == iter_trailing &&
+                            group_size > 0;
+                        if (!_is_iter_literal)
+                            fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                    }
+                    // Output trailing text only if the group iteration is
+                    // complete (consumed items = group_size when applicable,
+                    // or all remaining specs are filled for non-group formats).
+                    bool incomplete_iter = ever_wrapped && (
+                        (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
+                        (group_size == 0 && item_index < nspec)
+                    );
+                    if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
+                        fprintf(fp, "%s", trailing.c_str());
                 }
-                // Output trailing text only if the group iteration is
-                // complete (consumed items = group_size when applicable,
-                // or all remaining specs are filled for non-group formats).
-                bool incomplete_iter = ever_wrapped && (
-                    (group_size > 0 && (item_index - data_spec_start) % group_size != 0) ||
-                    (group_size == 0 && item_index < nspec)
-                );
-                if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
-                    fprintf(fp, "%s", trailing.c_str());
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
                 fprintf(fp, "%s", trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
@@ -2439,12 +2528,61 @@ inline void f2c_flush_fortran_unit(int unit) {
 
 inline __attribute__((noinline)) write_builder write(int unit) {
     f2c_flush_fortran_unit(unit);
+    // Auto-detect unformatted mode from unit info
+    try {
+        auto& _i = units().get_info(unit);
+        if (strcasecmp(_i.form.c_str(), "UNFORMATTED") == 0) {
+            return write_builder(units().get_fp(unit), unit, true);
+        }
+    } catch (...) {}
     return write_builder(units().get_fp(unit), unit);
 }
 
 inline write_builder write(int unit, const char* fmt) {
     f2c_flush_fortran_unit(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
+}
+
+// ── Hollerith format (INTEGER variable containing packed chars) ──
+// Fortran:  INTEGER FMT;  DATA FMT/4H(a )/;  WRITE(6, FMT) val
+// C++:      f2c::write(6, f2c_integer{...}), val;
+// Decodes the integer's bytes as characters and builds a format string.
+inline write_builder write(int unit, f2c_integer fmt_val) {
+    static thread_local char _fmt_buf[9];  // max 8 chars + NUL for i8
+    uint64_t val = static_cast<uint64_t>(fmt_val);
+    int len = 0;
+    int last_non_space = -1;
+    for (int i = 0; i < static_cast<int>(sizeof(fmt_val)); ++i) {
+        char c = static_cast<char>((val >> (i * 8)) & 0xFF);
+        if (c == '\0') break;
+        _fmt_buf[i] = c;
+        if (c != ' ') last_non_space = i;
+    }
+    len = last_non_space + 1;
+    _fmt_buf[len] = '\0';
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
+// ── Hollerith format from integer array ──
+template<int N>
+inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+    static thread_local char _fmt_buf[65];  // enough for reasonable format (8 int64 = 64 chars + NUL)
+    int pos = 0;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)) && pos < 64; ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf[pos++] = c;
+        }
+    }
+    // Trim trailing spaces
+    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
+    _fmt_buf[pos] = '\0';
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
 // ── Unformatted WRITE helper ───────────────────────────────────
@@ -2465,12 +2603,18 @@ struct sprintf_builder {
     char _buf[512];
     size_t _pos;
     bool parsed = false;
+    bool is_range = false;            // true → write to substring range
+    size_t _range_lo = 1;             // substring start (1-based)
+    size_t _range_hi = N;             // substring end (1-based, inclusive)
     int nspec = 0;
     int spec_idx = 0;
     std::string specs[32];
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
+
+    sprintf_builder(fstring<N>& t, size_t lo, size_t hi, const char* f)
+        : target(t), fmt(f), _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) { _buf[0] = '\0'; }
 
     sprintf_builder(const sprintf_builder&) = delete;
     sprintf_builder& operator=(const sprintf_builder&) = delete;
@@ -2628,17 +2772,29 @@ struct sprintf_builder {
 
     // ── Destructor: copy to target ──
     ~sprintf_builder() {
-        // Use _pos (bytes written including A format binary data) instead of
-        // strlen, because A format may write NUL bytes into the buffer.
-        std::memset(target.data(), ' ', N);
-        size_t copy = _pos < N ? _pos : N;
-        std::memcpy(target.data(), _buf, copy);
+        if (is_range) {
+            // Substring mode: only overwrite target[_range_lo.._range_hi]
+            target.write_substr(_range_lo, _range_hi, _buf, _pos);
+        } else {
+            // Whole-variable mode: space-pad then copy formatted content
+            std::memset(target.data(), ' ', N);
+            size_t copy = _pos < N ? _pos : N;
+            std::memcpy(target.data(), _buf, copy);
+        }
     }
 };
 
 template<size_t N>
 inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
     return sprintf_builder<N>(target, fmt);
+}
+
+// Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
+// Overwrites only target[lo..hi] (1-based, inclusive), preserving
+// characters outside the range.
+template<size_t N>
+inline sprintf_builder<N> sprintf(fstring<N>& target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<N>(target, lo, hi, fmt);
 }
 
 // ── List-directed sprintf (no format string) ──
@@ -2658,11 +2814,8 @@ struct sprintf_list_builder {
 
     template<typename T>
     sprintf_list_builder& operator,(const T& val) {
-        // Format using snprintf into a temp string, then append
         char tmp[128];
         if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
-            // Fortran list-directed internal write uses I12 format without leading space
-            // F2C_FMT_INTEGER has leading space which is correct for stdout but not for internal
             snprintf(tmp, sizeof(tmp), "%12d", (int)val);
         } else if constexpr (std::is_same_v<T, f2c_real>) {
             std::string s = fortran_list_real<9>((double)val);
@@ -2675,6 +2828,25 @@ struct sprintf_list_builder {
             clen = sizeof(_buf) - _pos - 1;
         memcpy(_buf + _pos, tmp, clen);
         _pos += clen;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── fstring specialization ──
+    template<size_t M>
+    sprintf_list_builder& operator,(const f2c::fstring<M>& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+    sprintf_list_builder& operator,(const f2c::fstring_view& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
         _buf[_pos] = '\0';
         return *this;
     }

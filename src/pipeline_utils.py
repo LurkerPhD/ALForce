@@ -105,13 +105,11 @@ STEP_OUTPUT_FILES = {
     "preproc":    "preproc.json",
     "parse":      "parse.json",
     "fallback":   "fallback.json",
-    "analyze":    "analyze.json",
-    "transform":  "transform.json",
-    "generate":   "generate.json",
+    "transpile":  "transpile.json",
     "package":    "f2c_report.json",
 }
 
-STEP_ORDER = ["discover", "survey", "preproc", "parse", "fallback", "analyze", "transform", "generate", "package"]
+STEP_ORDER = ["discover", "survey", "preproc", "parse", "fallback", "transpile", "package"]
 
 
 def check_step_done(step_name: str, work_dir: str) -> bool:
@@ -188,8 +186,7 @@ def scan_project(root: str) -> dict:
     """
     root_path = Path(root).resolve()
     if not root_path.is_dir():
-        print(f"ERROR: Project root not found: {root}", file=sys.stderr)
-        sys.exit(1)
+        raise ConfigError(f"Project root not found: {root}")
     
     f_files = []
     f90_files = []

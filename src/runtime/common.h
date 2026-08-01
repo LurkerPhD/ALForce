@@ -137,6 +137,10 @@ struct f2c_logical {
     friend f2c_logical operator||(f2c_logical a, bool b) { return f2c_logical(a.val || b ? -1 : 0); }
     friend f2c_logical operator==(f2c_logical a, f2c_logical b) { return f2c_logical(a.val == b.val ? -1 : 0); }
     friend f2c_logical operator!=(f2c_logical a, f2c_logical b) { return f2c_logical(a.val != b.val ? -1 : 0); }
+    friend f2c_logical operator==(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) == b ? -1 : 0); }
+    friend f2c_logical operator!=(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) != b ? -1 : 0); }
+    friend f2c_logical operator==(bool a, f2c_logical b) { return f2c_logical(a == static_cast<bool>(b) ? -1 : 0); }
+    friend f2c_logical operator!=(bool a, f2c_logical b) { return f2c_logical(a != static_cast<bool>(b) ? -1 : 0); }
 };
 
 using f2c_l1      = int8_t;      // LOGICAL*1
@@ -152,6 +156,7 @@ struct f2c_dcomplex {
     f2c_dcomplex(int v) : r(static_cast<f2c_r8>(v)), i(0) {}
     f2c_dcomplex(f2c_r4 v) : r(static_cast<f2c_r8>(v)), i(0) {}
     f2c_dcomplex(f2c_r8 vr, f2c_r8 vi = 0) : r(vr), i(vi) {}
+    f2c_dcomplex(const f2c_complex& o);
     f2c_dcomplex& operator=(f2c_r8 v) { r = v; i = 0; return *this; }
     f2c_dcomplex& operator=(int v) { r = static_cast<f2c_r8>(v); i = 0; return *this; }
     f2c_dcomplex& operator=(const f2c_complex& o);
@@ -260,10 +265,23 @@ inline f2c_logical operator!=(f2c_complex a, double s) { return f2c_logical(a.r 
 #endif
 inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
+#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
+// gfortran -fdefault-real-8 promotes f2c_double to long double, so a plain
+// double literal needs double→long double (promotion) while f2c_dcomplex→double
+// (via operator f2c_r8) is equally valid — making operator==(f2c_dcomplex, double)
+// ambiguous without this overload.
+inline f2c_logical operator==(f2c_dcomplex a, double s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, double s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+#endif
 inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, int s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+// Mixed f2c_dcomplex ↔ f2c_complex comparisons
+inline f2c_logical operator==(f2c_dcomplex a, f2c_complex b) { return f2c_logical(a.r == static_cast<f2c_r8>(b.r) && a.i == static_cast<f2c_r8>(b.i) ? -1 : 0); }
+inline f2c_logical operator!=(f2c_dcomplex a, f2c_complex b) { return f2c_logical(a.r != static_cast<f2c_r8>(b.r) || a.i != static_cast<f2c_r8>(b.i) ? -1 : 0); }
+inline f2c_logical operator==(f2c_complex a, f2c_dcomplex b) { return f2c_logical(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? -1 : 0); }
+inline f2c_logical operator!=(f2c_complex a, f2c_dcomplex b) { return f2c_logical(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? -1 : 0); }
 
 #ifndef F2C_REAL_IS_DOUBLE
 // f2c_complex with f2c_double — needed when f2c_real is float (default) and f2c_double is double.
@@ -282,6 +300,7 @@ inline f2c_complex operator/(f2c_double s, f2c_complex a) {
 #endif
 
 // f2c_dcomplex conversion from f2c_complex (defined after f2c_complex is complete)
+inline f2c_dcomplex::f2c_dcomplex(const f2c_complex& o) : r(static_cast<f2c_r8>(o.r)), i(static_cast<f2c_r8>(o.i)) {}
 inline f2c_dcomplex& f2c_dcomplex::operator=(const f2c_complex& o) { r = static_cast<f2c_r8>(o.r); i = static_cast<f2c_r8>(o.i); return *this; }
 inline f2c_dcomplex to_dcomplex(const f2c_complex& o) { return {static_cast<f2c_r8>(o.r), static_cast<f2c_r8>(o.i)}; }
 
@@ -332,6 +351,22 @@ inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }
 inline f2c_dcomplex operator/(f2c_dcomplex a, int s) { return {a.r / static_cast<f2c_double>(s), a.i / static_cast<f2c_double>(s)}; }
 
+// Mixed f2c_dcomplex ↔ f2c_complex arithmetic: promote f2c_complex to f2c_dcomplex
+inline f2c_dcomplex operator+(f2c_dcomplex a, f2c_complex b) { return {a.r + static_cast<f2c_r8>(b.r), a.i + static_cast<f2c_r8>(b.i)}; }
+inline f2c_dcomplex operator-(f2c_dcomplex a, f2c_complex b) { return {a.r - static_cast<f2c_r8>(b.r), a.i - static_cast<f2c_r8>(b.i)}; }
+inline f2c_dcomplex operator*(f2c_dcomplex a, f2c_complex b) { return {a.r*static_cast<f2c_r8>(b.r) - a.i*static_cast<f2c_r8>(b.i), a.r*static_cast<f2c_r8>(b.i) + a.i*static_cast<f2c_r8>(b.r)}; }
+inline f2c_dcomplex operator/(f2c_dcomplex a, f2c_complex b) {
+    f2c_double d = b.r*b.r + b.i*b.i;
+    return {(a.r*static_cast<f2c_r8>(b.r) + a.i*static_cast<f2c_r8>(b.i))/d, (a.i*static_cast<f2c_r8>(b.r) - a.r*static_cast<f2c_r8>(b.i))/d};
+}
+inline f2c_dcomplex operator+(f2c_complex a, f2c_dcomplex b) { return {static_cast<f2c_r8>(a.r) + b.r, static_cast<f2c_r8>(a.i) + b.i}; }
+inline f2c_dcomplex operator-(f2c_complex a, f2c_dcomplex b) { return {static_cast<f2c_r8>(a.r) - b.r, static_cast<f2c_r8>(a.i) - b.i}; }
+inline f2c_dcomplex operator*(f2c_complex a, f2c_dcomplex b) { return {static_cast<f2c_r8>(a.r)*b.r - static_cast<f2c_r8>(a.i)*b.i, static_cast<f2c_r8>(a.r)*b.i + static_cast<f2c_r8>(a.i)*b.r}; }
+inline f2c_dcomplex operator/(f2c_complex a, f2c_dcomplex b) {
+    f2c_double d = b.r*b.r + b.i*b.i;
+    return {(static_cast<f2c_r8>(a.r)*b.r + static_cast<f2c_r8>(a.i)*b.i)/d, (static_cast<f2c_r8>(a.i)*b.r - static_cast<f2c_r8>(a.r)*b.i)/d};
+}
+
 // f2c_dcomplex with C++ double — f2c_double is always `double`, so these would
 // always duplicate the f2c_double overloads above. Removed to avoid redefinition.
 
@@ -349,6 +384,7 @@ inline bool present_(const void* p) { return p != nullptr; }
 
 // ── Intrinsic function wrappers ──
 #include "f2c_ptr_array.h"
+#include "f2c_scalar_ptr.h"
 #include "intrinsics.h"
 
 // ── Column-major array access ──
@@ -411,6 +447,18 @@ struct common_ref {
     // Only enabled when T has a len() method
     template<typename U = T>
     auto len() const -> decltype(std::declval<U>().len(), size_t()) { return _ptr->len(); }
+
+    // Forward substr() for string types (e.g. common_ref<fstring<N>>)
+    template<typename U = T>
+    auto substr(size_t lo, size_t hi) -> decltype(std::declval<U>().substr(lo, hi)) {
+        return _ptr->substr(lo, hi);
+    }
+
+    // Forward substr_from() for string types
+    template<typename U = T>
+    auto substr_from(size_t lo) -> decltype(std::declval<U>().substr_from(lo)) {
+        return _ptr->substr_from(lo);
+    }
 };
 
 // common_ref<T> overloads for intrinsics that use template argument deduction.
@@ -554,10 +602,32 @@ struct common_binder {
 //
 //  The temporary's lifetime is extended to the end of the full
 //  expression, so the void* remains valid throughout the call.
+//
+//  For array views/temporaries that expose a data() pointer
+//  (f2c::arr, slice_proxy, f2c_ptr_array, ...), the underlying
+//  data buffer is passed instead of the view object's address —
+//  matching Fortran pass-by-reference of the array-section storage.
 // ═══════════════════════════════════════════════════════════════
+
+// Trait: type exposes a pointer-returning data() (array views/temporaries)
+template<typename T, typename = void>
+struct f2c_has_data_ptr : std::false_type {};
 template<typename T>
+struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
+    : std::is_pointer<decltype(std::declval<T&>().data())> {};
+
+// Plain scalar values → address of the value itself.
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
     return const_cast<void*>(static_cast<const volatile void*>(&val));
+}
+
+// Array views/temporaries (arr, slice_proxy, ...) → address of their data().
+template<typename T, typename D = std::decay_t<T>,
+         std::enable_if_t<f2c_has_data_ptr<D>::value, int> = 0>
+inline void* f2c_arg(T&& val) {
+    return const_cast<void*>(static_cast<const volatile void*>(val.data()));
 }
 
 
@@ -573,7 +643,11 @@ inline void* f2c_arg(T&& val) {
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
 // Leading space matches Fortran list-directed spacing conventions.
 #ifndef F2C_FMT_INTEGER
-  #define F2C_FMT_INTEGER " %12d"       // 12-char right-aligned (gfortran I12)
+  #ifdef F2C_INTEGER_IS_I8
+    #define F2C_FMT_INTEGER " %20ld"    // 20-char right-aligned (gfortran I20, INTEGER*8)
+  #else
+    #define F2C_FMT_INTEGER " %12d"     // 12-char right-aligned (gfortran I12)
+  #endif
 #endif
 #ifndef F2C_FMT_REAL
   #define F2C_FMT_REAL    " %#.9g"      // list-directed: high precision
@@ -624,3 +698,10 @@ inline U transfer(const T& src, const U& /*mold*/) {
 }
 
 } // namespace f2c
+
+// ── Undefine C macros that conflict with common Fortran variable names ──
+// <cerrno> defines errno as a macro (e.g. (*__errno_location())), which
+// prevents using "errno" as a Fortran variable name in generated code.
+#ifdef errno
+#undef errno
+#endif

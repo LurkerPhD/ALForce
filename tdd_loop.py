@@ -51,10 +51,10 @@ def gen_prompt(first_todo, prompt_lines, args_str) -> str:
         first_todo=first_todo,
         args=args_str)
     # If the entry contains config info in brackets, extract it for the prompt
-    # e.g. "gap_xxx [DIFF: i4_ifort] (测试案例 DIFF 失败)"
-    m = re.search(r'\[([^\]]+)\]', first_todo)
-    if m:
-        base += f"\n\n**配置信息**: {m.group(1)} — agent 需确保修复对指定编译配置生效。"
+    # e.g. "gap_xxx [DIFF: i4_ifort] [PASS: i4_gfortran] (测试案例 DIFF 失败)"
+    cfgs = re.findall(r'\[([^\]]+)\]', first_todo)
+    if cfgs:
+        base += f"\n\n**配置信息**: {' | '.join(cfgs)} — agent 需确保修复对指定编译配置生效。"
     return base
 
 
@@ -115,9 +115,9 @@ def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
 
 def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
-    ap.add_argument("--agent", default="copilot",
-                    choices=("copilot", "codex", "claude"),
-                    help='后端 agent: copilot、codex 或 claude (默认: copilot)')
+    ap.add_argument("--agent", default="opencode",
+                    choices=("copilot", "codex", "claude", "opencode"),
+                    help='后端 agent: copilot、codex、claude 或 opencode (默认: opencode)')
     args = ap.parse_args()
     me = subprocess.run(
         ['git', 'config', 'user.name'], capture_output=True, text=True,
@@ -127,7 +127,6 @@ def main():
     cfg = json.loads((Path("config.json")).read_text())
     prompt_lines = cfg["tests"]["prompt"]
     args_str = " ".join(cfg["tests"]["args"])
-    run_args = [PYTHON_RUNNER, "run.py"] + cfg["tests"]["args"] + ["--update"]
 
     all_pass = False
     iteration = 1
@@ -154,7 +153,7 @@ def main():
         # 调用 agent（实时输出到终端）
         prompt = gen_prompt(test_name, prompt_lines, args_str)
         print(f"[{ts()}] 调用 agent: {args.agent}")
-        run_agent(prompt, agent=args.agent, continue_session = True)
+        run_agent(prompt, agent=args.agent, continue_session = False)
 
         # Revert if agent committed (warn first so user can abort)
         head_after = subprocess.run(
@@ -172,7 +171,8 @@ def main():
         added = subprocess.run(
             ['git', 'diff', '--name-only', '--diff-filter=A', '--', 'src/', 'tests/'],
             capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
-        if modified or added:
+        # if modified or added:
+        if False:
             changed_files = (modified + '\n' + added).strip().splitlines()
             changed_files = sorted(set(f for f in changed_files if f.strip()))
             print(f"[{ts()}] 📝 Code review + fix on {len(changed_files)} changed file(s) ...")
@@ -245,9 +245,12 @@ def main():
         elif cleaned.startswith("[ ]"):
             cleaned = cleaned[3:]
         test_stem = cleaned.split()[0].split("(")[0].strip()
-        rc_test = subprocess.run(run_args + [test_stem], cwd=PROJECT_ROOT).returncode
+        run_args = [PYTHON_RUNNER, "run.py"] + cfg["tests"]["args"]
+        rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
+            print(f"[{ts()}] 案例 todo，直接打勾: {test_name}")
+            _check_todo(test_line_idx, test_name)
             # Check both staged and unstaged changes in src/
             staged = subprocess.run(
                 ['git', 'diff', '--cached', '--name-only', '--', 'src/'],

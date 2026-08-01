@@ -55,7 +55,7 @@ struct implied_do {
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
         for (int _i = start; _i <= end; _i += step) {
-            auto val = func(_i);
+            decltype(auto) val = func(_i);
             visit_implied_value(val, visit);
         }
     }
@@ -88,7 +88,8 @@ struct implied_do_ref {
 
     template<typename Visitor>
     void for_each(Visitor&& visit) const {
-        for (var = static_cast<T>(start); var <= static_cast<T>(end); var += static_cast<T>(step)) {
+        var = start;
+        for (; var <= end; var += step) {
             visit(var);
         }
     }
@@ -99,6 +100,11 @@ template<typename T> struct is_implied_do<implied_do_ref<T>> : std::true_type {}
 template<typename T>
 inline implied_do_ref<T> ido_ref(int start, int end, int step, T& var) {
     return implied_do_ref<T>(start, end, step, var);
+}
+
+template<typename T>
+inline implied_do_ref<T> ido_ref(int start, int end, T& var) {
+    return implied_do_ref<T>(start, end, 1, var);
 }
 
 template<typename T> inline constexpr bool is_implied_do_v = is_implied_do<T>::value;

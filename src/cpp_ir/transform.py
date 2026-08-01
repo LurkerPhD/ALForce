@@ -1,0 +1,292 @@
+"""
+CppIR-level transformations (pure functions, no pass dependencies).
+
+ALL CppIR tree rewrites, constant folding, alias dedup, and
+pattern-matched optimizations live here — NOT in passes/ or lowering/.
+
+Rationale:
+  - passes/ may read ctx fields and schedule transforms, but must not
+    construct CppIR nodes or regex-match rendered text.
+  - lowering/ translates Fortran constructs to CppIR one node at a time
+    and must not do cross-node optimization.
+
+Every function in this module is a pure function: given a CppIR tree,
+return a transformed CppIR tree.  No mutable state, no pass context.
+"""
+
+from __future__ import annotations
+from typing import List, Optional, Set
+
+from src.cpp_ir.expressions import (
+    CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
+)
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
+                               CppFor, CppWhile, CppIf, CppCompound)
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral
+
+
+def constant_fold_string_concat(
+    left: CppExpression, right: CppExpression, op: str
+) -> Optional[CppBinaryOp]:
+    """Fold two consecutive string literals into one at compile time.
+
+    ``"Open" // "AI"`` → ``CppStringLiteral("OpenAI")``.
+    Avoids invalid C++ ``const char* + const char*``.
+
+    When folding is not possible (not both literals), wraps string
+    literals in ``std::string(...)`` so mixed-type concatenation
+    (e.g. ``const char* + fstring<N>``) resolves via overloads.
+
+    Returns ``None`` if the operation is not string concatenation,
+    allowing the caller to fall through to normal binary op lowering.
+    """
+    if op != "//":
+        return None
+
+    if isinstance(left, CppStringLiteral) and isinstance(right, CppStringLiteral):
+        l_val = left.value.strip('"')
+        r_val = right.value.strip('"')
+        return CppStringLiteral(value=f'"{l_val}{r_val}"')
+
+    wrapped_left: CppExpression = left
+    wrapped_right: CppExpression = right
+    if isinstance(left, CppStringLiteral):
+        wrapped_left = CppFunctionCall(name="std::string", args=[left])
+    if isinstance(right, CppStringLiteral):
+        wrapped_right = CppFunctionCall(name="std::string", args=[right])
+
+    if wrapped_left is not left or wrapped_right is not right:
+        return CppBinaryOp(left=wrapped_left, op=" + ", right=wrapped_right)
+
+    return None
+
+
+def remove_cpp_var_decls(
+    body: List[CppStatement], remove_names: Set[str]
+) -> List[CppStatement]:
+    """Remove ``CppVarDecl`` nodes whose lowercased name is in ``remove_names``.
+
+    Used by EQUIVALENCE lowering: aliased variables get reference aliases
+    instead of their own storage, so their declarations must be removed.
+    """
+    return [
+        s for s in body
+        if not (isinstance(s, CppVarDecl) and s.name.lower() in remove_names)
+    ]
+
+
+def find_var_decl_insert_pos(body: List[CppStatement]) -> int:
+    """Find insertion position after the last ``CppVarDecl`` in the initial block.
+
+    Stops at the first non-declaration statement to avoid being pushed
+    past executable statements by later declarations (e.g. DO loop vars).
+    Returns index in ``[0, len(body)]``.
+    """
+    pos = 0
+    for i, s in enumerate(body):
+        if isinstance(s, CppVarDecl):
+            pos = i + 1
+        else:
+            break
+    return pos
+
+
+def dedup_stmt_by_text(
+    stmts: List[CppStatement], match_text: str
+) -> bool:
+    """Check if any statement's rendered text contains ``match_text``.
+
+    Used to prevent duplicate alias declarations when the same
+    buffer name would be emitted multiple times.
+    """
+    return any(match_text in str(s) for s in stmts)
+
+
+# ── Cray pointer text pattern matchers ──────────────────────────
+
+import re as _re
+
+
+def match_loc_assignment(rendered: str):
+    """Match ``name = f2c::loc(ptr)`` in rendered statement text.
+
+    Returns ``(lhs_name, rhs_name)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*f2c::loc\s*\((\w+)\)', rendered)
+    if m:
+        return (m.group(1).lower(), m.group(2).lower())
+    return None
+
+
+def match_malloc_call(rendered: str, ptr_name: str) -> bool:
+    """Check if rendered text starts with a f2c::malloc/f2c::fortran_malloc
+    assignment for the given pointer name.
+    """
+    safe = ptr_name.lower()
+    return any(
+        rendered.startswith(f"{safe} = f2c::{name}")
+        for name in ("fortran_malloc", "fortran_alloc", "malloc")
+    )
+
+
+def match_any_assignment(rendered: str, target_names: set):
+    """Match ``name = <expr>`` where ``name`` is in ``target_names``.
+
+    Returns ``(matched_name, rhs_expr)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*(.*\S)', rendered)
+    if m and m.group(1).lower() in target_names:
+        return (m.group(1).lower(), m.group(2))
+    return None
+
+
+def match_loc_call(rendered: str, equivalent_map: dict):
+    """Match ``name = f2c::loc(ptr)`` with known pointer targets.
+
+    Returns ``(name, ptr_name)`` or ``None``.
+    """
+    m = _re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', rendered)
+    if m:
+        uname = m.group(1).lower()
+        if uname in equivalent_map:
+            return (uname, m.group(2).lower())
+    return None
+
+
+def match_reinterpret_to_data(rendered: str):
+    """Match ``reinterpret_cast<char*>(var.data())`` pattern.
+
+    Returns the variable name or ``None``.
+    """
+    m = _re.search(r'reinterpret_cast<char\*>\s*\(\s*(\w+)\.data\(\)', rendered)
+    if m:
+        return m.group(1).lower()
+    return None
+
+
+def match_equiv_assignment(rendered: str, equiv_name: str):
+    """Match ``equiv_name(args) = <expr>`` pattern.
+
+    Returns ``True`` if the pattern matches.
+    """
+    return bool(_re.match(rf'{_re.escape(equiv_name)}\s*\([^)]*\)\s*=\s*.+', rendered))
+
+
+# ── DATA initialization rewrite ────────────────────────────────
+
+from typing import Dict
+
+
+def dedup_cpp_var_decls(body: List[CppStatement],
+                        _seen: Optional[Set[str]] = None) -> List[CppStatement]:
+    """Remove duplicate ``CppVarDecl`` nodes (same name, keep first).
+
+    Recursively traverses into ``CppFor.body``, ``CppWhile.body``,
+    ``CppIf.then_body``/``else_body``, and ``CppCompound.stmts``
+    so that DO loop variable declarations nested inside loop bodies
+    are removed when an outer declaration already exists (Fortran
+    has no block scoping — all variables are function-scoped).
+    """
+    if _seen is None:
+        _seen = set()
+    result = []
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name.lower() in _seen:
+            continue
+        if isinstance(s, CppVarDecl):
+            _seen.add(s.name.lower())
+        elif isinstance(s, CppFor):
+            s.body = dedup_cpp_var_decls(s.body, _seen)
+        elif isinstance(s, CppWhile):
+            s.body = dedup_cpp_var_decls(s.body, _seen)
+        elif isinstance(s, CppIf):
+            s.then_body = dedup_cpp_var_decls(s.then_body, _seen)
+            s.else_body = dedup_cpp_var_decls(s.else_body, _seen)
+        elif isinstance(s, CppCompound):
+            s.stmts = dedup_cpp_var_decls(s.stmts, set(_seen))
+        result.append(s)
+    return result
+
+
+def apply_data_inits(
+    body: List[CppStatement],
+    local_data_inits: Dict[str, str],
+    is_commontype_fn=None,
+) -> List[CppStatement]:
+    """Apply DATA initializer values to local variable declarations.
+
+    For each ``CppVarDecl`` whose lowercased name matches a DATA init key:
+    - If the variable is a COMMON member (checked by ``is_commontype_fn``):
+      emit a separate assignment **after** the declaration.
+    - Otherwise: set the declaration's ``init_expr`` to the DATA literal
+      and mark it ``is_static=True``.
+
+    Also deduplicates simple ``name = literal;`` statements that are already
+    covered by DATA initialization.
+
+    ``is_commontype_fn`` is a callable ``(cpp_type) -> bool`` that returns
+    True if the type is a COMMON reference type.  Defaults to always False.
+    """
+    if is_commontype_fn is None:
+        is_commontype_fn = lambda _: False
+    if not local_data_inits:
+        return body
+
+    new_body: List[CppStatement] = []
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
+            vn = s.name.lower()
+            dv = local_data_inits[vn]
+            if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
+                new_body.append(s)
+                # For array types with function-call DATA inits (e.g. f2c::hollerith),
+                # don't create a new assignment here — the original _lower_hir_data
+                # assignment will be kept (see elif branch below).  For CppLiteral
+                # inits (e.g. numeric literals), create a new assignment.
+                if '(' in dv.lstrip():
+                    pass  # keep original body assignment
+                else:
+                    new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=s.name),
+                        op=" = ",
+                        right=CppLiteral(value=dv))))
+            else:
+                s.is_static = True
+                s.init_expr = CppLiteral(value=dv)
+                new_body.append(s)
+        elif isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+            text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
+            text = text.strip().rstrip(';')
+            import re as _re2
+            m = _re2.match(r'^(\w+)\s*=\s*([^(\s][^,;]*)$', text)
+            if m and m.group(1).lower() in local_data_inits:
+                dv = local_data_inits[m.group(1).lower()]
+                if m.group(2).strip() == dv:
+                    # For function-call DATA inits (e.g. f2c::hollerith), keep the
+                    # body assignment.  The declaration may have been hoisted to
+                    # file scope, making the init unavailable as a static initializer.
+                    if '(' in dv.lstrip():
+                        pass  # keep body assignment
+                    else:
+                        continue  # skip — already covered by DATA init
+            new_body.append(s)
+        else:
+            new_body.append(s)
+    return new_body
+
+
+def insert_assign_tracking_var(
+    body: List[CppStatement], var_name: str
+) -> List[CppStatement]:
+    """Insert an ASSIGN tracking variable declaration if not already present."""
+    safe = f"_f2c_assign_{var_name}"
+    for s in body:
+        if isinstance(s, CppVarDecl) and s.name == safe:
+            return body  # already present
+    body.insert(0, CppVarDecl(
+        name=safe,
+        type=CppFundamentalType("f2c_integer", 4),
+        init="{0}",
+    ))
+    return body

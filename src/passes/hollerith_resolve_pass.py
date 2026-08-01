@@ -1,0 +1,411 @@
+"""
+HollerithResolvePass — convert HOLLERITH to CHARACTER for CHARACTER targets;
+annotate HOLLERITH with target cpp_type for numeric targets.
+
+In Fortran, a Hollerith constant (``nH...``) can initialize both INTEGER and
+CHARACTER variables:
+
+* For INTEGER/REAL targets: the bytes are packed into numeric storage
+  (handled by ``CharToHollerithPass`` + runtime ``f2c::hollerith<T>``).
+* For CHARACTER targets: the content is just a plain string literal.
+
+This pass scans DATA statement pairs and:
+  - Converts HOLLERITH literals to CHARACTER literals for CHARACTER targets.
+  - Annotates HOLLERITH literals with the target cpp_type for numeric targets,
+    so lowering produces ``f2c::hollerith<f2c_real>(...)`` when appropriate.
+
+Must run after ``CharToHollerithPass`` (which handles the reverse:
+CHARACTER→INTEGER → HOLLERITH) and before ``LowerToCppIRPass``.
+"""
+
+from __future__ import annotations
+import re
+from typing import Any, Set
+
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector
+from src.hir.nodes import (
+    HirUnit, HirDataStmt, HirDataPair, HirLiteral,
+    HirCall, HirFunctionCall, HirCallArg,
+    HirBinaryOp, HirAssignment, HirVariable, HirExpr,
+    HirDeclaration,
+)
+from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
+
+
+# ── Helpers ──────────────────────────────────────────────────────
+
+def _is_character_type(cpp_type: Any) -> bool:
+    """Check if a CppType is a CHARACTER (CppStringType or array thereof).
+
+    Handles both scalar ``CHARACTER*N`` (CppStringType) and
+    ``CHARACTER*N arr(M)`` (CppArrayType wrapping CppStringType).
+    """
+    if isinstance(cpp_type, CppStringType):
+        return True
+    if isinstance(cpp_type, CppArrayType):
+        return _is_character_type(cpp_type.element_type)
+    return False
+
+
+def _is_numeric_fundamental(cpp_type: Any) -> bool:
+    """Check if a CppType is a numeric fundamental type (integer or float)."""
+    if not isinstance(cpp_type, CppFundamentalType):
+        return False
+    name = cpp_type.name or ""
+    return (name in ("f2c_integer",) or name.startswith("f2c_i") or
+            name.startswith("f2c_r") or name == "f2c_double")
+
+
+def _is_hollerith_literal(expr: Any) -> bool:
+    """Check if an expression is a HOLLERITH literal."""
+    return isinstance(expr, HirLiteral) and (expr.lit_type or "").upper() == "HOLLERITH"
+
+
+def _hollerith_to_character(expr: HirLiteral) -> HirLiteral:
+    """Convert a HOLLERITH literal to a CHARACTER literal.
+
+    ``HirLiteral(value="4H****", lit_type="HOLLERITH")`` →
+    ``HirLiteral(value="****", lit_type="CHARACTER")``
+    """
+    h_str = str(expr.value)
+    m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+    if m:
+        count = int(m.group(1))
+        chars = m.group(2)[:count]
+    else:
+        # Fallback: treat entire value as content
+        chars = h_str
+
+    return HirLiteral(
+        value=chars,
+        lit_type="CHARACTER",
+    )
+
+
+def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
+    """Resolve HOLLERITH literals for a DATA pair.
+
+    For CHARACTER targets: convert HOLLERITH→CHARACTER literal.
+    For numeric targets (INTEGER/REAL): annotate HOLLERITH with target cpp_type
+    so lowering uses the correct template parameter.
+
+    Returns True if any conversion/annotation was performed.
+    """
+    target_base = pair.target.split('(')[0].lower() if '(' in pair.target else pair.target.lower()
+    sym = global_symbols.get(target_base)
+    if sym is None:
+        return False
+
+    cpp_type = getattr(sym, 'cpp_type', None)
+    if cpp_type is None:
+        return False
+
+    converted = False
+
+    if _is_character_type(cpp_type):
+        # CHARACTER target: convert HOLLERITH → CHARACTER
+        if pair.value is not None and _is_hollerith_literal(pair.value):
+            pair.value = _hollerith_to_character(pair.value)
+            converted = True
+
+        # Convert array values
+        if pair.array_values:
+            new_vals = []
+            for av in pair.array_values:
+                if _is_hollerith_literal(av):
+                    new_vals.append(_hollerith_to_character(av))
+                    converted = True
+                else:
+                    new_vals.append(av)
+            pair.array_values = new_vals
+
+    elif _is_numeric_fundamental(cpp_type):
+        # Numeric target: annotate HOLLERITH with target cpp_type
+        if pair.value is not None and _is_hollerith_literal(pair.value):
+            pair.value.cpp_type = cpp_type
+            converted = True
+
+        if pair.array_values:
+            for av in pair.array_values:
+                if _is_hollerith_literal(av):
+                    av.cpp_type = cpp_type
+                    converted = True
+
+    return converted
+
+
+def _resolve_call_arg(arg: HirCallArg) -> bool:
+    """Resolve HOLLERITH literals in call arguments.
+
+    When a HOLLERITH literal is passed to a CHARACTER dummy parameter
+    (identified by ``arg_abi == "char_star"``), convert it to a CHARACTER
+    literal so lowering emits a plain string instead of
+    ``f2c::hollerith<T>(...)``.
+    """
+    if arg.arg_abi == "char_star" and _is_hollerith_literal(arg.expr):
+        arg.expr = _hollerith_to_character(arg.expr)
+        return True
+    return False
+
+
+def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
+                                      global_symbols: dict) -> bool:
+    """Check if a HirBinaryOp has a HOLLERITH literal vs CHARACTER variable.
+
+    When a HOLLERITH constant is compared with a CHARACTER variable, the
+    HOLLERITH should be converted to a CHARACTER literal for correct
+    character-string comparison semantics.
+
+    Returns True when one operand is a HirVariable with CHARACTER type and
+    the other is a HirLiteral with HOLLERITH type.
+    """
+    left, right = binop.left, binop.right
+
+    # (char var OP hollerith literal)
+    if isinstance(left, HirVariable) and isinstance(right, HirLiteral):
+        if not _is_hollerith_literal(right):
+            return False
+        raw_name = left.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_character_type(sym.cpp_type):
+            return True
+
+    # (hollerith literal OP char var)
+    if isinstance(right, HirVariable) and isinstance(left, HirLiteral):
+        if not _is_hollerith_literal(left):
+            return False
+        raw_name = right.name.lower()
+        sym = global_symbols.get(raw_name)
+        if sym is not None and _is_character_type(sym.cpp_type):
+            return True
+
+    return False
+
+
+def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
+                                               global_symbols: dict) -> bool:
+    """Check if assignment target is numeric and value is HOLLERITH literal.
+
+    In Fortran, ``REAL_VAR = 4HAAAA`` assigns the bit pattern of the
+    Hollerith constant to the numeric variable.  This annotates the
+    HOLLERITH literal with the target's cpp_type so lowering emits
+    ``f2c::hollerith<f2c_real>("AAAA")`` (memcpy) instead of
+    ``f2c::hollerith<f2c_integer>("AAAA")`` (integral bit-shift, which
+    loses the bit pattern on integer→float conversion).
+    """
+    target = assignment.target
+    value = assignment.value
+
+    if not isinstance(target, HirVariable):
+        return False
+    if not isinstance(value, HirLiteral):
+        return False
+    if not _is_hollerith_literal(value):
+        return False
+
+    raw_name = target.name.lower()
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return False
+    if not _is_numeric_fundamental(sym.cpp_type):
+        return False
+
+    return True
+
+
+def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
+                                            global_symbols: dict) -> bool:
+    """Check if assignment target is CHARACTER and value is HOLLERITH literal.
+
+    In Fortran, ``CHARACTER_VAR = 4HABCD`` assigns the string content
+    directly.  This detects HOLLERITH assigned to CHARACTER and converts
+    the HOLLERITH literal to a CHARACTER literal.
+    """
+    target = assignment.target
+    value = assignment.value
+
+    if not isinstance(target, HirVariable):
+        return False
+    if not isinstance(value, HirLiteral):
+        return False
+    if not _is_hollerith_literal(value):
+        return False
+
+    raw_name = target.name.lower()
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return False
+    if not _is_character_type(sym.cpp_type):
+        return False
+
+    return True
+
+
+def _transform_hollerith_to_character_inplace(literal: HirLiteral) -> None:
+    """Convert a HOLLERITH HirLiteral to CHARACTER in-place."""
+    h_str = str(literal.value)
+    m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
+    if m:
+        count = int(m.group(1))
+        literal.value = m.group(2)[:count]
+    literal.lit_type = "CHARACTER"
+    literal.cpp_type = None
+
+
+def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+    """Recursively walk an expression, converting HOLLERITH literals in
+    binary operations that have a CHARACTER operand.
+
+    Returns the number of conversions performed.
+    """
+    if isinstance(expr, HirBinaryOp):
+        if _is_char_hollerith_binop_candidate(expr, global_symbols):
+            left, right = expr.left, expr.right
+            for side in (left, right):
+                if _is_hollerith_literal(side):
+                    _transform_hollerith_to_character_inplace(side)
+                    return 1
+        result = 0
+        result += _walk_expr(expr.left, global_symbols)
+        result += _walk_expr(expr.right, global_symbols)
+        return result
+    return 0
+
+
+def _walk_call_args(node: Any) -> int:
+    """Walk call/function-call args, resolving HOLLERITH for CHARACTER params."""
+    converted = 0
+    args = getattr(node, 'args', [])
+    for a in args:
+        if isinstance(a, HirCallArg):
+            if _resolve_call_arg(a):
+                converted += 1
+            # Recurse into nested HirFunctionCall args
+            if isinstance(a.expr, HirFunctionCall):
+                converted += _walk_call_args(a.expr)
+    return converted
+
+
+def _walk_body(body: list, global_symbols: dict) -> int:
+    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs, call args,
+    assignments, and binary expressions."""
+    converted = 0
+    for stmt in body:
+        if isinstance(stmt, HirDataStmt):
+            for pair in stmt.pairs:
+                if _resolve_pair(pair, global_symbols):
+                    converted += 1
+        elif isinstance(stmt, HirCall):
+            converted += _walk_call_args(stmt)
+        elif isinstance(stmt, HirFunctionCall):
+            converted += _walk_call_args(stmt)
+        elif isinstance(stmt, HirAssignment):
+            if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
+                _transform_hollerith_to_character_inplace(stmt.value)
+                converted += 1
+            elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
+                target = stmt.target
+                if isinstance(target, HirVariable):
+                    raw_name = target.name.lower()
+                    sym = global_symbols.get(raw_name)
+                    if sym is not None and sym.cpp_type is not None:
+                        stmt.value.cpp_type = sym.cpp_type
+                        converted += 1
+        # Walk expressions embedded in statements (e.g., IF conditions)
+        for attr in ('condition', 'start', 'end', 'step',
+                     'while_condition', 'computed_expr',
+                     'expression', 'low', 'high',
+                     'target_substr_lo', 'target_substr_hi',
+                     'file_expr'):
+            child_expr = getattr(stmt, attr, None)
+            if isinstance(child_expr, HirExpr):
+                converted += _walk_expr(child_expr, global_symbols)
+        # Walk expression lists (I/O lists, etc.)
+        for attr in ('io_list',):
+            expr_list = getattr(stmt, attr, None)
+            if isinstance(expr_list, list):
+                for i, child_expr in enumerate(expr_list):
+                    if isinstance(child_expr, HirExpr):
+                        # Convert standalone HOLLERITH literals to CHARACTER.
+                        # In Fortran, Hollerith constants in I/O statements (WRITE, PRINT)
+                        # are always output as character strings.
+                        if _is_hollerith_literal(child_expr):
+                            _transform_hollerith_to_character_inplace(child_expr)
+                            converted += 1
+                        converted += _walk_expr(child_expr, global_symbols)
+        # Walk nested bodies
+        for attr in ('then_body', 'else_body', 'body'):
+            children = getattr(stmt, attr, None)
+            if isinstance(children, list):
+                converted += _walk_body(children, global_symbols)
+        # Descend into assignment values (may contain HirFunctionCall)
+        if hasattr(stmt, 'value') and stmt.value is not None:
+            val = stmt.value
+            if isinstance(val, HirFunctionCall):
+                converted += _walk_call_args(val)
+    return converted
+
+
+# ── Pass ──────────────────────────────────────────────────────────
+
+class HollerithResolvePass(Pass):
+    """Resolve HOLLERITH literals based on target variable type.
+
+    When a HOLLERITH constant initializes a CHARACTER variable (via DATA
+    statements), this pass converts the HOLLERITH literal to a CHARACTER
+    literal so the downstream lowering emits a plain C++ string literal
+    instead of ``f2c::hollerith<f2c_integer>(...)``.
+    """
+
+    name = "hollerith-resolve"
+    description = (
+        "Convert HOLLERITH literals to CHARACTER literals "
+        "when the target is a CHARACTER variable "
+        "(DATA pairs, declaration initializers, assignments, "
+        "binary expressions, call arguments, I/O lists)"
+    )
+    input_type = dict
+    output_type = dict
+    requires: Set[str] = {"hir_units", "global_symbols"}
+    produces: Set[str] = {"hir_units"}
+    preserves: Set[str] = set()
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        """Walk HIR units and resolve HOLLERITH → CHARACTER for CHAR targets."""
+        dc = DiagnosticCollector()
+        hir_units: list = ctx.hir_units
+        global_symbols = ctx.global_symbols
+
+        if not hir_units:
+            return PassResult.success(input_data, diagnostics=dc)
+
+        total_converted = 0
+
+        for hu in hir_units:
+            total_converted += _walk_body(hu.body, global_symbols)
+            # Walk contained subprograms
+            for contained in getattr(hu, 'contains', []):
+                total_converted += _walk_body(contained.body, global_symbols)
+
+        # ── Walk declaration init_values (declaration initializers) ──
+        # Declaration initializers like ``CHARACTER*4 var2 / 4HPOOL /`` store
+        # the Hollerith literal as sym.init_value on HirSymbol within
+        # HirDeclaration statements.  These are not DATA statements, so they
+        # are not caught by _walk_body above.
+        for hu in hir_units:
+            for stmt in hu.body:
+                if isinstance(stmt, HirDeclaration):
+                    for sym in stmt.variables:
+                        if _is_hollerith_literal(sym.init_value):
+                            ct = getattr(sym, 'cpp_type', None)
+                            if _is_character_type(ct):
+                                sym.init_value = _hollerith_to_character(sym.init_value)
+                                total_converted += 1
+                            elif _is_numeric_fundamental(ct):
+                                sym.init_value.cpp_type = ct
+                                total_converted += 1
+        if total_converted:
+            dc.note("N004", f"Converted {total_converted} HOLLERITH literal(s) to CHARACTER")
+
+        return PassResult.success(input_data, diagnostics=dc)

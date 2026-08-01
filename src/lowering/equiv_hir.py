@@ -1,0 +1,1608 @@
+"""
+HIR EQUIVALENCE code generation: EQUIVALENCE groups → CppIR aliases.
+
+Replaces ``src/lowering/equiv.py`` — eliminates dependency on old dict-AST
+``expr.py``.  Uses ``expr_hir`` for expression lowering where needed.
+"""
+
+from __future__ import annotations
+from typing import Dict, List, Optional, Any
+import re
+
+from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
+                               CppCommonBlock, CppIf, CppCompound, CppFor,
+                               CppGoto, CppSwitch, CppLabel)
+from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppArrayType, CppType, CppNamedType
+from src.cpp_ir.expressions import (
+    CppTemplateInstantiation, CppDeref, CppReinterpretCast,
+    CppPtrAdd, CppVariableRef, CppDataRef, CppAddrOf, CppLiteral,
+    CppFortranArrayRef,
+)
+from src.abi.mangle import safe_ident
+from src.passes.infrastructure import is_void_cpp_type
+from src.type_mapping import fstring_type_name, ARR_VIEW_TEMPLATE
+
+
+def _elem_byte_size(t: Optional[CppType]) -> int:
+    """Get element byte size from a CppType. Falls back to 4 if unknown."""
+    if t is None:
+        return 4
+    if isinstance(t, CppArrayType):
+        et = t.element_type
+        return _elem_byte_size(et)
+    if hasattr(t, 'size') and t.size and t.size > 0:
+        return t.size
+    if hasattr(t, 'length') and t.length and t.length > 0:
+        return t.length
+    return 4
+
+
+def _cpp_type_name(t: CppType) -> str:
+    """Get C++ type name from a CppType."""
+    if t is None:
+        return "f2c_integer"
+    if hasattr(t, 'name') and t.name:
+        return t.name
+    if isinstance(t, CppStringType):
+        return fstring_type_name(t.length)
+    if isinstance(t, CppArrayType) and isinstance(t.element_type, CppStringType):
+        return fstring_type_name(t.element_type.length)
+    if isinstance(t, CppArrayType) and hasattr(t.element_type, 'name'):
+        return t.element_type.name
+    if isinstance(t, CppArrayType):
+        return "auto"
+    return "f2c_integer"
+
+
+def _is_typed_equiv_type(cpp_name: str) -> bool:
+    """Check if type can use a typed equivalence buffer (not char)."""
+    return cpp_name and "::" not in cpp_name and cpp_name != "auto"
+
+
+def _expr_val(node) -> str:
+    """Extract a simple value from an equiv group index expression.
+
+    Replaces the old ``lowering.expr.expr_str`` dependency.
+    Equiv indices are simple (int literals or variable names), not complex expressions.
+    """
+    if node is None:
+        return "1"
+    if isinstance(node, (int, float)):
+        return str(int(node))
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        if node.get("__type__") == "Literal":
+            return str(node.get("value", "1"))
+        if node.get("__type__") == "Identifier":
+            return node.get("name", "1")
+        return str(node.get("value", node.get("name", "1")))
+    if hasattr(node, 'value'):
+        return str(node.value)
+    return str(node)
+
+
+def _dim_to_str(d) -> str:
+    """Convert a dimension spec to string. Handles HirDim and legacy formats."""
+    type_name = type(d).__name__
+    if type_name == 'HirDim':
+        if d.upper is not None:
+            return str(d.upper)
+        if d.lower is not None:
+            return str(d.lower)
+        if d.dim_expr:
+            return d.dim_expr
+        return "0"
+    if isinstance(d, (int, float)):
+        return str(int(d))
+    if isinstance(d, list) and len(d) >= 2:
+        lo, hi = d[0], d[-1]
+        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+            return str(int(hi) - int(lo) + 1)
+        return str(hi)
+    return str(d)
+
+
+def _make_ref_decl(type_name: str, var_name: str, addr_expr) -> CppVarDecl:
+    """Create a C++ reference declaration: ``type& name = *reinterpret_cast<type*>(addr);``"""
+    return CppVarDecl(
+        name=var_name,
+        type=CppFundamentalType(f"{type_name}&", 0),
+        init_expr=CppDeref(inner=CppReinterpretCast(
+            target_type=f"{type_name}*",
+            inner=addr_expr)))
+
+
+def _offset_str(offset_val: str, elem_sizeof: str) -> str:
+    """Generate a byte offset expression, simplified to '0' for zero offset."""
+    try:
+        if int(offset_val) == 0:
+            return "0"
+    except (ValueError, TypeError):
+        pass
+    return f"({offset_val}) * static_cast<int>(sizeof({elem_sizeof}))"
+
+
+def _try_eval_dimensions(dimensions):
+    """Try to compute total element count from dimension HirDim list.
+    Returns (total, is_symbolic) where total is int if all-numeric,
+    or None if any dimension is a symbolic expression.
+    """
+    total = 1
+    is_symbolic = False
+    for d in dimensions:
+        ds = _dim_to_str(d)
+        try:
+            total *= int(ds)
+        except (ValueError, TypeError):
+            is_symbolic = True
+    if is_symbolic:
+        return None, True
+    return total, False
+
+
+def _compute_extent_expr(dimensions):
+    """Build a C++ expression string for product of all dimension extents.
+    Returns expression like '6*(6*2*n3dmax)' for mixed numeric/symbolic dims."""
+    parts = []
+    for d in dimensions:
+        ds = _dim_to_str(d)
+        try:
+            int(ds)
+            parts.append(ds)
+        except (ValueError, TypeError):
+            parts.append(f"({ds})")
+    if len(parts) == 1:
+        return parts[0]
+    return " * ".join(parts)
+
+
+def _linear_offset(indices, dims):
+    """Compute linear (column-major) offset for Fortran 1-based indices.
+    
+    Both indices and dims are lists of int-compatible values.
+    Returns int offset or None if computation fails.
+    """
+    if not indices or not dims:
+        return 0
+    offset = 0
+    stride = 1
+    for i in range(len(dims)):
+        try:
+            d = int(dims[i]) if not isinstance(dims[i], int) else dims[i]
+        except (ValueError, TypeError):
+            return None
+        if i < len(indices):
+            try:
+                idx = int(_expr_val(indices[i]))
+                offset += (idx - 1) * stride
+            except (ValueError, TypeError):
+                return None
+        stride *= d
+    return offset
+
+
+def _byte_in_var(member, mtype, symtab=None, int_width=4):
+    """Byte offset of an EQUIVALENCE member's aligned byte within its own
+    variable storage, accounting for array element indices and CHARACTER
+    substring start.  Returns an int (0 if not statically computable).
+
+    Example: ``s2(2)(3:3)`` → ``(2-1)*3 + (3-1) = 5`` for a 3-byte element.
+    """
+    if not isinstance(member, dict):
+        return 0
+    off = 0
+    elem_sz = _elem_byte_size(mtype) or int_width
+    idx = member.get("indices") or []
+    if idx:
+        lin = None
+        name = member.get("name", "")
+        if symtab and name:
+            sym = symtab.lookup(name.lower())
+            if sym and sym.is_array and sym.dimensions:
+                dims = []
+                ok = True
+                for d in sym.dimensions:
+                    ds = _dim_to_str(d)
+                    try:
+                        dims.append(int(ds))
+                    except (ValueError, TypeError):
+                        ok = False
+                        break
+                if ok:
+                    lin = _linear_offset(idx, dims)
+        if lin is None:
+            try:
+                lin = int(_expr_val(idx[0])) - 1
+            except (ValueError, TypeError):
+                lin = 0
+        off += lin * elem_sz
+    ss = member.get("substr_start")
+    if isinstance(ss, dict):
+        try:
+            off += int(ss.get("value", "1")) - 1
+        except (ValueError, TypeError):
+            pass
+    return off
+
+
+def emit_equiv_aliases(body_stmts: List[CppStatement],
+                       equiv_groups: List[list],
+                       declared: Dict[str, CppType],
+                       symtab=None,
+                       int_width: int = 4,
+                       common_member_dims: dict = None,
+                       diagnostics=None):
+    """Emit EQUIVALENCE reference aliases as CppExprStmts.
+
+    For each equivalence group, the first variable is the "primary"
+    and subsequent variables get reference aliases.  When the same
+    alias name appears in multiple groups (transitive equivalence),
+    only the first alias is emitted.
+
+    Args:
+        body_stmts: Mutable list — alias stmts are inserted in-place.
+        equiv_groups: List of EQUIVALENCE groups, each a list of member dicts.
+        declared: Map of variable name → CppType.
+        symtab: SymbolTable for lookups.
+        int_width: Integer width in bytes.
+        common_member_dims: Dict of COMMON member dimension info.
+        diagnostics: DiagnosticCollector for error reporting.
+    """
+    if common_member_dims is None:
+        common_member_dims = {}
+
+    # Reorder equivalence groups: prefer COMMON-backed members as primary.
+    for gi, group in enumerate(equiv_groups):
+        if len(group) < 2:
+            continue
+        common_primary_idx = -1
+        for mi, member in enumerate(group):
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                msym = symtab.lookup(mname.lower()) if symtab else None
+                if msym and msym.is_common:
+                    common_primary_idx = mi
+                    break
+        if common_primary_idx > 0:
+            equiv_groups[gi] = [group[common_primary_idx]] + [
+                m for i, m in enumerate(group) if i != common_primary_idx
+            ]
+
+    # Group-level sort: COMMON-primary groups come FIRST so their
+    # memory becomes the anchor when a variable bridges groups.
+    equiv_groups.sort(key=lambda g: (
+        1 if not (symtab and (
+            (g[0] if isinstance(g[0], dict) else {}).get("name", "")
+            and getattr(symtab.lookup(
+                (g[0] if isinstance(g[0], dict) else {}).get("name", "").lower()),
+                'is_common', False)))
+        else 0,
+    ))
+
+    # Compute aliased names from potentially reordered groups
+    aliased_names = set()
+    for group in equiv_groups:
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                aliased_names.add(mname.lower())
+
+    # Bridge detection: find members that appear in multiple groups.
+    # When a bridge variable connects a COMMON-backed group with a
+    # local group, the local primary must share COMMON memory.
+    # We mark the local primary as aliased so its CppVarDecl is
+    # removed — the bridge alias will be emitted later.
+    bridge_primaries: set = set()
+    member_to_first_group: Dict[str, int] = {}
+    for gi, group in enumerate(equiv_groups):
+        if len(group) < 2:
+            continue
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if not mname:
+                continue
+            mlow = mname.lower()
+            if mlow not in member_to_first_group:
+                member_to_first_group[mlow] = gi
+            elif mlow in member_to_first_group:
+                pgi = member_to_first_group[mlow]
+                if pgi != gi:
+                    # Skip false bridge: same primary in both groups
+                    _prev_prim = (equiv_groups[pgi][0].get("name", "") if
+                                  isinstance(equiv_groups[pgi][0], dict) else "").lower()
+                    _curr_prim = (group[0].get("name", "") if
+                                  isinstance(group[0], dict) else "").lower()
+                    if _prev_prim and _prev_prim == _curr_prim:
+                        continue
+                    # Member appears in multiple groups — bridge.
+                    # The group processed first has the COMMON anchor.
+                    current_primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+                    current_primary_low = current_primary.lower()
+                    if current_primary_low not in aliased_names:
+                        bridge_primaries.add(current_primary_low)
+                        aliased_names.add(current_primary_low)
+
+    # Topological sort: groups where a member's primary is also an alias
+    # in another group must be emitted after that group.
+    all_primaries = {g[0].get("name", "").lower() if isinstance(g[0], dict) else "" for g in equiv_groups}
+    equiv_groups.sort(key=lambda g: (
+        1 if (g[0].get("name", "").lower() if isinstance(g[0], dict) else "") in aliased_names else 0,
+    ))
+
+    # Recalculate aliased names after sorting
+    aliased_names = set()
+    for group in equiv_groups:
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if mname:
+                aliased_names.add(mname.lower())
+    # Re-add bridge primaries (overwritten by recalculation above)
+    for _p in bridge_primaries:
+        aliased_names.add(_p)
+
+    # Pre-scan: detect equiv groups where an alias array is larger than
+    # the primary, requiring a shared buffer.  The primary must also
+    # point into the buffer so DATA initialization writes to shared memory.
+    _buffer_redirect_primaries: set = set()
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0] if isinstance(group[0], dict) else {}
+        pname = primary.get("name", "")
+        pidx = primary.get("indices", [])
+        plow = pname.lower()
+        if not pname or not pidx:
+            continue
+        psym = symtab.lookup(plow) if symtab else None
+        if not (psym and psym.is_array):
+            continue
+        if getattr(psym, 'is_common', False):
+            continue
+        ptype = declared.get(plow)
+        if isinstance(ptype, CppNamedType) and 'common_ref<' in (ptype.name if hasattr(ptype, 'name') else ''):
+            continue
+        prim_extent = 1
+        if isinstance(ptype, CppArrayType) and ptype.extents:
+            for e in ptype.extents:
+                try:
+                    prim_extent *= int(e)
+                except (ValueError, TypeError):
+                    prim_extent = 0
+                    break
+        if prim_extent == 0:
+            continue
+        prim_elem_size = _elem_byte_size(ptype)
+        prim_byte_extent = prim_extent * prim_elem_size
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            midx = member.get("indices", [])
+            if not mname or not midx:
+                continue
+            mlow = mname.lower()
+            msym = symtab.lookup(mlow) if symtab else None
+            if not (msym and msym.is_array and msym.dimensions):
+                continue
+            alias_total, is_symbolic = _try_eval_dimensions(msym.dimensions)
+            try:
+                _p0_val = int(_expr_val(pidx[0])) if pidx else 1
+                _m0_val = int(_expr_val(midx[0])) if midx else 1
+            except (ValueError, TypeError):
+                continue
+            alias_type = declared.get(mlow)
+            alias_elem_size = _elem_byte_size(alias_type)
+            alias_byte_total = (alias_total * alias_elem_size) if alias_total is not None else 0
+            _byte_off = (_byte_in_var(primary, ptype, symtab, int_width)
+                         - _byte_in_var(member, alias_type, symtab, int_width))
+            _overflow_detected = (alias_total is None
+                                  or (_byte_off + alias_byte_total > prim_byte_extent)
+                                  or _byte_off < 0)
+            if _overflow_detected and (alias_total is None or alias_byte_total > 0):
+                # Skip buffer redirect & alias tracking for bridge primaries —
+                # the bridge alias mechanism redirects them to the backing
+                # primary's storage.
+                if plow not in bridge_primaries:
+                    _buffer_redirect_primaries.add(plow)
+                    aliased_names.add(plow)
+                break
+
+    # Propagate buffer redirect through bridge variables:
+    # When a bridge variable (member of Group A, primary of Group B) needs
+    # a buffer redirect, propagate to Group A's primary so the entire
+    # transitive equivalence chain shares a single unified buffer.
+    _propagated_redirects: set = set()
+    for _br_primary in list(_buffer_redirect_primaries):
+        if _br_primary in _propagated_redirects:
+            continue
+        _propagated_redirects.add(_br_primary)
+        for _group in equiv_groups:
+            if len(_group) < 2:
+                continue
+            _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+            if not _gp or _gp == _br_primary:
+                continue
+            for _member in _group[1:]:
+                _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
+                if _mn == _br_primary and _gp not in _buffer_redirect_primaries:
+                    _buffer_redirect_primaries.add(_gp)
+                    aliased_names.add(_gp)
+                    _propagated_redirects.add(_gp)
+                    break
+
+    # ── Filter buffer redirect: skip primaries that connect to COMMON ──
+    # A bridge primary whose member bridges to a COMMON-backed primary
+    # should NOT get a local buffer — the bridge alias emission redirects
+    # it directly to COMMON storage, which is always adequately sized.
+    if _buffer_redirect_primaries and bridge_primaries:
+        _bridge_var_to_primaries: Dict[str, List[str]] = {}
+        for _gi, _group in enumerate(equiv_groups):
+            if len(_group) < 2:
+                continue
+            _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+            if not _gp:
+                continue
+            for _member in _group[1:]:
+                _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
+                if not _mn:
+                    continue
+                if _mn not in _bridge_var_to_primaries:
+                    _bridge_var_to_primaries[_mn] = []
+                if _gp not in _bridge_var_to_primaries[_mn]:
+                    _bridge_var_to_primaries[_mn].append(_gp)
+        for _bp in list(_buffer_redirect_primaries):
+            if _bp not in bridge_primaries:
+                continue
+            for _group in equiv_groups:
+                _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+                if _gp != _bp:
+                    continue
+                for _member in _group[1:]:
+                    _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
+                    if not _mn or _mn not in _bridge_var_to_primaries:
+                        continue
+                    for _other_prim in _bridge_var_to_primaries[_mn]:
+                        if _other_prim == _bp:
+                            continue
+                        _other_sym = symtab.lookup(_other_prim) if symtab else None
+                        if _other_sym and getattr(_other_sym, 'is_common', False):
+                            _buffer_redirect_primaries.discard(_bp)
+                            break
+                    if _bp not in _buffer_redirect_primaries:
+                        break
+                break
+
+    # Detect EQUIVALENCE groups where CHARACTER variables of different
+    # sizes share storage.
+    char_equiv_groups: set = set()
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+        primary_low = primary.lower()
+        primary_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            if not mname:
+                continue
+            mlow = mname.lower()
+            prim_type = declared.get(primary_low)
+            alias_type = declared.get(mlow)
+            if (isinstance(prim_type, CppStringType) and isinstance(alias_type, CppStringType)
+                    and prim_type.length != alias_type.length):
+                char_equiv_groups.add((primary_low, mlow))
+                # Only remove the primary's declaration when it has no indices.
+                # The char_equiv re-declaration path handles cases without indices
+                # by creating a buffer + re-declaring both primary and alias.
+                # When the primary has indices (e.g. C(1)), the alias is handled
+                # by other code paths that still reference the primary by name.
+                # NOTE: When the alias is actually an array element (e.g. C(1)
+                # where C is CHARACTER(2)*3), the alias_type may be CppStringType
+                # because sym.is_array is False despite having dimensions. In that
+                # case the char_equiv detection matches, and the alias_is_arr path
+                # (line 389+) handles it by creating a shared buffer.
+                if not primary_idx:
+                    aliased_names.add(primary_low)
+    # Remove CppVarDecl for aliased names (they become reference aliases)
+    # IMPORTANT: aliased_names uses original Fortran names (e.g. "switch") but
+    # CppVarDecl names use safe_ident (e.g. "switch_"). Convert to safe_ident
+    # so remove_cpp_var_decls matches correctly for keyword-conflicted names.
+    from src.cpp_ir.transform import remove_cpp_var_decls, find_var_decl_insert_pos, dedup_stmt_by_text
+    body_stmts[:] = remove_cpp_var_decls(body_stmts, {safe_ident(n) for n in aliased_names})
+
+    # Find position after the initial block of CppVarDecls.
+    insert_pos = find_var_decl_insert_pos(body_stmts)
+
+    # Pre-create shared buffers for equivalence chains needing buffer redirect.
+    # The buffer + root primary redirect are inserted into body_stmts BEFORE
+    # any group alias processing so all groups can reference the same buffer.
+    _chain_buffers: Dict[str, tuple] = {}  # primary_low → (buf_name, cpp_name, buf_extent_str, low_offset_str)
+    _redirect_decls: List[CppStatement] = []
+    # Per-variable byte offset inside the shared component buffer.
+    # Populated for every variable in a buffer-redirect equivalence component.
+    _equiv_var_offsets: Dict[str, int] = {}
+    if _buffer_redirect_primaries:
+        # Union-find: group redirect primaries into connected components that
+        # share storage through group memberships.  A variable that is a member
+        # of one group and a primary of another links the two chains.
+        _uf_parent = {_p: _p for _p in _buffer_redirect_primaries}
+        def _uf_find(x):
+            while _uf_parent[x] != x:
+                _uf_parent[x] = _uf_parent[_uf_parent[x]]
+                x = _uf_parent[x]
+            return x
+        def _uf_union(a, b):
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                _uf_parent[rb] = ra
+        for _g in equiv_groups:
+            if len(_g) < 2:
+                continue
+            _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+            if not _gp or _gp not in _uf_parent:
+                continue
+            for _gm in _g[1:]:
+                _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                if _mn and _mn in _uf_parent and _mn != _gp:
+                    _uf_union(_gp, _mn)
+
+        # Precompute a byte layout (variable → buffer offset) per component.
+        # The layout is anchored on the component's root primary at offset 0
+        # and solved via BFS over the group constraints:
+        #   pos[member] = pos[primary] + (byte_in_var(primary) - byte_in_var(member))
+        for _bp in list(_buffer_redirect_primaries):
+            if _bp in _chain_buffers:
+                continue
+            # Component members (all primaries connected to _bp).
+            _comp = sorted(p for p in _buffer_redirect_primaries
+                           if _uf_find(p) == _uf_find(_bp))
+            _root = _comp[0]
+            # The root is the primary that is never a member of another group
+            # in the component — its declaration is restored by the redirect.
+            _comp_members: set = set()
+            for _g in equiv_groups:
+                if len(_g) < 2:
+                    continue
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                if _gp in _comp:
+                    for _gm in _g[1:]:
+                        _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                        if _mn:
+                            _comp_members.add(_mn)
+            _sinks = [p for p in _comp if p not in _comp_members]
+            if _sinks:
+                # Prefer an array primary as root so a buffer redirect view
+                # (which restores its declaration) is always emitted.
+                _arr_sinks = [p for p in _sinks
+                              if (symtab.lookup(p) if symtab else None)
+                              and getattr(symtab.lookup(p), 'is_array', False)]
+                _root = (_arr_sinks or _sinks)[0]
+            else:
+                _arr_comp = [p for p in _comp
+                             if (symtab.lookup(p) if symtab else None)
+                             and getattr(symtab.lookup(p), 'is_array', False)]
+                _root = (_arr_comp or _comp)[0]
+
+            # Variables in this component: primaries + members of their groups.
+            _comp_vars = set(_comp)
+            _comp_groups = []
+            for _g in equiv_groups:
+                if len(_g) < 2:
+                    continue
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                if _gp in _comp_vars:
+                    _comp_groups.append(_g)
+                    for _gm in _g[1:]:
+                        _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                        if _mn:
+                            _comp_vars.add(_mn)
+
+            # Solve positions via BFS from the root primary at 0.
+            from collections import deque as _deque
+            _pos = {_root: 0}
+            _edges: Dict[str, list] = {}
+            for _g in _comp_groups:
+                _gp = _g[0].get("name", "").lower() if isinstance(_g[0], dict) else ""
+                _ptype = declared.get(_gp)
+                for _gm in _g[1:]:
+                    _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                    _mtype = declared.get(_mn)
+                    _delta = (_byte_in_var(_g[0], _ptype, symtab, int_width)
+                              - _byte_in_var(_gm, _mtype, symtab, int_width))
+                    _edges.setdefault(_gp, []).append((_mn, _delta))
+                    _edges.setdefault(_mn, []).append((_gp, -_delta))
+            _queue = _deque([_root])
+            _seen: set = set()
+            while _queue:
+                _v = _queue.popleft()
+                if _v in _seen:
+                    continue
+                _seen.add(_v)
+                for _w, _delta in _edges.get(_v, []):
+                    if _w not in _pos:
+                        _pos[_w] = _pos[_v] + _delta
+                        _queue.append(_w)
+            # Compute the byte span over all variables in the component.
+            _low = 0
+            _high = 0
+            for _v, _p in _pos.items():
+                _sz = _elem_byte_size(declared.get(_v))
+                if isinstance(declared.get(_v), CppArrayType) and declared.get(_v).extents:
+                    _ext = 1
+                    for _e in declared.get(_v).extents:
+                        try:
+                            _ext *= int(_e)
+                        except (ValueError, TypeError):
+                            _ext = 0
+                            break
+                    _sz = _ext * _sz if _ext > 0 else _sz
+                _low = min(_low, _p)
+                _high = max(_high, _p + _sz)
+            _layout_extent = max(_high - _low, 1)
+            # Register the component buffer for every redirect primary and
+            # record each variable's byte offset inside the buffer.
+            _layout_low = _low
+            for _p in _comp:
+                _chain_buffers[_p] = (f"_f2c_equiv_{_root}", None, str(_layout_extent), str(_layout_low))
+
+            # Compute total buffer byte extent: iterate all groups where
+            # any chain-primary is the group's primary.
+            # Track the lowest byte offset and highest byte extent to determine
+            # the full span of all variables in the equivalence chain.
+            _chain_low = 0
+            _chain_high = 0
+            _chain_cpp_name = "f2c_integer"
+            _all_types_same = True
+            _chain_elem_size = None
+            for _cg in equiv_groups:
+                if len(_cg) < 2:
+                    continue
+                _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
+                if not _cgp or _cgp not in _uf_parent or _uf_find(_cgp) != _uf_find(_bp):
+                    continue
+                _cg_prim_ext = 1
+                _cg_ptype = declared.get(_cgp)
+                if isinstance(_cg_ptype, CppArrayType) and _cg_ptype.extents:
+                    for _e in _cg_ptype.extents:
+                        try:
+                            _cg_prim_ext *= int(_e)
+                        except (ValueError, TypeError):
+                            _cg_prim_ext = 0
+                            break
+                _cg_prim_elem_size = _elem_byte_size(_cg_ptype)
+                _cg_prim_byte_extent = _cg_prim_ext * _cg_prim_elem_size
+                if _cg_prim_ext > 0:
+                    _chain_high = max(_chain_high, _cg_prim_byte_extent)
+                if _chain_elem_size is None:
+                    _chain_elem_size = _cg_prim_elem_size
+                elif _chain_elem_size != _cg_prim_elem_size:
+                    _all_types_same = False
+                _cg_prim_idx = _cg[0].get("indices", []) if isinstance(_cg[0], dict) else []
+                _cg_sym = symtab.lookup(_cgp) if symtab else None
+                for _cmem in _cg[1:]:
+                    _cmn = _cmem.get("name", "").lower() if isinstance(_cmem, dict) else ""
+                    _cmi = _cmem.get("indices", []) if isinstance(_cmem, dict) else []
+                    if not _cmi:
+                        continue
+                    _cmsym = symtab.lookup(_cmn) if symtab else None
+                    if not (_cmsym and _cmsym.is_array and _cmsym.dimensions):
+                        continue
+                    _cat, _cat_is_sym = _try_eval_dimensions(_cmsym.dimensions)
+                    try:
+                        _p0 = int(_expr_val(_cg_prim_idx[0])) if _cg_prim_idx else 1
+                        _m0 = int(_expr_val(_cmi[0])) if _cmi else 1
+                    except (ValueError, TypeError):
+                        continue
+                    _cmn_type = declared.get(_cmn)
+                    _cmn_elem_size = _elem_byte_size(_cmn_type)
+                    _byte_off = (_byte_in_var(_cg[0], _cg_ptype, symtab, int_width)
+                                 - _byte_in_var(_cmem, _cmn_type, symtab, int_width))
+                    if _cat is not None:
+                        _byte_total = _cat * _cmn_elem_size
+                        _chain_low = min(_chain_low, _byte_off)
+                        _chain_high = max(_chain_high, _byte_off + _byte_total)
+                    else:
+                        _cat_expr = _compute_extent_expr(_cmsym.dimensions)
+                        _byte_total_str = f"({_cat_expr}) * {_cmn_elem_size}"
+                        # For symbolic extents, use a large sentinel to ensure
+                        # the buffer is adequate — the actual extent expression
+                        # overrides _chain_extent later.
+                        _chain_low = min(_chain_low, _byte_off)
+                        _chain_high = max(_chain_high, _byte_off + _cmn_elem_size)
+                    _chain_cpp_name = _cpp_type_name(
+                        _cmn_type if _cmn_type else declared.get(_cgp, CppFundamentalType("f2c_integer", int_width)))
+                    if _chain_elem_size is None:
+                        _chain_elem_size = _cmn_elem_size
+                    elif _chain_elem_size != _cmn_elem_size:
+                        _all_types_same = False
+            _chain_extent = _chain_high - _chain_low
+            if _chain_extent < 1:
+                _chain_extent = 1
+            # Check if any member has symbolic dimensions — if so, the extent
+            # must be computed from the dimension expression strings.
+            _has_symbolic_member = False
+            for _cg in equiv_groups:
+                if len(_cg) < 2:
+                    continue
+                _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
+                if _cgp not in _buffer_redirect_primaries:
+                    continue
+                for _cmem in _cg[1:]:
+                    _cmn = _cmem.get("name", "").lower() if isinstance(_cmem, dict) else ""
+                    _cmsym = symtab.lookup(_cmn) if symtab else None
+                    if _cmsym and _cmsym.is_array and _cmsym.dimensions:
+                        _, _sym = _try_eval_dimensions(_cmsym.dimensions)
+                        if _sym:
+                            _has_symbolic_member = True
+                            break
+                if _has_symbolic_member:
+                    break
+            # When symbolic dimensions are involved, compute the extent expression
+            # from the dimension strings rather than using a numeric approximation.
+            if _has_symbolic_member:
+                _sym_extents = []
+                for _cg in equiv_groups:
+                    if len(_cg) < 2:
+                        continue
+                    _cgp = _cg[0].get("name", "").lower() if isinstance(_cg[0], dict) else ""
+                    if _cgp not in _buffer_redirect_primaries:
+                        continue
+                    for _cmem in _cg[1:]:
+                        _cmn = _cmem.get("name", "").lower() if isinstance(_cmem, dict) else ""
+                        _cmsym = symtab.lookup(_cmn) if symtab else None
+                        if _cmsym and _cmsym.is_array and _cmsym.dimensions:
+                            _expr = _compute_extent_expr(_cmsym.dimensions)
+                            _cmn_type = declared.get(_cmn)
+                            _cmn_elem_size = _elem_byte_size(_cmn_type)
+                            _sym_extents.append(f"({_expr}) * {_cmn_elem_size}")
+                if _sym_extents:
+                    _chain_extent_str = " > ".join(_sym_extents)
+                    # Override _chain_extent for the _chain_buffers entry
+                    # so the buffer declaration uses the symbolic expression
+                    _chain_extent_str_override = _chain_extent_str
+                else:
+                    _chain_extent_str_override = str(_chain_extent)
+            else:
+                _chain_extent_str_override = str(_chain_extent)
+            # When element types differ in the chain, force a char buffer.
+            # A typed buffer would make the primary redirect use the wrong
+            # element type for the view, causing incorrect element sizing.
+            # Also force char buffer for symbolic extents (typed buffer extent
+            # would need element count, but we have byte expression).
+            _buf_cpp_name = _chain_cpp_name if _all_types_same else None
+            if not _is_typed_equiv_type(_buf_cpp_name):
+                _buf_cpp_name = None
+            if _has_symbolic_member:
+                _buf_cpp_name = None
+            _buf_name = f"_f2c_equiv_{_root}"
+            # Overwrite the provisional BFS buffer registration with the
+            # authoritative extent (which also handles symbolic dimensions).
+            for _p in _comp:
+                _chain_buffers[_p] = (_buf_name, _buf_cpp_name, _chain_extent_str_override, str(_chain_low))
+            if not _has_symbolic_member:
+                for _v, _p in _pos.items():
+                    _equiv_var_offsets[_v] = _p - _chain_low
+            # Build data() expression with offset for negative chain_low
+            if _chain_low < 0:
+                _buf_data_expr = f"{_buf_name}.data() + {-_chain_low}"
+            else:
+                _buf_data_expr = f"{_buf_name}.data()"
+            # Create buffer declaration
+            if not dedup_stmt_by_text(_redirect_decls, _buf_name):
+                if _buf_cpp_name:
+                    _buf_type = CppArrayType(
+                        element_type=CppFundamentalType(_buf_cpp_name, 0),
+                        extents=[_chain_extent_str_override])
+                else:
+                    _buf_type = CppArrayType(
+                        element_type=CppFundamentalType("char", 1),
+                        extents=[f"{_chain_extent_str_override} * sizeof({_buf_cpp_name})"] if _buf_cpp_name else [_chain_extent_str_override])
+                _redirect_decls.append(CppVarDecl(
+                    name=_buf_name, type=_buf_type))
+            # Redirect root primary to the shared buffer
+            _root_sym = symtab.lookup(_root) if symtab else None
+            if _root_sym and _root_sym.is_array and _root_sym.dimensions:
+                _rdims = [_dim_to_str(d) for d in _root_sym.dimensions]
+                _rrank = len(_rdims)
+                if _rdims and _buf_cpp_name:
+                    _redirect_decls.append(CppVarDecl(
+                        name=safe_ident(_root),
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=CppTemplateInstantiation(
+                            template_name=ARR_VIEW_TEMPLATE,
+                            template_args=[_buf_cpp_name, str(_rrank)],
+                            ctor_args=[
+                                CppReinterpretCast(
+                                    target_type=f"{_buf_cpp_name}*",
+                                    inner=CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppVariableRef(name=_buf_data_expr))),
+                                CppTemplateInstantiation(
+                                    template_name="std::array",
+                                    template_args=["int", str(_rrank)],
+                                    ctor_args=[CppLiteral(value=d) for d in _rdims])
+                            ])))
+                elif _rdims:
+                    _prim_elem_name = _cpp_type_name(declared.get(_root))
+                    _redirect_decls.append(CppVarDecl(
+                        name=safe_ident(_root),
+                        type=CppFundamentalType("auto", 0),
+                        init_expr=CppTemplateInstantiation(
+                            template_name=ARR_VIEW_TEMPLATE,
+                            template_args=[_prim_elem_name, str(_rrank)],
+                            ctor_args=[
+                                CppReinterpretCast(
+                                    target_type=f"{_prim_elem_name}*",
+                                    inner=CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppVariableRef(name=_buf_data_expr))),
+                                CppTemplateInstantiation(
+                                    template_name="std::array",
+                                    template_args=["int", str(_rrank)],
+                                    ctor_args=[CppLiteral(value=d) for d in _rdims])
+                            ])))
+    # Insert buffer + root redirect into body_stmts at insert_pos
+    for _rd in _redirect_decls:
+        body_stmts.insert(insert_pos, _rd)
+        insert_pos += 1
+
+    alias_stmts: List[CppStatement] = []
+    emitted_aliases: set = set()
+    alias_member_base: Dict[str, tuple] = {}  # mlow → (base_primary_low, base_pidx, base_midx)
+
+    for group in equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+        primary_idx = group[0].get("indices", []) if isinstance(group[0], dict) else []
+        primary_low = primary.lower()
+        if not primary:
+            continue
+        primary_name = primary_low
+        safe_primary_name = safe_ident(primary_name)
+
+        # Ensure primary variable is declared (may be implicitly typed via EQUIVALENCE)
+        if primary_low not in declared and primary_low not in aliased_names:
+            first = primary_low[0] if primary_low else 'x'
+            _prim_cpp_type = CppFundamentalType("f2c_integer", int_width)
+            _msym = symtab.lookup(primary_low) if symtab else None
+            if _msym and _msym.is_array and _msym.dimensions:
+                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]
+                _prim_type = CppArrayType(element_type=_prim_cpp_type, extents=extents)
+                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type)
+            else:
+                _prim_type = _prim_cpp_type
+                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type, init="{0}")
+            body_stmts.insert(insert_pos, _alias_decl)
+            insert_pos += 1
+            declared[primary_low] = _prim_type
+
+        # Pre-emit bridge alias for bridge primaries before processing
+        # members, so member aliases can safely reference the primary.
+        _pre_emitted_bridge = False
+        if primary_low in bridge_primaries:
+            for _bm in group[1:]:
+                _bmn = _bm.get("name", "") if isinstance(_bm, dict) else ""
+                _bml = _bmn.lower()
+                if _bml in alias_member_base:
+                    _base_prim, _bpi, _bmi = alias_member_base[_bml]
+                    if _base_prim.lower() != primary_low:
+                        try:
+                            _pre_br_mlow = _bml
+                            _bpi_tmp, _bmi_tmp = _bpi, _bmi
+                            _curr_mi_tmp = _bm.get("indices", [])
+                            _pmi_tmp = primary_idx
+                        except (ValueError, TypeError):
+                            continue
+                        # Linearize all index dimensions for correct multi-D offset
+                        _bpsym_lo = symtab.lookup(_base_prim) if symtab else None
+                        _bpsym_dims_lo = [int(_dim_to_str(d)) for d in (_bpsym_lo.dimensions if _bpsym_lo and _bpsym_lo.is_array and _bpsym_lo.dimensions else [])]
+                        _psym_lo = symtab.lookup(primary_low) if symtab else None
+                        _psym_dims_lo = [int(_dim_to_str(d)) for d in (_psym_lo.dimensions if _psym_lo and _psym_lo.is_array and _psym_lo.dimensions else [])]
+                        _msym_lo = symtab.lookup(_bml) if symtab else None
+                        _msym_dims_lo = [int(_dim_to_str(d)) for d in (_msym_lo.dimensions if _msym_lo and _msym_lo.is_array and _msym_lo.dimensions else [])]
+                        _bp_lin = _linear_offset(_bpi_tmp, _bpsym_dims_lo)
+                        _p_lin = _linear_offset(_pmi_tmp, _psym_dims_lo)
+                        _bm_lin = _linear_offset(_bmi_tmp, _msym_dims_lo)
+                        _m_lin = _linear_offset(_curr_mi_tmp, _msym_dims_lo)
+                        if _bp_lin is not None and _p_lin is not None and _bm_lin is not None and _m_lin is not None:
+                            _byte_off = _bp_lin - _p_lin + _m_lin - _bm_lin
+                        else:
+                            _bp0 = int(_expr_val(_bpi_tmp[0])) if _bpi_tmp else 1
+                            _bm0 = int(_expr_val(_bmi_tmp[0])) if _bmi_tmp else 1
+                            _m0 = int(_expr_val(_curr_mi_tmp[0])) if _curr_mi_tmp else 1
+                            _p0 = int(_expr_val(_pmi_tmp[0])) if _pmi_tmp else 1
+                            _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        _ptype = declared.get(primary_low)
+                        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _member_elem_name = _cpp_type_name(declared.get(_pre_br_mlow)) if declared.get(_pre_br_mlow) else _ptype_name
+                        _psym = symtab.lookup(primary_low) if symtab else None
+                        _p_is_arr = _psym and _psym.is_array and _psym.dimensions
+                        _base_type = declared.get(_base_prim)
+                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        if _p_is_arr:
+                            _dims = [_dim_to_str(d) for d in _psym.dimensions]
+                            _rank = len(_dims)
+                            _base_sym = symtab.lookup(_base_prim) if symtab else None
+                            _base_elem_name = _cpp_type_name(_base_sym.cpp_type) if _base_sym and _base_sym.cpp_type else ""
+                            _base_is_typed = (_is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                                              and _base_elem_name == _ptype_name)
+                            if _base_is_typed:
+                                _alias_ptr = CppPtrAdd(
+                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    offset=str(_byte_off))
+                            else:
+                                if _base_sym and _base_sym.is_array:
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                elif _base_is_common_ref:
+                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                else:
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _alias_ptr = CppReinterpretCast(
+                                    target_type=f"{_ptype_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                        offset=_offset_str(str(_byte_off), _member_elem_name)))
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name=ARR_VIEW_TEMPLATE,
+                                    template_args=[_ptype_name, str(_rank)],
+                                    ctor_args=[
+                                        _alias_ptr,
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int", str(_rank)],
+                                            ctor_args=[CppLiteral(value=d) for d in _dims])
+                                    ])))
+                        else:
+                            _base_sym2 = symtab.lookup(_base_prim) if symtab else None
+                            if _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            elif _base_sym2 and _base_sym2.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(_make_ref_decl(
+                                _ptype_name, safe_ident(primary_low),
+                                CppPtrAdd(
+                                    base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                    offset=_offset_str(str(_byte_off), _member_elem_name))))
+                        _pre_emitted_bridge = True
+                        break
+
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            member_idx = member.get("indices", []) if isinstance(member, dict) else []
+            if not mname:
+                continue
+            mlow = mname.lower()
+            safe_mlow = safe_ident(mlow)
+            if mlow in emitted_aliases:
+                # Bridge variable: this member was already aliased by a
+                # previous group.  If the current primary is a bridge
+                # primary (its declaration was removed), create a
+                # transitive alias pointing to the base primary.
+                if primary_low in bridge_primaries and not _pre_emitted_bridge and mlow in alias_member_base:
+                    _base_prim, _bpi, _bmi = alias_member_base[mlow]
+                    if _base_prim.lower() != primary_low:
+                        try:
+                            _bpi_tmp2, _bmi_tmp2 = _bpi, _bmi
+                            _curr_mi_tmp2 = member_idx
+                            _pmi_tmp2 = primary_idx
+                        except (ValueError, TypeError):
+                            continue
+                        # Linearize all index dimensions for correct multi-D offset
+                        _bpsym_lo2 = symtab.lookup(_base_prim) if symtab else None
+                        _bpsym_dims_lo2 = [int(_dim_to_str(d)) for d in (_bpsym_lo2.dimensions if _bpsym_lo2 and _bpsym_lo2.is_array and _bpsym_lo2.dimensions else [])]
+                        _psym_lo2 = symtab.lookup(primary_low) if symtab else None
+                        _psym_dims_lo2 = [int(_dim_to_str(d)) for d in (_psym_lo2.dimensions if _psym_lo2 and _psym_lo2.is_array and _psym_lo2.dimensions else [])]
+                        _msym_lo2 = symtab.lookup(mlow) if symtab else None
+                        _msym_dims_lo2 = [int(_dim_to_str(d)) for d in (_msym_lo2.dimensions if _msym_lo2 and _msym_lo2.is_array and _msym_lo2.dimensions else [])]
+                        _bp_lin2 = _linear_offset(_bpi_tmp2, _bpsym_dims_lo2)
+                        _p_lin2 = _linear_offset(_pmi_tmp2, _psym_dims_lo2)
+                        _bm_lin2 = _linear_offset(_bmi_tmp2, _msym_dims_lo2)
+                        _m_lin2 = _linear_offset(_curr_mi_tmp2, _msym_dims_lo2)
+                        if _bp_lin2 is not None and _p_lin2 is not None and _bm_lin2 is not None and _m_lin2 is not None:
+                            _byte_off = _bp_lin2 - _p_lin2 + _m_lin2 - _bm_lin2
+                        else:
+                            _bp0 = int(_expr_val(_bpi_tmp2[0])) if _bpi_tmp2 else 1
+                            _bm0 = int(_expr_val(_bmi_tmp2[0])) if _bmi_tmp2 else 1
+                            _m0 = int(_expr_val(_curr_mi_tmp2[0])) if _curr_mi_tmp2 else 1
+                            _p0 = int(_expr_val(_pmi_tmp2[0])) if _pmi_tmp2 else 1
+                            _byte_off = (_bp0 - _bm0 + _m0 - _p0)
+                        _ptype = declared.get(primary_low)
+                        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+                        _member_elem_name = _cpp_type_name(declared.get(mlow)) if declared.get(mlow) else _ptype_name
+                        _psym = symtab.lookup(primary_low) if symtab else None
+                        _p_is_arr = _psym and _psym.is_array and _psym.dimensions
+                        _base_type = declared.get(_base_prim)
+                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        if _p_is_arr:
+                            _dims = [_dim_to_str(d) for d in _psym.dimensions]
+                            _rank = len(_dims)
+                            _base_sym = symtab.lookup(_base_prim) if symtab else None
+                            _base_elem_name = _cpp_type_name(_base_sym.cpp_type) if _base_sym and _base_sym.cpp_type else ""
+                            _base_is_typed = (_is_typed_equiv_type(_ptype_name) and _base_sym and _base_sym.is_array
+                                              and _base_elem_name == _ptype_name)
+                            if _base_is_typed:
+                                _alias_ptr = CppPtrAdd(
+                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    offset=str(_byte_off))
+                            else:
+                                if _base_sym and _base_sym.is_array:
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                elif _base_is_common_ref:
+                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                else:
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _alias_ptr = CppReinterpretCast(
+                                    target_type=f"{_ptype_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                        offset=_offset_str(str(_byte_off), _member_elem_name)))
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name=ARR_VIEW_TEMPLATE,
+                                    template_args=[_ptype_name, str(_rank)],
+                                    ctor_args=[
+                                        _alias_ptr,
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int", str(_rank)],
+                                            ctor_args=[CppLiteral(value=d) for d in _dims])
+                                    ])))
+                        else:
+                            _base_sym2 = symtab.lookup(_base_prim) if symtab else None
+                            if _base_is_common_ref:
+                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                            elif _base_sym2 and _base_sym2.is_array:
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            else:
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                            alias_stmts.append(_make_ref_decl(
+                                _ptype_name, safe_ident(primary_low),
+                                CppPtrAdd(
+                                    base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
+                                    offset=_offset_str(str(_byte_off), _member_elem_name))))
+
+
+                continue
+            emitted_aliases.add(mlow)
+            alias_member_base[mlow] = (primary_low, primary_idx, member_idx)
+
+            mtype = declared.get(mlow)
+
+            mtype = declared.get(mlow)
+            if mtype is None:
+                # Check symbol table for Cray pointer variables (always f2c_i8)
+                # or other known types before falling back to default integer.
+                _alias_sym = symtab.lookup(mlow) if symtab else None
+                if _alias_sym and _alias_sym.cpp_type and not is_void_cpp_type(_alias_sym.cpp_type):
+                    mtype = _alias_sym.cpp_type
+                else:
+                    mtype = CppFundamentalType("f2c_integer", int_width)
+
+            cpp_name = _cpp_type_name(mtype)
+
+            alias_sym = symtab.lookup(mlow) if symtab else None
+            alias_is_arr = alias_sym and alias_sym.is_array
+            alias_dims = (alias_sym.dimensions if alias_sym else None)
+
+            prim_sym2 = symtab.lookup(primary_low) if symtab else None
+            prim_is_arr = prim_sym2 and (prim_sym2.is_array or primary_low in common_member_dims)
+            prim_is_common = prim_sym2 and getattr(prim_sym2, 'is_common', False)
+
+            if primary_idx and member_idx and alias_is_arr and alias_dims:
+                alias_dim_strs = []
+                for d in alias_dims:
+                    alias_dim_strs.append(_dim_to_str(d))
+                p0 = _expr_val(primary_idx[0])
+                m0 = _expr_val(member_idx[0])
+                prim_type = declared.get(primary_low)
+                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
+                if prim_is_arr:
+                    addr_prim = f"{primary_name}.data()"
+                elif prim_is_common_ref:
+                    addr_prim = f"{primary_name}._ptr"
+                else:
+                    addr_prim = f"&{primary_name}"
+                alias_total = 1
+                for ds in alias_dim_strs:
+                    try:
+                        alias_total *= int(ds)
+                    except (ValueError, TypeError):
+                        alias_total = 0
+                        break
+                try:
+                    _off_val = int(p0) - int(m0)
+                    _alias_off = _offset_str(str(_off_val), cpp_name)
+                except (ValueError, TypeError):
+                    _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
+                _use_typed = False
+                if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
+                    prim_extent = 1
+                    if prim_sym2 and hasattr(prim_sym2, 'cpp_type'):
+                        pt = prim_sym2.cpp_type
+                        if isinstance(pt, CppArrayType) and pt.extents:
+                            for e in pt.extents:
+                                try:
+                                    prim_extent *= int(e)
+                                except (ValueError, TypeError):
+                                    prim_extent = 0
+                                    break
+                        elif isinstance(pt, CppArrayType):
+                            prim_extent = 0
+                    prim_elem_size = _elem_byte_size(pt) if pt else 4
+                    prim_byte_extent = prim_extent * prim_elem_size
+                    alias_type = declared.get(mlow)
+                    alias_elem_size = _elem_byte_size(alias_type)
+                    alias_byte_total = alias_total * alias_elem_size
+                    _byte_off = (_byte_in_var(group[0], prim_type, symtab, int_width)
+                                 - _byte_in_var(member, alias_type, symtab, int_width))
+                    if (_byte_off + alias_byte_total > prim_byte_extent or _byte_off < 0) and alias_byte_total > 0:
+                        try:
+                            buf_off = int(p0) - int(m0)
+                        except (ValueError, TypeError):
+                            buf_off = 0
+                        if _byte_off >= 0:
+                            buf_needed_byte = max(prim_byte_extent, _byte_off + alias_byte_total)
+                        else:
+                            buf_needed_byte = max(prim_byte_extent - _byte_off, alias_byte_total)
+                            _alias_off = "0"
+                        # Check if a pre-created shared buffer exists for this chain
+                        _shared_buf = _chain_buffers.get(primary_low) or _chain_buffers.get(mlow)
+                        if _shared_buf:
+                            _sb_name, _sb_cpp_name, _sb_extent, _sb_low = _shared_buf
+                            buf_name = _sb_name
+                            _use_typed = _is_typed_equiv_type(_sb_cpp_name) if _sb_cpp_name else False
+                            # Position the member relative to the primary's byte
+                            # offset inside the shared component buffer.
+                            # (Typed buffers keep the legacy element-unit math.)
+                            _ppos = _equiv_var_offsets.get(primary_low)
+                            _mpos = _equiv_var_offsets.get(mlow)
+                            if (not _use_typed) and _ppos is not None and _mpos is not None:
+                                if _ppos:
+                                    addr_prim = f"{buf_name}.data() + {_ppos}"
+                                else:
+                                    addr_prim = f"{buf_name}.data()"
+                                _alias_off = str(_mpos - _ppos)
+                            else:
+                                _sb_low_val = int(_sb_low) if _sb_low.lstrip('-').isdigit() else 0
+                                if _sb_low_val < 0:
+                                    addr_prim = f"{buf_name}.data() + {-_sb_low_val}"
+                                else:
+                                    addr_prim = f"{buf_name}.data()"
+                        else:
+                            buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                            _use_typed = False  # byte-sized char buffer for cross-type equiv
+                            if not dedup_stmt_by_text(alias_stmts, buf_name):
+                                _buf_elem_type = CppFundamentalType("char", 1)
+                                _buf_extent = str(buf_needed_byte)
+                                alias_stmts.insert(0, CppVarDecl(
+                                    name=buf_name,
+                                    type=CppArrayType(
+                                        element_type=_buf_elem_type,
+                                        extents=[_buf_extent])))
+                                # Redirect primary to the same shared buffer
+                                if primary_low in _buffer_redirect_primaries:
+                                    _prim_ptype = declared.get(primary_low)
+                                    _prim_tname = _cpp_type_name(_prim_ptype) if _prim_ptype else "f2c_integer"
+                                    _prim_dims = []
+                                    if prim_sym2 and prim_sym2.dimensions:
+                                        _prim_dims = [_dim_to_str(d) for d in prim_sym2.dimensions]
+                                    elif isinstance(_prim_ptype, CppArrayType) and _prim_ptype.extents:
+                                        _prim_dims = [str(e) for e in _prim_ptype.extents]
+                                    if _prim_dims:
+                                        _prim_rank = len(_prim_dims)
+                                        if _use_typed:
+                                            _p_off = str(-buf_off) if buf_off < 0 else "0"
+                                            _prim_addr = CppPtrAdd(
+                                                base=CppVariableRef(name=f"{buf_name}.data()"),
+                                                offset=_p_off)
+                                        else:
+                                            _p_off = str(int(-_byte_off)) if _byte_off < 0 else "0"
+                                            _prim_addr = CppReinterpretCast(
+                                                target_type=f"{_prim_tname}*",
+                                                inner=CppPtrAdd(
+                                                    base=CppReinterpretCast(
+                                                        target_type="char*",
+                                                        inner=CppVariableRef(name=f"{buf_name}.data()")),
+                                                    offset=_p_off))
+                                        alias_stmts.append(CppVarDecl(
+                                            name=safe_primary_name,
+                                            type=CppFundamentalType("auto", 0),
+                                            init_expr=CppTemplateInstantiation(
+                                                template_name=ARR_VIEW_TEMPLATE,
+                                                template_args=[_prim_tname, str(_prim_rank)],
+                                                ctor_args=[
+                                                    _prim_addr,
+                                                    CppTemplateInstantiation(
+                                                        template_name="std::array",
+                                                        template_args=["int", str(_prim_rank)],
+                                                        ctor_args=[CppLiteral(value=d) for d in _prim_dims])
+                                                ])))
+                            if _byte_off < 0:
+                                addr_prim = f"{buf_name}.data()"
+                            else:
+                                addr_prim = f"{buf_name}.data() + {int(_byte_off)}"
+                if _use_typed:
+                    _alias_off_val = int(p0) - int(m0)
+                    _alias_ptr = CppPtrAdd(
+                        base=CppVariableRef(name=addr_prim),
+                        offset=str(_alias_off_val))
+                else:
+                    _alias_ptr = CppReinterpretCast(
+                        target_type=f"{cpp_name}*",
+                        inner=CppPtrAdd(
+                            base=CppReinterpretCast(
+                                target_type="char*",
+                                inner=CppVariableRef(name=addr_prim)),
+                            offset=_alias_off))
+                alias_stmts.append(CppVarDecl(
+                    name=safe_mlow,
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=CppTemplateInstantiation(
+                        template_name=ARR_VIEW_TEMPLATE,
+                        template_args=[cpp_name, str(len(alias_dim_strs))],
+                        ctor_args=[
+                            _alias_ptr,
+                            CppTemplateInstantiation(
+                                template_name="std::array",
+                                template_args=["int", str(len(alias_dim_strs))],
+                                ctor_args=[CppLiteral(value=a) for a in alias_dim_strs])
+                        ])))
+            elif primary_idx and member_idx and alias_is_arr:
+                p0 = _expr_val(primary_idx[0])
+                m0 = _expr_val(member_idx[0])
+                alias_stmts.append(CppVarDecl(
+                    name=safe_mlow,
+                    type=CppFundamentalType(f"{cpp_name}*", 0),
+                    init_expr=CppReinterpretCast(
+                        target_type=f"{cpp_name}*",
+                        inner=CppAddrOf(inner=CppFortranArrayRef(
+                            name=safe_primary_name,
+                            indices=[CppLiteral(value=f"({p0} - {m0}) + 1")])))))
+            elif primary_idx and member_idx:
+                p0 = _expr_val(primary_idx[0])
+                m0 = _expr_val(member_idx[0])
+                alias_stmts.append(CppVarDecl(
+                    name=safe_mlow,
+                    type=CppFundamentalType(f"{cpp_name}*", 0),
+                    init_expr=CppReinterpretCast(
+                        target_type=f"{cpp_name}*",
+                        inner=CppAddrOf(inner=CppFortranArrayRef(
+                            name=safe_primary_name,
+                            indices=[CppLiteral(value=f"({p0} - {m0}) + 1")])))))
+            elif primary_idx and not member_idx:
+                p0 = _expr_val(primary_idx[0])
+                prim_type = declared.get(primary_low)
+                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
+                if prim_is_arr:
+                    addr_expr = CppDataRef(inner=CppVariableRef(name=safe_primary_name))
+                elif prim_is_common_ref:
+                    addr_expr = CppVariableRef(name=f"{safe_primary_name}._ptr")
+                else:
+                    addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_primary_name))
+                # Use the primary's element type for stride calculation.
+                # When the primary is an array with an index (e.g. s3(2)),
+                # the offset is (index-1) * sizeof(element), NOT sizeof(member).
+                stride_name = cpp_name
+                if prim_sym2 and prim_sym2.cpp_type:
+                    pt = prim_sym2.cpp_type
+                    if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'length'):
+                        stride_name = fstring_type_name(pt.element_type.length)
+                    elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
+                        stride_name = pt.element_type.name
+                try:
+                    _p0_off = _offset_str(str(int(p0) - 1), stride_name)
+                except (ValueError, TypeError):
+                    _p0_off = f"({p0} - 1) * static_cast<int>(sizeof({stride_name}))"
+                if alias_is_arr and alias_dims:
+                    dim_strs = [_dim_to_str(d) for d in alias_dims]
+                    rank = len(dim_strs)
+                    alias_stmts.append(CppVarDecl(
+                        name=safe_mlow, type=CppFundamentalType("auto", 0),
+                        init_expr=CppTemplateInstantiation(
+                            template_name=ARR_VIEW_TEMPLATE,
+                            template_args=[cpp_name, str(rank)],
+                            ctor_args=[
+                                CppReinterpretCast(
+                                    target_type=f"{cpp_name}*",
+                                    inner=CppPtrAdd(
+                                        base=CppReinterpretCast(target_type="char*", inner=addr_expr),
+                                        offset=_p0_off)),
+                                CppTemplateInstantiation(
+                                    template_name="std::array",
+                                    template_args=["int", str(rank)],
+                                    ctor_args=[CppLiteral(value=d) for d in dim_strs])
+                            ])))
+                else:
+                    alias_stmts.append(_make_ref_decl(
+                        cpp_name, safe_mlow,
+                        CppPtrAdd(
+                            base=CppReinterpretCast(target_type="char*", inner=addr_expr),
+                            offset=_p0_off)))
+            else:
+                if alias_is_arr and alias_dims:
+                    dim_strs = [_dim_to_str(d) for d in alias_dims]
+                    dim_args = ", ".join(dim_strs)
+                    rank = len(dim_strs)
+                    if prim_is_arr:
+                        alias_stmts.append(CppVarDecl(
+                            name=safe_mlow, type=CppFundamentalType("auto", 0),
+                            init_expr=CppTemplateInstantiation(
+                                template_name=ARR_VIEW_TEMPLATE,
+                                template_args=[cpp_name, str(rank)],
+                                ctor_args=[
+                                    CppReinterpretCast(
+                                        target_type=f"{cpp_name}*",
+                                        inner=CppReinterpretCast(
+                                            target_type="char*",
+                                            inner=CppDataRef(inner=CppVariableRef(name=safe_primary_name)))),
+                                    CppTemplateInstantiation(
+                                        template_name="std::array",
+                                        template_args=["int", str(rank)],
+                                        ctor_args=[CppLiteral(value=d) for d in dim_strs])
+                                ])))
+                    else:
+                        if primary_low in aliased_names:
+                            # Primary's CppVarDecl was removed due to
+                            # CHARACTER length mismatch (char_equiv_groups).
+                            # The alias is an array view, so we need a shared
+                            # buffer for both the primary and the array alias.
+                            _prim_type = declared.get(primary_low)
+                            _p_len = (_prim_type.length
+                                      if hasattr(_prim_type, 'length') else int_width)
+                            _alias_total = 1
+                            for _ds in dim_strs:
+                                try:
+                                    _alias_total *= int(_ds)
+                                except (ValueError, TypeError):
+                                    _alias_total = 1
+                                    break
+                            _elem_sz = int_width
+                            if isinstance(mtype, CppArrayType):
+                                _et = mtype.element_type
+                                _elem_sz = (_et.length
+                                            if hasattr(_et, 'length') else int_width)
+                            _buf_size = max(_p_len,
+                                            _alias_total * _elem_sz)
+                            _buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                            if not dedup_stmt_by_text(alias_stmts, _buf_name):
+                                alias_stmts.insert(0, CppVarDecl(
+                                    name=_buf_name,
+                                    type=CppArrayType(
+                                        element_type=CppFundamentalType(
+                                            "char", 1),
+                                        extents=[str(_buf_size)])))
+                            _buf_data = f"{_buf_name}.data()"
+                            # Re-declare primary as reference to buffer
+                            _p_type_name = _cpp_type_name(_prim_type)
+                            alias_stmts.append(_make_ref_decl(
+                                _p_type_name, safe_primary_name,
+                                CppVariableRef(name=_buf_data)))
+                            # Create arr_view alias into buffer
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_mlow,
+                                type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name=ARR_VIEW_TEMPLATE,
+                                    template_args=[cpp_name, str(rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{cpp_name}*",
+                                            inner=CppReinterpretCast(
+                                                target_type="char*",
+                                                inner=CppVariableRef(
+                                                    name=_buf_data))),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int",
+                                                           str(rank)],
+                                            ctor_args=[CppLiteral(value=d)
+                                                       for d in dim_strs])
+                                    ])))
+                        else:
+                            alias_stmts.append(CppVarDecl(
+                                name=safe_mlow,
+                                type=CppFundamentalType("auto", 0),
+                                init_expr=CppTemplateInstantiation(
+                                    template_name=ARR_VIEW_TEMPLATE,
+                                    template_args=[cpp_name, str(rank)],
+                                    ctor_args=[
+                                        CppReinterpretCast(
+                                            target_type=f"{cpp_name}*",
+                                            inner=CppReinterpretCast(
+                                                target_type="char*",
+                                                inner=CppAddrOf(
+                                                    inner=CppVariableRef(
+                                                        name=safe_primary_name)))),
+                                        CppTemplateInstantiation(
+                                            template_name="std::array",
+                                            template_args=["int",
+                                                           str(rank)],
+                                            ctor_args=[CppLiteral(value=d)
+                                                       for d in dim_strs])
+                                    ])))
+                elif (primary_low, mlow) in char_equiv_groups:
+                    prim_type = declared.get(primary_low)
+                    alias_type = declared.get(mlow)
+                    all_starts = []
+                    p_ss = None
+                    if isinstance(group[0], dict):
+                        ss = group[0].get("substr_start")
+                        if ss and isinstance(ss, dict):
+                            p_ss = int(ss.get("value", 1))
+                            all_starts.append(p_ss)
+                    for gmember in group[1:]:
+                        if isinstance(gmember, dict):
+                            ss = gmember.get("substr_start")
+                            if ss and isinstance(ss, dict):
+                                all_starts.append(int(ss.get("value", 1)))
+                    if all_starts:
+                        max_ss = max(all_starts)
+                        p_off = max_ss - (p_ss or 1)
+                        m_ss_raw = member.get("substr_start")
+                        m_ss = int(m_ss_raw.get("value", 1)) if isinstance(m_ss_raw, dict) else 1
+                        m_off = max_ss - m_ss
+                        p_len = prim_type.length if hasattr(prim_type, 'length') else 0
+                        m_len = mtype.length if hasattr(mtype, 'length') else 0
+                        buf_size = max(p_off + p_len, m_off + m_len) + 1
+                        buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                        if not dedup_stmt_by_text(alias_stmts, buf_name):
+                            alias_stmts.insert(0, CppVarDecl(
+                                name=buf_name,
+                                type=CppArrayType(
+                                    element_type=CppFundamentalType("char", 1),
+                                    extents=[str(buf_size)])))
+                        p_type_name = _cpp_type_name(prim_type)
+                        buf_data = f"{buf_name}.data()"
+                        if p_off:
+                            alias_stmts.append(_make_ref_decl(
+                                p_type_name, safe_primary_name,
+                                CppPtrAdd(base=CppVariableRef(name=buf_data), offset=str(p_off))))
+                        else:
+                            alias_stmts.append(_make_ref_decl(
+                                p_type_name, safe_primary_name,
+                                CppVariableRef(name=buf_data)))
+                        if m_off:
+                            alias_stmts.append(_make_ref_decl(
+                                cpp_name, safe_mlow,
+                                CppPtrAdd(base=CppVariableRef(name=buf_data), offset=str(m_off))))
+                        else:
+                            alias_stmts.append(_make_ref_decl(
+                                cpp_name, safe_mlow,
+                                CppVariableRef(name=buf_data)))
+                    else:
+                        # CHARACTER variables of different lengths sharing storage.
+                        # For COMMON-backed primaries, alias directly to COMMON
+                        # memory instead of creating an unlinked buffer.
+                        if prim_is_common:
+                            if prim_is_arr:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppDataRef(inner=CppVariableRef(name=safe_primary_name))))
+                            elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppVariableRef(name=f"{safe_primary_name}._ptr"))))
+                            else:
+                                alias_stmts.append(_make_ref_decl(
+                                    cpp_name, safe_mlow,
+                                    CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
+                        else:
+                            max_len = max(prim_type.length if hasattr(prim_type, 'length') else 0,
+                                          mtype.length if hasattr(mtype, 'length') else 0)
+                            buf_name = f"_f2c_equiv_{primary_low}_{mlow}"
+                            if not dedup_stmt_by_text(alias_stmts, buf_name):
+                                alias_stmts.insert(0, CppVarDecl(
+                                    name=buf_name,
+                                    type=CppArrayType(
+                                        element_type=CppFundamentalType("char", 1),
+                                        extents=[str(max_len)])))
+                            buf_data = f"{buf_name}.data()"
+                            alias_stmts.append(_make_ref_decl(
+                                _cpp_type_name(prim_type), safe_primary_name,
+                                CppVariableRef(name=buf_data)))
+                            alias_stmts.append(_make_ref_decl(
+                                cpp_name, safe_mlow,
+                                CppVariableRef(name=buf_data)))
+                else:
+                    prim_type = declared.get(primary_low)
+                    if prim_is_arr:
+                        alias_stmts.append(_make_ref_decl(
+                            cpp_name, safe_mlow,
+                            CppDataRef(inner=CppVariableRef(name=safe_primary_name))))
+                    elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                        alias_stmts.append(_make_ref_decl(
+                            cpp_name, safe_mlow,
+                            CppReinterpretCast(
+                                target_type="char*",
+                                inner=CppVariableRef(name=f"{safe_primary_name}._ptr"))))
+                    else:
+                        alias_stmts.append(_make_ref_decl(
+                            cpp_name, safe_mlow,
+                            CppAddrOf(inner=CppVariableRef(name=safe_primary_name))))
+
+    # ── Post-loop: handle aliased_names primaries whose members were ──
+    # already emitted by other groups (transitive EQUIVALENCE).
+    # Collect names already re-declared in alias_stmts
+    _redeclared_names = set()
+    for _s in alias_stmts:
+        if isinstance(_s, CppVarDecl):
+            _redeclared_names.add(_s.name.lower())
+
+    for _group in equiv_groups:
+        if len(_group) < 2:
+            continue
+        _primary = _group[0].get("name", "") if isinstance(_group[0], dict) else ""
+        _primary_low = _primary.lower()
+        if _primary_low not in aliased_names:
+            continue
+        if _primary_low in _redeclared_names:
+            continue
+        # Primary's declaration was removed but not re-declared.
+        # Find the first member with indices to compute byte offset.
+        _member = _group[1] if len(_group) > 1 else None
+        if not isinstance(_member, dict):
+            continue
+        _mn = _member.get("name", "")
+        _mi = _member.get("indices", [])
+        if not _mn or not _mi:
+            continue
+        _mlow = _mn.lower()
+        # Find the base primary that backs this member's alias.
+        # Scan other groups for one that emitted this member's alias.
+        _base_name = None
+        for _g2 in equiv_groups:
+            if len(_g2) < 2:
+                continue
+            _p2 = _g2[0].get("name", "") if isinstance(_g2[0], dict) else ""
+            _p2_low = _p2.lower()
+            if _p2_low == _primary_low:
+                continue  # Not the same group
+            if _p2_low not in _redeclared_names and _p2_low not in aliased_names:
+                # This primary keeps its declaration — check if its
+                # member is the same as our member
+                for _m2 in _g2[1:]:
+                    _m2n = _m2.get("name", "") if isinstance(_m2, dict) else ""
+                    if _m2n.lower() == _mlow:
+                        _base_name = _p2_low
+                        break
+            elif _p2_low in _redeclared_names:
+                # This primary was re-declared — check if it backs
+                # the same member
+                for _m2 in _g2[1:]:
+                    _m2n = _m2.get("name", "") if isinstance(_m2, dict) else ""
+                    if _m2n.lower() == _mlow:
+                        _base_name = _p2_low
+                        break
+            if _base_name:
+                break
+        if not _base_name:
+            continue
+        # Member's CppType for sizeof calculation
+        _mtype = declared.get(_mlow)
+        _mtype_name = _cpp_type_name(_mtype) if _mtype else "f2c_integer"
+        # Primary's CppType for the reference type
+        _ptype = declared.get(_primary_low)
+        _ptype_name = _cpp_type_name(_ptype) if _ptype else "f2c_integer"
+        _m0 = _expr_val(_mi[0])
+        try:
+            _m0_off = _offset_str(str(int(_m0) - 1), _mtype_name)
+        except (ValueError, TypeError):
+            _m0_off = f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))"
+        alias_stmts.append(_make_ref_decl(
+            _ptype_name, _primary_low,
+            CppPtrAdd(
+                base=CppReinterpretCast(
+                    target_type="char*",
+                    inner=CppAddrOf(inner=CppVariableRef(name=_base_name))),
+                offset=_m0_off)))
+
+    # Insert after declarations
+    for i, s in enumerate(alias_stmts):
+        body_stmts.insert(insert_pos + i, s)

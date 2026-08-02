@@ -119,6 +119,69 @@ class ForwardDeclPass(Pass):
 
         # ── Pre-compute per-file IMPLICIT rules ──
         unit_rules = ctx.unit_implicit_rules or {}
+        rules_by_file_id: Dict[str, Dict[str, str]] = {}
+        for (_fid, _uname), rules in unit_rules.items():
+            rules_by_file_id.setdefault(_fid, {}).update(rules)
+
+        # ── Indexed lookups (replace O(h_units)/O(impl_types) linear scans) ──
+        from src.cpp_ir.cpp_types import CppStringType
+        unit_by_name: Dict[str, object] = {}
+        for hu in h_units:
+            if hu.name and hu.name.lower() not in unit_by_name:
+                unit_by_name[hu.name.lower()] = hu
+        entry_by_name: Set[str] = set()
+        for hu in h_units:
+            for entry in getattr(hu, 'entries', []):
+                if entry.name:
+                    entry_by_name.add(entry.name.lower())
+        impl_type_by_name: Dict[str, object] = {}
+        for (_fid, _uname), types in impl_types.items():
+            for nm, ct in types.items():
+                if nm not in impl_type_by_name:
+                    impl_type_by_name[nm] = ct
+        param_count_by_name: Dict[str, int] = {}
+        for hu in h_units:
+            if hu.name:
+                n = hu.name.lower()
+                if n not in param_count_by_name:
+                    real_params = [hp for hp in hu.params
+                                   if hp.name and not hp.is_alternate_return]
+                    hidden = sum(1 for hp in hu.params if hp.name and hp.is_assumed_char)
+                    extra = 0
+                    if (hu.kind == HirUnitKind.FUNCTION
+                            and isinstance(hu.return_type, CppStringType)
+                            and hu.return_type.length == -1):
+                        extra = 2
+                    if n in array_result_funcs:
+                        extra += 1
+                    param_count_by_name[n] = len(real_params) + hidden + extra
+        for hu in h_units:
+            for entry in getattr(hu, 'entries', []):
+                if entry.name:
+                    n = entry.name.lower()
+                    if n not in param_count_by_name:
+                        real_params = [hp for hp in entry.params
+                                       if hp.name and not hp.is_alternate_return]
+                        hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
+                        param_count_by_name[n] = len(real_params) + hidden
+
+        # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
+        external_names = [name for name, sym in gs.items()
+                          if getattr(sym, 'is_external', False)]
+
+        # ── Memoized ret-type resolver ──
+        # `file_rules` only affects the final IMPLICIT fallback via the name's
+        # first letter, so the memo key is (name, first-letter rule).
+        ret_memo: Dict[tuple, str] = {}
+
+        def _resolve_ret(name, sym, file_rules):
+            first_rule = file_rules.get(name[0].lower()) if name and file_rules else None
+            key = (name, first_rule)
+            if key not in ret_memo:
+                ret_memo[key] = self._resolve_ret_type(
+                    name, sym, impl_type_by_name, unit_by_name, entry_by_name,
+                    file_rules, alt_return_targets, array_result_funcs)
+            return ret_memo[key]
 
         # ── Build decls per source file ──
         result: Dict[str, List[str]] = {}
@@ -127,18 +190,13 @@ class ForwardDeclPass(Pass):
         for source_path in sources:
             curr_norm = os.path.normpath(source_path)
             file_id = file_id_map.get(source_path, "")
-            # Collect IMPLICIT rules for all units in this source file
-            file_rules: Dict[str, str] = {}
-            for (_fid, _uname), rules in unit_rules.items():
-                if _fid == file_id:
-                    file_rules.update(rules)
+            file_rules: Dict[str, str] = rules_by_file_id.get(file_id, {})
             decls: List[str] = []
             seen: Set[str] = set()
 
             # (A) EXTERNAL-declared functions
-            for name, sym in gs.items():
-                if not getattr(sym, 'is_external', False):
-                    continue
+            for name in external_names:
+                sym = gs[name]
                 if name in all_param_names:
                     continue
                 if name.upper() in INTRINSIC_NAMES:
@@ -146,7 +204,7 @@ class ForwardDeclPass(Pass):
                 # Skip if locally defined (the function body provides the correct impl)
                 if name in h_unit_names:
                     continue
-                ret = self._resolve_ret_type(name, sym, gs, impl_types, h_units, file_rules, alt_return_targets, array_result_funcs)
+                ret = _resolve_ret(name, sym, file_rules)
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
@@ -154,7 +212,9 @@ class ForwardDeclPass(Pass):
                     seen.add(sig)
 
             # (B) Cross-file call targets
-            for cname in call_targets:
+            # Iterate in sorted order so the substring-dedup below (which
+            # depends on emission order) is deterministic across runs.
+            for cname in sorted(call_targets):
                 def_source = hs_sources.get(cname)
                 if def_source and os.path.normpath(def_source) == curr_norm:
                     continue  # defined locally
@@ -171,8 +231,8 @@ class ForwardDeclPass(Pass):
                         continue
                     if cname in struct_names:
                         continue
-                ret = self._resolve_ret_type(cname, gs.get(cname), gs, impl_types, h_units, file_rules, alt_return_targets, array_result_funcs)
-                n_args = self._get_param_count(cname, h_units, call_arg_counts, array_result_funcs)
+                ret = _resolve_ret(cname, gs.get(cname), file_rules)
+                n_args = param_count_by_name.get(cname, call_arg_counts.get(cname, 1))
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
                 seen.add(sig)
@@ -183,11 +243,16 @@ class ForwardDeclPass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _resolve_ret_type(name: str, sym, gs: dict, impl_types: dict,
-                          h_units: list, file_rules: dict = None,
+    def _resolve_ret_type(name: str, sym, impl_type_by_name: dict,
+                          unit_by_name: dict, entry_by_name: set,
+                          file_rules: dict = None,
                           alt_return_targets: Set[str] = None,
                           array_result_funcs: Set[str] = None) -> str:
-        """Determine the C++ return type for a function name."""
+        """Determine the C++ return type for a function name.
+
+        All lookups are O(1) dict/set probes against prebuilt indexes
+        (no linear scans of the full HIR / implicit-types maps).
+        """
         from src.cpp_ir.cpp_types import CppStringType
 
         # 0) Array-valued function → hidden-parameter ABI → void
@@ -202,30 +267,25 @@ class ForwardDeclPass(Pass):
             if hasattr(sym.cpp_type, 'name'):
                 return sym.cpp_type.name
 
-        # 2) Check if it's a SUBROUTINE (with or without alternate returns)
-        for hu in h_units:
-            if hu.kind == HirUnitKind.SUBROUTINE and hu.name and hu.name.lower() == name:
-                if any(hp.is_alternate_return for hp in hu.params):
-                    return "f2c_integer"
-                return "void"  # Regular subroutine → void
+        # 2) SUBROUTINE (with or without alternate returns)
+        hu = unit_by_name.get(name)
+        if hu is not None and hu.kind == HirUnitKind.SUBROUTINE:
+            if any(hp.is_alternate_return for hp in hu.params):
+                return "f2c_integer"
+            return "void"  # Regular subroutine → void
 
-        # 3) Check if it's a SUBROUTINE ENTRY → void
-        for hu in h_units:
-            if hu.kind == HirUnitKind.SUBROUTINE:
-                for entry in getattr(hu, 'entries', []):
-                    if entry.name.lower() == name:
-                        return "void"
+        # 3) SUBROUTINE ENTRY → void
+        if name in entry_by_name:
+            return "void"
 
         # 3b) Cross-file call target with alternate returns (detected from call sites)
         if alt_return_targets and name in alt_return_targets:
             return "f2c_integer"
 
         # 4) From implicit_types
-        for (_fid, _uname), types in impl_types.items():
-            if name in types:
-                ct = types[name]
-                if hasattr(ct, 'name') and ct.name:
-                    return ct.name
+        ct = impl_type_by_name.get(name)
+        if ct is not None and hasattr(ct, 'name') and ct.name:
+            return ct.name
 
         # 5) From calling unit's IMPLICIT rules (stored by ImplicitResolverPass)
         if file_rules and name:
@@ -242,41 +302,6 @@ class ForwardDeclPass(Pass):
 
         # 6) Implicit typing: I-N → integer, others → real
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
-
-    @staticmethod
-    def _get_param_count(name: str, h_units: list, call_arg_counts: dict,
-                         array_result_funcs: Set[str] = None) -> int:
-        """Get param count for a function/subroutine from its definition.
-
-        Uses the HirUnit definition when available, otherwise falls back
-        to call-site counts.  Includes hidden CHARACTER*(*) length params
-        and return buffer+length for CHARACTER*(*) functions.
-        """
-        from src.cpp_ir.cpp_types import CppStringType
-        if array_result_funcs is None:
-            array_result_funcs = set()
-        name = name.lower()
-        for hu in h_units:
-            if hu.name and hu.name.lower() == name:
-                real_params = [hp for hp in hu.params
-                               if hp.name and not hp.is_alternate_return]
-                hidden = sum(1 for hp in hu.params if hp.name and hp.is_assumed_char)
-                extra = 0
-                if (hu.kind == HirUnitKind.FUNCTION
-                        and isinstance(hu.return_type, CppStringType)
-                        and hu.return_type.length == -1):
-                    extra = 2  # hidden return buffer + length
-                if name in array_result_funcs:
-                    extra += 1  # hidden result pointer
-                return len(real_params) + hidden + extra
-        for hu in h_units:
-            for entry in getattr(hu, 'entries', []):
-                if entry.name.lower() == name:
-                    real_params = [hp for hp in entry.params
-                                   if hp.name and not hp.is_alternate_return]
-                    hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
-                    return len(real_params) + hidden
-        return call_arg_counts.get(name, 1)
 
     @staticmethod
     def _collect_alt_return_targets(hu, result: Set[str]):

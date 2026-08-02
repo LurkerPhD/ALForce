@@ -805,6 +805,8 @@ def _save_origin(results_dir: Path, origin_dir: Path) -> int:
         return 0
     n = 0
     for out in results_dir.rglob('*.out'):
+        if out.name == 'golden.out':
+            continue  # benchmark helper symlink — not a test output
         rel = out.relative_to(results_dir)
         dst = origin_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -828,6 +830,7 @@ def _ensure_origin(cfg: dict, origin_dir: Path, mode: str = 'debug',
         print(f"{_ts()} origin {origin_dir} already exists — using directly")
         return True
 
+    origin_dir = Path(origin_dir).resolve()
     print(f"{_ts()} origin missing — generating from original build ...")
     builder = _import_build_script(cfg)
     fflags, _cxxflags = builder._get_flags(mode)

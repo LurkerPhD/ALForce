@@ -36,33 +36,75 @@ def _apply_linux_patches() -> None:
 
     NASTRAN-95 ships hard-coded for a Windows machine type (MACH=19), which
     uses backslash path separators and cannot open its rigid-format / NASINFO
-    files on Linux.  The two patches below fix that:
+    files on Linux.  The patches below fix that:
 
-      1. mds/btstrp.f  — ``MACH = 19`` (X86_64/Windows_NT) -> ``MACH = 7``
-         (SUN/SOLARIS).  Both machine entries share identical constants
-         (SYSBUF/NBPC/NBPW/IPREC ...), but MACH 7 uses '/' separators.
+      1. mds/btstrp.f  — replace the hard-coded path-separator logic with a
+         runtime host-OS detection.  MACH stays 19 (X86_64 hardware), but the
+         OS banner and the path separator are derived from the PATH
+         environment variable ('/' => LINUX, '\\' => Windows) at run time.
       2. bin/nastran.nml — ``rfdircty = 'dmap\\rf'`` -> ``'dmap/rf'``.
 
     Idempotent: already-patched files are detected and left untouched.
     """
     patches = [
         (NASTRAN_DIR / "source" / "mds" / "btstrp.f",
-         "MACH = 19", "MACH = 7"),
+         [
+             ("      character*1 pthsep\n      common /pthblk/ pthsep\nC\n",
+              "      character*1 pthsep\n      common /pthblk/ pthsep\nC\n"
+              "      character*512 envv\n      integer lenvv, ii\nC\n"),
+             ("  100 MACH = 19\n"
+              "      MCHNAM = COMPUT(MACH)\n"
+              "      MACHOS = COMPOS(MACH)\n"
+              "      SYSBUF = MCONST(MACH)\n"
+              "      IBMCDC = 1\n"
+              "      IF (MACH.EQ.2 .OR. MACH.EQ.4) IBMCDC = 0\n"
+              "C\n"
+              "      if (mach.EQ.19) then\n"
+              "         pthsep = char(92)      ! \\\n"
+              "      else\n"
+              "         pthsep = char(47)      ! /\n"
+              "      end if\n",
+              "  100 MACH = 19\n"
+              "      MCHNAM = COMPUT(MACH)\n"
+              "      MACHOS = COMPOS(MACH)\n"
+              "      SYSBUF = MCONST(MACH)\n"
+              "      IBMCDC = 1\n"
+              "      IF (MACH.EQ.2 .OR. MACH.EQ.4) IBMCDC = 0\n"
+              "C\n"
+              "C     Detect the host OS at runtime instead of hard-coding a\n"
+              "C     machine type: PATH uses '/' on Unix and '\\' on Windows.\n"
+              "C     Set the path separator and OS banner to match the real\n"
+              "C     system.\n"
+              "      MACHOS = 'Windows_NT  '\n"
+              "      pthsep = char(92)      ! \\\n"
+              "      CALL GET_ENVIRONMENT_VARIABLE('PATH', ENVV, LENVV)\n"
+              "      DO II = 1, LENVV\n"
+              "        IF (ENVV(II:II) .EQ. '/') THEN\n"
+              "          MACHOS = 'LINUX       '\n"
+              "          pthsep = char(47)      ! /\n"
+              "        END IF\n"
+              "      END DO\n"),
+         ]),
         (NASTRAN_DIR / "bin" / "nastran.nml",
-         "rfdircty = 'dmap\\rf'", "rfdircty = 'dmap/rf'"),
+         [("rfdircty = 'dmap\\rf'", "rfdircty = 'dmap/rf'")]),
     ]
-    for path, old, new in patches:
+    for path, replacements in patches:
         if not path.exists():
             print(f"  ⚠ 补丁目标不存在: {path}")
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        if old in text:
-            path.write_text(text.replace(old, new), encoding="utf-8")
+        changed = False
+        for old, new in replacements:
+            if old in text:
+                text = text.replace(old, new)
+                changed = True
+            elif new not in text:
+                print(f"  ⚠ 未找到待替换文本: {path.name}")
+        if changed:
+            path.write_text(text, encoding="utf-8")
             print(f"  🔧 已打补丁: {path.name}")
-        elif new in text:
-            print(f"  ℹ 已打过补丁: {path.name}")
         else:
-            print(f"  ⚠ 未找到待替换文本: {path.name}")
+            print(f"  ℹ 已打过补丁: {path.name}")
 
 
 def setup() -> bool:

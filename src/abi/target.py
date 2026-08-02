@@ -64,7 +64,11 @@ class AbiTarget:
         return n + self.name_suffix
 
     def safe_ident(self, name: str) -> str:
-        """Escape a C++ identifier if it collides with a reserved keyword."""
+        """Escape a C++ identifier if it collides with a reserved keyword.
+
+        Memoized: called tens of millions of times during lowering with a
+        small identifier vocabulary, so cache hits dominate.
+        """
         if name in self.keywords:
             return name + "_"
         return name

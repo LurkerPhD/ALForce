@@ -6,14 +6,21 @@ and name mangling.  Kept for backward compatibility — new code should
 use ``AbiTarget`` directly (architecture audit M-5).
 """
 
+from functools import lru_cache
+
 from src.abi.target import DEFAULT_TARGET, CXX_KEYWORDS as _TK
 
 # Re-export for backward compatibility
 CXX_KEYWORDS = _TK
 
 
+@lru_cache(maxsize=65536)
 def safe_ident(name: str) -> str:
-    """Escape a Fortran identifier if it conflicts with a C++ keyword."""
+    """Escape a Fortran identifier if it conflicts with a C++ keyword.
+
+    Memoized: lowering calls this tens of millions of times per conversion
+    with a small identifier vocabulary, so cache hits dominate.
+    """
     return DEFAULT_TARGET.safe_ident(name)
 
 

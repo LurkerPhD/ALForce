@@ -1,6 +1,6 @@
 {
-  "tests": {
-    "prompt": [
+  "prompt": {
+    "tdd": [
       "处理问题(注意目标是新的codegen路径，老的generator.py是fallback,不允许对它做修改): {first_todo}，流程为（严格按照该顺序执行）：",
       "1. 只允许修改 src/，修复 src/ 使其 PASS，修复时先扫描runtime中是否已实现对应的功能，找到转为cpp后语法结构和原fortran最为接近的方法",
       "2. 修改必需先理解当前架构的设计意图，必须符合标准转译器的最佳实践，不允许ad hoc，职责分明，lower只做纯翻译，所有语义分析要放在前序的pass。做任何改动前先看看有没有对应的pass,思考代码到底应该放在哪里更符合最佳实践。如果有必要，就新增节点，禁止在语义分析时做字符串拼接",
@@ -10,11 +10,7 @@
       "6. 尽可能将活交给runtime来封装,生成的代码可读性越高越好",
       "7. 完成后调用code_review skill做审计"
     ],
-    "args": [
-    ]
-  },
-  "extract-gap": {
-    "prompt": [
+    "error_to_gap": [
       "仅从当前失败的循环 stem: {stem} 中提取最小复现案例，可以调查原因来帮助最小复现案例的生成，但绝对不允许直接修复deepf2c。",
       "",
       "## 上下文",
@@ -61,5 +57,23 @@
       "- 只允许在 tests/ 下新增文件",
       "- 不要泛化或做超出范围的改动"
     ]
-  }
+  },
+  "agent": [
+    {
+      "name": "opencode",
+      "args": ["opencode", "run", "{prompt}", "--model", "deepseek/deepseek-v4-flash", "--auto", "{continue}"]
+    },
+    {
+      "name": "copilot",
+      "args": ["copilot", "-p", "{prompt}", "--model", "auto", "--allow-all-tools", "{continue}"]
+    },
+    {
+      "name": "claude",
+      "args": ["claude", "-p", "{prompt}", "--model", "xxx", "--dangerously-skip-permissions", "{continue}"]
+    },
+    {
+      "name": "codex",
+      "args": ["codex", "exec", "{prompt}", "--model", "xxx", "--sandbox", "workspace-write", "{continue}"]
+    }
+  ]
 }

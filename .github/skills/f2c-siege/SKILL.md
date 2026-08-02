@@ -63,8 +63,8 @@ pypy3 scripts/edd_loop.py -c f2c_nastran95.json -a edd --resume --fix -k
 | `-r`, `--resume` | Resume from saved `f2c_state.json` |
 | `--retry` | Resume + reset non-PASS stems to TODO |
 | `-i`, `--incremental` | Preserve `.o` files for unchanged stems |
-| `--fix` | Auto-fix failures via agent (`copilot` or `codex`) |
-| `--agent` | Agent backend: `codex` or `copilot` (default: `codex`) |
+| `--fix` | Auto-fix failures via agent (profile from `config.json["agent"]`) |
+| `--agent` | Agent profile name from `config.json["agent"]` (default: first) |
 | `-k`, `--keep-going` | Continue after build/benchmark failures |
 | `-j`, `--jobs N` | Parallel build jobs |
 | `-m`, `--mode` | Build mode: `debug` or `release` |

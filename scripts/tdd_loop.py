@@ -9,15 +9,14 @@ DeepF2C 迭代修复循环
   4. 回到步骤 1
 
 用法:
-  python3 tdd_loop.py
-  python3 tdd_loop.py --agent codex    # 指定 agent 后端
+  python3 tdd_loop.py    # agent 后端由 config.json 的 agent 键配置
 """
 
 import subprocess, sys, time, argparse, os, shutil, json, re
 from typing import Optional
 from datetime import datetime
 from pathlib import Path
-from agent_runner import run_agent
+from agent_runner import load_agent_config, run_agent
 
 # ── Tee: duplicate stdout/stderr to a log file ────────────────
 class _Tee:
@@ -46,10 +45,9 @@ _here = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = _here
 
 
-def gen_prompt(first_todo, prompt_lines, args_str) -> str:
+def gen_prompt(first_todo, prompt_lines) -> str:
     base = "\n".join(prompt_lines).format(
-        first_todo=first_todo,
-        args=args_str)
+        first_todo=first_todo)
     # If the entry contains config info in brackets, extract it for the prompt
     # e.g. "gap_xxx [DIFF: i4_ifort] [PASS: i4_gfortran] (测试案例 DIFF 失败)"
     cfgs = re.findall(r'\[([^\]]+)\]', first_todo)
@@ -115,9 +113,8 @@ def find_first_todo(todo_path: str = "todo.md") -> Optional[list]:
 
 def main():
     ap = argparse.ArgumentParser(description="DeepF2C 迭代修复循环")
-    ap.add_argument("--agent", default="opencode",
-                    choices=("copilot", "codex", "claude", "opencode"),
-                    help='后端 agent: copilot、codex、claude 或 opencode (默认: opencode)')
+    ap.add_argument("--agent", default=None,
+                    help="agent profile 名称（默认: config.json 第一个 profile）")
     args = ap.parse_args()
     me = subprocess.run(
         ['git', 'config', 'user.name'], capture_output=True, text=True,
@@ -125,8 +122,8 @@ def main():
 
     # Load config once
     cfg = json.loads((Path("config.json")).read_text())
-    prompt_lines = cfg["tests"]["prompt"]
-    args_str = " ".join(cfg["tests"]["args"])
+    prompt_lines = cfg["prompt"]["tdd"]
+    agent_name = load_agent_config(args.agent)["name"]
 
     all_pass = False
     iteration = 1
@@ -151,8 +148,8 @@ def main():
             cwd=PROJECT_ROOT).stdout.strip()
 
         # 调用 agent（实时输出到终端）
-        prompt = gen_prompt(test_name, prompt_lines, args_str)
-        print(f"[{ts()}] 调用 agent: {args.agent}")
+        prompt = gen_prompt(test_name, prompt_lines)
+        print(f"[{ts()}] 调用 agent: {agent_name}")
         run_agent(prompt, agent=args.agent, continue_session = False)
 
         # Revert if agent committed (warn first so user can abort)
@@ -245,7 +242,7 @@ def main():
         elif cleaned.startswith("[ ]"):
             cleaned = cleaned[3:]
         test_stem = cleaned.split()[0].split("(")[0].strip()
-        run_args = [PYTHON_RUNNER, "scripts/run.py"] + cfg["tests"]["args"]
+        run_args = [PYTHON_RUNNER, "scripts/run.py"]
         rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:
@@ -262,7 +259,7 @@ def main():
             if src_changed:
                 commit_msg = f"fix: {test_stem}"
                 subprocess.run(['git', 'add', 'src/'], cwd=PROJECT_ROOT, check=False)
-                git_cmd = ['git', '-c', f'user.name={me}/{args.agent}',
+                git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
                            'commit', '-m', commit_msg]
                 cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                 if cr.returncode == 0:

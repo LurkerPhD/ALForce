@@ -27,7 +27,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Build pure Fortran NASTRAN | `./scripts/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts/edd_loop.py -c <config>.json -a edd --resume` |
 | Benchmark NASTRAN | `python3 benchmark.py -x <nastran_exe>` |
-| Auto-TDD loop | `python3 tdd_loop.py --agent codex` |
+| Auto-TDD loop | `python3 tdd_loop.py` (agent backend from `config.json["agent"]`) |
 
 ### Compiler & Build Flags
 

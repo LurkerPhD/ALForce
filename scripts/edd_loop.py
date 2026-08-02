@@ -156,7 +156,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / 'scripts'))
-from agent_runner import run_agent
+from agent_runner import load_agent_config, run_agent
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 
@@ -653,9 +653,9 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     print(f"    [{_C['green']}VERIFY OK{_C['reset']}] {fail_msg}")
     return True
 
-def _run_agent_wrapper(prompt: str, agent: str, label: str,
+def _run_agent_wrapper(prompt: str, label: str, agent: str = None,
                        env: dict = None, continue_session: bool = True) -> int:
-    """Run agent with prompt; print label. Return agent's exit code."""
+    """Run agent (profile name/args from config.json) with prompt."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
     return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT,
                      continue_session=continue_session, env=env)
@@ -877,7 +877,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                  resume: bool = False, retry: bool = False,
                  reset: bool = False,
                  keep_going: bool = False, fix: bool = False,
-                 agent: str = "codex",
+                 agent: str = None,
                  incremental: bool = False,
                  advance: int = None,
                  strategy: str = 'rotate') -> None:
@@ -895,6 +895,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     me = subprocess.run(
         ['git', 'config', 'user.name'], capture_output=True, text=True,
         cwd=PROJECT_ROOT).stdout.strip()
+    agent_name = load_agent_config(agent)["name"]
 
     # ── 自动 setup（如果 benchmarks/ 目录不存在）──
     _run_setup_if_needed(cfg)
@@ -1260,12 +1261,13 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
                             f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
                             f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
-                    prompt += '\n'.join(prompt_json['extract-gap']['prompt']).format(
+                    prompt += '\n'.join(prompt_json['prompt']['error_to_gap']).format(
                         stem=next_stem, subdir=subdir, fail_summary=fail_summary,
                         src_file=src_file, build_log=build_log)
                     print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
-                    rc = _run_agent_wrapper(prompt, agent,
+                    rc = _run_agent_wrapper(prompt,
                         f"extract-edd-gap for {key}",
+                        agent=agent,
                         continue_session=(verify_attempt > 0))
                     if rc != 0:
                         print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
@@ -1401,7 +1403,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             else:
                                 add_args.append(str(p.with_suffix('.f')))
                         subprocess.run(['git', 'add'] + add_args, cwd=PROJECT_ROOT, check=False)
-                        git_cmd = ['git', '-c', f'user.name={me}/{agent}',
+                        git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
                                    'commit', '-m', commit_msg]
                         cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                         if cr.returncode == 0:
@@ -1437,8 +1439,9 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
 
                 # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
                 print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py for TDD fix ...")
-                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py'),
-                           '--agent', agent]
+                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
+                if agent:
+                    loop_cmd += ['--agent', agent]
                 try:
                     lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)
                 except subprocess.TimeoutExpired:
@@ -1476,7 +1479,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
                     subprocess.run(['git', 'add'] + src_dirty,
                                    cwd=PROJECT_ROOT, check=False)
-                    git_cmd = ['git', '-c', f'user.name={me}/{agent}',
+                    git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
                                'commit', '-m', commit_msg]
                     cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
                     if cr.returncode == 0:
@@ -1551,9 +1554,8 @@ def main() -> None:
                         help='Continue after failures')
     parser.add_argument('--fix', action='store_true',
                         help='Auto-fix failures on FAIL/DIFF/TIMEOUT')
-    parser.add_argument('--agent', default='copilot',
-                        choices=('copilot', 'codex', 'claude'),
-                        help='AI agent (copilot/codex/claude, default: copilot)')
+    parser.add_argument('--agent', default=None,
+                        help='Agent profile name (default: config.json first profile)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='Incremental build (preserve .o files)')
     parser.add_argument('-s', '--strategy', choices=['clean', 'overwrite', 'rotate'],

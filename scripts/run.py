@@ -516,6 +516,8 @@ def main():
                    help="Regenerate todo.md from existing logs, skip tests")
     p.add_argument("--fix", action="store_true",
                    help="Run all configs, generate todo.md, then auto-fix via tdd_loop.py")
+    p.add_argument("--agent", default=None,
+                   help="Agent profile name passed to tdd_loop.py (default: config.json first profile)")
     args = p.parse_args()
 
     def _int8(val: Optional[int]) -> bool:
@@ -539,8 +541,10 @@ def main():
         # which case we skip tests and just regenerate)
         _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
         if args.fix:
-            subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')],
-                           cwd=PROJECT_ROOT)
+            tdd_cmd = [sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
+            if args.agent:
+                tdd_cmd += ['--agent', args.agent]
+            subprocess.run(tdd_cmd, cwd=PROJECT_ROOT)
         sys.exit(1 if (rc or unit_failed) else 0)
 
     # ── --update-only: regenerate todo.md from existing logs ──
@@ -569,8 +573,10 @@ def main():
     _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
 
     if args.fix:
-        subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')],
-                       cwd=PROJECT_ROOT)
+        tdd_cmd = [sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
+        if args.agent:
+            tdd_cmd += ['--agent', args.agent]
+        subprocess.run(tdd_cmd, cwd=PROJECT_ROOT)
 
     if any(exit_codes) or unit_failed:
         sys.exit(1)

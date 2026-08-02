@@ -1,7 +1,7 @@
 ---
 name: deepf2c-tdd
-description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (copilot/codex) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, tdd_loop.py, regression test.'
-argument-hint: '[--agent codex|codex] — Iterative TDD repair loop for deepf2c'
+description: 'Inner loop: iterative TDD cycle for deepf2c itself. Picks failing test cases from tests/, invokes agent (profile from config.json["agent"]) to fix src/, runs full regression. Trigger words: deepf2c tdd, inner loop, fix deepf2c, tdd_loop.py, regression test.'
+argument-hint: '[--agent PROFILE] — Iterative TDD repair loop for deepf2c'
 user-invocable: true
 ---
 
@@ -29,18 +29,18 @@ Standard procedure:
 python3 run.py --update-only
 
 # 2. Let tdd_loop.py drive the full TDD cycle
-python3 tdd_loop.py --agent codex
+python3 tdd_loop.py --agent opencode1   # optional: select agent profile
 ```
 
 `tdd_loop.py` handles the rest internally:
 
 1. Read `todo.md` → pick first FAIL/DIFF
-2. Call agent to fix `src/`
+2. Call agent (profile from `config.json["agent"]`, or `--agent`) to fix `src/`
 3. Full regression via `python3 run.py` (all 4 configs) — must show 0 FAIL, 0 DIFF
 4. Commit fix
 5. Repeat until all tests PASS
 
-The `--agent` flag selects the backend.
+The agent backend is a profile in `config.json["agent"]`; `--agent` selects it.
 
 If the agent fails to fix a test case after one iteration (the test still
 appears in `todo.md`), `tdd_loop.py` will pick it up again on the next pass.
@@ -52,13 +52,13 @@ Manual inspection may be needed for complex cases.
 | Tool | Role |
 |------|------|
 | `tdd_loop.py` | Automated TDD loop: run tests, pick failure, call agent, repeat |
-| `agent_runner.py` | Unified interface for copilot and codex backends |
+| `agent_runner.py` | Unified interface for profiles defined in `config.json["agent"]` |
 | `run.py` | CMake-based regression: build Fortran, convert, build C++, compare |
 | `run_pipeline.py` | Run deepf2c pipeline stages individually |
 
 ## Prompt Template
 
-The `tests` key in `config.json` encodes the inner loop instructions sent to the
+The `prompt.tdd` key in `config.json` encodes the inner loop instructions sent to the
 agent on each iteration. Currently:
 
 1. Fix deepf2c `src/` to make the test PASS

@@ -315,12 +315,15 @@ Bypassing this sequence produces untested, non-general fixes.
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
-| `extract-gap` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
-| `tests` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+| `prompt.error_to_gap` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
+| `prompt.tdd` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+| `agent` | `agent_runner.py` | Agent profile array: `[{"name": "...", "args": [...]}, ...]`. `args` is the full command (first element = executable, `{prompt}` placeholder) |
 
-The `extract-gap` template is used in the first phase of the `--fix` pipeline.
+The `error_to_gap` template is used in the first phase of the `--fix` pipeline.
 It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.
 The `nastran` key has been removed (previously used by the old monolithic prompt).
+
+Agent selection is configured once in `config.json["agent"]` — a list of named profiles (`opencode1`, `opencode2`, ...), each with a full command line in `args` (`{prompt}` is substituted by `agent_runner.py`). Scripts take an optional `--agent <profile>` flag; when omitted, the first profile is used.
 
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 
@@ -339,6 +342,7 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 | `--update` | Run all configs then regenerate todo.md |
 | `--update-only` | Regenerate todo.md from existing logs, skip tests |
 | `--fix` | Run → update → auto-fix via tdd_loop.py |
+| `--agent` | Agent profile name forwarded to tdd_loop.py (default: first profile) |
 | `-k / --keep-going` | Continue building after a failure (ninja `-k 0`) |
 | `--dry-run` | Print target counts and exit |
 **Important:** `BLACKLIST` → do **NOT** touch. Output files cached as `tests/<name>_<fc>_<i4/i8>.txt`.
@@ -346,18 +350,18 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 
 ### `tdd_loop.py` — Iterative test-driven repair loop
 
-**Purpose:** Read `todo.md`, invoke an agent (`copilot`, `codex`, or `claude`) to fix each item, run full regression via `run.py`, commit fix.
-**Usage:** `python3 tdd_loop.py [--agent copilot|codex|claude]`
+**Purpose:** Read `todo.md`, invoke the agent (profile from `config.json["agent"]` or `--agent`) to fix each item, run full regression via `run.py`, commit fix.
+**Usage:** `python3 tdd_loop.py [--agent PROFILE]`
 | Flag | Effect |
 |------|--------|
-| `--agent` | Agent backend: `copilot`, `codex`, or `claude` (default: `copilot`) |
+| `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
 **Flow:** Read `todo.md` → call agent to fix → run `python3 run.py` (all 4 configs) → commit src/ on PASS → repeat until empty.
 
 ### `agent_runner.py` — Unified agent interface
 
-**Purpose:** Abstract over `copilot -p`, `codex exec`, and `claude -p` for non-interactive agent calls. Used internally by `tdd_loop.py` and `edd_loop.py`.
-**Usage (as library):** `from agent_runner import run_agent; run_agent(prompt, agent="codex")`
-**Also callable directly:** `python3 agent_runner.py "prompt" --agent codex`
+**Purpose:** Build and run the agent command from `config.json["agent"]` profiles. Each profile's `args` is the full command (first element = executable, `{prompt}` = prompt text, `{continue}` = `--continue` when resuming a session). Used internally by `tdd_loop.py`, `edd_loop.py`, and `run.py`.
+**Usage (as library):** `from agent_runner import run_agent; run_agent(prompt)` — profile from `config.json`; `run_agent(prompt, agent="opencode2")` selects a profile.
+**Also callable directly:** `python3 agent_runner.py "prompt" [--agent opencode1]`
 
 ### `src/pipeline.py` — deepf2c transpiler pipeline
 
@@ -435,7 +439,7 @@ The `nastran` key has been removed (previously used by the old monolithic prompt
 | `--fresh` | Wipe target dir clean |
 | `--keep-going / -k` | Continue after failures |
 | `--fix` | Auto-fix failures on FAIL/DIFF/TIMEOUT via agent |
-| `--agent` | Agent backend: `copilot`, `codex`, or `claude` (default: `codex`) |
+| `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
 | `--incremental / -i` | Preserve `.o` files |
 | `--strategy clean\|overwrite\|rotate` | Build strategy (default: overwrite) |
 | `--jobs / -j N` | Parallel jobs |

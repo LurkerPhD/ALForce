@@ -28,10 +28,11 @@ class ParamCollectPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"param_globals"}
+    produces: Set[str] = {"param_globals", "param_def_source"}
 
     def __init__(self):
         self._param_values = {}
+        self._param_def_source: Dict[str, str] = {}
         self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -46,6 +47,7 @@ class ParamCollectPass(Pass):
             self._scan_hir_unit(hu, result, flags, ctx, seen)
 
         ctx.param_globals = result
+        ctx.param_def_source = self._param_def_source
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
@@ -104,6 +106,9 @@ class ParamCollectPass(Pass):
                 if init_str:
                     self._param_values[vname] = init_str
                 result.append((vname, cpp_type, init_str))
+                src_file = getattr(hu, 'source_file', None)
+                if src_file and vname not in self._param_def_source:
+                    self._param_def_source[vname] = src_file
 
         for child in getattr(hu, 'contains', []):
             self._scan_hir_unit(child, result, flags, ctx, seen)

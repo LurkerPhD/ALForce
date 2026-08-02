@@ -512,14 +512,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     for s in entry_body:
         if isinstance(s, CppVarDecl) and s.name:
             entry_skip_names.add(s.name.lower())
-    # Include inherited declaration names and COMMON member names so COMMON
-    # bindings for inherited variables (e.g. COMMON members referenced in
-    # entry/tail code) are built properly.
+    # Include inherited declaration names and the entry's own declared names
+    # so COMMON bindings for variables actually referenced by the entry/tail
+    # code are built.  (Do NOT add every COMMON block member — that would bind
+    # hundreds of unused members in every ENTRY function.)
     entry_skip_names |= {k.lower() for k in inherited_declared}
-    for cb in common_blocks:
-        for m in getattr(cb, 'members', []):
-            if getattr(m, 'name', None):
-                entry_skip_names.add(m.name.lower())
+    entry_skip_names |= {k.lower() for k in entry_declared}
     entry_skip_names |= {hp.name.lower() for hp in hu.params}
     entry_skip_names |= {hp.name.lower() for hp in entry.params}
     # Collect COMMON block names declared by parent unit

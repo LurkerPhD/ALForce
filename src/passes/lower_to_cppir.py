@@ -38,7 +38,7 @@ from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.io_hir import lower_io as _lower_io
-from src.passes.hir_utils import collect_func_calls
+from src.passes.hir_utils import collect_func_calls, collect_hir_var_names
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -507,10 +507,23 @@ class LowerToCppIRPass(Pass):
             # Must come BEFORE SAVE statics that reference PARAMETER names
             # to avoid static initialization order fiasco.
             param_globals = ctx.param_globals or []
+            param_def_source = ctx.param_def_source or {}
+            # Which PARAMETER names does THIS file's units actually reference?
+            file_param_refs: Set[str] = set()
+            for _u in units:
+                file_param_refs |= collect_hir_var_names(getattr(_u, 'body', []))
+                for _e in getattr(_u, 'entries', []):
+                    file_param_refs |= collect_hir_var_names(getattr(_e, 'body', []))
+                for _c in getattr(_u, 'contains', []):
+                    file_param_refs |= collect_hir_var_names(getattr(_c, 'body', []))
+            src_norm = os.path.normpath(source_path)
             for pname, ptype, pinit in param_globals:
                 # Skip parameters with no init value
                 if not pinit:
                     continue
+                is_def_file = (os.path.normpath(param_def_source.get(pname, "")) == src_norm)
+                if not is_def_file and pname.lower() not in file_param_refs:
+                    continue  # neither defines nor uses this PARAMETER
                 # Use cpp_name from global_symbols (handles intrinsic name collisions)
                 gs = getattr(ctx, 'global_symbols', {})
                 gs_sym = gs.get(pname)
@@ -519,7 +532,7 @@ class LowerToCppIRPass(Pass):
                     name=resolved_name,
                     type=ptype,
                     is_extern=True,     # extern in header
-                    init=pinit,         # non-None init → definition in .cpp
+                    init=pinit if is_def_file else None,  # definition only in defining file
                 ))
 
             # ENTRY shared statics (PARAMETERs emitted locally, not globally)

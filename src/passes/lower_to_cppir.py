@@ -123,10 +123,37 @@ class LowerToCppIRPass(Pass):
 
     def __init__(self):
         self._dc = DiagnosticCollector()
+        # Per-unit LowerContext cache.  The per-unit lowering state
+        # (unit name, params, ENTRY names, flow, ...) is set once at the
+        # start of each unit and does not change while its body is lowered,
+        # so rebuilding the context per statement is wasted work.  The cache
+        # is invalidated at every unit/context switch and whenever
+        # ``_stmt_func_names`` mutates mid-unit (see _lower_hir_assign).
+        self._lctx_cache: Optional[LowerContext] = None
+        self._lctx_cache_dirty: bool = False
+
+    def _invalidate_lctx(self) -> None:
+        """Discard the per-unit LowerContext cache.
+
+        Call whenever the per-unit lowering context (_current_unit_name,
+        params, ENTRY names, ...) changes, so the next _build_lower_ctx
+        rebuilds with the fresh context.
+        """
+        self._lctx_cache = None
+        self._lctx_cache_dirty = False
 
     # ── LowerContext builder ─────────────────────────────────────────
 
     def _build_lower_ctx(self) -> LowerContext:
+        """Return the LowerContext for the current unit, cached per unit."""
+        if self._lctx_cache is not None and not self._lctx_cache_dirty:
+            return self._lctx_cache
+        ctx = self._build_lower_ctx_uncached()
+        self._lctx_cache = ctx
+        self._lctx_cache_dirty = False
+        return ctx
+
+    def _build_lower_ctx_uncached(self) -> LowerContext:
         """Build an immutable LowerContext from current Pass state.
 
         Called at the start of lowering each unit/entry, so the context
@@ -758,6 +785,7 @@ class LowerToCppIRPass(Pass):
                 raw_result_name = ''
         self._current_result_name = raw_result_name
         self._current_hu = hu
+        self._invalidate_lctx()
 
         # Pre-load flow analysis for this unit (from FlowAnalysisPass)
         flow_info_all = ctx.flow_info or {}
@@ -1474,6 +1502,7 @@ class LowerToCppIRPass(Pass):
                 self._current_result_name = _c_result_name
                 # Child has no own contained functions (nested contains not supported)
                 self._current_contained_names = set()
+                self._invalidate_lctx()  # context switched to child
 
                 # Pre-populate declared with child params (so they're known as params)
                 child_declared: Dict[str, CppType] = {}
@@ -1527,6 +1556,7 @@ class LowerToCppIRPass(Pass):
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
             self._current_result_name = saved_result_name
+            self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
             # so captured host variables (like `cc`) are in scope.
@@ -1685,6 +1715,7 @@ class LowerToCppIRPass(Pass):
         if is_stmt_func:
             name = stmt.target.name.lower()
             self._stmt_func_names.add(name)
+            self._lctx_cache_dirty = True  # ctx.stmt_func_names must refresh
 
         # Pre-process: function return value renaming for direct assignments
         # The HIR-level lowering handles the rest

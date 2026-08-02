@@ -38,7 +38,8 @@ class ForwardDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
                           "interface_map", "stmt_func_names", "struct_defs",
-                          "unit_implicit_rules", "module_rename_map"}
+                          "unit_implicit_rules", "module_rename_map",
+                          "func_def_file"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -60,14 +61,6 @@ class ForwardDeclPass(Pass):
         for hu in h_units:
             self._count_call_args(hu, call_arg_counts, gs)
             self._collect_alt_return_targets(hu, alt_return_targets)
-
-        # ── Build source file maps ──
-        hs_sources: Dict[str, str] = {}
-        for hu in h_units:
-            if hu.name:
-                hs_sources[hu.name.lower()] = hu.source_file or ""
-            for entry in getattr(hu, 'entries', []):
-                hs_sources[entry.name.lower()] = hu.source_file or ""
 
         # ── Build all unit names (for exclusion) ──
         all_units_lower = {hu.name.lower() for hu in h_units if hu.name}
@@ -93,18 +86,21 @@ class ForwardDeclPass(Pass):
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 all_units_lower.add(name)
 
-        # ── Collect all call targets ──
+        # ── Collect call targets per source file ──
+        # Only functions a file actually calls may get a fallback decl;
+        # functions defined elsewhere are handled via cross-file #include.
         interface_map: Dict[str, list] = ctx.interface_map or {}
-        call_targets: Set[str] = set()
+        func_def_file: Dict[str, str] = ctx.func_def_file or {}
+        file_call_targets: Dict[str, Set[str]] = {}
         for hu in h_units:
+            sf = hu.source_file or "_unknown_"
+            tset = file_call_targets.setdefault(sf, set())
             for s in hu.body:
                 nm = type(s).__name__
                 if nm == 'HirCall' and hasattr(s, 'name'):
-                    call_targets.add(s.name.lower())
-                collect_func_calls(s, call_targets)
+                    tset.add(s.name.lower())
+                collect_func_calls(s, tset)
         # Remove interface names — they are not real callable functions
-        call_targets -= set(interface_map.keys())
-        call_targets -= {n.lower() for n in INTRINSIC_NAMES}
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).
         # The rename resolution in lowering will translate it to the original name.
@@ -112,7 +108,11 @@ class ForwardDeclPass(Pass):
         all_alias_names = set()
         for unit_renames in rename_map.values():
             all_alias_names.update(unit_renames.keys())
-        call_targets -= all_alias_names
+        intrin_lower = {n.lower() for n in INTRINSIC_NAMES}
+        for sf in list(file_call_targets):
+            file_call_targets[sf] -= set(interface_map.keys())
+            file_call_targets[sf] -= intrin_lower
+            file_call_targets[sf] -= all_alias_names
 
         # ── file_id is available directly on each HirUnit ──
         file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
@@ -193,44 +193,43 @@ class ForwardDeclPass(Pass):
             file_rules: Dict[str, str] = rules_by_file_id.get(file_id, {})
             decls: List[str] = []
             seen: Set[str] = set()
+            local_targets = file_call_targets.get(source_path, set())
 
-            # (A) EXTERNAL-declared functions
+            # (A) EXTERNAL-declared functions THIS FILE calls and that are
+            # not defined anywhere in the conversion → fallback decl.
             for name in external_names:
-                sym = gs[name]
+                if name not in local_targets:
+                    continue
+                if name in func_def_file:
+                    continue  # defined elsewhere → cross-file include handles it
                 if name in all_param_names:
                     continue
                 if name.upper() in INTRINSIC_NAMES:
                     continue
-                # Skip if locally defined (the function body provides the correct impl)
                 if name in h_unit_names:
                     continue
-                ret = _resolve_ret(name, sym, file_rules)
+                ret = _resolve_ret(name, gs[name], file_rules)
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
                     decls.append(sig)
                     seen.add(sig)
 
-            # (B) Cross-file call targets
-            # Iterate in sorted order so the substring-dedup below (which
-            # depends on emission order) is deterministic across runs.
-            for cname in sorted(call_targets):
-                def_source = hs_sources.get(cname)
-                if def_source and os.path.normpath(def_source) == curr_norm:
-                    continue  # defined locally
-                is_cross_file = bool(def_source and os.path.normpath(def_source) != curr_norm)
-                # Cross-file calls: emit forward decl (no cross-file include mechanism exists yet)
-                if not is_cross_file:
-                    if cname in all_units_lower:
-                        continue  # contained function (lambda, not ABI-exported)
-                    if cname in all_param_names:
-                        continue  # dummy argument (function pointer)
-                    if cname in stmt_func_names:
-                        continue  # statement function (lambda)
-                    if any(cname in s for s in seen):
-                        continue
-                    if cname in struct_names:
-                        continue
+            # (B) Call targets THIS FILE calls that are undefined anywhere
+            # in the conversion → fallback decl at the call site.
+            for cname in sorted(local_targets):
+                if cname in func_def_file:
+                    continue  # defined elsewhere → cross-file include handles it
+                if cname in all_units_lower:
+                    continue  # contained function (lambda, not ABI-exported)
+                if cname in all_param_names:
+                    continue  # dummy argument (function pointer)
+                if cname in stmt_func_names:
+                    continue  # statement function (lambda)
+                if cname in struct_names:
+                    continue
+                if any(cname in s for s in seen):
+                    continue
                 ret = _resolve_ret(cname, gs.get(cname), file_rules)
                 n_args = param_count_by_name.get(cname, call_arg_counts.get(cname, 1))
                 sig = emit_abi_fwd_decl(ret, cname, n_args)

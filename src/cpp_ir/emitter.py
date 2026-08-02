@@ -857,13 +857,17 @@ def emit_common_blocks_header(common_blocks: list) -> str:
     return "\n".join(lines)
 
 
-def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None) -> str:
+def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None,
+                              constructors: list = None) -> str:
     """Emit common_blocks.cpp.
 
     common_blocks.cpp provides the primary (strong) definition for each COMMON
     block so it takes precedence over both Fortran common symbols and the weak
     definitions in individual .cpp files.  BD-initialized blocks use weak so
     Fortran BLOCK DATA can override.
+
+    *constructors* (CppFunction with ``is_constructor=True``) hold the BLOCK
+    DATA initializers — they live here, not in every per-file .cpp.
     """
     if bd_blocks is None:
         bd_blocks = set()
@@ -878,6 +882,11 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None) -> str
         weak = " __attribute__((weak))" if cb.name in bd_blocks else ""
         lines.append(f"    char {sym}[{sz}]{weak};")
     lines.append("} // extern \"C\"")
+    for cf in constructors or []:
+        lines.append("")
+        lines.append('extern "C" {')
+        _emit_function(cf, lines, 0)
+        lines.append("} // extern \"C\"")
     return "\n".join(lines)
 
 
@@ -897,17 +906,6 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
     inc_name = tu.header_name or os.path.splitext(os.path.basename(tu.source_path))[0] + ".h"
     lines.append(f'#include "{inc_name}"')
     lines.append("")
-
-    # COMMON block storage (self-contained weak symbols so each .cpp is linkable)
-    if tu.common_blocks:
-        lines.append('extern "C" {')
-        for cb in tu.common_blocks:
-            sym = cb.cpp_name
-            sz = cb.size or 8
-            lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
-            lines.append(f"    char {sym}[{sz}] __attribute__((weak));")
-        lines.append("} // extern \"C\"")
-        lines.append("")
 
     # Global vars: definitions in .cpp (extern+init or static)
     for gv in tu.global_vars:
@@ -959,12 +957,6 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
     extern_c_lines: List[str] = []
     from src.abi.calling import param_void_ptr_name as _pvn
     fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
-
-    # Forward declarations from tu.forward_decls
-    if tu.forward_decls:
-        for fd in tu.forward_decls:
-            fds = fd if fd.endswith(';') else fd + ';'
-            extern_c_lines.append(fds)
 
     # Forward declarations derived from function definitions
     for func in cblock_funcs:
@@ -1093,8 +1085,8 @@ class CppEmitter:
     def emit_common_blocks_header(self, common_blocks):
         return emit_common_blocks_header(common_blocks)
 
-    def emit_common_blocks_source(self, common_blocks, bd_blocks=None):
-        return emit_common_blocks_source(common_blocks, bd_blocks)
+    def emit_common_blocks_source(self, common_blocks, bd_blocks=None, constructors=None):
+        return emit_common_blocks_source(common_blocks, bd_blocks, constructors)
 
     def emit_type(self, t: CppType) -> str:
         return emit_type(t)

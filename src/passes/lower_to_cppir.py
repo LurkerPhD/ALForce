@@ -373,7 +373,8 @@ class LowerToCppIRPass(Pass):
             bd_inits = ctx.blockdata_inits
             bd_blocks = {entry.get("common_name", "") for entry in bd_inits}
             shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
-            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq, bd_blocks)
+            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(
+                uq, bd_blocks, ctx.blockdata_constructors or [])
 
         ctx._cpp_units = cpp_units
         ctx._shared_headers = shared
@@ -533,7 +534,7 @@ class LowerToCppIRPass(Pass):
                 includes=includes, extern_c_blocks=extern_blocks,
                 global_vars=global_vars, common_blocks=common_refs,
                 forward_decls=forward_decls, struct_defs=struct_defs,
-                constructor_functions=ctx.blockdata_constructors or [],
+                constructor_functions=[],  # BLOCK DATA init lives in common_blocks.cpp
             )
             # ── Validate IR (2.11: errors are fatal, not warnings) ──
             v_diags = validate_translation_unit(tu)

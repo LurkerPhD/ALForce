@@ -42,12 +42,17 @@ file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/input_file_sample/" DESTINATION "${CMAKE_
 enable_testing()
 
 # ═════════════════════════════════════════════════════════════════════════
-#  Single-file tests
+#  Single-file e2e tests
 # ═════════════════════════════════════════════════════════════════════════
 
 file(GLOB FORT_SRCS
-    "*.f"   "*.for" "*.f77" "*.f90" "*.f95" "*.f03" "*.f08"
-    "*.F"   "*.FOR" "*.F77" "*.F90" "*.F95" "*.F03" "*.F08"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f"   "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.for"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f77" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f90"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f95" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f03"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.f08" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.FOR" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F77"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F90" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F95"
+    "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F03" "${CMAKE_CURRENT_SOURCE_DIR}/e2e_single/*.F08"
 )
 
 foreach(F ${FORT_SRCS})
@@ -60,10 +65,26 @@ foreach(F ${FORT_SRCS})
 endforeach()
 
 # ═════════════════════════════════════════════════════════════════════════
+#  Convert-only tests  (convert + structural CHECK, no executable)
+# ═════════════════════════════════════════════════════════════════════════
+
+file(GLOB CONV_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/convert_only/*.f"
+    "${CMAKE_CURRENT_SOURCE_DIR}/convert_only/*.f90")
+foreach(F ${CONV_SRCS})
+    get_filename_component(NAME "${F}" NAME_WE)
+    if(DEFINED _SEEN_${NAME})
+        continue()
+    endif()
+    set(_SEEN_${NAME} TRUE)
+    deepf2c_add_single(${NAME} "${F}")
+endforeach()
+
+# ═════════════════════════════════════════════════════════════════════════
 #  Multi-file tests  (subdirectories with own CMakeLists.txt)
 # ═════════════════════════════════════════════════════════════════════════
 
-file(GLOB SUBDIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/*")
+file(GLOB SUBDIRS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/e2e_multi/*")
 foreach(D ${SUBDIRS})
     if(IS_DIRECTORY "${D}" AND EXISTS "${D}/CMakeLists.txt")
         get_filename_component(DIRNAME "${D}" NAME)

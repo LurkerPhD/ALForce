@@ -1,0 +1,103 @@
+# Multi-file test: multi_int2_common
+# Tests INTEGER*2 in shared COMMON block across Fortran and C++.
+# set.f is converted to C++; the C++ version uses f2c_integer
+# instead of f2c_i2 for the COMMON block, causing wrong layout.
+#
+# Targets:
+#   f2c_multi_int2_common_fortran   — compile all .f with gfortran
+#   f2c_multi_int2_common_cpp       — mixed (set.f → C++, main.f stays Fortran)
+#
+# Mixed compilation flow:
+#   1. Generated set.cpp (+ common_blocks.cpp) compiled with g++ → .o
+#   2. main.f compiled with Fortran compiler
+#   3. Everything linked with Fortran compiler
+
+# ── Source files ──────────────────────────────────────────────
+set(FORT_SRCS main.f set.f)
+
+# ── Read f2c_convert.txt: which files get converted to C++ ───
+set(CONVERT_LIST "${CMAKE_CURRENT_SOURCE_DIR}/f2c_convert.txt")
+set(CONVERT_FILES "")
+if(EXISTS "${CONVERT_LIST}")
+    file(STRINGS "${CONVERT_LIST}" CONVERT_FILES REGEX "^[^#].+")
+endif()
+
+# Separate: converted files (→ C++) vs native Fortran files
+set(CPP_SRCS "")
+set(NATIVE_SRCS "")
+foreach(S ${FORT_SRCS})
+    get_filename_component(S_NAME "${S}" NAME)
+    list(FIND CONVERT_FILES "${S_NAME}" _idx)
+    if(_idx GREATER -1)
+        list(APPEND CPP_SRCS "${S}")
+    else()
+        list(APPEND NATIVE_SRCS "${S}")
+    endif()
+endforeach()
+
+message(STATUS "  multi_int2_common: C++-converted=${CPP_SRCS}  native-fortran=${NATIVE_SRCS}")
+
+# ── Generated directory ───────────────────────────────────────
+set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/multi_int2_common")
+
+# Project root
+get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
+
+# ── 1) Fortran executable (all files as Fortran) ─────────────
+add_executable(f2c_multi_int2_common_${FC_COMPILER} ${FORT_SRCS})
+set_target_properties(f2c_multi_int2_common_${FC_COMPILER} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+)
+
+# ── 2) C++ executable (mixed: C++ + native Fortran) ─────────
+set(GENERATED_CPP "")
+foreach(S ${CPP_SRCS})
+    get_filename_component(S_BASE "${S}" NAME_WE)
+    list(APPEND GENERATED_CPP "${GEN_DIR}/${S_BASE}.cpp")
+endforeach()
+# Check if any converted file contains COMMON blocks → common_blocks.cpp
+set(HAS_COMMON FALSE)
+foreach(S ${CPP_SRCS})
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${S}" COMMON_LINES REGEX "^[^cC*!].*[Cc][Oo][Mm][Mm][Oo][Nn][ \t]+/")
+    if(COMMON_LINES)
+        set(HAS_COMMON TRUE)
+    endif()
+endforeach()
+if(HAS_COMMON)
+    list(APPEND GENERATED_CPP "${GEN_DIR}/common_blocks.cpp")
+endif()
+
+set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
+
+add_executable(f2c_multi_int2_common_cpp ${GENERATED_CPP} ${NATIVE_SRCS})
+set_target_properties(f2c_multi_int2_common_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    LINKER_LANGUAGE Fortran
+)
+target_include_directories(f2c_multi_int2_common_cpp PRIVATE
+    "${GEN_DIR}" "${PROJ_ROOT}/src"
+)
+target_link_libraries(f2c_multi_int2_common_cpp PRIVATE m stdc++)
+
+# Wire into parent aggregate targets
+add_dependencies(all_fortran  f2c_multi_int2_common_${FC_COMPILER})
+add_dependencies(all_cpp      f2c_multi_int2_common_cpp)
+
+# ── 3) Convert target (pipeline) ──────────────────────────────
+include(../../cmake/deepf2c_test.cmake)
+deepf2c_add_convert(multi_int2_common main.f set.f)
+
+# ── 4) CTest — compare Fortran vs C++ output ─────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
+add_test(NAME "multi_int2_common"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/scripts/f2c_diff.py"
+        --name "multi_int2_common" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
+        ${_int8_flag})
+set_tests_properties("multi_int2_common" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

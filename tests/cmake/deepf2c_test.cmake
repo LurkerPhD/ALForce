@@ -136,6 +136,7 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     endforeach()
     list(APPEND cmd
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
+        "--include-dir" "${F2C_PROJ_ROOT}/tests/e2e_single"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")
     set(${out_var} "${cmd}" PARENT_SCOPE)
 endfunction()
@@ -180,7 +181,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         add_dependencies(all_convert f2c_${NAME}_convert)
         add_test(NAME "${NAME}"
             COMMAND ${Python3_EXECUTABLE}
-                "${F2C_PROJ_ROOT}/tests/cmake/f2c_check.py"
+                "${F2C_PROJ_ROOT}/scripts/f2c_check.py"
                 --name "${NAME}" --src "${FORT_SRC_ABS}"
                 --build-dir "${CMAKE_BINARY_DIR}")
         set_tests_properties("${NAME}" PROPERTIES
@@ -273,7 +274,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
     add_test(NAME "${NAME}"
         COMMAND ${Python3_EXECUTABLE}
-            "${F2C_PROJ_ROOT}/tests/cmake/f2c_diff.py"
+            "${F2C_PROJ_ROOT}/scripts/f2c_diff.py"
             --name "${NAME}" --fc "${FC_COMPILER}"
             --build-dir "${CMAKE_BINARY_DIR}"
             ${_int8_flag})

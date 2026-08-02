@@ -74,6 +74,7 @@ class BlockDataPass(Pass):
                     "common_name": common_name,
                     "vars": common_vars,
                     "inits": data_inits,
+                    "source_file": hu.source_file or "",
                 })
 
         ctx.blockdata_inits = blockdata_inits

@@ -67,7 +67,7 @@ class BlockDataGenPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         inits = ctx.blockdata_inits or []
         layouts = ctx.common_layouts or {}
-        constructors = []
+        constructors_by_file: Dict[str, list] = {}
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
 
@@ -159,16 +159,17 @@ class BlockDataGenPass(Pass):
                     op=" = ",
                     right=CppLiteral(value="true"))))
 
-                constructors.append(CppFunction(
-                    name="_f2c_blockdata_init",
-                    return_type=CppFundamentalType("void", 0),
-                    params=[],
-                    body=body,
-                    comment="BLOCK DATA initialization",
-                    is_constructor=True,
-                ))
+                constructors_by_file.setdefault(bd.get("source_file", "") or "_unknown_", []).append(
+                    CppFunction(
+                        name="_f2c_blockdata_init",
+                        return_type=CppFundamentalType("void", 0),
+                        params=[],
+                        body=body,
+                        comment="BLOCK DATA initialization",
+                        is_constructor=True,
+                    ))
 
-        ctx.blockdata_constructors = constructors
+        ctx.blockdata_constructors = constructors_by_file
         return PassResult.success(input_data)
 
     @staticmethod

@@ -41,6 +41,7 @@ class CppTranslationUnit:
     source_path: str = ""                # original .f path (for header comment)
     header_name: str = ""                # corresponding .h file basename
     includes: List[str] = field(default_factory=list)
+    cpp_includes: List[str] = field(default_factory=list)  # headers used only by this .cpp
     extern_c_blocks: List[CppExternBlock] = field(default_factory=list)
     global_vars: List[CppGlobalVar] = field(default_factory=list)
     common_blocks: List[CppCommonBlock] = field(default_factory=list)

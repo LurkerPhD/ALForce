@@ -903,6 +903,11 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
         lines.append(macro)
     lines.append('#include "runtime/common.h"')
     lines.append('#include "runtime/abi_mangle.h"')
+    for inc in sorted(tu.cpp_includes):
+        if inc.startswith('"') or inc.startswith("<"):
+            lines.append(f"#include {inc}")
+        else:
+            lines.append(f'#include "{inc}"')
     inc_name = tu.header_name or os.path.splitext(os.path.basename(tu.source_path))[0] + ".h"
     lines.append(f'#include "{inc_name}"')
     lines.append("")

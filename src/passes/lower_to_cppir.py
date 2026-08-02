@@ -373,8 +373,7 @@ class LowerToCppIRPass(Pass):
             bd_inits = ctx.blockdata_inits
             bd_blocks = {entry.get("common_name", "") for entry in bd_inits}
             shared["common_blocks.h"] = emitter.emit_common_blocks_header(uq)
-            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(
-                uq, bd_blocks, ctx.blockdata_constructors or [])
+            shared["common_blocks.cpp"] = emitter.emit_common_blocks_source(uq, bd_blocks)
 
         ctx._cpp_units = cpp_units
         ctx._shared_headers = shared
@@ -404,6 +403,7 @@ class LowerToCppIRPass(Pass):
             file_units.setdefault(sf, []).append(hu)
 
         # ── Phase 2: Lower each file → CppTranslationUnit ──
+        from src.hir.nodes import HirUnitKind as _HirUnitKind
         for source_path, units in file_units.items():
             base = os.path.splitext(os.path.basename(source_path))[0]
 
@@ -417,12 +417,13 @@ class LowerToCppIRPass(Pass):
             extern_blocks = []
             global_vars = []
             common_refs = []
-            includes = list(ctx.file_includes.get(file_id, {}).get('includes', []))
+            includes = []  # header includes are structural (hardcoded in emitter)
+            cpp_includes = list(ctx.file_includes.get(file_id, {}).get('includes', []))
             forward_decls = list(ctx.file_includes.get(file_id, {}).get('forward_decls', []))
             # Add common_blocks.h if this file has COMMON blocks
             local_commons_all = list(ctx.common_blocks_ir or [])
-            if local_commons_all and '"common_blocks.h"' not in includes:
-                includes.append('"common_blocks.h"')
+            if local_commons_all and '"common_blocks.h"' not in cpp_includes:
+                cpp_includes.append('"common_blocks.h"')
             struct_defs = list(ctx.struct_defs.get(file_id, []))
             file_level_static_vars: List[CppGlobalVar] = []
 
@@ -439,6 +440,9 @@ class LowerToCppIRPass(Pass):
                     # Get COMMON blocks (CppCommonBlock objects from CommonLoweringPass)
                     local_commons = list(ctx.common_blocks_ir or [])
 
+                    if hu.kind == _HirUnitKind.BLOCK_DATA:
+                        continue  # not callable — DATA init emitted as constructor
+
                     funcs = self._lower_hir_unit_full(hu, ctx, equiv_groups, local_commons, file_level_static_vars, file_id, source_path)
                     if not funcs:
                         continue
@@ -451,7 +455,9 @@ class LowerToCppIRPass(Pass):
                     traceback.print_exc()
                     continue
 
-            if not extern_blocks:
+            file_constructors = (ctx.blockdata_constructors or {}).get(
+                os.path.normpath(source_path), [])
+            if not extern_blocks and not file_constructors:
                 errors.append((source_path, "HIR lowering produced no functions"))
                 continue
 
@@ -542,12 +548,15 @@ class LowerToCppIRPass(Pass):
             for cb in local_commons:
                 common_refs.append(cb)
 
+            # BLOCK DATA units are not callable — their DATA initialization is
+            # emitted as a constructor in THIS file's .cpp (per source file).
             tu = CppTranslationUnit(
                 source_path=source_path, header_name=f"{base}.h",
-                includes=includes, extern_c_blocks=extern_blocks,
+                includes=includes, cpp_includes=cpp_includes,
+                extern_c_blocks=extern_blocks,
                 global_vars=global_vars, common_blocks=common_refs,
                 forward_decls=forward_decls, struct_defs=struct_defs,
-                constructor_functions=[],  # BLOCK DATA init lives in common_blocks.cpp
+                constructor_functions=file_constructors,
             )
             # ── Validate IR (2.11: errors are fatal, not warnings) ──
             v_diags = validate_translation_unit(tu)

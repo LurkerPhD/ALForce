@@ -76,8 +76,9 @@ def write_json(work_dir: str, filename: str, data: dict):
     """
     path = Path(work_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+        f.write(text)
 
 
 # ── File Hashing ───────────────────────────────────────────────────

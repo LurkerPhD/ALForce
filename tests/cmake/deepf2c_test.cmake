@@ -151,6 +151,43 @@ function(deepf2c_add_single NAME FORT_SRC)
     set(FORT_EXE "${GEN_DIR}/f2c_${NAME}_${FC_COMPILER}")
     set(CPP_EXE  "${GEN_DIR}/f2c_${NAME}_cpp")
 
+    # ── Convert-only tests: convert + structural CHECK, no executable ──
+    # The test source declares CONVERT_ONLY (e.g. a BLOCK DATA unit that is
+    # not runnable on its own).  Correctness is verified by CHECK: comment
+    # assertions via tests/cmake/f2c_check.py instead of a run-and-diff.
+    file(STRINGS "${FORT_SRC_ABS}" _conv_marker REGEX "CONVERT_ONLY")
+    if(_conv_marker)
+        # Check for COMMON blocks → common_blocks.cpp is also generated
+        set(HAS_COMMON FALSE)
+        file(STRINGS "${FORT_SRC_ABS}" _common_lines REGEX "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/")
+        if(_common_lines)
+            set(HAS_COMMON TRUE)
+        endif()
+        set(CONVERT_OUTPUTS "${CPP_OUT}" "${HDR_OUT}")
+        if(HAS_COMMON)
+            list(APPEND CONVERT_OUTPUTS "${GEN_DIR}/common_blocks.cpp")
+        endif()
+        deepf2c_pipeline_cmd(PCMD "${NAME}" "${FORT_SRC_ABS}" "${GEN_DIR}" "${WORK_DIR}")
+        add_custom_command(
+            OUTPUT ${CONVERT_OUTPUTS}
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
+            COMMAND ${CMAKE_COMMAND} -E create_symlink
+                "${FORT_SRC_ABS}" "${GEN_DIR}/${FORT_SRC_NAME}"
+            COMMAND ${PCMD}
+            DEPENDS "${FORT_SRC_ABS}" ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
+            COMMENT "[f2c] ${NAME} (convert-only)")
+        add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
+        add_dependencies(all_convert f2c_${NAME}_convert)
+        add_test(NAME "${NAME}"
+            COMMAND ${Python3_EXECUTABLE}
+                "${F2C_PROJ_ROOT}/tests/cmake/f2c_check.py"
+                --name "${NAME}" --src "${FORT_SRC_ABS}"
+                --build-dir "${CMAKE_BINARY_DIR}")
+        set_tests_properties("${NAME}" PROPERTIES
+            TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+        return()
+    endif()
+
     # Check for COMMON blocks → common_blocks.cpp
     set(HAS_COMMON FALSE)
     file(STRINGS "${FORT_SRC_ABS}" _common_lines REGEX "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/")

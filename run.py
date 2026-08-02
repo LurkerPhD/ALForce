@@ -51,6 +51,26 @@ def discover_tests() -> list[str]:
             tests.add(entry.stem)
     return sorted(tests)
 
+def is_convert_only(name: str) -> bool:
+    """True if the test source declares CONVERT_ONLY.
+
+    Convert-only tests are converted by the pipeline but NOT runnable on their
+    own (e.g. a BLOCK DATA unit).  Correctness is verified by ``CHECK:``
+    structural assertions (see tests/cmake/f2c_check.py) instead of a
+    run-and-diff comparison.
+    """
+    for ext in FORTRAN_EXTS:
+        p = TEST_DIR / f"{name}{ext}"
+        if p.is_file():
+            return "CONVERT_ONLY" in p.read_text(errors="replace")
+    d = TEST_DIR / name
+    if d.is_dir():
+        for ext in FORTRAN_EXTS:
+            for f in d.rglob(f"*{ext}"):
+                if f.is_file() and "CONVERT_ONLY" in f.read_text(errors="replace"):
+                    return True
+    return False
+
 def load_blacklist() -> dict[str, set[str]]:
     if not BLACKLIST_PATH.exists():
         return {}
@@ -649,6 +669,8 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
     build_fort = []
     stale_removed = 0
     for t in todo:
+        if is_convert_only(t):
+            continue  # no Fortran executable — structural CHECK test only
         txt = TEST_DIR / f"{t}_{fc_short}{int8_suffix}.txt"
         if txt.is_file():
             src_mtime = _find_newest_source(t)
@@ -665,7 +687,8 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
 
     targets = (
         [f"f2c_{t}_{fc_short}" for t in build_fort] +
-        [f"f2c_{t}_cpp" for t in todo]
+        [f"f2c_{t}_cpp" for t in todo if not is_convert_only(t)] +
+        [f"f2c_{t}_convert" for t in todo if is_convert_only(t)]
     )
     print(f"fort cached={len(cached_tests)}, need_build={len(set(todo) - cached_tests)}")
 
@@ -840,6 +863,13 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
     for t in targets:
         lp, name = _target_label(t, fc_short)
         if lp == "f2c":
+            if t.endswith("_convert") and is_convert_only(name):
+                # convert-only test: artifact is the generated .cpp
+                art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+                if art and art.exists():
+                    ok_list.append(t)
+                else:
+                    fail_list.append(t)
             continue
         art = None
         if lp == "C++":
@@ -857,7 +887,8 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
     fort_built |= cached_tests
     cpp_built = {t.removeprefix("f2c_").removesuffix("_cpp") for t in ok_list
                  if t.endswith("_cpp")}
-    test_names = sorted(fort_built & cpp_built)
+    test_names = sorted((fort_built & cpp_built) |
+                        {t for t in todo if is_convert_only(t)})
     build_time = time.time() - t0 - cfg_time
 
     # ── Run Fortran executables and save cached output ─────────

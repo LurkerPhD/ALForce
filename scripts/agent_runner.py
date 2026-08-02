@@ -67,6 +67,29 @@ def load_agent_config(name: Optional[str] = None,
     return agents[0]
 
 
+def list_agent_names(config_path: Optional[str] = None) -> list[str]:
+    """Return the names of all agent profiles in config.json's ``agent`` array.
+
+    Args:
+        config_path: config.json path (default: project root config.json).
+
+    Returns:
+        Profile names, e.g. ['opencode', 'copilot', 'claude', 'codex']. Falls
+        back to ``['opencode']`` when the config is missing/invalid or has no
+        named profiles.
+    """
+    path = Path(config_path) if config_path else _CONFIG_PATH
+    try:
+        cfg = json.loads(path.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, OSError):
+        return ['opencode']
+    agents = cfg.get('agent') or []
+    if isinstance(agents, dict):  # tolerate old single-object form
+        agents = [agents]
+    names = [a.get('name') for a in agents if isinstance(a, dict) and a.get('name')]
+    return names or ['opencode']
+
+
 def _load_agent_env(agent: str) -> Optional[dict]:
     """Load environment overrides for `agent` profile from .vscode/agent.json.
 

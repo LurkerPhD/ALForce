@@ -31,6 +31,40 @@ def _flatten(d: Path) -> None:
         tmp.rmdir()
 
 
+def _apply_linux_patches() -> None:
+    """Apply Linux portability patches to NASTRAN-95.
+
+    NASTRAN-95 ships hard-coded for a Windows machine type (MACH=19), which
+    uses backslash path separators and cannot open its rigid-format / NASINFO
+    files on Linux.  The two patches below fix that:
+
+      1. mds/btstrp.f  — ``MACH = 19`` (X86_64/Windows_NT) -> ``MACH = 7``
+         (SUN/SOLARIS).  Both machine entries share identical constants
+         (SYSBUF/NBPC/NBPW/IPREC ...), but MACH 7 uses '/' separators.
+      2. bin/nastran.nml — ``rfdircty = 'dmap\\rf'`` -> ``'dmap/rf'``.
+
+    Idempotent: already-patched files are detected and left untouched.
+    """
+    patches = [
+        (NASTRAN_DIR / "source" / "mds" / "btstrp.f",
+         "MACH = 19", "MACH = 7"),
+        (NASTRAN_DIR / "bin" / "nastran.nml",
+         "rfdircty = 'dmap\\rf'", "rfdircty = 'dmap/rf'"),
+    ]
+    for path, old, new in patches:
+        if not path.exists():
+            print(f"  ⚠ 补丁目标不存在: {path}")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if old in text:
+            path.write_text(text.replace(old, new), encoding="utf-8")
+            print(f"  🔧 已打补丁: {path.name}")
+        elif new in text:
+            print(f"  ℹ 已打过补丁: {path.name}")
+        else:
+            print(f"  ⚠ 未找到待替换文本: {path.name}")
+
+
 def setup() -> bool:
     if NASTRAN_DIR.exists() and any(NASTRAN_DIR.iterdir()):
         print(f"  ✅ {NASTRAN_DIR} 已存在，跳过")
@@ -57,6 +91,8 @@ def setup() -> bool:
 
     tar_path.unlink()
     _flatten(NASTRAN_DIR)
+
+    _apply_linux_patches()
 
     print(f"  ✅ NASTRAN-95 就绪 ({len(list(NASTRAN_DIR.rglob('*')))} items)")
     return True

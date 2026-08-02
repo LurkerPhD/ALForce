@@ -1210,7 +1210,6 @@ class LowerToCppIRPass(Pass):
 
         # ── COMMON refs (filter to only blocks this unit references) ──
         from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim
-        unit_declared_names = {vname.lower() for vname in declared}
         unit_common_block_names: Set[str] = set()
         # Collect per-unit DIMENSION declarations so COMMON variables in this
         # unit use their own declared array size, not the merged max from
@@ -1257,9 +1256,6 @@ class LowerToCppIRPass(Pass):
                             ct = v.cpp_type
                             if isinstance(ct, _CppArrT) and ct.extents and vn not in unit_var_extents:
                                 unit_var_extents[vn] = list(ct.extents)
-            if hasattr(s, 'variables'):
-                for v in s.variables:
-                    unit_declared_names.add(v.name.lower())
         # Per-unit implicit type overrides for COMMON variables.
         # Each file may have different IMPLICIT rules for the same COMMON
         # variable (e.g., one file has IMPLICIT INTEGER (A-Z), another
@@ -1275,11 +1271,19 @@ class LowerToCppIRPass(Pass):
                             unit_explicit_declared.add(v.name.lower())
         unit_key = (hu.file_id, hu.name.lower()) if (hu.file_id and hu.name) else None
         unit_imp_rules = ctx.unit_implicit_rules.get(unit_key, {}) if (unit_key and ctx.unit_implicit_rules) else {}
+        # Per-block COMMON member names THIS unit declares.  Matching must be
+        # per block: a variable declared in /SYSTEM/ by this unit may share a
+        # name with a member of the merged /blank/ layout (from another file),
+        # and must NOT be bound into /blank/.
+        unit_common_members_by_block: Dict[str, Set[str]] = {}
         unit_common_member_names = set()
         for s in hu.body:
             if isinstance(s, _HirD) and s.var_type == "COMMON":
+                cn = s.common_name.lower() if s.common_name else "_blank_"
+                mset = unit_common_members_by_block.setdefault(cn, set())
                 for v in s.variables:
                     if v.name:
+                        mset.add(v.name.lower())
                         unit_common_member_names.add(v.name.lower())
         from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT
         unit_common_var_types: Dict[str, CppType] = {}
@@ -1323,9 +1327,11 @@ class LowerToCppIRPass(Pass):
                         _exclude_vars.add(_last)
 
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
-            common_blocks, unit_declared_names, param_names,
+            common_blocks, unit_common_member_names, param_names,
             unit_common_block_names, unit_var_extents, unit_common_var_types,
-            exclude_vars=_exclude_vars, default_int_width=ctx.int_width)
+            exclude_vars=_exclude_vars,
+            unit_common_members=unit_common_members_by_block,
+            default_int_width=ctx.int_width)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1775,11 +1781,13 @@ class LowerToCppIRPass(Pass):
                                unit_var_extents=None,
                                unit_var_types=None,
                                exclude_vars=None,
+                               unit_common_members=None,
                                default_int_width=4):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
                                       unit_common_block_names, unit_var_extents,
                                       unit_var_types, exclude_vars,
+                                      unit_common_members,
                                       default_int_width=default_int_width)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):

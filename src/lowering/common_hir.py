@@ -22,12 +22,20 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                           unit_var_extents: Optional[Dict[str, List[str]]] = None,
                           unit_var_types: Optional[Dict[str, CppType]] = None,
                           exclude_vars: Optional[Set[str]] = None,
+                          unit_common_members: Optional[Dict[str, Set[str]]] = None,
                           default_int_width: int = 4) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     When ``unit_common_block_names`` is provided, only COMMON blocks whose
     name appears in that set are included.  Otherwise, blocks are matched by
     member name overlap with ``declared_names`` (heuristic fallback).
+
+    ``unit_common_members`` maps a lowercase block name to the set of member
+    names THIS unit declares for that block (from its COMMON statements).
+    When provided, only those members are bound.  Without it, membership is
+    decided by ``declared_names`` (a flat set of all names the unit declares),
+    which wrongly binds a LOCAL variable that merely shares a name with a
+    member of another file's merged COMMON block.
 
     When ``unit_var_types`` is provided, per-unit type overrides for COMMON
     member variables.  Each key is a lowercase variable name; the value is
@@ -60,6 +68,10 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
             cb_key = cb.name.lower() if cb.name else "_BLANK_"
             if cb_key not in unit_common_block_names:
                 continue
+        elif unit_common_members is not None:
+            cb_key = cb.name.lower() if cb.name else "_BLANK_"
+            if not unit_common_members.get(cb_key):
+                continue
         else:
             # Fallback: match by member name overlap (original behavior)
             cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
@@ -73,12 +85,20 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
     for cb in unit_commons:
         if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
             continue
+        if unit_common_members is not None:
+            cb_key = cb.name.lower() if cb.name else "_BLANK_"
+            cb_member_names = unit_common_members.get(cb_key, set())
+        else:
+            cb_member_names = None
         cb_bindings = []
         for m in cb.members:
             if not (hasattr(m, 'name') and m.name):
                 continue
             mname = m.name.lower()
-            if mname not in declared_names:
+            if cb_member_names is not None:
+                if mname not in cb_member_names:
+                    continue
+            elif mname not in declared_names:
                 continue
             if mname in exclude:
                 continue

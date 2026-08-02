@@ -38,6 +38,10 @@ class SourceLocation:
 
     def __str__(self) -> str:
         f = self.file or "<unknown>"
+        # line/col are 1-based; (0, 0) means "no position known".  Rendering
+        # "file:0:0" would falsely claim a position exists, so omit it.
+        if self.line == 0 and self.col == 0:
+            return f
         return f"{f}:{self.line}:{self.col}"
 
 
@@ -159,12 +163,28 @@ class DiagnosticCollector:
 
     # ── Output ────────────────────────────────────────────────
 
-    def report(self, max_errors: int = 50) -> str:
-        """Format all diagnostics as a human-readable report."""
+    # Severity ranking (least → most severe).  Higher rank = more urgent.
+    _SEVERITY_RANK = {
+        DiagnosticSeverity.NOTE: 0,
+        DiagnosticSeverity.WARNING: 1,
+        DiagnosticSeverity.ERROR: 2,
+    }
+
+    def report(self, min_severity: DiagnosticSeverity = DiagnosticSeverity.ERROR,
+               max_errors: int = 50) -> str:
+        """Format diagnostics at or above ``min_severity`` as a readable report.
+
+        The default ``min_severity=ERROR`` suppresses warnings and notes from
+        normal output; pass ``min_severity=WARNING`` / ``NOTE`` to surface more
+        detail.  ``to_json()`` always retains the full set regardless of level.
+        """
         lines = []
         error_n = 0
         warn_n = 0
+        min_rank = self._SEVERITY_RANK[min_severity]
         for d in self.diagnostics:
+            if self._SEVERITY_RANK[d.severity] < min_rank:
+                continue
             if d.severity == DiagnosticSeverity.ERROR:
                 error_n += 1
                 if error_n <= max_errors:

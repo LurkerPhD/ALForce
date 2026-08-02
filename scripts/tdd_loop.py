@@ -40,7 +40,7 @@ DEFAULT_MAX_ITER = 100
 PYTHON_RUNNER = shutil.which("pypy3") or sys.executable
 # copilot 环境变量
 # ── Agent environment auto-loaded from .vscode/agent.json by agent_runner ──
-_here = Path(__file__).resolve().parent
+_here = Path(__file__).resolve().parent.parent
 
 # ── Default paths for todo.md generation ──
 PROJECT_ROOT = _here
@@ -245,7 +245,7 @@ def main():
         elif cleaned.startswith("[ ]"):
             cleaned = cleaned[3:]
         test_stem = cleaned.split()[0].split("(")[0].strip()
-        run_args = [PYTHON_RUNNER, "run.py"] + cfg["tests"]["args"]
+        run_args = [PYTHON_RUNNER, "scripts/run.py"] + cfg["tests"]["args"]
         rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
         if rc_test == 0 and "(测试案例 " in test_name:

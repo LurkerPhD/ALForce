@@ -98,13 +98,17 @@ class TestCommonBlocks:
     def test_common_block_storage(self):
         cb = CppCommonBlock(name="blk", cpp_name="blk_", size=16)
         cpp = emit_translation_unit(_tu(common_blocks=[cb]))
-        assert "// COMMON /blk/ (16 bytes)" in cpp
-        assert "char blk_[16] __attribute__((weak));" in cpp
+        # Common storage is centralized in common_blocks.cpp — per-file .cpp
+        # must NOT re-declare it.
+        assert "char blk_" not in cpp
+        assert "__attribute__((weak))" not in cpp
+        src = emit_common_blocks_source([cb])
+        assert "char blk_[16];" in src
 
     def test_common_block_default_size(self):
         cb = CppCommonBlock(name="blk", cpp_name="blk_")
-        cpp = emit_translation_unit(_tu(common_blocks=[cb]))
-        assert "char blk_[8] __attribute__((weak));" in cpp
+        src = emit_common_blocks_source([cb])
+        assert "char blk_[8];" in src
 
     def test_common_blocks_header_emits_extern(self):
         cb = CppCommonBlock(name="blk", cpp_name="blk_", size=8)

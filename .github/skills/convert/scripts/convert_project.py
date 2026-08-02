@@ -31,7 +31,7 @@ import threading
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
-RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
+RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 STATE_FILE = 'f2c_state.json'
 
 _C = {

@@ -27,7 +27,7 @@ import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RUN_PIPELINE = PROJECT_ROOT / "run_pipeline.py"
+RUN_PIPELINE = PROJECT_ROOT / "scripts" / "run_pipeline.py"
 SEEDS = (0, 1, 2)
 
 

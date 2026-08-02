@@ -96,7 +96,7 @@ macro(deepf2c_setup)
 
     # Pipeline Python scripts
     file(GLOB_RECURSE F2C_PIPELINE_DEPS
-        "${F2C_PROJ_ROOT}/run_pipeline.py"
+        "${F2C_PROJ_ROOT}/scripts/run_pipeline.py"
         "${F2C_PROJ_ROOT}/src/pipeline*.py"
         "${F2C_PROJ_ROOT}/src/ast_nodes.py"
         "${F2C_PROJ_ROOT}/src/steps/*.py"
@@ -111,7 +111,7 @@ macro(deepf2c_setup)
 endmacro()
 
 function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
-    set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/run_pipeline.py")
+    set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/scripts/run_pipeline.py")
     foreach(f ${source_files})
         list(APPEND cmd "${f}")
     endforeach()

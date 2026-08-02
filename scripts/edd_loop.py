@@ -158,7 +158,7 @@ if str(PROJECT_ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / 'scripts'))
 from agent_runner import run_agent
 
-RUN_PIPELINE = PROJECT_ROOT / 'run_pipeline.py'
+RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 
 STATE_FILE = 'f2c_state.json'
 
@@ -663,7 +663,7 @@ def _run_agent_wrapper(prompt: str, agent: str, label: str,
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
     print(f"    [{_C['cyan']}verify{_C['reset']}] run.py --filter {test_name} ...")
-    vr = subprocess.run([sys.executable, 'run.py', test_name],
+    vr = subprocess.run([sys.executable, 'scripts/run.py', test_name],
                         capture_output=True, text=True, cwd=PROJECT_ROOT, timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
     # Print run.py output so the user sees the result
@@ -720,7 +720,7 @@ def _verify_test_passes_fortran(test_name: str) -> bool:
 def _run_full_regression() -> tuple[int, str]:
     """Run python3 run.py full regression. Print output and return (exit_code, output)."""
     print(f"    [{_C['cyan']}regression{_C['reset']}] python3 run.py ...")
-    r = subprocess.run([sys.executable, 'run.py'], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, 'scripts/run.py'], capture_output=True, text=True,
                        cwd=PROJECT_ROOT, timeout=3600)
     out = (r.stdout or '') + '\n' + (r.stderr or '')
     for line in out.splitlines():
@@ -1437,7 +1437,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
 
                 # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
                 print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py for TDD fix ...")
-                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'tdd_loop.py'),
+                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py'),
                            '--agent', agent]
                 try:
                     lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)

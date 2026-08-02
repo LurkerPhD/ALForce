@@ -15,7 +15,7 @@ import sys, os, json, subprocess, tempfile, shutil
 # Paths
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", ".."))
-RUN_PIPELINE = os.path.join(PROJ_ROOT, "run_pipeline.py")
+RUN_PIPELINE = os.path.join(PROJ_ROOT, "scripts", "run_pipeline.py")
 
 # Test sources
 SOURCES = [

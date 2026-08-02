@@ -474,6 +474,29 @@ def _update_todo_and_exit(fc_filter=None, int8_filter=None) -> None:
     sys.exit(0)
 
 
+def _run_unit_tests() -> tuple[int, int]:
+    """Run the pytest unit tests (tests/unit/). Returns (passed, failed)."""
+    cmd = [sys.executable, "-m", "pytest", str(TEST_DIR / "unit"),
+           "-q", "-p", "no:cacheprovider", "--no-cov"]
+    print(f"\n{ts()} {bold('Running unit tests (pytest)...')}")
+    t = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=PROJECT_ROOT)
+    out = (r.stdout or "") + (r.stderr or "")
+    m_pass = re.search(r"(\d+) passed", out)
+    m_fail = re.search(r"(\d+) failed", out)
+    passed = int(m_pass.group(1)) if m_pass else 0
+    failed = int(m_fail.group(1)) if m_fail else 0
+    elapsed = time.time() - t
+    if failed:
+        print(f"{ts()} {red(f'Unit: {passed} passed, {failed} failed')} ({elapsed:.1f}s)")
+        for line in out.splitlines():
+            if "FAILED" in line:
+                print(f"  {line}")
+    else:
+        print(f"{ts()} {green(f'Unit: {passed} passed')} ({elapsed:.1f}s)")
+    return passed, failed
+
+
 def main():
     p = argparse.ArgumentParser(description="DeepF2C Test Runner")
     p.add_argument("names", nargs="*", help="Test names (default: all)")
@@ -504,6 +527,10 @@ def main():
         return None if val is None else (val == 8)
 
     # ── Single-config path: --fc and/or -i explicitly given ──
+    unit_failed = 0
+    if not args.names and not args.filter and not args.update_only and not args.dry_run:
+        _p, unit_failed = _run_unit_tests()
+
     if args.fc is not None:
         rc = 0
         if not args.update_only:
@@ -512,9 +539,9 @@ def main():
         # which case we skip tests and just regenerate)
         _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
         if args.fix:
-            subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
+            subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')],
                            cwd=PROJECT_ROOT)
-        sys.exit(rc)
+        sys.exit(1 if (rc or unit_failed) else 0)
 
     # ── --update-only: regenerate todo.md from existing logs ──
     if args.update_only:
@@ -542,10 +569,10 @@ def main():
     _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
 
     if args.fix:
-        subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'tdd_loop.py')],
+        subprocess.run([sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')],
                        cwd=PROJECT_ROOT)
 
-    if any(exit_codes):
+    if any(exit_codes) or unit_failed:
         sys.exit(1)
     sys.exit(0)
 

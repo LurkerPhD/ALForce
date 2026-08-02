@@ -192,7 +192,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "_WRITE_NAMELIST": "f2c::write_namelist",
     "_READ_NAMELIST":  "f2c::read_namelist",
     "_SPRINTF":        "f2c::sprintf",
-    "_READ_STR":       "f2c::read_str",
+    "_SSCANF":        "f2c::sscanf",
     "_INQUIRE_FILE":   "f2c::inquire_file",
     "_INQUIRE":        "f2c::inquire",
 }

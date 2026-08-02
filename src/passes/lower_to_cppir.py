@@ -123,10 +123,37 @@ class LowerToCppIRPass(Pass):
 
     def __init__(self):
         self._dc = DiagnosticCollector()
+        # Per-unit LowerContext cache.  The per-unit lowering state
+        # (unit name, params, ENTRY names, flow, ...) is set once at the
+        # start of each unit and does not change while its body is lowered,
+        # so rebuilding the context per statement is wasted work.  The cache
+        # is invalidated at every unit/context switch and whenever
+        # ``_stmt_func_names`` mutates mid-unit (see _lower_hir_assign).
+        self._lctx_cache: Optional[LowerContext] = None
+        self._lctx_cache_dirty: bool = False
+
+    def _invalidate_lctx(self) -> None:
+        """Discard the per-unit LowerContext cache.
+
+        Call whenever the per-unit lowering context (_current_unit_name,
+        params, ENTRY names, ...) changes, so the next _build_lower_ctx
+        rebuilds with the fresh context.
+        """
+        self._lctx_cache = None
+        self._lctx_cache_dirty = False
 
     # ── LowerContext builder ─────────────────────────────────────────
 
     def _build_lower_ctx(self) -> LowerContext:
+        """Return the LowerContext for the current unit, cached per unit."""
+        if self._lctx_cache is not None and not self._lctx_cache_dirty:
+            return self._lctx_cache
+        ctx = self._build_lower_ctx_uncached()
+        self._lctx_cache = ctx
+        self._lctx_cache_dirty = False
+        return ctx
+
+    def _build_lower_ctx_uncached(self) -> LowerContext:
         """Build an immutable LowerContext from current Pass state.
 
         Called at the start of lowering each unit/entry, so the context
@@ -186,6 +213,7 @@ class LowerToCppIRPass(Pass):
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             shadowed_vars=shadowed_by_unit.get(cur_unit, set()).copy(),
+            cray_pointer_names=ctx_pass.cray_pointer_names,
             call_arg_counts=ctx_pass.call_arg_counts,
             int_width=ctx_pass.int_width,
             real_width=ctx_pass.real_width,
@@ -757,6 +785,7 @@ class LowerToCppIRPass(Pass):
                 raw_result_name = ''
         self._current_result_name = raw_result_name
         self._current_hu = hu
+        self._invalidate_lctx()
 
         # Pre-load flow analysis for this unit (from FlowAnalysisPass)
         flow_info_all = ctx.flow_info or {}
@@ -1025,19 +1054,13 @@ class LowerToCppIRPass(Pass):
                         continue
                     if _vname not in param_names and _vname not in entry_param_names:
                         local_save_vars.add(_vname)
-        # For units with ENTRY points, hoist ALL local variables to file-level
-        # statics so that each C++ entry function shares the same storage
-        # (Fortran semantics: ENTRY points share the parent subroutine's
-        # local variable stack frame).
-        if hu.entries:
-            for _vname in declared:
-                _gs_sym = gs.get(_vname)
-                if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
-                    continue
-                if _vname in _entry_func_names:
-                    continue
-                if _vname not in param_names and _vname not in entry_param_names:
-                    local_save_vars.add(_vname)
+        # NOTE: ENTRY points share the parent subroutine's local variable
+        # stack frame only WITHIN one invocation.  Since a call to one entry
+        # never falls through into another entry point, non-SAVE locals must
+        # stay function-local (fresh per call) — hoisting them to file-level
+        # statics would wrongly make them persist across calls.  Only
+        # genuinely SAVE'd/DATA-initialized variables (already in
+        # local_save_vars) are hoisted below.
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
@@ -1181,7 +1204,6 @@ class LowerToCppIRPass(Pass):
 
         # ── COMMON refs (filter to only blocks this unit references) ──
         from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim
-        unit_declared_names = {vname.lower() for vname in declared}
         unit_common_block_names: Set[str] = set()
         # Collect per-unit DIMENSION declarations so COMMON variables in this
         # unit use their own declared array size, not the merged max from
@@ -1228,9 +1250,6 @@ class LowerToCppIRPass(Pass):
                             ct = v.cpp_type
                             if isinstance(ct, _CppArrT) and ct.extents and vn not in unit_var_extents:
                                 unit_var_extents[vn] = list(ct.extents)
-            if hasattr(s, 'variables'):
-                for v in s.variables:
-                    unit_declared_names.add(v.name.lower())
         # Per-unit implicit type overrides for COMMON variables.
         # Each file may have different IMPLICIT rules for the same COMMON
         # variable (e.g., one file has IMPLICIT INTEGER (A-Z), another
@@ -1246,11 +1265,19 @@ class LowerToCppIRPass(Pass):
                             unit_explicit_declared.add(v.name.lower())
         unit_key = (hu.file_id, hu.name.lower()) if (hu.file_id and hu.name) else None
         unit_imp_rules = ctx.unit_implicit_rules.get(unit_key, {}) if (unit_key and ctx.unit_implicit_rules) else {}
+        # Per-block COMMON member names THIS unit declares.  Matching must be
+        # per block: a variable declared in /SYSTEM/ by this unit may share a
+        # name with a member of the merged /blank/ layout (from another file),
+        # and must NOT be bound into /blank/.
+        unit_common_members_by_block: Dict[str, Set[str]] = {}
         unit_common_member_names = set()
         for s in hu.body:
             if isinstance(s, _HirD) and s.var_type == "COMMON":
+                cn = s.common_name.lower() if s.common_name else "_blank_"
+                mset = unit_common_members_by_block.setdefault(cn, set())
                 for v in s.variables:
                     if v.name:
+                        mset.add(v.name.lower())
                         unit_common_member_names.add(v.name.lower())
         from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT
         unit_common_var_types: Dict[str, CppType] = {}
@@ -1294,17 +1321,20 @@ class LowerToCppIRPass(Pass):
                         _exclude_vars.add(_last)
 
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
-            common_blocks, unit_declared_names, param_names,
+            common_blocks, unit_common_member_names, param_names,
             unit_common_block_names, unit_var_extents, unit_common_var_types,
-            exclude_vars=_exclude_vars, default_int_width=ctx.int_width)
+            exclude_vars=_exclude_vars,
+            unit_common_members=unit_common_members_by_block,
+            default_int_width=ctx.int_width)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
 
-        # Move COMMON bindings to early_decls so they are emitted BEFORE the
-        # void* dereference block (which may reference COMMON variables).
+        # Move COMMON bindings to early_decls (emitted as a group, before the
+        # void* dereference block).  Array-parameter views may reference COMMON
+        # variables in their extents, so the bindings must precede the derefs.
         early_decls = common_body
         _remaining = []
         for _s in body:
@@ -1473,6 +1503,7 @@ class LowerToCppIRPass(Pass):
                 self._current_result_name = _c_result_name
                 # Child has no own contained functions (nested contains not supported)
                 self._current_contained_names = set()
+                self._invalidate_lctx()  # context switched to child
 
                 # Pre-populate declared with child params (so they're known as params)
                 child_declared: Dict[str, CppType] = {}
@@ -1526,6 +1557,7 @@ class LowerToCppIRPass(Pass):
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
             self._current_result_name = saved_result_name
+            self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
             # so captured host variables (like `cc`) are in scope.
@@ -1684,6 +1716,7 @@ class LowerToCppIRPass(Pass):
         if is_stmt_func:
             name = stmt.target.name.lower()
             self._stmt_func_names.add(name)
+            self._lctx_cache_dirty = True  # ctx.stmt_func_names must refresh
 
         # Pre-process: function return value renaming for direct assignments
         # The HIR-level lowering handles the rest
@@ -1743,11 +1776,13 @@ class LowerToCppIRPass(Pass):
                                unit_var_extents=None,
                                unit_var_types=None,
                                exclude_vars=None,
+                               unit_common_members=None,
                                default_int_width=4):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
                                       unit_common_block_names, unit_var_extents,
                                       unit_var_types, exclude_vars,
+                                      unit_common_members,
                                       default_int_width=default_int_width)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):

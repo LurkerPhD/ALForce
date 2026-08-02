@@ -149,7 +149,7 @@ def run_transpile(work_dir, output_dir,
     del parse_result
 
     dc = pipeline_result.diagnostics
-    if dc.has_errors or dc.warning_count:
+    if dc.has_errors:
         print(dc.report(), file=sys.stderr)
 
     n_implicit = sum(len(v) for v in ctx.implicit_types.values())

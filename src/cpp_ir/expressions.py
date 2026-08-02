@@ -504,6 +504,8 @@ class CppF2CCommonBind(CppExpression):
     """F2C_COMMON(block), member1, member2, ... — COMMON block binding macro."""
     block_name: str = ""
     safe_block: str = ""                 # precomputed in __post_init__
+    block_size: int = 0                  # total bytes (for the source comment)
+    comment_name: str = ""               # raw Fortran block name (for the comment)
     members: List[str] = field(default_factory=list)
 
     def __post_init__(self):
@@ -515,6 +517,16 @@ class CppF2CCommonBind(CppExpression):
             if name.endswith('_'):
                 name = name[:-1]
             self.safe_block = safe_ident(name)
+        if not self.comment_name:
+            name = self.block_name
+            if name.endswith('_'):
+                name = name[:-1]
+            self.comment_name = name
+
+    def comment(self) -> str:
+        """Original Fortran COMMON declaration as a source comment."""
+        sz = self.block_size or 8
+        return f"// COMMON /{self.comment_name}/ ({sz} bytes)"
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return f"F2C_COMMON({self.safe_block}), {', '.join(self.members)}"

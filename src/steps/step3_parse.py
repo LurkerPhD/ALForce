@@ -112,8 +112,6 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
 
     return {
         "status": "ok",
-        "tokens": [{"kind": t.kind.name, "value": t.value, "line": t.line, "col": t.col}
-                    for t in tokens],
         "units": units_dict,
         "errors": result_errors,
         "diagnostics": parse_diags,
@@ -122,46 +120,77 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
     }
 
 
-def run_parse(work_dir: str, force: bool = False) -> dict:
+def _parse_file_worker(finfo: dict) -> dict:
+    """Parse a single preprocessed file (runs in a worker process).
+
+    Standalone module-level function so it is picklable by the process pool.
+    Returns the same per-file result dict run_parse assembles.
+    """
+    source_path = finfo["source_path"]
+    text = finfo["preprocessed_text"]
+
+    fmt = finfo.get("format", "")
+    if fmt == "fixed":
+        is_free = False
+    elif fmt == "free":
+        is_free = True
+    else:
+        is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
+
+    result = parse_file(text, source_path, is_free)
+    result["id"] = finfo["id"]
+    result["source_path"] = source_path
+    return result
+
+
+def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:
     """Parse all preprocessed files and return parse_result dict.
+
+    Files are independent, so they are parsed in parallel across worker
+    processes (``ProcessPoolExecutor``).  Results are collected in input
+    order so parse.json is byte-identical to a serial run.  Falls back to
+    serial when only one worker is available or the pool cannot start.
 
     Also writes parse.json to work_dir for caching/debugging.
     """
     setup_logging(work_dir, "step3_parse")
 
     preproc = read_json(work_dir, "preproc.json")
+    files = preproc["files"]
+
+    if jobs <= 0:
+        jobs = min(os.cpu_count() or 1, len(files))
+
+    if jobs <= 1 or len(files) <= 1:
+        results = [_parse_file_worker(f) for f in files]
+    else:
+        # multiprocessing.Pool.imap is used instead of ProcessPoolExecutor.map:
+        # the latter serializes each task/result through separate queues with
+        # heavy overhead (~10s for this workload), while Pool.imap with a
+        # chunksize transfers batched results in ~1.5s.
+        from multiprocessing import Pool
+        chunksize = max(1, min(32, len(files) // (jobs * 4)))
+        try:
+            with Pool(processes=jobs) as pool:
+                results = list(pool.imap(_parse_file_worker, files, chunksize=chunksize))
+        except (OSError, EOFError, BrokenPipeError):
+            # Pool unavailable (e.g. restricted fork / low memory) → serial.
+            results = [_parse_file_worker(f) for f in files]
 
     parse_result = {
         "step": "parse",
-        "files": [],
+        "files": results,
     }
 
-    for finfo in preproc["files"]:
-        file_id = finfo["id"]
-        source_path = finfo["source_path"]
-        text = finfo["preprocessed_text"]
-
-        fmt = finfo.get("format", "")
-        if fmt == "fixed":
-            is_free = False
-        elif fmt == "free":
-            is_free = True
-        else:
-            is_free = source_path.endswith((".f90", ".F90", ".f95", ".F95", ".f03", ".F03", ".f08", ".F08"))
-
-        result = parse_file(text, source_path, is_free)
-        result["id"] = file_id
-        result["source_path"] = source_path
-        parse_result["files"].append(result)
-
+    for result in results:
         status = "OK" if result["status"] == "ok" else "FAIL"
-        print(f"  [{status}] {source_path}")
+        print(f"  [{status}] {result['source_path']}")
 
     write_json(work_dir, "parse.json", parse_result)
 
-    ok_count = sum(1 for f in parse_result["files"] if f["status"] == "ok")
-    fail_count = len(parse_result["files"]) - ok_count
-    print(f"Parsed {ok_count}/{len(parse_result['files'])} file(s) successfully")
+    ok_count = sum(1 for f in results if f["status"] == "ok")
+    fail_count = len(results) - ok_count
+    print(f"Parsed {ok_count}/{len(results)} file(s) successfully")
 
     return parse_result
 

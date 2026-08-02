@@ -112,13 +112,26 @@ class TestCollector:
         c = DiagnosticCollector()
         for i in range(60):
             c.warning(f"W{i}", "m")
-        report = c.report(max_errors=50)
+        report = c.report(min_severity=DiagnosticSeverity.WARNING, max_errors=50)
         assert "more warnings" in report
 
-    def test_report_includes_note_always(self):
+    def test_report_hides_warnings_by_default(self):
+        c = DiagnosticCollector()
+        c.warning("W1", "hidden")
+        c.note("N1", "hidden too")
+        assert c.report() == ""
+
+    def test_report_default_shows_only_errors(self):
+        c = DiagnosticCollector()
+        c.warning("W1", "noise")
+        c.error("E1", "boom")
+        assert "boom" in c.report()
+        assert "noise" not in c.report()
+
+    def test_report_includes_note_when_requested(self):
         c = DiagnosticCollector()
         c.note("N1", "info")
-        assert "info" in c.report()
+        assert "info" in c.report(min_severity=DiagnosticSeverity.NOTE)
 
     def test_to_json(self):
         c = DiagnosticCollector()

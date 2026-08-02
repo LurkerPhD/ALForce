@@ -53,6 +53,7 @@ class LowerContext:
     stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
     shadowed_vars: Set[str] = field(default_factory=set)  # vars whose names shadow function names
+    cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee
 
     # ── ABI / type system ──
     int_width: int = 4

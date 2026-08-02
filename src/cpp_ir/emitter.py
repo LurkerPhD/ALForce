@@ -26,7 +26,7 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppForallIndex,
 )
-from src.cpp_ir.expressions import CppExpression
+from src.cpp_ir.expressions import CppExpression, CppF2CCommonBind
 from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
 
@@ -335,9 +335,9 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
     # ── Internal READ ──
     if stmt.internal_file:
         if not fmt or fmt == "*":
-            chain = _RN("_READ_STR") + "(" + stmt.internal_file + ")"
+            chain = _RN("_SSCANF") + "(" + stmt.internal_file + ")"
         else:
-            chain = f"{_RN('_READ_STR')}({stmt.internal_file}, {fmt})"
+            chain = f"{_RN('_SSCANF')}({stmt.internal_file}, {fmt})"
         if stmt.iostat_var:
             chain += f".iostat({stmt.iostat_var})"
         item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
@@ -622,6 +622,9 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
     elif isinstance(stmt, CppVarDecl):
         _emit_var_decl(stmt, lines, indent)
     elif isinstance(stmt, CppExprStmt):
+        if isinstance(stmt.expr_obj, CppF2CCommonBind):
+            # Annotate each COMMON binding with its Fortran declaration.
+            lines.append("    " * indent + stmt.expr_obj.comment())
         lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
     elif isinstance(stmt, CppReturn):
         if stmt.value_expr is not None:
@@ -735,13 +738,16 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     lines.append("    " * indent + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
-    # Early decls (PARAMETER constants) before void* deref
+    # Early decls (PARAMETER constants + COMMON bindings) before the void*
+    # dereference block: array-parameter views may reference COMMON variables
+    # in their extents, so the COMMON bindings must already be in scope.
     if func.early_decls:
         for s in func.early_decls:
             _emit_statement(s, lines, i)
         lines.append("")
 
-    # Void* dereference block
+    # Void* dereference block — the ABI entry: restore typed references
+    # from the raw void* parameters after the early declarations.
     deref_lines, _ = expand_void_params(func.params)
     if deref_lines:
         for dl in deref_lines:

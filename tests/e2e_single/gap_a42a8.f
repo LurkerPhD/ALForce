@@ -90,4 +90,66 @@ C
       END
 
         program main
-        end
+        REAL A, B, C(2)
+        CHARACTER*4 KA, KB
+        CHARACTER*8 KC
+        COMMON /SYSTEM/ DUMMY(40), NCPW
+C
+C     NCPW = 4  (32-bit words, i.e. < 8)
+        NCPW = 4
+C
+        A = 4habcd
+        B = 4hefgh
+        C(1) = 0.0
+        C(2) = 0.0
+        CALL A4 2 A8 (A, B, C)
+        WRITE (*, 100) 'A4_2_A8  C(1)=', C(1), ' C(2)=', C(2)
+C
+        KC = '--------'
+        CALL A4 2 K8 (A, B, KC)
+        WRITE (*, 110) 'A4_2_K8  KC=', KC
+C
+        KA = '----'
+        CALL A4 2 K4 (A, KA, 0)
+        WRITE (*, 120) 'A4_2_K4  KA=', KA
+C
+        KA = 'ABCD'
+        A = 0.0
+        CALL K4 2 A4 (KA, A, 0)
+        WRITE (*, 100) 'K4_2_A4  A=', A
+C
+        KA = 'EFGH'
+        KB = 'IJKL'
+        KC = '--------'
+        CALL K4 2 K8 (KA, KB, KC)
+        WRITE (*, 110) 'K4_2_K8  KC=', KC
+C
+        KA = 'MNOP'
+        KB = 'QRST'
+        C(1) = 0.0
+        C(2) = 0.0
+        CALL K4 2 A8 (KA, KB, C)
+        WRITE (*, 100) 'K4_2_A8  C(1)=', C(1), ' C(2)=', C(2)
+C
+        CALL A8 2 K8 (C, KC, 0)
+        WRITE (*, 110) 'A8_2_K8  KC=', KC
+C
+        KC = 'ABCDEFGH'
+        C(1) = 0.0
+        C(2) = 0.0
+        CALL K8 2 A8 (KC, C, 0)
+        WRITE (*, 100) 'K8_2_A8  C(1)=', C(1), ' C(2)=', C(2)
+C
+C     NCPW = 8  (64-bit words, i.e. >= 8)
+        NCPW = 8
+        A = 1.0
+        B = 2.0
+        C(1) = 0.0
+        C(2) = 0.0
+        CALL A4 2 A8 (A, B, C)
+        WRITE (*, 100) 'NCPW8 A4_2_A8  C(1)=', C(1)
+C
+ 100    FORMAT (A, F20.8, A, F20.8)
+ 110    FORMAT (A, A8)
+ 120    FORMAT (A, A4)
+        END

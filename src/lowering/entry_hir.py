@@ -229,6 +229,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Temporarily override has_alt_return for entry context (restore later)
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
     pass_inst._current_has_alt_return = has_alt_return
+    pass_inst._invalidate_lctx()  # entry context differs from parent unit
     if body_index < 0 or body_index >= len(hu.body):
         body_index = len(hu.body)
     for i in range(body_index, end_idx):
@@ -270,6 +271,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_params = saved_unit_params
     pass_inst._current_unit_name = saved_unit_name
+    pass_inst._invalidate_lctx()  # parent context restored
 
     # ── Implicit variable declarations for entry body ──
     implicit_types = ctx.implicit_types or {}
@@ -297,8 +299,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         if isinstance(stmt, HirDeclaration):
             saved_params = getattr(pass_inst, '_current_unit_params', set())
             pass_inst._current_unit_params = set()
+            pass_inst._invalidate_lctx()
             r = pass_inst._lower_hir_decl(stmt, ctx, inherited_declared)
             pass_inst._current_unit_params = saved_params
+            pass_inst._invalidate_lctx()
             if r:
                 for d in r:
                     if (isinstance(d, CppVarDecl)

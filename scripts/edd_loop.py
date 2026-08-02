@@ -156,7 +156,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / 'scripts'))
-from agent_runner import load_agent_config, run_agent
+from agent_runner import load_agent_config, list_agent_names, run_agent
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 
@@ -1554,7 +1554,8 @@ def main() -> None:
                         help='Continue after failures')
     parser.add_argument('--fix', action='store_true',
                         help='Auto-fix failures on FAIL/DIFF/TIMEOUT')
-    parser.add_argument('--agent', default=None,
+    agent_choices = list_agent_names()
+    parser.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                         help='Agent profile name (default: config.json first profile)')
     parser.add_argument('--incremental', '-i', action='store_true',
                         help='Incremental build (preserve .o files)')

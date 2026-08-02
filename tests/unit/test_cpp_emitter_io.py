@@ -186,7 +186,7 @@ class TestReadVariants:
         r = CppReadStmt(unit="5", fmt="*", internal_file="buf",
                         items=[CppVariableRef(name="x")])
         cpp = _emit_func(_func(body=[r]))
-        assert "f2c::read_str(buf), x" in cpp
+        assert "f2c::sscanf(buf), x" in cpp
 
     def test_read_internal_with_err(self):
         r = CppReadStmt(unit="5", fmt="*", internal_file="buf", err_label=30,

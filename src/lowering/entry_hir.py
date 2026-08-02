@@ -281,16 +281,31 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     all_entry_names_lower = {e.name.lower() for e in hu.entries}
     parent_func_name_lower = hu.name.lower() if is_func else ""
 
+    # Collect COMMON block names and per-block member names declared by the
+    # parent unit.  Only these members are bound into COMMON storage for the
+    # entry; a LOCAL variable that merely shares a name with a member of
+    # another file's merged COMMON block stays function-local.
+    entry_common_block_names: Set[str] = set()
+    entry_common_members_by_block: Dict[str, Set[str]] = {}
+    for s in hu.body:
+        if isinstance(s, HirDeclaration) and s.var_type == "COMMON":
+            cn = s.common_name.lower() if s.common_name else "_blank_"
+            entry_common_block_names.add(cn)
+            mset = entry_common_members_by_block.setdefault(cn, set())
+            for v in s.variables:
+                if v.name:
+                    mset.add(v.name.lower())
+    unit_common_member_names: Set[str] = set()
+    for mset in entry_common_members_by_block.values():
+        unit_common_member_names |= mset
+
     # Inherit HirDeclaration statements from before entry point
     inherited_decls = []
     inherited_declared: Dict[str, CppType] = {}
-    common_names = {m.name.lower() for cb in common_blocks
-                    if hasattr(cb, 'members')
-                    for m in cb.members if hasattr(m, 'name') and m.name}
     entry_param_names = {hp.name.lower() for hp in entry.params}
     # SAVE'd variables hoisted to file-level statics — skip local redecl
     static_names = {gv.name.lower() for gv in file_static_vars}
-    skip_names_raw = common_names | entry_param_names | static_names
+    skip_names_raw = unit_common_member_names | entry_param_names | static_names
     # Also include safe-identified variants (e.g. C++ keyword 'int' → 'int_')
     # since _lower_hir_decl produces CppVarDecl names via _safe_ident()
     skip_names = skip_names_raw | {_safe_ident(n) for n in skip_names_raw}
@@ -532,16 +547,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                            if hasattr(cb, 'members')
                            for m in cb.members if hasattr(m, 'name') and m.name}
     entry_skip_names |= collect_cpp_var_names(entry_body) & common_member_names
-    # Collect COMMON block names declared by parent unit
-    entry_common_block_names: Set[str] = set()
-    for s in hu.body:
-        if isinstance(s, _HirD) and s.var_type == "COMMON":
-            cn = s.common_name.lower() if s.common_name else "_blank_"
-            entry_common_block_names.add(cn)
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
         unit_common_block_names=entry_common_block_names,
+        unit_common_members=entry_common_members_by_block,
         default_int_width=ctx.int_width)
     entry_early_decls = common_entry_decls
 

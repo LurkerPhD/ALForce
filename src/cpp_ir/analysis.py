@@ -8,7 +8,7 @@ and maintain clear layer separation.
 """
 
 from __future__ import annotations
-from typing import List
+from typing import List, Set
 
 from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppFor, CppWhile, CppIf,
@@ -40,3 +40,80 @@ def body_has_goto_to(stmts: List[CppStatement], target_label: int) -> bool:
                 if body_has_goto_to(c.body, target_label):
                     return True
     return False
+
+
+def collect_cpp_var_names(stmts: List[CppStatement]) -> Set[str]:
+    """Collect all variable reference names from a CppIR statement list.
+
+    Recursively traverses the CppIR tree (statements and expressions) and
+    returns the ``name`` of every referenced variable — covering scalar
+    references (``CppVariableRef``), array references (``CppFortranArrayRef``
+    / ``CppArrayRef``), character substrings (``CppSubstringRef`` /
+    ``CppSubstringWrite``), slice/row/column references, and I/O statement
+    variables (unit, internal file, IOSTAT).  Used by ENTRY lowering to
+    determine which COMMON members an entry function body actually references,
+    so that only those members receive F2C_COMMON bindings (a COMMON member
+    used only in an array expression or I/O context never appears as a local
+    ``CppVarDecl``).
+    """
+    import re
+    from dataclasses import fields, is_dataclass
+    from src.cpp_ir.expressions import (
+        CppExpression, CppVariableRef, CppFortranArrayRef, CppArrayRef,
+        CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef,
+        CppColRef, CppVoidPtrRef,
+    )
+    from src.cpp_ir.nodes import (
+        CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
+        CppInquireStmt, CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
+    )
+
+    _NAMED_EXPRS = (CppVariableRef, CppFortranArrayRef, CppArrayRef,
+                    CppSubstringRef, CppSubstringWrite, CppSliceRef,
+                    CppRowRef, CppColRef, CppVoidPtrRef)
+
+    _IO_STMTS = (CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
+                 CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
+                 CppEndfileStmt)
+
+    _IDENT_RE = re.compile(r'^[A-Za-z_]\w*')
+
+    names: Set[str] = set()
+
+    def _visit_value(val):
+        if val is None:
+            return
+        if isinstance(val, CppExpression):
+            _visit_expr(val)
+        elif isinstance(val, CppStatement):
+            _visit_stmt(val)
+        elif isinstance(val, list):
+            for item in val:
+                _visit_value(item)
+
+    def _visit_expr(expr):
+        if isinstance(expr, _NAMED_EXPRS):
+            if expr.name:
+                names.add(expr.name)
+        if is_dataclass(expr):
+            for f in fields(expr):
+                _visit_value(getattr(expr, f.name))
+
+    def _visit_stmt(stmt):
+        if isinstance(stmt, _IO_STMTS):
+            # unit may be a numeric literal ("6") or a variable; internal_file
+            # may carry array-subscript syntax ("buf(1)").  Extract only the
+            # leading identifier so variable names are collected either way.
+            for field_name in ('unit', 'internal_file', 'iostat_var'):
+                v = getattr(stmt, field_name, None)
+                if isinstance(v, str) and v:
+                    m = _IDENT_RE.match(v)
+                    if m:
+                        names.add(m.group(0))
+        if is_dataclass(stmt):
+            for f in fields(stmt):
+                _visit_value(getattr(stmt, f.name))
+
+    for s in stmts:
+        _visit_stmt(s)
+    return names

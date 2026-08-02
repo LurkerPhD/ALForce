@@ -520,6 +520,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_skip_names |= {k.lower() for k in entry_declared}
     entry_skip_names |= {hp.name.lower() for hp in hu.params}
     entry_skip_names |= {hp.name.lower() for hp in entry.params}
+    # Also bind COMMON members that are referenced (not merely declared) by the
+    # entry body or its shared tail code — e.g. ``ncpw`` used only inside an
+    # ``IF (ncpw < 8)`` expression never appears as a local CppVarDecl.
+    from src.cpp_ir.analysis import collect_cpp_var_names
+    common_member_names = {m.name.lower() for cb in common_blocks
+                           if hasattr(cb, 'members')
+                           for m in cb.members if hasattr(m, 'name') and m.name}
+    entry_skip_names |= collect_cpp_var_names(entry_body) & common_member_names
     # Collect COMMON block names declared by parent unit
     entry_common_block_names: Set[str] = set()
     for s in hu.body:

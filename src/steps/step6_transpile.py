@@ -9,6 +9,40 @@ import argparse
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 
 
+def _bundle_runtime(output_dir: str) -> None:
+    """Make the generated output self-contained w.r.t. the runtime headers.
+
+    Generated code starts with ``#include "runtime/common.h"`` and relies on
+    the compiler seeing a ``runtime/`` directory on its include path.  The
+    output directory is always on that path, so exposing ``src/runtime``
+    under ``<output_dir>/runtime`` lets the generated ``.cpp``/``.h`` compile
+    regardless of any other ``-I`` flags the consumer supplies.  A symlink
+    keeps the bundle in sync with ``src/runtime``; on filesystems without
+    symlink support the runtime tree is copied instead (build artifacts such
+    as precompiled headers, depfiles and object files are omitted).
+    """
+    runtime_src = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
+    runtime_dst = os.path.join(output_dir, "runtime")
+    if not os.path.isdir(runtime_src):
+        return
+    if os.path.islink(runtime_dst) or os.path.isdir(runtime_dst):
+        return
+    os.makedirs(output_dir, exist_ok=True)
+    try:
+        os.symlink(runtime_src, runtime_dst)
+    except OSError:
+        import shutil
+
+        def _ignore_build_artifacts(_d, names):
+            return [n for n in names
+                    if n.endswith((".gch", ".d", ".o", ".a"))
+                    or n == "__pycache__"]
+
+        shutil.copytree(runtime_src, runtime_dst,
+                        ignore=_ignore_build_artifacts, symlinks=True)
+
+
 def _generate_module_stub(unit: dict) -> str:
     mod_name = unit.get("name", "")
     lines = [f"module {mod_name}", "  implicit none", "contains"]
@@ -66,6 +100,8 @@ def run_transpile(work_dir, output_dir,
         src_dir_map[base] = os.path.dirname(e.get("path", ""))
 
     if not inplace: os.makedirs(output_dir, exist_ok=True)
+
+    _bundle_runtime(output_dir)
 
     config = {
         "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,

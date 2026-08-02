@@ -11,9 +11,9 @@ Verifies:
 import sys, os, json, subprocess, tempfile, shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", ".."))
-RUN_PIPELINE = os.path.join(PROJ_ROOT, "run_pipeline.py")
+PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
 RUNTIME_DIR = os.path.join(PROJ_ROOT, "src")
+PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
 
 SOURCES = [
     os.path.join(TEST_DIR, "good.f"),
@@ -24,7 +24,7 @@ SOURCES = [
 def run_pipeline(work_dir: str, output_dir: str):
     """Run the full pipeline on both source files."""
     cmd = [
-        sys.executable, RUN_PIPELINE,
+        sys.executable, "-m", "src.pipeline",
         "--work-dir", work_dir,
         "--output-dir", output_dir,
         "--to-step", "package",
@@ -32,7 +32,7 @@ def run_pipeline(work_dir: str, output_dir: str):
         "--fc", "ifort",
         "--force",
     ] + SOURCES
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=PIPE_ENV)
     if result.returncode != 0:
         print("Pipeline stderr:", result.stderr[:500], file=sys.stderr)
         print("Pipeline stdout:", result.stdout[:500], file=sys.stderr)

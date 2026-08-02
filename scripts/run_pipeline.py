@@ -8,7 +8,9 @@ Sets up PYTHONPATH so that ``src.*`` imports work without per-file
 import sys, os
 
 # Add project root to sys.path ONCE — all src/ modules inherit this.
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# realpath resolves symlink invocations (e.g. tests/run_pipeline.py) so the
+# project root is derived from the script's true location, not the symlink path.
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 

@@ -9,13 +9,13 @@ Verifies:
 4. Generated .cpp files can compile against the fallback header
 5. Pipeline does NOT abort on parse errors
 """
-import sys, os, json, subprocess, tempfile, argparse
+import sys, os, json, subprocess, tempfile, shutil, argparse
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
-PROJ_ROOT = TEST_DIR.parent.parent
-RUN_PIPELINE = PROJ_ROOT / "run_pipeline.py"
+PROJ_ROOT = TEST_DIR.parent.parent.parent
 RUNTIME_DIR = PROJ_ROOT / "src"
+PIPE_ENV = {**os.environ, "PYTHONPATH": str(PROJ_ROOT)}
 
 SOURCES = [
     TEST_DIR / "src" / "main.f",
@@ -27,7 +27,7 @@ SOURCES = [
 def run_pipeline(work_dir: str, output_dir: str):
     """Run the full pipeline on all source files."""
     cmd = [
-        sys.executable, str(RUN_PIPELINE),
+        sys.executable, "-m", "src.pipeline",
         "--work-dir", work_dir,
         "--output-dir", output_dir,
         "--to-step", "package",
@@ -35,7 +35,7 @@ def run_pipeline(work_dir: str, output_dir: str):
         "--fc", "ifort",
         "--force",
     ] + [str(s) for s in SOURCES]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=PIPE_ENV)
     if result.returncode != 0:
         print("Pipeline stderr:", result.stderr[:500], file=sys.stderr)
         print("Pipeline stdout:", result.stdout[:500], file=sys.stderr)

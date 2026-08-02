@@ -529,14 +529,15 @@ def main():
         return None if val is None else (val == 8)
 
     # ── Single-config path: --fc and/or -i explicitly given ──
-    unit_failed = 0
+    unit_passed = unit_failed = 0
     if not args.names and not args.filter and not args.update_only and not args.dry_run:
-        _p, unit_failed = _run_unit_tests()
+        unit_passed, unit_failed = _run_unit_tests()
 
     if args.fc is not None:
         rc = 0
         if not args.update_only:
-            rc = _run_single_config(args.fc, _int8(args.i), args, update_only=False)
+            rc = _run_single_config(args.fc, _int8(args.i), args, update_only=False,
+                                    unit=(unit_passed, unit_failed))
         # Always regenerate todo.md after running tests (unless --update-only, in
         # which case we skip tests and just regenerate)
         _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
@@ -566,7 +567,8 @@ def main():
             print(f"\n{'='*60}")
             print(f"{ts()} Config: {fc} INT8={'ON' if int8 else 'OFF'}")
             print(f"{'='*60}")
-            rc = _run_single_config(fc, int8, args, update_only=False)
+            rc = _run_single_config(fc, int8, args, update_only=False,
+                                    unit=(unit_passed, unit_failed))
             exit_codes.append(rc)
 
     # Always regenerate todo.md after running all configs
@@ -582,7 +584,8 @@ def main():
         sys.exit(1)
     sys.exit(0)
 
-def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> int:
+def _run_single_config(fc: str, int8: bool, args, update_only: bool = False,
+                       unit=(0, 0)) -> int:
     """Run tests for one (fc, int8) combination. Returns exit code."""
     int8_suffix = "_i8" if int8 else "_i4"
     fc_short = compiler_short(fc)
@@ -868,6 +871,9 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_cpp"
         elif lp == "Fortran":
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
+        elif lp == "f2c":
+            # convert-only test: artifact is the generated .cpp
+            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
         ok = bool(art and art.exists())
         reported.add((name, lp))
         if ok:
@@ -1018,28 +1024,73 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False) -> 
     print(f"{ts()} {'─' * 42}")
 
     # ── Summary ────────────────────────────────────────────────
+    # Three categories: Test (run-and-diff), Convert (convert-only),
+    # Unit (pytest).  Total = sum of the three.
     sep_s = "-" * 55
-    total_skip = len(skipped) + len(other_skip)
-    
-    n_pass = ct_pass if 'ct_pass' in dir() else 0
-    n_diff = ct_diff if 'ct_diff' in dir() else 0
-    n_fail_build = n_total - len(ok_list) if targets else 0
-    n_skip = total_skip
-    n_total_sum = n_pass + n_diff + n_fail_build + n_skip
-    
+
+    ct_ran = 'ct_pass' in dir()
+    passed_set = set(passed) if ct_ran else set()
+    diff_set = set(diffs) if ct_ran else set()
+
+    conv_names = {n for n in test_names if is_convert_only(n)}
+    rd_names = set(test_names) - conv_names
+
+    # Build failures by category (target-level target → test name)
+    rd_build_fail = set()
+    conv_build_fail = set()
+    for t in fail_list:
+        lp, name = _target_label(t, fc_short)
+        if lp == "f2c":
+            conv_build_fail.add(name)
+        else:
+            rd_build_fail.add(name)
+
+    # ctest results split by category.  A convert-only test that failed to
+    # build also fails its ctest (f2c_check finds no .cpp) — union to avoid
+    # double-counting.
+    rd_pass = len(passed_set & rd_names)
+    rd_diff = len(diff_set & rd_names)
+    rd_fail = len(rd_build_fail)
+    conv_pass = len(passed_set & conv_names)
+    conv_fail = len((diff_set & conv_names) | conv_build_fail)
+
+    all_skip = list(skipped) + list(other_skip)
+    rd_skip = sum(1 for n in all_skip if n not in conv_names)
+    conv_skip = sum(1 for n in all_skip if n in conv_names)
+
+    unit_passed, unit_failed = unit
+
+    rd_total = rd_pass + rd_diff + rd_fail + rd_skip
+    conv_total = conv_pass + conv_fail + conv_skip
+    unit_total = unit_passed + unit_failed
+
+    t_pass = rd_pass + conv_pass + unit_passed
+    t_diff = rd_diff
+    t_fail = rd_fail + conv_fail + unit_failed
+    t_skip = rd_skip + conv_skip
+    t_total = rd_total + conv_total + unit_total
+
+    def _row(label, total, npass, ndiff, nfail, nskip):
+        diff_c = red(f'{ndiff:>8}') if ndiff else f'{ndiff:>8}'
+        fail_c = red(f'{nfail:>8}') if nfail else f'{nfail:>8}'
+        skip_c = yellow(f'{nskip:>8}') if nskip else f'{nskip:>8}'
+        return (f"{ts()} {label:<8} {total:>8} {green(f'{npass:>8}')} "
+                f"{diff_c} {fail_c} {skip_c}")
+
     print(f"\n{ts()} {bold(sep_s)}")
     print(f"{ts()} {bold('Results'.center(52))}")
     print(f"{ts()} {bold(sep_s)}")
     hdr = f"{'':<8} {'Total':>8} {'PASS':>8} {'DIFF':>8} {'FAIL':>8} {'Skip':>8}"
     print(f"{ts()} {hdr}")
     print(f"{ts()} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8} {'-'*8}")
-    print(f"{ts()} {'Test':<8} {n_total_sum:>8} {green(f'{n_pass:>8}')} "
-          f"{red(f'{n_diff:>8}') if n_diff else f'{n_diff:>8}'} "
-          f"{red(f'{n_fail_build:>8}') if n_fail_build else f'{n_fail_build:>8}'} "
-          f"{yellow(f'{n_skip:>8}')}")
+    print(_row('Test', rd_total, rd_pass, rd_diff, rd_fail, rd_skip))
+    print(_row('Convert', conv_total, conv_pass, 0, conv_fail, conv_skip))
+    print(_row('Unit', unit_total, unit_passed, 0, unit_failed, 0))
     print(f"{ts()} {bold(sep_s)}")
-    
-    has_diff = bool(diffs)
+    print(_row('Total', t_total, t_pass, t_diff, t_fail, t_skip))
+    print(f"{ts()} {bold(sep_s)}")
+
+    has_diff = bool(diff_set)
     if fail_list or has_diff:
         return 1
     return 0

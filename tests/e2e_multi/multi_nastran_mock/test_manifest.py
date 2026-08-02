@@ -6,8 +6,8 @@ when passed a directory path (tests multi_nastran_mock/).
 import sys, os, json, subprocess, tempfile, shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", ".."))
-RUN_PIPELINE = os.path.join(PROJ_ROOT, "run_pipeline.py")
+PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
+PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
 
 
 def main():
@@ -15,9 +15,9 @@ def main():
     ok = True
     try:
         # Run pipeline --to-step discover on the TEST_DIR directory
-        cmd = [sys.executable, RUN_PIPELINE, "--work-dir", work_dir,
+        cmd = [sys.executable, "-m", "src.pipeline", "--work-dir", work_dir,
                "--to-step", "discover", "--force", TEST_DIR]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=PIPE_ENV)
         if result.returncode != 0:
             print(f"FAIL: pipeline discover failed: {result.stderr[:200]}", file=sys.stderr)
             sys.exit(1)

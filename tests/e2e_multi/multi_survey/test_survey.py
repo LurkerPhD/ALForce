@@ -14,8 +14,8 @@ import sys, os, json, subprocess, tempfile, shutil
 
 # Paths
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", ".."))
-RUN_PIPELINE = os.path.join(PROJ_ROOT, "scripts", "run_pipeline.py")
+PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
+PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
 
 # Test sources
 SOURCES = [
@@ -28,13 +28,13 @@ SOURCES = [
 def run_pipeline(work_dir: str) -> dict:
     """Run pipeline --to-step survey and return survey.json contents."""
     cmd = [
-        sys.executable, RUN_PIPELINE,
+        sys.executable, "-m", "src.pipeline",
         "--work-dir", work_dir,
         "--to-step", "survey",
         "--force",
     ] + SOURCES
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=PIPE_ENV)
     if result.returncode != 0:
         print("Pipeline stderr:", result.stderr, file=sys.stderr)
         print("Pipeline stdout:", result.stdout, file=sys.stderr)

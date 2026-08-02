@@ -158,7 +158,7 @@ def main():
             })
 
     if not failed_files:
-        print("No parse failures — no fallback headers needed")
+        print("\nNo parse failures — no fallback headers needed")
         write_json(args.work_dir, "fallback.json", {
             "step": "fallback",
             "files": [],

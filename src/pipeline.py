@@ -49,6 +49,13 @@ _IN_PROCESS_STEPS = {
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
 
+# In-process pass-through results keyed by work_dir.  parse and transpile run
+# in the SAME process, so the parse result can be handed off directly instead
+# of round-tripping through the (potentially hundreds of MB) parse.json on disk.
+# parse.json is still written for checkpoint/resume support; the in-memory
+# handoff merely skips the read-back when both steps run together.
+_IN_PROCESS_RESULTS: dict = {}
+
 
 def _import_step_function(step_name: str):
     """Import and return the run_* function for an in-process step."""
@@ -79,7 +86,11 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             kwargs["fno_automatic"] = fno_automatic
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
+            # Skip re-reading parse.json when run_parse produced it in-process.
+            kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
         result = step_fn(**kwargs)
+        if step_name == "parse":
+            _IN_PROCESS_RESULTS[work_dir] = result
         if not quiet:
             print(f"[DONE] {step_name}")
         return result

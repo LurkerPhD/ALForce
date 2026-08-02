@@ -68,11 +68,16 @@ def read_json(work_dir: str, filename: str) -> dict:
 
 
 def write_json(work_dir: str, filename: str, data: dict):
-    """Write an intermediate JSON file to the work directory."""
+    """Write an intermediate JSON file to the work directory.
+
+    Compact (no indentation): the checkpoint files can be large (parse.json
+    for a whole project is hundreds of MB); pretty-printing roughly doubles
+    both size and write time.  Consumers parse the content, not the layout.
+    """
     path = Path(work_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+        json.dump(data, f, ensure_ascii=False)
 
 
 # ── File Hashing ───────────────────────────────────────────────────

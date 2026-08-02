@@ -112,8 +112,6 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
 
     return {
         "status": "ok",
-        "tokens": [{"kind": t.kind.name, "value": t.value, "line": t.line, "col": t.col}
-                    for t in tokens],
         "units": units_dict,
         "errors": result_errors,
         "diagnostics": parse_diags,

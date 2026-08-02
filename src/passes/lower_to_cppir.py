@@ -1338,8 +1338,9 @@ class LowerToCppIRPass(Pass):
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in (safe_comm_names - param_names))]
 
-        # Move COMMON bindings to early_decls so they are emitted BEFORE the
-        # void* dereference block (which may reference COMMON variables).
+        # Move COMMON bindings to early_decls (emitted as a group, after the
+        # void* dereference block).  The void* derefs use only numeric extents
+        # in practice; COMMON bindings still precede the executable body.
         early_decls = common_body
         _remaining = []
         for _s in body:

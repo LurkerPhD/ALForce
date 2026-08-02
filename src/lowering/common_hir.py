@@ -153,5 +153,7 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 var_decls.append(CppExprStmt(
                     expr_obj=CppF2CCommonBind(
                         block_name=cb.cpp_name,
+                        block_size=cb.size,
+                        comment_name=cb.name,
                         members=list(filtered))))
     return var_decls, unit_commons, safe_names

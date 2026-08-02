@@ -738,18 +738,20 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     lines.append("    " * indent + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
+    # Early decls (PARAMETER constants + COMMON bindings) before the void*
+    # dereference block: array-parameter views may reference COMMON variables
+    # in their extents, so the COMMON bindings must already be in scope.
+    if func.early_decls:
+        for s in func.early_decls:
+            _emit_statement(s, lines, i)
+        lines.append("")
+
     # Void* dereference block — the ABI entry: restore typed references
-    # from the raw void* parameters first, before any other declarations.
+    # from the raw void* parameters after the early declarations.
     deref_lines, _ = expand_void_params(func.params)
     if deref_lines:
         for dl in deref_lines:
             lines.append("    " * i + dl)
-        lines.append("")
-
-    # Early decls (PARAMETER constants + COMMON bindings)
-    if func.early_decls:
-        for s in func.early_decls:
-            _emit_statement(s, lines, i)
         lines.append("")
 
     # Body

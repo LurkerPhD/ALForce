@@ -186,6 +186,7 @@ class LowerToCppIRPass(Pass):
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             shadowed_vars=shadowed_by_unit.get(cur_unit, set()).copy(),
+            cray_pointer_names=ctx_pass.cray_pointer_names,
             call_arg_counts=ctx_pass.call_arg_counts,
             int_width=ctx_pass.int_width,
             real_width=ctx_pass.real_width,

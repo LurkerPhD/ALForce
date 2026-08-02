@@ -26,7 +26,7 @@ class CrayPointerResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"_cray_pointer_map", "global_symbols"}
-    produces: Set[str] = {"global_symbols"}
+    produces: Set[str] = {"global_symbols", "cray_pointer_names"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cray_map = ctx._cray_pointer_map
@@ -50,5 +50,13 @@ class CrayPointerResolverPass(Pass):
                 sym.storage_class = "PARAM"
             elif not sym.storage_class:
                 sym.storage_class = "LOCAL"
+
+        # Pre-compute the set of pointer variable names that carry a pointee.
+        # Lowering checks membership instead of scanning all symbols per
+        # variable (O(n²) → O(1) lookups).
+        ctx.cray_pointer_names = {
+            sym.cray_pointer_name for sym in gs.values()
+            if sym.is_cray_pointee and sym.cray_pointer_name
+        }
 
         return PassResult.success(input_data)

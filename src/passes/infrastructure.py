@@ -164,6 +164,9 @@ class PassContext:
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
     param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)  # (unit_name, param_name) → {is_assumed_size, extents}
 
+    # ── Derived analysis results (pre-computed by passes) ──
+    cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names
+
     # ── Internal fields (_ prefix: implementation detail) ──
     _cray_pointer_map: Dict[str, str] = field(default_factory=dict)
     _cpp_units: List[Any] = field(default_factory=list)  # List[CppTranslationUnit]

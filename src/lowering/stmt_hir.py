@@ -1531,7 +1531,6 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     param_names = ctx.unit_params
     all_names = ctx.all_unit_names
     hu_name = ctx.unit_name
-    gs = ctx.global_symbols
     # PARAMETER globals are emitted as file-scope constexpr — skip local decls
     param_global_names = {p[0] for p in ctx.param_globals}
 
@@ -1584,12 +1583,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if sym.is_cray_pointee:
             continue
         # Skip Cray pointer variables (handled by build_implicit_decls)
-        if gs:
-            _is_cray_ptr = any(
-                s.is_cray_pointee and s.cray_pointer_name == vname
-                for s in gs.values())
-            if _is_cray_ptr:
-                continue
+        if vname in ctx.cray_pointer_names:
+            continue
         # Also check global_symbols — HirDeclaration's HirSymbol may not have
         # is_cray_pointee set (only CrayPointerResolverPass writes it to gs).
         _gs_psym = ctx.global_symbols.get(vname) if ctx.global_symbols else None

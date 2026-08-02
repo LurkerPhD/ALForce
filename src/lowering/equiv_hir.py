@@ -560,7 +560,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         # The layout is anchored on the component's root primary at offset 0
         # and solved via BFS over the group constraints:
         #   pos[member] = pos[primary] + (byte_in_var(primary) - byte_in_var(member))
-        for _bp in list(_buffer_redirect_primaries):
+        # Iterate in sorted order so the emitted buffer declarations are
+        # deterministic across hash seeds (Iron Rule 10).
+        for _bp in sorted(_buffer_redirect_primaries):
             if _bp in _chain_buffers:
                 continue
             # Component members (all primaries connected to _bp).

@@ -1054,19 +1054,13 @@ class LowerToCppIRPass(Pass):
                         continue
                     if _vname not in param_names and _vname not in entry_param_names:
                         local_save_vars.add(_vname)
-        # For units with ENTRY points, hoist ALL local variables to file-level
-        # statics so that each C++ entry function shares the same storage
-        # (Fortran semantics: ENTRY points share the parent subroutine's
-        # local variable stack frame).
-        if hu.entries:
-            for _vname in declared:
-                _gs_sym = gs.get(_vname)
-                if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
-                    continue
-                if _vname in _entry_func_names:
-                    continue
-                if _vname not in param_names and _vname not in entry_param_names:
-                    local_save_vars.add(_vname)
+        # NOTE: ENTRY points share the parent subroutine's local variable
+        # stack frame only WITHIN one invocation.  Since a call to one entry
+        # never falls through into another entry point, non-SAVE locals must
+        # stay function-local (fresh per call) — hoisting them to file-level
+        # statics would wrongly make them persist across calls.  Only
+        # genuinely SAVE'd/DATA-initialized variables (already in
+        # local_save_vars) are hoisted below.
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()

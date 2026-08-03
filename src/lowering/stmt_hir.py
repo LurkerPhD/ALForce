@@ -277,18 +277,14 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
                 param_types[pname] = sym.cpp_type
             else:
-                # Fallback: standard Fortran implicit typing (I-N → INTEGER).
-                # ImplicitResolverPass already typed declared/referenced vars
-                # into the scoped table, so this only covers untyped names.
-                from src.ast_nodes import FortranType
-                from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-                first = pname[0] if pname else 'i'
-                fort_type = "INTEGER" if first in 'ijklmn' else "REAL"
-                param_types[pname] = fortran_to_cpp_type(
-                    FortranType.from_decl(fort_type, kind=0, length=0),
-                    TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
-                                     compiler=ctx.fortran_compiler),
-                )
+                # Statement-function dummies carry no scoped symbol; consult
+                # ImplicitResolverPass's per-unit implicit map instead of
+                # re-applying the I-N rule here (typing is an analysis-phase
+                # responsibility, not a lowering one).
+                implicit = (ctx.implicit_types or {}).get((ctx.file_id, ctx.unit_name), {})
+                ptype = implicit.get(pname)
+                if ptype is not None:
+                    param_types[pname] = ptype
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:

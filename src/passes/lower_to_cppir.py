@@ -172,8 +172,7 @@ class LowerToCppIRPass(Pass):
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
-            parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
-            result_name=cur_result_name,
+            parent_unit_name=getattr(self, '_current_parent_unit_name', ''),            result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
@@ -196,6 +195,7 @@ class LowerToCppIRPass(Pass):
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
+            implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),

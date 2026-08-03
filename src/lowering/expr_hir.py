@@ -96,6 +96,9 @@ class LowerContext:
     file_id: str = ""  # current unit's file_id for rename map lookup
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
 
+    # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
+    implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
+
     # ── Function call targets (for distinguishing function decls from vars) ──
     all_call_targets: Set[str] = field(default_factory=set)
 

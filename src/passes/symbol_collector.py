@@ -507,38 +507,34 @@ class SymbolCollectorPass(Pass):
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
 
-                existing = self._symbols.get(vname)
+                # A declaration always lands in the current unit's scope, even
+                # when the same name already exists globally (e.g. a COMMON
+                # member declared by another unit) — otherwise this unit's own
+                # declaration would only update the global symbol and its scope
+                # lookup would fall back to an implicit type.
+                existing = self._symbols.lookup_current(vname)
                 if existing is None:
-                    self._symbols[vname] = HirSymbol(
-                        name=vname, cpp_name=vname,
-                        fortran_type=ft if ft != var_type else "",
-                        cpp_type=cpp_type,
-                        is_array=sym.is_array,
-                        dimensions=sym.dimensions if sym.is_array else [],
-                        is_save="SAVE" in [a.upper() for a in attributes],
-                        is_f90_pointer="POINTER" in [a.upper() for a in attributes],
-                        is_f90_target="TARGET" in [a.upper() for a in attributes],
-                    )
-                else:
-                    _is_explicit_ft = ft and ft.upper() not in (
-                        "", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "IMPLICIT")
-                    if ft and _is_explicit_ft and (not existing.fortran_type or existing.is_common):
-                        existing.fortran_type = ft
-                    _type_was_set = cpp_type and (
-                        existing.cpp_type is None
-                        or (existing.is_common and _is_explicit_ft)
-                        or _is_explicit_ft)
-                    if _type_was_set:
-                        existing.cpp_type = cpp_type
-                    if sym.is_array and not existing.is_array and not (existing.is_common and not _is_explicit_ft):
-                        existing.is_array = True
-                        existing.dimensions = sym.dimensions
-                    if "SAVE" in [a.upper() for a in attributes]:
-                        existing.is_save = True
-                    if "POINTER" in [a.upper() for a in attributes]:
-                        existing.is_f90_pointer = True
-                    if "TARGET" in [a.upper() for a in attributes]:
-                        existing.is_f90_target = True
+                    existing = HirSymbol(name=vname, cpp_name=vname)
+                    self._symbols.declare_current(vname, existing)
+                _is_explicit_ft = ft and ft.upper() not in (
+                    "", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "IMPLICIT")
+                if ft and _is_explicit_ft and (not existing.fortran_type or existing.is_common):
+                    existing.fortran_type = ft
+                _type_was_set = cpp_type and (
+                    existing.cpp_type is None
+                    or (existing.is_common and _is_explicit_ft)
+                    or _is_explicit_ft)
+                if _type_was_set:
+                    existing.cpp_type = cpp_type
+                if sym.is_array and not existing.is_array and not (existing.is_common and not _is_explicit_ft):
+                    existing.is_array = True
+                    existing.dimensions = sym.dimensions
+                if "SAVE" in [a.upper() for a in attributes]:
+                    existing.is_save = True
+                if "POINTER" in [a.upper() for a in attributes]:
+                    existing.is_f90_pointer = True
+                if "TARGET" in [a.upper() for a in attributes]:
+                    existing.is_f90_target = True
                     # Sync explicit type/array-ness to the global COMMON layout
                     # symbol (the unit-scope declaration is authoritative for
                     # the member's type, e.g. `character*8 cc` + `common /g/ cc`).

@@ -1610,10 +1610,10 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                 if (gs_sym and not is_void_cpp_type(gs_sym.cpp_type)
                         and isinstance(gs_sym.cpp_type, _CppArrType)):
                     cpp_type = gs_sym.cpp_type
-                    # When local declaration has explicit numeric dimensions
-                    # but global_symbols type was built from a different unit's
-                    # (e.g. subroutine assumed-size vs program explicit), prefer
-                    # recomputing extents from the local declaration.
+                    # The scoped-table type reflects this unit's own
+                    # declaration; when the local declaration carries explicit
+                    # numeric dims, recompute extents from it (e.g. assumed-size
+                    # array param vs explicit program declaration).
                     if _all_numeric_dims(sym.dimensions):
                         _gs_fallback = True
             # F90 POINTER overrides from global_symbols (DeclResolutionPass

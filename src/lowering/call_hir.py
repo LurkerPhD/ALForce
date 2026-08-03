@@ -83,8 +83,9 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         # Check if this is an assumed-size array param (raw T* pointer).
         # Only applies when the variable is an actual parameter of the current
         # unit (dereferenced from void* by the ABI block).  A local arr<T>
-        # variable in the current scope is NOT a raw pointer even if the flat
-        # global symbol table has is_assumed_size from another program unit.
+        # variable in the current scope is not a raw pointer — is_dummy_param
+        # resolves against the current unit's scope, so another unit's
+        # assumed-size array never leaks in.
         is_raw_ptr = False
         if hasattr(ea, 'name'):
             if ctx.global_symbols.is_dummy_param(ea.name.lower()):

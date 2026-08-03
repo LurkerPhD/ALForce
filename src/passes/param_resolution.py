@@ -201,16 +201,6 @@ class ParamTypeResolutionPass(Pass):
         # ── Collect implicit types for this unit ──
         unit_implicit = impl_types.get((file_id, hu.name.lower()), {})
 
-        # ── Also check for DIMENSION-only declarations in body ──
-        # (some params are declared as DIMENSION A(N) without explicit type)
-        body_array_info: Dict[str, list] = {}
-        for stmt in hu.body:
-            if hasattr(stmt, 'variables'):
-                for v in stmt.variables:
-                    vname = v.name.lower()
-                    if getattr(v, 'is_array', False) and getattr(v, 'dimensions', []):
-                        body_array_info[vname] = v.dimensions
-
         # ── Build call target names (params that are function pointers) ──
         call_target_names: set = set()
         from src.passes.hir_utils import collect_func_calls
@@ -232,54 +222,50 @@ class ParamTypeResolutionPass(Pass):
                     hp.cpp_type = gs_sym.cpp_type
                 continue
 
-            # 2) Check global_symbols for array info (param declared with DIMENSION)
+            # 2) Check global_symbols for array info (param declared with DIMENSION).
+            #    gs_sym resolves against this unit's scope, so its dimensions are
+            #    this unit's own DIMENSION declaration.
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
-                local_dim = pname in body_array_info
-                if local_dim:
-                    elem_type = gs_sym.cpp_type
-                    if isinstance(elem_type, CppArrayType):
-                        elem_type = elem_type.element_type
-                    if elem_type is None:
-                        first_char = pname[0] if pname else 'i'
-                        if first_char in 'ijklmn':
-                            elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
-                        else:
-                            elem_type = CppFundamentalType("f2c_real", ctx.real_width)
-                    # Use the per-unit body's dimensions (body_array_info): they
-                    # come from this unit's own DIMENSION/type declarations and are
-                    # authoritative for this param (never another unit's same-named
-                    # array).
-                    local_dims = body_array_info[pname]
-                    extents = []
-                    lower_bounds = []
-                    for d in local_dims:
-                        lb = d.lower if d.lower is not None else 1
-                        if d.upper is not None:
-                            extents.append(str(d.upper - lb + 1))
-                        elif d.dim_expr:
-                            if d.dim_expr in ("*", ":"):
-                                # Assumed-size or assumed-shape: unknown extent → use "0"
-                                extents.append("0")
-                            elif lb != 1:
-                                _s = gs.get(d.dim_expr)
-                                _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
-                                # Symbolic upper bound expression with non-1 lower bound.
-                                # Extent = (upper_expr) - lb + 1, e.g. (-1:sz-2) → (sz-2)-(-1)+1
-                                extents.append(f"({_name})-({lb})+1")
-                            else:
-                                _s = gs.get(d.dim_expr)
-                                # Symbolic dimension expression (e.g. "sz" for dimension nums(sz))
-                                extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
-                        else:
+                elem_type = gs_sym.cpp_type
+                if isinstance(elem_type, CppArrayType):
+                    elem_type = elem_type.element_type
+                if elem_type is None:
+                    first_char = pname[0] if pname else 'i'
+                    if first_char in 'ijklmn':
+                        elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
+                    else:
+                        elem_type = CppFundamentalType("f2c_real", ctx.real_width)
+                local_dims = gs_sym.dimensions
+                extents = []
+                lower_bounds = []
+                for d in local_dims:
+                    lb = d.lower if d.lower is not None else 1
+                    if d.upper is not None:
+                        extents.append(str(d.upper - lb + 1))
+                    elif d.dim_expr:
+                        if d.dim_expr in ("*", ":"):
+                            # Assumed-size or assumed-shape: unknown extent → use "0"
                             extents.append("0")
-                        lower_bounds.append(str(lb))
-                    is_assumed = any(d.dim_expr == "*" for d in local_dims)
-                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in local_dims)
-                    hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
-                                              lower_bounds=lower_bounds,
-                                              is_assumed_size=is_assumed,
-                                              is_assumed_shape=is_assumed_shape_flag)
-                    continue
+                        elif lb != 1:
+                            _s = gs.get(d.dim_expr)
+                            _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
+                            # Symbolic upper bound expression with non-1 lower bound.
+                            # Extent = (upper_expr) - lb + 1, e.g. (-1:sz-2) → (sz-2)-(-1)+1
+                            extents.append(f"({_name})-({lb})+1")
+                        else:
+                            _s = gs.get(d.dim_expr)
+                            # Symbolic dimension expression (e.g. "sz" for dimension nums(sz))
+                            extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
+                    else:
+                        extents.append("0")
+                    lower_bounds.append(str(lb))
+                is_assumed = any(d.dim_expr == "*" for d in local_dims)
+                is_assumed_shape_flag = any(d.dim_expr == ":" for d in local_dims)
+                hp.cpp_type = CppArrayType(element_type=elem_type, extents=extents,
+                                          lower_bounds=lower_bounds,
+                                          is_assumed_size=is_assumed,
+                                          is_assumed_shape=is_assumed_shape_flag)
+                continue
 
             # 3) EXTERNAL function → void* (function pointer via void* ABI)
             if gs_sym and gs_sym.is_external:

@@ -970,73 +970,12 @@ class LowerToCppIRPass(Pass):
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=decl_name, type=gs_sym.cpp_type, init="{0}"))
 
-        # ── Per-unit SAVE / DATA-initialized variable names ──
-        # Determined from this unit's own HIR declarations/DATA statements
-        # (the authoritative per-unit source), so a same-named variable in an
-        # unrelated unit can never affect which locals are hoisted to static.
-        local_save_vars: Set[str] = set()
-        has_bare_save = False
-        from src.hir.nodes import HirDataStmt as _HirDataStmt, HirDeclaration as _HirDecl
-        for _s in hu.body:
-            if isinstance(_s, _HirDecl):
-                _vt = _s.var_type.upper()
-                if _vt == "SAVE":
-                    if not _s.variables:
-                        has_bare_save = True
-                    else:
-                        for _sym in _s.variables:
-                            if _sym.name:
-                                local_save_vars.add(_sym.name.lower())
-                elif _vt not in ("SAVE", "PARAMETER", "EXTERNAL", "COMMON",
-                                 "IMPLICIT", "NAMELIST", "DIMENSION"):
-                    _save_attr = "SAVE" in [a.upper() for a in _s.attributes]
-                    for _sym in _s.variables:
-                        # F90 SAVE attribute on a type declaration (integer,save :: x)
-                        # or an F90 initialization (integer :: x = 1, implies SAVE).
-                        if _sym.name and (_save_attr or _sym.init_value is not None):
-                            local_save_vars.add(_sym.name.lower())
-            elif isinstance(_s, _HirDataStmt):
-                for _pair in _s.pairs:
-                    _target_base = _pair.target.lower().split('(')[0]
-                    if _target_base:
-                        _gs_sym = gs.get(_target_base)
-                        if _gs_sym and _gs_sym.is_common:
-                            continue
-                        local_save_vars.add(_target_base)
-        # Collect entry param names (if any)
+        # ── ENTRY param names (excluded from file-scope hoisting) ──
         entry_param_names = set()
         if hu.entries:
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
-        # Parent function name and ENTRY names are function names, not storage
-        # variables. Exclude them from all hoisting to avoid name clash with
-        # the mangled C function name (e.g. `ifunc_` as static vs function).
-        _entry_func_names: set = {hu.name.lower()} if hu.name else set()
-        _entry_func_names.update(e.name.lower() for e in hu.entries if e.name)
-        if has_bare_save:
-            for _vname in declared:
-                if _vname in _entry_func_names:
-                    continue
-                if _vname not in param_names and _vname not in entry_param_names:
-                    local_save_vars.add(_vname)
-        if ctx.fno_automatic:
-            if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
-                for _vname in declared:
-                    _gs_sym = gs.get(_vname)
-                    if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
-                        continue
-                    if _vname in _entry_func_names:
-                        continue
-                    if _vname not in param_names and _vname not in entry_param_names:
-                        local_save_vars.add(_vname)
-        # NOTE: ENTRY points share the parent subroutine's local variable
-        # stack frame only WITHIN one invocation.  Since a call to one entry
-        # never falls through into another entry point, non-SAVE locals must
-        # stay function-local (fresh per call) — hoisting them to file-level
-        # statics would wrongly make them persist across calls.  Only
-        # genuinely SAVE'd/DATA-initialized variables (already in
-        # local_save_vars) are hoisted below.
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
@@ -1075,19 +1014,15 @@ class LowerToCppIRPass(Pass):
             if vname in equiv_var_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
+            # (SaveParamPass records SAVE / F90-init / DATA / bare-SAVE /
+            # -fno-automatic per unit on the scoped table).
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
             is_save = gs_sym and getattr(gs_sym, 'is_save', False)
-            is_entry_shared = bool(hu.entries) and vname in local_save_vars
-            if not (is_save or is_entry_shared):
+            if not is_save:
                 continue
             # Skip COMMON variables — they are handled by F2C_COMMON bindings
             if gs_sym and gs_sym.is_common:
-                continue
-            # local_save_vars is built from this unit's own HIR declarations,
-            # so only variables actually SAVE'd/DATA-initialized here are hoisted
-            # to static (a same-named variable elsewhere never triggers this).
-            if vname not in local_save_vars:
                 continue
             # Skip assumed-size arrays — they have no compile-time known extent,
             # and the local declaration (from a DIMENSION or type declaration in

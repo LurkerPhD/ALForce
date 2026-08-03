@@ -14,7 +14,7 @@ import re
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
-    CppF2CAbiCall, CppArrayRef, CppVoidPtrCast, CppStringLiteral,
+    CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
@@ -256,15 +256,6 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
     return CppLiteral(value=str(value))
 
 
-def _extract_complex_part(v) -> str:
-    """Extract a C++ literal string from a complex component."""
-    if isinstance(v, dict):
-        raw = str(v.get("value", "0.0"))
-        raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
-        return raw
-    raw = str(v)
-    raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
-    return raw
 
 
 def resolve_rename(name: str, ctx: LowerContext) -> str:
@@ -862,7 +853,6 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
     def _get_callee_param(i):
         if callee_params and i < len(callee_params):
             return callee_params[i]
-        return None
         return None
 
     is_stmt_func = name in ctx.stmt_func_names

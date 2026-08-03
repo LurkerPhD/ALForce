@@ -34,8 +34,8 @@ class TestScopedSymbolTableBasics:
         st.enter_scope("sub1")
         st.declare_current("x", _sym("x"))
         assert st.lookup("x").name == "x"
-        st.exit_scope()
-        # After exiting the unit scope, the local is gone
+        st.set_current_unit(None)
+        # After clearing the current unit, the local is not globally visible
         assert st.lookup("x") is None
 
     def test_set_current_unit_switch(self):
@@ -122,7 +122,7 @@ class TestDictProtocol:
         st["y"] = _sym("y")
         st.set_current_unit("sub")
         assert st.lookup("y") is not None
-        st.exit_scope()
+        st.set_current_unit(None)
         assert st.lookup("y") is None
 
 
@@ -136,11 +136,6 @@ class TestSemanticQueries:
         assert st.is_save("x") is True
         assert st.is_save("y") is False
 
-    def test_is_common_member(self):
-        st = ScopedSymbolTable()
-        st.declare_global("cb", _sym("cb", is_common=True))
-        assert st.is_common_member("cb") is True
-
     def test_is_intrinsic(self):
         st = ScopedSymbolTable()
         assert st.is_intrinsic("sin") is True
@@ -151,14 +146,6 @@ class TestSemanticQueries:
         st.register_function("mysub")
         assert st.is_function("mysub") is True
         assert st.is_function("not_a_function") is False
-
-    def test_resolve_type(self):
-        st = ScopedSymbolTable()
-        st.enter_scope("sub")
-        st.declare_current("i", _sym("i", cpp_type=CppFundamentalType("f2c_integer", 4)))
-        st.set_current_unit("sub")
-        ct = st.resolve_type("i")
-        assert ct is not None and getattr(ct, "name", "") == "f2c_integer"
 
     def test_flat_fallback_when_no_current_unit(self):
         # Read sites that never set a current unit still see the merged view

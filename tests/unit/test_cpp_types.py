@@ -22,13 +22,11 @@ class TestFundamentalType:
         t = CppFundamentalType()
         assert t.name == ""
         assert t.size == 4
-        assert t.is_signed
 
     def test_custom(self):
-        t = CppFundamentalType(name="f2c_i8", size=8, is_signed=False)
+        t = CppFundamentalType(name="f2c_i8", size=8)
         assert t.name == "f2c_i8"
         assert t.size == 8
-        assert not t.is_signed
 
     def test_is_cpp_type(self):
         assert isinstance(CppFundamentalType(), CppType)

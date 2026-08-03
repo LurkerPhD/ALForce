@@ -69,7 +69,7 @@ class CommonLayoutPass(Pass):
                 gs_sym = symbols.get(vname) if symbols else None
 
                 vtype, mdims = self._resolve_common_member(
-                    vname, sym, gs_sym, stmt, key, flags)
+                    vname, sym, gs_sym, flags)
 
                 if gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type and \
                    hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name == 'f2c_i8':
@@ -110,9 +110,7 @@ class CommonLayoutPass(Pass):
             self._scan_hir_unit(child, layouts, flags, symbols)
 
     def _resolve_common_member(self, vname: str, sym: HirSymbol,
-                                gs_sym, decl_stmt: HirDeclaration,
-                                common_key: str,
-                                flags: TypeMappingFlags):
+                                gs_sym, flags: TypeMappingFlags):
         """Resolve Fortran type string and dimension list for a COMMON member.
 
         Returns (vtype, mdims) following the same priority chain as

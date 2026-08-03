@@ -141,17 +141,6 @@ def match_any_assignment(rendered: str, target_names: set):
     return None
 
 
-def match_loc_call(rendered: str, equivalent_map: dict):
-    """Match ``name = f2c::loc(ptr)`` with known pointer targets.
-
-    Returns ``(name, ptr_name)`` or ``None``.
-    """
-    m = _re.match(r'(\w+)\s*=\s*f2c::loc\((\w+)\)', rendered)
-    if m:
-        uname = m.group(1).lower()
-        if uname in equivalent_map:
-            return (uname, m.group(2).lower())
-    return None
 
 
 def match_reinterpret_to_data(rendered: str):

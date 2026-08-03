@@ -248,7 +248,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Include from end_idx (the RETURN position) so the return stmt itself
     # is included — needed when a label in the entry body falls through to
     # the shared tail switch (preventing infinite loops).
-    from src.hir.nodes import HirCall as _HirCallLocal
     _entry_goto_targets = set()
     _hir_scan_goto_targets(hu.body[body_index:end_idx], _entry_goto_targets)
     _first_tail = -1
@@ -545,7 +544,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──
-    from src.hir.nodes import HirGoto as _HirGoto
     f2c_assign_vars_entry: Set[str] = set()
     for s in hu.body:
         if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:

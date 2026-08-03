@@ -22,10 +22,8 @@ EmitTypeFn = Callable[['CppType'], str]
 class CppExpression:
     """Base for all C++ expressions.
     
-    ``resolved_type`` carries the Fortran-level type string (e.g. "f2c_integer")
     from semantic analysis, for use in type-aware code generation.
     """
-    resolved_type: str = ""
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         """Render this expression to C++ source text."""
@@ -233,12 +231,6 @@ class CppArrayRef(CppExpression):
 
 
 @dataclass
-class CppVoidPtrCast(CppExpression):
-    """(void*)expr — cast to void pointer."""
-    inner: CppExpression = None
-
-    def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"(void*){self.inner.render(emit_type)}"
 
 
 @dataclass
@@ -449,9 +441,6 @@ class CppReinterpretCast(CppExpression):
         inner = self.inner.render(emit_type) if self.inner is not None else ""
         return f"reinterpret_cast<{self.target_type}>({inner})"
 
-    def child_expressions(self) -> List['CppExpression']:
-        """Return child expression nodes."""
-        return [self.inner] if self.inner else []
 
 
 @dataclass
@@ -463,9 +452,6 @@ class CppStaticCast(CppExpression):
     def render(self, emit_type: EmitTypeFn = None) -> str:
         return f"static_cast<{self.target_type}>({self.inner.render(emit_type)})"
 
-    def child_expressions(self) -> List['CppExpression']:
-        """Return child expression nodes."""
-        return [self.inner] if self.inner else []
 
 
 @dataclass

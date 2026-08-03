@@ -11,7 +11,6 @@ import pytest
 from src.type_mapping import (
     TypeMappingFlags,
     fortran_to_cpp_type,
-    fortran_type_str_to_cpp,
     fstring_type_name,
     arr_type_name,
     common_ref_type_name,
@@ -183,42 +182,6 @@ class TestTypeNameHelpers:
         assert ARR_VIEW_TEMPLATE == "f2c::arr_view"
 
 
-# ── fortran_type_str_to_cpp (legacy bridge) ─────────────────────
-
-class TestTypeStrBridge:
-    def test_character_bare(self):
-        assert fortran_type_str_to_cpp("CHARACTER") == "char"
-
-    def test_character_assumed(self):
-        assert fortran_type_str_to_cpp("CHARACTER(*)") == "char"
-
-    def test_character_with_len(self):
-        assert fortran_type_str_to_cpp("CHARACTER*10") == "f2c::fstring<10>"
-
-    def test_type_derived(self):
-        assert fortran_type_str_to_cpp("TYPE(FOO)") == "FOO"
-
-    def test_exact_lookup_real4(self):
-        assert fortran_type_str_to_cpp("REAL*4") == "f2c_r4"
-
-    def test_exact_lookup_real8(self):
-        assert fortran_type_str_to_cpp("REAL*8") == "f2c_r8"
-
-    def test_exact_lookup_integer8(self):
-        assert fortran_type_str_to_cpp("INTEGER*8") == "f2c_i8"
-
-    def test_exact_lookup_complex16(self):
-        assert fortran_type_str_to_cpp("COMPLEX*16") == "f2c_dcomplex"
-
-    def test_bare_integer_via_fortrantype(self):
-        assert fortran_type_str_to_cpp("INTEGER") == "f2c_integer"
-
-    def test_lowercase_input(self):
-        assert fortran_type_str_to_cpp("integer") == "f2c_integer"
-
-    def test_integer_width_flag(self):
-        # Bare INTEGER string bridge ignores flags for name (both i4/i8 → f2c_integer)
-        assert fortran_type_str_to_cpp("INTEGER", TypeMappingFlags(int_width=8)) == "f2c_integer"
 
 
 # ── Arrays ────────────────────────────────────────────────────────
@@ -266,8 +229,6 @@ class TestDerivedTypes:
         cpp = fortran_to_cpp_type(FortranType(base="TYPE(foo)"))
         assert cpp.name == "foo"
 
-    def test_type_without_name_falls_back(self):
-        assert fortran_type_str_to_cpp("TYPE()") == "f2c_integer"
 
 
 # ── Additional width / branch coverage ──────────────────────────

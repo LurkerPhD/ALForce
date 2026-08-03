@@ -68,9 +68,7 @@ class CppFunction:
     params: List[CppParam] = field(default_factory=list)
     body: List[CppStatement] = field(default_factory=list)
     early_decls: List[CppStatement] = field(default_factory=list)  # emitted BEFORE void* dereference
-    is_entry: bool = False               # True for ENTRY-point wrapper
     is_program: bool = False             # True for PROGRAM units (main)
-    entry_shift: int = 0                 # label offset for ENTRY dispatch
     comment: str = ""                    # Fortran source signature for annotation
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
     module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)

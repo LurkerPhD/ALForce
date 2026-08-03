@@ -67,28 +67,10 @@ class ScopedSymbolTable:
             self._unit_scope[unit_name.lower()] = self._scopes[-1]
         self._current_unit = unit_name.lower() or self._current_unit
 
-    def exit_scope(self) -> None:
-        """Pop the current scope and restore the previous current unit."""
-        if len(self._scopes) <= 1:
-            return
-        popped = self._scopes.pop()
-        self._scope_units.pop()
-        if len(self._scope_units) > 1:
-            self._current_unit = self._scope_units[-1] or None
-        else:
-            self._current_unit = None
-        # Drop the mapping if the popped scope belonged to a unit scope
-        for uname, sc in list(self._unit_scope.items()):
-            if sc is popped:
-                del self._unit_scope[uname]
 
     def set_current_unit(self, unit_name: Optional[str]) -> None:
         """Set the current unit (used by per-unit passes / lowering)."""
         self._current_unit = unit_name.lower() if unit_name else None
-
-    @property
-    def current_unit(self) -> Optional[str]:
-        return self._current_unit
 
     def register_function(self, name: str) -> None:
         """Mark *name* as a subroutine/function/ENTRY (for is_function)."""
@@ -250,13 +232,5 @@ class ScopedSymbolTable:
         sym = self.lookup(name)
         return sym is not None and sym.is_save
 
-    def is_common_member(self, name) -> bool:
-        sym = self.lookup(name)
-        return sym is not None and sym.is_common
 
-    def resolve_type(self, name):
-        sym = self.lookup(name)
-        return sym.cpp_type if sym is not None else None
 
-    def get_cpp_type(self, name):
-        return self.resolve_type(name)

@@ -8,7 +8,7 @@ import sys, os
 
 import argparse
 from typing import List, Optional, Tuple
-from src.pipeline_utils import read_json, write_json, setup_logging, text_sha256
+from src.pipeline_utils import read_json, write_json, setup_logging
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
@@ -403,39 +403,6 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
     return [l + '\n' for l in result]
 
 
-def _join_free_format(lines: List[str]) -> List[str]:
-    """Join free-format Fortran continuation lines.
-
-    Free format rules:
-    - Line ending with '&' (possibly with trailing whitespace and comment) continues
-    - Next line may start with '&' (stripped)
-    """
-    result = []
-    for line in lines:
-        stripped = line.rstrip('\n\r')
-        # Does this line end with '&'? (continuation marker)
-        # Ignore trailing comments (!) when checking for & continuation
-        comment_pos = stripped.find('!')
-        check_part = stripped[:comment_pos] if comment_pos >= 0 else stripped
-        if check_part.rstrip().endswith('&'):
-            # Continuation: strip trailing & and append to accumulator
-            if comment_pos >= 0:
-                # Keep the comment on this line
-                cont_part = check_part.rstrip()[:-1]  # remove &
-            else:
-                cont_part = check_part.rstrip()[:-1]
-            if result:
-                result[-1] = result[-1].rstrip('\n\r') + cont_part
-            else:
-                result.append(cont_part + '\n')
-        elif result and (stripped.lstrip().startswith('&')):
-            # Leading & on continuation line: strip it and append
-            leading_stripped = stripped.lstrip()
-            cont_part = leading_stripped[1:] if leading_stripped.startswith('&') else stripped
-            result[-1] = result[-1].rstrip('\n\r') + cont_part
-        else:
-            result.append(line)
-    return result
 
 
 def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -> Optional[str]:

@@ -75,7 +75,6 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
 
     # ── Label handling ──
     if stmt.label:
-        from src.hir.nodes import HirContinue as _HC
         if isinstance(stmt, HirFormat):
             return None
         lbl_stmt = CppLabel(label=stmt.label)

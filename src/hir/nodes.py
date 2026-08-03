@@ -67,10 +67,6 @@ class HirUnit:
     def is_function(self) -> bool:
         return self.kind == HirUnitKind.FUNCTION
 
-    @property
-    def is_subroutine(self) -> bool:
-        return self.kind == HirUnitKind.SUBROUTINE
-
 
 # ═══════════════════════════════════════════════════════════════════
 # Symbols

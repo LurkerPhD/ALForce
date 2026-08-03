@@ -87,10 +87,6 @@ class PassResult:
                 partial_output: Any = None) -> 'PassResult':
         return cls(ok=False, output=partial_output, diagnostics=diagnostics)
 
-    def diagnostics_nonempty(self) -> bool:
-        """True if this result carries any diagnostic records."""
-        d = self.diagnostics
-        return bool(getattr(d, 'diagnostics', None))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -439,19 +435,3 @@ class PassPipeline:
             import sys
             print(f"[WARN] Failed to write debug snapshot {fpath}: {e}", file=sys.stderr)
 
-    def validate(self) -> List[str]:
-        """Check that pass input/output types are compatible.
-
-        Returns a list of validation error messages (empty = valid).
-        """
-        errors = []
-        for i in range(len(self.passes) - 1):
-            curr_out = self.passes[i].output_type
-            next_in = self.passes[i + 1].input_type
-            if curr_out is not object and next_in is not object:
-                if not issubclass(curr_out, next_in) and not issubclass(next_in, curr_out):
-                    errors.append(
-                        f"Pass '{self.passes[i].name}' outputs {curr_out.__name__} "
-                        f"but '{self.passes[i+1].name}' expects {next_in.__name__}"
-                    )
-        return errors

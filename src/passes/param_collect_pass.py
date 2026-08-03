@@ -249,8 +249,6 @@ class ParamCollectPass(Pass):
             from src.intrinsics import FORTRAN_INTRINSIC_TO_C
             c_name = FORTRAN_INTRINSIC_TO_C.get(name)
             if c_name:
-                resolved_args = [self._resolve_hir_expr(a, flags) if not isinstance(a, HirLiteral) else self._resolve_hir_expr(a, flags)
-                                for a in expr.args]
                 # Handle HirCallArg wrappers
                 raw_args = []
                 for a in expr.args:
@@ -263,13 +261,3 @@ class ParamCollectPass(Pass):
         # Fallback
         return ""
 
-    def _resolve_init(self, init_val, flags, target_cpp_type: Optional[Any] = None) -> str:
-        """Legacy fallback for raw dict AST nodes — delegates to HIR resolver.
-
-        Only reached if a pass before us has not yet converted to HIR.
-        """
-        # Check if this is actually a HIR expression passed by mistake
-        from src.hir.nodes import HirExpr as _HirExpr
-        if isinstance(init_val, _HirExpr):
-            return self._resolve_hir_expr(init_val, flags, target_cpp_type)
-        return ""

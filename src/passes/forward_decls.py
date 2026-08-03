@@ -232,7 +232,6 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _resolve_ret_type(name: str, sym, impl_type_by_name: dict,
                           unit_by_name: dict, entry_by_name: set,
-                          file_rules: dict = None,
                           alt_return_targets: Set[str] = None,
                           array_result_funcs: Set[str] = None) -> str:
         """Determine the C++ return type for a function name.

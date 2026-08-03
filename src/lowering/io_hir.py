@@ -222,7 +222,6 @@ def _is_char_array(name: str, ctx: LowerContext) -> bool:
 
 def lower_io(stmt, ctx: LowerContext,
              format_labels: dict = None,
-             cat_counter: int = 0,
              hir_units: list = None) -> Optional[List[CppStatement]]:
     """Lower a HirIoStmt to typed CppStatement(s).
 

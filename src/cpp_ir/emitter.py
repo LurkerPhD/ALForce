@@ -54,13 +54,6 @@ def _c_fmt(fmt: str) -> str:
     return fortran_fmt_to_cpp(fmt)
 
 
-# NOTE: Lines 68+ continue with emit_* functions.
-    # Parenthesized or bare format string from FORMAT label → wrap in quotes.
-    # Escape C++ special characters (see above for ordering rationale).
-    escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
-    return '"' + escaped + '"'
-
-
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     """Emit a variable declaration.  Uses ``init_expr`` exclusively.
 
@@ -1114,7 +1107,3 @@ class CppEmitter:
     def emit_type(self, t: CppType) -> str:
         return emit_type(t)
 
-    def emit_param(self, p: CppParam) -> str:
-        if p.is_void_ptr:
-            return "void* " + param_void_ptr_name(p)
-        return f"{emit_type(p.type)} {p.name}"

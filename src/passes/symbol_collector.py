@@ -53,7 +53,7 @@ def _cpp_type_to_fort(tp) -> str:
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
-from src.type_mapping import fortran_to_cpp_type, fortran_type_str_to_cpp, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.cpp_ir.emitter import emit_abi_func_name
 
 
@@ -578,13 +578,7 @@ class SymbolCollectorPass(Pass):
 
     # ── Old AST-based methods (kept only during transition) ──
 
-    def _collect_unit(self, unit: dict, file_id: str, flags: TypeMappingFlags):
-        """Legacy: kept only for reference. Not called when hir_units is used."""
-        pass
 
-    def _collect_declaration(self, stmt: dict, file_id: str, flags: TypeMappingFlags):
-        """Legacy: kept only for reference."""
-        pass
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -593,42 +587,8 @@ class SymbolCollectorPass(Pass):
 # ═══════════════════════════════════════════════════════════════
 
     @staticmethod
-    def _dim_to_hir(dims: list, param_values: dict = None) -> List[HirDim]:
-        """Convert raw dimension list to HirDim list. Legacy stub."""
-        return []
 
     @staticmethod
-    def _parse_dims(dims_raw: list, param_values: dict = None) -> List[HirDim]:
-        """Convert raw dimension list to HirDim list."""
-        if param_values is None:
-            param_values = {}
-        result = []
-        for d in dims_raw:
-            if isinstance(d, list):
-                if len(d) >= 2:
-                    lo = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
-                    hi = SymbolCollectorPass._resolve_dim(d[1], param_values) if param_values is not None else None
-                    expr = d[-1] if isinstance(d[-1], str) and (lo is None or hi is None) else ""
-                elif len(d) == 1:
-                    lo = None
-                    hi = SymbolCollectorPass._resolve_dim(d[0], param_values) if param_values is not None else None
-                    expr = d[0] if isinstance(d[0], str) and hi is None else ""
-                else:
-                    lo, hi = None, None
-                    expr = ""
-            elif isinstance(d, int):
-                lo, hi = None, d
-                expr = ""
-            else:
-                lo = SymbolCollectorPass._resolve_dim(d, param_values) if param_values is not None else None
-                hi = None
-                expr = str(d) if isinstance(d, str) and lo is None else ""
-            if expr and lo is None and hi is None:
-                result.append(HirDim(dim_expr=expr))
-            else:
-                # Preserve dim_expr even when lower bound is set (e.g. 0:*, -1:sz-2)
-                result.append(HirDim(lower=lo, upper=hi, dim_expr=expr))
-        return result
 
     @staticmethod
     def _resolve_dim(val, param_values: dict) -> Optional[int]:
@@ -717,40 +677,6 @@ class SymbolCollectorPass(Pass):
 
         result, _ = _parse_expr(tokens, 0)
         return result
-
-    @staticmethod
-    def _fort_to_cpp(fort_type: str, kind: int,
-                      flags: TypeMappingFlags) -> CppType:
-        """Map a Fortran type string to CppType."""
-        from src.ast_nodes import FortranType
-        if not fort_type:
-            # Empty type → implicit typing: I-N = INTEGER, others = REAL
-            from src.cpp_ir.cpp_types import CppFundamentalType
-            return CppFundamentalType("f2c_real", flags.real_width)  # safe default
-        ft = FortranType.from_decl(fort_type, kind, 0)
-        return fortran_to_cpp_type(ft, flags)
-
-    @staticmethod
-    def _decl_to_cpp(fort_type: str, kind: int, char_len: int,
-                      dims: List[HirDim],
-                      flags: TypeMappingFlags) -> CppType:
-        """Map a declaration type to CppType, including CHARACTER length."""
-        if fort_type == "CHARACTER" and char_len > 0:
-            return CppStringType(length=char_len)
-        if fort_type == "CHARACTER" and char_len < 0:
-            # CHARACTER*(*) — assumed-length
-            return CppStringType(length=0)
-        if fort_type == "CHARACTER":
-            # bare CHARACTER → character*1
-            return CppStringType(length=1)
-        return SymbolCollectorPass._fort_to_cpp(fort_type, kind, flags)
-
-    @staticmethod
-    def _common_cpp_name(block_name: str, flags: TypeMappingFlags) -> str:
-        """Compute C++ name for a COMMON block."""
-        if not block_name or block_name == "_BLANK_":
-            return "__BLNK__"
-        return (block_name + flags.name_suffix).replace("-", "_").lower()
 
     def _merge_common_blocks(self):
         """Compute COMMON block sizes and assign member offsets.

@@ -121,8 +121,6 @@ class ModuleUsePass(Pass):
             rename_pairs = stmt.rename_pairs
             mod_vars = module_vars.get(module_name, [])
             imported = []
-            rename_dict: Dict[str, str] = {}
-
             if only_flag and rename_pairs:
                 local_to_orig = {}
                 for lname, oname in rename_pairs:

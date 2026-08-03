@@ -838,7 +838,6 @@ class LowerToCppIRPass(Pass):
                     prev_type = seen_var_decls[key]
                     # If previous was scalar and current is array-type, upgrade
                     from src.cpp_ir.cpp_types import CppArrayType as _CAT2
-                    from src.passes.infrastructure import is_void_cpp_type as _isvoid
                     cur_is_arr = isinstance(s.type, _CAT2)
                     prev_is_arr = isinstance(prev_type, _CAT2)
                     if cur_is_arr and not prev_is_arr:
@@ -1537,9 +1536,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_assign as _impl
         return _impl(stmt, self._build_lower_ctx())
 
-    def _lower_hir_call(self, stmt, ctx):
-        """Lower HirCall to list of CppStatement(s) — delegates to call_hir."""
-        return _lower_call(stmt, self._build_lower_ctx())
 
     @staticmethod
     def _is_simple_var(expr) -> bool:
@@ -1613,7 +1609,6 @@ class LowerToCppIRPass(Pass):
         lower_ctx = self._build_lower_ctx()
         return _lower_io(stmt, lower_ctx,
                         format_labels=lower_ctx.format_labels,
-                        cat_counter=getattr(self, '_io_cat_counter', 0),
                         hir_units=ctx.hir_units)
 
     def _lower_hir_select_case(self, stmt, hu, ctx, declared):

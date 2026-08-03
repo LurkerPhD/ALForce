@@ -53,7 +53,6 @@ from src.cpp_ir.expressions import (
     CppFunctionCall,
     CppF2CAbiCall,
     CppArrayRef,
-    CppVoidPtrCast,
     CppStringLiteral,
     CppFortranArrayRef,
     CppF2CCommonBind,

@@ -563,7 +563,10 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # Use cpp_name from DeclResolutionPass if available
     sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(expr.name.lower())
 
-    if is_char:
+    if is_char or (is_char_arr and indices):
+        # Character (or character-element array) substring with an array
+        # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi).  The array index
+        # selects the element, then the substring range applies to it.
         return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=False, indices=indices)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)

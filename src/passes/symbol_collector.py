@@ -15,6 +15,7 @@ from src.hir.nodes import (
     HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
     HirUnitKind, HirDeclaration, HirCrayPointerStmt, HirEntry,
 )
+from src.ast_nodes import FortranType
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
 
 
@@ -144,8 +145,16 @@ class SymbolCollectorPass(Pass):
         # (flat-table pollution, see scope_nested).  Subroutine/function/
         # ENTRY names, COMMON members and EXTERNAL names are cross-unit and
         # live in the global scope (scope 0).
+        #
+        # BLOCK DATA is a program unit too: its type declarations (e.g.
+        # ``CHARACTER UFM*23`` before ``COMMON /XMSSG/ UFM``) must land in
+        # its OWN scope, not the global one — otherwise the COMMON branch's
+        # ``declare_current`` falls through to scope 0 and clobbers the
+        # authoritative merged member type with the implicit type (e.g. the
+        # implicit REAL for a name starting with U).
         if uname and hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
-                                 HirUnitKind.PROGRAM, HirUnitKind.MODULE):
+                                 HirUnitKind.PROGRAM, HirUnitKind.MODULE,
+                                 HirUnitKind.BLOCK_DATA):
             self._symbols.enter_scope(uname)
 
         # ── Register unit symbols ──
@@ -359,8 +368,6 @@ class SymbolCollectorPass(Pass):
                 cpp_type = None
                 imp_type = ""
                 if ft_sym and ft_sym not in ("", "INTEGER", "REAL"):
-                    from src.ast_nodes import FortranType
-                    from src.type_mapping import fortran_to_cpp_type
                     ft_obj = FortranType.from_decl(ft_sym, stmt.kind, stmt.length)
                     cpp_type = fortran_to_cpp_type(ft_obj, flags)
                 if cpp_type is None:
@@ -368,7 +375,10 @@ class SymbolCollectorPass(Pass):
                     if imp_type == "INTEGER":
                         cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
                     elif imp_type == "COMPLEX":
-                        cpp_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
+                        # Bare COMPLEX follows the real width: f2c_dcomplex
+                        # under -r8, f2c_complex otherwise (delegates to the
+                        # single type-mapping source of truth).
+                        cpp_type = fortran_to_cpp_type(FortranType.from_decl("COMPLEX", 0, 0), flags)
                     elif imp_type in ("DOUBLE PRECISION", "DOUBLE"):
                         cpp_type = CppFundamentalType("f2c_double", 8)
                     elif imp_type == "LOGICAL":
@@ -507,8 +517,6 @@ class SymbolCollectorPass(Pass):
                     # Map type to CppType
                     cpp_type = sym.cpp_type
                     if cpp_type is None and ft and ft.upper() not in ("DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
-                        from src.ast_nodes import FortranType
-                        from src.type_mapping import fortran_to_cpp_type
                         ft_obj = FortranType.from_decl(ft, kind, length)
                         cpp_type = fortran_to_cpp_type(ft_obj, flags)
                 if cpp_type is None:
@@ -516,7 +524,10 @@ class SymbolCollectorPass(Pass):
                     if imp_type == "INTEGER":
                         cpp_type = CppFundamentalType("f2c_integer", flags.int_width)
                     elif imp_type == "COMPLEX":
-                        cpp_type = CppFundamentalType("f2c_complex", flags.real_width * 2)
+                        # Bare COMPLEX follows the real width: f2c_dcomplex
+                        # under -r8, f2c_complex otherwise (delegates to the
+                        # single type-mapping source of truth).
+                        cpp_type = fortran_to_cpp_type(FortranType.from_decl("COMPLEX", 0, 0), flags)
                     elif imp_type in ("DOUBLE PRECISION", "DOUBLE"):
                         cpp_type = CppFundamentalType("f2c_double", 8)
                     elif imp_type == "LOGICAL":

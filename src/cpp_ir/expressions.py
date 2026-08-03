@@ -297,11 +297,11 @@ class CppSubstringRef(CppExpression):
         if lo_s and hi_s:
             return f"{prefix}.substr({lo_s}, {hi_s})"
         elif lo_s:
-            return f"{sn}.substr_from({lo_s})"
+            return f"{prefix}.substr_from({lo_s})"
         elif hi_s:
-            return f"{sn}.substr(1, {hi_s})"
+            return f"{prefix}.substr(1, {hi_s})"
         # Single character access
-        return f"{sn}({lo_s})"
+        return f"{prefix}({lo_s})"
 
 
 @dataclass

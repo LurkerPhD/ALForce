@@ -32,19 +32,30 @@ class BlockDataPass(Pass):
             common_vars = []
             data_inits: Dict[str, str] = {}
 
+            # The BLOCK DATA unit's OWN type declarations are authoritative for
+            # the COMMON members it initializes (Fortran requires a BLOCK DATA
+            # unit to declare the type of every DATA object).  Resolving via
+            # ctx.global_symbols is fragile: unnamed BLOCK DATA units share the
+            # previous unit's scope, so a same-named member may resolve to an
+            # implicit type (e.g. REAL) instead of the declared one.
+            unit_types = self._unit_type_map(hu)
+
             for stmt in hu.body:
                 if isinstance(stmt, HirDeclaration) and stmt.var_type == "COMMON":
                     common_name = stmt.common_name
                     for sym in stmt.variables:
                         vname = sym.name.lower()
                         vtype = sym.fortran_type or "INTEGER"
-                        # Resolve actual type from global_symbols (COMMON decl vars
-                        # have fortran_type="COMMON", not the underlying Fortran type)
-                        global_sym = ctx.global_symbols.get(vname)
-                        if global_sym and hasattr(global_sym, 'fortran_type') and global_sym.fortran_type:
-                            resolved = global_sym.fortran_type
-                            if resolved not in ("COMMON", "DIMENSION", ""):
-                                vtype = resolved
+                        # Prefer the unit's own declaration, then fall back to
+                        # the (scope-fragile) global symbol lookup.
+                        if vname in unit_types:
+                            vtype = unit_types[vname]
+                        else:
+                            global_sym = ctx.global_symbols.get(vname)
+                            if global_sym and hasattr(global_sym, 'fortran_type') and global_sym.fortran_type:
+                                resolved = global_sym.fortran_type
+                                if resolved not in ("COMMON", "DIMENSION", ""):
+                                    vtype = resolved
                         # Augment CHARACTER type with length from cpp_type
                         if vtype == "CHARACTER" and hasattr(sym, 'cpp_type') and sym.cpp_type:
                             ct = sym.cpp_type
@@ -79,6 +90,39 @@ class BlockDataPass(Pass):
 
         ctx.blockdata_inits = blockdata_inits
         return PassResult.success(input_data)
+
+    @classmethod
+    def _unit_type_map(cls, hu) -> Dict[str, str]:
+        """Map member name → effective Fortran type string from the unit's
+        own type declarations (non-COMMON statements in the body)."""
+        from src.cpp_ir.cpp_types import CppStringType, CppArrayType
+        type_map: Dict[str, str] = {}
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            vt = stmt.var_type.upper()
+            if vt in ("", "COMMON", "DIMENSION", "SAVE", "EXTERNAL",
+                      "NAMELIST", "PARAMETER", "IMPLICIT"):
+                continue
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if not vname:
+                    continue
+                if vt == "CHARACTER":
+                    length = 0
+                    ct = sym.cpp_type
+                    if isinstance(ct, CppStringType):
+                        length = ct.length
+                    elif isinstance(ct, CppArrayType) and isinstance(ct.element_type, CppStringType):
+                        length = ct.element_type.length
+                    if length <= 0 and stmt.length and stmt.length > 0:
+                        length = stmt.length
+                    type_map[vname] = f"CHARACTER*{length}" if length > 1 else "CHARACTER"
+                elif vt in ("INTEGER", "REAL", "COMPLEX", "LOGICAL") and stmt.kind:
+                    type_map[vname] = f"{vt}*{stmt.kind}"
+                else:
+                    type_map[vname] = vt
+        return type_map
 
     @staticmethod
     def _collect_hir_data(stmt: HirDataStmt, data_map: Dict[str, str]):

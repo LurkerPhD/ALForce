@@ -43,6 +43,7 @@ class LowerContext:
     result_name: str = ""                   # RESULT clause variable (empty if none)
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
     optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
+    unit_param_names: Set[str] = field(default_factory=set)  # current unit's OWN signature params
 
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)

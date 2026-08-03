@@ -164,7 +164,7 @@ class PassContext:
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names
 
     # ── Internal fields (_ prefix: implementation detail) ──
-    _cray_pointer_map: Dict[str, str] = field(default_factory=dict)
+    _cray_pointer_map: Dict[tuple, str] = field(default_factory=dict)
     _cpp_units: List[Any] = field(default_factory=list)  # List[CppTranslationUnit]
     _shared_headers: Dict[str, str] = field(default_factory=dict)
     _emitted: Dict[str, Dict] = field(default_factory=dict)

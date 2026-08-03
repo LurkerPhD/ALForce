@@ -344,8 +344,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             if is_void_cpp_type(cpp_type):
                 continue
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
-                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
-                arr_type = CppArrayType(element_type=cpp_type, extents=extents)
+                if isinstance(cpp_type, CppArrayType):
+                    # Already a fully-resolved array type (e.g. a parent dummy
+                    # param inherited as a local) — reuse it instead of
+                    # double-wrapping into arr<arr<T>>.
+                    arr_type = cpp_type
+                else:
+                    extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                    arr_type = CppArrayType(element_type=cpp_type, extents=extents)
                 entry_implicit_decls.append(CppVarDecl(
                     name=safe_name, type=arr_type))
             else:
@@ -470,13 +476,18 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Restore context for parent body processing
     pass_inst._current_has_alt_return = _saved_label_har
 
-    # Order declarations: scalars before arrays (arrays may use scalar dim vars)
+    # Order declarations: scalars before arrays (arrays may use scalar dim vars).
+    # Apply to the WHOLE leading block (implicit locals + inherited parent decls):
+    # a parent dummy array (e.g. A(N,M)) may use scalar dim vars (N,M) that are
+    # inherited as implicit locals, so the scalars must precede the arrays that
+    # reference them regardless of which group each declaration belongs to.
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
-    _non_arr_decls = [d for d in inherited_decls
+    _lead_decls = entry_implicit_decls + inherited_decls
+    _non_arr_decls = [d for d in _lead_decls
                       if not (isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck))]
-    _arr_decls = [d for d in inherited_decls
+    _arr_decls = [d for d in _lead_decls
                   if isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck)]
-    entry_body = entry_implicit_decls + _non_arr_decls + _arr_decls + entry_body + label_stmts
+    entry_body = _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──
     from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits as _apply_data_inits
@@ -499,6 +510,31 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                   if not (isinstance(s, CppVarDecl)
                           and s.name.lower() not in _non_decl_render
                           and not isinstance(s.type, _CppArrTypeCheck2))]
+
+    # ── Fix array extents that reference removed/unavailable scalars ──
+    # A no-arg ENTRY inherits parent dummy arrays whose dimension vars are
+    # neither params nor referenced elsewhere in this entry body — the scalar
+    # decls were dropped as unused above, leaving dangling extent references.
+    # Fall back to fixed "1" extents so the declaration stays constructible
+    # (mirrors _fix_entry_array_extents applied at the other array-decl sites).
+    # COMMON-member names stay valid (their bindings are emitted in early_decls).
+    _known_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
+    for _cb in common_blocks:
+        for _m in getattr(_cb, 'members', []):
+            _mn = getattr(_m, 'name', '')
+            if _mn:
+                _known_names.add(_mn.lower())
+    _fixed_entry_body = []
+    for _s in entry_body:
+        if (isinstance(_s, CppVarDecl)
+                and isinstance(_s.type, CppArrayType) and _s.type.extents):
+            from dataclasses import replace as _dc_replace
+            _ft = _fix_entry_array_extents(
+                _s.type, entry_param_names, _known_names, static_names)
+            if _ft is not _s.type:
+                _s = _dc_replace(_s, type=_ft)
+        _fixed_entry_body.append(_s)
+    entry_body = _fixed_entry_body
 
     # ── Return variable declaration ──
     if is_func:

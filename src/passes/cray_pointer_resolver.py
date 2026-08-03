@@ -34,11 +34,18 @@ class CrayPointerResolverPass(Pass):
             return PassResult.success(input_data)
 
         gs = ctx.global_symbols
-        for pointee_name, ptr_name in cray_map.items():
-            sym = gs.get(pointee_name.lower())
+        # The map is keyed by (unit, pointee) so that same-named pointees in
+        # different program units annotate their OWN scope's symbol instead of
+        # whichever scope happens to win the flat lookup.
+        for (uname, pointee_name), ptr_name in cray_map.items():
+            gs.set_current_unit(uname or None)
+            sym = gs.lookup_current(pointee_name.lower())
+            if sym is None:
+                sym = gs.lookup_global(pointee_name.lower())
             if sym:
                 sym.is_cray_pointee = True
                 sym.cray_pointer_name = ptr_name.lower()
+        gs.set_current_unit(None)
 
         # Also set storage_class for cray pointees
         for sym in gs.values():

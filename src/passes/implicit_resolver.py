@@ -68,7 +68,7 @@ class ImplicitResolverPass(Pass):
         # regardless of the implicit I-N rule (e.g. a pointer named
         # dynworkoff0ptr must NOT become REAL because it starts with 'D').
         cray_ptr_names = set()
-        for pname, ptr_name in (ctx._cray_pointer_map or {}).items():
+        for ptr_name in (ctx._cray_pointer_map or {}).values():
             if ptr_name:
                 cray_ptr_names.add(ptr_name.lower())
         # Also collect from pointee symbols (CrayPointerResolverPass marks them)
@@ -91,7 +91,12 @@ class ImplicitResolverPass(Pass):
         for (file_id, uname), var_types in implicit_types.items():
             gs.set_current_unit(uname)
             for vname, cpp_type in var_types.items():
-                sym = gs.get(vname)
+                # Resolve against this unit's scope + global scope only.  A
+                # bare ``get()`` falls back to the flat merged view, which lets
+                # a same-named symbol from ANOTHER program unit (e.g. an array
+                # dummy param ``t(9)``) leak into this unit's implicit variable
+                # and shadow its own scalar type.
+                sym = gs.lookup(vname)
                 if sym is None:
                     sym = HirSymbol(
                         name=vname, cpp_name=safe_ident(vname),

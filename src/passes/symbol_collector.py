@@ -81,7 +81,7 @@ class SymbolCollectorPass(Pass):
         self._symbols = None  # bound to ctx.global_symbols (ScopedSymbolTable) in run()
         self._common_blocks: Dict[str, HirCommonBlock] = {}
         self._dc = DiagnosticCollector()
-        self._cray_pointer_map: Dict[str, str] = {}  # pointee → pointer
+        self._cray_pointer_map: Dict[tuple, str] = {}  # (unit, pointee) → pointer
         self._extra_common_syms: Dict[tuple, HirSymbol] = {}  # (block_name, vname) for duplicated names
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -246,10 +246,25 @@ class SymbolCollectorPass(Pass):
                         self._symbols.declare_global(vname, HirSymbol(name=vname, cpp_name=vname))
 
         # ── Process body declarations ──
-        self._unit_dim_vars: set = set()
-        self._unit_declared_vars: set = set()
         for stmt in hu.body:
             self._collect_hir_declaration(stmt, flags)
+
+        # ── EXTERNAL is a per-unit declaration ──
+        # An EXTERNAL dummy argument is a procedure (function pointer), not a
+        # typed variable.  The unit-scope symbol (a dummy param or a type
+        # declaration such as `integer fun`) shadows the global EXTERNAL symbol
+        # in innermost-first lookups, so propagate the flag onto it — ABI
+        # classification and param resolution then see the external nature
+        # regardless of declaration order.
+        for stmt in hu.body:
+            if isinstance(stmt, HirDeclaration) and stmt.var_type == "EXTERNAL":
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
+                    if not vname:
+                        continue
+                    _local = self._symbols.lookup_current(vname)
+                    if _local is not None:
+                        _local.is_external = True
 
         # ── Cray pointer statements ──
         for stmt in hu.body:
@@ -281,15 +296,16 @@ class SymbolCollectorPass(Pass):
                     elif ptr_name in self._symbols:
                         self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
                 if pname and ptr_name:
-                    self._cray_pointer_map[pname] = ptr_name
+                    # Key by (unit, pointee): the same pointee name can exist in
+                    # several program units (e.g. `a` in different subroutines),
+                    # and each scope's symbol must be annotated independently.
+                    self._cray_pointer_map[(uname, pname)] = ptr_name
                 if pname and pname not in self._symbols:
-                    self._unit_dim_vars.add(pname)
                     self._symbols[pname] = HirSymbol(
                         name=pname, cpp_name=pname,
                         is_array=True, dimensions=hdims,
                     )
                 elif pname:
-                    self._unit_dim_vars.add(pname)
                     sym = self._symbols[pname]
                     sym.is_array = True
                     if hdims:
@@ -318,6 +334,11 @@ class SymbolCollectorPass(Pass):
 
         if var_type == "COMMON":
             block_name = common_name or "_BLANK_"
+            # Blank (unnamed) COMMON block members carry no Fortran name, but
+            # their canonical block key is "_BLANK_" — store that on the symbol
+            # so cross-unit consumers (common_hir bindings, _merge_common_blocks)
+            # resolve blank members the same way as named ones.
+            stored_common_name = common_name or "_BLANK_"
             if block_name not in self._common_blocks:
                 self._common_blocks[block_name] = HirCommonBlock(
                     name=common_name, cpp_name=emit_abi_func_name(common_name) if common_name else "__BLNK__",
@@ -326,7 +347,6 @@ class SymbolCollectorPass(Pass):
                 vname = sym.name.lower()
                 if not vname:
                     continue
-                self._unit_declared_vars.add(vname)
                 hdims = sym.dimensions if sym.is_array else []
                 # Resolve type from explicit declaration or implicit rules.
                 # sym.fortran_type may be the declaration's var_type (e.g. "COMMON")
@@ -378,7 +398,7 @@ class SymbolCollectorPass(Pass):
                         fortran_type=_eff_ft,
                         cpp_type=_eff_cpp,
                         storage_class="COMMON",
-                        common_name=common_name,
+                        common_name=stored_common_name,
                         is_common=True,
                         is_array=len(hdims) > 0,
                         dimensions=hdims,
@@ -386,7 +406,7 @@ class SymbolCollectorPass(Pass):
                     self._symbols.declare_global(vname, gexist)
                 else:
                     gexist.storage_class = "COMMON"
-                    gexist.common_name = common_name
+                    gexist.common_name = stored_common_name
                     gexist.is_common = True
                     if gexist.cpp_type is None:
                         gexist.cpp_type = _eff_cpp
@@ -400,7 +420,7 @@ class SymbolCollectorPass(Pass):
                         fortran_type=_eff_ft,
                         cpp_type=_eff_cpp,
                         storage_class="COMMON",
-                        common_name=common_name,
+                        common_name=stored_common_name,
                         is_common=True,
                         is_array=len(hdims) > 0,
                         dimensions=hdims,
@@ -408,7 +428,7 @@ class SymbolCollectorPass(Pass):
                     self._symbols.declare_current(vname, cur)
                 else:
                     cur.is_common = True
-                    cur.common_name = common_name
+                    cur.common_name = stored_common_name
                     if cur.cpp_type is None:
                         cur.cpp_type = _eff_cpp
                     if hdims:
@@ -448,7 +468,6 @@ class SymbolCollectorPass(Pass):
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
-                    self._unit_declared_vars.add(vname)
                     # EXTERNAL names are cross-unit call targets → global scope
                     _ex = self._symbols.lookup_global(vname)
                     if _ex is None:
@@ -461,7 +480,6 @@ class SymbolCollectorPass(Pass):
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
-                    self._unit_declared_vars.add(vname)
                     existing = self._symbols.get(vname)
                     if existing:
                         existing.is_save = True
@@ -480,7 +498,6 @@ class SymbolCollectorPass(Pass):
                 vname = sym.name.lower()
                 if not vname:
                     continue
-                self._unit_declared_vars.add(vname)
                 ft = sym.fortran_type or var_type
                 # Handle TYPE(name) declarations
                 if ft.startswith("TYPE(") and ft.endswith(")"):
@@ -526,7 +543,7 @@ class SymbolCollectorPass(Pass):
                     or _is_explicit_ft)
                 if _type_was_set:
                     existing.cpp_type = cpp_type
-                if sym.is_array and not existing.is_array and not (existing.is_common and not _is_explicit_ft):
+                if sym.is_array and not existing.is_array:
                     existing.is_array = True
                     existing.dimensions = sym.dimensions
                 if "SAVE" in [a.upper() for a in attributes]:

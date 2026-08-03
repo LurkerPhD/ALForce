@@ -1541,7 +1541,11 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if ctx.result_name and vname == ctx.result_name:
             continue
         # Skip parameters (declared in function signature)
-        if ctx.global_symbols.is_dummy_param(vname):
+        # Only the CURRENT unit's own signature params are skipped — ENTRY-only
+        # dummies (dummy args of an ENTRY, not of this function) must be
+        # declared as locals here: the parent body may reference them (e.g.
+        # goto-shared dead code), and they are not params of this function.
+        if vname in ctx.unit_param_names:
             continue
         # Skip already-declared (but allow DIMENSION-only to upgrade scalar to array)
         if vname in declared:

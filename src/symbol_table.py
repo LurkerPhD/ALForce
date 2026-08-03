@@ -15,7 +15,7 @@ implemented for drop-in compatibility with the previous flat
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from src.hir.nodes import HirSymbol
 
@@ -177,6 +177,20 @@ class ScopedSymbolTable:
     def items_global(self):
         """Items restricted to the global scope (scope 0)."""
         return self._scopes[0].items()
+
+    def items_each_scope(self) -> Iterator[Tuple[str, str, HirSymbol]]:
+        """Yield ``(unit_name, name, sym)`` for every symbol in every scope.
+
+        Scope order is global first, then each program unit's scope in
+        declaration order.  Unlike ``items()`` (a merged, deduplicated view),
+        a name declared in several program units appears once per scope with
+        that scope's own ``HirSymbol``.  Callers should pair each scope with
+        ``set_current_unit(unit_name)`` so ``lookup``-based helpers resolve
+        against the symbol's own program unit.
+        """
+        for unit, sc in zip(self._scope_units, self._scopes):
+            for name, sym in sc.items():
+                yield unit, name, sym
 
     def setdefault(self, name, default=None):
         low = name.lower()

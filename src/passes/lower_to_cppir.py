@@ -175,6 +175,7 @@ class LowerToCppIRPass(Pass):
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),            result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
+            unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
@@ -740,6 +741,7 @@ class LowerToCppIRPass(Pass):
         ctx.global_symbols.set_current_unit(self._current_unit_name)
         self._current_file_id = file_id
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
+        self._current_unit_param_names = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
         raw_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
@@ -1297,6 +1299,7 @@ class LowerToCppIRPass(Pass):
             saved_entry_names = self._current_entry_names
             saved_contained_names = self._current_contained_names
             saved_result_name = self._current_result_name
+            saved_unit_param_names = self._current_unit_param_names
             saved_ret_type = ret_type
             for child_hu in hu.contains:
                 c_name = child_hu.name.lower()
@@ -1307,6 +1310,7 @@ class LowerToCppIRPass(Pass):
                 self._current_unit_name = c_name
                 ctx.global_symbols.set_current_unit(c_name)
                 self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
+                self._current_unit_param_names = {hp.name.lower() for hp in child_hu.params}
                 self._current_entry_names = set()
                 _c_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
                 if _c_result_name:
@@ -1370,6 +1374,7 @@ class LowerToCppIRPass(Pass):
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
             self._current_result_name = saved_result_name
+            self._current_unit_param_names = saved_unit_param_names
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,

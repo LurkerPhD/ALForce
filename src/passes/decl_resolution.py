@@ -58,6 +58,7 @@ class DeclResolutionPass(Pass):
 
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
+            gs.set_current_unit(uname)
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -70,6 +71,7 @@ class DeclResolutionPass(Pass):
 
         # ── Merge implicit_types into HirSymbol ──
         for (file_id, uname), decls in implicit_types.items():
+            gs.set_current_unit(uname)
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -77,6 +79,7 @@ class DeclResolutionPass(Pass):
                         sym.cpp_type = cpp_type
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
+        gs.set_current_unit(None)
 
         # ── Set cpp_name for all symbols (including intrinsic name collisions) ──
         from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES

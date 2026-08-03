@@ -7,14 +7,4 @@ HIR-based lowering (current):
 - ``io_hir``   — HIR I/O statement lowering
 - ``decl_hir`` — implicit declaration generation
 - ``common_hir`` — COMMON block bindings
-
-Legacy dict-AST modules (bridge, being phased out):
-- ``expr``  — dict expression lowering
-- ``io``    — dict I/O lowering
-- ``equiv`` — EQUIVALENCE code generation
-- ``context`` — LoweringContext shared state
 """
-
-from src.lowering.context import LoweringContext
-
-__all__ = ["LoweringContext"]

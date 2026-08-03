@@ -67,9 +67,6 @@ class LowerContext:
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
     implicit_rules: Dict[str, str] = field(default_factory=dict)  # first-letter → Fortran type (per unit)
 
-    # ── Per-unit character variables ──
-    unit_char_vars: Set[str] = field(default_factory=set)  # CHARACTER var names in current unit
-
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 
@@ -468,8 +465,8 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         or (isinstance(_cpp_t, _CAT) and is_param)
     )
     if use_cstyle:
-        # Get lower bounds — prefer per-unit param info (more reliable
-        # than global_symbols which may be overwritten by other units).
+        # Get lower bounds — per-unit param info (declared extents of this
+        # unit's own dummy parameter).
         _param_lbs: List[str] = []
         _param_extents: List[str] = []
         _param_is_arr = False
@@ -505,8 +502,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
             # Non-assumed-size array params are wrapped in f2c::arr by
             # the void* deref block → use operator() via CppFortranArrayRef.
-            # Use HirParam type (more reliable than global_symbols which may
-            # be contaminated by ENTRY params with different types).
+            # Use HirParam type (this unit's own dummy parameter declaration).
             if not _param_is_arr:
                 _param_is_arr = isinstance(_cpp_t, _CAT)
             if _param_is_arr:

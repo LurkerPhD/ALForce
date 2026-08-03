@@ -40,11 +40,14 @@ class ParamTypeResolutionPass(Pass):
 
         for hu in h_units:
             file_id = hu.file_id
+            gs.set_current_unit(hu.name.lower())
             self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
             # Also resolve params for contained functions
             for child in getattr(hu, 'contains', []):
+                gs.set_current_unit(child.name.lower())
                 self._resolve_unit_params(child, file_id, gs, impl_types, ctx)
 
+        gs.set_current_unit(None)
         return PassResult.success(input_data)
 
     def _resolve_unit_params(self, hu, file_id: str, gs: dict,
@@ -156,10 +159,8 @@ class ParamTypeResolutionPass(Pass):
                                     resolved = CppFundamentalType(dflt, dw)
                         else:
                             # Resolve cpp_type from fortran_type string (e.g. "INTEGER", "REAL")
-                            # when cpp_type is None. This is needed for subroutine params that
-                            # share the same param name across multiple subroutines, where the
-                            # flat global_symbols dict has its type overwritten by the last
-                            # subroutine processed.
+                            # when cpp_type is None. Needed for subroutine params that share
+                            # the same param name across multiple subroutines.
                             flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                                      compiler=ctx.fortran_compiler)
                             ft = FortranType.from_decl(sym.fortran_type, stmt.kind, stmt.length)
@@ -244,10 +245,10 @@ class ParamTypeResolutionPass(Pass):
                             elem_type = CppFundamentalType("f2c_integer", ctx.int_width)
                         else:
                             elem_type = CppFundamentalType("f2c_real", ctx.real_width)
-                    # Use the per-unit body's dimensions (body_array_info) instead of
-                    # gs_sym.dimensions, because global_symbols is a flat dict shared
-                    # across all program units — params with the same name get
-                    # overwritten by the last unit processed (e.g. 'nums' in check/sub1/.../sub6).
+                    # Use the per-unit body's dimensions (body_array_info): they
+                    # come from this unit's own DIMENSION/type declarations and are
+                    # authoritative for this param (never another unit's same-named
+                    # array).
                     local_dims = body_array_info[pname]
                     extents = []
                     lower_bounds = []
@@ -290,19 +291,11 @@ class ParamTypeResolutionPass(Pass):
                 hp.cpp_type = CppFundamentalType("void", 0)
                 continue
 
-            # 5) Check global_symbols for cpp_type
+            # 5) Check global_symbols for cpp_type (resolved against this unit's
+            #    own scope, so a param never inherits another unit's array type)
             if gs_sym and not is_void_cpp_type(gs_sym.cpp_type):
-                _gs_type = gs_sym.cpp_type
-                # global_symbols is flat — a param name may share an entry with
-                # another unit's variable that has array dimensions.  If the current
-                # unit has no explicit type declaration (step 1) and no DIMENSION
-                # (step 2) for this param, don't inherit an array type; fall through
-                # to implicit typing instead, which gives the correct scalar type.
-                if isinstance(_gs_type, CppArrayType) and pname not in declared_types and pname not in body_array_info:
-                    pass
-                else:
-                    hp.cpp_type = _gs_type
-                    continue
+                hp.cpp_type = gs_sym.cpp_type
+                continue
 
             # 6) Check implicit types
             imp_type = unit_implicit.get(pname)

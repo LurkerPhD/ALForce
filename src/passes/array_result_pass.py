@@ -31,9 +31,12 @@ class ArrayResultPass(Pass):
         gs = ctx.global_symbols or {}
 
         for hu in ctx.hir_units or []:
+            gs.set_current_unit(hu.name.lower())
             self._scan(hu, array_results, gs)
             for child in getattr(hu, 'contains', []):
+                gs.set_current_unit(child.name.lower())
                 self._scan(child, array_results, gs)
+        gs.set_current_unit(None)
 
         ctx.array_result_functions = array_results
         return PassResult.success(input_data)

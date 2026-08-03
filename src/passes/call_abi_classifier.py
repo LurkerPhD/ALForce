@@ -83,20 +83,13 @@ class CallABIClassifierPass(Pass):
         return PassResult.success(input_data)
 
     def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index):
+        # Resolve symbols against this unit's own scope (innermost-first) so a
+        # same-named variable in an unrelated unit cannot skew the ABI class
+        # (flat-table pollution, see scope_nested).
+        gs.set_current_unit(hu.name.lower())
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
         current_entry_names = {e.name.lower() for e in hu.entries}
-        # Compute local names from this unit's own declarations (not gs, which is flat/global)
-        local_arrays = set()
-        local_vars = set()
-        for stmt in hu.body:
-            if isinstance(stmt, HirDeclaration):
-                for sym in stmt.variables:
-                    vname = sym.name.lower()
-                    if getattr(sym, 'is_array', False):
-                        local_arrays.add(vname)
-                    if stmt.var_type not in ('EXTERNAL',):
-                        local_vars.add(vname)
         # Names used as variables in a definitive variable context (DATA
         # targets, assignment targets, I/O list items, ...).  Call-argument
         # positions are excluded: a name appearing ONLY there may be a
@@ -105,7 +98,7 @@ class CallABIClassifierPass(Pass):
         for stmt in hu.body:
             self._classify_stmt(stmt, gs, unit_names, current_params, current_name,
                                 all_params, ac_index, char_index, current_entry_names,
-                                local_arrays, local_vars, local_var_refs)
+                                local_var_refs)
 
         # Also process contained procedures (module CONTAINS)
         for contained in (hu.contains or []):
@@ -114,7 +107,6 @@ class CallABIClassifierPass(Pass):
 
     def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
                         all_params, ac_index, char_index, entry_names: set = None,
-                        local_arrays: set = frozenset(), local_vars: set = frozenset(),
                         local_var_refs: set = frozenset()):
         if isinstance(node, HirCall):
             callee_char_dict = char_index.get(node.name.lower(), {})
@@ -128,8 +120,6 @@ class CallABIClassifierPass(Pass):
                                                 declared_char_len=declared_char_len,
                                                 current_name=current_name,
                                                 entry_names=entry_names,
-                                                local_arrays=local_arrays,
-                                                local_vars=local_vars,
                                                 local_var_refs=local_var_refs)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
@@ -146,8 +136,6 @@ class CallABIClassifierPass(Pass):
                                                 declared_char_len=declared_char_len,
                                                 current_name=current_name,
                                                 entry_names=entry_names,
-                                                local_arrays=local_arrays,
-                                                local_vars=local_vars,
                                                 local_var_refs=local_var_refs)
                 if a.arg_abi == "char_star":
                     a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
@@ -158,7 +146,7 @@ class CallABIClassifierPass(Pass):
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,
                                     ac_index, char_index, entry_names,
-                                    local_arrays, local_vars, local_var_refs)
+                                    local_var_refs)
         if hasattr(node, 'args'):
             for a in node.args:
                 ea = a.expr if isinstance(a, HirCallArg) else a
@@ -166,22 +154,20 @@ class CallABIClassifierPass(Pass):
                     self._classify_stmt(ea, gs, unit_names,
                                         current_params, current_name, all_params,
                                         ac_index, char_index, entry_names,
-                                        local_arrays, local_vars, local_var_refs)
+                                        local_var_refs)
 
         # Also descend into HirAssignment values (which may contain HirFunctionCall)
         if hasattr(node, 'value') and node.value is not None:
             self._classify_stmt(node.value, gs, unit_names,
                                 current_params, current_name, all_params,
                                 ac_index, char_index, entry_names,
-                                local_arrays, local_vars, local_var_refs)
+                                local_var_refs)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
                        declared_char_len: int = 0,
                        current_name: str = "",
                        entry_names: set = None,
-                       local_arrays: set = frozenset(),
-                       local_vars: set = frozenset(),
                        local_var_refs: set = frozenset()) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
@@ -209,6 +195,7 @@ class CallABIClassifierPass(Pass):
 
         name = expr.name.lower()
         sym = gs.get(name)
+        cur_sym = gs.lookup_current(name)
 
         # EXTERNAL function → external_func
         if sym and sym.is_external:
@@ -220,15 +207,16 @@ class CallABIClassifierPass(Pass):
             if name == current_name or (entry_names and name in entry_names):
                 return "scalar"  # function name in own body → return variable
             # Distinguish variable shadowing from function-as-argument:
-            # if the name is declared locally in this unit, it's a variable ref.
+            # if the name is declared in this unit's scope, it's a variable ref.
             # Otherwise it's a function being passed as an argument.
-            if name in current_params or name in local_vars or name in local_var_refs:
+            if name in current_params or cur_sym is not None or name in local_var_refs:
                 return "scalar"
             return "external_func"
 
-        # Array → array (check current unit's declarations, not flat gs which is shared)
-        is_unit_array = (name in current_params and sym and sym.is_array) or name in local_arrays
-        if is_unit_array:
+        # Array → array.  `sym` resolved against the current unit's scope
+        # (innermost-first), so a same-named array in an unrelated unit cannot
+        # misclassify a scalar dummy here.
+        if sym and sym.is_array:
             return "array"
 
         # Default: scalar (pass by pointer)

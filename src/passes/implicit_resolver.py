@@ -88,9 +88,10 @@ class ImplicitResolverPass(Pass):
         ctx.implicit_types = implicit_types
         ctx.unit_implicit_rules = unit_rules
 
-        # ── Write implicit types into ctx.global_symbols ──
+        # ── Write implicit types into ctx.global_symbols (per unit scope) ──
         gs = ctx.global_symbols
         for (file_id, uname), var_types in implicit_types.items():
+            gs.set_current_unit(uname)
             for vname, cpp_type in var_types.items():
                 sym = gs.get(vname)
                 if sym is None:
@@ -101,6 +102,7 @@ class ImplicitResolverPass(Pass):
                     gs[vname] = sym
                 elif sym.cpp_type is None:
                     sym.cpp_type = cpp_type
+        gs.set_current_unit(None)
 
         # ── Resolve function return types using IMPLICIT rules ──
         for hu in h_units:

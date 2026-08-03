@@ -60,14 +60,18 @@ class SymbolCollectorPass(Pass):
     produces: Set[str] = {"global_symbols", "common_blocks", "_cray_pointer_map"}
 
     def __init__(self):
-        self._symbols: Dict[str, HirSymbol] = {}
+        self._symbols = None  # bound to ctx.global_symbols (ScopedSymbolTable) in run()
         self._common_blocks: Dict[str, HirCommonBlock] = {}
         self._dc = DiagnosticCollector()
         self._cray_pointer_map: Dict[str, str] = {}  # pointee → pointer
         self._extra_common_syms: Dict[tuple, HirSymbol] = {}  # (block_name, vname) for duplicated names
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        self._symbols = {}
+        # Program-unit scoped symbol table (scope 0 = global, one scope per
+        # program unit).  Local variables go into their unit's scope so a
+        # same-named variable in an unrelated unit cannot overwrite their
+        # type/array-ness (flat-table pollution, see scope_nested).
+        self._symbols = ctx.global_symbols
         self._common_blocks = {}
         self._cray_pointer_map = {}
         self._extra_common_syms = {}
@@ -83,11 +87,15 @@ class SymbolCollectorPass(Pass):
         for hu in ctx.hir_units:
             self._collect_from_hir_unit(hu, flags)
 
+        # Collection done — clear the current-unit pointer so cross-unit
+        # passes read from the global scope (scope 0) until a per-unit
+        # pass sets the current unit again.
+        self._symbols.set_current_unit(None)
+
         # Merge COMMON blocks
         self._merge_common_blocks()
 
         # Write back to context
-        ctx.global_symbols = self._symbols
         ctx._cray_pointer_map = dict(self._cray_pointer_map)
         ctx.common_blocks = {
             name: {
@@ -112,53 +120,63 @@ class SymbolCollectorPass(Pass):
         """Collect symbols from a single HIR unit."""
         uname = hu.name.lower() if hu.name else ""
 
+        # ── Program-unit scope ──
+        # Local declarations below go into this unit's scope so an unrelated
+        # unit's same-named variable cannot overwrite their type/array-ness
+        # (flat-table pollution, see scope_nested).  Subroutine/function/
+        # ENTRY names, COMMON members and EXTERNAL names are cross-unit and
+        # live in the global scope (scope 0).
+        if uname and hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
+                                 HirUnitKind.PROGRAM, HirUnitKind.MODULE):
+            self._symbols.enter_scope(uname)
+
         # ── Register unit symbols ──
         if hu.kind == HirUnitKind.SUBROUTINE:
-            if uname not in self._symbols:
-                self._symbols[uname] = HirSymbol(
+            self._symbols.register_function(uname)
+            if self._symbols.lookup_global(uname) is None:
+                self._symbols.declare_global(uname, HirSymbol(
                     name=uname, cpp_name=emit_abi_func_name(uname),
                     is_elemental=hu.is_elemental,
-                )
+                ))
             elif hu.is_elemental:
-                self._symbols[uname].is_elemental = True
+                self._symbols.lookup_global(uname).is_elemental = True
             for p in hu.params:
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
-                    if plow not in self._symbols:
-                        self._symbols[plow] = HirSymbol(name=plow, cpp_name=plow)
+                    if self._symbols.lookup_current(plow) is None:
+                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow))
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename:
-                    self._symbols[ename] = HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename))
+                    self._symbols.register_function(ename)
+                    self._symbols.declare_global(ename, HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename)))
 
         elif hu.kind == HirUnitKind.FUNCTION:
             ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
-            if uname not in self._symbols:
-                self._symbols[uname] = HirSymbol(
+            self._symbols.register_function(uname)
+            if self._symbols.lookup_global(uname) is None:
+                self._symbols.declare_global(uname, HirSymbol(
                     name=uname, cpp_name=emit_abi_func_name(uname),
                     fortran_type=ret_type_name,
                     cpp_type=hu.return_type,
                     is_elemental=hu.is_elemental,
-                )
+                ))
             elif hu.is_elemental:
-                self._symbols[uname].is_elemental = True
+                self._symbols.lookup_global(uname).is_elemental = True
             for p in hu.params:
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
-                    if plow not in self._symbols:
-                        self._symbols[plow] = HirSymbol(name=plow, cpp_name=plow)
-            # ENTRY points inside Function body
-            for stmt in hu.body:
-                if isinstance(stmt, HirCrayPointerStmt):
-                    continue  # handled below
+                    if self._symbols.lookup_current(plow) is None:
+                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow))
             for entry in hu.entries:
                 ename = entry.name.lower()
-                if ename and ename not in self._symbols:
-                    self._symbols[ename] = HirSymbol(
+                if ename and self._symbols.lookup_global(ename) is None:
+                    self._symbols.register_function(ename)
+                    self._symbols.declare_global(ename, HirSymbol(
                         name=ename, cpp_name=emit_abi_func_name(ename),
                         fortran_type=ret_type_name,
                         cpp_type=hu.return_type,
-                    )
+                    ))
 
         # ── Collect PARAMETER values for dim resolution ──
         if not hasattr(self, '_param_values'):
@@ -189,13 +207,13 @@ class SymbolCollectorPass(Pass):
             if isinstance(stmt, HirDeclaration) and stmt.var_type == "IMPLICIT":
                 self._implicit_rules.update(stmt.implicit_rules)
 
-        # ── Pre-register EXTERNAL symbols ──
+        # ── Pre-register EXTERNAL symbols (global scope — cross-unit) ──
         for stmt in hu.body:
             if isinstance(stmt, HirDeclaration) and stmt.var_type == "EXTERNAL":
                 for sym in stmt.variables:
                     vname = sym.name.lower()
-                    if vname and vname not in self._symbols:
-                        self._symbols[vname] = HirSymbol(name=vname, cpp_name=vname)
+                    if vname and self._symbols.lookup_global(vname) is None:
+                        self._symbols.declare_global(vname, HirSymbol(name=vname, cpp_name=vname))
 
         # ── Process body declarations ──
         self._unit_dim_vars: set = set()
@@ -307,19 +325,37 @@ class SymbolCollectorPass(Pass):
                         cpp_type = CppFundamentalType("f2c_logical", flags.int_width)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
-                # Register in global symbols
-                existing = self._symbols.get(vname)
+                # Register in global symbols (COMMON members are cross-unit)
+                existing = self._symbols.lookup_global(vname)
+                cur = self._symbols.lookup_current(vname)
                 if existing is None:
-                    self._symbols[vname] = HirSymbol(
-                        name=vname, cpp_name=vname,
-                        fortran_type=ft_sym or imp_type,
-                        cpp_type=cpp_type,
-                        storage_class="COMMON",
-                        common_name=common_name,
-                        is_common=True,
-                        is_array=len(hdims) > 0,
-                        dimensions=hdims,
-                    )
+                    if cur is not None:
+                        # A unit-scope declaration already exists (e.g.
+                        # `integer iversion` before `common /cb/ iversion`).
+                        # Promote that same object to the global scope so both
+                        # views refer to one COMMON member (avoid split symbols).
+                        existing = cur
+                        existing.storage_class = "COMMON"
+                        existing.common_name = common_name
+                        existing.is_common = True
+                        if existing.cpp_type is None:
+                            existing.cpp_type = cpp_type
+                        if hdims and not existing.is_array:
+                            existing.is_array = True
+                            existing.dimensions = hdims
+                        self._symbols.declare_global(vname, existing)
+                    else:
+                        existing = HirSymbol(
+                            name=vname, cpp_name=vname,
+                            fortran_type=ft_sym or imp_type,
+                            cpp_type=cpp_type,
+                            storage_class="COMMON",
+                            common_name=common_name,
+                            is_common=True,
+                            is_array=len(hdims) > 0,
+                            dimensions=hdims,
+                        )
+                        self._symbols.declare_global(vname, existing)
                 else:
                     existing.storage_class = "COMMON"
                     existing.common_name = common_name
@@ -329,6 +365,12 @@ class SymbolCollectorPass(Pass):
                     if hdims:
                         existing.is_array = True
                         existing.dimensions = hdims
+                    # Sync the unit-scope object (if any) so intra-unit lookups
+                    # see the COMMON attribute too.
+                    if cur is not None and cur is not existing:
+                        cur.storage_class = "COMMON"
+                        cur.common_name = common_name
+                        cur.is_common = True
                 # Register in common block structure
                 # Derive ft (fortran type string for size computation) from the
                 # best available source: existing symbol > cpp_type > ft_sym > imp_type
@@ -362,7 +404,13 @@ class SymbolCollectorPass(Pass):
                 vname = sym.name.lower()
                 if vname:
                     self._unit_declared_vars.add(vname)
-                    self._add_or_update_symbol(vname, is_external=True, cpp_name=vname)
+                    # EXTERNAL names are cross-unit call targets → global scope
+                    _ex = self._symbols.lookup_global(vname)
+                    if _ex is None:
+                        self._symbols.declare_global(
+                            vname, HirSymbol(name=vname, cpp_name=vname, is_external=True))
+                    else:
+                        _ex.is_external = True
 
         elif var_type == "SAVE":
             for sym in stmt.variables:

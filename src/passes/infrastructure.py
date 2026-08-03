@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
 from src.diagnostics import DiagnosticCollector, Diagnostic
 from src.cpp_ir.cpp_types import is_void_cpp_type
+from src.symbol_table import ScopedSymbolTable
 
 
 def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
@@ -122,7 +123,7 @@ class PassContext:
     enable_o1: bool = False  # O1 optimization pipeline
 
     # ── Cross-file data (populated by passes) ──
-    global_symbols: Dict[str, Any] = field(default_factory=dict)
+    global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
     common_blocks: Dict[str, Any] = field(default_factory=dict)
     call_graph: List[Dict[str, str]] = field(default_factory=list)
 

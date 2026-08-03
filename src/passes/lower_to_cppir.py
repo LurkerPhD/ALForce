@@ -89,13 +89,6 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     return result
 
 
-class _SymtabWrapper:
-    """Minimal symtab adapter for equiv_hir (architecture audit N-2)."""
-    __slots__ = ('_d',)
-    def __init__(self, d): self._d = d
-    def lookup(self, name): return self._d.get(name)
-
-
 class LowerToCppIRPass(Pass):
     """Orchestrate HIR → CppIR lowering via delegation to src.lowering.* modules.
 
@@ -170,20 +163,6 @@ class LowerToCppIRPass(Pass):
         shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         cur_result_name = getattr(self, '_current_result_name', '')
 
-        # Build per-unit set of CHARACTER variable names from current unit's
-        # HIR declarations.  This is needed because ctx.global_symbols is a
-        # flat dict shared across ALL units and may have its type overwritten
-        # by another unit's same-named variable.
-        cur_hu = getattr(self, '_current_hu', None)
-        unit_char_vars: set = set()
-        if cur_hu is not None:
-            from src.hir.nodes import HirDeclaration as _HirDecl
-            for _s in cur_hu.body:
-                if isinstance(_s, _HirDecl) and _s.var_type.upper() == "CHARACTER":
-                    for _v in _s.variables:
-                        if _v.name:
-                            unit_char_vars.add(_v.name.lower())
-
         fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
         if not fmt_labels:
             _parent_unit_fmt = getattr(self, '_current_parent_unit_name', '')
@@ -204,7 +183,6 @@ class LowerToCppIRPass(Pass):
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
             unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
-            unit_char_vars=unit_char_vars,
             implicit_rules=dict(unit_imp_rules),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
@@ -768,6 +746,7 @@ class LowerToCppIRPass(Pass):
         self._stmt_func_names: set = ctx.stmt_func_names.copy()
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        ctx.global_symbols.set_current_unit(self._current_unit_name)
         self._current_file_id = file_id
         self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
@@ -945,11 +924,10 @@ class LowerToCppIRPass(Pass):
         filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
-        # Register implicit var names in declared so SAVE hoisting can find them
-        # ctx.global_symbols is flat across all units — a variable name may
-        # have array type from another unit's declaration (e.g. CONTAM's
-        # INTEGER A(600,600) contaminating the main program's scalar A).
-        # Use the per-unit implicit type which is correct for this unit.
+        # Register implicit var names in declared so SAVE hoisting can find them.
+        # filtered_implicit comes from this unit's implicit rules, so its types
+        # are correct for this unit (never skewed by another unit's same-named
+        # variable).
         for vname, cpp_type in filtered_implicit.items():
             if vname not in declared:
                 declared[vname] = cpp_type
@@ -992,12 +970,10 @@ class LowerToCppIRPass(Pass):
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=decl_name, type=gs_sym.cpp_type, init="{0}"))
 
-        # ── Compute per-unit SAVE variable names ──
-        # ctx.global_symbols.is_save is flat across all units, so a
-        # variable name can be marked is_save by one unit's DATA/SAVE
-        # and incorrectly affect another unit's variable with the same
-        # name.  We scan the current unit's body directly to determine
-        # which variables are actually SAVE'd / DATA-initialized here.
+        # ── Per-unit SAVE / DATA-initialized variable names ──
+        # Determined from this unit's own HIR declarations/DATA statements
+        # (the authoritative per-unit source), so a same-named variable in an
+        # unrelated unit can never affect which locals are hoisted to static.
         local_save_vars: Set[str] = set()
         has_bare_save = False
         from src.hir.nodes import HirDataStmt as _HirDataStmt, HirDeclaration as _HirDecl
@@ -1108,9 +1084,9 @@ class LowerToCppIRPass(Pass):
             # Skip COMMON variables — they are handled by F2C_COMMON bindings
             if gs_sym and gs_sym.is_common:
                 continue
-            # global_symbols.is_save is flat — verify SAVE flag
-            # originates from current unit, not from another unit
-            # sharing the same variable name.
+            # local_save_vars is built from this unit's own HIR declarations,
+            # so only variables actually SAVE'd/DATA-initialized here are hoisted
+            # to static (a same-named variable elsewhere never triggers this).
             if vname not in local_save_vars:
                 continue
             # Skip assumed-size arrays — they have no compile-time known extent,
@@ -1173,9 +1149,8 @@ class LowerToCppIRPass(Pass):
         # ── EQUIVALENCE aliases ──
         if equiv_groups:
             from src.lowering.equiv_hir import emit_equiv_aliases
-            symtab = _SymtabWrapper(ctx.global_symbols)
             emit_equiv_aliases(body, equiv_groups, declared,
-                               symtab=symtab, int_width=ctx.int_width)
+                               symtab=ctx.global_symbols, int_width=ctx.int_width)
             # Hoist equivalence BUFFER to file scope when any member is
             # SAVE'd (e.g. DATA-initialized).  The buffer provides shared
             # static storage; local arr_view aliases point into it.

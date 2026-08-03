@@ -44,7 +44,9 @@ class ParamCollectPass(Pass):
         self._param_values = {}
 
         for hu in ctx.hir_units:
+            ctx.global_symbols.set_current_unit(hu.name.lower())
             self._scan_hir_unit(hu, result, flags, ctx, seen)
+        ctx.global_symbols.set_current_unit(None)
 
         ctx.param_globals = result
         ctx.param_def_source = self._param_def_source

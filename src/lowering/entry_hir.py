@@ -519,10 +519,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── EQUIVALENCE aliases ──
     if equiv_groups:
         from src.lowering.equiv_hir import emit_equiv_aliases
-        # Reuse _SymtabWrapper from lower_to_cppir — simple dict adapter
-        symtab = _make_symtab_wrapper(ctx.global_symbols)
         emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
-                           symtab=symtab, int_width=ctx.int_width)
+                           symtab=ctx.global_symbols, int_width=ctx.int_width)
 
     # ── COMMON refs ──
     from src.lowering.common_hir import build_common_bindings
@@ -599,10 +597,3 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     )
 
 
-def _make_symtab_wrapper(d: dict):
-    """Minimal symtab adapter for equiv_hir (same as _SymtabWrapper)."""
-    class _W:
-        __slots__ = ('_d',)
-        def __init__(self, d): self._d = d
-        def lookup(self, name): return self._d.get(name)
-    return _W(d)

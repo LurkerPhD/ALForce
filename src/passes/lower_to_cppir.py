@@ -110,7 +110,7 @@ class LowerToCppIRPass(Pass):
         "module_proc_map", "module_rename_map",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
-        "callee_signatures", "entry_names", "param_assumed_size",
+        "callee_signatures", "entry_names",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
 
@@ -198,7 +198,6 @@ class LowerToCppIRPass(Pass):
             module_rename_map=ctx_pass.module_rename_map or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
-            param_assumed_size=ctx_pass.param_assumed_size or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
@@ -1104,106 +1103,22 @@ class LowerToCppIRPass(Pass):
                     body = _new_body
 
         # ── COMMON refs (filter to only blocks this unit references) ──
-        from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim
-        unit_common_block_names: Set[str] = set()
-        # Collect per-unit DIMENSION declarations so COMMON variables in this
-        # unit use their own declared array size, not the merged max from
-        # CommonLayoutPass (which may aggregate sizes across all units).
-        unit_var_extents: Dict[str, List[str]] = {}
-        for s in hu.body:
-            if isinstance(s, _HirD):
-                if s.var_type == "COMMON":
-                    cn = s.common_name.lower() if s.common_name else "_blank_"
-                    unit_common_block_names.add(cn)
-                    for v in s.variables:
-                        vn = v.name.lower()
-                        if v.dimensions:
-                            extents = []
-                            for d in v.dimensions:
-                                if isinstance(d, _HirDim) and d.upper is not None:
-                                    lb = d.lower if d.lower is not None else 1
-                                    extents.append(str(d.upper - lb + 1))
-                                elif isinstance(d, _HirDim) and d.dim_expr:
-                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
-                                else:
-                                    extents.append("0")
-                            if extents:
-                                unit_var_extents[vn] = extents
-                        elif vn not in unit_var_extents:
-                            unit_var_extents[vn] = []
-                elif s.var_type not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
-                    for v in s.variables:
-                        vn = v.name.lower()
-                        if v.dimensions:
-                            extents = []
-                            for d in v.dimensions:
-                                if isinstance(d, _HirDim) and d.upper is not None:
-                                    lb = d.lower if d.lower is not None else 1
-                                    extents.append(str(d.upper - lb + 1))
-                                elif isinstance(d, _HirDim) and d.dim_expr:
-                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
-                                else:
-                                    extents.append("0")
-                            if extents and extents != ["0"]:
-                                unit_var_extents[vn] = extents
-                        if hasattr(v, 'cpp_type') and v.cpp_type:
-                            from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
-                            ct = v.cpp_type
-                            if isinstance(ct, _CppArrT) and ct.extents and vn not in unit_var_extents:
-                                unit_var_extents[vn] = list(ct.extents)
-        # Per-unit implicit type overrides for COMMON variables.
-        # Each file may have different IMPLICIT rules for the same COMMON
-        # variable (e.g., one file has IMPLICIT INTEGER (A-Z), another
-        # doesn't).  Use per-unit rules for COMMON variables that are NOT
-        # explicitly typed (via a type-declaration statement) in this unit.
-        unit_explicit_declared: Set[str] = set()
-        for s in hu.body:
-            if isinstance(s, _HirD):
-                vt = s.var_type
-                if vt not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE", "NAMELIST"):
-                    for v in s.variables:
-                        if v.name:
-                            unit_explicit_declared.add(v.name.lower())
-        unit_key = (hu.file_id, hu.name.lower()) if (hu.file_id and hu.name) else None
-        unit_imp_rules = ctx.unit_implicit_rules.get(unit_key, {}) if (unit_key and ctx.unit_implicit_rules) else {}
-        # Per-block COMMON member names THIS unit declares.  Matching must be
-        # per block: a variable declared in /SYSTEM/ by this unit may share a
-        # name with a member of the merged /blank/ layout (from another file),
-        # and must NOT be bound into /blank/.
-        unit_common_members_by_block: Dict[str, Set[str]] = {}
+        from src.hir.nodes import HirDeclaration as _HirD
+        # COMMON member names THIS unit declares (for binding/skip decisions).
+        # The per-unit COMMON member view (dims/types) is read from the scoped
+        # symbol table inside build_common_bindings.
         unit_common_member_names = set()
         for s in hu.body:
             if isinstance(s, _HirD) and s.var_type == "COMMON":
-                cn = s.common_name.lower() if s.common_name else "_blank_"
-                mset = unit_common_members_by_block.setdefault(cn, set())
                 for v in s.variables:
                     if v.name:
-                        mset.add(v.name.lower())
                         unit_common_member_names.add(v.name.lower())
-        from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT
-        unit_common_var_types: Dict[str, CppType] = {}
-        for vname in unit_common_member_names:
-            if vname in unit_explicit_declared:
-                continue
-            # Cray pointer variables have cpp_type=f2c_i8 (set by SymbolCollectorPass)
-            # — skip implicit-type override to preserve the correct integer type.
-            _gs = ctx.global_symbols.get(vname) if ctx.global_symbols else None
-            if _gs and getattr(_gs, 'cpp_type', None) and \
-               hasattr(_gs.cpp_type, 'name') and _gs.cpp_type.name == 'f2c_i8':
-                continue
-            first_letter = vname[0] if vname else 'i'
-            fort_type = unit_imp_rules.get(first_letter, "REAL")
-            if fort_type == "INTEGER":
-                per_unit_t = _CppFT("f2c_integer", ctx.int_width or 4)
-            elif fort_type == "COMPLEX":
-                per_unit_t = _CppFT("f2c_complex", (ctx.real_width or 4) * 2)
-            elif fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-                per_unit_t = _CppFT("f2c_double", 8)
-            elif fort_type == "LOGICAL":
-                per_unit_t = _CppFT("f2c_logical", ctx.int_width or 4)
-            else:
-                per_unit_t = _CppFT("f2c_real", ctx.real_width or 4)
-            unit_common_var_types[vname] = per_unit_t
+        # Block names THIS unit references — from the current unit's scope.
+        ref_block_names = set()
+        for n in ctx.global_symbols.current_scope_keys():
+            _s = ctx.global_symbols.lookup_current(n)
+            if _s is not None and _s.is_common and _s.common_name:
+                ref_block_names.add(_s.common_name.lower())
         # In multi-file BLOCK DATA scenarios, "C++ side" subroutines
         # (convention: name prefix "cpp_") should not bind the last
         # BLOCK DATA-initialized COMMON member as a common_ref.
@@ -1215,7 +1130,7 @@ class LowerToCppIRPass(Pass):
         if _bd_inits and name.startswith('cpp_') and not is_prog and not is_mod:
             for _bd in _bd_inits:
                 _cn = _bd.get("common_name", "")
-                if _cn.lower() in unit_common_block_names:
+                if _cn.lower() in ref_block_names:
                     _init_vars = _bd.get("vars", [])
                     if _init_vars:
                         _last = _init_vars[-1][0].lower()
@@ -1223,9 +1138,8 @@ class LowerToCppIRPass(Pass):
 
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_common_member_names, param_names,
-            unit_common_block_names, unit_var_extents, unit_common_var_types,
+            gs=ctx.global_symbols,
             exclude_vars=_exclude_vars,
-            unit_common_members=unit_common_members_by_block,
             default_int_width=ctx.int_width)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
@@ -1672,17 +1586,12 @@ class LowerToCppIRPass(Pass):
 
     @staticmethod
     def _build_common_bindings(common_blocks, declared_names, param_names,
-                               unit_common_block_names=None,
-                               unit_var_extents=None,
-                               unit_var_types=None,
+                               gs=None,
                                exclude_vars=None,
-                               unit_common_members=None,
                                default_int_width=4):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
-                                      unit_common_block_names, unit_var_extents,
-                                      unit_var_types, exclude_vars,
-                                      unit_common_members,
+                                      gs=gs, exclude_vars=exclude_vars,
                                       default_int_width=default_int_width)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):

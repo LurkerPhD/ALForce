@@ -239,6 +239,10 @@ class ScopedSymbolTable:
         sym = self.lookup_current(name)
         return sym is not None and sym.is_dummy
 
+    def current_scope_keys(self):
+        """Names declared in the current unit's scope (or global if none)."""
+        return list(self._current_scope().keys())
+
     def is_intrinsic(self, name) -> bool:
         return name.lower() in self._intrinsics
 

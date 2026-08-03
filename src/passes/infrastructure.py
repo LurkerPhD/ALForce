@@ -163,7 +163,6 @@ class PassContext:
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
-    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)  # (unit_name, param_name) → {is_assumed_size, extents}
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names

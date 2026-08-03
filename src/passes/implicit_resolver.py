@@ -50,7 +50,7 @@ class ImplicitResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map"}
-    produces: Set[str] = {"implicit_types", "unit_implicit_rules", "global_symbols"}
+    produces: Set[str] = {"implicit_types", "global_symbols"}
 
     def __init__(self):
         self._dc = DiagnosticCollector()
@@ -78,15 +78,13 @@ class ImplicitResolverPass(Pass):
                 cray_ptr_names.add(_cpn.lower())
 
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
-        unit_rules: Dict[tuple, Dict[str, str]] = {}
         h_units = ctx.hir_units or []
 
         for hu in h_units:
-            self._resolve_hir_unit(hu, implicit_types, unit_rules, flags,
+            self._resolve_hir_unit(hu, implicit_types, flags,
                                    cray_ptr_names)
 
         ctx.implicit_types = implicit_types
-        ctx.unit_implicit_rules = unit_rules
 
         # ── Write implicit types into ctx.global_symbols (per unit scope) ──
         gs = ctx.global_symbols
@@ -109,7 +107,7 @@ class ImplicitResolverPass(Pass):
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None or not hu.name:
                 continue
             key = (hu.file_id, hu.name.lower())
-            rules = unit_rules.get(key, _DEFAULT_IMPLICIT)
+            rules = _DEFAULT_IMPLICIT
             first = hu.name[0].lower()
             ft = rules.get(first, "REAL")
             if ft == "INTEGER":
@@ -131,7 +129,6 @@ class ImplicitResolverPass(Pass):
 
     def _resolve_hir_unit(self, hu,
                            result: Dict[tuple, Dict[str, CppType]],
-                           unit_rules: Dict[tuple, Dict[str, str]],
                            flags: TypeMappingFlags,
                            cray_ptr_names: set = None):
         """Resolve implicit types for a single HIR unit."""
@@ -153,12 +150,11 @@ class ImplicitResolverPass(Pass):
                 elif isinstance(ir, dict) and ir:
                     rules.update(ir)
 
-        unit_rules[key] = dict(rules)
 
         if is_implicit_none:
             result[key] = {}
             for child in getattr(hu, 'contains', []):
-                self._resolve_hir_unit(child, result, unit_rules, flags,
+                self._resolve_hir_unit(child, result, flags,
                                        cray_ptr_names)
             return
 
@@ -222,7 +218,7 @@ class ImplicitResolverPass(Pass):
         result[key] = unit_types
 
         for child in getattr(hu, 'contains', []):
-            self._resolve_hir_unit(child, result, unit_rules, flags,
+            self._resolve_hir_unit(child, result, flags,
                                    cray_ptr_names)
 
     @staticmethod

@@ -287,19 +287,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # parent unit.  Only these members are bound into COMMON storage for the
     # entry; a LOCAL variable that merely shares a name with a member of
     # another file's merged COMMON block stays function-local.
-    entry_common_block_names: Set[str] = set()
-    entry_common_members_by_block: Dict[str, Set[str]] = {}
+    unit_common_member_names: Set[str] = set()
     for s in hu.body:
         if isinstance(s, HirDeclaration) and s.var_type == "COMMON":
-            cn = s.common_name.lower() if s.common_name else "_blank_"
-            entry_common_block_names.add(cn)
-            mset = entry_common_members_by_block.setdefault(cn, set())
             for v in s.variables:
                 if v.name:
-                    mset.add(v.name.lower())
-    unit_common_member_names: Set[str] = set()
-    for mset in entry_common_members_by_block.values():
-        unit_common_member_names |= mset
+                    unit_common_member_names.add(v.name.lower())
 
     # Inherit HirDeclaration statements from before entry point
     inherited_decls = []
@@ -547,8 +540,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
-        unit_common_block_names=entry_common_block_names,
-        unit_common_members=entry_common_members_by_block,
+        gs=ctx.global_symbols,
         default_int_width=ctx.int_width)
     entry_early_decls = common_entry_decls
 

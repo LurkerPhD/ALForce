@@ -91,7 +91,6 @@ class LowerContext:
     # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
     callee_signatures: Dict[str, Any] = field(default_factory=dict)
     subroutine_entry_names: Set[str] = field(default_factory=set)
-    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)
 
     # ── Module rename map (USE rename: local → original) ──
     file_id: str = ""  # current unit's file_id for rename map lookup
@@ -479,16 +478,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         _param_is_arr = False
         is_assumed_ptr = False
         if is_param:
-            _psz = ctx.param_assumed_size.get((ctx.unit_name, name), {})
-            is_assumed_ptr = _psz.get("is_assumed_size", False)
-            _param_is_arr = bool(_psz.get("extents", []))
-            _param_extents = _psz.get("extents", [])
-            _param_lbs = _psz.get("lower_bounds", [])
-            if not is_assumed_ptr:
-                is_assumed_ptr = (
-                    isinstance(_cpp_t, _CAT)
-                    and getattr(_cpp_t, 'is_assumed_size', False)
-                )
+            # Param dims come from the symbol's own CppArrayType (resolved for
+            # this unit's scope) — no sidecar assumed-size table needed.
+            _ct = _cpp_t if isinstance(_cpp_t, _CAT) else None
+            if _ct is not None:
+                is_assumed_ptr = getattr(_ct, 'is_assumed_size', False)
+                _param_is_arr = True
+                _param_extents = list(_ct.extents)
+                _param_lbs = list(_ct.lower_bounds)
         lbs = _param_lbs or (getattr(_cpp_t, 'lower_bounds', [])
                              if isinstance(_cpp_t, _CAT) else [])
         adj_indices = []
@@ -580,9 +577,10 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
         is_assumed = (isinstance(sym.cpp_type, _CppArrType2)
                       and getattr(sym.cpp_type, 'is_assumed_size', False))
-        if not is_assumed and ctx.unit_name:
-            _psz = ctx.param_assumed_size.get((ctx.unit_name, sname), {})
-            is_assumed = _psz.get("is_assumed_size", False)
+        if not is_assumed:
+            _csym = ctx.global_symbols.lookup_current(sname)
+            if _csym is not None and isinstance(_csym.cpp_type, _CppArrType2):
+                is_assumed = getattr(_csym.cpp_type, 'is_assumed_size', False)
         if is_assumed:
             idx = CppLiteral(value=f"({lo_s} - 1)")
             return CppArrayRef(name=sname, indices=[idx])

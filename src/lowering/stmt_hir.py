@@ -278,10 +278,13 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
                 param_types[pname] = sym.cpp_type
             else:
+                # Fallback: standard Fortran implicit typing (I-N → INTEGER).
+                # ImplicitResolverPass already typed declared/referenced vars
+                # into the scoped table, so this only covers untyped names.
                 from src.ast_nodes import FortranType
                 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
                 first = pname[0] if pname else 'i'
-                fort_type = ctx.implicit_rules.get(first, "REAL")
+                fort_type = "INTEGER" if first in 'ijklmn' else "REAL"
                 param_types[pname] = fortran_to_cpp_type(
                     FortranType.from_decl(fort_type, kind=0, length=0),
                     TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
@@ -1528,7 +1531,6 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType, is_void_cpp_type
 
     stmts = []
-    param_names = ctx.unit_params
     all_names = ctx.all_unit_names
     hu_name = ctx.unit_name
     # PARAMETER globals are emitted as file-scope constexpr — skip local decls
@@ -1544,7 +1546,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if ctx.result_name and vname == ctx.result_name:
             continue
         # Skip parameters (declared in function signature)
-        if vname in param_names:
+        if ctx.global_symbols.is_dummy_param(vname):
             continue
         # Skip already-declared (but allow DIMENSION-only to upgrade scalar to array)
         if vname in declared:

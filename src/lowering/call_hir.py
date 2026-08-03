@@ -87,7 +87,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         # global symbol table has is_assumed_size from another program unit.
         is_raw_ptr = False
         if hasattr(ea, 'name'):
-            if ea.name.lower() in ctx.unit_params:
+            if ctx.global_symbols.is_dummy_param(ea.name.lower()):
                 a_gs = ctx.global_symbols.get(ea.name.lower())
                 if a_gs and a_gs.is_array and a_gs.cpp_type:
                     if isinstance(a_gs.cpp_type, _CppArrType) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
@@ -130,7 +130,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if not call_args and not alt_returns:
         if name in ctx.contained_names:
             return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
-        if name not in ctx.all_unit_names and name in ctx.unit_params:
+        if name not in ctx.all_unit_names and ctx.global_symbols.is_dummy_param(name):
             # Function pointer parameter with zero args → call through _p_<name>
             from src.abi.calling import param_void_ptr_name
             ptr_name = param_void_ptr_name(CppParam(
@@ -170,7 +170,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
 
-    if name not in ctx.all_unit_names and name in ctx.unit_params:
+    if name not in ctx.all_unit_names and ctx.global_symbols.is_dummy_param(name):
         from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))

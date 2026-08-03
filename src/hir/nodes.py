@@ -109,6 +109,8 @@ class HirSymbol:
     # ── Array ──
     is_array: bool = False
     dimensions: List[HirDim] = field(default_factory=list)
+    # ── Role ──
+    is_dummy: bool = False               # dummy parameter of a program unit
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──

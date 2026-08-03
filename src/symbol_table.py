@@ -192,6 +192,10 @@ class ScopedSymbolTable:
     def items(self):
         return self._merged().items()
 
+    def items_global(self):
+        """Items restricted to the global scope (scope 0)."""
+        return self._scopes[0].items()
+
     def setdefault(self, name, default=None):
         low = name.lower()
         sc = self._current_scope()
@@ -224,6 +228,16 @@ class ScopedSymbolTable:
 
     def is_function(self, name) -> bool:
         return name.lower() in self._function_names
+
+    def is_dummy_param(self, name) -> bool:
+        """Whether *name* is a dummy parameter of the current unit's scope.
+
+        Parameter role is a symbol attribute (``is_dummy``) recorded during
+        collection — the current unit's scope holds its parameters directly,
+        so no sidecar parameter-name set is needed.
+        """
+        sym = self.lookup_current(name)
+        return sym is not None and sym.is_dummy
 
     def is_intrinsic(self, name) -> bool:
         return name.lower() in self._intrinsics

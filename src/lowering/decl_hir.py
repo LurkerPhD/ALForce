@@ -165,7 +165,7 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         implicit_var_names = set(unit_implicit)  # dict → set of keys
         all_unit_vars = implicit_var_names | hir_var_names | body_var_names
         for ptr_name in sorted(cray_ptr_names):
-            if ptr_name in ctx.unit_params:
+            if ctx.global_symbols.is_dummy_param(ptr_name):
                 continue  # params get void* deref, not local decl
             ptr_lower = ptr_name.lower()
             safe_name = _safe_ident(ptr_lower)

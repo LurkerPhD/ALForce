@@ -42,7 +42,6 @@ class LowerContext:
     parent_unit_name: str = ""              # parent function name (for ENTRY context)
     result_name: str = ""                   # RESULT clause variable (empty if none)
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
-    unit_params: Set[str] = field(default_factory=set)   # current unit param names
     optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
 
     # ── Global knowledge ──
@@ -65,7 +64,6 @@ class LowerContext:
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
-    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first-letter → Fortran type (per unit)
 
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
@@ -109,6 +107,15 @@ class LowerContext:
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
+
+def _is_unit_param(name: str, ctx: LowerContext) -> bool:
+    """Whether *name* is a dummy parameter of the current program unit.
+
+    Resolved from the scoped symbol table (LLVM-style: parameter role is a
+    symbol attribute, not a sidecar set).
+    """
+    return ctx.global_symbols.is_dummy_param(name)
+
 
 def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
     """Convert a HIR expression to a CppExpression node.
@@ -322,7 +329,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).
     # E.g. subroutine param 'size' collides with intrinsic SIZE → use 'size_'.
-    if name in ctx.unit_params:
+    if _is_unit_param(name, ctx):
         sym = ctx.global_symbols.get(name)
         if sym and sym.cpp_name:
             return CppVariableRef(name=sym.cpp_name)
@@ -367,7 +374,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
 
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
-    is_param = name in ctx.unit_params
+    is_param = _is_unit_param(name, ctx)
     safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
@@ -914,7 +921,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                     cpp_len = getattr(a_sym.cpp_type, 'length', 0)
                     if isinstance(cpp_len, int) and cpp_len > 0:
                         hidden_len_args.append(CppLiteral(value=str(cpp_len)))
-                    elif a.name.lower() in ctx.unit_params:
+                    elif _is_unit_param(a.name.lower(), ctx):
                         hidden_len_args.append(CppVariableRef(
                             name=f"_f2c_len_{a.name.lower()}_safe"))
                     else:
@@ -942,7 +949,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
     # ── Function pointer parameter ──
-    if name in ctx.unit_params:
+    if _is_unit_param(name, ctx):
         from src.abi.calling import param_void_ptr_name as _pvn
         from src.cpp_ir.nodes import CppParam as _CppParam
         from src.cpp_ir.expressions import CppFunctionPtrCall

@@ -32,6 +32,24 @@ def _cpp_type_name(tp) -> str:
     if isinstance(tp, CppStringType):
         return f"character(len={tp.length})"
     return str(tp)
+
+
+def _cpp_type_to_fort(tp) -> str:
+    """Best-effort Fortran type string from a CppType (for COMMON layout)."""
+    ct = tp
+    if isinstance(ct, CppArrayType):
+        ct = ct.element_type
+    if isinstance(ct, CppStringType):
+        return f"CHARACTER*{ct.length}" if ct.length > 1 else "CHARACTER"
+    if isinstance(ct, CppFundamentalType) and ct.name:
+        name_map = {
+            "f2c_integer": "INTEGER", "f2c_i8": "INTEGER", "f2c_i4": "INTEGER",
+            "f2c_real": "REAL", "f2c_double": "DOUBLE PRECISION",
+            "f2c_logical": "LOGICAL", "f2c_complex": "COMPLEX",
+            "f2c_dcomplex": "DOUBLE COMPLEX",
+        }
+        return name_map.get(ct.name, "")
+    return ""
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
@@ -144,12 +162,18 @@ class SymbolCollectorPass(Pass):
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
                     if self._symbols.lookup_current(plow) is None:
-                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow))
+                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow, is_dummy=True))
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename:
                     self._symbols.register_function(ename)
                     self._symbols.declare_global(ename, HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename)))
+                for ep in entry.params:
+                    if ep.name and not ep.is_alternate_return:
+                        eplow = ep.name.lower()
+                        if self._symbols.lookup_current(eplow) is None:
+                            self._symbols.declare_current(
+                                eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
 
         elif hu.kind == HirUnitKind.FUNCTION:
             ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
@@ -167,7 +191,7 @@ class SymbolCollectorPass(Pass):
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
                     if self._symbols.lookup_current(plow) is None:
-                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow))
+                        self._symbols.declare_current(plow, HirSymbol(name=plow, cpp_name=plow, is_dummy=True))
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename and self._symbols.lookup_global(ename) is None:
@@ -177,6 +201,12 @@ class SymbolCollectorPass(Pass):
                         fortran_type=ret_type_name,
                         cpp_type=hu.return_type,
                     ))
+                for ep in entry.params:
+                    if ep.name and not ep.is_alternate_return:
+                        eplow = ep.name.lower()
+                        if self._symbols.lookup_current(eplow) is None:
+                            self._symbols.declare_current(
+                                eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
 
         # ── Collect PARAMETER values for dim resolution ──
         if not hasattr(self, '_param_values'):
@@ -325,52 +355,67 @@ class SymbolCollectorPass(Pass):
                         cpp_type = CppFundamentalType("f2c_logical", flags.int_width)
                     else:
                         cpp_type = CppFundamentalType("f2c_real", flags.real_width)
-                # Register in global symbols (COMMON members are cross-unit)
-                existing = self._symbols.lookup_global(vname)
+                # Register in global symbols — COMMON members are cross-unit.
+                # Two views:
+                #   * global scope: the merged layout symbol (storage sizing)
+                #   * current unit scope: this unit's own declaration (it may
+                #     declare the member with different dims/types than the
+                #     merged layout; unit lookups resolve to this one)
+                gexist = self._symbols.lookup_global(vname)
                 cur = self._symbols.lookup_current(vname)
-                if existing is None:
-                    if cur is not None:
-                        # A unit-scope declaration already exists (e.g.
-                        # `integer iversion` before `common /cb/ iversion`).
-                        # Promote that same object to the global scope so both
-                        # views refer to one COMMON member (avoid split symbols).
-                        existing = cur
-                        existing.storage_class = "COMMON"
-                        existing.common_name = common_name
-                        existing.is_common = True
-                        if existing.cpp_type is None:
-                            existing.cpp_type = cpp_type
-                        if hdims and not existing.is_array:
-                            existing.is_array = True
-                            existing.dimensions = hdims
-                        self._symbols.declare_global(vname, existing)
-                    else:
-                        existing = HirSymbol(
-                            name=vname, cpp_name=vname,
-                            fortran_type=ft_sym or imp_type,
-                            cpp_type=cpp_type,
-                            storage_class="COMMON",
-                            common_name=common_name,
-                            is_common=True,
-                            is_array=len(hdims) > 0,
-                            dimensions=hdims,
-                        )
-                        self._symbols.declare_global(vname, existing)
+                # A unit-scope explicit type declaration (e.g. `character*8 cc`
+                # before `common /g/ cc`) is authoritative for the member type.
+                _eff_cpp = cpp_type
+                _eff_ft = ft_sym or imp_type
+                if cur is not None and cur.cpp_type is not None:
+                    _eff_cpp = cur.cpp_type
+                    _eff_ft = _cpp_type_to_fort(cur.cpp_type) or _eff_ft
+                if cur is not None and cur.fortran_type:
+                    _eff_ft = cur.fortran_type
+                if gexist is None:
+                    gexist = HirSymbol(
+                        name=vname, cpp_name=vname,
+                        fortran_type=_eff_ft,
+                        cpp_type=_eff_cpp,
+                        storage_class="COMMON",
+                        common_name=common_name,
+                        is_common=True,
+                        is_array=len(hdims) > 0,
+                        dimensions=hdims,
+                    )
+                    self._symbols.declare_global(vname, gexist)
                 else:
-                    existing.storage_class = "COMMON"
-                    existing.common_name = common_name
-                    existing.is_common = True
-                    if existing.cpp_type is None:
-                        existing.cpp_type = cpp_type
+                    gexist.storage_class = "COMMON"
+                    gexist.common_name = common_name
+                    gexist.is_common = True
+                    if gexist.cpp_type is None:
+                        gexist.cpp_type = _eff_cpp
+                    if hdims and not gexist.dimensions:
+                        gexist.is_array = True
+                        gexist.dimensions = hdims
+
+                if cur is None:
+                    cur = HirSymbol(
+                        name=vname, cpp_name=vname,
+                        fortran_type=_eff_ft,
+                        cpp_type=_eff_cpp,
+                        storage_class="COMMON",
+                        common_name=common_name,
+                        is_common=True,
+                        is_array=len(hdims) > 0,
+                        dimensions=hdims,
+                    )
+                    self._symbols.declare_current(vname, cur)
+                else:
+                    cur.is_common = True
+                    cur.common_name = common_name
+                    if cur.cpp_type is None:
+                        cur.cpp_type = _eff_cpp
                     if hdims:
-                        existing.is_array = True
-                        existing.dimensions = hdims
-                    # Sync the unit-scope object (if any) so intra-unit lookups
-                    # see the COMMON attribute too.
-                    if cur is not None and cur is not existing:
-                        cur.storage_class = "COMMON"
-                        cur.common_name = common_name
-                        cur.is_common = True
+                        cur.is_array = True
+                        cur.dimensions = hdims
+
+                existing = gexist
                 # Register in common block structure
                 # Derive ft (fortran type string for size computation) from the
                 # best available source: existing symbol > cpp_type > ft_sym > imp_type
@@ -494,6 +539,19 @@ class SymbolCollectorPass(Pass):
                         existing.is_f90_pointer = True
                     if "TARGET" in [a.upper() for a in attributes]:
                         existing.is_f90_target = True
+                    # Sync explicit type/array-ness to the global COMMON layout
+                    # symbol (the unit-scope declaration is authoritative for
+                    # the member's type, e.g. `character*8 cc` + `common /g/ cc`).
+                    if existing.is_common:
+                        _gsym = self._symbols.lookup_global(vname)
+                        if _gsym is not None and _gsym is not existing:
+                            if existing.cpp_type is not None:
+                                _gsym.cpp_type = existing.cpp_type
+                            if existing.is_array:
+                                _gsym.is_array = True
+                                _gsym.dimensions = existing.dimensions
+                            if existing.fortran_type:
+                                _gsym.fortran_type = existing.fortran_type
 
     def _add_or_update_symbol(self, name: str, **kwargs):
         if name in self._symbols:
@@ -706,9 +764,10 @@ class SymbolCollectorPass(Pass):
         a proper layout pass handles alignment later).
         """
         for block_name, cb in self._common_blocks.items():
-            # Collect members from symbols
+            # Collect members from symbols — only the global scope holds the
+            # merged layout; unit scopes hold per-unit declarations.
             members: List[HirCommonMember] = []
-            for sym_name, sym in self._symbols.items():
+            for sym_name, sym in self._symbols.items_global():
                 if sym.is_common and sym.common_name == block_name:
                     members.append(HirCommonMember(
                         name=sym_name,

@@ -169,21 +169,13 @@ class LowerToCppIRPass(Pass):
             if _parent_unit_fmt:
                 fmt_labels = (ctx_pass.format_labels or {}).get(_parent_unit_fmt, {})
 
-        unit_key = (cur_file_id, cur_unit) if (cur_file_id and cur_unit) else None
-        unit_imp_rules = {}
-        if unit_key:
-            from src.passes.implicit_resolver import _DEFAULT_IMPLICIT as _default_imp
-            unit_imp_rules = (ctx_pass.unit_implicit_rules or {}).get(unit_key, _default_imp)
-
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
             parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
             result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
-            unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
-            implicit_rules=dict(unit_imp_rules),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
@@ -748,7 +740,6 @@ class LowerToCppIRPass(Pass):
         self._current_unit_name = hu.name.lower() if hu.name else ""
         ctx.global_symbols.set_current_unit(self._current_unit_name)
         self._current_file_id = file_id
-        self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
@@ -1389,7 +1380,6 @@ class LowerToCppIRPass(Pass):
             contains_lambdas: List[CppStatement] = []
             # Save parent context (naming + ret_type + contained)
             saved_unit_name = self._current_unit_name
-            saved_unit_params = self._current_unit_params
             saved_optional_params = self._current_optional_params
             saved_entry_names = self._current_entry_names
             saved_contained_names = self._current_contained_names
@@ -1402,7 +1392,7 @@ class LowerToCppIRPass(Pass):
 
                 # Set naming context to child for return variable mapping
                 self._current_unit_name = c_name
-                self._current_unit_params = {hp.name.lower() for hp in child_hu.params}
+                ctx.global_symbols.set_current_unit(c_name)
                 self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
                 self._current_entry_names = set()
                 _c_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
@@ -1462,7 +1452,7 @@ class LowerToCppIRPass(Pass):
                 ))
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
-            self._current_unit_params = saved_unit_params
+            ctx.global_symbols.set_current_unit(saved_unit_name)
             self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names

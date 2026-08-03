@@ -223,6 +223,17 @@ Before modifying ANY file under `src/`:
 
 **Rationale:** This ensures every fix is general, verifiable, and prevents regressions. Without a committed test, a "fix" is just speculation.
 
+## 11. Git Commit Messages Must Be in English
+
+**所有 git commit 消息必须使用英文**（subject 与 body 均不可含中文）。这是硬性规范，不随仓库其他内容语言变化。
+
+- subject 使用现有前缀风格：`fix:` / `refactor:` / `feat:` / `gap:` / `upd:` 等
+- 理由：
+  1. 仓库历史的一致性与跨语言协作（未来可能引入不讲中文的贡献者）
+  2. 避免中文在终端、CI、日志工具中的编码/渲染问题
+  3. 便于 grep / 脚本化分析 commit 历史
+- 不符合规范的 commit 应被改写（如 `git rebase -i` reword）后合并
+
 ---
 
 ## 📚 Technical Reference (RAG)

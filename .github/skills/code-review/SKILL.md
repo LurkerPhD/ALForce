@@ -139,6 +139,65 @@ user-invocable: true
   "
   ```
 
+### 🔴 铁律 13 — 符号表必须有程序单元作用域隔离
+- **检测模式：** Fortran 变量是程序单元（subroutine/function/program）作用域的。符号表若把所有单元的变量（含局部变量）写进同一个扁平 dict（如 `global_symbols`），跨单元同名不同类型变量（标量 dummy vs 数组局部）会互相污染，导致错误代码生成（如标量被当成数组取 `.data()`）。正确设计：作用域栈，`lookup()` innermost-first，局部变量只进所属单元 scope，跨单元实体（子程序/函数/ENTRY 名、COMMON 成员、PARAMETER、EXTERNAL）进全局 scope 0。以下任一迹象均视为违例：
+  1. 收集 Pass 遍历所有单元并把局部变量全部塞进单一扁平表，无 `enter_scope`/单元归属；
+  2. 出现针对扁平污染的 per-unit 补丁（如按单元重算 `unit_char_vars`、`unit_implicit_rules`）——补丁存在说明作用域缺失，应以作用域隔离根治而非继续打补丁；
+  3. 存在设计好的作用域符号表类（`enter_scope`/`lookup` innermost-first）但未接入主路径，同时主路径在用扁平表——死代码掩盖设计缺口。
+- **检测命令：**
+  ```bash
+  # 1) 收集 Pass 是否把局部变量写进单一扁平表（无作用域概念）
+  grep -nE "for .* in (ctx\.)?hir_units" src/passes/symbol_collector.py -A3 | grep -E "self\._symbols|global_symbols" 
+  # 2) 是否存在"作用域已接入"的迹象：enter_scope / lookup innermost / set_current_unit
+  grep -rn "enter_scope\|set_current_unit\|lookup_current" src/ --include="*.py"
+  # 3) 变通补丁（症状修补，应根治而非打补丁）：按单元重算集合来规避扁平污染、
+  #    注释自认"flat"、"type overwritten"的共享状态
+  grep -rnE "unit_\w+_vars|is flat|may have its type overwritten|flat across all" src/ --include="*.py"
+  # 4) 防御性 getattr 默认值变通（掩盖属性缺失，应保证符号字段完整解析）
+  grep -rnE "getattr\([^,]+,\s*'[a-z_]+',\s*(False|None|0|\[\]|\{\})\)" src/passes/ src/lowering/ --include="*.py"
+  ```
+
+### 🔴 铁律 14 — 零死代码、零重复实现（绝对禁令）
+- **检测模式：** 仓库在任何时刻都**不允许存在**死代码与重复实现——不是"审计时发现再删"，而是架构上根本不允许其存在。违例形态：
+  1. **死代码**：import 但从未实例化/调用的类、从未赋值的 `ctx` 字段、被旧设计替代后遗留的模块/文件、无法触达的分支；
+  2. **重复实现**：同类职责存在两套及以上实现且只有其一在管线中被消费（两套符号表、两套类型映射、两份 intrinsic 表、两套 Fortran 类型解析）。
+  判断依据：符号被 import 但无实际使用点（排除 `__init__.py` re-export）、字段声明但从未赋值/读取、同一职责在 `src/` 内出现两个及以上定义。
+  **后果：** 死代码给审计者和开发者错误的架构信号（"作用域已处理"、"类型已解析"）——实际是未接入的残留；重复实现必然漂移，改一个忘另一个；增大 `grep` 噪音，掩盖真实架构状态。
+  **执行：** 任何提交/改动中不得引入死代码或重复实现；审查时发现即**直接删除**并重跑相关测试确认无回归，不允许"保留以备后用"或仅写入报告。新代码优先复用既有权威实现，而非另起一套。
+- **检测命令：**
+  ```bash
+  # 1) 可疑死类/模块：仅被 import 而 lookup 未实例化（用 rg 全库统计调用点）
+  rg -n "SymbolTable\b|VarSymbol\b" src/ --include="*.py"
+  # 2) 声明的 ctx 字段从未赋值（说明字段是残留）
+  python3 -c "
+  import re, pathlib
+  # 粗查：PassContext 声明的字段在其它文件是否被写入
+  for f in sorted(pathlib.Path('src/passes').rglob('*.py')):
+      t = f.read_text()
+      for m in re.finditer(r'ctx\.(\w+)\s*=', t):
+          pass  # 人工核对该字段在 infrastructure.py 有声明且被消费
+  "
+  # 3) 重复实现：同职责两个类（符号表 / 类型映射 / intrinsics 表）
+  rg -n "class .*SymbolTable|class .*Symbol|def fortran_to_cpp|FORTRAN_INTRINSIC_TO_C" src/ --include="*.py"
+  ```
+
+### 🔴 铁律 15 — 零变通补丁（workaround）
+- **检测模式：** 代码不得以 workaround 掩盖基础缺陷。变通补丁是"活着的债务"：在跑、掩盖根因、比死代码更危险（死代码至少不执行）。任何 workaround 都必须以根治替代。变通补丁的特征（命中任一即违例）：
+  1. **绕开权威源**：本应从单一符号表/类型系统取数据，却按上下文（per-unit/局部）重算——如"per-unit 重算变量集合来规避扁平污染"、"compute local names from this unit's own declarations (not gs)"；
+  2. **防御性降级**：`getattr(sym, 'is_save', False)` 这类默认值变通掩盖字段缺失/污染，而不是保证符号字段在前置 pass 完整解析；
+  3. **注释自认**：注释中出现 "flat"、"may have its type overwritten"、"is flat across all units"、"more reliable than global"、"workaround"、"hack"、"avoid the issue" 等——说明作者知道根因却没修；
+  4. **多源重复计算**：同一信息从多个来源计算（HIR 声明 + gs + per-unit 集合），来源之间可能漂移。
+  **判定原则：** 一个"fallback"若在掩盖前置依赖缺失（而非处理用户可预见的错误输入），即为变通补丁。正确的做法是保证前置 pass 产出完整、权威、单源的数据，所有消费者从同一来源读取。
+- **检测命令：**
+  ```bash
+  # 1) 注释自认根因未修
+  grep -rnE "is flat|type overwritten|flat across|more reliable than|workaround|hack|avoid the|not gs, which is" src/ --include="*.py"
+  # 2) 按单元重算变量集合/属性（绕开权威符号表）
+  grep -rnE "unit_[a-z_]+_vars|local_arrays|local_vars = set|from this unit's own declarations" src/ --include="*.py"
+  # 3) 防御性 getattr 默认值掩盖符号字段缺失
+  grep -rnE "getattr\([^,]+,\s*'is_[a-z_]+',\s*(False|None|0)\)" src/ --include="*.py"
+  ```
+
 ---
 
 ### 🟠 建议 10 — Pass 元数据完整

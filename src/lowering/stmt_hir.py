@@ -269,22 +269,29 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
     params = []
     param_types: Dict[str, CppType] = {}
     gs = ctx.global_symbols
-    for idx in stmt.target.indices:
-        if isinstance(idx, HirVariable):
-            pname = idx.name.lower()
-            params.append(pname)
-            sym = gs.get(pname)
-            if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
-                param_types[pname] = sym.cpp_type
-            else:
-                # Statement-function dummies carry no scoped symbol; consult
-                # ImplicitResolverPass's per-unit implicit map instead of
-                # re-applying the I-N rule here (typing is an analysis-phase
-                # responsibility, not a lowering one).
-                implicit = (ctx.implicit_types or {}).get((ctx.file_id, ctx.unit_name), {})
-                ptype = implicit.get(pname)
-                if ptype is not None:
-                    param_types[pname] = ptype
+    # Prefer the symbolized dummy-arg list (audit #3 consumer): the symbol
+    # table records F(X,Y)'s [x, y] at detection time, which is the
+    # authoritative parameter list.  Fall back to the target indices when the
+    # symbol is absent (unit-test-level construction).
+    _sf_sym = gs.get(name)
+    _sym_params = getattr(_sf_sym, 'stmt_func_params', []) if _sf_sym is not None else []
+    _indices = [i.name.lower() for i in stmt.target.indices
+                if isinstance(i, HirVariable) and i.name]
+    dummy_names = _sym_params if _sym_params else _indices
+    for pname in dummy_names:
+        params.append(pname)
+        sym = gs.get(pname)
+        if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
+            param_types[pname] = sym.cpp_type
+        else:
+            # Statement-function dummies carry no scoped symbol; consult
+            # ImplicitResolverPass's per-unit implicit map instead of
+            # re-applying the I-N rule here (typing is an analysis-phase
+            # responsibility, not a lowering one).
+            implicit = (ctx.implicit_types or {}).get((ctx.file_id, ctx.unit_name), {})
+            ptype = implicit.get(pname)
+            if ptype is not None:
+                param_types[pname] = ptype
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:

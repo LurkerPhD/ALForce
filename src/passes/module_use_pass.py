@@ -70,6 +70,10 @@ class ModuleUsePass(Pass):
                     if getattr(sym, 'is_private', False) or \
                        "PRIVATE" in [a.upper() for a in stmt.attributes]:
                         visibility[vname] = "private"
+                    elif getattr(sym, 'is_public', False):
+                        # A PUBLIC attribute on the declaration wins over the
+                        # module's default visibility (F90 `public` attribute).
+                        visibility[vname] = "public"
                     elif vname in explicit_private:
                         visibility[vname] = "private"
                     elif vname in explicit_public:

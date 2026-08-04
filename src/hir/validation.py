@@ -16,8 +16,8 @@ from typing import List
 
 from src.diagnostics import Diagnostic
 from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirAssignment, HirArrayRef,
-    HirVariable, HirSymbol, HirDeclaration, HirCrayPointerStmt,
+    HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
+    HirIoStmt,
 )
 
 
@@ -74,5 +74,13 @@ def _validate_unit(hu: HirUnit) -> List[Diagnostic]:
                 if not pair.pointee_name:
                     diags.append(_diag("H005", "Cray POINTER statement with "
                                               "missing pointee name"))
+
+    # ── PURE procedures must not contain I/O statements (F90 12.6) ──
+    if hu.is_pure:
+        for stmt in hu.body:
+            if isinstance(stmt, HirIoStmt):
+                diags.append(_diag(
+                    "H006", f"PURE procedure '{hu.name}' contains I/O "
+                            f"statement ({stmt.io_type})"))
 
     return diags

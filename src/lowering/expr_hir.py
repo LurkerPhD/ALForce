@@ -862,7 +862,14 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
             return callee_params[i]
         return None
 
-    is_stmt_func = name in ctx.stmt_func_names
+    is_stmt_func = False
+    _sf_sym = gs.get(name)
+    if _sf_sym is not None and getattr(_sf_sym, 'is_stmt_func', False):
+        is_stmt_func = True
+    elif name in ctx.stmt_func_names:
+        # Sidecar fallback: symbol may be out of scope or not symbolized in
+        # cross-unit call lowering.
+        is_stmt_func = True
 
     args_with_len: List[CppExpression] = []
     hidden_len_args: List[CppExpression] = []

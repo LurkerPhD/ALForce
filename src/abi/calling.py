@@ -84,8 +84,10 @@ def expand_void_params(params) -> tuple:
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
+        # INTENT(IN) params get a const-ref alias to enforce read-only contract.
+        _const = "const " if p.is_const else ""
         deref_lines.append(
-            f"{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
+            f"{_const}{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
 
     # Phase 2: array derefs (scalar deps already available)
     for p in void_params:

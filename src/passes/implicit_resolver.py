@@ -12,7 +12,7 @@ from typing import Dict, List, Any, Optional, Set
 from dataclasses import dataclass, field
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppStringType,
 )
@@ -250,11 +250,15 @@ class ImplicitResolverPass(Pass):
             fort_type = rules.get(first_letter, "REAL")
             cpp_type = self._fort_str_to_cpp(fort_type, flags)
             unit_types[vname] = cpp_type
-            self._dc.warning(
+            # Attach a NOTE pointing at the implicit-typing rule (first
+            # letter) that produced the type, so the warning is actionable.
+            self._dc.emit(Diagnostic.warning(
                 "W001",
                 f"Implicitly typed variable '{vname}' as {fort_type}",
                 first_locs.get(vname) or SourceLocation(file=hu.source_file),
-            )
+            ).add_note(
+                f"implicit rule for '{first_letter}': {fort_type} "
+                f"(IMPLICIT/IMPLICIT NONE absent)"))
 
         # Step 5: Compute implicit types for params (needed by
         # ParamTypeResolutionPass step 6, which reads unit_types for

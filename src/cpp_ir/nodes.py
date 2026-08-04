@@ -83,6 +83,7 @@ class CppParam:
     is_void_ptr: bool = True             # wrapped in void* for ABI
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
     is_optional: bool = False            # OPTIONAL attribute (may be nullptr)
+    is_const: bool = False               # INTENT(IN): typed alias is `const T&`
     default_value: Optional[str] = None  # default value in function signature
 
 

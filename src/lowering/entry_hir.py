@@ -181,8 +181,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             ptype = CppFundamentalType(type_name, ctx.int_width)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
-        entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype, is_void_ptr=True,
-                                    is_assumed_char=is_ac))
+        # INTENT(IN): declare the typed alias const so C++ enforces the
+        # Fortran read-only contract (audit finding #7 consumer).
+        _is_const = bool(gs_sym) and str(getattr(gs_sym, 'intent', '')).upper() == "IN"
+        entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
+                                     is_void_ptr=True, is_assumed_char=is_ac,
+                                     is_const=_is_const))
         if is_ac:
             entry_params.append(CppParam(
                 name=f"_f2c_len_{pname}",

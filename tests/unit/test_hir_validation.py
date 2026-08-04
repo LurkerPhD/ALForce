@@ -7,7 +7,7 @@ false-positive on valid Fortran input.
 
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirVariable,
-    HirLiteral, HirCrayPointerStmt, HirCrayPointerPair,
+    HirLiteral, HirCrayPointerStmt, HirCrayPointerPair, HirIoStmt,
 )
 from src.hir.validation import validate_hir_units
 
@@ -75,6 +75,26 @@ class TestUnitChecks:
                         contains=[_unit([inner_bad], name="inner")])
         diags = validate_hir_units([outer])
         assert any(d.code == "H002" for d in diags)
+
+
+class TestPureChecks:
+    def test_pure_unit_without_io_passes(self):
+        body = [_assign(HirVariable(name="x"), HirLiteral(value=1))]
+        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
+                       body=body)
+        assert validate_hir_units([unit]) == []
+
+    def test_pure_unit_with_io_fails(self):
+        body = [HirIoStmt(io_type="WRITE")]
+        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", is_pure=True,
+                       body=body)
+        diags = validate_hir_units([unit])
+        assert any(d.code == "H006" for d in diags)
+
+    def test_nonpure_unit_with_io_passes(self):
+        body = [HirIoStmt(io_type="WRITE")]
+        unit = HirUnit(kind=HirUnitKind.FUNCTION, name="f", body=body)
+        assert validate_hir_units([unit]) == []
 
 
 class TestNoFalsePositivesOnRealCorpus:

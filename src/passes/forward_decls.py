@@ -212,7 +212,9 @@ class ForwardDeclPass(Pass):
                     continue  # contained function (lambda, not ABI-exported)
                 if cname in all_param_names:
                     continue  # dummy argument (function pointer)
-                if cname in stmt_func_names:
+                _sf_gs = gs.get(cname)
+                if (_sf_gs is not None and getattr(_sf_gs, 'is_stmt_func', False)) \
+                        or cname in stmt_func_names:
                     continue  # statement function (lambda)
                 if cname in struct_names:
                     continue

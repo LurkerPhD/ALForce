@@ -1233,10 +1233,13 @@ class LowerToCppIRPass(Pass):
             _pname = _si(hp.name.lower())
             _sym = ctx.global_symbols.get(_pname)
             _cpp_name = _sym.cpp_name if (_sym and _sym.cpp_name) else _pname
+            # INTENT(IN): declare the typed alias const (audit #7 consumer).
+            _is_const = bool(_sym) and str(getattr(_sym, 'intent', '')).upper() == "IN"
             params.append(CppParam(name=_pname, cpp_name=_cpp_name, type=cpp_type,
                                    is_void_ptr=True,
                                    is_assumed_char=is_ac,
-                                   is_optional=hp.is_optional))
+                                   is_optional=hp.is_optional,
+                                   is_const=_is_const))
             if is_ac:
                 params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",

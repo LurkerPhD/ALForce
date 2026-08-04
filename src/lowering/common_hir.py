@@ -166,12 +166,12 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
             if mname in param_names:
                 cb_bindings.append(mname)
                 continue
-            safe_mname = _safe_ident(mname)
             # Per-unit dims/types: the current unit's scope symbol is
             # authoritative (this unit may declare the COMMON member with
             # different dimensions/types than the merged layout).
             per_unit = None
             per_unit_type = None
+            _usym = None
             if gs is not None:
                 _usym = gs.lookup_current(mname)
                 if _usym is not None:
@@ -190,6 +190,13 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                         per_unit = extents
                     else:
                         per_unit = []  # explicitly scalar in this unit
+            # Emit identifier = the symbol's resolved cpp_name when available:
+            # DeclResolutionPass appends ``_`` on intrinsic name collisions
+            # (GAMMA → gamma_), which _safe_ident() alone would not.  References
+            # (expr_hir / stmt_hir) already use cpp_name, so a mismatch here
+            # would be a build error (decl vs ref).
+            safe_mname = (_usym.cpp_name if (_usym is not None and _usym.cpp_name)
+                          else _safe_ident(mname))
             if per_unit is not None:
                 extents = per_unit
             else:

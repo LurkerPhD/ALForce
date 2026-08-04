@@ -53,6 +53,7 @@ class HirUnit:
     is_elemental: bool = False
     is_recursive: bool = False
     is_pure: bool = False
+    is_bind_c: bool = False                   # BIND(C): C calling convention
     # ── Module visibility (MODULE units only) ──
     private_default: bool = False              # bare `private` in module
     private_names: List[str] = field(default_factory=list)  # `private :: a, b`
@@ -139,6 +140,7 @@ class HirParam:
     is_alternate_return: bool = False  # * label parameter
     is_assumed_char: bool = False      # CHARACTER*(*)
     is_optional: bool = False           # OPTIONAL attribute
+    is_value: bool = False              # VALUE attribute (BIND(C) by-value)
 
 
 @dataclass

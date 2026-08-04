@@ -660,6 +660,31 @@ class FortranParser(_ExprMixin):
                 self.advance()
         return is_elemental, is_recursive, is_pure
 
+    def _parse_bind_c_suffix(self) -> bool:
+        """Parse a trailing ``BIND(C)`` clause on a procedure definition.
+
+        ``bind`` is lexed as an identifier (not a keyword), e.g.
+        ``subroutine c_add(a) bind(C)``.  Returns True when BIND(C) is
+        present, consuming the whole clause.
+        """
+        if not (self.peek().kind == TokenKind.IDENTIFIER
+                and self.peek().value.upper() == "BIND"):
+            return False
+        self.advance()  # consume 'bind'
+        if not self.match(TokenKind.DELIMITER, "("):
+            return False
+        self.advance()
+        is_c = False
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            if self.advance().value.upper() == "C":
+                is_c = True
+        # Consume up to the closing paren / end of line.
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
+                and not self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        self.expect(TokenKind.DELIMITER, ")")
+        return is_c
+
     def parse_program(self) -> Program:
         self.advance()  # PROGRAM
         name = ""
@@ -779,10 +804,12 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
 
+        is_bind_c = self._parse_bind_c_suffix()
+
         self.skip_eol()
 
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
-                        source_file=self.source_file)
+                        source_file=self.source_file, is_bind_c=is_bind_c)
         self._parse_remaining_into_body(sub.body)
         # Handle CONTAINS section (F90 nested subprograms)
         if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
@@ -953,10 +980,13 @@ class FortranParser(_ExprMixin):
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
 
+        is_bind_c = self._parse_bind_c_suffix()
+
         self.skip_eol()
 
         func = Function(name=name, params=params, return_type=return_type,
-                       source_file=self.source_file, result_name=result_name)
+                       source_file=self.source_file, result_name=result_name,
+                       is_bind_c=is_bind_c)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
         # Handle CONTAINS section (F90 nested subprograms)
@@ -2155,6 +2185,8 @@ class FortranParser(_ExprMixin):
                 elif attr_upper == "PRIVATE":
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "PUBLIC":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper == "VALUE":
                     captured_attrs.append(attr_upper)
                 elif attr_upper in ("INTENT", "INTENTIN", "INTENTOUT", "INTENTINOUT"):
                     intent_arg = ""

@@ -43,13 +43,25 @@ def build_cpp(output_dir: Path, work: Path) -> Path:
             "BIND(C) failure: generated symbol carries module mangling "
             "F2C_ABI_MODULE(c_iface, c_add); a C caller cannot link it.")
     exe = work / "bindc_cpp"
-    cmd = [
-        "g++", "-std=c++17", "-g",
-        "-I", str(output_dir), "-I", str(PROJ_ROOT / "src"),
-        str(gen_cpp), str(MAIN_C),
-        "-o", str(exe), "-lm",
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    # Compile the C caller with a C compiler (C linkage, no C++ mangling),
+    # then link it against the generated C++ object.
+    main_o = work / "main_cpp.o"
+    r = subprocess.run(
+        ["gcc", "-c", str(MAIN_C), "-o", str(main_o)],
+        capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f"gcc compile of main.c failed: {r.stderr[-500:]}")
+    cpp_o = work / "c_iface_cpp.o"
+    r = subprocess.run(
+        ["g++", "-std=c++17", "-g",
+         "-I", str(output_dir), "-I", str(PROJ_ROOT / "src"),
+         "-c", str(gen_cpp), "-o", str(cpp_o)],
+        capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f"C++ compile failed: {r.stderr[-500:]}")
+    r = subprocess.run(
+        ["g++", str(main_o), str(cpp_o), "-o", str(exe), "-lm"],
+        capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise RuntimeError(f"C++ link failed (symbol mismatch?): {r.stderr[-500:]}")
     return exe

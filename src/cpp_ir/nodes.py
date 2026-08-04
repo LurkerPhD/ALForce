@@ -72,6 +72,7 @@ class CppFunction:
     comment: str = ""                    # Fortran source signature for annotation
     is_constructor: bool = False         # True for BlockData __attribute__((constructor))
     module_name: str = ""                # parent module name for ABI mangling (F2C_ABI_MODULE)
+    is_bind_c: bool = False              # BIND(C): emit bare C name (no module prefix / underscore)
 
 
 @dataclass
@@ -84,6 +85,8 @@ class CppParam:
     is_assumed_char: bool = False        # character*(*): needs hidden length + fstring_view
     is_optional: bool = False            # OPTIONAL attribute (may be nullptr)
     is_const: bool = False               # INTENT(IN): typed alias is `const T&`
+    is_value: bool = False               # BIND(C) VALUE: passed by value (not void*)
+    is_bind_c_byaddr: bool = False       # BIND(C) non-VALUE: deref uses the raw pointer name
     default_value: Optional[str] = None  # default value in function signature
 
 

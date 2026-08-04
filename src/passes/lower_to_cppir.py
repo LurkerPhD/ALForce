@@ -626,7 +626,8 @@ class LowerToCppIRPass(Pass):
         for child_hu in hu.contains:
             child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
             for cf in child_funcs:
-                if not cf.module_name:
+                # BIND(C) children keep a bare C symbol — no module prefix.
+                if not cf.module_name and not cf.is_bind_c:
                     cf.module_name = name
             mod_funcs.extend(child_funcs)
         if mod_funcs:
@@ -1235,11 +1236,16 @@ class LowerToCppIRPass(Pass):
             _cpp_name = _sym.cpp_name if (_sym and _sym.cpp_name) else _pname
             # INTENT(IN): declare the typed alias const (audit #7 consumer).
             _is_const = bool(_sym) and str(getattr(_sym, 'intent', '')).upper() == "IN"
+            # BIND(C) VALUE: parameter is passed by value, not via void*.
+            _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
+            _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
             params.append(CppParam(name=_pname, cpp_name=_cpp_name, type=cpp_type,
-                                   is_void_ptr=True,
+                                   is_void_ptr=not _is_value,
                                    is_assumed_char=is_ac,
                                    is_optional=hp.is_optional,
-                                   is_const=_is_const))
+                                   is_const=_is_const,
+                                   is_value=_is_value,
+                                   is_bind_c_byaddr=_is_byaddr))
             if is_ac:
                 params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",
@@ -1289,7 +1295,13 @@ class LowerToCppIRPass(Pass):
         if is_assumed_char_ret or is_array_ret:
             ret_type = CppFundamentalType("void", 0)
 
-        func_name = "main" if is_prog else emit_abi_func_name(name)
+        if is_prog:
+            func_name = "main"
+        elif hu.is_bind_c:
+            # BIND(C): bare C symbol — no underscore, no module prefix.
+            func_name = name.lower()
+        else:
+            func_name = emit_abi_func_name(name)
         if is_prog:
             ret_type = CppFundamentalType("int", 4)
 
@@ -1408,6 +1420,7 @@ class LowerToCppIRPass(Pass):
             early_decls=early_decls,
             body=body,
             is_program=is_prog,
+            is_bind_c=bool(hu.is_bind_c),
         )]
 
         # ── ENTRY points ──

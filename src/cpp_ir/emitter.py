@@ -709,6 +709,20 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
         func_name = "main"
     else:
         def _param_str(p, used):
+            if func.is_bind_c:
+                # BIND(C): C calling convention — VALUE params by value,
+                # everything else as a typed pointer (by address).  The
+                # pointer keeps its `_p_` name so the in-body deref alias
+                # can use the plain Fortran name without collision.
+                if p.is_value or p.is_void_ptr is False:
+                    pname = p.name
+                    while pname in used:
+                        pname = pname + "_"
+                    used.add(pname)
+                    return f"{emit_type(p.type)} {pname}"
+                pname = param_void_ptr_name(p, used)
+                used.add(pname)
+                return f"{emit_type(p.type)}* {pname}"
             if p.is_void_ptr:
                 pname = param_void_ptr_name(p, used)
                 used.add(pname)
@@ -722,6 +736,9 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
         params_str = ", ".join(_param_str(p, used_names) for p in func.params)
     if func.is_program:
         fn = "main"
+    elif func.is_bind_c:
+        # BIND(C): bare C symbol — no module prefix, no trailing underscore.
+        fn = func.name
     elif func.module_name:
         fn = f"F2C_ABI_MODULE({func.module_name}, {func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name})"
     elif func.name.endswith('_') and len(func.name) > 1:
@@ -979,6 +996,23 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
         params = []
         used = set()
         for p in func.params:
+            if func.is_bind_c:
+                # BIND(C): mirror the definition signature — VALUE by value,
+                # everything else a typed pointer (`T* _p_x`).
+                if p.is_value or p.is_void_ptr is False:
+                    pname = p.name
+                    if pname in used:
+                        i = 1
+                        while f"{pname}_{i}" in used:
+                            i += 1
+                        pname = f"{pname}_{i}"
+                    used.add(pname)
+                    params.append(f"{emit_type(p.type)} {pname}")
+                else:
+                    pname = _pvn(p, used)
+                    used.add(pname)
+                    params.append(f"{emit_type(p.type)}* {pname}")
+                continue
             if p.is_void_ptr:
                 pname = _pvn(p, used)
                 used.add(pname)
@@ -993,7 +1027,9 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
                 used.add(pname)
                 params.append(f"{emit_type(p.type)} {pname}")
         fn = func.name
-        if func.module_name:
+        if func.is_bind_c:
+            pass  # bare C name
+        elif func.module_name:
             base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
             fn = f"F2C_ABI_MODULE({func.module_name}, {base})"
         elif not func.is_program and fn.endswith('_') and len(fn) > 1:
@@ -1062,6 +1098,23 @@ def emit_fwd_decl(func, param_void_ptr_name) -> str:
     used_names = set()
     params = []
     for p in func.params:
+        if func.is_bind_c:
+            # BIND(C): mirror the definition signature — VALUE by value,
+            # everything else a typed pointer (`T* _p_x`).
+            if p.is_value or p.is_void_ptr is False:
+                pname = p.name
+                if pname in used_names:
+                    i = 1
+                    while f"{pname}_{i}" in used_names:
+                        i += 1
+                    pname = f"{pname}_{i}"
+                used_names.add(pname)
+                params.append(f"{emit_type(p.type)} {pname}")
+            else:
+                pname = param_void_ptr_name(p, used_names)
+                used_names.add(pname)
+                params.append(f"{emit_type(p.type)}* {pname}")
+            continue
         if p.is_void_ptr:
             pname = param_void_ptr_name(p, used_names)
             used_names.add(pname)
@@ -1075,7 +1128,9 @@ def emit_fwd_decl(func, param_void_ptr_name) -> str:
                 pname = f"{pname}_{i}"
             used_names.add(pname)
             params.append(f"{emit_type(p.type)} {pname}")
-    if func.module_name:
+    if func.is_bind_c:
+        fname = func.name  # bare C symbol name
+    elif func.module_name:
         base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
         fname = f"F2C_ABI_MODULE({func.module_name}, {base})"
     elif func.name.endswith('_') and len(func.name) > 1:

@@ -184,9 +184,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         # INTENT(IN): declare the typed alias const so C++ enforces the
         # Fortran read-only contract (audit finding #7 consumer).
         _is_const = bool(gs_sym) and str(getattr(gs_sym, 'intent', '')).upper() == "IN"
+        # BIND(C) VALUE: passed by value, not via void*.
+        _is_value = bool(hu.is_bind_c) and bool(hp.is_value)
+        _is_byaddr = bool(hu.is_bind_c) and not bool(hp.is_value)
         entry_params.append(CppParam(name=safe_pname, cpp_name=_cpp_name, type=ptype,
-                                     is_void_ptr=True, is_assumed_char=is_ac,
-                                     is_const=_is_const))
+                                     is_void_ptr=not _is_value, is_assumed_char=is_ac,
+                                     is_const=_is_const, is_value=_is_value,
+                                     is_bind_c_byaddr=_is_byaddr))
         if is_ac:
             entry_params.append(CppParam(
                 name=f"_f2c_len_{pname}",
@@ -612,7 +616,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         # Skip if an alternate return with a value was already included in the body.
         entry_body.append(CppReturn(value="0"))
 
-    func_name = emit_abi_func_name(ename)
+    # BIND(C): use the bare C symbol name (no underscore suffix, no module
+    # prefix) so a plain C caller can link it directly.
+    if hu.is_bind_c:
+        func_name = ename
+    else:
+        func_name = emit_abi_func_name(ename)
 
     if has_alt_return:
         ret_type = CppFundamentalType("f2c_integer", ctx.int_width)
@@ -623,6 +632,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         params=entry_params,
         early_decls=entry_early_decls,
         body=entry_body,
+        is_bind_c=bool(hu.is_bind_c),
     )
 
 

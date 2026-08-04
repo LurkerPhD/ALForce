@@ -103,6 +103,7 @@ class Subroutine(ASTNode):
     is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
+    is_bind_c: bool = False           # BIND(C): C calling convention
     save_vars: list = field(default_factory=list)
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
@@ -122,6 +123,7 @@ class Function(ASTNode):
     is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
+    is_bind_c: bool = False           # BIND(C): C calling convention
     result_name: str = ""  # Name from RESULT(result_name) clause
 
     def __post_init__(self):

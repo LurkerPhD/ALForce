@@ -81,6 +81,15 @@ def expand_void_params(params) -> tuple:
         # inside present_ checks).
         if p.is_optional:
             continue
+        if p.is_bind_c_byaddr:
+            # BIND(C) by-address param: emitted as `T* _p_x`, so deref the
+            # `_p_` name into a typed reference under the plain Fortran name.
+            vname = param_void_ptr_name(p, used_void_names)
+            used_void_names.add(vname)
+            safe_pname = _safe_param_name(p)
+            deref_lines.append(
+                f"{cpp_type_name}& {safe_pname} = *{vname};")
+            continue
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)

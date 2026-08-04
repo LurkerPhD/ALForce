@@ -6,17 +6,15 @@ global symbol table.  No longer reads the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any
+from typing import Dict, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
-    HirSymbol, HirDim, HirCommonBlock, HirCommonMember,
-    HirUnitKind, HirDeclaration, HirCrayPointerStmt, HirEntry,
+    HirSymbol, HirDim,
+    HirUnitKind, HirDeclaration, HirCrayPointerStmt,
 )
 from src.ast_nodes import FortranType
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
 
 
 def _cpp_type_name(tp) -> str:
@@ -51,8 +49,10 @@ def _cpp_type_to_fort(tp) -> str:
         }
         return name_map.get(ct.name, "")
     return ""
+
+
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
+    CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.cpp_ir.emitter import emit_abi_func_name
@@ -65,8 +65,10 @@ class SymbolCollectorPass(Pass):
     1. Walks all HIR units
     2. Extracts variable declarations (type, dimensions, COMMON, SAVE, etc.)
     3. Extracts subroutine/function signatures
-    4. Builds COMMON block layouts (preliminary — sizes refined later)
-    5. Populates ``ctx.global_symbols`` and ``ctx.common_blocks``
+    4. Populates ``ctx.global_symbols`` (unit-scoped) and ``ctx._cray_pointer_map``
+
+    COMMON block layout (byte offsets / sizes) is the single responsibility
+    of ``CommonLayoutPass`` — this pass only registers member symbols.
 
     Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
     """
@@ -76,14 +78,12 @@ class SymbolCollectorPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units"}
-    produces: Set[str] = {"global_symbols", "common_blocks", "_cray_pointer_map"}
+    produces: Set[str] = {"global_symbols", "_cray_pointer_map"}
 
     def __init__(self):
         self._symbols = None  # bound to ctx.global_symbols (ScopedSymbolTable) in run()
-        self._common_blocks: Dict[str, HirCommonBlock] = {}
         self._dc = DiagnosticCollector()
         self._cray_pointer_map: Dict[tuple, str] = {}  # (unit, pointee) → pointer
-        self._extra_common_syms: Dict[tuple, HirSymbol] = {}  # (block_name, vname) for duplicated names
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # Program-unit scoped symbol table (scope 0 = global, one scope per
@@ -91,9 +91,7 @@ class SymbolCollectorPass(Pass):
         # same-named variable in an unrelated unit cannot overwrite their
         # type/array-ness (flat-table pollution, see scope_nested).
         self._symbols = ctx.global_symbols
-        self._common_blocks = {}
         self._cray_pointer_map = {}
-        self._extra_common_syms = {}
         self._dc = DiagnosticCollector()
 
         flags = TypeMappingFlags(
@@ -111,25 +109,8 @@ class SymbolCollectorPass(Pass):
         # pass sets the current unit again.
         self._symbols.set_current_unit(None)
 
-        # Merge COMMON blocks
-        self._merge_common_blocks()
-
         # Write back to context
         ctx._cray_pointer_map = dict(self._cray_pointer_map)
-        ctx.common_blocks = {
-            name: {
-                "name": cb.name,
-                "cpp_name": cb.cpp_name,
-                "size": cb.size,
-                "members": [
-                    {"name": m.name, "type": _cpp_type_name(m.cpp_type),
-                     "offset": m.offset}
-                    for m in cb.members
-                ],
-                "files": cb.referenced_files,
-            }
-            for name, cb in self._common_blocks.items()
-        }
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
@@ -342,16 +323,11 @@ class SymbolCollectorPass(Pass):
             return  # handled by separate pass
 
         if var_type == "COMMON":
-            block_name = common_name or "_BLANK_"
             # Blank (unnamed) COMMON block members carry no Fortran name, but
             # their canonical block key is "_BLANK_" — store that on the symbol
-            # so cross-unit consumers (common_hir bindings, _merge_common_blocks)
-            # resolve blank members the same way as named ones.
+            # so cross-unit consumers (common_hir bindings) resolve blank
+            # members the same way as named ones.
             stored_common_name = common_name or "_BLANK_"
-            if block_name not in self._common_blocks:
-                self._common_blocks[block_name] = HirCommonBlock(
-                    name=common_name, cpp_name=emit_abi_func_name(common_name) if common_name else "__BLNK__",
-                )
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if not vname:
@@ -445,35 +421,6 @@ class SymbolCollectorPass(Pass):
                         cur.is_array = True
                         cur.dimensions = hdims
 
-                existing = gexist
-                # Register in common block structure
-                # Derive ft (fortran type string for size computation) from the
-                # best available source: existing symbol > cpp_type > ft_sym > imp_type
-                if existing is not None and existing.fortran_type:
-                    ft = existing.fortran_type
-                elif existing is not None and existing.cpp_type:
-                    cn = existing.cpp_type.name if hasattr(existing.cpp_type, 'name') else ""
-                    ft = "INTEGER" if cn in ('f2c_integer', 'f2c_i8', 'f2c_i4', 'f2c_i2', 'int', 'long') else "REAL"
-                else:
-                    ft = ft_sym or imp_type or "INTEGER"
-                offset = self._common_blocks[block_name].size
-                element_size = self._fort_size(ft, flags)
-                total = element_size
-                for d in hdims:
-                    size = (d.upper - d.lower + 1) if (d.upper is not None and d.lower is not None) else 1
-                    if size < 1:
-                        size = 1
-                    total *= int(size)
-                common_cpp_type = existing.cpp_type if existing is not None else cpp_type
-                self._common_blocks[block_name].members.append(HirCommonMember(
-                    name=vname,
-                    cpp_type=common_cpp_type,
-                    offset=offset,
-                    is_array=sym.is_array,
-                    dimensions=hdims,
-                ))
-                self._common_blocks[block_name].size += total
-
         elif var_type == "EXTERNAL":
             for sym in stmt.variables:
                 vname = sym.name.lower()
@@ -563,6 +510,17 @@ class SymbolCollectorPass(Pass):
                     existing.is_f90_pointer = True
                 if "TARGET" in [a.upper() for a in attributes]:
                     existing.is_f90_target = True
+                if "ALLOCATABLE" in [a.upper() for a in attributes]:
+                    existing.is_allocatable = True
+                if "PRIVATE" in [a.upper() for a in attributes]:
+                    existing.is_private = True
+                if "PUBLIC" in [a.upper() for a in attributes]:
+                    existing.is_public = True
+                for _a in attributes:
+                    _au = _a.upper()
+                    if _au.startswith("INTENT("):
+                        existing.intent = _au[7:-1] if _au.endswith(")") else _au[7:]
+                        break
                     # Sync explicit type/array-ness to the global COMMON layout
                     # symbol (the unit-scope declaration is authoritative for
                     # the member's type, e.g. `character*8 cc` + `common /g/ cc`).
@@ -584,26 +542,6 @@ class SymbolCollectorPass(Pass):
         else:
             self._symbols[name] = HirSymbol(name=name, cpp_name=name, **kwargs)
 
-    @staticmethod
-    def _fort_size(ftype: str, flags: TypeMappingFlags) -> int:
-        if ftype == "INTEGER":
-            return flags.int_width
-        if ftype == "REAL":
-            return flags.real_width
-        if ftype in ("DOUBLE PRECISION", "DOUBLE"):
-            return 8
-        if ftype == "COMPLEX":
-            return flags.real_width * 2
-        if ftype == "LOGICAL":
-            return flags.int_width
-        if ftype == "CHARACTER":
-            return 1
-        if ftype.startswith("CHARACTER*"):
-            import re
-            m = re.search(r'\*(\d+)', ftype)
-            return int(m.group(1)) if m else 1
-        return flags.int_width
-
     # ── Old AST-based methods (kept only during transition) ──
 
 
@@ -613,10 +551,6 @@ class SymbolCollectorPass(Pass):
 # Old AST-based COMMON, type resolution, and dimension helpers
 # (kept for reference during migration)
 # ═══════════════════════════════════════════════════════════════
-
-    @staticmethod
-
-    @staticmethod
 
     @staticmethod
     def _resolve_dim(val, param_values: dict) -> Optional[int]:
@@ -705,59 +639,3 @@ class SymbolCollectorPass(Pass):
 
         result, _ = _parse_expr(tokens, 0)
         return result
-
-    def _merge_common_blocks(self):
-        """Compute COMMON block sizes and assign member offsets.
-
-        Members are sorted by name for deterministic order.
-        Byte offsets are assigned sequentially (simplified —
-        a proper layout pass handles alignment later).
-        """
-        for block_name, cb in self._common_blocks.items():
-            # Collect members from symbols — only the global scope holds the
-            # merged layout; unit scopes hold per-unit declarations.
-            members: List[HirCommonMember] = []
-            for sym_name, sym in self._symbols.items_global():
-                if sym.is_common and sym.common_name == block_name:
-                    members.append(HirCommonMember(
-                        name=sym_name,
-                        cpp_type=sym.cpp_type,
-                        is_array=sym.is_array,
-                        dimensions=sym.dimensions,
-                    ))
-            # Also include extra common symbols from same-named variables in
-            # different common blocks
-            for (cb_name, vname), extra_sym in self._extra_common_syms.items():
-                if cb_name == block_name:
-                    members.append(HirCommonMember(
-                        name=vname,
-                        cpp_type=extra_sym.cpp_type,
-                        is_array=extra_sym.is_array,
-                        dimensions=extra_sym.dimensions,
-                    ))
-
-            # Sort by name for deterministic layout
-            members.sort(key=lambda m: m.name)
-
-            # Assign offsets (simplified)
-            offset = 0
-            for m in members:
-                m.offset = offset
-                elem_size = 4  # simplified; proper pass handles this
-                if m.cpp_type:
-                    if isinstance(m.cpp_type, CppFundamentalType):
-                        elem_size = m.cpp_type.size
-                    elif isinstance(m.cpp_type, CppStringType):
-                        elem_size = m.cpp_type.length
-                if m.is_array:
-                    arr_size = 1
-                    for d in m.dimensions:
-                        if d.upper is not None and d.lower is not None:
-                            arr_size *= (d.upper - d.lower + 1)
-                        elif d.upper is not None:
-                            arr_size *= d.upper
-                    elem_size *= arr_size
-                offset += elem_size
-
-            cb.members = members
-            cb.size = offset

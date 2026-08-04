@@ -36,6 +36,27 @@ class TestHirSymbol:
         assert s.name == "x"
         assert s.dimensions == []
 
+    def test_f90_attribute_fields(self):
+        # F90 attributes must survive AST → HIR (audit finding #7): the
+        # ALLOCATABLE / INTENT / PUBLIC / PRIVATE / PURE attributes are
+        # carried on HirSymbol so downstream passes can consume them.
+        s = HirSymbol(name="b", is_allocatable=True, intent="OUT",
+                      is_private=True, is_pure=False)
+        assert s.is_allocatable is True
+        assert s.intent == "OUT"
+        assert s.is_private is True
+        assert s.is_public is False
+        assert s.is_pure is False
+
+
+class TestHirUnitPure:
+    def test_is_pure_default_false(self):
+        assert HirUnit().is_pure is False
+
+    def test_is_pure_roundtrip(self):
+        assert HirUnit(kind=HirUnitKind.FUNCTION, name="f",
+                       is_pure=True).is_pure is True
+
 
 class TestHirStatements:
     def test_assignment_fields(self):

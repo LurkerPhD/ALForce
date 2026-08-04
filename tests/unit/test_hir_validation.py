@@ -1,0 +1,89 @@
+"""Unit tests for ``src/hir/validation.py`` — HIR structural validation.
+
+Covers audit finding #5: the HIR layer must have a validator (the audit
+reported "HIR 验证器整体缺失").  Checks are structural-only and must not
+false-positive on valid Fortran input.
+"""
+
+from src.hir.nodes import (
+    HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirVariable,
+    HirLiteral, HirCrayPointerStmt, HirCrayPointerPair,
+)
+from src.hir.validation import validate_hir_units
+
+
+def _unit(body, kind=HirUnitKind.PROGRAM, name="p"):
+    return HirUnit(kind=kind, name=name, body=body)
+
+
+def _assign(target, value, is_stmt_func=False):
+    return HirAssignment(target=target, value=value, is_stmt_func=is_stmt_func)
+
+
+class TestStatementFunctionChecks:
+    def test_valid_stmt_func_passes(self):
+        # F(X) = X + 1  →  target is an ArrayRef with one dummy-arg index
+        target = HirArrayRef(name="f", indices=[HirVariable(name="x")])
+        stmt = _assign(target, HirLiteral(value=1), is_stmt_func=True)
+        assert validate_hir_units([_unit([stmt])]) == []
+
+    def test_stmt_func_with_plain_variable_target_fails(self):
+        # An assignment wrongly flagged is_stmt_func but with a plain
+        # variable target is structurally invalid.
+        stmt = _assign(HirVariable(name="f"), HirLiteral(value=1),
+                       is_stmt_func=True)
+        diags = validate_hir_units([_unit([stmt])])
+        assert any(d.code == "H002" for d in diags)
+
+    def test_stmt_func_without_indices_fails(self):
+        target = HirArrayRef(name="f", indices=[])
+        stmt = _assign(target, HirLiteral(value=1), is_stmt_func=True)
+        diags = validate_hir_units([_unit([stmt])])
+        assert any(d.code == "H003" for d in diags)
+
+
+class TestCrayPointerChecks:
+    def test_valid_cray_pointer_passes(self):
+        stmt = HirCrayPointerStmt(
+            pairs=[HirCrayPointerPair(pointer_name="p", pointee_name="a")])
+        assert validate_hir_units([_unit([stmt])]) == []
+
+    def test_missing_pointer_name_fails(self):
+        stmt = HirCrayPointerStmt(
+            pairs=[HirCrayPointerPair(pointer_name="", pointee_name="a")])
+        diags = validate_hir_units([_unit([stmt])])
+        assert any(d.code == "H004" for d in diags)
+
+    def test_missing_pointee_name_fails(self):
+        stmt = HirCrayPointerStmt(
+            pairs=[HirCrayPointerPair(pointer_name="p", pointee_name="")])
+        diags = validate_hir_units([_unit([stmt])])
+        assert any(d.code == "H005" for d in diags)
+
+
+class TestUnitChecks:
+    def test_function_without_name_fails(self):
+        diags = validate_hir_units(
+            [HirUnit(kind=HirUnitKind.FUNCTION, name="")])
+        assert any(d.code == "H001" for d in diags)
+
+    def test_contains_units_validated_recursively(self):
+        inner_bad = HirAssignment(target=HirVariable(name="f"),
+                                  value=HirLiteral(value=1),
+                                  is_stmt_func=True)
+        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="p",
+                        contains=[_unit([inner_bad], name="inner")])
+        diags = validate_hir_units([outer])
+        assert any(d.code == "H002" for d in diags)
+
+
+class TestNoFalsePositivesOnRealCorpus:
+    def test_empty_units_pass(self):
+        assert validate_hir_units([]) == []
+
+    def test_normal_program_passes(self):
+        body = [
+            _assign(HirVariable(name="x"), HirLiteral(value=1)),
+            _assign(HirVariable(name="x"), HirVariable(name="y")),
+        ]
+        assert validate_hir_units([_unit(body)]) == []

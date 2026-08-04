@@ -62,7 +62,7 @@
   "agent": [
     {
       "name": "opencode",
-      "args": ["opencode", "run", "{prompt}", "--model", "deepseek/deepseek-v4-flash", "--auto", "{continue}"]
+      "args": ["opencode", "run", "{prompt}", "--model", "deepseek(pera)/deepseek-v4-flash", "--auto", "{continue}"]
     },
     {
       "name": "copilot",

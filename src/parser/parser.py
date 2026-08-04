@@ -273,7 +273,7 @@ class FortranParser(_ExprMixin):
 
             # Handle ELEMENTAL/PURE/RECURSIVE prefixes at top level
             if keyword in ("ELEMENTAL", "PURE", "RECURSIVE"):
-                is_elemental, is_recursive = self._skip_func_prefixes()
+                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                 if self.peek().kind != TokenKind.KEYWORD:
                     continue
                 keyword = self.peek().value.upper()
@@ -291,6 +291,7 @@ class FortranParser(_ExprMixin):
                         if func:
                             func.is_elemental = is_elemental
                             func.is_recursive = func.is_recursive or is_recursive
+                            func.is_pure = func.is_pure or is_pure
                             units.append(func)
                             continue
                         self.skip_to_eol()
@@ -301,6 +302,7 @@ class FortranParser(_ExprMixin):
                     if func:
                         func.is_elemental = is_elemental
                         func.is_recursive = func.is_recursive or is_recursive
+                        func.is_pure = func.is_pure or is_pure
                         units.append(func)
                         continue
                     self.skip_to_eol()
@@ -310,6 +312,7 @@ class FortranParser(_ExprMixin):
                     if sub:
                         sub.is_elemental = is_elemental
                         sub.is_recursive = sub.is_recursive or is_recursive
+                        sub.is_pure = sub.is_pure or is_pure
                         units.append(sub)
                         continue
                     self.skip_to_eol()
@@ -639,10 +642,11 @@ class FortranParser(_ExprMixin):
 
     def _skip_func_prefixes(self):
         """Consume ELEMENTAL, PURE, RECURSIVE prefixes before FUNCTION/SUBROUTINE.
-        Returns (is_elemental, is_recursive).
+        Returns (is_elemental, is_recursive, is_pure).
         """
         is_elemental = False
         is_recursive = False
+        is_pure = False
         while self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("ELEMENTAL", "PURE", "RECURSIVE"):
             kw = self.peek().value.upper()
             if kw == "ELEMENTAL":
@@ -651,9 +655,10 @@ class FortranParser(_ExprMixin):
             elif kw == "RECURSIVE":
                 is_recursive = True
                 self.advance()
-            else:  # PURE: just consume, no flag yet
+            else:  # PURE
+                is_pure = True
                 self.advance()
-        return is_elemental, is_recursive
+        return is_elemental, is_recursive, is_pure
 
     def parse_program(self) -> Program:
         self.advance()  # PROGRAM
@@ -676,7 +681,7 @@ class FortranParser(_ExprMixin):
                     self.skip_to_eol()
                     self.skip_eol()
                     continue
-                is_elemental, is_recursive = self._skip_func_prefixes()
+                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                 if self.peek().kind != TokenKind.KEYWORD:
                     continue
                 kw = self.peek().value.upper()
@@ -684,12 +689,14 @@ class FortranParser(_ExprMixin):
                     child = self.parse_subroutine()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     prog.contains.append(child)
                     self.skip_eol()
                 elif kw == "FUNCTION":
                     child = self.parse_function()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     prog.contains.append(child)
                     self.skip_eol()
                 elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -703,6 +710,7 @@ class FortranParser(_ExprMixin):
                         child = self._parse_typed_function()
                         child.is_elemental = is_elemental
                         child.is_recursive = child.is_recursive or is_recursive
+                        child.is_pure = child.is_pure or is_pure
                         prog.contains.append(child)
                         self.skip_eol()
                     else:
@@ -790,7 +798,7 @@ class FortranParser(_ExprMixin):
                     self.skip_eol()
                     continue
                 # Skip ELEMENTAL/PURE/RECURSIVE prefixes
-                is_elemental, is_recursive = self._skip_func_prefixes()
+                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                 if self.peek().kind != TokenKind.KEYWORD:
                     continue
                 kw = self.peek().value.upper()
@@ -798,12 +806,14 @@ class FortranParser(_ExprMixin):
                     child = self.parse_subroutine()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     sub.contains.append(child)
                     self.skip_eol()
                 elif kw == "FUNCTION":
                     child = self.parse_function()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     sub.contains.append(child)
                     self.skip_eol()
                 elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -820,6 +830,7 @@ class FortranParser(_ExprMixin):
                         child = self._parse_typed_function()
                         child.is_elemental = is_elemental
                         child.is_recursive = child.is_recursive or is_recursive
+                        child.is_pure = child.is_pure or is_pure
                         sub.contains.append(child)
                         self.skip_eol()
                     else:
@@ -962,7 +973,7 @@ class FortranParser(_ExprMixin):
                     self.skip_to_eol()
                     self.skip_eol()
                     continue
-                is_elemental, is_recursive = self._skip_func_prefixes()
+                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                 if self.peek().kind != TokenKind.KEYWORD:
                     continue
                 kw = self.peek().value.upper()
@@ -970,12 +981,14 @@ class FortranParser(_ExprMixin):
                     child = self.parse_subroutine()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
                 elif kw == "FUNCTION":
                     child = self.parse_function()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
                 elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -989,6 +1002,7 @@ class FortranParser(_ExprMixin):
                         child = self._parse_typed_function()
                         child.is_elemental = is_elemental
                         child.is_recursive = child.is_recursive or is_recursive
+                        child.is_pure = child.is_pure or is_pure
                         func.contains.append(child)
                         self.skip_eol()
                     else:
@@ -1106,7 +1120,7 @@ class FortranParser(_ExprMixin):
                     self.skip_to_eol()
                     self.skip_eol()
                     continue
-                is_elemental, is_recursive = self._skip_func_prefixes()
+                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                 if self.peek().kind != TokenKind.KEYWORD:
                     continue
                 kw = self.peek().value.upper()
@@ -1114,12 +1128,14 @@ class FortranParser(_ExprMixin):
                     child = self.parse_subroutine()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
                 elif kw == "FUNCTION":
                     child = self.parse_function()
                     child.is_elemental = is_elemental
                     child.is_recursive = child.is_recursive or is_recursive
+                    child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
                 elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -1133,6 +1149,7 @@ class FortranParser(_ExprMixin):
                         child = self._parse_typed_function()
                         child.is_elemental = is_elemental
                         child.is_recursive = child.is_recursive or is_recursive
+                        child.is_pure = child.is_pure or is_pure
                         func.contains.append(child)
                         self.skip_eol()
                     else:
@@ -1219,7 +1236,7 @@ class FortranParser(_ExprMixin):
                         self.skip_eol()
                         continue
                     # Skip ELEMENTAL/PURE/RECURSIVE prefixes
-                    is_elemental, is_recursive = self._skip_func_prefixes()
+                    is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
                     if self.peek().kind != TokenKind.KEYWORD:
                         continue
                     kw = self.peek().value.upper()
@@ -1227,12 +1244,14 @@ class FortranParser(_ExprMixin):
                         sub = self.parse_subroutine()
                         sub.is_elemental = is_elemental
                         sub.is_recursive = sub.is_recursive or is_recursive
+                        sub.is_pure = sub.is_pure or is_pure
                         contains.append(sub)
                         self.skip_eol()
                     elif kw == "FUNCTION":
                         func = self.parse_function()
                         func.is_elemental = is_elemental
                         func.is_recursive = func.is_recursive or is_recursive
+                        func.is_pure = func.is_pure or is_pure
                         contains.append(func)
                         self.skip_eol()
                     elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
@@ -1247,6 +1266,7 @@ class FortranParser(_ExprMixin):
                             func = self._parse_typed_function()
                             func.is_elemental = is_elemental
                             func.is_recursive = func.is_recursive or is_recursive
+                            func.is_pure = func.is_pure or is_pure
                             contains.append(func)
                             self.skip_eol()
                         else:
@@ -1275,6 +1295,38 @@ class FortranParser(_ExprMixin):
             label = 0
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
+
+            # PRIVATE / PUBLIC visibility statements (F90 modules):
+            #   private                 → default visibility is private
+            #   private :: a, b         → a, b are private
+            #   public  :: a, b         → a, b are explicitly public
+            if self.peek().kind == TokenKind.KEYWORD and \
+               self.peek().value.upper() in ("PRIVATE", "PUBLIC"):
+                vis_kw = self.advance().value.upper()
+                vis_names = []
+                # optional `::`
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
+                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    vis_names.append(self.advance().value.lower())
+                    if not self.match(TokenKind.DELIMITER, ","):
+                        break
+                    self.advance()
+                self.skip_to_eol()
+                if vis_names:
+                    if vis_kw == "PRIVATE":
+                        mod.private_names.extend(vis_names)
+                    else:
+                        mod.public_names.extend(vis_names)
+                else:
+                    # bare `private` / `public` (no list) sets the default
+                    if vis_kw == "PRIVATE":
+                        mod.private_default = True
+                    else:
+                        mod.private_default = False
+                continue
 
             stmt = self.parse_statement()
             if stmt is not None:
@@ -1675,6 +1727,40 @@ class FortranParser(_ExprMixin):
         del toks[self.pos + 1:end]
 
     def parse_statement(self) -> Optional[ASTNode]:
+        """Parse a single statement (stamping source position onto the node).
+
+        The statement's source line/col is captured from the leading token so
+        HIR/diagnostic passes can render source excerpts (audit finding #6).
+        """
+        start_tok = self.peek()
+        stmt = self._parse_statement_inner()
+        if stmt is not None:
+            self._stamp_source_position(stmt, start_tok)
+        return stmt
+
+    def _stamp_source_position(self, node, tok) -> None:
+        """Record *tok*'s source position onto *node* if not already set."""
+        if node is None or tok is None:
+            return
+        if isinstance(node, (list, tuple)):
+            for n in node:
+                self._stamp_source_position(n, tok)
+            return
+        if not hasattr(node, 'line'):
+            return
+        if not getattr(node, 'line', 0):
+            try:
+                node.line = tok.line
+                node.col = tok.col
+            except Exception:
+                pass
+        if not getattr(node, 'source_file', ""):
+            try:
+                node.source_file = self.source_file
+            except Exception:
+                pass
+
+    def _parse_statement_inner(self) -> Optional[ASTNode]:
         """Parse a single statement."""
         # Drain any pending declarations from multi-block COMMON
         if hasattr(self, '_pending_decls') and self._pending_decls:
@@ -2066,8 +2152,23 @@ class FortranParser(_ExprMixin):
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "PARAMETER":
                     captured_attrs.append(attr_upper)
-                elif attr_upper in ("INTENT",):
+                elif attr_upper == "PRIVATE":
                     captured_attrs.append(attr_upper)
+                elif attr_upper == "PUBLIC":
+                    captured_attrs.append(attr_upper)
+                elif attr_upper in ("INTENT", "INTENTIN", "INTENTOUT", "INTENTINOUT"):
+                    intent_arg = ""
+                    # INTENT(IN) / INTENT(OUT) / INTENT(INOUT) — capture qualifier
+                    if self.match(TokenKind.DELIMITER, "("):
+                        self.advance()
+                        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                            intent_arg = self.advance().value
+                        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
+                                and not self.match(TokenKind.DELIMITER, ")"):
+                            self.advance()
+                        self.expect(TokenKind.DELIMITER, ")")
+                    captured_attrs.append(f"INTENT({intent_arg.upper()})" if intent_arg else "INTENT")
+                    continue
                 # Capture DIMENSION attribute: dimension(d1, d2, ...)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()

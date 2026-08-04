@@ -20,20 +20,25 @@ before ``f(x) = ...``), so we do NOT require the name to be undeclared.
 After this pass:
   - Affected HirAssignment nodes have ``is_stmt_func = True``
   - ``ctx.stmt_func_names`` contains the set of statement function names
+  - Each statement function name is registered as a symbol with
+    ``is_stmt_func=True`` and ``stmt_func_params`` (audit finding #3), so the
+    function's category and dummy-argument list are queryable from the symbol
+    table instead of only a sidecar set.
 """
 
 from __future__ import annotations
 from typing import Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable
+from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable, HirSymbol
 
 
 class StatementFunctionPass(Pass):
     """Detect Fortran statement functions and mark them on HirAssignment nodes.
 
     Input:  ctx.hir_units (typed HIR nodes)
-    Output: same (side effect: HirAssignment.is_stmt_func, ctx.stmt_func_names)
+    Output: same (side effect: HirAssignment.is_stmt_func, ctx.stmt_func_names,
+    plus statement-function symbols registered in the unit scope)
     """
 
     name = "stmt-func-detect"
@@ -41,7 +46,7 @@ class StatementFunctionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"stmt_func_names", "hir_units"}
+    produces: Set[str] = {"stmt_func_names", "hir_units", "global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
@@ -83,6 +88,19 @@ class StatementFunctionPass(Pass):
                 if all_idents and s.target.indices:
                     s.is_stmt_func = True
                     stmt_func_names.add(name)
+                    # ── Symbolize (audit finding #3): mark the statement
+                    #    function's category + dummy-arg names on its symbol.
+                    dummy_names = [i.name.lower() for i in s.target.indices
+                                   if isinstance(i, HirVariable) and i.name]
+                    _sym = gs.get(name)
+                    if _sym is None:
+                        _sym = HirSymbol(name=name, cpp_name=name,
+                                         is_stmt_func=True,
+                                         stmt_func_params=dummy_names)
+                        gs[name] = _sym
+                    else:
+                        _sym.is_stmt_func = True
+                        _sym.stmt_func_params = dummy_names
 
         # Store in context for lowering to use
         gs.set_current_unit(None)

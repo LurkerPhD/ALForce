@@ -18,7 +18,7 @@ Usage::
 from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import List, Optional, Iterator
+from typing import Dict, List, Optional, Iterator
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -54,6 +54,44 @@ def unknown_location() -> SourceLocation:
     return _UNKNOWN
 
 
+class SourceMap:
+    """Lazy source-text provider for caret rendering.
+
+    Maps ``file`` → list of source lines (1-based indexing).  Files are
+    loaded on first access and cached; a missing/unreadable file yields
+    ``None`` from ``get_line`` so rendering degrades gracefully.
+    """
+
+    def __init__(self, root_dirs: Optional[List[str]] = None):
+        self._lines: Dict[str, List[str]] = {}
+        self._root_dirs = root_dirs or []
+
+    def add_file(self, file: str, text: str) -> None:
+        self._lines[file] = text.splitlines()
+
+    def get_line(self, file: str, line: int) -> Optional[str]:
+        lines = self._lines.get(file)
+        if lines is None:
+            lines = self._load_file(file)
+            if lines is None:
+                return None
+            self._lines[file] = lines
+        if 1 <= line <= len(lines):
+            return lines[line - 1]
+        return None
+
+    def _load_file(self, file: str) -> Optional[List[str]]:
+        import os
+        candidates = [file] + [os.path.join(d, file) for d in self._root_dirs]
+        for path in candidates:
+            try:
+                with open(path, "r", errors="replace") as f:
+                    return f.read().splitlines()
+            except OSError:
+                continue
+        return None
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Severity
 # ═══════════════════════════════════════════════════════════════════
@@ -74,12 +112,16 @@ class Diagnostic:
 
     ``code`` is a stable identifier (e.g. "E001", "W042") for
     suppression and documentation.
+
+    ``notes`` chains secondary locations onto the primary diagnostic
+    (multi-position reporting, e.g. "here is the conflicting declaration").
     """
     severity: DiagnosticSeverity
     code: str
     message: str
     location: SourceLocation = field(default_factory=unknown_location)
     hint: str = ""  # optional fix suggestion
+    notes: List['Diagnostic'] = field(default_factory=list)
 
     # ── Factory helpers ───────────────────────────────────────
 
@@ -101,13 +143,39 @@ class Diagnostic:
         return cls(DiagnosticSeverity.NOTE, code, message,
                    location or unknown_location(), hint)
 
+    def add_note(self, message: str, location: SourceLocation = None,
+                 hint: str = "") -> 'Diagnostic':
+        """Attach a secondary NOTE to this diagnostic (multi-position chain)."""
+        self.notes.append(Diagnostic.note("N1", message, location, hint))
+        return self
+
     def __str__(self) -> str:
         sev = self.severity.name.lower()
         loc = str(self.location)
         msg = f"{loc}: {sev}[{self.code}]: {self.message}"
         if self.hint:
             msg += f"\n  hint: {self.hint}"
+        for n in self.notes:
+            nloc = str(n.location)
+            msg += f"\n{nloc}: note[{n.code}]: {n.message}"
+            if n.hint:
+                msg += f"\n  hint: {n.hint}"
         return msg
+
+    def render_with_source(self, source: 'SourceMap' = None) -> str:
+        """Render this diagnostic with an optional source-line/caret excerpt.
+
+        When ``source`` (a ``SourceMap``) provides the file contents, the
+        offending source line plus a ``^``-caret are printed under the header.
+        """
+        head = str(self)
+        if source is None or not self.location.line:
+            return head
+        line_text = source.get_line(self.location.file, self.location.line)
+        if line_text is None:
+            return head
+        caret = " " * max(0, self.location.col - 1) + "^"
+        return f"{head}\n  | {line_text.rstrip()}\n  | {caret}"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -171,12 +239,15 @@ class DiagnosticCollector:
     }
 
     def report(self, min_severity: DiagnosticSeverity = DiagnosticSeverity.ERROR,
-               max_errors: int = 50) -> str:
+               max_errors: int = 50, source: 'SourceMap' = None) -> str:
         """Format diagnostics at or above ``min_severity`` as a readable report.
 
         The default ``min_severity=ERROR`` suppresses warnings and notes from
         normal output; pass ``min_severity=WARNING`` / ``NOTE`` to surface more
         detail.  ``to_json()`` always retains the full set regardless of level.
+
+        Pass ``source=SourceMap(...)`` to include a source-line/caret excerpt
+        for diagnostics that carry a source location.
         """
         lines = []
         error_n = 0
@@ -188,13 +259,13 @@ class DiagnosticCollector:
             if d.severity == DiagnosticSeverity.ERROR:
                 error_n += 1
                 if error_n <= max_errors:
-                    lines.append(str(d))
+                    lines.append(d.render_with_source(source))
             elif d.severity == DiagnosticSeverity.WARNING:
                 warn_n += 1
                 if warn_n <= max_errors:
-                    lines.append(str(d))
+                    lines.append(d.render_with_source(source))
             else:
-                lines.append(str(d))
+                lines.append(d.render_with_source(source))
         if error_n > max_errors:
             lines.append(f"  ... and {error_n - max_errors} more errors")
         if warn_n > max_errors:
@@ -249,3 +320,11 @@ W_SEM_UNUSED         = "W002"  # Unused variable
 W_SEM_UNREACHABLE    = "W003"  # Unreachable code
 W_XFORM_FALLBACK     = "W010"  # Using fallback codegen
 W_CODEGEN_UNSAFE     = "W020"  # Potentially unsafe cast
+W_SEM_MODULE_CYCLE   = "W040"  # USE dependency cycle between modules
+
+# Cray pointer semantic checks (W030–W034)
+W_CRAY_PTR_ARRAY     = "W030"  # Cray pointer declared as array
+W_CRAY_PTR_NOT_INT   = "W031"  # Cray pointer not an integer variable
+W_CRAY_POINTEE_INIT  = "W032"  # Cray pointee initialized (DATA/init value)
+W_CRAY_POINTEE_ALLOC = "W033"  # Cray pointee ALLOCATABLE
+W_CRAY_POINTEE_TARGET = "W034"  # Cray pointee TARGET

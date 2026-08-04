@@ -99,11 +99,11 @@ def test_pipeline_def_has_purge_enabled():
     """Guard: create_full_pipeline must enable AST purge."""
     from src.passes.pipeline_def import create_full_pipeline
     pipeline = create_full_pipeline()
-    assert pipeline.purge_ast_after_n_passes == 7, (
-        "AST purge must be enabled (purge_ast_after_n_passes=7)"
+    assert pipeline.purge_ast_after_n_passes == 8, (
+        "AST purge must be enabled (purge_ast_after_n_passes=8)"
     )
-    assert pipeline.passes[6].name == "entry-expander", (
-        "Phase 1 must have exactly 7 passes (indices 0-6)"
+    assert pipeline.passes[7].name == "entry-expander", (
+        "Phase 1 must have exactly 8 passes (indices 0-7)"
     )
 
 

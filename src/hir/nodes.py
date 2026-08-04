@@ -52,6 +52,11 @@ class HirUnit:
     result_name: str = ""  # RESULT variable name (empty if none)
     is_elemental: bool = False
     is_recursive: bool = False
+    is_pure: bool = False
+    # ── Module visibility (MODULE units only) ──
+    private_default: bool = False              # bare `private` in module
+    private_names: List[str] = field(default_factory=list)  # `private :: a, b`
+    public_names: List[str] = field(default_factory=list)   # `public :: a, b`
     # ── Body ──
     body: List[HirStmt] = field(default_factory=list)
     # ── Contained subprograms ──
@@ -97,6 +102,15 @@ class HirSymbol:
     # ── F90 POINTER / TARGET ──
     is_f90_pointer: bool = False       # POINTER attribute (F90 pointer)
     is_f90_target: bool = False        # TARGET attribute (can be pointed to)
+    # ── F90 ALLOCATABLE ──
+    is_allocatable: bool = False       # ALLOCATABLE attribute
+    # ── F90 INTENT ──
+    intent: str = ""                   # "IN" | "OUT" | "INOUT" (dummy args only)
+    # ── Module visibility ──
+    is_public: bool = False            # PUBLIC attribute / module default
+    is_private: bool = False           # PRIVATE attribute / module member
+    # ── Procedure attributes ──
+    is_pure: bool = False              # PURE procedure
     # ── Cray pointer ──
     is_cray_pointee: bool = False      # pointee of a Cray pointer
     cray_pointer_name: str = ""        # name of the Cray pointer variable
@@ -107,6 +121,9 @@ class HirSymbol:
     dimensions: List[HirDim] = field(default_factory=list)
     # ── Role ──
     is_dummy: bool = False               # dummy parameter of a program unit
+    # ── Statement function ──
+    is_stmt_func: bool = False           # F(X) = ... statement function
+    stmt_func_params: List[str] = field(default_factory=list)  # dummy arg names
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──

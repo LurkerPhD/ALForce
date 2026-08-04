@@ -314,6 +314,10 @@ class FortranASTToHIRPass(Pass):
             file_id=file_id,
             is_elemental=unit.get("is_elemental", False),
             is_recursive=unit.get("is_recursive", False),
+            is_pure=unit.get("is_pure", False),
+            private_default=unit.get("private_default", False),
+            private_names=[n.lower() for n in unit.get("private_names", [])],
+            public_names=[n.lower() for n in unit.get("public_names", [])],
             params=self._convert_params(unit.get("params", []), optional_names),
             body=self._convert_body(body_stmts),
         )
@@ -471,6 +475,13 @@ class FortranASTToHIRPass(Pass):
                 continue
             s = self._convert_stmt(node)
             if s is not None:
+                # Preserve the source position so diagnostics can render a
+                # source-line/caret excerpt (audit finding #6).
+                s.source_loc = SourceLocation(
+                    file=node.get("source_file", "") or "",
+                    line=node.get("line", 0) or 0,
+                    col=node.get("col", 0) or 0,
+                )
                 stmts.append(s)
         return stmts
 

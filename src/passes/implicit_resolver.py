@@ -226,11 +226,14 @@ class ImplicitResolverPass(Pass):
 
         # Step 3: Collect all variable references in HIR body
         all_refs: Set[str] = set()
+        # First reference location per name (from HIR statement source_loc).
+        first_locs: Dict[str, SourceLocation] = {}
         # Function-call target names — subject to implicit typing even when the
         # name is EXTERNAL-declared (EXTERNAL states the name is a procedure,
         # it does NOT type it; e.g. IMPLICIT INTEGER (A-Z) → integer function).
         func_call_names: Set[str] = set()
-        self._collect_var_refs_from_body(hu.body, all_refs, func_call_names)
+        self._collect_var_refs_from_body(hu.body, all_refs, func_call_names,
+                                         first_locs)
 
         # Step 4: Compute implicit types for undeclared variables.
         # Function-call names are procedures, not variables — they are typed
@@ -250,7 +253,7 @@ class ImplicitResolverPass(Pass):
             self._dc.warning(
                 "W001",
                 f"Implicitly typed variable '{vname}' as {fort_type}",
-                SourceLocation(file=hu.source_file),
+                first_locs.get(vname) or SourceLocation(file=hu.source_file),
             )
 
         # Step 5: Compute implicit types for params (needed by
@@ -285,111 +288,137 @@ class ImplicitResolverPass(Pass):
                                    cray_ptr_names)
 
     @staticmethod
+    def _record_loc(first_locs: Dict[str, SourceLocation], name: str,
+                    stmt=None) -> None:
+        """Record the first reference location for *name* (if not already set)."""
+        if not name or first_locs is None:
+            return
+        low = name.lower()
+        if low in first_locs:
+            return
+        loc = getattr(stmt, 'source_loc', None) if stmt is not None else None
+        if loc is not None and loc.line:
+            first_locs[low] = loc
+
+    @staticmethod
     def _collect_var_refs_from_body(body: list, result: Set[str],
-                                    func_names: Set[str] = None):
+                                    func_names: Set[str] = None,
+                                    first_locs: Dict[str, SourceLocation] = None):
         """Recursively collect variable name references from HIR body."""
         if func_names is None:
             func_names = set()
+        if first_locs is None:
+            first_locs = {}
         for stmt in body:
             if not isinstance(stmt, HirStmt):
                 continue
 
             # Direct variable name extraction
             if isinstance(stmt, HirAssignment):
-                ImplicitResolverPass._collect_from_expr(stmt.target, result, func_names)
-                ImplicitResolverPass._collect_from_expr(stmt.value, result, func_names)
+                ImplicitResolverPass._collect_from_expr(stmt.target, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_from_expr(stmt.value, result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirCall):
                 for arg in stmt.args:
-                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names)
+                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirFunctionCall):
                 if not stmt.is_intrinsic and stmt.name:
                     result.add(stmt.name.lower())
                     func_names.add(stmt.name.lower())
+                    ImplicitResolverPass._record_loc(first_locs, stmt.name, stmt)
                 for arg in stmt.args:
-                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names)
+                    ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirDoLoop):
                 if stmt.var_name:
                     result.add(stmt.var_name.lower())
-                ImplicitResolverPass._collect_from_expr(stmt.start, result, func_names)
-                ImplicitResolverPass._collect_from_expr(stmt.end, result, func_names)
-                ImplicitResolverPass._collect_from_expr(stmt.step, result, func_names)
-                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result, func_names)
+                    ImplicitResolverPass._record_loc(first_locs, stmt.var_name, stmt)
+                ImplicitResolverPass._collect_from_expr(stmt.start, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_from_expr(stmt.end, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_from_expr(stmt.step, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result, func_names, first_locs)
 
             elif isinstance(stmt, HirIf):
-                ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names)
-                ImplicitResolverPass._collect_var_refs_from_body(stmt.then_body, result, func_names)
-                ImplicitResolverPass._collect_var_refs_from_body(stmt.else_body, result, func_names)
+                ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.then_body, result, func_names, first_locs)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.else_body, result, func_names, first_locs)
 
             elif isinstance(stmt, HirArithmeticIf):
-                ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names)
+                ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirSelectCase):
-                ImplicitResolverPass._collect_from_expr(getattr(stmt, 'expression', None), result, func_names)
+                ImplicitResolverPass._collect_from_expr(getattr(stmt, 'expression', None), result, func_names, first_locs, stmt)
                 for case in stmt.cases:
-                    ImplicitResolverPass._collect_var_refs_from_body(case.body, result, func_names)
+                    ImplicitResolverPass._collect_var_refs_from_body(case.body, result, func_names, first_locs)
 
             elif isinstance(stmt, (HirWhere, HirForall)):
-                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result, func_names)
+                ImplicitResolverPass._collect_var_refs_from_body(stmt.body, result, func_names, first_locs)
 
             elif isinstance(stmt, HirDataStmt):
                 for pair in stmt.pairs:
                     if pair.target:
                         name = pair.target.lower().split('(')[0]
                         result.add(name)
+                        ImplicitResolverPass._record_loc(first_locs, name, stmt)
 
             elif isinstance(stmt, HirIoStmt):
                 for item in stmt.io_list:
-                    ImplicitResolverPass._collect_from_expr(item, result, func_names)
-                if stmt.io_list:
-                    for item in stmt.io_list:
-                        ImplicitResolverPass._collect_from_expr(item, result, func_names)
+                    ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirAllocate):
                 for alloc in stmt.allocations:
                     if alloc.name:
                         result.add(alloc.name.lower())
+                        ImplicitResolverPass._record_loc(first_locs, alloc.name, stmt)
 
             elif isinstance(stmt, HirPointerAssignment):
                 if stmt.pointer_name:
                     result.add(stmt.pointer_name.lower())
+                    ImplicitResolverPass._record_loc(first_locs, stmt.pointer_name, stmt)
 
     @staticmethod
-    def _collect_from_expr(expr, result: Set[str], func_names: Set[str] = None):
+    def _collect_from_expr(expr, result: Set[str], func_names: Set[str] = None,
+                           first_locs: Dict[str, SourceLocation] = None,
+                           stmt=None):
         """Recursively collect variable names from a HIR expression tree."""
         if func_names is None:
             func_names = set()
+        if first_locs is None:
+            first_locs = {}
         if expr is None:
             return
         if isinstance(expr, HirVariable):
             if expr.name:
                 result.add(expr.name.lower())
+                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
         elif isinstance(expr, HirArrayRef):
             if expr.name:
                 result.add(expr.name.lower())
+                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
             for idx in expr.indices:
-                ImplicitResolverPass._collect_from_expr(idx, result, func_names)
+                ImplicitResolverPass._collect_from_expr(idx, result, func_names, first_locs, stmt)
         elif isinstance(expr, HirSubstringRef):
             if expr.name:
                 result.add(expr.name.lower())
+                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
         elif isinstance(expr, HirBinaryOp):
-            ImplicitResolverPass._collect_from_expr(expr.left, result, func_names)
-            ImplicitResolverPass._collect_from_expr(expr.right, result, func_names)
+            ImplicitResolverPass._collect_from_expr(expr.left, result, func_names, first_locs, stmt)
+            ImplicitResolverPass._collect_from_expr(expr.right, result, func_names, first_locs, stmt)
         elif isinstance(expr, HirUnaryOp):
-            ImplicitResolverPass._collect_from_expr(expr.operand, result, func_names)
+            ImplicitResolverPass._collect_from_expr(expr.operand, result, func_names, first_locs, stmt)
         elif isinstance(expr, HirFunctionCall):
             if not expr.is_intrinsic and expr.name:
                 result.add(expr.name.lower())
                 func_names.add(expr.name.lower())
+                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
             for arg in expr.args:
-                ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names)
+                ImplicitResolverPass._collect_from_expr(getattr(arg, 'expr', None), result, func_names, first_locs, stmt)
         elif isinstance(expr, HirMemberAccess):
-            ImplicitResolverPass._collect_from_expr(expr.target, result, func_names)
+            ImplicitResolverPass._collect_from_expr(expr.target, result, func_names, first_locs, stmt)
         elif isinstance(expr, HirImpliedDo):
             for item in expr.body:
-                ImplicitResolverPass._collect_from_expr(item, result, func_names)
+                ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
 
     @staticmethod
     def _fort_str_to_cpp(fort_type: str, flags: TypeMappingFlags) -> CppType:

@@ -157,6 +157,7 @@ class PassContext:
     module_use_map: Dict[str, Any] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
+    module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
 

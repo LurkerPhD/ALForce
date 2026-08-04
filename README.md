@@ -196,10 +196,11 @@ Tests are single `.f`/`.f90` files in `test/`. Multi-file tests are subdirectori
 Detailed specification documents live in [`docs/spec/`](docs/spec/). Recommended reading order:
 
 1. [Project Overview](docs/spec/01-overview.md)
-2. [Technical Architecture](docs/spec/04-architecture.md)
-3. [ABI Equivalence Specification](docs/spec/05-abi-spec.md)
-4. [Syntax Coverage Matrix](docs/spec/08-syntax-matrix.md)
-5. [CLI / API Reference](docs/spec/09-cli-api.md)
+2. [IR & Symbol Table Design Specification](docs/spec/02-ir-symbol-table.md)
+3. [Technical Architecture](docs/spec/04-architecture.md)
+4. [ABI Equivalence Specification](docs/spec/05-abi-spec.md)
+5. [Syntax Coverage Matrix](docs/spec/08-syntax-matrix.md)
+6. [CLI / API Reference](docs/spec/09-cli-api.md)
 
 Fix documents follow the pattern `NN-<kebab-case-slug>.md` with sections: problem description (Chinese), fix approach, changed files, and test results.
 

@@ -3,15 +3,18 @@ Cray pointer resolver pass.
 
 Walks ctx.global_symbols and ctx._cray_pointer_map (populated by
 SymbolCollectorPass) and writes is_cray_pointee / cray_pointer_name
-onto each HirSymbol.
+onto each HirSymbol.  Also performs Cray-pointer semantic checks
+(audit finding #9): pointer must be a scalar integer, pointee must not
+be DATA-initialized, pointee must not be ALLOCATABLE/TARGET.
 
 After this pass, lowering no longer needs ctx._cray_pointer_map.
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
 
 
 class CrayPointerResolverPass(Pass):
@@ -33,6 +36,7 @@ class CrayPointerResolverPass(Pass):
         if not cray_map:
             return PassResult.success(input_data)
 
+        self._dc = DiagnosticCollector()
         gs = ctx.global_symbols
         # The map is keyed by (unit, pointee) so that same-named pointees in
         # different program units annotate their OWN scope's symbol instead of
@@ -45,6 +49,11 @@ class CrayPointerResolverPass(Pass):
             if sym:
                 sym.is_cray_pointee = True
                 sym.cray_pointer_name = ptr_name.lower()
+                self._check_pointee(sym, pointee_name, uname)
+            ptr_sym = gs.lookup_current(ptr_name.lower()) or \
+                gs.lookup_global(ptr_name.lower())
+            if ptr_sym is not None:
+                self._check_pointer(ptr_sym, ptr_name, uname)
         gs.set_current_unit(None)
 
         # Also set storage_class for cray pointees
@@ -66,4 +75,56 @@ class CrayPointerResolverPass(Pass):
             if sym.is_cray_pointee and sym.cray_pointer_name
         }
 
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
+
+    # ── Semantic checks (audit finding #9) ─────────────────────────
+
+    @staticmethod
+    def _is_integer_cpp_type(cpp_type) -> bool:
+        if cpp_type is None:
+            return True  # unknown — don't flag
+        name = getattr(cpp_type, 'name', "")
+        if name in ("f2c_integer", "f2c_i8", "f2c_i4", "f2c_i2", "int", "long"):
+            return True
+        return False
+
+    def _check_pointer(self, ptr_sym, ptr_name: str, uname: str) -> None:
+        """A Cray pointer must be a scalar integer variable."""
+        if getattr(ptr_sym, 'is_array', False):
+            self._dc.warning(
+                "W030",
+                f"Cray pointer '{ptr_name}' must be a scalar integer; "
+                f"array pointer is not supported",
+                SourceLocation(file=uname or ""),
+            )
+        if ptr_sym.cpp_type is not None and \
+                not self._is_integer_cpp_type(ptr_sym.cpp_type):
+            self._dc.warning(
+                "W031",
+                f"Cray pointer '{ptr_name}' must be an integer variable "
+                f"(declared as {getattr(ptr_sym.cpp_type, 'name', '?')})",
+                SourceLocation(file=uname or ""),
+            )
+
+    def _check_pointee(self, sym, pointee_name: str, uname: str) -> None:
+        """A Cray pointee must not be DATA-initialized nor ALLOCATABLE/TARGET."""
+        if getattr(sym, 'init_value', None) is not None or \
+                getattr(sym, 'init_value_str', ""):
+            self._dc.warning(
+                "W032",
+                f"Cray pointee '{pointee_name}' must not be initialized "
+                f"(no DATA / init value)",
+                SourceLocation(file=uname or ""),
+            )
+        if getattr(sym, 'is_allocatable', False):
+            self._dc.warning(
+                "W033",
+                f"Cray pointee '{pointee_name}' must not be ALLOCATABLE",
+                SourceLocation(file=uname or ""),
+            )
+        if getattr(sym, 'is_f90_target', False):
+            self._dc.warning(
+                "W034",
+                f"Cray pointee '{pointee_name}' must not have TARGET attribute",
+                SourceLocation(file=uname or ""),
+            )

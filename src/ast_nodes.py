@@ -102,6 +102,7 @@ class Subroutine(ASTNode):
     alternate_returns: int = 0  # number of * alternate return labels
     is_recursive: bool = False
     is_elemental: bool = False
+    is_pure: bool = False
     save_vars: list = field(default_factory=list)
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
@@ -120,6 +121,7 @@ class Function(ASTNode):
     return_kind: int = 0
     is_recursive: bool = False
     is_elemental: bool = False
+    is_pure: bool = False
     result_name: str = ""  # Name from RESULT(result_name) clause
 
     def __post_init__(self):
@@ -140,6 +142,9 @@ class Module(ASTNode):
     name: str = ""
     body: list = field(default_factory=list)
     contains: list = field(default_factory=list)
+    private_default: bool = False      # bare `private` → default visibility is private
+    private_names: list = field(default_factory=list)  # `private :: a, b`
+    public_names: list = field(default_factory=list)   # `public :: a, b`
 
     def __post_init__(self):
         self.node_type = NodeType.MODULE

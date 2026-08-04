@@ -1,5 +1,5 @@
 """
-Step 6: TRANSPILE — Run the full 28-pass pipeline: parse.json → HIR → CppIR → .cpp/.h.
+Step 6: TRANSPILE — Run the full 38-pass pipeline: parse.json → HIR → CppIR → .cpp/.h.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
@@ -110,7 +110,7 @@ def run_transpile(work_dir, output_dir,
 
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
-    from src.diagnostics import DiagnosticCollector
+    from src.diagnostics import DiagnosticCollector, SourceMap
 
     # ── Pre-pipeline: collect metadata and generate module stubs ──
     # (AST parse_result is needed here; it will be unreachable after pipeline)
@@ -127,7 +127,7 @@ def run_transpile(work_dir, output_dir,
                 stub = _generate_module_stub(unit)
                 module_stubs[unit.get("name", "").lower()] = stub
 
-    # ── Run full 33-pass pipeline: parse.json → C++ source text ──
+    # ── Run full 38-pass pipeline: parse.json → C++ source text ──
     # After this, parse_result must NOT be accessed anymore.
     ctx = PassContext.from_config(config)
     ctx.work_dir = work_dir
@@ -150,7 +150,11 @@ def run_transpile(work_dir, output_dir,
 
     dc = pipeline_result.diagnostics
     if dc.has_errors:
-        print(dc.report(), file=sys.stderr)
+        # Attach source text for caret rendering so diagnostics show the
+        # offending line (diagnostics finding #6).
+        sm = SourceMap(root_dirs=[os.path.dirname(p) for p in source_paths
+                                  if os.path.dirname(p)])
+        print(dc.report(source=sm), file=sys.stderr)
 
     n_implicit = sum(len(v) for v in ctx.implicit_types.values())
     n_entries = sum(len(v) for v in ctx.entry_info.values())

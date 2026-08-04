@@ -9,7 +9,7 @@ import pytest
 
 from src.diagnostics import (
     SourceLocation, Diagnostic, DiagnosticSeverity, DiagnosticCollector,
-    unknown_location, E_LEX_INVALID_CHAR, E_PARSE_UNEXPECTED,
+    unknown_location, SourceMap, E_LEX_INVALID_CHAR, E_PARSE_UNEXPECTED,
 )
 
 
@@ -65,6 +65,101 @@ class TestDiagnostic:
     def test_str_with_hint(self):
         d = Diagnostic.error("E001", "m", hint="add a")
         assert "hint: add a" in str(d)
+
+
+# ── Notes chain (multi-position) ────────────────────────────────
+
+class TestDiagnosticNotes:
+    def test_add_note(self):
+        d = Diagnostic.error("E001", "conflict",
+                             SourceLocation(file="a.f", line=1, col=2))
+        d.add_note("declared here", SourceLocation(file="b.f", line=5, col=1))
+        s = str(d)
+        assert "conflict" in s
+        assert "b.f:5:1: note[N1]: declared here" in s
+
+    def test_add_note_default_location(self):
+        d = Diagnostic.error("E001", "m")
+        d.add_note("see below")
+        assert "note[N1]: see below" in str(d)
+
+
+# ── W001 carries source position through the pipeline ───────────
+
+class TestImplicitDiagLocation:
+    def test_w001_has_line_number(self):
+        """Implicitly-typed variable warnings must carry a line/col.
+
+        The parser stamps line/col onto HIR statements and implicit_resolver
+        records the first reference location (audit finding #6).
+        """
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.ast_to_hir import FortranASTToHIRPass
+        from src.passes.implicit_resolver import ImplicitResolverPass
+        from src.steps.step3_parse import parse_file
+
+        r = parse_file(
+            "      program p\n"
+            "      implicit real (a-h, o-z)\n"
+            "      x = 1.0\n"
+            "      y = x + 2.0\n"
+            "      write(6,*) y\n"
+            "      end\n",
+            "t.f", False)
+        parse_result = {
+            "files": [{"status": "ok", "source_path": "t.f", "id": "t",
+                       "units": r["units"]}]
+        }
+        ctx = PassContext()
+        PassPipeline([
+            FortranASTToHIRPass(),
+            ImplicitResolverPass(),
+        ]).run(ctx, parse_result)
+        # implicit_resolver's diagnostics collector is internal; capture it
+        # through the pass return instead.
+        ip = ImplicitResolverPass()
+        pr = ip.run(ctx, parse_result)
+        warns = [d for d in pr.diagnostics.warnings() if d.code == "W001"]
+        assert warns, "expected W001 diagnostics"
+        for d in warns:
+            assert d.location.line > 0, f"W001 missing line: {d}"
+
+
+# ── Source line + caret rendering ──────────────────────────────
+
+class TestSourceCaret:
+    def test_render_with_source(self):
+        sm = SourceMap()
+        sm.add_file("a.f", "      integer x\n      y = z")
+        d = Diagnostic.error("E001", "undeclared",
+                             SourceLocation(file="a.f", line=2, col=7))
+        s = d.render_with_source(sm)
+        assert "a.f:2:7: error[E001]: undeclared" in s
+        assert "y = z" in s
+        assert "      ^" in s
+
+    def test_render_without_source_is_plain(self):
+        d = Diagnostic.error("E001", "m", SourceLocation(file="a.f", line=2, col=1))
+        assert d.render_with_source(None) == str(d)
+
+    def test_render_missing_file_degrades(self):
+        sm = SourceMap()
+        d = Diagnostic.error("E001", "m", SourceLocation(file="nope.f", line=9, col=1))
+        assert d.render_with_source(sm) == str(d)
+
+    def test_source_map_loads_from_disk(self, tmp_path):
+        f = tmp_path / "s.f"
+        f.write_text("line1\nline2\n")
+        sm = SourceMap(root_dirs=[str(tmp_path)])
+        assert sm.get_line("s.f", 2) == "line2"
+        assert sm.get_line("s.f", 99) is None
+
+    def test_report_with_source(self):
+        sm = SourceMap()
+        sm.add_file("a.f", "xxx\nfoo")
+        c = DiagnosticCollector()
+        c.error("E001", "boom", SourceLocation(file="a.f", line=1, col=2))
+        assert "xxx" in c.report(source=sm)
 
 
 # ── DiagnosticCollector ─────────────────────────────────────────

@@ -1782,12 +1782,15 @@ class FortranParser(_ExprMixin):
             try:
                 node.line = tok.line
                 node.col = tok.col
-            except Exception:
+            except AttributeError:
+                # Node types with __slots__ or read-only 'line'/'col'
+                # cannot be stamped; position tracking is best-effort.
                 pass
         if not getattr(node, 'source_file', ""):
             try:
                 node.source_file = self.source_file
-            except Exception:
+            except AttributeError:
+                # Same best-effort semantics as above.
                 pass
 
     def _parse_statement_inner(self) -> Optional[ASTNode]:

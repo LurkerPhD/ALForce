@@ -30,6 +30,11 @@ from src.cpp_ir.expressions import (
     CppTemplateInstantiation, CppLiteral, CppDeref,
     CppAddrOf, CppMemberAccess, CppExpression, CppLambdaExpr)
 from src.abi.mangle import safe_ident as _safe_ident
+from src.cpp_ir.transform import (
+    match_loc_assignment, match_any_assignment,
+    match_malloc_call, match_reinterpret_to_data,
+    match_equiv_assignment,
+)
 
 
 class CrayPointerFixupPass(Pass):
@@ -81,10 +86,8 @@ class CrayPointerFixupPass(Pass):
         # Phase 1: collect loc_targets (ptr_name → target_name)
         loc_targets: dict = {}
         for s in body:
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                from src.cpp_ir.transform import match_loc_assignment
-                m = match_loc_assignment(rendered)
+            if isinstance(s, CppExprStmt):
+                m = match_loc_assignment(s.expr_obj)
                 if m:
                     loc_targets[m[0]] = m[1]
 
@@ -117,10 +120,8 @@ class CrayPointerFixupPass(Pass):
         #   - Non-LOC pointer reassignments (ib = ia + 2*sizeof(i))
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                rendered = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                from src.cpp_ir.transform import match_any_assignment
-                m = match_any_assignment(rendered, set(ptr_to_pointee.keys()))
+            if isinstance(s, CppExprStmt):
+                m = match_any_assignment(s.expr_obj, set(ptr_to_pointee.keys()))
                 if m:
                     pn = m[0]
                     if pn in ptr_to_pointee:
@@ -129,9 +130,10 @@ class CrayPointerFixupPass(Pass):
                             # Check if the NEXT statement is already a set_ptr
                             # for this pointee — skip if so (avoids double-insert).
                             if (i + 1 < len(body)) and isinstance(body[i + 1], CppExprStmt):
-                                next_rendered = (body[i + 1].expr_obj.render()
-                                                 if callable(body[i + 1].expr_obj.render) else "")
-                                if _safe_ident(ptee_name) in next_rendered and "set_ptr" in next_rendered:
+                                next_expr = body[i + 1].expr_obj
+                                if (isinstance(next_expr, CppFunctionCall)
+                                        and _safe_ident(ptee_name) in next_expr.name
+                                        and "set_ptr" in next_expr.name):
                                     continue
                             set_ptr_stmt = self._build_pointee_set_ptr(
                                 ptee_name, _safe_ident(pn))
@@ -376,10 +378,8 @@ class CrayPointerFixupPass(Pass):
         # ── Collect all LOC assignment (index, target) pairs ──
         loc_indices: list = []
         for i, s in enumerate(body):
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                txt = s.expr_obj.render() if callable(s.expr_obj.render) else ""
-                from src.cpp_ir.transform import match_loc_assignment as _mla
-                m = _mla(txt)
+            if isinstance(s, CppExprStmt):
+                m = match_loc_assignment(s.expr_obj)
                 if m and m[0] == ptr_name.lower():
                     loc_indices.append((i, m[1]))
 
@@ -462,10 +462,8 @@ class CrayPointerFixupPass(Pass):
             s = body[i]
             if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower():
                 pointee_pos = i + 1  # insert right after pointee decl
-            if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-                text = s.expr_obj.render() if callable(s.expr_obj.render) else str(s.expr_obj)
-                from src.cpp_ir.transform import match_malloc_call
-                if match_malloc_call(text, safe_ptr):
+            if isinstance(s, CppExprStmt):
+                if match_malloc_call(s.expr_obj, safe_ptr):
                     insert_pos = i + 1
                     break
 
@@ -481,12 +479,10 @@ class CrayPointerFixupPass(Pass):
             if isinstance(s, CppVarDecl) and s.name.lower() == ptr_lower:
                 if isinstance(s.type, CppFundamentalType) and '&' in s.type.name:
                     equiv_alias_idx = j
-                    if s.init_expr and hasattr(s.init_expr, 'render'):
-                        _rendered = s.init_expr.render() if callable(s.init_expr.render) else str(s.init_expr)
-                        from src.cpp_ir.transform import match_reinterpret_to_data as _mrd
-                        _m = _mrd(_rendered)
-                        if _m:
-                            equiv_primary_name = _m
+                    if s.init_expr is not None:
+                        _pname = match_reinterpret_to_data(s.init_expr)
+                        if _pname:
+                            equiv_primary_name = _pname
                 break
 
         if insert_pos is not None:
@@ -499,11 +495,8 @@ class CrayPointerFixupPass(Pass):
                 _last_assign = target_pos
                 for _j in range(target_pos, len(body)):
                     _s = body[_j]
-                    if isinstance(_s, CppExprStmt) and hasattr(_s.expr_obj, 'render'):
-                        _text = _s.expr_obj.render() if callable(_s.expr_obj.render) else str(_s.expr_obj)
-                        from src.cpp_ir.transform import match_equiv_assignment as _mea
-                        _m2 = _mea(_text, equiv_primary_name)
-                        if _m2:
+                    if isinstance(_s, CppExprStmt):
+                        if match_equiv_assignment(_s.expr_obj, equiv_primary_name):
                             _last_assign = _j + 1
                 target_pos = max(target_pos, _last_assign)
         else:

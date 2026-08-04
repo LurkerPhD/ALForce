@@ -30,7 +30,6 @@ from src.hir.nodes import (
     HirCommonBlock, HirCommonMember,
     HirEquivalenceGroup, HirEquivMember,
 )
-from src.hir.serialize import hir_to_dict, hir_from_dict
 
 __all__ = [
     'HirUnit', 'HirUnitKind',
@@ -46,5 +45,4 @@ __all__ = [
     'HirImpliedDo', 'HirArrayConstructor',
     'HirCommonBlock', 'HirCommonMember',
     'HirEquivalenceGroup', 'HirEquivMember',
-    'hir_to_dict', 'hir_from_dict',
 ]

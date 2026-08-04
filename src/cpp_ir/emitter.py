@@ -44,16 +44,6 @@ def emit_type(t) -> str:
 
 # ── Statement / body emission helpers ───────────────────────────
 
-def _c_fmt(fmt: str) -> str:
-    """Convert a Fortran format literal to a C++ string literal.
-
-    Delegates to ``src.lowering.io_hir.fortran_fmt_to_cpp``.
-    The emitter should not contain Fortran syntax conversion logic.
-    """
-    from src.lowering.io_hir import fortran_fmt_to_cpp
-    return fortran_fmt_to_cpp(fmt)
-
-
 def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     """Emit a variable declaration.  Uses ``init_expr`` exclusively.
 
@@ -232,7 +222,8 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         return
 
     # ── Build the write chain ──
-    fmt = _c_fmt(fmt)  # Fortran single-quoted → C++ double-quoted
+    # fmt is already C++-native: lowering converts Fortran formats to C++
+    # string literals when constructing CppIR (io_hir.fortran_fmt_to_cpp).
     # Use fmt_expr (function call / expression) if present, else string fmt
     if stmt.fmt_expr is not None:
         fmt = stmt.fmt_expr.render(emit_type)
@@ -315,7 +306,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
     """
     I = "    " * indent
     unit = stmt.unit
-    fmt = _c_fmt(stmt.fmt)  # Fortran single-quoted → C++ double-quoted
+    fmt = stmt.fmt  # C++-native; converted during lowering
 
     # ── NAMELIST read ──
     if stmt.nml_group:

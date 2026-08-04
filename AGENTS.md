@@ -22,7 +22,7 @@ Each Pass:
   1. Has a SINGLE responsibility (defined in `pipeline_def.py`).
   2. Lives in its OWN file under `src/passes/`.
   3. Reads/writes shared state via `PassContext` (LLVM-style AnalysisManager).
-  4. Declares `requires` and `preserves` for dependency tracking.
+  4. Declares `requires` and `produces` for dependency tracking.
   5. Returns `PassResult` — never swallows errors silently.
 ```
 
@@ -62,15 +62,11 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 | **Transform** | HIR + `ctx.*` | CppIR nodes in `ctx._cpp_units` | `LowerToCppIRPass` |
 | **Emit** | CppIR nodes | `.cpp`/`.h` text in `ctx._emitted` | `EmitPass` |
 
-### Pass Metadata (`requires` / `produces` / `preserves`)
+### Pass Metadata (`requires` / `produces`)
 
 **`produces` semantics (LLVM-style):** A pass must declare in `produces` every ctx field
 it writes — whether by assignment (`ctx.X = ...`) OR by in-place mutation
 (`ctx.X[key] = val`, `ctx.X.attr = val`).  In-place mutation IS writing.
-
-**`preserves` semantics:** Fields listed in `preserves` are NOT invalidated by this pass.
-If a pass reads but does NOT mutate a field, it must list it in `preserves`.
-Currently unused — reserved for future analysis-invalidation tracking.
 
 **Phase 1 invariant:** After the AST→HIR bridge (`FortranASTToHIRPass`), the raw dict AST
 is destroyed via `PassPipeline.purge_ast_after_n_passes=7`.  Any Phase 2+ pass that reads

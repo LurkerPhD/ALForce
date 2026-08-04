@@ -226,7 +226,6 @@ class Pass(ABC):
             name = "my-pass"
             requires = {"hir_units", "global_symbols"}     # ctx fields I read
             produces = {"entry_info"}                       # ctx fields I write
-            preserves = {"format_labels"}                   # I don't invalidate these
             optional = False                                # skip if deps unmet?
     """
 
@@ -238,7 +237,6 @@ class Pass(ABC):
     # ── Dependency metadata (LLVM-style) ──
     requires: Set[str] = field(default_factory=set)   # ctx fields this pass reads
     produces: Set[str] = field(default_factory=set)   # ctx fields this pass writes
-    preserves: Set[str] = field(default_factory=set)  # ctx fields this pass does NOT invalidate
     optional: bool = False      # If True, skip when dependencies are unmet
 
     @abstractmethod

@@ -39,9 +39,8 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
     are wrapped in double quotes so the runtime parser receives them as
     a C string literal.
 
-    This function was moved from ``src/cpp_ir/emitter.py._c_fmt`` to
-    the lowering layer so that CppIR stores C++-native format strings
-    and the emitter does not need Fortran syntax knowledge.
+    Called once at lowering time so that CppIR stores C++-native format
+    strings and the emitter has no Fortran syntax knowledge.
     """
     if not fmt or fmt == "*":
         return fmt

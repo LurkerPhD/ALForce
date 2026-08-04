@@ -369,7 +369,6 @@ class HollerithResolvePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"hir_units"}
-    preserves: Set[str] = set()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         """Walk HIR units and resolve HOLLERITH → CHARACTER for CHAR targets."""

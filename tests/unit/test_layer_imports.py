@@ -206,18 +206,23 @@ def test_cpp_translation_unit_no_fortran_fields():
 
 
 def test_emitter_no_fortran_format_logic():
-    """Emitter must not contain Fortran format string conversion logic.
+    """Emitter must not contain Fortran format conversion logic.
 
-    The ``_c_fmt`` function in emitter.py must delegate to
-    ``src.lowering.io_hir.fortran_fmt_to_cpp`` and not contain
-    its own Fortran syntax handling.
+    Fortran FORMAT strings are converted to C++-native string literals
+    during lowering (``src.lowering.io_hir.fortran_fmt_to_cpp``) when the
+    ``CppWriteStmt``/``CppReadStmt`` nodes are constructed.  CppIR therefore
+    carries C++-native format strings, and the emitter must NOT import from
+    ``lowering/`` (reverse dependency — forbidden by the layer rules) nor
+    hold Fortran syntax conversion itself.
     """
     emitter_py = SRC / "cpp_ir" / "emitter.py"
     text = emitter_py.read_text()
-    # Check that _c_fmt is just a wrapper
-    assert "from src.lowering.io_hir import fortran_fmt_to_cpp" in text, (
-        "_c_fmt in emitter.py must delegate to "
-        "src.lowering.io_hir.fortran_fmt_to_cpp"
+    assert "src.lowering" not in text, (
+        "emitter.py must not import from lowering/ — CppIR carries "
+        "C++-native format strings; FORMAT conversion belongs in lowering."
+    )
+    assert "_c_fmt" not in text, (
+        "emitter.py must not contain a _c_fmt Fortran format converter."
     )
 
 

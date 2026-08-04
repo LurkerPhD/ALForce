@@ -16,7 +16,8 @@ from src.cpp_ir.transform import (
 )
 from src.cpp_ir.expressions import (
     CppStringLiteral, CppBinaryOp, CppVariableRef, CppLiteral,
-    CppFunctionCall,
+    CppFunctionCall, CppDataRef, CppReinterpretCast, CppArrayRef,
+    CppFortranArrayRef, CppDeref, CppPtrAdd,
 )
 from src.cpp_ir.nodes import (
     CppVarDecl, CppExprStmt, CppCompound, CppFor, CppWhile, CppIf,
@@ -110,32 +111,76 @@ class TestDedupStmt:
         assert not dedup_stmt_by_text(stmts, "buf[0]")
 
 
-# ── text pattern matchers ───────────────────────────────────────
+# ── CppIR structured pattern matchers ───────────────────────────
 
 class TestMatchers:
     def test_match_loc_assignment(self):
-        assert match_loc_assignment("x = f2c::loc(p)") == ("x", "p")
+        expr = CppBinaryOp(
+            left=CppVariableRef(name="x"), op=" = ",
+            right=CppFunctionCall(name="f2c::loc",
+                                  args=[CppVariableRef(name="p")]))
+        assert match_loc_assignment(expr) == ("x", "p")
 
     def test_match_loc_assignment_no_match(self):
-        assert match_loc_assignment("y = foo()") is None
+        expr = CppBinaryOp(
+            left=CppVariableRef(name="y"), op=" = ",
+            right=CppFunctionCall(name="foo", args=[]))
+        assert match_loc_assignment(expr) is None
 
     def test_match_malloc_call(self):
-        assert match_malloc_call("ptr = f2c::malloc(10)", "ptr")
-        assert match_malloc_call("p = f2c::fortran_malloc(10)", "p")
-        assert not match_malloc_call("p = f2c::loc(q)", "p")
+        assert match_malloc_call(
+            CppBinaryOp(left=CppVariableRef(name="ptr"), op=" = ",
+                        right=CppFunctionCall(name="f2c::malloc",
+                                              args=[CppLiteral(value="10")])),
+            "ptr")
+        assert match_malloc_call(
+            CppBinaryOp(left=CppVariableRef(name="p"), op=" = ",
+                        right=CppFunctionCall(name="f2c::fortran_malloc",
+                                              args=[CppLiteral(value="10")])),
+            "p")
+        assert not match_malloc_call(
+            CppBinaryOp(left=CppVariableRef(name="p"), op=" = ",
+                        right=CppFunctionCall(name="f2c::loc",
+                                              args=[CppVariableRef(name="q")])),
+            "p")
 
     def test_match_any_assignment(self):
-        assert match_any_assignment("foo = 42", {"foo"}) == ("foo", "42")
-        assert match_any_assignment("bar = 1", {"foo"}) is None
-
+        assert match_any_assignment(
+            CppBinaryOp(left=CppVariableRef(name="foo"), op=" = ",
+                        right=CppLiteral(value="42")),
+            {"foo"}) == ("foo", CppLiteral(value="42"))
+        assert match_any_assignment(
+            CppBinaryOp(left=CppVariableRef(name="bar"), op=" = ",
+                        right=CppLiteral(value="1")),
+            {"foo"}) is None
 
     def test_match_reinterpret_to_data(self):
-        assert match_reinterpret_to_data("reinterpret_cast<char*>(arr.data())") == "arr"
-        assert match_reinterpret_to_data("nothing here") is None
+        expr = CppReinterpretCast(
+            target_type="char*",
+            inner=CppDataRef(inner=CppVariableRef(name="arr")))
+        assert match_reinterpret_to_data(expr) == "arr"
+        assert match_reinterpret_to_data(CppLiteral(value="1")) is None
+
+    def test_match_reinterpret_to_data_nested(self):
+        # *reinterpret_cast<T*>(reinterpret_cast<char*>(arr.data()) + 0)
+        inner_cast = CppReinterpretCast(
+            target_type="char*",
+            inner=CppDataRef(inner=CppVariableRef(name="arr")))
+        outer_cast = CppReinterpretCast(
+            target_type="f2c_i8*",
+            inner=CppPtrAdd(base=inner_cast, offset="0"))
+        expr = CppDeref(inner=outer_cast)
+        assert match_reinterpret_to_data(expr) == "arr"
 
     def test_match_equiv_assignment(self):
-        assert match_equiv_assignment("equiv(1) = 5", "equiv")
-        assert not match_equiv_assignment("other(1) = 5", "equiv")
+        assert match_equiv_assignment(
+            CppBinaryOp(left=CppArrayRef(name="equiv", indices=[CppLiteral(value="1")]),
+                        op=" = ", right=CppLiteral(value="5")),
+            "equiv")
+        assert not match_equiv_assignment(
+            CppBinaryOp(left=CppArrayRef(name="other", indices=[CppLiteral(value="1")]),
+                        op=" = ", right=CppLiteral(value="5")),
+            "equiv")
 
 
 # ── dedup_cpp_var_decls ─────────────────────────────────────────

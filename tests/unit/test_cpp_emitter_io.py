@@ -73,7 +73,7 @@ class TestWriteVariants:
         assert "x" in cpp
 
     def test_formatted_write(self):
-        w = CppWriteStmt(unit="6", fmt="'(I5)'", items=[CppVariableRef(name="x")])
+        w = CppWriteStmt(unit="6", fmt='"(I5)"', items=[CppVariableRef(name="x")])
         cpp = _emit_func(_func(body=[w]))
         assert '"(I5)"' in cpp
 
@@ -152,7 +152,7 @@ class TestReadVariants:
         assert "x" in cpp
 
     def test_read_formatted(self):
-        r = CppReadStmt(unit="5", fmt="'(I5)'", items=[CppVariableRef(name="x")])
+        r = CppReadStmt(unit="5", fmt='"(I5)"', items=[CppVariableRef(name="x")])
         cpp = _emit_func(_func(body=[r]))
         assert '"(I5)"' in cpp
 

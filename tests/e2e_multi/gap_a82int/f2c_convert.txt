@@ -1,0 +1,5 @@
+# Files converted to C++.  deep/na12if.f lives in a subdirectory, so the
+# cross-file include from main.cpp must be subdir-qualified:
+#     #include "deep/na12if.h"
+main.f
+na12if.f

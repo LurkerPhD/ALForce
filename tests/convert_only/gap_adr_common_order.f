@@ -1,3 +1,6 @@
+C CONVERT_ONLY
+C CHECK: F2C_COMMON(sys), bov, mach, app
+C
 C gap_adr_common_order — F2C_COMMON binding member order
 C Source: benchmarks/NASTRAN-95/source/mis/adr.f (COMMON /BLANK/ BOV,MACH,APP)
 C Prod cycle: mis/adr  Failure: BUILD_FAIL
@@ -7,16 +10,16 @@ C unit's scope INSERTION order (current_scope_keys()) — the order member names
 C FIRST appear in any declaration — not by the COMMON statement's own member
 C order.  Here INTEGER APP and REAL MACH precede the COMMON statement, so the
 C scope order is app->mach->bov while the COMMON order is bov->mach->app.
-C The runtime binder chains byte offsets sequentially, so APP binds at
-C offset 0 and BOV at offset 8 — this unit then reads memory that the writer
-C unit (sysw.f, which binds in COMMON order) never wrote.
+C The runtime binder chains byte offsets sequentially, so APP binds at offset 0
+C and BOV at offset 8 — this unit then reads memory other units (COMMON-order
+C bindings) never wrote.
 C
-C Fortran:   PASS (prints BOV= 555)
-C deepf2c:   FAIL (prints BOV= 0 — wrong offset binding)
+C The CHECK asserts the CORRECT binding (bov at offset 0).  Current deepf2c
+C emits F2C_COMMON(sys), app, mach, bov — the test FAILs now, PASSes after fix.
       SUBROUTINE SYSR
       INTEGER APP
       REAL MACH
       COMMON /SYS/ BOV,MACH,APP
-      PRINT *, 'BOV=', BOV
+      BOV = 0
       RETURN
       END

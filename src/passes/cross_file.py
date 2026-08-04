@@ -137,12 +137,23 @@ class CrossFileIncludePass(Pass):
                                               local_var_names)
 
             # HirFunctionCall — function reference in expression
-            elif isinstance(stmt, HirFunctionCall) and not stmt.is_intrinsic:
-                self._check_call_target(stmt.name, current_fid, includes,
-                                        func_def_file, file_id_to_header,
-                                        unit_param_names, interface_map,
-                                        stmt_func_names, struct_names,
-                                        local_var_names)
+            elif isinstance(stmt, HirFunctionCall):
+                if not stmt.is_intrinsic:
+                    self._check_call_target(stmt.name, current_fid, includes,
+                                            func_def_file, file_id_to_header,
+                                            unit_param_names, interface_map,
+                                            stmt_func_names, struct_names,
+                                            local_var_names)
+                # Recurse into args even for intrinsics — an intrinsic's
+                # arguments may contain non-intrinsic function calls that
+                # need cross-file includes.
+                for arg in stmt.args:
+                    self._scan_expr_for_calls(getattr(arg, 'expr', None),
+                                              current_fid, includes, forward_decls,
+                                              func_def_file, file_id_to_header,
+                                              unit_param_names, interface_map,
+                                              stmt_func_names, struct_names,
+                                              local_var_names)
 
             # Recursive walk for nested HirFunctionCall in expressions
             if isinstance(stmt, HirAssignment):
@@ -251,11 +262,12 @@ class CrossFileIncludePass(Pass):
                                     HirImpliedDo, HirArrayConstructor)
         if expr is None:
             return
-        if isinstance(expr, HirFC) and not expr.is_intrinsic:
-            self._check_call_target(expr.name, current_fid, includes,
-                                    func_def_file, file_id_to_header,
-                                    unit_param_names, interface_map,
-                                    stmt_func_names, struct_names, local_var_names)
+        if isinstance(expr, HirFC):
+            if not expr.is_intrinsic:
+                self._check_call_target(expr.name, current_fid, includes,
+                                        func_def_file, file_id_to_header,
+                                        unit_param_names, interface_map,
+                                        stmt_func_names, struct_names, local_var_names)
             for arg in expr.args:
                 self._scan_expr_for_calls(getattr(arg, 'expr', None), current_fid,
                                           includes, forward_decls, func_def_file,

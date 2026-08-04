@@ -3,7 +3,8 @@ CrossFileMapPass — Build function → defining file mapping for cross-file inc
 
 Populates:
   - ``ctx.func_def_file``  — {func_name_lower: file_id}
-  - ``ctx.file_id_to_header`` — {file_id: "stem.h"}
+  - ``ctx.file_id_to_header`` — {file_id: "<relpath>/stem.h"} (relative to the
+    common source root; e.g. "mis/na12if.h")
 
 Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
@@ -31,11 +32,23 @@ class CrossFileMapPass(Pass):
         file_id_to_header: Dict[str, str] = {}
         seen_files: Dict[str, str] = {}  # file_id → source_path, for header derivation
 
+        # Common directory prefix of all sources — headers are referenced
+        # relative to this root so a callee in a subdirectory gets a
+        # subdir-qualified include (e.g. "mis/na12if.h"), which resolves via
+        # the -I<cpp_candidates> search path in incremental builds.
+        source_dirs = [os.path.dirname(os.path.abspath(hu.source_file))
+                       for hu in ctx.hir_units if hu.source_file]
+        common_root = os.path.commonpath(source_dirs) if source_dirs else ""
+
         for hu in ctx.hir_units:
             fid = hu.file_id
             if fid and fid not in seen_files:
                 seen_files[fid] = hu.source_file
-                base = os.path.splitext(os.path.basename(hu.source_file))[0]
+                if common_root:
+                    rel = os.path.relpath(os.path.abspath(hu.source_file), common_root)
+                else:
+                    rel = os.path.basename(hu.source_file)
+                base = os.path.splitext(rel)[0].replace(os.sep, "/")
                 file_id_to_header[fid] = f"{base}.h"
 
             # Register unit name

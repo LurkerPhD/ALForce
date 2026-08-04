@@ -280,6 +280,14 @@ A local knowledge base **刀盾** (`kb_rag` MCP server) holds compiler/transpile
 chunks with source/line citations. Use `answer_question` for a synthesized answer.
 Treat retrieved chunks as authoritative references for the semantic layer.
 
+### Mandatory rule
+
+Before **modifying `src/`** or working on Fortran syntax / types / intrinsics / I/O / ABI /
+compiler or IR / pass architecture tasks, you **MUST first call**
+`search_kb("刀盾", "<query>")` — otherwise you may not start writing code or making changes.
+If the `kb_rag` MCP service is unavailable (connection failure), you must explicitly state
+"KB unavailable" before continuing.
+
 ---
 
 ## 📚 Technical Reference (RAG)

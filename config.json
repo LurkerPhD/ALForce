@@ -78,7 +78,7 @@
     },
     {
       "name": "reasonix",
-      "args": ["reasonix", "run", "{prompt}", "{continue}"]
+      "args": ["reasonix", "run", "{prompt}", "--permission-mode", "auto", "{continue}"]
     }
   ]
 }

@@ -397,16 +397,72 @@ def _snapshot_src_files() -> dict[str, float]:
 def _is_gap_test_path(rel: str, gap_prefix: str) -> bool:
     """True if a tests/-relative path belongs to a gap test for *gap_prefix*.
 
-    Gap tests may live in tests/e2e_single/, tests/convert_only/,
-    tests/e2e_multi/<name>/, or legacy tests/<name>.f per the
-    extract-f2c-gap format ladder.
+    Gap tests may live in tests/unit/test_*.py, tests/e2e_single/,
+    tests/convert_only/, tests/e2e_multi/<name>/, or legacy tests/<name>.f
+    per the extract-f2c-gap format ladder.
     """
     p = Path(rel)
     if p.parent.name.startswith(gap_prefix):
         return True  # multi-file dir: .../gap_ais/CMakeLists.txt, .../gap_ais/a.f
+    if not p.suffix and p.name.startswith(gap_prefix) and (PROJECT_ROOT / rel).is_dir():
+        return True  # bare directory entry for a multi-file test: .../gap_ais/
     if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
         return p.stem.startswith(gap_prefix)
+    if p.suffix.lower() == '.py':
+        # unit test: tests/unit/test_gap_<stem>*.py (strip the test_ prefix)
+        stem = p.stem[5:] if p.stem.startswith('test_') else p.stem
+        return stem.startswith(gap_prefix)
     return False
+
+
+def _classify_gap_test_path(rel: str, gap_prefix: str):
+    """Classify a changed tests/-relative path into its test format.
+
+    Returns ``(format, test_name, commit_path)`` or ``(None, None, None)``.
+    The four formats are handled separately because they live in different
+    directories and need different verification/commit treatment:
+
+      format        location                        verification style
+      -----------   -----------------------------   ------------------
+      unit          tests/unit/test_gap_<stem>.py   pytest <file> must FAIL
+      convert_only  tests/convert_only/<name>.f     run.py FAIL (no Fortran exe)
+      e2e_single    tests/e2e_single/<name>.f       run.py FAIL + Fortran binary
+      e2e_multi     tests/e2e_multi/<name>/…        run.py FAIL + Fortran binary
+                                                    + CMakeLists/f2c_convert.txt
+    """
+    p = Path(rel)
+    parts = p.parts
+    if not parts or parts[0] != 'tests':
+        return (None, None, None)
+
+    # ── unit test: tests/unit/test_gap_<stem>*.py ──
+    if len(parts) >= 2 and parts[1] == 'unit' and p.suffix == '.py':
+        stem = p.stem
+        gap_name = stem[5:] if stem.startswith('test_') else stem
+        if gap_name.startswith(gap_prefix):
+            return ('unit', stem, rel)
+        return (None, None, None)
+
+    # ── multi-file: tests/e2e_multi/<name>/… (individual file or bare dir) ──
+    if len(parts) >= 2 and parts[1] == 'e2e_multi':
+        if len(parts) >= 3:
+            dirname = parts[2]
+            if dirname.startswith(gap_prefix):
+                # Commit path is the test dir, whether this entry is a file
+                # inside it (parts ≥ 4) or the bare dir itself (parts == 3).
+                return ('e2e_multi', dirname, f"tests/e2e_multi/{dirname}/")
+        return (None, None, None)
+
+    # ── single-file .f: tests/convert_only/ vs tests/e2e_single/ ──
+    if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'} \
+            and p.stem.startswith(gap_prefix):
+        if len(parts) >= 2 and parts[1] == 'convert_only':
+            return ('convert_only', p.stem, rel)
+        if len(parts) >= 2 and parts[1] == 'e2e_single':
+            return ('e2e_single', p.stem, rel)
+        # legacy single-file in any other tests/ subdir
+        return ('e2e_single', p.stem, rel)
+    return (None, None, None)
 
 
 def _cleanup_invalid_tests(new_tests: set[str]) -> None:
@@ -617,7 +673,12 @@ def _git_status_all() -> dict:
         gs['by_type']['untracked']['tests']['by_stem']['gap_rfopen']  # untracked files for one stem
         gs['by_type']['modified']['src']['runtime']  # modified src/runtime/*.h
     """
-    r = subprocess.run(['git', 'status', '--porcelain'],
+    # --untracked-files=all: list untracked FILES individually instead of
+    # collapsing a wholly-untracked directory (e.g. a brand-new multi-file
+    # gap test) into one "dir/" entry.  The test-name identification below
+    # needs the individual file paths to derive "gap_<stem>" from the
+    # parent directory name.
+    r = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'],
                        capture_output=True, text=True, cwd=PROJECT_ROOT)
     modified, untracked, deleted, staged = [], [], [], []
     for line in r.stdout.splitlines():
@@ -674,6 +735,26 @@ def _run_agent_wrapper(prompt: str, label: str, agent: str = None,
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
     return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT,
                      continue_session=continue_session, env=env)
+
+
+def _verify_unit_test_fails(test_file: Path) -> bool:
+    """Return True if ``pytest <test_file>`` FAILS (the gap unit test
+    reproduces the deepf2c bug).  A passing unit test is invalid — the TDD
+    fix must make it green."""
+    print(f"    [{_C['cyan']}verify{_C['reset']}] pytest {test_file} ...")
+    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
+                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+                        capture_output=True, text=True, cwd=PROJECT_ROOT,
+                        timeout=180)
+    vout = (vr.stdout or '') + (vr.stderr or '')
+    for line in vout.splitlines()[-12:]:
+        print(f"      | {line}")
+    if vr.returncode != 0:
+        print(f"    [{_C['red']}VERIFY{_C['reset']}] unit test {test_file.name} FAILs (expected)")
+        return True
+    print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] unit test {test_file.name} PASSES — invalid test case")
+    return False
+
 
 def _verify_test_fails(test_name: str) -> bool:
     """Return True if run.py <test> shows FAIL or DIFF (deepf2c fails)."""
@@ -1352,26 +1433,26 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         break
 
                     # Collect test names + their real relative paths from the
-                    # changed files. The test name always derives from the
-                    # Fortran stem (rfopen → gap_rfopen, gap_rfopen_2, ...), but
-                    # the agent may place it in tests/, tests/e2e_single/,
-                    # tests/convert_only/, or tests/e2e_multi/<name>/ per the
-                    # extract-f2c-gap format ladder — keep the actual path so
-                    # git add / cleanup hit the right files.
+                    # changed files, classified by test format.  The test name
+                    # always derives from the Fortran stem (rfopen →
+                    # gap_rfopen, gap_rfopen_2, ...), but the agent may place
+                    # it in tests/unit/, tests/e2e_single/, tests/convert_only/,
+                    # or tests/e2e_multi/<name>/ per the extract-f2c-gap format
+                    # ladder.  Each format is verified and committed
+                    # separately: unit tests run via pytest (no Fortran exe),
+                    # convert_only tests need no Fortran binary, e2e_single/
+                    # e2e_multi need both a failing C++ build AND a passing
+                    # Fortran reference, and e2e_multi additionally requires
+                    # CMakeLists.txt + f2c_convert.txt.
                     gap_prefix = f'gap_{next_stem}'
-                    new_test_names = set()
-                    new_test_paths = set()
+                    new_test_entries: dict = {}  # format -> {test_name: commit_path}
                     for t in changed_tests:
-                        p = Path(t)
-                        # Multi-file: parent dir name is gap_<stem> (any subdir)
-                        if p.parent.name.startswith(gap_prefix):
-                            new_test_names.add(p.parent.name)
-                            new_test_paths.add(str(p.parent) + '/')
-                        # Single-file: stem is gap_<stem> (any subdir)
-                        elif p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
-                            if p.stem.startswith(gap_prefix):
-                                new_test_names.add(p.stem)
-                                new_test_paths.add(t)
+                        fmt, tname, cpath = _classify_gap_test_path(t, gap_prefix)
+                        if fmt and tname:
+                            new_test_entries.setdefault(fmt, {})[tname] = cpath
+
+                    new_test_names = {tn for m in new_test_entries.values() for tn in m}
+                    new_test_paths = {cp for m in new_test_entries.values() for cp in m.values()}
 
                     if not new_test_names:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {changed_tests}")
@@ -1379,38 +1460,41 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # ── Verify B: multi-file tests must have CMakeLists.txt + f2c_convert.txt ──
+                    # ── Verify B: per-format structural checks ──
                     all_valid = True
-                    for tp in sorted(new_test_paths):
-                        if not tp.endswith('/'):
-                            continue
-                        test_dir = PROJECT_ROOT / tp.rstrip('/')
-                        cmake = test_dir / 'CMakeLists.txt'
-                        convert = test_dir / 'f2c_convert.txt'
-                        missing = []
-                        if not cmake.exists():
-                            missing.append('CMakeLists.txt')
-                            if not convert.exists():
-                                missing.append('f2c_convert.txt')
-                            if missing:
-                                print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {tp} missing: {', '.join(missing)}")
-                                all_valid = False
-                                break
+                    for fmt in sorted(new_test_entries):
+                        for tn, cp in sorted(new_test_entries[fmt].items()):
+                            if fmt == 'e2e_multi':
+                                test_dir = PROJECT_ROOT / cp.rstrip('/')
+                                missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
+                                           if not (test_dir / n).exists()]
+                                if missing:
+                                    print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {cp} missing: {', '.join(missing)}")
+                                    all_valid = False
+                                    break
 
                     # ── Verify C: test must FAIL on deepf2c ──
                     invalid_test_names: set[str] = set()
-                    for tn in sorted(new_test_names):
-                        print(f"    Verifying {tn} ...")
-                        if not _verify(_verify_test_fails(tn),
-                                f'deepf2c PASSES on {tn} — invalid test case'):
-                            all_valid = False
-                            invalid_test_names.add(tn)
+                    for fmt in sorted(new_test_entries):
+                        if not all_valid:
                             break
-                        if not _verify(_verify_test_passes_fortran(tn),
-                                f'Fortran binary not found for {tn}'):
-                            all_valid = False
-                            invalid_test_names.add(tn)
-                            break
+                        for tn, cp in sorted(new_test_entries[fmt].items()):
+                            print(f"    Verifying {tn} ({fmt}) ...")
+                            if fmt == 'unit':
+                                fails = _verify_unit_test_fails(PROJECT_ROOT / cp)
+                            else:
+                                fails = _verify_test_fails(tn)
+                            if not _verify(fails,
+                                    f'{fmt} test {tn} does not FAIL — invalid test case'):
+                                all_valid = False
+                                invalid_test_names.add(tn)
+                                break
+                            if fmt in ('e2e_single', 'e2e_multi'):
+                                if not _verify(_verify_test_passes_fortran(tn),
+                                        f'Fortran binary not found for {tn}'):
+                                    all_valid = False
+                                    invalid_test_names.add(tn)
+                                    break
 
                     if all_valid:
                         # ── Verification passed: commit valid test files ──

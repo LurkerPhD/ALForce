@@ -823,7 +823,12 @@ class LowerToCppIRPass(Pass):
         body = self._lower_hir_body(main_body, hu, ctx, declared)
 
         # Pre-scan for ASSIGN/assigned-GOTO → collect _f2c_assign_{var} names
+        # FlowAnalysisPass collects these variables recursively (walking into
+        # DO/IF bodies), so union its set with the top-level body scan below.
         f2c_assign_vars: Set[str] = set()
+        unit_flow = getattr(self, '_unit_flow', None)
+        if unit_flow:
+            f2c_assign_vars.update(getattr(unit_flow, 'assigned_targets', {}).keys())
         for s in hu.body:
             if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
                 if hasattr(s, 'target') and hasattr(s.target, 'name'):

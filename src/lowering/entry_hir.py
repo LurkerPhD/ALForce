@@ -590,7 +590,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──
+    # FlowAnalysisPass collects these variables recursively (walking into
+    # DO/IF bodies), so union its set with the top-level body scan below.
     f2c_assign_vars_entry: Set[str] = set()
+    unit_flow = getattr(pass_inst, '_unit_flow', None)
+    if unit_flow:
+        f2c_assign_vars_entry.update(getattr(unit_flow, 'assigned_targets', {}).keys())
     for s in hu.body:
         if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
             if hasattr(s, 'target') and hasattr(s.target, 'name'):

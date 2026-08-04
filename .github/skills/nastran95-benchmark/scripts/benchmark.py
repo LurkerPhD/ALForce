@@ -670,6 +670,12 @@ def main():
                             print(f"      Got:      {gl[:80]}")
                             print(f"      Expected: {bl[:80]}")
 
+            # ── Files being compared for this test ──
+            out_name = test['inp'].name.replace('.inp', '.out')
+            golden = test['output_golden'] or '(NO BASELINE — runtime-only)'
+            print(f"  result: {results_dir / name / out_name}")
+            print(f"  golden: {golden}")
+
             if not args.keep_temps:
                 _clean_dir(work_dir)
 

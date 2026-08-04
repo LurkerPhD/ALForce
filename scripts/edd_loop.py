@@ -46,9 +46,9 @@ RETRY_RESET_STATES = (
     STATE_WIP,
     STATE_BUILD,
     STATE_CRASHED,
-    # STATE_DIFF,
-    # STATE_SLOW,
-    # STATE_TIMEOUT,
+    STATE_DIFF,
+    STATE_SLOW,
+    STATE_TIMEOUT,
 )
 
 # ── Fix-trigger states ─────────────────────────────────────────
@@ -57,9 +57,9 @@ RETRY_RESET_STATES = (
 FIX_TRIGGER_STATES = (
     STATE_BUILD,
     STATE_CRASHED,
-    # STATE_DIFF,
-    # STATE_SLOW,
-    # STATE_TIMEOUT,
+    STATE_DIFF,
+    STATE_SLOW,
+    STATE_TIMEOUT,
 )
 
 

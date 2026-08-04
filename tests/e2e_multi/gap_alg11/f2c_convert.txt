@@ -1,0 +1,4 @@
+# caller.f is the failing unit; lib.f must be converted in the same project
+# so func_def_file registers 'alg9' (cross-file #include path is exercised).
+caller.f
+lib.f

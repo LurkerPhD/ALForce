@@ -1,0 +1,4 @@
+# gap_amgt1t: three subroutines → C++ (main.f stays Fortran)
+gap_amgt1t_alg13.f
+gap_amgt1t_amgt1t.f
+gap_amgt1t_apdb2a.f

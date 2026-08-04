@@ -73,50 +73,69 @@ class CommonLoweringPass(Pass):
             # Adjust COMMON block size for EQUIVALENCE: if any equivalence
             # group references a member of this COMMON block, compute the
             # max byte extent needed across all aliases.
-            block_member_names = {m["name"].lower() for m in layout.get("members", [])}
+            #
+            # Both the block association and the alias sizing are resolved
+            # against the group's own unit scope: a COMMON member is only
+            # associated with the block declared by its unit (a same-named
+            # member in an unrelated unit's block must not hijack it), and an
+            # alias's byte extent comes from the local declaration (e.g.
+            # ``INTEGER IZ(1)``) rather than the merged global symbol, which
+            # may carry a much larger cross-unit dimension.
             base_size = layout.get("size", 0)
             max_extent = base_size
-            for _groups in equiv_groups_all.values():
-                for group in _groups:
-                    if not group:
-                        continue
-                    _common_idx = -1
-                    for mi, member in enumerate(group):
-                        mname = member.get("name", "").lower() if isinstance(member, dict) else ""
-                        if mname in block_member_names:
-                            _common_idx = mi
-                            break
-                    if _common_idx < 0:
-                        continue
-                    comm_member = group[_common_idx] if isinstance(group[_common_idx], dict) else {}
-                    comm_name = comm_member.get("name", "").lower()
-                    comm_indices = comm_member.get("indices", [])
-                    comm_gs = global_symbols.get(comm_name)
-                    comm_elem_size = self._get_elem_size(comm_gs, flags)
-                    comm_first_idx = self._parse_int_index(comm_indices, 0, 1)
-                    for mi, member in enumerate(group):
-                        if mi == _common_idx:
+            for unit_key, _groups in equiv_groups_all.items():
+                unit_name = unit_key[1] if isinstance(unit_key, tuple) and len(unit_key) > 1 else ""
+                if unit_name:
+                    global_symbols.set_current_unit(unit_name)
+                try:
+                    for group in _groups:
+                        if not group:
                             continue
-                        if not isinstance(member, dict):
+                        _common_idx = -1
+                        for mi, member in enumerate(group):
+                            mname = member.get("name", "").lower() if isinstance(member, dict) else ""
+                            if not mname:
+                                continue
+                            local_sym = global_symbols.lookup_current(mname)
+                            if local_sym is None:
+                                local_sym = global_symbols.lookup_global(mname)
+                            if local_sym is not None and local_sym.is_common and \
+                               local_sym.common_name and local_sym.common_name.lower() == block_key:
+                                _common_idx = mi
+                                break
+                        if _common_idx < 0:
                             continue
-                        mname = member.get("name", "").lower()
-                        mindices = member.get("indices", [])
-                        mgs = global_symbols.get(mname)
-                        m_elem_size = self._get_elem_size(mgs, flags)
-                        m_first_idx = self._parse_int_index(mindices, 0, 1)
-                        # Compute byte offset from equivalence point to this alias's first element
-                        byte_off = (1 - m_first_idx) * m_elem_size
-                        # Compute COMMON member's own base offset within the block
-                        comm_base_off = (comm_first_idx - 1) * comm_elem_size
-                        total_off = comm_base_off + byte_off
-                        if total_off < 0:
-                            total_off = 0
-                        # Compute total byte size of this alias
-                        alias_byte_size = self._alias_byte_extent(mgs, flags)
-                        if alias_byte_size > 0:
-                            extent = total_off + alias_byte_size
-                            if extent > max_extent:
-                                max_extent = extent
+                        comm_member = group[_common_idx] if isinstance(group[_common_idx], dict) else {}
+                        comm_name = comm_member.get("name", "").lower()
+                        comm_indices = comm_member.get("indices", [])
+                        comm_gs = global_symbols.get(comm_name)
+                        comm_elem_size = self._get_elem_size(comm_gs, flags)
+                        comm_first_idx = self._parse_int_index(comm_indices, 0, 1)
+                        for mi, member in enumerate(group):
+                            if mi == _common_idx:
+                                continue
+                            if not isinstance(member, dict):
+                                continue
+                            mname = member.get("name", "").lower()
+                            mindices = member.get("indices", [])
+                            mgs = global_symbols.get(mname)
+                            m_elem_size = self._get_elem_size(mgs, flags)
+                            m_first_idx = self._parse_int_index(mindices, 0, 1)
+                            # Compute byte offset from equivalence point to this alias's first element
+                            byte_off = (1 - m_first_idx) * m_elem_size
+                            # Compute COMMON member's own base offset within the block
+                            comm_base_off = (comm_first_idx - 1) * comm_elem_size
+                            total_off = comm_base_off + byte_off
+                            if total_off < 0:
+                                total_off = 0
+                            # Compute total byte size of this alias
+                            alias_byte_size = self._alias_byte_extent(mgs, flags)
+                            if alias_byte_size > 0:
+                                extent = total_off + alias_byte_size
+                                if extent > max_extent:
+                                    max_extent = extent
+                finally:
+                    global_symbols.set_current_unit(None)
             cb_size = max_extent
 
             cb = CppCommonBlock(

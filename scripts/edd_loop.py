@@ -394,6 +394,21 @@ def _snapshot_src_files() -> dict[str, float]:
             for p in src_dir.rglob('*') if p.is_file()}
 
 
+def _is_gap_test_path(rel: str, gap_prefix: str) -> bool:
+    """True if a tests/-relative path belongs to a gap test for *gap_prefix*.
+
+    Gap tests may live in tests/e2e_single/, tests/convert_only/,
+    tests/e2e_multi/<name>/, or legacy tests/<name>.f per the
+    extract-f2c-gap format ladder.
+    """
+    p = Path(rel)
+    if p.parent.name.startswith(gap_prefix):
+        return True  # multi-file dir: .../gap_ais/CMakeLists.txt, .../gap_ais/a.f
+    if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
+        return p.stem.startswith(gap_prefix)
+    return False
+
+
 def _cleanup_invalid_tests(new_tests: set[str]) -> None:
     """Remove invalid test files/dirs created by a failed gap extraction attempt."""
     tests_dir = PROJECT_ROOT / 'tests'
@@ -1278,11 +1293,12 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     # ── Verify A: agent must NOT modify protected paths ──
                     gs = _git_status_all()
                     t = gs['by_type']
-                    gap_prefix = f'tests/gap_{next_stem}'
+                    gap_prefix = f'gap_{next_stem}'
 
                     # Check tests/ — forbid modifying/deleting existing tests
+                    # (files belonging to THIS stem's gap_* tests are exempt)
                     old_test_mods = [f for f in t['modified']['tests']['all'] + t['deleted']['tests']['all']
-                                     if not f.startswith(gap_prefix)]
+                                     if not _is_gap_test_path(f, gap_prefix)]
                     if not _verify(not old_test_mods,
                             f'Agent modified existing test files: {old_test_mods}', 'tests'):
                         _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
@@ -1335,20 +1351,27 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                             continue
                         break
 
-                    # Collect test names from changed files.
-                    # Test name always derives from the original Fortran stem
-                    # (e.g. rfopen → gap_rfopen, gap_rfopen_2, ...)
+                    # Collect test names + their real relative paths from the
+                    # changed files. The test name always derives from the
+                    # Fortran stem (rfopen → gap_rfopen, gap_rfopen_2, ...), but
+                    # the agent may place it in tests/, tests/e2e_single/,
+                    # tests/convert_only/, or tests/e2e_multi/<name>/ per the
+                    # extract-f2c-gap format ladder — keep the actual path so
+                    # git add / cleanup hit the right files.
                     gap_prefix = f'gap_{next_stem}'
                     new_test_names = set()
+                    new_test_paths = set()
                     for t in changed_tests:
                         p = Path(t)
-                        # Single-file tests: gap_rfopen.f, gap_rfopen_2.f, ...
-                        if p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
+                        # Multi-file: parent dir name is gap_<stem> (any subdir)
+                        if p.parent.name.startswith(gap_prefix):
+                            new_test_names.add(p.parent.name)
+                            new_test_paths.add(str(p.parent) + '/')
+                        # Single-file: stem is gap_<stem> (any subdir)
+                        elif p.suffix.lower() in {'.f', '.f90', '.F', '.F90', '.for', '.f77'}:
                             if p.stem.startswith(gap_prefix):
                                 new_test_names.add(p.stem)
-                        # Multi-file tests: gap_rfopen/, gap_rfopen_2/, ...
-                        elif p.parent.name.startswith(gap_prefix):
-                            new_test_names.add(p.parent.name)
+                                new_test_paths.add(t)
 
                     if not new_test_names:
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {changed_tests}")
@@ -1358,18 +1381,19 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
 
                     # ── Verify B: multi-file tests must have CMakeLists.txt + f2c_convert.txt ──
                     all_valid = True
-                    for tn in sorted(new_test_names):
-                        test_dir = Path('tests') / tn
-                        if test_dir.is_dir():
-                            cmake = test_dir / 'CMakeLists.txt'
-                            convert = test_dir / 'f2c_convert.txt'
-                            missing = []
-                            if not cmake.exists():
-                                missing.append('CMakeLists.txt')
+                    for tp in sorted(new_test_paths):
+                        if not tp.endswith('/'):
+                            continue
+                        test_dir = PROJECT_ROOT / tp.rstrip('/')
+                        cmake = test_dir / 'CMakeLists.txt'
+                        convert = test_dir / 'f2c_convert.txt'
+                        missing = []
+                        if not cmake.exists():
+                            missing.append('CMakeLists.txt')
                             if not convert.exists():
                                 missing.append('f2c_convert.txt')
                             if missing:
-                                print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {tn}/ missing: {', '.join(missing)}")
+                                print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {tp} missing: {', '.join(missing)}")
                                 all_valid = False
                                 break
 
@@ -1392,16 +1416,11 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                         # ── Verification passed: commit valid test files ──
                         print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
                         commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
-                        # For multi-file tests, git-add the whole directory so that
-                        # CMakeLists.txt, f2c_convert.txt, and all .f files go in together.
-                        # For single-file tests, add the .f directly.
-                        add_args = []
-                        for tn in sorted(new_test_names):
-                            p = Path('tests') / tn
-                            if p.is_dir():
-                                add_args.append(str(p) + '/')
-                            else:
-                                add_args.append(str(p.with_suffix('.f')))
+                        # Use the real relative paths gathered from git status:
+                        # single-file tests are added by path, multi-file tests
+                        # by directory (pulls in CMakeLists.txt, f2c_convert.txt,
+                        # and all .f files together).
+                        add_args = sorted(new_test_paths)
                         subprocess.run(['git', 'add'] + add_args, cwd=PROJECT_ROOT, check=False)
                         git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
                                    'commit', '-m', commit_msg]
@@ -1416,7 +1435,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     # ── Verification failed: discard only invalid test files ──
                     gap_prefix = f'gap_{next_stem}'
                     gap_test_files = {t for t in changed_tests
-                                      if gap_prefix in t
+                                      if _is_gap_test_path(t, gap_prefix)
                                       and any(tn in t for tn in invalid_test_names)}
                     _cleanup_invalid_tests(gap_test_files)
                     if verify_attempt < MAX_VERIFY_RETRIES - 1:
@@ -1430,7 +1449,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                     gs_clean = _git_status_all()
                     gap_prefix = f'gap_{next_stem}'
                     gap_files = {f for f in gs_clean['all']
-                                 if f.startswith(f'tests/{gap_prefix}')}
+                                 if _is_gap_test_path(f, gap_prefix)}
                     _cleanup_invalid_tests(gap_files)
                     stem_status[next_key] = STATE_WIP
                     (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)

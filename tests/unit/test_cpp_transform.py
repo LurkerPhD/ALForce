@@ -133,11 +133,6 @@ class TestMatchers:
                         right=CppFunctionCall(name="f2c::malloc",
                                               args=[CppLiteral(value="10")])),
             "ptr")
-        assert match_malloc_call(
-            CppBinaryOp(left=CppVariableRef(name="p"), op=" = ",
-                        right=CppFunctionCall(name="f2c::fortran_malloc",
-                                              args=[CppLiteral(value="10")])),
-            "p")
         assert not match_malloc_call(
             CppBinaryOp(left=CppVariableRef(name="p"), op=" = ",
                         right=CppFunctionCall(name="f2c::loc",

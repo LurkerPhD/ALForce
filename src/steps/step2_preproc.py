@@ -148,24 +148,48 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
 
     *tail_padding*: number of trailing characters in *text* that are
     column-72 filler (spaces).  These are excluded from the Hollerith
-    content when checking completeness, because ifort / gfortran do not
-    treat column-filler spaces as part of a Hollerith constant.
+    content when checking completeness, so a constant whose remaining
+    characters all fall in the filler still counts as unterminated and
+    the continuation line provides the missing characters.
+
+    Character literals are skipped (quotes inside them are not Hollerith
+    markers), mirroring _is_inside_string which skips Hollerith content.
     """
     import re
     effective_len = len(text) - tail_padding
     i = 0
+    in_string = False
+    sq = ''
     while i < effective_len:
-        m = re.search(r'(\d+)[Hh]', text[i:effective_len])
-        if not m:
-            return False
-        h_pos = i + m.end() - 1
-        count = int(m.group(1))
-        content_start = h_pos + 1
-        content_end = content_start + count
-        if effective_len < content_end:
-            # Unterminated — we are still inside this Hollerith constant
-            return True
-        i = content_end
+        ch = text[i]
+        if in_string:
+            if ch == sq:
+                # Check for escaped quote ('') inside the literal
+                if i + 1 < effective_len and text[i + 1] == sq:
+                    i += 2
+                    continue
+                in_string = False
+            i += 1
+            continue
+        if ch in "'\"":
+            in_string = True
+            sq = ch
+            i += 1
+            continue
+        if ch.isdigit():
+            m = re.search(r'(\d+)[Hh]', text[i:effective_len])
+            if not m:
+                return False
+            h_pos = i + m.end() - 1
+            count = int(m.group(1))
+            content_start = h_pos + 1
+            content_end = content_start + count
+            if effective_len < content_end:
+                # Unterminated — we are still inside this Hollerith constant
+                return True
+            i = content_end
+            continue
+        i += 1
     return False
 
 
@@ -245,12 +269,21 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
     return ''.join(out)
 
 
-def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
+def _join_fixed_format(lines: List[str], fc: str = "gfortran",
+                       fpp: bool = True) -> List[str]:
     """Join fixed-format Fortran continuation lines.
 
     *fc*: Fortran compiler name.  gfortran preserves column-72 trailing spaces
     inside continued string literals (standard F77 behaviour); ifort strips
-    them.
+    them only when compiled without ``-fpp`` preprocessing (see *fpp*).
+
+    *fpp*: whether the source is compiled with the ifort ``-fpp``
+    preprocessor.  This only matters for ifort: with ``-fpp`` (the default)
+    the preprocessor rewrites the column-72 filler of a continued character
+    context as a ``$`` continuation marker that participates in the
+    literal/Hollerith value, so the filler must be preserved.  Without
+    ``-fpp`` (Fortran_PREPROCESS OFF, e.g. files declared with the
+    ``NEEDS_NO_PREPROCESS`` marker), ifort ignores the filler.
 
     Returns logical lines with 6-column padding preserved so the
     fixed-format lexer can still apply column rules.
@@ -369,7 +402,15 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
         # continuation line must rejoin as "RDIUS", matching gfortran, not
         # "RDI US").
         in_string_now = _is_inside_string(line)
-        fill = prev_in_string or in_string_now
+        # A line that ends inside an open Hollerith constant (nH... with
+        # fewer than n characters following) is also a character context:
+        # fixed-form columns 7-72 of each physical line belong to the
+        # Hollerith value (F77 standard), so the column-72 filler must be
+        # preserved across the break (e.g. "18HNUMBER" ending at column 71
+        # + the col-72 space + continued "OF STATIONS" = "NUMBER OF
+        # STATIONS", verified against gfortran and ifort).
+        inside_hollerith_now = _is_inside_hollerith(line)
+        fill = prev_in_string or in_string_now or inside_hollerith_now
         if fill and len(line) < _FIXED_FORM_COL_WIDTH:
             line = line + ' ' * (_FIXED_FORM_COL_WIDTH - len(line))
         cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len) if fill else 0
@@ -392,8 +433,26 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
                     result[-1] = result[-1][:-prev_overflow]
                 # Column-72 filler handling:
                 # - gfortran: preserve filler (standard F77 column padding)
-                # - ifort: strip filler (does not pad short lines)
-                if fc != "gfortran":
+                # - ifort, continued STRING literal: strip filler — ifort
+                #   does not preserve the column-72 filler of a continued
+                #   character literal even with -fpp preprocessing
+                #   (verified against ifort reference output, e.g.
+                #   gap_fmt_cont_char "LOSS" + continued "DIFFUSION" =
+                #   "LOSSDIFFUSION", no filler spaces).
+                # - ifort, continued Hollerith with -fpp (default):
+                #   preserve filler — the preprocessor turns it into a '$'
+                #   continuation marker that participates in the Hollerith
+                #   value (verified against ifort reference output, e.g.
+                #   "18HNUMBER" ending at col 71 + col-72 filler +
+                #   "OF STATIONS" = "NUMBER OF STATIONS").
+                # - ifort, continued Hollerith without -fpp
+                #   (Fortran_PREPROCESS OFF, declared via the
+                #   NEEDS_NO_PREPROCESS marker): strip filler — ifort
+                #   ignores the column-72 filler of a continued character
+                #   context (verified against ifort reference output, e.g.
+                #   "17hLMnO" + continued "PqRstUvWxyZ@#" =
+                #   "LMnOPqRstUvWxyZ@#" with no filler spaces).
+                if fc != "gfortran" and (not fpp or inside_string):
                     if prev_pad > 0:
                         result[-1] = result[-1][:-prev_pad]
                     if cur_pad > 0:
@@ -496,13 +555,29 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     
     *fc*: Fortran compiler name.  Controls column-72 padding in fixed-format
     string continuation: gfortran preserves trailing spaces (standard F77),
-    ifort does not.
+    ifort strips them only when compiled without ``-fpp`` preprocessing.
     """
     if include_dirs is None:
         include_dirs = []
 
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()
+
+    # ifort's -fpp preprocessing changes the semantics of a continued
+    # character context: it rewrites the column-72 filler as a '$'
+    # continuation marker that participates in the literal/Hollerith value.
+    # Files compiled WITHOUT preprocessing (Fortran_PREPROCESS OFF, declared
+    # in the source via the NEEDS_NO_PREPROCESS marker) follow ifort's
+    # native behaviour instead: the filler is ignored.  Detect the marker so
+    # the fixed-form join mirrors the real build configuration.  The marker
+    # is only recognized in comment lines (column-1 C/c/*/!), matching the
+    # CMake-side Fortran_PREPROCESS OFF detection.  gfortran always
+    # preserves the filler (standard F77), so fpp only matters for ifort.
+    fpp = True
+    for line in raw_text.split("\n"):
+        if line[:1] in 'Cc*!' and 'NEEDS_NO_PREPROCESS' in line:
+            fpp = False
+            break
 
     # 1. Normalize line endings
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -511,7 +586,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     # 2. For fixed-format files, join continuation lines into logical lines
     #    (so string literals spanning multiple continuation lines are complete)
     if _is_fixed_format(filepath):
-        joined = _join_fixed_format(lines, fc=fc)
+        joined = _join_fixed_format(lines, fc=fc, fpp=fpp)
         text = "".join(joined)
 
     # 3. Resolve INCLUDE directives (inline included files)

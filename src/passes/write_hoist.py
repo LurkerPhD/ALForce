@@ -18,7 +18,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppFunction, CppVarDecl, CppWriteStmt,
     CppStatement, CppCompound, CppWhile, CppFor, CppIf,
-    CppSwitch, CppForallStmt)
+    CppSwitch, CppForallStmt, CppGoto, CppLabel)
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.expressions import (
     CppF2CAbiCall, CppFunctionCall, CppVariableRef, CppExpression)
@@ -80,13 +80,59 @@ class WriteFuncHoistPass(Pass):
         stmt.items[0] = CppVariableRef(name=tmp_name)
         return [temp_decl, stmt]
 
+    def _has_goto_or_label(self, stmts: List[CppStatement]) -> bool:
+        """True if the statement list (recursively) contains any goto/label.
+
+        A hoisted temp declaration inserted into a body containing GOTO/LABEL
+        structures could be crossed by a jump (e.g. ``IF (...) GO TO <label>``
+        whose target lies after the declaration), which g++ rejects with
+        'jump crosses initialization'.  Wrapping the hoisted declaration +
+        write in a compound block keeps the temporary's scope local so any
+        GOTO can jump across it legally, without changing execution order.
+        """
+        for s in stmts:
+            if isinstance(s, (CppGoto, CppLabel)):
+                return True
+            if isinstance(s, CppCompound):
+                if self._has_goto_or_label(s.stmts):
+                    return True
+            elif isinstance(s, CppWhile):
+                if s.body and self._has_goto_or_label(s.body):
+                    return True
+            elif isinstance(s, CppFor):
+                if s.body and self._has_goto_or_label(s.body):
+                    return True
+            elif isinstance(s, CppIf):
+                if s.then_body and self._has_goto_or_label(s.then_body):
+                    return True
+                if s.else_body and self._has_goto_or_label(s.else_body):
+                    return True
+            elif isinstance(s, CppSwitch):
+                for case in s.cases:
+                    if self._has_goto_or_label(case.body):
+                        return True
+            elif isinstance(s, CppForallStmt):
+                if s.body and self._has_goto_or_label(s.body):
+                    return True
+        return False
+
     def _process_body(self, body: List[CppStatement]) -> List[CppStatement]:
         """Recursively process statements, hoisting as needed."""
+        # When this body contains GOTO/LABEL structures, a hoisted declaration
+        # could be crossed by a jump targeting a later label (g++: 'jump
+        # crosses initialization').  Guard the hoisted decl + write with a
+        # compound block so the temporary's scope stays local and any GOTO can
+        # legally jump across it without changing semantics.
+        guard_hoists = self._has_goto_or_label(body)
         result: List[CppStatement] = []
         for s in body:
             self._walk_children(s)
             if isinstance(s, CppWriteStmt) and self._should_hoist(s):
-                result.extend(self._hoist_write(s))
+                hoisted = self._hoist_write(s)
+                if guard_hoists:
+                    result.append(CppCompound(stmts=hoisted))
+                else:
+                    result.extend(hoisted)
             else:
                 result.append(s)
         return result

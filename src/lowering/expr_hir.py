@@ -764,6 +764,11 @@ def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> 
         args=[CppLiteral(value="1"),
               CppLiteral(value=str(array_size)),
               lambda_body],
+        # f2c::ido is a runtime implied-DO construct (like f2c::pow): mark
+        # intrinsic so post-lowering passes (e.g. WRITE func hoist) do not
+        # treat it as a user function call and hoist it into a temp variable
+        # whose declaration could be crossed by a preceding GOTO.
+        is_intrinsic=True,
     )
 
 
@@ -1094,7 +1099,11 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
         if step and step.render() != "1":
             ido_args.append(step)
         ido_args.append(CppVariableRef(name=expr.var.lower()))
-        return CppFunctionCall(name=_rn("ido_ref"), args=ido_args)
+        # f2c::ido_ref is a runtime implied-DO construct (like f2c::pow): mark
+        # intrinsic so post-lowering passes (e.g. WRITE func hoist) do not
+        # treat it as a user function call and hoist it into a temp variable
+        # whose declaration could be crossed by a preceding GOTO.
+        return CppFunctionCall(name=_rn("ido_ref"), args=ido_args, is_intrinsic=True)
 
     # Build lambda body: single expr → return it; multiple → std::make_tuple
     if len(body_exprs) == 1:
@@ -1121,7 +1130,11 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
             ido_args.append(step)
     ido_args.append(lam)
 
-    return CppFunctionCall(name=_rn("ido"), args=ido_args)
+    # f2c::ido is a runtime implied-DO construct (like f2c::pow): mark
+    # intrinsic so post-lowering passes (e.g. WRITE func hoist) do not
+    # treat it as a user function call and hoist it into a temp variable
+    # whose declaration could be crossed by a preceding GOTO.
+    return CppFunctionCall(name=_rn("ido"), args=ido_args, is_intrinsic=True)
 
 
 def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
@@ -1154,6 +1167,11 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
                     CppLiteral(value=hi, lit_type="INTEGER"),
                     lam,
                 ],
+                # f2c::ido is a runtime implied-DO construct (like f2c::pow):
+                # mark intrinsic so post-lowering passes (e.g. WRITE func
+                # hoist) do not hoist it into a temp variable whose
+                # declaration could be crossed by a preceding GOTO.
+                is_intrinsic=True,
             )
     return CppMemberAccess(target=target, member=expr.member)
 

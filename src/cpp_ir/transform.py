@@ -29,6 +29,7 @@ from src.cpp_ir.expressions import (
     CppUnaryOp, CppStaticCast, CppDeref, CppAddrOf,
     CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
 )
+from src.intrinsics import runtime_name as _runtime_name
 
 
 def constant_fold_string_concat(
@@ -117,8 +118,10 @@ def dedup_stmt_by_text(
 
 _ASSIGN_OP = " = "
 
-_LOC_RUNTIME_NAMES = ("f2c::loc",)
-_MALLOC_RUNTIME_NAMES = ("f2c::fortran_malloc", "f2c::fortran_alloc", "f2c::malloc")
+# Runtime names come from the single authoritative intrinsic table
+# (src/intrinsics.py) — never hardcode "f2c::..." strings here (铁律 2).
+_LOC_RUNTIME_NAMES = (_runtime_name("LOC"),)
+_MALLOC_RUNTIME_NAMES = (_runtime_name("MALLOC"),)
 
 
 def match_loc_assignment(expr: CppExpression):

@@ -114,12 +114,29 @@ class SaveParamPass(Pass):
         if ctx.fno_automatic:
             if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
                 param_names = {p.name.lower() for p in hu.params if p.name}
+                # ENTRY dummy arguments are not local variables — they are
+                # caller-supplied (like the unit's own params) and must not
+                # be SAVE'd.  They are registered in the host unit's scope
+                # (symbol_collector), so this scope walk would otherwise mark
+                # them; the hoist side (LowerToCppIRPass entry_param_names)
+                # skips them, but the flag itself must stay accurate.
+                entry_param_names = {
+                    ep.name.lower()
+                    for e in hu.entries for ep in e.params if ep.name
+                }
                 unit_name = hu.name.lower() if hu.name else ""
                 result_name = hu.result_name.lower() if hu.result_name else ""
-                for vname, sym in list(ctx.global_symbols.items()):
+                # Mark ONLY this unit's own locals — the merged flat view
+                # (``items()``) resolves a same-named variable to the LAST
+                # scope that declared it, so every other unit's local with
+                # that name would stay unmarked.  Hoisting (LowerToCppIRPass)
+                # reads is_save per unit through ``gs.get()`` (unit scope
+                # first), so the SAVE flag must live on THIS unit's symbol.
+                for vname in ctx.global_symbols.current_scope_keys():
+                    sym = ctx.global_symbols.lookup_current(vname)
                     if sym is None:
                         continue
-                    if vname in param_names:
+                    if vname in param_names or vname in entry_param_names:
                         continue
                     if vname == unit_name or vname == result_name:
                         continue
@@ -128,4 +145,9 @@ class SaveParamPass(Pass):
                     sym.is_save = True
 
         for child in getattr(hu, 'contains', []):
-            self._scan_hir(child, ctx)
+            if getattr(child, 'name', None):
+                ctx.global_symbols.set_current_unit(child.name.lower())
+                self._scan_hir(child, ctx)
+                ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
+            else:
+                self._scan_hir(child, ctx)

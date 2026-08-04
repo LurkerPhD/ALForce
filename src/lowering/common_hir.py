@@ -15,6 +15,20 @@ from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 
 
+def _block_lead_comment(first_decl: bool, cb) -> str:
+    """Comment line for the first member decl of a COMMON block group.
+
+    ``// COMMON /<name>/ (<size> bytes)`` is emitted before the block's member
+    declarations (readability: the comment describes the block whose members
+    follow).  Only the first member decl carries it.
+    """
+    if not first_decl:
+        return ""
+    size = getattr(cb, 'size', 0) or 8
+    name = getattr(cb, 'name', '')
+    return f"COMMON /{name}/ ({size} bytes)"
+
+
 def collect_unit_common_order(hu_body) -> Dict[str, List[str]]:
     """Ordered per-unit COMMON view from the unit's HIR statements.
 
@@ -138,6 +152,7 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 member_order = [mname for mname in member_order
                                 if mname in declared_names]
         cb_bindings = []
+        first_decl = True
         for mname in member_order:
             if not mname:
                 continue
@@ -192,9 +207,11 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                     else:
                         elem = per_unit_type
                 var_decls.append(CppVarDecl(
-                    name=safe_mname, type=CppArrayType(
+                    name=safe_mname,
+                    type=CppArrayType(
                         element_type=elem, extents=list(extents),
-                        lower_bounds=list(getattr(m, 'lower_bounds', [])))))
+                        lower_bounds=list(getattr(m, 'lower_bounds', []))),
+                    lead_comment=_block_lead_comment(first_decl, cb)))
             else:
                 from src.cpp_ir.cpp_types import CppStringType as _CppStringType
                 from src.type_mapping import fstring_type_name, common_ref_type_name
@@ -209,7 +226,8 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                 var_decls.append(CppVarDecl(
                     name=safe_mname, type=CppNamedType(name=common_ref_type_name(mt_name)),
-                    init="{}"))
+                    init="{}", lead_comment=_block_lead_comment(first_decl, cb)))
+            first_decl = False
             cb_bindings.append(safe_mname)
             safe_names.add(safe_mname)
         if cb_bindings:

@@ -26,7 +26,7 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppForallIndex,
 )
-from src.cpp_ir.expressions import CppExpression, CppF2CCommonBind
+from src.cpp_ir.expressions import CppExpression
 from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
 
@@ -60,6 +60,8 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     Legacy ``init`` strings are auto-converted to ``CppLiteral`` by
     ``CppVarDecl.__post_init__`` (architecture audit M-1b).
     """
+    if stmt.lead_comment:
+        lines.append("    " * indent + f"// {stmt.lead_comment}")
     prefix = ""
     if stmt.is_constexpr:
         prefix += "constexpr "
@@ -615,9 +617,6 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
     elif isinstance(stmt, CppVarDecl):
         _emit_var_decl(stmt, lines, indent)
     elif isinstance(stmt, CppExprStmt):
-        if isinstance(stmt.expr_obj, CppF2CCommonBind):
-            # Annotate each COMMON binding with its Fortran declaration.
-            lines.append("    " * indent + stmt.expr_obj.comment())
         lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
     elif isinstance(stmt, CppReturn):
         if stmt.value_expr is not None:

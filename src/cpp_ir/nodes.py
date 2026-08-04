@@ -142,6 +142,7 @@ class CppVarDecl(CppStatement):
     is_constexpr: bool = False
     is_extern: bool = False
     comment: str = ""                    # Fortran variable name for annotation
+    lead_comment: str = ""               # standalone comment line emitted before the decl
 
     def __post_init__(self):
         # Auto-convert legacy string init to CppLiteral init_expr

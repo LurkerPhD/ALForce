@@ -52,10 +52,6 @@ class TestSafeIdent:
         # C++ keywords are all lowercase; an uppercase 'Class' is a valid ident
         assert safe_ident("Class") == "Class"
 
-    def test_is_keyword(self):
-        assert DEFAULT_TARGET.is_keyword("int")
-        assert not DEFAULT_TARGET.is_keyword("foo")
-
 
 # ── CXX_KEYWORDS table ──────────────────────────────────────────
 

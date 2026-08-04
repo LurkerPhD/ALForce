@@ -38,8 +38,7 @@ class ForwardDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
                           "interface_map", "stmt_func_names", "struct_defs",
-                          "unit_implicit_rules", "module_rename_map",
-                          "func_def_file"}
+                          "module_rename_map", "func_def_file"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -117,12 +116,6 @@ class ForwardDeclPass(Pass):
         # ── file_id is available directly on each HirUnit ──
         file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
 
-        # ── Pre-compute per-file IMPLICIT rules ──
-        unit_rules = ctx.unit_implicit_rules or {}
-        rules_by_file_id: Dict[str, Dict[str, str]] = {}
-        for (_fid, _uname), rules in unit_rules.items():
-            rules_by_file_id.setdefault(_fid, {}).update(rules)
-
         # ── Indexed lookups (replace O(h_units)/O(impl_types) linear scans) ──
         from src.cpp_ir.cpp_types import CppStringType
         unit_by_name: Dict[str, object] = {}
@@ -170,18 +163,14 @@ class ForwardDeclPass(Pass):
                           if getattr(sym, 'is_external', False)]
 
         # ── Memoized ret-type resolver ──
-        # `file_rules` only affects the final IMPLICIT fallback via the name's
-        # first letter, so the memo key is (name, first-letter rule).
         ret_memo: Dict[tuple, str] = {}
 
-        def _resolve_ret(name, sym, file_rules):
-            first_rule = file_rules.get(name[0].lower()) if name and file_rules else None
-            key = (name, first_rule)
-            if key not in ret_memo:
-                ret_memo[key] = self._resolve_ret_type(
+        def _resolve_ret(name, sym):
+            if name not in ret_memo:
+                ret_memo[name] = self._resolve_ret_type(
                     name, sym, impl_type_by_name, unit_by_name, entry_by_name,
-                    file_rules, alt_return_targets, array_result_funcs)
-            return ret_memo[key]
+                    alt_return_targets, array_result_funcs)
+            return ret_memo[name]
 
         # ── Build decls per source file ──
         result: Dict[str, List[str]] = {}
@@ -190,7 +179,6 @@ class ForwardDeclPass(Pass):
         for source_path in sources:
             curr_norm = os.path.normpath(source_path)
             file_id = file_id_map.get(source_path, "")
-            file_rules: Dict[str, str] = rules_by_file_id.get(file_id, {})
             decls: List[str] = []
             seen: Set[str] = set()
             local_targets = file_call_targets.get(source_path, set())
@@ -208,7 +196,7 @@ class ForwardDeclPass(Pass):
                     continue
                 if name in h_unit_names:
                     continue
-                ret = _resolve_ret(name, gs[name], file_rules)
+                ret = _resolve_ret(name, gs[name])
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:
@@ -230,7 +218,7 @@ class ForwardDeclPass(Pass):
                     continue
                 if any(cname in s for s in seen):
                     continue
-                ret = _resolve_ret(cname, gs.get(cname), file_rules)
+                ret = _resolve_ret(cname, gs.get(cname))
                 n_args = param_count_by_name.get(cname, call_arg_counts.get(cname, 1))
                 sig = emit_abi_fwd_decl(ret, cname, n_args)
                 decls.append(sig)
@@ -244,7 +232,6 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _resolve_ret_type(name: str, sym, impl_type_by_name: dict,
                           unit_by_name: dict, entry_by_name: set,
-                          file_rules: dict = None,
                           alt_return_targets: Set[str] = None,
                           array_result_funcs: Set[str] = None) -> str:
         """Determine the C++ return type for a function name.
@@ -286,20 +273,9 @@ class ForwardDeclPass(Pass):
         if ct is not None and hasattr(ct, 'name') and ct.name:
             return ct.name
 
-        # 5) From calling unit's IMPLICIT rules (stored by ImplicitResolverPass)
-        if file_rules and name:
-            first = name[0].lower()
-            fort_type = file_rules.get(first)
-            if fort_type == "INTEGER":
-                return "f2c_integer"
-            if fort_type == "REAL":
-                return "f2c_real"
-            if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-                return "f2c_double"
-            if fort_type == "LOGICAL":
-                return "f2c_logical"
-
-        # 6) Implicit typing: I-N → integer, others → real
+        # 5) Default IMPLICIT typing: I-N → integer, others → real.
+        #    (Per-unit IMPLICIT rules were already applied onto gs symbols by
+        #    ImplicitResolverPass; this fallback only covers names absent there.)
         return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
 
     @staticmethod

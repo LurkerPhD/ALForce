@@ -14,7 +14,7 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.validation import (
     validate_translation_unit, _validate_labels, _validate_types,
-    _validate_stmt_types, _validate_function_names, ValidationError,
+    _validate_stmt_types, _validate_function_names,
 )
 
 
@@ -141,12 +141,3 @@ class TestValidateTranslationUnit:
         assert "V005" in codes
 
 
-# ── ValidationError legacy class ─────────────────────────────────
-
-class TestValidationError:
-    def test_is_exception(self):
-        assert issubclass(ValidationError, Exception)
-
-    def test_can_be_raised(self):
-        with pytest.raises(ValidationError):
-            raise ValidationError("boom")

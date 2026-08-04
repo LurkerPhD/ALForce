@@ -75,7 +75,6 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
 
     # ── Label handling ──
     if stmt.label:
-        from src.hir.nodes import HirContinue as _HC
         if isinstance(stmt, HirFormat):
             return None
         lbl_stmt = CppLabel(label=stmt.label)
@@ -278,15 +277,14 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
             if sym and hasattr(sym, 'cpp_type') and sym.cpp_type and not getattr(sym, 'is_array', False):
                 param_types[pname] = sym.cpp_type
             else:
-                from src.ast_nodes import FortranType
-                from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-                first = pname[0] if pname else 'i'
-                fort_type = ctx.implicit_rules.get(first, "REAL")
-                param_types[pname] = fortran_to_cpp_type(
-                    FortranType.from_decl(fort_type, kind=0, length=0),
-                    TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
-                                     compiler=ctx.fortran_compiler),
-                )
+                # Statement-function dummies carry no scoped symbol; consult
+                # ImplicitResolverPass's per-unit implicit map instead of
+                # re-applying the I-N rule here (typing is an analysis-phase
+                # responsibility, not a lowering one).
+                implicit = (ctx.implicit_types or {}).get((ctx.file_id, ctx.unit_name), {})
+                ptype = implicit.get(pname)
+                if ptype is not None:
+                    param_types[pname] = ptype
 
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
@@ -1528,7 +1526,6 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType, is_void_cpp_type
 
     stmts = []
-    param_names = ctx.unit_params
     all_names = ctx.all_unit_names
     hu_name = ctx.unit_name
     # PARAMETER globals are emitted as file-scope constexpr — skip local decls
@@ -1544,7 +1541,11 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         if ctx.result_name and vname == ctx.result_name:
             continue
         # Skip parameters (declared in function signature)
-        if vname in param_names:
+        # Only the CURRENT unit's own signature params are skipped — ENTRY-only
+        # dummies (dummy args of an ENTRY, not of this function) must be
+        # declared as locals here: the parent body may reference them (e.g.
+        # goto-shared dead code), and they are not params of this function.
+        if vname in ctx.unit_param_names:
             continue
         # Skip already-declared (but allow DIMENSION-only to upgrade scalar to array)
         if vname in declared:
@@ -1608,10 +1609,10 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
                 if (gs_sym and not is_void_cpp_type(gs_sym.cpp_type)
                         and isinstance(gs_sym.cpp_type, _CppArrType)):
                     cpp_type = gs_sym.cpp_type
-                    # When local declaration has explicit numeric dimensions
-                    # but global_symbols type was built from a different unit's
-                    # (e.g. subroutine assumed-size vs program explicit), prefer
-                    # recomputing extents from the local declaration.
+                    # The scoped-table type reflects this unit's own
+                    # declaration; when the local declaration carries explicit
+                    # numeric dims, recompute extents from it (e.g. assumed-size
+                    # array param vs explicit program declaration).
                     if _all_numeric_dims(sym.dimensions):
                         _gs_fallback = True
             # F90 POINTER overrides from global_symbols (DeclResolutionPass

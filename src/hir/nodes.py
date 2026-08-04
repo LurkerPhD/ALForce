@@ -67,10 +67,6 @@ class HirUnit:
     def is_function(self) -> bool:
         return self.kind == HirUnitKind.FUNCTION
 
-    @property
-    def is_subroutine(self) -> bool:
-        return self.kind == HirUnitKind.SUBROUTINE
-
 
 # ═══════════════════════════════════════════════════════════════════
 # Symbols
@@ -109,6 +105,8 @@ class HirSymbol:
     # ── Array ──
     is_array: bool = False
     dimensions: List[HirDim] = field(default_factory=list)
+    # ── Role ──
+    is_dummy: bool = False               # dummy parameter of a program unit
     # ── Elemental ──
     is_elemental: bool = False           # ELEMENTAL function
     # ── Initial value ──

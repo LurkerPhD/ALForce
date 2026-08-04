@@ -1,289 +1,250 @@
 """
-Unified symbol table for the deepf2c transformer.
+Program-unit scoped symbol table for deepf2c.
 
-Single source of truth for variable types, function signatures,
-COMMON block membership, SAVE status, and implicit typing.
+Fortran variables are program-unit scoped: a variable declared inside one
+subroutine/function/program is invisible to (and must not affect) another
+unit that happens to use the same name.  This table models that: scope 0 is
+global (cross-unit entities — subroutine/function/ENTRY names, COMMON
+members, EXTERNAL, intrinsics), and every program unit gets its own scope.
+``lookup()`` is innermost-first: current unit's scope, then the global scope.
 
-Initialized from intrinsic tables and augmented per-file during
-lowering.
+Storage object is ``HirSymbol`` — the same object type the lowering layer
+consumes — so read sites need no type conversion.  The dict protocol is
+implemented for drop-in compatibility with the previous flat
+``ctx.global_symbols`` dict (``get`` / ``[]`` / ``in`` / ``items()`` ...).
 """
 
 from __future__ import annotations
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, Iterator, List, Optional, Tuple
 
-from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
-)
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-from src.ast_nodes import FortranType
+from src.hir.nodes import HirSymbol
 
 
-@dataclass
-class VarSymbol:
-    """A variable or function symbol."""
-    name: str                     # lowercased
-    cpp_type: Optional[CppType] = None
-    cpp_name: str = ""            # C++ function name (for intrinsics)
-    fortran_type: str = ""        # original Fortran type string
-    is_array: bool = False
-    dimensions: list = field(default_factory=list)
-    is_common: bool = False       # member of COMMON block
-    common_name: str = ""
-    is_save: bool = False
-    is_pointer: bool = False
-    is_parameter: bool = False
-    is_external: bool = False
-    is_intrinsic: bool = False
-    sym_type: str = "VARIABLE"    # VARIABLE, SUBROUTINE, INTRINSIC, FUNCTION
-    return_type: str = ""         # for FUNCTIONS
-    file_id: str = ""
-    char_len: int = 0
+class ScopedSymbolTable:
+    """Program-unit scoped symbol table over ``HirSymbol`` objects.
 
-
-class SymbolTable:
-    """Unified symbol table for Fortran → C++ translation.
-
-    Supports scope-based isolation: each program unit (subroutine/function/
-    program) gets its own scope.  ``lookup()`` searches innermost first.
-
-    Two-phase usage::
-
-        # Phase 1 — scan all units
-        for unit in units:
-            symtab.enter_scope(unit)
-            symtab.declare_params(unit)
-            ...
-            symtab.exit_scope()
-
-        # Phase 2 — transform using symtab (read-only)
-        for unit in units:
-            symtab.enter_scope(unit)
-            # emit statements
-            symtab.exit_scope()
+    * Scope 0 is the global scope: subroutine/function/ENTRY names, COMMON
+      members, EXTERNAL-declared names and intrinsics.
+    * Every program unit gets its own scope (``enter_scope(unit_name)``).
+    * ``lookup()`` / ``get()`` resolve innermost-first: the current unit's
+      scope, then the global scope.  ``get()`` falls back to the merged
+      (flat) view for read sites that do not set a current unit, preserving
+      pre-existing behaviour.
     """
 
-    def __init__(self, type_flags: TypeMappingFlags = None):
-        self._scopes: List[Dict[str, VarSymbol]] = [{}]  # stack; index 0 = global
-        self._type_flags = type_flags or TypeMappingFlags()
+    def __init__(self):
+        self._scopes: List[Dict[str, HirSymbol]] = [{}]  # index 0 = global
+        self._scope_units: List[str] = [""]
+        self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
+        self._current_unit: Optional[str] = None
+        self._function_names: set = set()
+        self._intrinsics: Dict[str, HirSymbol] = {}
         self._load_intrinsics()
 
-    # ── Loading ───────────────────────────────────────────────────
+    # ── Intrinsics ────────────────────────────────────────────────
 
-    def _load_intrinsics(self):
-        """Pre-populate all Fortran intrinsics."""
+    def _load_intrinsics(self) -> None:
+        """Pre-load Fortran intrinsic names for ``is_intrinsic()``.
+
+        Kept out of the scope dicts on purpose: the intrinsic runtime names
+        (e.g. ``f2c::abs``) must not leak into ``get()`` results, which the
+        lowering layer reads for variables/functions.  ``is_intrinsic()``
+        consults this table instead.
+        """
         from src.ast_nodes import INTRINSIC_NAMES
         from src.intrinsics import runtime_name as _rn
         for name in INTRINSIC_NAMES:
             low = name.lower()
-            c_name = _rn(name)
-            ret = "INTEGER"
-            if "real" in c_name or "float" in c_name or c_name in (
-                "std::sin", "std::cos", "std::tan", "std::sqrt",
-                "std::log", "std::log10", "std::exp",
-                "std::fabs", "std::acos", "std::asin", "std::atan", "std::atan2"):
-                ret = "REAL"
-            if "double" in c_name or "_double" in c_name:
-                ret = "DOUBLE PRECISION"
-            self._scopes[0][low] = VarSymbol(
-                name=low, sym_type="INTRINSIC",
-                cpp_name=c_name,
-                return_type=ret,
-                cpp_type=fortran_to_cpp_type(
-                    FortranType.from_decl(ret, kind=0, length=0),
-                    flags=self._type_flags,
-                ) if ret else None,
-            )
+            self._intrinsics[low] = HirSymbol(name=low, cpp_name=_rn(name))
 
-    def _fort_str_to_cpp(self, fort_type: str) -> Optional[CppType]:
-        """Map a Fortran type string to CppType."""
-        ft = FortranType.from_decl(fort_type, kind=0, length=0)
-        return fortran_to_cpp_type(ft, flags=self._type_flags)
+    # ── Scope management ──────────────────────────────────────────
 
-    # ── Declaration ───────────────────────────────────────────────
-
-    def declare(self, name: str, cpp_type: Optional[CppType] = None,
-                fortran_type: str = "", is_array: bool = False,
-                dimensions: list = None, is_save: bool = False,
-                is_parameter: bool = False, char_len: int = 0,
-                is_common: bool = False, common_name: str = "",
-                is_pointer: bool = False, cpp_name: str = ""):
-        """Declare a variable in the current scope.
-        For parameters with no explicit type, applies implicit typing."""
-        low = name.lower()
-        existing = self.lookup(low)
-        if existing and existing.sym_type != "VARIABLE":
-            return
-        # Preserve parameter flag if already set — prevents body-level
-        # declarations from overwriting subroutine/function parameter status.
-        if existing and existing.is_parameter:
-            is_parameter = True
-        if cpp_type is None and is_parameter:
-            first = low[0] if low else 'i'
-            is_int = first in 'ijklmn'
-            type_name = "f2c_integer" if is_int else "f2c_real"
-            cpp_type = CppFundamentalType(name=type_name, size=4)
-        self._current[low] = VarSymbol(
-            name=low,
-            cpp_type=cpp_type,
-            cpp_name=cpp_name,
-            fortran_type=fortran_type,
-            is_array=is_array,
-            dimensions=dimensions or [],
-            is_save=is_save,
-            is_parameter=is_parameter,
-            is_pointer=is_pointer,
-            char_len=char_len,
-            is_common=is_common,
-            common_name=common_name,
-            sym_type="VARIABLE",
-        )
-
-    def declare_function(self, name: str, sym_type: str = "SUBROUTINE",
-                          return_type: str = "", file_id: str = ""):
-        """Declare a subroutine/function in global scope."""
-        low = name.lower()
-        self._scopes[0][low] = VarSymbol(
-            name=low, sym_type=sym_type,
-            return_type=return_type,
-            file_id=file_id,
-            cpp_type=self._fort_str_to_cpp(return_type) if return_type else None,
-        )
-
-    def declare_implicit(self, name: str) -> VarSymbol:
-        """Declare a variable using Fortran implicit typing rules.
-        I-N → INTEGER, A-H and O-Z → REAL.
-        Updates existing entries if they lack a C++ type."""
-        low = name.lower()
-        # Check only the current scope first
-        existing = self.lookup_current(low)
-        if existing is not None:
-            if existing.cpp_type is not None:
-                return existing
-            # Has cpp_type=None — fall through to apply implicit typing
-
-        # Check parent scopes
-        existing_any = self.lookup(low)
-        if existing_any is not None and existing_any.cpp_type is not None and not existing_any.is_parameter:
-            # Non-parameter in outer scope — can use that definition
-            return existing_any
-
-        first = low[0] if low else 'i'
-        is_int = first in 'ijklmn'
-        cpp_name = "f2c_integer" if is_int else "f2c_real"
-        cpp_type = CppFundamentalType(name=cpp_name, size=4)
-        ft = "INTEGER" if is_int else "REAL"
-
-        # If the existing entry is in current scope, update it in-place
-        existing_curr = self.lookup_current(low)
-        if existing_curr is not None:
-            existing_curr.cpp_type = cpp_type
-            existing_curr.fortran_type = ft
-            return existing_curr
-
-        self._current[low] = VarSymbol(
-            name=low, cpp_type=cpp_type, fortran_type=ft,
-        )
-        return self._current[low]
-
-    def ensure_implicit_decls(self, names: Set[str]):
-        """Apply implicit typing to all variable names that lack a C++ type.
-        Skips intrinsics, functions, and subroutines."""
-        for name in names:
-            low = name.lower()
-            existing = self._symbols.get(low)
-            if existing:
-                if existing.sym_type != "VARIABLE":
-                    continue  # intrinsic, function, subroutine
-                if existing.cpp_type is not None:
-                    continue  # already typed
-            self.declare_implicit(name)
-
-    # ── Scopes ────────────────────────────────────────────────────
-
-    def enter_scope(self, scope_name: str = ""):
-        """Push a new scope (e.g., for a subroutine/function/program)."""
+    def enter_scope(self, unit_name: str = "") -> None:
+        """Push a new scope for *unit_name* and make it the current unit."""
         self._scopes.append({})
+        self._scope_units.append(unit_name or "")
+        if unit_name:
+            self._unit_scope[unit_name.lower()] = self._scopes[-1]
+        self._current_unit = unit_name.lower() or self._current_unit
 
-    def exit_scope(self):
-        """Pop the current scope. Returns the popped scope dict."""
-        return self._scopes.pop()
 
-    @property
-    def _current(self) -> Dict[str, VarSymbol]:
-        """The innermost (current) scope."""
-        return self._scopes[-1]
+    def set_current_unit(self, unit_name: Optional[str]) -> None:
+        """Set the current unit (used by per-unit passes / lowering)."""
+        self._current_unit = unit_name.lower() if unit_name else None
 
-    @property
-    def _symbols(self) -> Dict[str, VarSymbol]:
-        """Merged view of all scopes (for iteration)."""
-        result = {}
-        for scope in self._scopes:
-            result.update(scope)
-        return result
+    def register_function(self, name: str) -> None:
+        """Mark *name* as a subroutine/function/ENTRY (for is_function)."""
+        self._function_names.add(name.lower())
 
     # ── Lookup ────────────────────────────────────────────────────
 
-    def lookup(self, name: str) -> Optional[VarSymbol]:
-        """Look up a symbol by name, searching innermost scope first."""
+    def lookup(self, name: str) -> Optional[HirSymbol]:
+        """Innermost-first lookup: current unit scope, then global scope."""
         low = name.lower()
-        for scope in reversed(self._scopes):
-            if low in scope:
-                return scope[low]
+        if self._current_unit:
+            sc = self._unit_scope.get(self._current_unit)
+            if sc and low in sc:
+                return sc[low]
+        if low in self._scopes[0]:
+            return self._scopes[0][low]
         return None
 
-    def lookup_current(self, name: str) -> Optional[VarSymbol]:
-        """Look up a symbol only in the current (innermost) scope."""
+    def lookup_current(self, name: str) -> Optional[HirSymbol]:
+        """Lookup restricted to the current unit's scope."""
         low = name.lower()
-        if low in self._current:
-            return self._current[low]
+        if self._current_unit:
+            sc = self._unit_scope.get(self._current_unit)
+            if sc and low in sc:
+                return sc[low]
         return None
 
-    def resolve_type(self, name: str) -> Optional[CppType]:
-        """Resolve a variable's C++ type, with implicit typing fallback."""
+    def lookup_global(self, name: str) -> Optional[HirSymbol]:
+        """Lookup restricted to the global scope (scope 0)."""
+        return self._scopes[0].get(name.lower())
+
+    def lookup_flat(self, name: str) -> Optional[HirSymbol]:
+        """Lookup over the merged view of all scopes (pre-scope behaviour)."""
+        low = name.lower()
+        for sc in reversed(self._scopes):
+            if low in sc:
+                return sc[low]
+        return None
+
+    def _current_scope(self) -> Dict[str, HirSymbol]:
+        if self._current_unit:
+            sc = self._unit_scope.get(self._current_unit)
+            if sc is not None:
+                return sc
+        return self._scopes[0]
+
+    def _merged(self) -> Dict[str, HirSymbol]:
+        merged: Dict[str, HirSymbol] = {}
+        for sc in self._scopes:
+            merged.update(sc)
+        return merged
+
+    # ── Declaration ───────────────────────────────────────────────
+
+    def declare_current(self, name: str, sym: HirSymbol) -> None:
+        """Declare *sym* in the current unit's scope (global if no unit)."""
+        self._current_scope()[name.lower()] = sym
+
+    def declare_global(self, name: str, sym: HirSymbol) -> None:
+        """Declare *sym* in the global scope (scope 0)."""
+        self._scopes[0][name.lower()] = sym
+
+    # ── dict protocol (drop-in for the old flat dict) ─────────────
+
+    def get(self, name, default=None):
         sym = self.lookup(name)
-        if sym is not None and sym.cpp_type is not None:
-            return sym.cpp_type
-        sym = self.declare_implicit(name)
-        return sym.cpp_type
+        if sym is not None:
+            return sym
+        return self.lookup_flat(name) or default
 
-    def is_function(self, name: str) -> bool:
-        """Check if a name is a known subroutine or function."""
-        sym = self.lookup(name)
-        return sym is not None and sym.sym_type in ("SUBROUTINE", "FUNCTION")
-
-    def is_intrinsic(self, name: str) -> bool:
-        """Check if a name is an intrinsic (in symbol table with INTRINSIC type)."""
-        sym = self.lookup(name)
-        return sym is not None and sym.sym_type == "INTRINSIC"
-
-    def is_save(self, name: str) -> bool:
-        """Check if a variable has the SAVE attribute."""
-        sym = self.lookup(name)
-        return sym is not None and sym.is_save
-
-    def is_common_member(self, name: str) -> bool:
-        """Check if a variable is a member of a COMMON block."""
-        sym = self.lookup(name)
-        return sym is not None and sym.is_common
-
-    def get_file_id(self, name: str) -> str:
-        """Get the file_id where a symbol is defined."""
-        sym = self.lookup(name)
-        return sym.file_id if sym else ""
-
-    def get_cpp_type(self, name: str) -> Optional[CppType]:
-        """Get the C++ type for a name, or None."""
-        return self.resolve_type(name)
-
-    def __contains__(self, name: str) -> bool:
-        return self.lookup(name) is not None
-
-    def __getitem__(self, name: str) -> VarSymbol:
-        sym = self.lookup(name)
+    def __getitem__(self, name):
+        sym = self.get(name)
         if sym is None:
             raise KeyError(name)
         return sym
 
+    def __contains__(self, name):
+        return self.get(name) is not None
+
+    def __setitem__(self, name, sym):
+        self.declare_current(name, sym)
+
+    def __iter__(self):
+        return iter(self._merged())
+
+    def __bool__(self):
+        # A scoped table is never "empty-like": consumer guards such as
+        # ``gs = ctx.global_symbols or {}`` must keep the table (not swap in a
+        # plain dict) even when no symbols are registered yet.
+        return True
+
+    def __len__(self):
+        return len(self._merged())
+
+    def keys(self):
+        return self._merged().keys()
+
+    def values(self):
+        return self._merged().values()
+
     def items(self):
-        return self._symbols.items()
+        return self._merged().items()
+
+    def items_global(self):
+        """Items restricted to the global scope (scope 0)."""
+        return self._scopes[0].items()
+
+    def items_each_scope(self) -> Iterator[Tuple[str, str, HirSymbol]]:
+        """Yield ``(unit_name, name, sym)`` for every symbol in every scope.
+
+        Scope order is global first, then each program unit's scope in
+        declaration order.  Unlike ``items()`` (a merged, deduplicated view),
+        a name declared in several program units appears once per scope with
+        that scope's own ``HirSymbol``.  Callers should pair each scope with
+        ``set_current_unit(unit_name)`` so ``lookup``-based helpers resolve
+        against the symbol's own program unit.
+        """
+        for unit, sc in zip(self._scope_units, self._scopes):
+            for name, sym in sc.items():
+                yield unit, name, sym
+
+    def setdefault(self, name, default=None):
+        low = name.lower()
+        sc = self._current_scope()
+        if low not in sc:
+            sc[low] = default
+        return sc[low]
+
+    def update(self, *args, **kwargs):
+        sc = self._current_scope()
+        for d in args:
+            for k, v in d.items():
+                sc[k.lower()] = v
+        for k, v in kwargs.items():
+            sc[k.lower()] = v
+
+    def pop(self, name, default=None):
+        low = name.lower()
+        for sc in reversed(self._scopes):
+            if low in sc:
+                return sc.pop(low)
+        return default
+
+    def copy(self):
+        return self._merged().copy()
+
+    def clear(self):
+        self._scopes[0].clear()
+
+    # ── Semantic queries (scoped attribute lookups) ─────────────
+
+    def is_function(self, name) -> bool:
+        return name.lower() in self._function_names
+
+    def is_dummy_param(self, name) -> bool:
+        """Whether *name* is a dummy parameter of the current unit's scope.
+
+        Parameter role is a symbol attribute (``is_dummy``) recorded during
+        collection — the current unit's scope holds its parameters directly,
+        so no sidecar parameter-name set is needed.
+        """
+        sym = self.lookup_current(name)
+        return sym is not None and sym.is_dummy
+
+    def current_scope_keys(self):
+        """Names declared in the current unit's scope (or global if none)."""
+        return list(self._current_scope().keys())
+
+    def is_intrinsic(self, name) -> bool:
+        return name.lower() in self._intrinsics
+
+    def is_save(self, name) -> bool:
+        sym = self.lookup(name)
+        return sym is not None and sym.is_save
+
+
+

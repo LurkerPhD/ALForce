@@ -51,9 +51,6 @@ class ConfigError(PipelineError):
     pass
 
 
-class BuildError(PipelineError):
-    """Raised when an external build/compile command fails."""
-    pass
 
 
 # ── JSON I/O ───────────────────────────────────────────────────────
@@ -90,11 +87,6 @@ def file_sha256(filepath: str) -> str:
         for chunk in iter(lambda: f.read(_FILE_READ_BUFFER_SIZE), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def text_sha256(text: str) -> str:
-    """Compute SHA256 hash of a string."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # ── Logging ────────────────────────────────────────────────────────

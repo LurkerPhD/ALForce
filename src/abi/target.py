@@ -45,10 +45,6 @@ class AbiTarget:
     name_case: str = "lower"     # "lower" | "upper" | "preserve"
     name_suffix: str = "_"       # gfortran: "_",  ifort/win: ""
 
-    # ── Program entry point ──
-    program_return_type: str = "int"
-    program_signature: str = "int argc, char** argv"
-
     # ── C++ reserved words ──
     keywords: FrozenSet[str] = field(default_factory=lambda: CXX_KEYWORDS)
 
@@ -72,10 +68,6 @@ class AbiTarget:
         if name in self.keywords:
             return name + "_"
         return name
-
-    def is_keyword(self, name: str) -> bool:
-        """Check if *name* is a C++ reserved keyword."""
-        return name in self.keywords
 
 
 # ── Default target (gfortran on Linux) ────────────────────────────

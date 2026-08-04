@@ -58,24 +58,17 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             continue
 
         gs_sym = gs.get(vname.lower())
-        # Prefer the per-unit implicit type (from ImplicitResolverPass):
-        # global_symbols is a flat table shared across all units, so a
-        # same-named array in another unit (e.g. BASGLB's REAL T(9)) can
-        # contaminate this unit's implicit scalar (e.g. MAIN's T from a
-        # column-72 truncated TO(3,3)).  The per-unit type is correct for
-        # this unit.
-        per_unit_type = (unit_implicit.get(vname.lower())
-                         if isinstance(unit_implicit, dict) else None)
+        # Type comes from the scoped table: this unit's own declaration —
+        # ImplicitResolverPass resolved implicit types onto the current unit's
+        # scope symbols, so a same-named variable elsewhere never leaks in.
         # Cray pointee view types are computed per-unit by DeclResolutionPass
-        # from the POINTER statement dims.  The per-unit implicit type only
-        # knows the element type (e.g. f2c_real), not the array shape, so it
-        # must not override the resolved view type — otherwise array pointees
-        # (pointer(p, arr(3))) would be declared as scalars.
+        # from the POINTER statement dims (element type only, not the array
+        # shape), so they must not be overridden by the scoped table's type —
+        # otherwise array pointees (pointer(p, arr(3))) would be scalars.
         if vname.lower() in cray_pointee_names and gs_sym and gs_sym.cpp_type is not None:
             cpp_type = gs_sym.cpp_type
         else:
-            cpp_type = (per_unit_type if per_unit_type is not None
-                        else (gs_sym.cpp_type if gs_sym else None))
+            cpp_type = gs_sym.cpp_type if gs_sym else None
         if is_void_cpp_type(cpp_type):
             continue
 
@@ -108,27 +101,12 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
 
         use_as_array = False
         arr_dimensions = []
-        if gs_sym and gs_sym.is_array and gs_sym.dimensions:
-            local_decl = any(
-                hasattr(s, 'variables') and any(v.name.lower() == vname.lower() for v in s.variables)
-                for s in hir_body)
-            use_as_array = local_decl
-            if use_as_array:
-                arr_dimensions = gs_sym.dimensions
-        if not use_as_array:
-            # Check HIR body for DIMENSION-only declarations — per-unit array
-            # info that may not be reflected in the global symbol (due to the
-            # flat global symbol table sharing across all program units).
-            from src.hir.nodes import HirDeclaration as _HirDecl
-            for s in hir_body:
-                if isinstance(s, _HirDecl) and s.var_type == "DIMENSION":
-                    for v in s.variables:
-                        if v.name.lower() == vname.lower() and v.is_array and v.dimensions:
-                            use_as_array = True
-                            arr_dimensions = v.dimensions
-                            break
-                if use_as_array:
-                    break
+        # Array-ness comes from the scoped table: the current unit's scope
+        # symbol already reflects this unit's DIMENSION/type declarations
+        # (and implicit scalars are typed there by ImplicitResolverPass), so
+        # no HIR re-scan is needed.
+        use_as_array = bool(gs_sym and gs_sym.is_array and gs_sym.dimensions)
+        arr_dimensions = gs_sym.dimensions if use_as_array else []
 
         if use_as_array:
             if isinstance(cpp_type, CppArrayType):
@@ -165,7 +143,7 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
         implicit_var_names = set(unit_implicit)  # dict → set of keys
         all_unit_vars = implicit_var_names | hir_var_names | body_var_names
         for ptr_name in sorted(cray_ptr_names):
-            if ptr_name in ctx.unit_params:
+            if ctx.global_symbols.is_dummy_param(ptr_name):
                 continue  # params get void* deref, not local decl
             ptr_lower = ptr_name.lower()
             safe_name = _safe_ident(ptr_lower)

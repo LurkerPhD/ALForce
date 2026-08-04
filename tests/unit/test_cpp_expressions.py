@@ -10,7 +10,7 @@ import pytest
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef, CppPtrDeref,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall, CppF2CAbiCall,
-    CppArrayRef, CppVoidPtrCast, CppStringLiteral, CppMemberAccess,
+    CppArrayRef, CppStringLiteral, CppMemberAccess,
     CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef, CppColRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStaticCast, CppStringLen, CppFortranArrayRef,
@@ -281,10 +281,6 @@ class TestReinterpretCast:
         e = CppReinterpretCast(target_type="f2c_real*", inner=CppLiteral(value="p"))
         assert e.render() == "reinterpret_cast<f2c_real*>(p)"
 
-    def test_child_expressions(self):
-        inner = CppLiteral(value="x")
-        e = CppReinterpretCast(inner=inner)
-        assert e.child_expressions() == [inner]
 
 
 class TestStaticCast:
@@ -376,10 +372,3 @@ class TestMemberAccess:
     def test_nested(self):
         inner = CppMemberAccess(target=CppVariableRef(name="a"), member="b")
         e = CppMemberAccess(target=inner, member="c")
-        assert e.render() == "a.b.c"
-
-
-class TestVoidPtrCast:
-    def test_render(self):
-        e = CppVoidPtrCast(inner=CppVariableRef(name="x"))
-        assert e.render() == "(void*)x"

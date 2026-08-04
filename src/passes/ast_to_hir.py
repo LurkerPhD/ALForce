@@ -198,7 +198,6 @@ class FortranASTToHIRPass(Pass):
         if kind is None:
             return None
 
-        self._current_unit_params = {p.get("name", "").lower() for p in unit.get("params", []) if isinstance(p, dict)}
         self._param_values.clear()
 
         # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall

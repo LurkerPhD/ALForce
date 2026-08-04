@@ -67,13 +67,6 @@ _RE_END_MODULE = re.compile(r'^\s*end\s*module\b', re.I)
 _RE_END_SUB    = re.compile(r'^\s*end\s*(?:subroutine|function)\b', re.I)
 
 
-def strip_fixed_comment(line: str) -> str:
-    """Strip fixed-format comment markers (c/C/* in column 1)."""
-    if line and line[0] in ('c', 'C', '*', '!'):
-        return ""
-    return line
-
-
 def _clean_line(line: str, is_free: bool) -> str:
     """Remove Fortran comments and fixed-format column prefixes."""
     s = line.rstrip()
@@ -293,7 +286,6 @@ def build_survey(files: list) -> dict:
     mod_uses = []
     module_definers: dict = {}  # module_name -> file that defines it
     common_block_files: dict = {}  # block_name -> set of files referencing it
-    block_data_blocks: set = set()  # block names initialized by BLOCK DATA
     func_signatures: dict = {}  # func_name -> list of {file, params, return_type}
 
     for fpath in files:

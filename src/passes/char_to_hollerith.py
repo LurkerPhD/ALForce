@@ -65,18 +65,15 @@ def _is_character_type(cpp_type: Any) -> bool:
 # ── Assignment check ──────────────────────────────────────────────
 
 def _is_hollerith_assignment_candidate(assignment: HirAssignment,
-                                       global_symbols: dict,
-                                       local_symbols: dict = None) -> bool:
+                                       global_symbols: dict) -> bool:
     """Check if this assignment is a CHARACTER→numeric Hollerith candidate.
 
     Returns True when:
       - target is a HirVariable with a numeric (integer or float) cpp_type
       - value is a HirLiteral with lit_type == "CHARACTER"
 
-    Uses ``local_symbols`` first (per-unit scope) before falling back
-    to flat ``global_symbols``, so that locally-declared CHARACTER
-    variables are not confused with same-named numeric variables in
-    other subprograms.
+    ``global_symbols`` is program-unit scoped, so ``get()`` resolves the
+    target against the current unit's own declaration.
     """
     target = assignment.target
     value = assignment.value
@@ -91,19 +88,8 @@ def _is_hollerith_assignment_candidate(assignment: HirAssignment,
     if lit_type != "CHARACTER":
         return False
 
-    # Check target symbol: prefer local scope, then fall back to global
+    # Check target symbol type (current unit scope)
     raw_name = target.name.lower()
-    if local_symbols and raw_name in local_symbols:
-        local_type = local_symbols[raw_name]
-        # If locally declared as CHARACTER, never convert to Hollerith
-        if _is_character_type(local_type):
-            return False
-        # If locally declared as numeric, it's a candidate
-        if _is_numeric_fundamental(local_type):
-            return True
-        # Otherwise fall through to global check
-
-    # Fall back to flat global_symbols
     sym = global_symbols.get(raw_name)
     if sym is None:
         return False
@@ -116,28 +102,17 @@ def _is_hollerith_assignment_candidate(assignment: HirAssignment,
 # ── Expression check (binary ops) ─────────────────────────────────
 
 def _is_hollerith_expr_candidate(binop: HirBinaryOp,
-                                 global_symbols: dict,
-                                 local_symbols: dict = None) -> bool:
+                                 global_symbols: dict) -> bool:
     """Check if a HirBinaryOp has a CHARACTER literal vs numeric variable.
 
     Returns True when one operand is a HirVariable with numeric type and
     the other is a HirLiteral with CHARACTER type.
-
-    Uses ``local_symbols`` first (per-unit scope) before falling back
-    to flat ``global_symbols``.
     """
     left, right = binop.left, binop.right
 
     def _var_is_numeric(var: HirVariable) -> bool:
-        """Check if a HirVariable has numeric type (local scope first)."""
-        raw_name = var.name.lower()
-        if local_symbols and raw_name in local_symbols:
-            lt = local_symbols[raw_name]
-            if _is_character_type(lt):
-                return False
-            if _is_numeric_fundamental(lt):
-                return True
-        sym = global_symbols.get(raw_name)
+        """Check if a HirVariable has numeric type (current unit scope)."""
+        sym = global_symbols.get(var.name.lower())
         return sym is not None and _is_numeric_fundamental(sym.cpp_type)
 
     # (numeric var OP character literal)
@@ -160,21 +135,15 @@ def _is_hollerith_expr_candidate(binop: HirBinaryOp,
 
 
 def _get_expr_target_type(binop: HirBinaryOp,
-                          global_symbols: dict,
-                          local_symbols: dict = None) -> CppFundamentalType:
+                          global_symbols: dict) -> CppFundamentalType:
     """Get the numeric target cpp_type from the variable side of a binary op.
 
     Assumes _is_hollerith_expr_candidate returned True.
-    Uses ``local_symbols`` first, then falls back to ``global_symbols``.
     """
     left, right = binop.left, binop.right
     for side in (left, right):
         if isinstance(side, HirVariable):
             raw_name = side.name.lower()
-            if local_symbols and raw_name in local_symbols:
-                lt = local_symbols[raw_name]
-                if _is_numeric_fundamental(lt):
-                    return lt
             sym = global_symbols.get(raw_name)
             if sym is not None and _is_numeric_fundamental(sym.cpp_type):
                 return sym.cpp_type
@@ -229,17 +198,15 @@ def _transform_assignment(assignment: HirAssignment, global_symbols: dict) -> No
 
 # ── Expression walk ───────────────────────────────────────────────
 
-def _walk_expr(expr: HirExpr, global_symbols: dict,
-               local_symbols: dict = None) -> int:
+def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
     """Recursively walk an expression, converting CHARACTER literals in
     binary operations that have a numeric operand.
 
-    Uses ``local_symbols`` for per-scope variable type resolution.
     Returns the number of conversions performed.
     """
     if isinstance(expr, HirBinaryOp):
-        if _is_hollerith_expr_candidate(expr, global_symbols, local_symbols):
-            target_type = _get_expr_target_type(expr, global_symbols, local_symbols)
+        if _is_hollerith_expr_candidate(expr, global_symbols):
+            target_type = _get_expr_target_type(expr, global_symbols)
             # Find the CHARACTER literal side and convert it
             left, right = expr.left, expr.right
             for side in (left, right):
@@ -249,8 +216,8 @@ def _walk_expr(expr: HirExpr, global_symbols: dict,
                     return 1
         # Recurse into both sides
         result = 0
-        result += _walk_expr(expr.left, global_symbols, local_symbols)
-        result += _walk_expr(expr.right, global_symbols, local_symbols)
+        result += _walk_expr(expr.left, global_symbols)
+        result += _walk_expr(expr.right, global_symbols)
         return result
     return 0
 
@@ -296,27 +263,18 @@ class CharToHollerithPass(Pass):
 
         transformed = 0
 
-        def _walk_body(body: list, local_symbols: dict = None) -> None:
+        def _walk_body(body: list) -> None:
             """Recursively walk a body list, transforming statements and expressions.
 
-            ``local_symbols`` carries per-scope variable type information so that
-            variables declared locally as CHARACTER are not confused with
-            same-named numeric variables in other scopes via flat ``global_symbols``.
+            Variable types resolve via the scoped ``global_symbols`` (current
+            unit's own declarations), so same-named variables in other units
+            never interfere.
             """
             nonlocal transformed
-            # Build local symbols from HirDeclaration statements in this body
-            local_symbols = local_symbols or {}
-            for stmt in body:
-                if isinstance(stmt, HirDeclaration):
-                    for sym in stmt.variables:
-                        name = sym.name.lower()
-                        if name and sym.cpp_type is not None:
-                            local_symbols[name] = sym.cpp_type
-
             for stmt in body:
                 # Handle assignments
                 if isinstance(stmt, HirAssignment):
-                    if _is_hollerith_assignment_candidate(stmt, global_symbols, local_symbols):
+                    if _is_hollerith_assignment_candidate(stmt, global_symbols):
                         _transform_assignment(stmt, global_symbols)
                         transformed += 1
                 # Walk expressions embedded in statements (e.g., IF conditions)
@@ -327,25 +285,28 @@ class CharToHollerithPass(Pass):
                              'file_expr'):
                     child_expr = getattr(stmt, attr, None)
                     if isinstance(child_expr, HirExpr):
-                        transformed += _walk_expr(child_expr, global_symbols, local_symbols)
+                        transformed += _walk_expr(child_expr, global_symbols)
                 # Walk expression lists (I/O lists, etc.)
                 for attr in ('io_list',):
                     expr_list = getattr(stmt, attr, None)
                     if isinstance(expr_list, list):
                         for child_expr in expr_list:
                             if isinstance(child_expr, HirExpr):
-                                transformed += _walk_expr(child_expr, global_symbols, local_symbols)
+                                transformed += _walk_expr(child_expr, global_symbols)
                 # Walk nested bodies (IF blocks, DO loops, etc.)
                 for attr in ('then_body', 'else_body', 'body'):
                     children = getattr(stmt, attr, None)
                     if isinstance(children, list):
-                        _walk_body(children, local_symbols)
+                        _walk_body(children)
 
         for hu in hir_units:
+            global_symbols.set_current_unit(hu.name.lower())
             _walk_body(hu.body)
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
+                global_symbols.set_current_unit(contained.name.lower())
                 _walk_body(contained.body)
+        global_symbols.set_current_unit(None)
 
         if transformed:
             dc.note("N005", f"Transformed {transformed} CHARACTER→Hollerith assignment(s)/expr(s)")

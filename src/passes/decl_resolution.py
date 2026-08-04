@@ -58,6 +58,7 @@ class DeclResolutionPass(Pass):
 
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
+            gs.set_current_unit(uname)
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -70,6 +71,7 @@ class DeclResolutionPass(Pass):
 
         # ── Merge implicit_types into HirSymbol ──
         for (file_id, uname), decls in implicit_types.items():
+            gs.set_current_unit(uname)
             for vname, cpp_type in decls.items():
                 sym = gs.get(vname)
                 if sym:
@@ -77,10 +79,16 @@ class DeclResolutionPass(Pass):
                         sym.cpp_type = cpp_type
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
+        gs.set_current_unit(None)
 
         # ── Set cpp_name for all symbols (including intrinsic name collisions) ──
+        # Iterate each scope separately: a name shadowed by a later program
+        # unit's scope is invisible to the merged ``gs.items()`` view, so its
+        # cpp_name would never be escaped (e.g. a dummy param ``int`` shadowed
+        # by another unit's local ``int`` keeps the raw C++ keyword).  The
+        # array-wrapping section below relies on the same per-scope iteration.
         from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
-        for vname, sym in gs.items():
+        for _unit, vname, sym in gs.items_each_scope():
             sym.cpp_name = safe_ident(sym.cpp_name or vname)
             # Ensure _ suffix when Fortran variable name collides with an intrinsic
             if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
@@ -114,9 +122,15 @@ class DeclResolutionPass(Pass):
                     )
 
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
+        # Iterate each scope separately: a name declared as an array in several
+        # program units has a distinct HirSymbol per scope, and the merged
+        # ``gs.items()`` view only exposes the last scope's symbol (e.g. an
+        # assumed-size CHARACTER array dummy param shadowed by a same-named
+        # fixed array in another unit would never get wrapped).
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         from src.ast_nodes import FortranType
-        for vname, sym in gs.items():
+        for _unit, vname, sym in gs.items_each_scope():
+            gs.set_current_unit(_unit or None)
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
                     extents = []
@@ -169,7 +183,8 @@ class DeclResolutionPass(Pass):
 
         # ── Also handle arrays where cpp_type is None but fortran_type is set ──
         # (e.g. subroutine params declared as "complex :: x(*)" which leave cpp_type=None)
-        for vname, sym in gs.items():
+        for _unit, vname, sym in gs.items_each_scope():
+            gs.set_current_unit(_unit or None)
             if (sym.is_array and sym.dimensions and sym.cpp_type is None
                     and sym.fortran_type):
                 flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
@@ -200,6 +215,7 @@ class DeclResolutionPass(Pass):
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
                         is_assumed_shape=is_assumed_shape_flag)
+        gs.set_current_unit(None)
 
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.

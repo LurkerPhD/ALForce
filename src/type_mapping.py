@@ -225,38 +225,6 @@ def fortran_to_cpp_type(ft: FortranType, flags: TypeMappingFlags = None) -> CppT
     return _map_type(ft, flags)
 
 
-def fortran_type_str_to_cpp(fort_type: str, flags: TypeMappingFlags = None,
-                              kind: int = 0, length: int = 0) -> str:
-    """Legacy helper: map a Fortran type string to a C++ type *string*.
-
-    This is a bridge for callers that don't have a ``FortranType`` object yet.
-    Fortran→C++ type mapping for backward compatibility.
-    Prefer ``fortran_to_cpp_type`` for new code.
-    """
-    import re
-    upper = fort_type.upper()
-    # Bare CHARACTER → "char" (preserving legacy behavior)
-    if upper == "CHARACTER" or upper == "CHARACTER(*)":
-        return "char"
-    if upper.startswith("CHARACTER*"):
-        m = re.match(r'CHARACTER\*(\d+)', upper)
-        if m:
-            return fstring_type_name(int(m.group(1)))
-    if upper.startswith("TYPE("):
-        m = re.match(r'TYPE\((\w+)\)', fort_type, re.IGNORECASE)
-        return m.group(1) if m else "f2c_integer"
-    # Preserve *N suffix for exact type lookups (e.g., REAL*4 → f2c_r4)
-    # But only if FORTRAN_TO_C_TYPE has the exact match
-    from src.ast_nodes import FORTRAN_TO_C_TYPE
-    exact = FORTRAN_TO_C_TYPE.get(upper)
-    if exact:
-        return exact
-    # Resolve width-dependent types via FortranType path
-    ft = FortranType(base=fort_type, kind=kind, length=length)
-    cpp = _map_type(ft, flags or TypeMappingFlags())
-    return _cpp_type_to_name(cpp)
-
-
 # ═══════════════════════════════════════════════════════════════════
 # Internal dispatch
 # ═══════════════════════════════════════════════════════════════════

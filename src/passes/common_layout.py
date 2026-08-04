@@ -34,6 +34,8 @@ class CommonLayoutPass(Pass):
 
         for hu in ctx.hir_units:
             self._scan_hir_unit(hu, layouts, flags, symbols)
+        if symbols is not None:
+            symbols.set_current_unit(None)
 
         ctx.common_layouts = layouts
         return PassResult.success(input_data)
@@ -41,32 +43,12 @@ class CommonLayoutPass(Pass):
     def _scan_hir_unit(self, hu, layouts: Dict[str, dict],
                         flags: TypeMappingFlags, symbols: dict = None):
         """Scan a HIR unit body for COMMON declarations."""
+        # Resolve members against this unit's own scope so per-unit
+        # DIMENSION/type declarations (kept in the scoped table) are
+        # authoritative — no sidecar per-unit collection.
+        if symbols is not None:
+            symbols.set_current_unit(hu.name.lower())
         body = hu.body
-
-        # Pre-scan for per-unit DIMENSION declarations
-        unit_var_dims: Dict[str, list] = {}
-        for stmt in body:
-            if not isinstance(stmt, HirDeclaration):
-                continue
-            vt = stmt.var_type
-            if vt in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
-                continue
-            for sym in stmt.variables:
-                vn = sym.name.lower()
-                if not vn:
-                    continue
-                if sym.is_array and sym.dimensions:
-                    dim_list = []
-                    for d in sym.dimensions:
-                        if d.lower is not None and d.upper is not None:
-                            dim_list.append([d.lower, d.upper])
-                        elif d.upper is not None:
-                            dim_list.append([d.upper])
-                        elif d.lower is not None:
-                            dim_list.append([d.lower])
-                        else:
-                            dim_list.append([])
-                    unit_var_dims[vn] = dim_list
 
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
@@ -87,7 +69,7 @@ class CommonLayoutPass(Pass):
                 gs_sym = symbols.get(vname) if symbols else None
 
                 vtype, mdims = self._resolve_common_member(
-                    vname, sym, gs_sym, stmt, unit_var_dims, key, flags)
+                    vname, sym, gs_sym, flags)
 
                 if gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type and \
                    hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name == 'f2c_i8':
@@ -128,10 +110,7 @@ class CommonLayoutPass(Pass):
             self._scan_hir_unit(child, layouts, flags, symbols)
 
     def _resolve_common_member(self, vname: str, sym: HirSymbol,
-                                gs_sym, decl_stmt: HirDeclaration,
-                                unit_var_dims: Dict[str, list],
-                                common_key: str,
-                                flags: TypeMappingFlags):
+                                gs_sym, flags: TypeMappingFlags):
         """Resolve Fortran type string and dimension list for a COMMON member.
 
         Returns (vtype, mdims) following the same priority chain as
@@ -186,25 +165,24 @@ class CommonLayoutPass(Pass):
                 elif vtype == "REAL" and ct.size != flags.real_width:
                     vtype = f"REAL*{ct.size}"
 
-        # Resolve dimensions from HIR symbols
+        # Resolve dimensions: prefer the current unit's own declaration (from
+        # the scoped table symbol), then the COMMON statement's own dims.
+        gs_dims = (gs_sym.dimensions if gs_sym and gs_sym.is_array and gs_sym.dimensions else [])
         sym_dims = sym.dimensions if sym.is_array else []
-        has_hir_dims = bool(sym_dims)
-
-        if has_hir_dims:
+        src_dims = gs_dims or sym_dims
+        if src_dims:
             mdims = []
-            for d in sym_dims:
+            for d in src_dims:
                 if d.lower is not None and d.upper is not None:
                     mdims.append([d.lower, d.upper])
                 elif d.upper is not None:
                     mdims.append([d.upper])
                 elif d.lower is not None:
                     mdims.append([d.lower])
-                elif d.dim_expr:
+                elif getattr(d, 'dim_expr', ''):
                     mdims.append([d.dim_expr])
                 else:
                     mdims.append([])
-        elif vname in unit_var_dims:
-            mdims = unit_var_dims[vname]
         else:
             mdims = []
 

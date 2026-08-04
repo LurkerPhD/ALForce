@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
 from src.diagnostics import DiagnosticCollector, Diagnostic
 from src.cpp_ir.cpp_types import is_void_cpp_type
+from src.symbol_table import ScopedSymbolTable
 
 
 def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
@@ -86,10 +87,6 @@ class PassResult:
                 partial_output: Any = None) -> 'PassResult':
         return cls(ok=False, output=partial_output, diagnostics=diagnostics)
 
-    def diagnostics_nonempty(self) -> bool:
-        """True if this result carries any diagnostic records."""
-        d = self.diagnostics
-        return bool(getattr(d, 'diagnostics', None))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -122,7 +119,7 @@ class PassContext:
     enable_o1: bool = False  # O1 optimization pipeline
 
     # ── Cross-file data (populated by passes) ──
-    global_symbols: Dict[str, Any] = field(default_factory=dict)
+    global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
     common_blocks: Dict[str, Any] = field(default_factory=dict)
     call_graph: List[Dict[str, str]] = field(default_factory=list)
 
@@ -162,13 +159,12 @@ class PassContext:
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
-    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)  # (unit_name, param_name) → {is_assumed_size, extents}
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names
 
     # ── Internal fields (_ prefix: implementation detail) ──
-    _cray_pointer_map: Dict[str, str] = field(default_factory=dict)
+    _cray_pointer_map: Dict[tuple, str] = field(default_factory=dict)
     _cpp_units: List[Any] = field(default_factory=list)  # List[CppTranslationUnit]
     _shared_headers: Dict[str, str] = field(default_factory=dict)
     _emitted: Dict[str, Dict] = field(default_factory=dict)
@@ -439,19 +435,3 @@ class PassPipeline:
             import sys
             print(f"[WARN] Failed to write debug snapshot {fpath}: {e}", file=sys.stderr)
 
-    def validate(self) -> List[str]:
-        """Check that pass input/output types are compatible.
-
-        Returns a list of validation error messages (empty = valid).
-        """
-        errors = []
-        for i in range(len(self.passes) - 1):
-            curr_out = self.passes[i].output_type
-            next_in = self.passes[i + 1].input_type
-            if curr_out is not object and next_in is not object:
-                if not issubclass(curr_out, next_in) and not issubclass(next_in, curr_out):
-                    errors.append(
-                        f"Pass '{self.passes[i].name}' outputs {curr_out.__name__} "
-                        f"but '{self.passes[i+1].name}' expects {next_in.__name__}"
-                    )
-        return errors

@@ -189,7 +189,6 @@ def run_parse(work_dir: str, force: bool = False, jobs: int = 0) -> dict:
     write_json(work_dir, "parse.json", parse_result)
 
     ok_count = sum(1 for f in results if f["status"] == "ok")
-    fail_count = len(results) - ok_count
     print(f"Parsed {ok_count}/{len(results)} file(s) successfully")
 
     return parse_result

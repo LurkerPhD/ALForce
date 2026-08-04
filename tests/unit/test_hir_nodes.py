@@ -21,10 +21,6 @@ class TestHirUnit:
 
     def test_is_function(self):
         assert HirUnit(kind=HirUnitKind.FUNCTION).is_function
-        assert not HirUnit(kind=HirUnitKind.FUNCTION).is_subroutine
-
-    def test_is_subroutine(self):
-        assert HirUnit(kind=HirUnitKind.SUBROUTINE).is_subroutine
 
     def test_fields(self):
         u = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mysub",

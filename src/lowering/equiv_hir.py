@@ -255,7 +255,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         body_stmts: Mutable list — alias stmts are inserted in-place.
         equiv_groups: List of EQUIVALENCE groups, each a list of member dicts.
         declared: Map of variable name → CppType.
-        symtab: SymbolTable for lookups.
+        symtab: Scoped symbol table for lookups (innermost-first).
         int_width: Integer width in bytes.
         common_member_dims: Dict of COMMON member dimension info.
         diagnostics: DiagnosticCollector for error reporting.

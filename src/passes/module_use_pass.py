@@ -51,7 +51,7 @@ class ModuleUsePass(Pass):
                     if not vname:
                         continue
                     gs = ctx.global_symbols
-                    gs_sym = gs.get(vname)
+                    gs_sym = gs.lookup_global(vname)
                     cpp_type = None
                     if gs_sym and gs_sym.cpp_type:
                         cpp_type = gs_sym.cpp_type
@@ -67,9 +67,9 @@ class ModuleUsePass(Pass):
                         "is_parameter": is_param,
                         "init_value": init_val,
                     })
-                    # Also add to global_symbols if not present
+                    # Also add to global symbols (module variables are cross-unit)
                     if gs_sym is None:
-                        gs[vname] = sym
+                        gs.declare_global(vname, sym)
                     elif is_param and not gs_sym.is_parameter:
                         gs_sym.is_parameter = True
             if info_list:
@@ -121,8 +121,6 @@ class ModuleUsePass(Pass):
             rename_pairs = stmt.rename_pairs
             mod_vars = module_vars.get(module_name, [])
             imported = []
-            rename_dict: Dict[str, str] = {}
-
             if only_flag and rename_pairs:
                 local_to_orig = {}
                 for lname, oname in rename_pairs:

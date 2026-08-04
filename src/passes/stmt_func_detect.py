@@ -50,6 +50,13 @@ class StatementFunctionPass(Pass):
         stmt_func_names: Set[str] = set()
 
         for hu in h_units:
+            # Resolve "is this name an array?" against THIS unit's own scope:
+            # array-ness may only exist on the unit-scope symbol (e.g. a COMMON
+            # member whose DIMENSION is declared separately in this unit, or a
+            # purely local array), while the merged global symbol carries no
+            # such flag.  Innermost-first lookup makes the unit declaration
+            # authoritative, exactly as CommonLayoutPass resolves members.
+            gs.set_current_unit(hu.name.lower() if hu.name else None)
             # Scan body for statement function assignments
             for s in hu.body:
                 if not isinstance(s, HirAssignment):
@@ -78,6 +85,7 @@ class StatementFunctionPass(Pass):
                     stmt_func_names.add(name)
 
         # Store in context for lowering to use
+        gs.set_current_unit(None)
         ctx.stmt_func_names = stmt_func_names
 
         return PassResult.success(input_data)

@@ -224,8 +224,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     saved_unit_name = getattr(pass_inst, '_current_unit_name', '')
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._current_unit_name = ename
-    saved_unit_params = getattr(pass_inst, '_current_unit_params', set())
-    pass_inst._current_unit_params = {hp.name.lower() for hp in entry.params}
+    # An ENTRY shares the parent unit's symbol scope: keep the scoped table on
+    # the parent so the entry's own params (registered is_dummy there) and the
+    # shared parent locals both resolve via lookup.
+    ctx.global_symbols.set_current_unit(saved_unit_name)
     # Temporarily override has_alt_return for entry context (restore later)
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
     pass_inst._current_has_alt_return = has_alt_return
@@ -246,7 +248,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Include from end_idx (the RETURN position) so the return stmt itself
     # is included — needed when a label in the entry body falls through to
     # the shared tail switch (preventing infinite loops).
-    from src.hir.nodes import HirCall as _HirCallLocal
     _entry_goto_targets = set()
     _hir_scan_goto_targets(hu.body[body_index:end_idx], _entry_goto_targets)
     _first_tail = -1
@@ -269,8 +270,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     pass_inst._entry_first_tail = _first_tail
     # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
-    pass_inst._current_unit_params = saved_unit_params
     pass_inst._current_unit_name = saved_unit_name
+    ctx.global_symbols.set_current_unit(saved_unit_name)
     pass_inst._invalidate_lctx()  # parent context restored
 
     # ── Implicit variable declarations for entry body ──
@@ -285,19 +286,12 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # parent unit.  Only these members are bound into COMMON storage for the
     # entry; a LOCAL variable that merely shares a name with a member of
     # another file's merged COMMON block stays function-local.
-    entry_common_block_names: Set[str] = set()
-    entry_common_members_by_block: Dict[str, Set[str]] = {}
+    unit_common_member_names: Set[str] = set()
     for s in hu.body:
         if isinstance(s, HirDeclaration) and s.var_type == "COMMON":
-            cn = s.common_name.lower() if s.common_name else "_blank_"
-            entry_common_block_names.add(cn)
-            mset = entry_common_members_by_block.setdefault(cn, set())
             for v in s.variables:
                 if v.name:
-                    mset.add(v.name.lower())
-    unit_common_member_names: Set[str] = set()
-    for mset in entry_common_members_by_block.values():
-        unit_common_member_names |= mset
+                    unit_common_member_names.add(v.name.lower())
 
     # Inherit HirDeclaration statements from before entry point
     inherited_decls = []
@@ -312,11 +306,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     for i in range(0, body_index):
         stmt = hu.body[i]
         if isinstance(stmt, HirDeclaration):
-            saved_params = getattr(pass_inst, '_current_unit_params', set())
-            pass_inst._current_unit_params = set()
             pass_inst._invalidate_lctx()
             r = pass_inst._lower_hir_decl(stmt, ctx, inherited_declared)
-            pass_inst._current_unit_params = saved_params
             pass_inst._invalidate_lctx()
             if r:
                 for d in r:
@@ -353,8 +344,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             if is_void_cpp_type(cpp_type):
                 continue
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
-                extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
-                arr_type = CppArrayType(element_type=cpp_type, extents=extents)
+                if isinstance(cpp_type, CppArrayType):
+                    # Already a fully-resolved array type (e.g. a parent dummy
+                    # param inherited as a local) — reuse it instead of
+                    # double-wrapping into arr<arr<T>>.
+                    arr_type = cpp_type
+                else:
+                    extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                    arr_type = CppArrayType(element_type=cpp_type, extents=extents)
                 entry_implicit_decls.append(CppVarDecl(
                     name=safe_name, type=arr_type))
             else:
@@ -479,13 +476,18 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Restore context for parent body processing
     pass_inst._current_has_alt_return = _saved_label_har
 
-    # Order declarations: scalars before arrays (arrays may use scalar dim vars)
+    # Order declarations: scalars before arrays (arrays may use scalar dim vars).
+    # Apply to the WHOLE leading block (implicit locals + inherited parent decls):
+    # a parent dummy array (e.g. A(N,M)) may use scalar dim vars (N,M) that are
+    # inherited as implicit locals, so the scalars must precede the arrays that
+    # reference them regardless of which group each declaration belongs to.
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
-    _non_arr_decls = [d for d in inherited_decls
+    _lead_decls = entry_implicit_decls + inherited_decls
+    _non_arr_decls = [d for d in _lead_decls
                       if not (isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck))]
-    _arr_decls = [d for d in inherited_decls
+    _arr_decls = [d for d in _lead_decls
                   if isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck)]
-    entry_body = entry_implicit_decls + _non_arr_decls + _arr_decls + entry_body + label_stmts
+    entry_body = _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──
     from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits as _apply_data_inits
@@ -509,6 +511,31 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                           and s.name.lower() not in _non_decl_render
                           and not isinstance(s.type, _CppArrTypeCheck2))]
 
+    # ── Fix array extents that reference removed/unavailable scalars ──
+    # A no-arg ENTRY inherits parent dummy arrays whose dimension vars are
+    # neither params nor referenced elsewhere in this entry body — the scalar
+    # decls were dropped as unused above, leaving dangling extent references.
+    # Fall back to fixed "1" extents so the declaration stays constructible
+    # (mirrors _fix_entry_array_extents applied at the other array-decl sites).
+    # COMMON-member names stay valid (their bindings are emitted in early_decls).
+    _known_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
+    for _cb in common_blocks:
+        for _m in getattr(_cb, 'members', []):
+            _mn = getattr(_m, 'name', '')
+            if _mn:
+                _known_names.add(_mn.lower())
+    _fixed_entry_body = []
+    for _s in entry_body:
+        if (isinstance(_s, CppVarDecl)
+                and isinstance(_s.type, CppArrayType) and _s.type.extents):
+            from dataclasses import replace as _dc_replace
+            _ft = _fix_entry_array_extents(
+                _s.type, entry_param_names, _known_names, static_names)
+            if _ft is not _s.type:
+                _s = _dc_replace(_s, type=_ft)
+        _fixed_entry_body.append(_s)
+    entry_body = _fixed_entry_body
+
     # ── Return variable declaration ──
     if is_func:
         ret_var_name = f"_ret_{ename}_"
@@ -519,10 +546,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # ── EQUIVALENCE aliases ──
     if equiv_groups:
         from src.lowering.equiv_hir import emit_equiv_aliases
-        # Reuse _SymtabWrapper from lower_to_cppir — simple dict adapter
-        symtab = _make_symtab_wrapper(ctx.global_symbols)
         emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
-                           symtab=symtab, int_width=ctx.int_width)
+                           symtab=ctx.global_symbols, int_width=ctx.int_width)
 
     # ── COMMON refs ──
     from src.lowering.common_hir import build_common_bindings
@@ -550,13 +575,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
-        unit_common_block_names=entry_common_block_names,
-        unit_common_members=entry_common_members_by_block,
+        gs=ctx.global_symbols,
         default_int_width=ctx.int_width)
     entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──
-    from src.hir.nodes import HirGoto as _HirGoto
     f2c_assign_vars_entry: Set[str] = set()
     for s in hu.body:
         if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
@@ -599,10 +622,3 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     )
 
 
-def _make_symtab_wrapper(d: dict):
-    """Minimal symtab adapter for equiv_hir (same as _SymtabWrapper)."""
-    class _W:
-        __slots__ = ('_d',)
-        def __init__(self, d): self._d = d
-        def lookup(self, name): return self._d.get(name)
-    return _W(d)

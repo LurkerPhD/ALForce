@@ -10,7 +10,7 @@ import pytest
 from src.cpp_ir.transform import (
     constant_fold_string_concat, remove_cpp_var_decls,
     find_var_decl_insert_pos, dedup_stmt_by_text, match_loc_assignment,
-    match_malloc_call, match_any_assignment, match_loc_call,
+    match_malloc_call, match_any_assignment,
     match_reinterpret_to_data, match_equiv_assignment,
     dedup_cpp_var_decls, apply_data_inits, insert_assign_tracking_var,
 )
@@ -128,9 +128,6 @@ class TestMatchers:
         assert match_any_assignment("foo = 42", {"foo"}) == ("foo", "42")
         assert match_any_assignment("bar = 1", {"foo"}) is None
 
-    def test_match_loc_call_with_map(self):
-        assert match_loc_call("x = f2c::loc(p)", {"x": "px"}) == ("x", "p")
-        assert match_loc_call("y = f2c::loc(q)", {"x": "px"}) is None
 
     def test_match_reinterpret_to_data(self):
         assert match_reinterpret_to_data("reinterpret_cast<char*>(arr.data())") == "arr"

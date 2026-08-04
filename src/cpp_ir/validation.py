@@ -21,12 +21,6 @@ from src.cpp_ir.cpp_types import CppType
 from src.diagnostics import Diagnostic
 
 
-class ValidationError(Exception):
-    """Legacy exception kept for backward compatibility with callers that
-    still expect raise-style validation.  The structured channel is the
-    returned list of :class:`Diagnostic` records.
-    """
-    pass
 
 
 def validate_translation_unit(tu: CppTranslationUnit) -> List[Diagnostic]:

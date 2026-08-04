@@ -8,7 +8,8 @@
       "4. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。",
       "5. 绝对禁止修改或删除 tests/ 下已有的任何测试案例文件，禁止修改 cache txt 文件。",
       "6. 尽可能将活交给runtime来封装,生成的代码可读性越高越好",
-      "7. 完成后调用code_review skill做审计"
+      "7. 完成后调用code_review skill做审计",
+      "8. 记录修改的内容、原因、审计等信息，用中文写在tdd_log/下的日志中，日志文件名为tdd_(timestamp)_(stem).log"
     ],
     "error_to_gap": [
       "仅从当前失败的循环 stem: {stem} 中提取最小复现案例，可以调查原因来帮助最小复现案例的生成，但绝对不允许直接修复deepf2c。",

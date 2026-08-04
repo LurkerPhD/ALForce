@@ -89,13 +89,6 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     return result
 
 
-class _SymtabWrapper:
-    """Minimal symtab adapter for equiv_hir (architecture audit N-2)."""
-    __slots__ = ('_d',)
-    def __init__(self, d): self._d = d
-    def lookup(self, name): return self._d.get(name)
-
-
 class LowerToCppIRPass(Pass):
     """Orchestrate HIR → CppIR lowering via delegation to src.lowering.* modules.
 
@@ -117,7 +110,7 @@ class LowerToCppIRPass(Pass):
         "module_proc_map", "module_rename_map",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
-        "callee_signatures", "entry_names", "param_assumed_size",
+        "callee_signatures", "entry_names",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
 
@@ -170,42 +163,19 @@ class LowerToCppIRPass(Pass):
         shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         cur_result_name = getattr(self, '_current_result_name', '')
 
-        # Build per-unit set of CHARACTER variable names from current unit's
-        # HIR declarations.  This is needed because ctx.global_symbols is a
-        # flat dict shared across ALL units and may have its type overwritten
-        # by another unit's same-named variable.
-        cur_hu = getattr(self, '_current_hu', None)
-        unit_char_vars: set = set()
-        if cur_hu is not None:
-            from src.hir.nodes import HirDeclaration as _HirDecl
-            for _s in cur_hu.body:
-                if isinstance(_s, _HirDecl) and _s.var_type.upper() == "CHARACTER":
-                    for _v in _s.variables:
-                        if _v.name:
-                            unit_char_vars.add(_v.name.lower())
-
         fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
         if not fmt_labels:
             _parent_unit_fmt = getattr(self, '_current_parent_unit_name', '')
             if _parent_unit_fmt:
                 fmt_labels = (ctx_pass.format_labels or {}).get(_parent_unit_fmt, {})
 
-        unit_key = (cur_file_id, cur_unit) if (cur_file_id and cur_unit) else None
-        unit_imp_rules = {}
-        if unit_key:
-            from src.passes.implicit_resolver import _DEFAULT_IMPLICIT as _default_imp
-            unit_imp_rules = (ctx_pass.unit_implicit_rules or {}).get(unit_key, _default_imp)
-
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
-            parent_unit_name=getattr(self, '_current_parent_unit_name', ''),
-            result_name=cur_result_name,
+            parent_unit_name=getattr(self, '_current_parent_unit_name', ''),            result_name=cur_result_name,
             entry_names=getattr(self, '_current_entry_names', set()).copy(),
-            unit_params=getattr(self, '_current_unit_params', set()).copy(),
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
-            unit_char_vars=unit_char_vars,
-            implicit_rules=dict(unit_imp_rules),
+            unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
             all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
@@ -226,9 +196,9 @@ class LowerToCppIRPass(Pass):
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
+            implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
-            param_assumed_size=ctx_pass.param_assumed_size or {},
             all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
@@ -768,9 +738,10 @@ class LowerToCppIRPass(Pass):
         self._stmt_func_names: set = ctx.stmt_func_names.copy()
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
+        ctx.global_symbols.set_current_unit(self._current_unit_name)
         self._current_file_id = file_id
-        self._current_unit_params = {hp.name.lower() for hp in hu.params}
         self._current_optional_params = {hp.name.lower() for hp in hu.params if hp.is_optional}
+        self._current_unit_param_names = {hp.name.lower() for hp in hu.params}
         self._current_entry_names = {e.name.lower() for e in hu.entries}
         self._current_contained_names = {c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
         raw_result_name = getattr(hu, 'result_name', '').lower() if hasattr(hu, 'result_name') else ''
@@ -869,7 +840,6 @@ class LowerToCppIRPass(Pass):
                     prev_type = seen_var_decls[key]
                     # If previous was scalar and current is array-type, upgrade
                     from src.cpp_ir.cpp_types import CppArrayType as _CAT2
-                    from src.passes.infrastructure import is_void_cpp_type as _isvoid
                     cur_is_arr = isinstance(s.type, _CAT2)
                     prev_is_arr = isinstance(prev_type, _CAT2)
                     if cur_is_arr and not prev_is_arr:
@@ -945,11 +915,10 @@ class LowerToCppIRPass(Pass):
         filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
         implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
         body = implicit_decls + body
-        # Register implicit var names in declared so SAVE hoisting can find them
-        # ctx.global_symbols is flat across all units — a variable name may
-        # have array type from another unit's declaration (e.g. CONTAM's
-        # INTEGER A(600,600) contaminating the main program's scalar A).
-        # Use the per-unit implicit type which is correct for this unit.
+        # Register implicit var names in declared so SAVE hoisting can find them.
+        # filtered_implicit comes from this unit's implicit rules, so its types
+        # are correct for this unit (never skewed by another unit's same-named
+        # variable).
         for vname, cpp_type in filtered_implicit.items():
             if vname not in declared:
                 declared[vname] = cpp_type
@@ -992,75 +961,12 @@ class LowerToCppIRPass(Pass):
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
                     body.insert(0, CppVarDecl(name=decl_name, type=gs_sym.cpp_type, init="{0}"))
 
-        # ── Compute per-unit SAVE variable names ──
-        # ctx.global_symbols.is_save is flat across all units, so a
-        # variable name can be marked is_save by one unit's DATA/SAVE
-        # and incorrectly affect another unit's variable with the same
-        # name.  We scan the current unit's body directly to determine
-        # which variables are actually SAVE'd / DATA-initialized here.
-        local_save_vars: Set[str] = set()
-        has_bare_save = False
-        from src.hir.nodes import HirDataStmt as _HirDataStmt, HirDeclaration as _HirDecl
-        for _s in hu.body:
-            if isinstance(_s, _HirDecl):
-                _vt = _s.var_type.upper()
-                if _vt == "SAVE":
-                    if not _s.variables:
-                        has_bare_save = True
-                    else:
-                        for _sym in _s.variables:
-                            if _sym.name:
-                                local_save_vars.add(_sym.name.lower())
-                elif _vt not in ("SAVE", "PARAMETER", "EXTERNAL", "COMMON",
-                                 "IMPLICIT", "NAMELIST", "DIMENSION"):
-                    _save_attr = "SAVE" in [a.upper() for a in _s.attributes]
-                    for _sym in _s.variables:
-                        # F90 SAVE attribute on a type declaration (integer,save :: x)
-                        # or an F90 initialization (integer :: x = 1, implies SAVE).
-                        if _sym.name and (_save_attr or _sym.init_value is not None):
-                            local_save_vars.add(_sym.name.lower())
-            elif isinstance(_s, _HirDataStmt):
-                for _pair in _s.pairs:
-                    _target_base = _pair.target.lower().split('(')[0]
-                    if _target_base:
-                        _gs_sym = gs.get(_target_base)
-                        if _gs_sym and _gs_sym.is_common:
-                            continue
-                        local_save_vars.add(_target_base)
-        # Collect entry param names (if any)
+        # ── ENTRY param names (excluded from file-scope hoisting) ──
         entry_param_names = set()
         if hu.entries:
             for entry in hu.entries:
                 for hp in entry.params:
                     entry_param_names.add(hp.name.lower())
-        # Parent function name and ENTRY names are function names, not storage
-        # variables. Exclude them from all hoisting to avoid name clash with
-        # the mangled C function name (e.g. `ifunc_` as static vs function).
-        _entry_func_names: set = {hu.name.lower()} if hu.name else set()
-        _entry_func_names.update(e.name.lower() for e in hu.entries if e.name)
-        if has_bare_save:
-            for _vname in declared:
-                if _vname in _entry_func_names:
-                    continue
-                if _vname not in param_names and _vname not in entry_param_names:
-                    local_save_vars.add(_vname)
-        if ctx.fno_automatic:
-            if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
-                for _vname in declared:
-                    _gs_sym = gs.get(_vname)
-                    if _gs_sym and (_gs_sym.is_parameter or _gs_sym.is_common or _gs_sym.is_external):
-                        continue
-                    if _vname in _entry_func_names:
-                        continue
-                    if _vname not in param_names and _vname not in entry_param_names:
-                        local_save_vars.add(_vname)
-        # NOTE: ENTRY points share the parent subroutine's local variable
-        # stack frame only WITHIN one invocation.  Since a call to one entry
-        # never falls through into another entry point, non-SAVE locals must
-        # stay function-local (fresh per call) — hoisting them to file-level
-        # statics would wrongly make them persist across calls.  Only
-        # genuinely SAVE'd/DATA-initialized variables (already in
-        # local_save_vars) are hoisted below.
 
         # ── Hoist SAVE-d variables to file statics ──
         shared_var_names: set = set()
@@ -1099,19 +1005,15 @@ class LowerToCppIRPass(Pass):
             if vname in equiv_var_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
+            # (SaveParamPass records SAVE / F90-init / DATA / bare-SAVE /
+            # -fno-automatic per unit on the scoped table).
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
             is_save = gs_sym and getattr(gs_sym, 'is_save', False)
-            is_entry_shared = bool(hu.entries) and vname in local_save_vars
-            if not (is_save or is_entry_shared):
+            if not is_save:
                 continue
             # Skip COMMON variables — they are handled by F2C_COMMON bindings
             if gs_sym and gs_sym.is_common:
-                continue
-            # global_symbols.is_save is flat — verify SAVE flag
-            # originates from current unit, not from another unit
-            # sharing the same variable name.
-            if vname not in local_save_vars:
                 continue
             # Skip assumed-size arrays — they have no compile-time known extent,
             # and the local declaration (from a DIMENSION or type declaration in
@@ -1173,9 +1075,8 @@ class LowerToCppIRPass(Pass):
         # ── EQUIVALENCE aliases ──
         if equiv_groups:
             from src.lowering.equiv_hir import emit_equiv_aliases
-            symtab = _SymtabWrapper(ctx.global_symbols)
             emit_equiv_aliases(body, equiv_groups, declared,
-                               symtab=symtab, int_width=ctx.int_width)
+                               symtab=ctx.global_symbols, int_width=ctx.int_width)
             # Hoist equivalence BUFFER to file scope when any member is
             # SAVE'd (e.g. DATA-initialized).  The buffer provides shared
             # static storage; local arr_view aliases point into it.
@@ -1203,106 +1104,22 @@ class LowerToCppIRPass(Pass):
                     body = _new_body
 
         # ── COMMON refs (filter to only blocks this unit references) ──
-        from src.hir.nodes import HirDeclaration as _HirD, HirDim as _HirDim
-        unit_common_block_names: Set[str] = set()
-        # Collect per-unit DIMENSION declarations so COMMON variables in this
-        # unit use their own declared array size, not the merged max from
-        # CommonLayoutPass (which may aggregate sizes across all units).
-        unit_var_extents: Dict[str, List[str]] = {}
-        for s in hu.body:
-            if isinstance(s, _HirD):
-                if s.var_type == "COMMON":
-                    cn = s.common_name.lower() if s.common_name else "_blank_"
-                    unit_common_block_names.add(cn)
-                    for v in s.variables:
-                        vn = v.name.lower()
-                        if v.dimensions:
-                            extents = []
-                            for d in v.dimensions:
-                                if isinstance(d, _HirDim) and d.upper is not None:
-                                    lb = d.lower if d.lower is not None else 1
-                                    extents.append(str(d.upper - lb + 1))
-                                elif isinstance(d, _HirDim) and d.dim_expr:
-                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
-                                else:
-                                    extents.append("0")
-                            if extents:
-                                unit_var_extents[vn] = extents
-                        elif vn not in unit_var_extents:
-                            unit_var_extents[vn] = []
-                elif s.var_type not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE"):
-                    for v in s.variables:
-                        vn = v.name.lower()
-                        if v.dimensions:
-                            extents = []
-                            for d in v.dimensions:
-                                if isinstance(d, _HirDim) and d.upper is not None:
-                                    lb = d.lower if d.lower is not None else 1
-                                    extents.append(str(d.upper - lb + 1))
-                                elif isinstance(d, _HirDim) and d.dim_expr:
-                                    extents.append(d.dim_expr if d.dim_expr not in ("*", ":") else "0")
-                                else:
-                                    extents.append("0")
-                            if extents and extents != ["0"]:
-                                unit_var_extents[vn] = extents
-                        if hasattr(v, 'cpp_type') and v.cpp_type:
-                            from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
-                            ct = v.cpp_type
-                            if isinstance(ct, _CppArrT) and ct.extents and vn not in unit_var_extents:
-                                unit_var_extents[vn] = list(ct.extents)
-        # Per-unit implicit type overrides for COMMON variables.
-        # Each file may have different IMPLICIT rules for the same COMMON
-        # variable (e.g., one file has IMPLICIT INTEGER (A-Z), another
-        # doesn't).  Use per-unit rules for COMMON variables that are NOT
-        # explicitly typed (via a type-declaration statement) in this unit.
-        unit_explicit_declared: Set[str] = set()
-        for s in hu.body:
-            if isinstance(s, _HirD):
-                vt = s.var_type
-                if vt not in ("COMMON", "PARAMETER", "IMPLICIT", "EXTERNAL", "SAVE", "NAMELIST"):
-                    for v in s.variables:
-                        if v.name:
-                            unit_explicit_declared.add(v.name.lower())
-        unit_key = (hu.file_id, hu.name.lower()) if (hu.file_id and hu.name) else None
-        unit_imp_rules = ctx.unit_implicit_rules.get(unit_key, {}) if (unit_key and ctx.unit_implicit_rules) else {}
-        # Per-block COMMON member names THIS unit declares.  Matching must be
-        # per block: a variable declared in /SYSTEM/ by this unit may share a
-        # name with a member of the merged /blank/ layout (from another file),
-        # and must NOT be bound into /blank/.
-        unit_common_members_by_block: Dict[str, Set[str]] = {}
+        from src.hir.nodes import HirDeclaration as _HirD
+        # COMMON member names THIS unit declares (for binding/skip decisions).
+        # The per-unit COMMON member view (dims/types) is read from the scoped
+        # symbol table inside build_common_bindings.
         unit_common_member_names = set()
         for s in hu.body:
             if isinstance(s, _HirD) and s.var_type == "COMMON":
-                cn = s.common_name.lower() if s.common_name else "_blank_"
-                mset = unit_common_members_by_block.setdefault(cn, set())
                 for v in s.variables:
                     if v.name:
-                        mset.add(v.name.lower())
                         unit_common_member_names.add(v.name.lower())
-        from src.cpp_ir.cpp_types import CppFundamentalType as _CppFT
-        unit_common_var_types: Dict[str, CppType] = {}
-        for vname in unit_common_member_names:
-            if vname in unit_explicit_declared:
-                continue
-            # Cray pointer variables have cpp_type=f2c_i8 (set by SymbolCollectorPass)
-            # — skip implicit-type override to preserve the correct integer type.
-            _gs = ctx.global_symbols.get(vname) if ctx.global_symbols else None
-            if _gs and getattr(_gs, 'cpp_type', None) and \
-               hasattr(_gs.cpp_type, 'name') and _gs.cpp_type.name == 'f2c_i8':
-                continue
-            first_letter = vname[0] if vname else 'i'
-            fort_type = unit_imp_rules.get(first_letter, "REAL")
-            if fort_type == "INTEGER":
-                per_unit_t = _CppFT("f2c_integer", ctx.int_width or 4)
-            elif fort_type == "COMPLEX":
-                per_unit_t = _CppFT("f2c_complex", (ctx.real_width or 4) * 2)
-            elif fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-                per_unit_t = _CppFT("f2c_double", 8)
-            elif fort_type == "LOGICAL":
-                per_unit_t = _CppFT("f2c_logical", ctx.int_width or 4)
-            else:
-                per_unit_t = _CppFT("f2c_real", ctx.real_width or 4)
-            unit_common_var_types[vname] = per_unit_t
+        # Block names THIS unit references — from the current unit's scope.
+        ref_block_names = set()
+        for n in ctx.global_symbols.current_scope_keys():
+            _s = ctx.global_symbols.lookup_current(n)
+            if _s is not None and _s.is_common and _s.common_name:
+                ref_block_names.add(_s.common_name.lower())
         # In multi-file BLOCK DATA scenarios, "C++ side" subroutines
         # (convention: name prefix "cpp_") should not bind the last
         # BLOCK DATA-initialized COMMON member as a common_ref.
@@ -1314,7 +1131,7 @@ class LowerToCppIRPass(Pass):
         if _bd_inits and name.startswith('cpp_') and not is_prog and not is_mod:
             for _bd in _bd_inits:
                 _cn = _bd.get("common_name", "")
-                if _cn.lower() in unit_common_block_names:
+                if _cn.lower() in ref_block_names:
                     _init_vars = _bd.get("vars", [])
                     if _init_vars:
                         _last = _init_vars[-1][0].lower()
@@ -1322,9 +1139,8 @@ class LowerToCppIRPass(Pass):
 
         common_body, unit_commons, safe_comm_names = self._build_common_bindings(
             common_blocks, unit_common_member_names, param_names,
-            unit_common_block_names, unit_var_extents, unit_common_var_types,
+            gs=ctx.global_symbols,
             exclude_vars=_exclude_vars,
-            unit_common_members=unit_common_members_by_block,
             default_int_width=ctx.int_width)
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
@@ -1479,11 +1295,11 @@ class LowerToCppIRPass(Pass):
             contains_lambdas: List[CppStatement] = []
             # Save parent context (naming + ret_type + contained)
             saved_unit_name = self._current_unit_name
-            saved_unit_params = self._current_unit_params
             saved_optional_params = self._current_optional_params
             saved_entry_names = self._current_entry_names
             saved_contained_names = self._current_contained_names
             saved_result_name = self._current_result_name
+            saved_unit_param_names = self._current_unit_param_names
             saved_ret_type = ret_type
             for child_hu in hu.contains:
                 c_name = child_hu.name.lower()
@@ -1492,8 +1308,9 @@ class LowerToCppIRPass(Pass):
 
                 # Set naming context to child for return variable mapping
                 self._current_unit_name = c_name
-                self._current_unit_params = {hp.name.lower() for hp in child_hu.params}
+                ctx.global_symbols.set_current_unit(c_name)
                 self._current_optional_params = {hp.name.lower() for hp in child_hu.params if hp.is_optional}
+                self._current_unit_param_names = {hp.name.lower() for hp in child_hu.params}
                 self._current_entry_names = set()
                 _c_result_name = getattr(child_hu, 'result_name', '').lower() if hasattr(child_hu, 'result_name') else ''
                 if _c_result_name:
@@ -1552,11 +1369,12 @@ class LowerToCppIRPass(Pass):
                 ))
             # Restore parent naming context
             self._current_unit_name = saved_unit_name
-            self._current_unit_params = saved_unit_params
+            ctx.global_symbols.set_current_unit(saved_unit_name)
             self._current_optional_params = saved_optional_params
             self._current_entry_names = saved_entry_names
             self._current_contained_names = saved_contained_names
             self._current_result_name = saved_result_name
+            self._current_unit_param_names = saved_unit_param_names
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
@@ -1723,9 +1541,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_assign as _impl
         return _impl(stmt, self._build_lower_ctx())
 
-    def _lower_hir_call(self, stmt, ctx):
-        """Lower HirCall to list of CppStatement(s) — delegates to call_hir."""
-        return _lower_call(stmt, self._build_lower_ctx())
 
     @staticmethod
     def _is_simple_var(expr) -> bool:
@@ -1772,17 +1587,12 @@ class LowerToCppIRPass(Pass):
 
     @staticmethod
     def _build_common_bindings(common_blocks, declared_names, param_names,
-                               unit_common_block_names=None,
-                               unit_var_extents=None,
-                               unit_var_types=None,
+                               gs=None,
                                exclude_vars=None,
-                               unit_common_members=None,
                                default_int_width=4):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
-                                      unit_common_block_names, unit_var_extents,
-                                      unit_var_types, exclude_vars,
-                                      unit_common_members,
+                                      gs=gs, exclude_vars=exclude_vars,
                                       default_int_width=default_int_width)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
@@ -1804,7 +1614,6 @@ class LowerToCppIRPass(Pass):
         lower_ctx = self._build_lower_ctx()
         return _lower_io(stmt, lower_ctx,
                         format_labels=lower_ctx.format_labels,
-                        cat_counter=getattr(self, '_io_cat_counter', 0),
                         hir_units=ctx.hir_units)
 
     def _lower_hir_select_case(self, stmt, hu, ctx, declared):

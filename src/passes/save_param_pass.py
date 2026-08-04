@@ -27,7 +27,9 @@ class SaveParamPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         for hu in ctx.hir_units:
+            ctx.global_symbols.set_current_unit(hu.name.lower())
             self._scan_hir(hu, ctx)
+        ctx.global_symbols.set_current_unit(None)
 
         return PassResult.success(input_data)
 

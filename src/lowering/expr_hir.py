@@ -14,7 +14,7 @@ import re
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
-    CppF2CAbiCall, CppArrayRef, CppVoidPtrCast, CppStringLiteral,
+    CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
@@ -42,8 +42,8 @@ class LowerContext:
     parent_unit_name: str = ""              # parent function name (for ENTRY context)
     result_name: str = ""                   # RESULT clause variable (empty if none)
     entry_names: Set[str] = field(default_factory=set)  # ENTRY point names
-    unit_params: Set[str] = field(default_factory=set)   # current unit param names
     optional_params: Set[str] = field(default_factory=set)  # OPTIONAL param names
+    unit_param_names: Set[str] = field(default_factory=set)  # current unit's OWN signature params
 
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)
@@ -65,10 +65,6 @@ class LowerContext:
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)
-    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first-letter → Fortran type (per unit)
-
-    # ── Per-unit character variables ──
-    unit_char_vars: Set[str] = field(default_factory=set)  # CHARACTER var names in current unit
 
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
@@ -96,11 +92,13 @@ class LowerContext:
     # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
     callee_signatures: Dict[str, Any] = field(default_factory=dict)
     subroutine_entry_names: Set[str] = field(default_factory=set)
-    param_assumed_size: Dict[tuple, dict] = field(default_factory=dict)
 
     # ── Module rename map (USE rename: local → original) ──
     file_id: str = ""  # current unit's file_id for rename map lookup
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
+
+    # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
+    implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
 
     # ── Function call targets (for distinguishing function decls from vars) ──
     all_call_targets: Set[str] = field(default_factory=set)
@@ -112,6 +110,15 @@ class LowerContext:
 # ═══════════════════════════════════════════════════════════════════
 # Main dispatcher
 # ═══════════════════════════════════════════════════════════════════
+
+def _is_unit_param(name: str, ctx: LowerContext) -> bool:
+    """Whether *name* is a dummy parameter of the current program unit.
+
+    Resolved from the scoped symbol table (LLVM-style: parameter role is a
+    symbol attribute, not a sidecar set).
+    """
+    return ctx.global_symbols.is_dummy_param(name)
+
 
 def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
     """Convert a HIR expression to a CppExpression node.
@@ -253,15 +260,6 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
     return CppLiteral(value=str(value))
 
 
-def _extract_complex_part(v) -> str:
-    """Extract a C++ literal string from a complex component."""
-    if isinstance(v, dict):
-        raw = str(v.get("value", "0.0"))
-        raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
-        return raw
-    raw = str(v)
-    raw = re.sub(r'_[a-zA-Z_]\w*$', '', raw)
-    return raw
 
 
 def resolve_rename(name: str, ctx: LowerContext) -> str:
@@ -325,7 +323,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).
     # E.g. subroutine param 'size' collides with intrinsic SIZE → use 'size_'.
-    if name in ctx.unit_params:
+    if _is_unit_param(name, ctx):
         sym = ctx.global_symbols.get(name)
         if sym and sym.cpp_name:
             return CppVariableRef(name=sym.cpp_name)
@@ -370,7 +368,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
 
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
-    is_param = name in ctx.unit_params
+    is_param = _is_unit_param(name, ctx)
     safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
@@ -468,23 +466,21 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         or (isinstance(_cpp_t, _CAT) and is_param)
     )
     if use_cstyle:
-        # Get lower bounds — prefer per-unit param info (more reliable
-        # than global_symbols which may be overwritten by other units).
+        # Get lower bounds — per-unit param info (declared extents of this
+        # unit's own dummy parameter).
         _param_lbs: List[str] = []
         _param_extents: List[str] = []
         _param_is_arr = False
         is_assumed_ptr = False
         if is_param:
-            _psz = ctx.param_assumed_size.get((ctx.unit_name, name), {})
-            is_assumed_ptr = _psz.get("is_assumed_size", False)
-            _param_is_arr = bool(_psz.get("extents", []))
-            _param_extents = _psz.get("extents", [])
-            _param_lbs = _psz.get("lower_bounds", [])
-            if not is_assumed_ptr:
-                is_assumed_ptr = (
-                    isinstance(_cpp_t, _CAT)
-                    and getattr(_cpp_t, 'is_assumed_size', False)
-                )
+            # Param dims come from the symbol's own CppArrayType (resolved for
+            # this unit's scope) — no sidecar assumed-size table needed.
+            _ct = _cpp_t if isinstance(_cpp_t, _CAT) else None
+            if _ct is not None:
+                is_assumed_ptr = getattr(_ct, 'is_assumed_size', False)
+                _param_is_arr = True
+                _param_extents = list(_ct.extents)
+                _param_lbs = list(_ct.lower_bounds)
         lbs = _param_lbs or (getattr(_cpp_t, 'lower_bounds', [])
                              if isinstance(_cpp_t, _CAT) else [])
         adj_indices = []
@@ -505,8 +501,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
             # Non-assumed-size array params are wrapped in f2c::arr by
             # the void* deref block → use operator() via CppFortranArrayRef.
-            # Use HirParam type (more reliable than global_symbols which may
-            # be contaminated by ENTRY params with different types).
+            # Use HirParam type (this unit's own dummy parameter declaration).
             if not _param_is_arr:
                 _param_is_arr = isinstance(_cpp_t, _CAT)
             if _param_is_arr:
@@ -568,7 +563,10 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # Use cpp_name from DeclResolutionPass if available
     sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(expr.name.lower())
 
-    if is_char:
+    if is_char or (is_char_arr and indices):
+        # Character (or character-element array) substring with an array
+        # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi).  The array index
+        # selects the element, then the substring range applies to it.
         return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=False, indices=indices)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
@@ -577,9 +575,10 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType2
         is_assumed = (isinstance(sym.cpp_type, _CppArrType2)
                       and getattr(sym.cpp_type, 'is_assumed_size', False))
-        if not is_assumed and ctx.unit_name:
-            _psz = ctx.param_assumed_size.get((ctx.unit_name, sname), {})
-            is_assumed = _psz.get("is_assumed_size", False)
+        if not is_assumed:
+            _csym = ctx.global_symbols.lookup_current(sname)
+            if _csym is not None and isinstance(_csym.cpp_type, _CppArrType2):
+                is_assumed = getattr(_csym.cpp_type, 'is_assumed_size', False)
         if is_assumed:
             idx = CppLiteral(value=f"({lo_s} - 1)")
             return CppArrayRef(name=sname, indices=[idx])
@@ -862,7 +861,6 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         if callee_params and i < len(callee_params):
             return callee_params[i]
         return None
-        return None
 
     is_stmt_func = name in ctx.stmt_func_names
 
@@ -918,7 +916,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                     cpp_len = getattr(a_sym.cpp_type, 'length', 0)
                     if isinstance(cpp_len, int) and cpp_len > 0:
                         hidden_len_args.append(CppLiteral(value=str(cpp_len)))
-                    elif a.name.lower() in ctx.unit_params:
+                    elif _is_unit_param(a.name.lower(), ctx):
                         hidden_len_args.append(CppVariableRef(
                             name=f"_f2c_len_{a.name.lower()}_safe"))
                     else:
@@ -946,7 +944,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
     # ── Function pointer parameter ──
-    if name in ctx.unit_params:
+    if _is_unit_param(name, ctx):
         from src.abi.calling import param_void_ptr_name as _pvn
         from src.cpp_ir.nodes import CppParam as _CppParam
         from src.cpp_ir.expressions import CppFunctionPtrCall

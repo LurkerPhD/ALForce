@@ -39,7 +39,6 @@ class CppFundamentalType(CppType):
     """A primitive C++ type (e.g. ``f2c_integer``, ``f2c_real``)."""
     name: str = ""
     size: int = 4  # bytes
-    is_signed: bool = True
 
 
 _FUNDAMENTAL_TYPE_MAP: Dict[str, CppFundamentalType] = {}

@@ -253,7 +253,17 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 
 ### 步骤 4 — 构建最小测试案例
 
-遵循与 `extract-f2c-gap` 相同的**有效性标准**（参见下面的[合法测试案例](#什么是合法的最小测试案例)）。
+**选择最便宜的测试格式。** 并非所有差距都需要完整的 e2e 测试（构建 + 运行 + diff）。
+按 [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) 中的**格式阶梯**从最便宜的格式开始：
+
+1. 能否在 **Python 层**断言？（pipeline/CppIR/emitter 输出检查）→ 单元测试 `tests/unit/test_*.py`
+2. 错误是否在**生成的 C++ 文本**上可见？（如 `F2C_COMMON(...)` 绑定顺序、缺失符号、多余的模式）→ `tests/convert_only/<name>.f` + `C CONVERT_ONLY` + `C CHECK:` 断言（无需 g++/运行，`f2c_check.py` grep 生成文本）
+3. 只有构建错误、崩溃或输出 diff 且**无法化简为代码生成层面症状**时，才走 e2e_single / e2e_multi。
+
+运行时 DIFF 往往能化简为代码生成层面症状：先检查生成的 C++——如果发出的代码本身就错，
+convert_only 或单元测试更便宜且同样有决定性。
+
+遵循与 `extract-f2c-gap` 相同的**有效性标准**（按所选格式，参见[合法测试案例](#什么是合法的最小测试案例)）。
 
 **对于单文件案例**（差距隔离在一个 `.f` 文件中）：
 
@@ -308,6 +318,11 @@ git commit -m "gap: <stem> — <简短失败描述>"
 ---
 
 ## 什么是合法的最小测试案例
+
+**合法性标准按所选格式而定。** 格式由 `extract-f2c-gap` 的阶梯决定（单元测试 /
+`convert_only` / e2e_single / e2e_multi），各自的完整标准见
+[`extract-f2c-gap`](../extract-f2c-gap/SKILL.md)。下面第 1–2 条适用于 e2e 格式；
+convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest 断言。
 
 | # | 标准 | 检查方法 |
 |---|------|---------|

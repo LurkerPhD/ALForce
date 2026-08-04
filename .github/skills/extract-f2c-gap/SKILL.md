@@ -1,6 +1,6 @@
 ---
 name: extract-f2c-gap
-description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal standalone test case under tests/. Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
+description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, convert_only, or e2e). Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
 argument-hint: '<path/to/file.f> [more files...] — Extract minimal failing test cases from NASTRAN (or other) Fortran source files'
 user-invocable: true
 ---
@@ -21,28 +21,34 @@ user-invocable: true
 
 ## Output
 
-A minimal `.f` file under `tests/` (or `tests/<test_name>/` for multi-file cases) that:
-1. ✅ **Compiles and runs** with gfortran/ifort (exit 0, produces screen output)
-2. ❌ **deepf2c fails on the complete chain**: conversion → C++ compilation → run → output compare
-   Failure at any link counts: pipeline error, g++ reject, runtime crash, or output diff.
-3. Uses `PRINT *` or `WRITE(*,*)` for output (diff-able)
-   Output should include a self-check: compute the result, compare against an
-   expected value, and print a pass/fail signal. Example:
-   ```fortran
-           IF (RESULT .EQ. EXPECTED) THEN
-               PRINT *, 'OK'
-           ELSE
-               PRINT *, 'FAIL: ', RESULT, EXPECTED
-           END IF
-   ```
-   This lets any reader immediately tell from stdout whether the feature works.
-4. Has a `PROGRAM` entry point (standalone executable)
-5. Is as **small as possible** while still reproducing the failure
-6. Has a header comment tracing back to the **real source file**
+A minimal test case under `tests/` that **demonstrates the failure in the
+cheapest format that can express it**. The extracted case is not always a
+runnable e2e test — a codegen-level symptom is better pinned by a convert_only
+or unit test (no compiler, no runtime, no diff).
+
+### Test Format — cheapest adequate first
+
+| # | Format | Location | Cost | Right when the failure shows up as... |
+|---|--------|----------|------|---------------------------------------|
+| 1 | **unit test** | `tests/unit/test_*.py` (pytest) | Python only, no compiler | A Python-level assertion on pipeline/CppIR/emitter output catches it (e.g. wrong `F2C_COMMON` member order, wrong HIR node, wrong emitted string). |
+| 2 | **convert_only** | `tests/convert_only/<name>.f` with `C CONVERT_ONLY` + `C CHECK: ...` | pipeline + text grep, no g++/run | The wrong behavior is visible in the **generated `.cpp`/`.h` text** (mis-ordered `F2C_COMMON(...)` binding, missing symbol, unexpected emitted pattern). |
+| 3 | **e2e_single** | `tests/e2e_single/<name>.f` | gfortran + g++ + run + diff | The bug only appears at **build or runtime** (g++ rejects generated code, crash, output diff) and fits in one file. |
+| 4 | **e2e_multi** | `tests/e2e_multi/<name>/` (dir + CMakeLists.txt) | multi-file build + run + diff | The failure needs **cross-file interaction** (shared COMMON across units, cross-file CALL, multi-stem coupling). |
+
+Rules:
+- Start at the top; go down only when a cheaper format cannot express the failure.
+- A runtime DIFF often reduces to a codegen-level symptom: inspect the generated
+  C++ first — if the wrong code is emitted, a convert_only or unit test is
+  cheaper and just as decisive.
+- Convert-only tests are single-file (infra limit); cross-file cases still need
+  e2e_multi.
 
 ## What Is a Legal Minimal Test Case
 
-A test case is considered **valid** when it satisfies ALL of:
+Validity criteria are **format-specific**. Pick the format per the ladder above,
+then satisfy that format's criteria.
+
+**e2e formats (e2e_single / e2e_multi)** — valid when ALL of:
 
 | # | Criterion | Check |
 |---|-----------|-------|
@@ -52,7 +58,27 @@ A test case is considered **valid** when it satisfies ALL of:
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
 | 5 | Committed | `git add tests/<name>.* && git commit -m "gap: <feature>"` |
 
-If the first attempt at a minimal case meets criteria 1-4, **commit immediately**.
+**convert_only format** — valid when ALL of:
+
+| # | Criterion | Check |
+|---|-----------|-------|
+| 1 | Declares `C CONVERT_ONLY` | marker comment in the `.f` header |
+| 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates (pattern = what correct output must contain; `f2c_check.py` greps the generated `.cpp`/`.h`) |
+| 3 | deepf2c fails the check now | `python3 run.py --filter <name>` shows FAIL (fails now, passes after the fix) |
+| 4 | Provenance + root-cause comment | header traces back to the real source file |
+| 5 | Committed | `git add tests/convert_only/<name>.f && git commit -m "gap: ..."` |
+
+**unit test format** — valid when ALL of:
+
+| # | Criterion | Check |
+|---|-----------|-------|
+| 1 | Runs deepf2c in-process, or imports the module under test | pytest (see `tests/unit/`) |
+| 2 | Asserts the expected behavior | e.g. `assert bind.members == ['bov', 'mach', 'app']` |
+| 3 | Fails against current `src/`, passes after the fix | `pytest tests/unit/test_<name>.py` |
+| 4 | Provenance comment | traces back to the real source file |
+| 5 | Committed | `git add tests/unit/test_<name>.py && git commit -m "gap: ..."` |
+
+If the first attempt meets its format's criteria, **commit immediately**.
 Do not try to verify it against the original edd loop failure or refine it further.
 A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
 The edd loop will re-verify against the original problem on its next iteration.
@@ -152,18 +178,22 @@ C Original: <specific construct that triggers the gap, e.g. "ENTRY FOO (A, B, C)
 
 ### Step 5 — Verify
 
-The only verification needed is the five criteria above:
+The only verification needed is the format's criteria above:
 
 ```bash
-# 1. Fortran compilation & execution
+# e2e formats — Fortran compilation & execution
 gfortran tests/<name>.f -o /tmp/t_<name> && /tmp/t_<name>
 
-# 2. deepf2c pipeline
-pypy3 run.py --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+# any format — deepf2c pipeline must FAIL now
+python3 run.py --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+
+# unit tests
+pytest tests/unit/test_<name>.py -q
 ```
 
-If both pass (Fortran OK, deepf2c FAIL), **commit immediately** and proceed to
-`deepf2c-tdd`. Do not iterate to make the test case more precise.
+If the format's criteria pass (Fortran OK where required, deepf2c FAIL),
+**commit immediately** and proceed to `deepf2c-tdd`. Do not iterate to make the
+test case more precise.
 
 ### Common Gap Patterns (from NASTRAN)
 

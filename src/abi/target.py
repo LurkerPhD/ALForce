@@ -33,6 +33,66 @@ CXX_KEYWORDS: FrozenSet[str] = frozenset({
 })
 
 
+# ── C standard library global function names ─────────────────────
+# Names declared at GLOBAL namespace scope by the C standard library
+# headers pulled in via runtime/common.h (<math.h>, <stdlib.h>,
+# <cstdio>, <cstring>).  Generated code hoists Fortran locals to file
+# scope as ``static`` (-fno-automatic / SAVE), and e.g.
+# ``static f2c_integer j1`` collides with ``double j1(double)``
+# (first-kind Bessel, <math.h>).  Escape with a trailing ``_`` exactly
+# like C++ keywords.  Names that are ALSO Fortran intrinsics
+# (abs/log/sin/cos/...) are kept here as a second line of defense:
+# DeclResolutionPass's intrinsic-collision rule escapes them for scoped
+# symbols, but paths that only consult ``safe_ident`` (statement
+# functions, ENTRY dummies, etc.) rely on this set.
+
+CLIB_GLOBAL_FUNCTION_NAMES: FrozenSet[str] = frozenset({
+    # <math.h> — C99/C11 math functions
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+    "cbrt", "ceil", "copysign", "cos", "cosh",
+    "erf", "erfc", "exp", "exp10", "exp2", "expm1",
+    "fabs", "fdim", "floor", "fma", "fmax", "fmin", "fmod", "frexp",
+    "hypot", "ilogb",
+    "j0", "j1", "jn",
+    "ldexp", "lgamma", "llrint", "llround", "log", "log10", "log1p",
+    "log2", "logb", "lrint", "lround",
+    "modf", "nan", "nearbyint", "nextafter", "nexttoward",
+    "pow", "remainder", "remquo", "rint", "round",
+    "scalbln", "scalbn", "sin", "sinh", "sqrt",
+    "tan", "tanh", "tgamma", "trunc",
+    "y0", "y1", "yn",
+    # glibc <math.h> extensions that are also declared globally
+    "canonicalize", "drem", "finite", "gamma", "scalb", "significand",
+    # <stdlib.h> — numeric / process helpers
+    "abort", "abs", "atexit", "atof", "atoi", "atol", "atoll",
+    "aligned_alloc",
+    "bsearch", "calloc", "div", "exit", "free", "getenv",
+    "labs", "ldiv", "llabs", "lldiv",
+    "malloc", "mblen", "mbstowcs", "mbtowc", "qsort", "quick_exit",
+    "rand", "realloc", "srand",
+    "strtod", "strtof", "strtol", "strtoll", "strtoul", "strtoull",
+    "strtold", "system",
+    "wcstombs", "wctomb",
+    # <ctime> — time helpers (runtime/fortran_string.h, intrinsics.h
+    # pull these in; TIME/CLOCK are common F77 timing variable names)
+    "asctime", "clock", "ctime", "difftime", "gmtime", "localtime",
+    "mktime", "strftime", "time",
+    # <cstdio> — stream I/O helpers
+    "clearerr", "fclose", "feof", "ferror", "fflush", "fgetc", "fgetpos",
+    "fgets", "fopen", "fprintf", "fputc", "fputs", "fread", "freopen",
+    "fscanf", "fseek", "fsetpos", "ftell", "fwrite", "getc", "getchar",
+    "gets", "perror", "printf", "putc", "putchar", "puts", "remove",
+    "rename", "rewind", "scanf", "setbuf", "setvbuf", "snprintf",
+    "sprintf", "sscanf", "tmpfile", "tmpnam", "ungetc", "vfprintf",
+    "vfscanf", "vprintf", "vscanf", "vsnprintf", "vsprintf", "vsscanf",
+    # <cstring> — string helpers
+    "memchr", "memcmp", "memcpy", "memmove", "memset",
+    "strcat", "strchr", "strcmp", "strcoll", "strcpy", "strcspn",
+    "strdup", "strerror", "strlen", "strncat", "strncmp", "strncpy",
+    "strpbrk", "strrchr", "strspn", "strstr", "strtok", "strxfrm",
+})
+
+
 @dataclass(frozen=True)
 class AbiTarget:
     """Platform-specific ABI conventions for Fortran→C++ translation.
@@ -60,12 +120,13 @@ class AbiTarget:
         return n + self.name_suffix
 
     def safe_ident(self, name: str) -> str:
-        """Escape a C++ identifier if it collides with a reserved keyword.
+        """Escape a C++ identifier if it collides with a reserved keyword
+        or a C standard library global function name.
 
         Memoized: called tens of millions of times during lowering with a
         small identifier vocabulary, so cache hits dominate.
         """
-        if name in self.keywords:
+        if name in self.keywords or name in CLIB_GLOBAL_FUNCTION_NAMES:
             return name + "_"
         return name
 

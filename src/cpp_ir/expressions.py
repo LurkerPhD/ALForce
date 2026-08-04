@@ -496,13 +496,16 @@ class CppF2CCommonBind(CppExpression):
 
     def __post_init__(self):
         if not self.safe_block:
-            from src.abi.mangle import safe_ident
             # Strip exactly ONE trailing underscore (the ABI suffix),
             # so F2C_COMMON(x) → common_binder(x_) matches the symbol.
+            # NOTE: no safe_ident here — safe_block is a F2C_COMMON macro
+            # argument; the macro expands to common_binder(block##_), and
+            # the appended '_' already keeps the token clear of C++ keywords
+            # and C library globals (class_ / system_ are never reserved).
             name = self.block_name
             if name.endswith('_'):
                 name = name[:-1]
-            self.safe_block = safe_ident(name)
+            self.safe_block = name
         if not self.comment_name:
             name = self.block_name
             if name.endswith('_'):

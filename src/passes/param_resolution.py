@@ -201,12 +201,6 @@ class ParamTypeResolutionPass(Pass):
         # ── Collect implicit types for this unit ──
         unit_implicit = impl_types.get((file_id, hu.name.lower()), {})
 
-        # ── Build call target names (params that are function pointers) ──
-        call_target_names: set = set()
-        from src.passes.hir_utils import collect_func_calls
-        for s in hu.body:
-            collect_func_calls(s, call_target_names)
-
         # ── Resolve each param ──
         for hp in hu.params:
             pname = hp.name.lower()
@@ -273,7 +267,10 @@ class ParamTypeResolutionPass(Pass):
                 continue
 
             # 4) Call target → void* (function pointer)
-            if pname in call_target_names:
+            #    The unit's scope symbol records whether this param is called
+            #    as a function inside this unit (SymbolCollector annotates it).
+            _cur = gs.lookup_current(pname) if gs else None
+            if _cur is not None and _cur.used_as_function:
                 hp.cpp_type = CppFundamentalType("void", 0)
                 continue
 

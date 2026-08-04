@@ -48,11 +48,8 @@ class LowerContext:
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)
     all_hir_units: List[Any] = field(default_factory=list)
-    all_unit_names: Set[str] = field(default_factory=set)
-    all_func_names: Set[str] = field(default_factory=set)
     stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
-    shadowed_vars: Set[str] = field(default_factory=set)  # vars whose names shadow function names
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee
 
     # ── ABI / type system ──
@@ -99,9 +96,6 @@ class LowerContext:
 
     # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
     implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
-
-    # ── Function call targets (for distinguishing function decls from vars) ──
-    all_call_targets: Set[str] = field(default_factory=set)
 
     # ── I/O context: True when lowering items within a READ statement ──
     is_read_context: bool = False

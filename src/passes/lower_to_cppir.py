@@ -39,7 +39,7 @@ from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
 from src.lowering.io_hir import lower_io as _lower_io
-from src.passes.hir_utils import collect_func_calls, collect_hir_var_names
+from src.passes.hir_utils import collect_hir_var_names
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -161,7 +161,6 @@ class LowerToCppIRPass(Pass):
             assigned_targets = getattr(unit_flow, 'assigned_targets', {})
         cur_unit = getattr(self, '_current_unit_name', '')
         cur_file_id = getattr(self, '_current_file_id', '')
-        shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
         cur_result_name = getattr(self, '_current_result_name', '')
 
         fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
@@ -179,11 +178,8 @@ class LowerToCppIRPass(Pass):
             unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
             all_hir_units=getattr(self, '_all_hir_units', []),
-            all_unit_names=getattr(self, '_all_unit_names', set()).copy(),
-            all_func_names=getattr(self, '_all_func_names', set()).copy(),
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
-            shadowed_vars=shadowed_by_unit.get(cur_unit, set()).copy(),
             cray_pointer_names=ctx_pass.cray_pointer_names,
             call_arg_counts=ctx_pass.call_arg_counts,
             int_width=ctx_pass.int_width,
@@ -200,7 +196,6 @@ class LowerToCppIRPass(Pass):
             implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
-            all_call_targets=getattr(self, '_all_call_targets', set()).copy(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
         )
@@ -208,88 +203,48 @@ class LowerToCppIRPass(Pass):
     # ── Analysis: survey HIR units before lowering ────────────────────
 
     def _survey_units(self, ctx: PassContext, h_units: list):
-        """Pre-lowering survey: collect unit names, call targets, EXTERNAL symbols.
+        """Pre-lowering survey: cache HIR units and resolve ABI name collisions.
 
-        Populates ``self._all_*`` attributes used by ``_build_lower_ctx()``
-        and downstream lowering modules.  Separated from ``_lower_hir_units``
-        so analysis and lowering are distinct phases.
+        All unit names / per-unit call targets / shadowed variables live on
+        the scoped symbol table (SymbolCollector annotates ``used_as_function``
+        / ``used_as_variable`` per unit scope) — nothing here re-derives them
+        from the HIR.
         """
-        from src.hir.nodes import HirUnitKind
-        from src.passes.hir_utils import collect_hir_var_names
-
         self._all_hir_units = h_units
-        self._all_unit_names = {hu.name.lower() for hu in h_units if hu.name}
-        # Also add contained function names (for build_implicit_decls guard)
-        for hu in h_units:
-            for child in getattr(hu, 'contains', []):
-                if child.name:
-                    self._all_unit_names.add(child.name.lower())
-        self._all_func_names = {hu.name.lower() for hu in h_units
-                                if hu.name and hu.kind == HirUnitKind.FUNCTION}
-        # ENTRY point names
-        for hu in h_units:
-            for entry in getattr(hu, 'entries', []):
-                self._all_unit_names.add(entry.name.lower())
-        # EXTERNAL-declared function names (not function pointer params)
-        all_param_names = set()
-        for hu in h_units:
-            for hp in hu.params:
-                all_param_names.add(hp.name.lower())
+
+        # ── Resolve shadowed-variable collisions with ABI function names ──
+        # When a variable that shadows a procedure name has a safe_ident
+        # (e.g. "case" → "case_" because "case" is a C++ keyword) colliding
+        # with a procedure's ABI-mangled name, rename the variable with a
+        # "_var" suffix to avoid the collision.
         gs = ctx.global_symbols
-        for name, sym in gs.items():
-            if getattr(sym, 'is_external', False) and name not in all_param_names:
-                self._all_unit_names.add(name)
-        # Remove intrinsic names not defined as user subroutines
-        from src.ast_nodes import INTRINSIC_NAMES as _INTRINSICS
-        for intrinsic in _INTRINSICS:
-            if intrinsic.lower() not in {hu.name.lower() for hu in h_units if hu.name}:
-                self._all_unit_names.discard(intrinsic.lower())
-        # Collect call targets — per-unit AND file-level
-        self._all_call_targets: Set[str] = set()
-        self._per_unit_call_targets: Dict[str, Set[str]] = {}
-        for hu in h_units:
-            uname = hu.name.lower()
-            unit_calls: Set[str] = set()
-            for s in hu.body:
-                if type(s).__name__ == 'HirCall' and hasattr(s, 'name'):
-                    tgt = s.name.lower()
-                    unit_calls.add(tgt)
-                    self._all_call_targets.add(tgt)
-                collect_func_calls(s, unit_calls)
-            self._all_call_targets.update(unit_calls)
-            self._per_unit_call_targets[uname] = unit_calls
-
-        # ── Compute shadowed variables per unit ──
-        # A variable name "shadows" a function name when the name exists
-        # as a function/subroutine/entry but is used ONLY as a variable
-        # reference within the current unit (never called as a function).
-        # In that case, the guard in build_implicit_decls must NOT skip it.
-        # The current unit's own name is never shadowed — it always refers
-        # to the function return variable.  Same for ENTRY point names.
-        self._shadowed_vars_by_unit: Dict[str, Set[str]] = {}
-        for hu in h_units:
-            uname = hu.name.lower()
-            var_refs = collect_hir_var_names(hu.body)
-            unit_calls = self._per_unit_call_targets.get(uname, set())
-            entry_names = {e.name.lower() for e in hu.entries}
-            # Names that match a function name AND are used as variables
-            # but NOT called as functions in this unit
-            shadowed = (var_refs & self._all_unit_names) - unit_calls - {uname} - entry_names
-            self._shadowed_vars_by_unit[uname] = shadowed
-
-        # ── Resolve shadowed variable name collisions with ABI function names ──
-        # When a shadowed variable's safe_ident (e.g. "case" → "case_" because
-        # "case" is a C++ keyword) collides with a function's ABI-mangled name
-        # (e.g. SUBROUTINE case → "case_"), rename the variable with "_var"
-        # suffix to avoid the collision.
-        self._abi_unit_names = {emit_abi_func_name(n) for n in self._all_unit_names}
-        for _uname, _shadowed_vars in self._shadowed_vars_by_unit.items():
-            for _var_name in _shadowed_vars:
-                _safe_name = _safe_ident(_var_name)
-                if _safe_name in self._abi_unit_names:
-                    _gs = ctx.global_symbols.get(_var_name)
-                    if _gs and _gs.cpp_name:
-                        _gs.cpp_name = _safe_name + "var"
+        abi_proc_names = {emit_abi_func_name(n) for n in gs.procedure_names()}
+        for _n, _sym in gs.items_global():
+            if _sym.is_external:
+                abi_proc_names.add(emit_abi_func_name(_n))
+        entry_names_by_unit: Dict[str, Set[str]] = {}
+        for _hu in h_units:
+            _ens = {e.name.lower() for e in _hu.entries}
+            if _ens:
+                entry_names_by_unit.setdefault(_hu.name.lower(), set()).update(_ens)
+            for _c in getattr(_hu, 'contains', []):
+                _cens = {e.name.lower() for e in _c.entries}
+                if _cens:
+                    entry_names_by_unit.setdefault(_c.name.lower(), set()).update(_cens)
+        for _uname, _var_name, _sym in gs.items_each_scope():
+            if not _uname:
+                continue
+            if _var_name == _uname or _var_name in entry_names_by_unit.get(_uname, set()):
+                continue
+            if not _sym.used_as_variable or _sym.used_as_function:
+                continue
+            if not (gs.is_function(_var_name)
+                    or (gs.lookup_global(_var_name) is not None
+                        and gs.lookup_global(_var_name).is_external)):
+                continue
+            _safe_name = _safe_ident(_var_name)
+            if _safe_name in abi_proc_names and _sym.cpp_name:
+                _sym.cpp_name = _safe_name + "var"
 
     # ── run ──────────────────────────────────────────────────────────
 
@@ -782,17 +737,6 @@ class LowerToCppIRPass(Pass):
         for hp in hu.params:
             declared[hp.name.lower()] = CppFundamentalType("void", 0)
 
-        # Collect call target names (for EXTERNAL detection)
-        call_target_names = set()
-        for s in hu.body:
-            nm = type(s).__name__
-            if nm == 'HirCall' and hasattr(s, 'name'):
-                call_target_names.add(s.name.lower())
-            # Check all body items for embedded HirFunctionCall
-            collect_func_calls(s, call_target_names)
-        # Store as instance attr for use in downstream processing
-        pass  # call targets now stored in _all_call_targets at file level
-
         # ── Capture implicit types for this unit (used later by build_implicit_decls) ──
         gs = ctx.global_symbols
         implicit_types = ctx.implicit_types or {}
@@ -920,7 +864,7 @@ class LowerToCppIRPass(Pass):
         # they are undefined when the main subroutine is entered directly).
         skip_implicit = set(declared.keys())
         filtered_implicit = {k: v for k, v in unit_implicit.items() if k not in skip_implicit}
-        implicit_decls = self._build_implicit_decls(filtered_implicit, hu.body, body, ctx)
+        implicit_decls = self._build_implicit_decls(filtered_implicit, body, ctx)
         body = implicit_decls + body
         # Register implicit var names in declared so SAVE hoisting can find them.
         # filtered_implicit comes from this unit's implicit rules, so its types
@@ -954,15 +898,12 @@ class LowerToCppIRPass(Pass):
                 continue  # statement function — emitted as lambda
             safe_name = _safe_ident(vname)
             decl_name = gs_sym.cpp_name if gs_sym.cpp_name else safe_name
-            # Skip if the variable (or its safe version) is a known function.
-            # But allow it through if the name is a shadowed variable in this unit
-            # (used as a variable, not called as a function).
-            all_names = getattr(self, '_all_unit_names', set())
-            shadowed_by_unit = getattr(self, '_shadowed_vars_by_unit', {})
-            unit_shadowed = shadowed_by_unit.get(name, set())
-            if ((vname in all_names or safe_name in all_names)
-                    and vname not in unit_shadowed and safe_name not in unit_shadowed):
-                continue
+            # Skip if the variable (or its safe version) is a known procedure
+            # in this unit (not referenced as a variable here).
+            if (gs.is_procedure(vname) or gs.is_procedure(safe_name)):
+                _cur = gs.lookup_current(vname) if gs else None
+                if not (_cur is not None and _cur.used_as_variable):
+                    continue
             if safe_name != vname and vname in declared:
                 already_in_body = any(isinstance(s, CppVarDecl) and s.name.lower() == decl_name.lower() for s in body)
                 if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
@@ -1604,9 +1545,9 @@ class LowerToCppIRPass(Pass):
                 common_data[target_base].append((val_str, mixed))
 
 
-    def _build_implicit_decls(self, unit_implicit, hir_body, body, ctx):
+    def _build_implicit_decls(self, unit_implicit, body, ctx):
         """Build CppVarDecls for implicit variables — delegates to decl_hir."""
-        return _build_implicit_decls(unit_implicit, hir_body, body, self._build_lower_ctx())
+        return _build_implicit_decls(unit_implicit, body, self._build_lower_ctx())
 
     @staticmethod
     def _build_common_bindings(common_blocks, declared_names, param_names,

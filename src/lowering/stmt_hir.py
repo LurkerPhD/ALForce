@@ -1533,7 +1533,6 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     from src.cpp_ir.cpp_types import CppNamedType, CppArrayType as _CppArrType, is_void_cpp_type
 
     stmts = []
-    all_names = ctx.all_unit_names
     hu_name = ctx.unit_name
     # PARAMETER globals are emitted as file-scope constexpr — skip local decls
     param_global_names = {p[0] for p in ctx.param_globals}
@@ -1580,12 +1579,17 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         # Skip COMMON
         if sym.is_common:
             continue
-        # Skip EXTERNAL function names (but not shadowed local variables)
-        if vname in all_names and vname not in ctx.shadowed_vars:
+        # Skip EXTERNAL / project-procedure names unless this unit uses the
+        # name as a variable.  Semantic authority = the unit's own scope
+        # symbol (SymbolCollector annotates usage; see _annotate_unit_usage):
+        #   * used_as_function    → bare type decl is a function return-type
+        #                           declaration (INTEGER XFUNC + XFUNC(...))
+        #   * project procedure name not referenced as a variable → same
+        cur_sym = ctx.global_symbols.lookup_current(vname) if ctx.global_symbols else None
+        if cur_sym is not None and cur_sym.used_as_function:
             continue
-        # Skip names that are used as function call targets in this unit
-        # (bare type declarations like INTEGER XFUNC used as XFUNC(...))
-        if vname in ctx.all_call_targets:
+        if (ctx.global_symbols.is_procedure(vname)
+                and not (cur_sym is not None and cur_sym.used_as_variable)):
             continue
         # Skip Cray pointee (handled by CrayPointerFixupPass)
         if sym.is_cray_pointee:

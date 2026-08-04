@@ -131,7 +131,7 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if not call_args and not alt_returns:
         if name in ctx.contained_names:
             return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
-        if name not in ctx.all_unit_names and ctx.global_symbols.is_dummy_param(name):
+        if not ctx.global_symbols.is_procedure(name) and ctx.global_symbols.is_dummy_param(name):
             # Function pointer parameter with zero args → call through _p_<name>
             from src.abi.calling import param_void_ptr_name
             ptr_name = param_void_ptr_name(CppParam(
@@ -171,14 +171,14 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
 
-    if name not in ctx.all_unit_names and ctx.global_symbols.is_dummy_param(name):
+    if not ctx.global_symbols.is_procedure(name) and ctx.global_symbols.is_dummy_param(name):
         from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
         call_expr = CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void",
             n_args=len(call_args), call_args=call_args)
-    elif name not in ctx.all_unit_names and callee_sym and callee_sym.is_external:
+    elif not ctx.global_symbols.is_procedure(name) and callee_sym and callee_sym.is_external:
         from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
@@ -286,7 +286,7 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
         return None
 
     if strategy == "flush_special":
-        if name not in ctx.all_unit_names:
+        if not ctx.global_symbols.is_procedure(name):
             u = _wrap_arg_passthrough(stmt.args[0], ctx) if stmt.args else CppLiteral(value="6")
             return [CppExprStmt(expr_obj=CppFunctionCall(name=_rn("FLUSH"), args=[u]))]
         return None

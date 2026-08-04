@@ -52,6 +52,7 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 5. **Validation between stages**: `src/cpp_ir/validation.py` checks labels, types, and names. Validation errors are fatal (not warnings) — invalid IR stops the pipeline.
 6. **No circular layer dependencies**: Lowering imports from `cpp_ir` and `abi`, never the reverse. Passes import from `lowering` and `cpp_ir`, never the reverse.
 7. **Runtime naming convention**: `namespace f2c { void cexp(...); }` — no redundant `f2c_` or `fortran_` prefixes in the `f2c` namespace.
+8. **Single source of truth — no extra collections**: The **only** semantic authorities are the scoped symbol table (`ctx.global_symbols`, name→attribute, per-unit scope) and the HIR itself. It is **forbidden** to build extra collections (project-wide unit-name sets, per-unit call-target sets, shadowed-variable sets, `_collect_*_var_names` re-scans, ...) that re-derive what the symbol table already answers — e.g. "is this name a procedure anywhere?" (`is_procedure`), "how is this name used in this unit?" (`used_as_function` / `used_as_variable` on the unit-scope symbol). Lowering must read these from the symbol table, never recompute them from the HIR. Deriving a name→attribute answer via a sidecar set is a scope-pollution patch by another name. (Exceptions: genuinely relational/cross-unit structures — call graph, EQUIVALENCE groups, COMMON layout, module-use maps — belong in `ctx.*` as dedicated pass-produced authoritative structures, not in the symbol table.)
 
 ### Analysis vs Transform vs Emit
 
@@ -265,6 +266,23 @@ Before modifying ANY file under `src/`:
   2. 避免中文在终端、CI、日志工具中的编码/渲染问题
   3. 便于 grep / 脚本化分析 commit 历史
 - 不符合规范的 commit 应被改写（如 `git rebase -i` reword）后合并
+
+---
+
+## 🧠 Knowledge Base Retrieval (External RAG — use FIRST)
+
+A local knowledge base **刀盾** (`kb_rag` MCP server) holds compiler/transpiler reference docs
+(Fortran standard, C++ Core Guidelines, gfortran manual, LLVM/compiler architecture).
+**When a task touches any of these topics, search the KB BEFORE writing code:**
+
+- Fortran syntax / types / intrinsics / I/O  → `search_kb("刀盾", "<query>")`
+- C++ codegen best practices / type mapping / ABI → `search_kb("刀盾", "<query>")`
+- Compiler/IR/pass architecture → `search_kb("刀盾", "<query>")`
+- Numerical precision / ABI compatibility rules → `search_kb("刀盾", "<query>")`
+
+**How to use:** call the `kb_rag` MCP tool `search_kb` with kb=`刀盾` to retrieve relevant
+chunks with source/line citations. Use `answer_question` for a synthesized answer.
+Treat retrieved chunks as authoritative references for the semantic layer.
 
 ---
 

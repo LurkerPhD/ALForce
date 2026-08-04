@@ -15,7 +15,7 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 
 
-def build_implicit_decls(unit_implicit: set, hir_body: list,
+def build_implicit_decls(unit_implicit: set,
                          body: List[CppStatement], ctx: LowerContext) -> List[CppStatement]:
     """Build CppVarDecls for implicit variables not yet declared.
 
@@ -52,8 +52,10 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
             gs_sym = gs.get(vname.lower())
             if not (gs_sym and gs_sym.cpp_name):
                 continue
-        if vname.lower() in ctx.all_unit_names and vname.lower() not in ctx.shadowed_vars:
-            continue
+        if ctx.global_symbols.is_procedure(vname.lower()):
+            _cur = ctx.global_symbols.lookup_current(vname.lower()) if ctx.global_symbols else None
+            if not (_cur is not None and _cur.used_as_variable):
+                continue
         if vname.lower() in ctx.stmt_func_names:
             continue
 
@@ -139,9 +141,11 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
                 pn = sym.cray_pointer_name.lower()
                 ptr_to_pointees.setdefault(pn, set()).add(name.lower())
 
-        hir_var_names = _collect_hir_var_names(hir_body)
-        implicit_var_names = set(unit_implicit)  # dict → set of keys
-        all_unit_vars = implicit_var_names | hir_var_names | body_var_names
+        # Names active in this unit come from the scoped symbol table (the
+        # unit's scope holds its declarations + implicit variables) plus the
+        # CppVarDecls already emitted into the body.  No HIR re-scan.
+        scope_var_names = set(ctx.global_symbols.current_scope_keys()) if ctx.global_symbols else set()
+        all_unit_vars = scope_var_names | body_var_names
         for ptr_name in sorted(cray_ptr_names):
             if ctx.global_symbols.is_dummy_param(ptr_name):
                 continue  # params get void* deref, not local decl
@@ -156,88 +160,3 @@ def build_implicit_decls(unit_implicit: set, hir_body: list,
                     name=safe_name, type=CppFundamentalType("f2c_i8", 8), init="{0}"))
 
     return cray_ptr_decls + pointee_decls + other_decls
-
-
-def _collect_hir_var_names(body: list) -> set:
-    """Recursively collect all variable names referenced in an HIR body.
-
-    Used by build_implicit_decls to determine which Cray pointer variables
-    are in scope for the current unit.
-    """
-    from src.hir.nodes import HirDeclaration as _HirD
-    from src.hir.nodes import HirCall as _HirCall
-    from src.hir.nodes import HirIoStmt as _HirIo
-
-    names = set()
-    for stmt in body:
-        # Direct name attributes
-        for attr in ('name', 'target_name', 'var_name', 'label_variable'):
-            val = getattr(stmt, attr, None)
-            if isinstance(val, str) and val:
-                names.add(val.lower())
-        # HirDeclaration variables
-        if isinstance(stmt, _HirD) and hasattr(stmt, 'variables'):
-            for v in stmt.variables:
-                if hasattr(v, 'name') and v.name:
-                    names.add(v.name.lower())
-        # HirCall args
-        if isinstance(stmt, _HirCall) and hasattr(stmt, 'args'):
-            for a in stmt.args:
-                if hasattr(a, 'name') and a.name:
-                    names.add(a.name.lower())
-        # HirIoStmt io_list
-        if isinstance(stmt, _HirIo) and hasattr(stmt, 'io_list'):
-            for item in stmt.io_list:
-                if isinstance(item, str):
-                    names.add(item.lower())
-                elif hasattr(item, 'name') and item.name:
-                    names.add(item.name.lower())
-        # HirExpression (embedded objects)
-        for attr in ('expr', 'var', 'dest', 'source', 'target'):
-            child = getattr(stmt, attr, None)
-            if child is not None:
-                _collect_hir_expr_names(child, names)
-        # Recurse into sub-blocks (compound statements)
-        for attr in ('body', 'then_body', 'else_body', 'elseif_bodies'):
-            block = getattr(stmt, attr, None)
-            if block:
-                sub = _collect_hir_var_names(block)
-                names.update(sub)
-    return names
-
-
-def _collect_hir_expr_names(expr, names: set):
-    """Recursively collect variable names from an HIR expression tree."""
-    if expr is None:
-        return
-    # Base: named expression
-    name = getattr(expr, 'name', None)
-    if isinstance(name, str) and name:
-        names.add(name.lower())
-    # BinaryOp: left + right
-    left = getattr(expr, 'left', None)
-    if left is not None:
-        _collect_hir_expr_names(left, names)
-    right = getattr(expr, 'right', None)
-    if right is not None:
-        _collect_hir_expr_names(right, names)
-    # UnaryOp: operand
-    operand = getattr(expr, 'operand', None)
-    if operand is not None:
-        _collect_hir_expr_names(operand, names)
-    # ArrayRef: base + indices
-    base = getattr(expr, 'base', None)
-    if base is not None:
-        _collect_hir_expr_names(base, names)
-    for idx in getattr(expr, 'indices', []):
-        _collect_hir_expr_names(idx, names)
-    # FunctionCall: args
-    for arg in getattr(expr, 'args', []):
-        _collect_hir_expr_names(arg, names)
-    # DataRef / MemberAccess chain
-    inner = getattr(expr, 'inner', None)
-    if inner is not None:
-        _collect_hir_expr_names(inner, names)
-    target = getattr(expr, 'target', None)
-    if target is not None:
-        _collect_hir_expr_names(target, names)

@@ -111,7 +111,8 @@ class HirSymbol:
     is_public: bool = False            # PUBLIC attribute / module default
     is_private: bool = False           # PRIVATE attribute / module member
     # ── Procedure attributes ──
-    is_pure: bool = False              # PURE procedure
+    is_procedure: bool = False           # this name is a program unit / ENTRY (global scope)
+    is_pure: bool = False                # PURE procedure
     # ── Cray pointer ──
     is_cray_pointee: bool = False      # pointee of a Cray pointer
     cray_pointer_name: str = ""        # name of the Cray pointer variable
@@ -122,6 +123,13 @@ class HirSymbol:
     dimensions: List[HirDim] = field(default_factory=list)
     # ── Role ──
     is_dummy: bool = False               # dummy parameter of a program unit
+    # ── Usage in the owning unit's scope ──
+    # How this name is used inside its own program unit.  The unit's scope is
+    # the semantic authority for "is this name a variable or a procedure":
+    # a name called as a function (or referenced as a variable) inside the
+    # unit is marked here, so lowering never needs to re-scan the HIR body.
+    used_as_function: bool = False       # called as a function/subroutine in this unit
+    used_as_variable: bool = False       # referenced as a variable in this unit
     # ── Statement function ──
     is_stmt_func: bool = False           # F(X) = ... statement function
     stmt_func_params: List[str] = field(default_factory=list)  # dummy arg names

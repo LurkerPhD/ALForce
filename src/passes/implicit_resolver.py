@@ -95,16 +95,30 @@ class ImplicitResolverPass(Pass):
         for (file_id, uname), var_types in implicit_types.items():
             gs.set_current_unit(uname)
             for vname, cpp_type in var_types.items():
-                # Resolve against this unit's scope + global scope only.  A
-                # bare ``get()`` falls back to the flat merged view, which lets
-                # a same-named symbol from ANOTHER program unit (e.g. an array
-                # dummy param ``t(9)``) leak into this unit's implicit variable
-                # and shadow its own scalar type.
-                sym = gs.lookup(vname)
+                # Resolve against THIS unit's scope only.  A bare ``lookup()``
+                # would fall back to the global scope and let a same-named
+                # global symbol (a procedure, a COMMON member, another unit's
+                # entity) absorb this unit's implicit type — and conversely
+                # leave no unit-scope symbol for this implicit variable.  An
+                # implicit variable is private to its program unit: it must get
+                # its own unit-scope symbol.
+                sym = gs.lookup_current(vname)
                 if sym is None:
+                    # A global entity (module variable, cross-unit storage) that
+                    # is NOT a procedure must NOT be shadowed by a unit-local
+                    # implicit symbol — the unit sees it through USE / host
+                    # association.  Only procedures (a same-named SUBROUTINE
+                    # elsewhere) must not absorb the implicit type: an implicit
+                    # variable is private to its program unit.
+                    glob = gs.lookup_global(vname)
+                    if glob is not None and not glob.is_common and not gs.is_procedure(vname):
+                        if glob.cpp_type is None:
+                            glob.cpp_type = cpp_type
+                        continue
                     sym = HirSymbol(
                         name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type,
+                        used_as_variable=True,
                     )
                     gs[vname] = sym
                 elif sym.cpp_type is None:
@@ -115,20 +129,10 @@ class ImplicitResolverPass(Pass):
         # from their own definition (see below); only external call targets
         # need the calling unit's implicit typing, which ForwardDeclPass reads
         # back via ``sym.cpp_type``.
-        all_unit_names = set()
-        for hu in h_units:
-            if hu.name:
-                all_unit_names.add(hu.name.lower())
-            for child in getattr(hu, 'contains', []):
-                if child.name:
-                    all_unit_names.add(child.name.lower())
-            for entry in getattr(hu, 'entries', []):
-                if entry.name:
-                    all_unit_names.add(entry.name.lower())
         for (file_id, uname), f_types in func_call_types.items():
             gs.set_current_unit(uname)
             for fname, cpp_type in f_types.items():
-                if fname in all_unit_names:
+                if gs.is_function(fname):
                     continue
                 sym = gs.lookup(fname)
                 if sym is None:

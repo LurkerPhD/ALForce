@@ -104,6 +104,19 @@ class SymbolCollectorPass(Pass):
         for hu in ctx.hir_units:
             self._collect_from_hir_unit(hu, flags)
 
+        # ── Phase 2: annotate per-unit usage ──
+        # Runs AFTER every unit's declarations and procedure names are
+        # registered, so the flat-lookup guard in _annotate_unit_usage sees
+        # cross-unit symbols (a later file's SUBROUTINE, a host variable, ...)
+        # and never mints a bogus is_external scope symbol for them.
+        def _annotate(hu):
+            self._symbols.set_current_unit(hu.name.lower() if hu.name else None)
+            self._annotate_unit_usage(hu)
+            for child in getattr(hu, 'contains', []):
+                _annotate(child)
+        for hu in ctx.hir_units:
+            _annotate(hu)
+
         # Collection done — clear the current-unit pointer so cross-unit
         # passes read from the global scope (scope 0) until a per-unit
         # pass sets the current unit again.
@@ -140,14 +153,17 @@ class SymbolCollectorPass(Pass):
 
         # ── Register unit symbols ──
         if hu.kind == HirUnitKind.SUBROUTINE:
-            self._symbols.register_function(uname)
             if self._symbols.lookup_global(uname) is None:
                 self._symbols.declare_global(uname, HirSymbol(
                     name=uname, cpp_name=emit_abi_func_name(uname),
+                    is_procedure=True,
                     is_elemental=hu.is_elemental,
                 ))
-            elif hu.is_elemental:
-                self._symbols.lookup_global(uname).is_elemental = True
+            else:
+                _glob = self._symbols.lookup_global(uname)
+                _glob.is_procedure = True
+                if hu.is_elemental:
+                    _glob.is_elemental = True
             for p in hu.params:
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
@@ -156,8 +172,7 @@ class SymbolCollectorPass(Pass):
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename:
-                    self._symbols.register_function(ename)
-                    self._symbols.declare_global(ename, HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename)))
+                    self._symbols.declare_global(ename, HirSymbol(name=ename, cpp_name=emit_abi_func_name(ename), is_procedure=True))
                 for ep in entry.params:
                     if ep.name and not ep.is_alternate_return:
                         eplow = ep.name.lower()
@@ -167,16 +182,19 @@ class SymbolCollectorPass(Pass):
 
         elif hu.kind == HirUnitKind.FUNCTION:
             ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
-            self._symbols.register_function(uname)
             if self._symbols.lookup_global(uname) is None:
                 self._symbols.declare_global(uname, HirSymbol(
                     name=uname, cpp_name=emit_abi_func_name(uname),
                     fortran_type=ret_type_name,
                     cpp_type=hu.return_type,
+                    is_procedure=True,
                     is_elemental=hu.is_elemental,
                 ))
-            elif hu.is_elemental:
-                self._symbols.lookup_global(uname).is_elemental = True
+            else:
+                _glob = self._symbols.lookup_global(uname)
+                _glob.is_procedure = True
+                if hu.is_elemental:
+                    _glob.is_elemental = True
             for p in hu.params:
                 if p.name and not p.is_alternate_return:
                     plow = p.name.lower()
@@ -185,11 +203,11 @@ class SymbolCollectorPass(Pass):
             for entry in hu.entries:
                 ename = entry.name.lower()
                 if ename and self._symbols.lookup_global(ename) is None:
-                    self._symbols.register_function(ename)
                     self._symbols.declare_global(ename, HirSymbol(
                         name=ename, cpp_name=emit_abi_func_name(ename),
                         fortran_type=ret_type_name,
                         cpp_type=hu.return_type,
+                        is_procedure=True,
                     ))
                 for ep in entry.params:
                     if ep.name and not ep.is_alternate_return:
@@ -236,8 +254,10 @@ class SymbolCollectorPass(Pass):
                         self._symbols.declare_global(vname, HirSymbol(name=vname, cpp_name=vname))
 
         # ── Process body declarations ──
+        dummy_names = {hp.name.lower() for hp in hu.params
+                       if hp.name and not hp.is_alternate_return}
         for stmt in hu.body:
-            self._collect_hir_declaration(stmt, flags)
+            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names)
 
         # ── EXTERNAL is a per-unit declaration ──
         # An EXTERNAL dummy argument is a procedure (function pointer), not a
@@ -305,11 +325,60 @@ class SymbolCollectorPass(Pass):
                         extents = [str(d.upper) if d.upper else "0" for d in hdims]
                         sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
 
+        # ── Annotate usage of this unit's scope symbols ──
+        # ``used_as_function`` / ``used_as_variable`` record how each name is
+        # used inside THIS unit.  This is the single authoritative source the
+        # lowering declaration guard consumes; it must never recompute a
+        # per-unit call-target / shadowed-variable set from the HIR.
+        # (Moved to a post-collection phase in run() so all units' declarations
+        #  and procedure names exist before usage is annotated.)
+
         # ── Recurse into CONTAINS ──
         for child in getattr(hu, 'contains', []):
             self._collect_from_hir_unit(child, flags)
 
-    def _collect_hir_declaration(self, stmt, flags: TypeMappingFlags):
+    def _annotate_unit_usage(self, hu):
+        """Mark scope symbols with how this unit uses each name.
+
+        ``used_as_function``: the name is called as a function/subroutine in
+        this unit.  A name with no unit-scope symbol (implicit external call,
+        e.g. ``X = EXT(...)`` without a declaration or EXTERNAL) gets an
+        ``is_external`` scope symbol so it is recognized as a procedure.
+        ``used_as_variable``: the name is referenced as a variable in this
+        unit (assignment target, array ref, I/O item, ...).
+        """
+        from src.passes.hir_utils import collect_func_calls, collect_hir_var_names
+        from src.abi.mangle import safe_ident as _safe_ident
+
+        call_names: Set[str] = set()
+        for s in hu.body:
+            collect_func_calls(s, call_names)
+        for cname in sorted(call_names):
+            sym = self._symbols.lookup_current(cname)
+            if sym is None:
+                # Do NOT mint an is_external scope symbol for a name that is
+                # already defined anywhere (host variable, global procedure,
+                # COMMON member, ...) — e.g. a CONTAINS subprogram calling a
+                # host array element ``a(1)`` which the HIR models as a call.
+                # Such a scope symbol would shadow the real definition in
+                # ``gs.get()`` flat fallback and break array lowering.
+                if self._symbols.get(cname) is not None:
+                    continue
+                # Implicit external call target: keep is_external=False —
+                # is_external is reserved for explicit EXTERNAL declarations
+                # (global scope).  A plain ABI call (F2C_ABI_PROC) with a
+                # forward declaration handles it.
+                sym = HirSymbol(name=cname, cpp_name=_safe_ident(cname))
+                self._symbols.declare_current(cname, sym)
+            sym.used_as_function = True
+
+        for vname in sorted(collect_hir_var_names(hu.body)):
+            sym = self._symbols.lookup_current(vname)
+            if sym is not None:
+                sym.used_as_variable = True
+
+    def _collect_hir_declaration(self, stmt, flags: TypeMappingFlags,
+                                 dummy_names: Set[str] = frozenset()):
         """Extract symbols from a HIR Declaration statement."""
         if not isinstance(stmt, HirDeclaration):
             return
@@ -425,7 +494,15 @@ class SymbolCollectorPass(Pass):
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if vname:
-                    # EXTERNAL names are cross-unit call targets → global scope
+                    # EXTERNAL dummy arguments are procedures passed in by the
+                    # caller (function pointers) — a unit-local role, NOT a
+                    # project-global procedure.  Only non-param EXTERNAL names
+                    # are cross-unit call targets → global scope.
+                    if vname in dummy_names:
+                        _local = self._symbols.lookup_current(vname)
+                        if _local is not None:
+                            _local.is_external = True
+                        continue
                     _ex = self._symbols.lookup_global(vname)
                     if _ex is None:
                         self._symbols.declare_global(

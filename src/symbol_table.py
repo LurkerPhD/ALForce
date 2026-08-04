@@ -15,7 +15,7 @@ implemented for drop-in compatibility with the previous flat
 """
 
 from __future__ import annotations
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from src.hir.nodes import HirSymbol
 
@@ -37,7 +37,6 @@ class ScopedSymbolTable:
         self._scope_units: List[str] = [""]
         self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
         self._current_unit: Optional[str] = None
-        self._function_names: set = set()
         self._intrinsics: Dict[str, HirSymbol] = {}
         self._load_intrinsics()
 
@@ -73,8 +72,17 @@ class ScopedSymbolTable:
         self._current_unit = unit_name.lower() if unit_name else None
 
     def register_function(self, name: str) -> None:
-        """Mark *name* as a subroutine/function/ENTRY (for is_function)."""
-        self._function_names.add(name.lower())
+        """Mark *name* as a subroutine/function/ENTRY.
+
+        Records the procedure role directly on the global-scope symbol
+        (``is_procedure``) — no separate name collection.
+        """
+        low = name.lower()
+        glob = self._scopes[0].get(low)
+        if glob is None:
+            self._scopes[0][low] = HirSymbol(name=low, cpp_name=low, is_procedure=True)
+        else:
+            glob.is_procedure = True
 
     # ── Lookup ────────────────────────────────────────────────────
 
@@ -251,7 +259,26 @@ class ScopedSymbolTable:
     # ── Semantic queries (scoped attribute lookups) ─────────────
 
     def is_function(self, name) -> bool:
-        return name.lower() in self._function_names
+        """Whether *name* is a program unit or ENTRY point (global scope)."""
+        glob = self._scopes[0].get(name.lower())
+        return glob is not None and glob.is_procedure
+
+    def is_procedure(self, name) -> bool:
+        """Whether *name* is a procedure anywhere in the project.
+
+        Covers program units and ENTRY points (global-scope ``is_procedure``
+        symbols) plus EXTERNAL-declared names (global-scope ``is_external``).
+        This is the scoped symbol table's answer to "is this a function name"
+        — callers must NOT re-scan the HIR to recompute a project-wide
+        unit-name set.
+        """
+        low = name.lower()
+        glob = self._scopes[0].get(low)
+        return glob is not None and (glob.is_procedure or glob.is_external)
+
+    def procedure_names(self) -> Set[str]:
+        """All registered procedure names (program units + ENTRY points)."""
+        return {n for n, s in self._scopes[0].items() if s.is_procedure}
 
     def is_dummy_param(self, name) -> bool:
         """Whether *name* is a dummy parameter of the current unit's scope.

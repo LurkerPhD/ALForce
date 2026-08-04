@@ -75,6 +75,10 @@
     {
       "name": "codex",
       "args": ["codex", "exec", "{prompt}", "--model", "xxx", "--sandbox", "workspace-write", "{continue}"]
+    },
+    {
+      "name": "reasonix",
+      "args": ["reasonix", "run", "{prompt}", "{continue}"]
     }
   ]
 }

@@ -280,8 +280,11 @@ class CppGlobalVar:
 class CppCommonBlock:
     """A COMMON block memory region.
 
-    Emitted as weak storage + per-function F2C_COMMON bindings.
-    Storage: ``__attribute__((weak)) char NAME_[SIZE] = {0};``
+    Emitted as common-symbol storage + per-function F2C_COMMON bindings.
+    Storage: ``__attribute__((common)) char NAME_[SIZE];`` — the linker
+    merges same-named common symbols across translation units (like
+    Fortran .comm), so converted units share one allocation instead of
+    accumulating one weak copy per unit in .bss.
     """
     name: str = ""                       # COMMON block name (e.g., "system")
     cpp_name: str = ""                   # mangled C++ name (e.g., "system_")

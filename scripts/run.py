@@ -872,8 +872,11 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False,
         elif lp == "Fortran":
             art = BUILD_DIR / "gen" / name / f"f2c_{name}_{fc_short}"
         elif lp == "f2c":
-            # convert-only test: artifact is the generated .cpp
-            art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+            # convert-only test: artifact is the generated .cpp.  A multi-file
+            # convert (e.g. gap_a82int → main.cpp + na12if.cpp) has no
+            # <name>.cpp, so accept any .cpp in the gen dir.
+            _gd = BUILD_DIR / "gen" / name
+            art = next(_gd.glob("*.cpp"), None) if _gd.is_dir() else None
         ok = bool(art and art.exists())
         reported.add((name, lp))
         if ok:
@@ -901,8 +904,11 @@ def _run_single_config(fc: str, int8: bool, args, update_only: bool = False,
         lp, name = _target_label(t, fc_short)
         if lp == "f2c":
             if t.endswith("_convert") and is_convert_only(name):
-                # convert-only test: artifact is the generated .cpp
-                art = BUILD_DIR / "gen" / name / f"{name}.cpp"
+                # convert-only test: artifact is the generated .cpp.  A
+                # multi-file convert (gap_a82int → main.cpp + na12if.cpp) has
+                # no <name>.cpp, so accept any .cpp in the gen dir.
+                _gd = BUILD_DIR / "gen" / name
+                art = next(_gd.glob("*.cpp"), None) if _gd.is_dir() else None
                 if art and art.exists():
                     ok_list.append(t)
                 else:

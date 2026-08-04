@@ -381,9 +381,16 @@ class FortranLexer:
                     h_end = h_start + count
                     if h_end <= len(text):
                         h_val = text[i:h_end]
-                        self.tokens.append(Token(TokenKind.HOLLERITH, h_val, line, col, self.source_file))
-                        i = h_end
-                        continue
+                    else:
+                        # Hollerith runs past end-of-line: fewer than <count>
+                        # characters remain on the line.  gfortran/ifort accept
+                        # this and pad the missing characters with spaces
+                        # (e.g. "IDAT(1) = 4HRUN" at EOL → "4HRUN ").
+                        content = text[h_start:]
+                        h_val = text[i:h_start] + content + " " * (count - len(content))
+                    self.tokens.append(Token(TokenKind.HOLLERITH, h_val, line, col, self.source_file))
+                    i = h_end
+                    continue
 
             # Hexadecimal: Z'xxx' or X'xxx'
             if c.upper() in ("Z", "X") and i + 1 < len(text) and text[i + 1] in "'\"":

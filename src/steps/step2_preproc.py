@@ -260,6 +260,12 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
       per the compiler's column rules (see _expand_fixed_form_tabs) before
       truncation so the effective column is used
     - Lines with non-blank, non-zero, non-tab in column 6 are continuations
+    - Outside a character literal, a continuation fragment joins DIRECTLY
+      after the previous line's last character — no column-72 filler is
+      inserted, so an identifier split across the break rejoins (verified
+      against gfortran: RDI + US → RDIUS, not "RDI US")
+    - Inside an open character literal, each physical line contributes
+      columns 7-72 including column-filler spaces (F77 standard)
     - A line that ends inside an open character literal forces the next
       non-blank, non-comment line to be a continuation (F77 char-context
       rule) — blank and comment lines in between are skipped without
@@ -353,15 +359,20 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran") -> List[str]:
             # must be trimmed when the next line joins in a character context.
             cur_overflow = max(0, orig_len - _FIXED_FORM_COL_WIDTH)
 
-        # Fixed-format: each physical line contributes columns 7-72
-        # (66 chars). Lines shorter than 72 cols are padded with spaces
-        # before concatenation — this is essential for token splitting
-        # across continuation lines (e.g., DIMENSION + NUMS → DIMENSION NUMS).
-        # Padding is always to 72 regardless of truncation limit, because
-        # it's about continuation-line token alignment, not truncation.
-        if len(line) < _FIXED_FORM_COL_WIDTH:
+        # Fixed-format column-72 filler.  Filler spaces belong to the
+        # logical line ONLY inside a character literal, where each physical
+        # line contributes columns 7-72 (standard F77; gfortran preserves
+        # the filler, ifort strips it below).  Outside a character context
+        # a continuation fragment appends DIRECTLY after the previous line's
+        # last character — inserting filler there would split an identifier
+        # across the break (e.g. "RDI" at the end of a line + "US" on the
+        # continuation line must rejoin as "RDIUS", matching gfortran, not
+        # "RDI US").
+        in_string_now = _is_inside_string(line)
+        fill = prev_in_string or in_string_now
+        if fill and len(line) < _FIXED_FORM_COL_WIDTH:
             line = line + ' ' * (_FIXED_FORM_COL_WIDTH - len(line))
-        cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len)
+        cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len) if fill else 0
 
         cont_char = line[5]
         if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:

@@ -96,6 +96,9 @@ Before implementing:
 - No "flexibility" or "configurability" that wasn't requested.
 - No error handling for impossible scenarios.
 - If you write 200 lines and it could be 50, rewrite it.
+- Minimality is judged *within* the root-cause fix (§5): a smaller change that
+  reads from a proxy instead of the semantic authority is not smaller — it defers
+  the breakage to the next variant.
 
 Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
 
@@ -139,6 +142,35 @@ For multi-step tasks, state a brief plan:
 - Generated `.cpp` files may be modified **only for quick hypothesis validation** — never as the final solution.
 - The permanent fix **must always** be in `src/` (lexer, parser, passes, lowering, or runtime headers).
 - Reason: generated code is ephemeral; regenerating from the same source must reproduce the fix.
+
+### Root Cause = the semantic authority
+
+"Root cause" means the fix reads from the single structure that **defines** the
+Fortran semantics for that behavior — not from a proxy that merely agrees with
+it on the current failing test. A proxy fix passes today and breaks on the next
+variant; the authority fix passes both.
+
+Before committing a fix:
+1. Enumerate every root-cause hypothesis that satisfies the failing test.
+2. If more than one survives, they must be distinguished: add a test that
+   separates them, or pick the hypothesis derived from the semantic authority
+   and explicitly name the others as proxies. Never commit the one that merely
+   agrees with the test.
+3. If the authority fix is larger than the proxy fix, that is not a reason to
+   defer it — a proxy is a symptom fix by another name.
+
+The authority lives in whatever layer defines that behavior: source syntax in
+the lexer/parser, declaration/type semantics in the HIR (e.g. a COMMON
+statement's member order), Fortran→CppIR mapping in lowering, C++ syntax in
+the emitter, C++ runtime semantics in the runtime headers. "Fix at the root"
+means at that layer — not that every fix is an HIR fix.
+
+Worked example (a42a8): the F2C_COMMON member-order bug was fixed by reordering
+bindings from the merged layout to the scope-insertion order. That was a proxy —
+the authority is the unit's own COMMON statement (HIR). The next variant (adr:
+type declarations preceding the COMMON statement) failed again. Asking "which
+structure defines this layout?" at commit time, or adding a distinguishing test,
+would have caught it.
 
 ## 6. Evidence-Based Reasoning Only
 
@@ -215,7 +247,7 @@ Before modifying ANY file under `src/`:
    - ✅ Current deepf2c fails on conversion, build, run, or DIFF for this case
    - ✅ The test can be a single `.f` file or a multi-file directory, as needed
 3. **Commit the failing test case alone** — `git add tests/<name>.* && git commit -m "gap: <description>"`
-4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
+4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Before committing the fix, run the semantic-authority check in §5: the fix must read from the structure that defines the behavior, not a proxy that merely agrees with the test. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
 5. **Full regression** — `python3 run.py -i 8` and `python3 run.py` must show 0 FAIL, 0 new DIFF.
 6. **Commit the fix separately** from the test case.
 

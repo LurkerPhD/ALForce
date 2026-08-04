@@ -79,15 +79,29 @@ class ScopedSymbolTable:
     # ── Lookup ────────────────────────────────────────────────────
 
     def lookup(self, name: str) -> Optional[HirSymbol]:
-        """Innermost-first lookup: current unit scope, then global scope."""
+        """Per-unit name resolution.
+
+        When a current unit is set: the unit's own scope first, then the
+        global scope EXCLUDING COMMON members.  A cross-unit COMMON member is
+        storage layout, not a resolution entity — a unit-local variable that
+        shares its name (e.g. an implicit scalar ``i`` vs another file's
+        ``COMMON /X/ I(100)``) must NOT resolve to it (the recurring
+        scope-pollution class; AGENTS.md §5 — the unit's own declarations are
+        the semantic authority).  Non-COMMON globals (procedures, module
+        variables, Cray pointers) stay visible: they are legitimately
+        cross-unit.  With no current unit set (layout / cross-unit passes),
+        returns the raw global scope.
+        """
         low = name.lower()
         if self._current_unit:
             sc = self._unit_scope.get(self._current_unit)
             if sc and low in sc:
                 return sc[low]
-        if low in self._scopes[0]:
-            return self._scopes[0][low]
-        return None
+            sym = self._scopes[0].get(low)
+            if sym is not None and not sym.is_common:
+                return sym
+            return None
+        return self._scopes[0].get(low)
 
     def lookup_current(self, name: str) -> Optional[HirSymbol]:
         """Lookup restricted to the current unit's scope."""
@@ -136,10 +150,24 @@ class ScopedSymbolTable:
     # ── dict protocol (drop-in for the old flat dict) ─────────────
 
     def get(self, name, default=None):
+        """Dict-protocol get — per-unit resolution.
+
+        Same semantics as ``lookup()`` (unit scope, then non-COMMON global).
+        The flat merged fallback SKIPS COMMON members: a unit-local name must
+        never resolve to a COMMON member the unit never declared (the
+        scope-pollution vector).  Cross-unit structural reads wanting COMMON
+        members call ``lookup_flat()`` / ``lookup_global()`` explicitly.
+        """
         sym = self.lookup(name)
         if sym is not None:
             return sym
-        return self.lookup_flat(name) or default
+        low = name.lower()
+        for sc in reversed(self._scopes):
+            if low in sc:
+                sym = sc[low]
+                if not sym.is_common:
+                    return sym
+        return default
 
     def __getitem__(self, name):
         sym = self.get(name)

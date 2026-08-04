@@ -68,11 +68,17 @@ class TestScopeIsolation:
         st.set_current_unit("polluter")
         assert st.lookup("n").is_array is True
 
-    def test_global_entity_visible_from_unit(self):
+    def test_global_entity_not_visible_from_unit(self):
+        # A cross-unit COMMON member must NOT satisfy a unit-local name
+        # (scope pollution: a local variable sharing the name would be typed
+        # or bound by the global member).  The merged view is available only
+        # through the explicit lookup_flat()/lookup_global().
         st = ScopedSymbolTable()
         st.declare_global("cb_x", _sym("cb_x", is_common=True))
         st.enter_scope("sub")
-        assert st.lookup("cb_x").is_common is True
+        assert st.lookup("cb_x") is None
+        assert st.lookup_global("cb_x").is_common is True
+        assert st.lookup_flat("cb_x").is_common is True
 
     def test_unit_local_shadows_global(self):
         st = ScopedSymbolTable()
@@ -96,15 +102,21 @@ class TestDictProtocol:
 
     def test_get(self):
         st = self._table()
-        assert st.get("x") is not None
-        assert st.get("g") is not None
+        assert st.get("x") is not None          # unit-local resolves
+        assert st.get("g") is not None          # non-COMMON global visible
+        st.declare_global("cm", _sym("cm", is_common=True))
+        assert st.get("cm") is None             # COMMON global hidden from unit
+        assert st.lookup_global("cm") is not None
         assert st.get("missing") is None
         assert st.get("missing", "d") == "d"
 
     def test_getitem_and_contains(self):
         st = self._table()
         assert "x" in st
-        assert "g" in st
+        assert "g" in st                        # non-COMMON global visible
+        st.declare_global("cm", _sym("cm", is_common=True))
+        assert "cm" not in st                   # COMMON global hidden from unit
+        assert st.lookup_flat("cm") is not None
         assert "missing" not in st
         assert st["x"] is not None
         with pytest.raises(KeyError):
@@ -147,10 +159,15 @@ class TestSemanticQueries:
         assert st.is_function("mysub") is True
         assert st.is_function("not_a_function") is False
 
-    def test_flat_fallback_when_no_current_unit(self):
-        # Read sites that never set a current unit still see the merged view
+    def test_flat_fallback_skips_common(self):
+        # With no current unit, get()'s flat merged fallback still resolves
+        # non-COMMON names (cross-unit structural reads) but must never return
+        # a COMMON member the caller never declared.
         st = ScopedSymbolTable()
         st.enter_scope("sub")
         st.declare_current("x", _sym("x"))
+        st.declare_current("cm", _sym("cm", is_common=True))
         st.set_current_unit(None)
-        assert st.get("x") is not None  # flat fallback keeps old behaviour
+        assert st.get("x") is not None   # non-COMMON flat fallback
+        assert st.get("cm") is None      # COMMON hidden
+        assert st.lookup_flat("cm") is not None

@@ -60,7 +60,10 @@ class TestStmtFuncSymbolization:
         hu = HirUnit(kind=HirUnitKind.PROGRAM, name="p", body=[stmt])
         ctx = PassContext()
         ctx.hir_units = [hu]
-        ctx.global_symbols["a"] = type("A", (), {"is_array": True})()
+        # Array-ness is per-unit: declare `a` in unit p's own scope.
+        ctx.global_symbols.enter_scope("p")
+        ctx.global_symbols.declare_current("a", type("A", (), {"is_array": True})())
+        ctx.global_symbols.set_current_unit(None)
         StatementFunctionPass().run(ctx, {})
         assert "a" not in ctx.stmt_func_names
         assert stmt.is_stmt_func is False

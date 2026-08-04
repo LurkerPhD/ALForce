@@ -37,6 +37,7 @@ from src.lowering.stmt_hir import lower_stmt as _lower_stmt
 from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
+from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
 from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_func_calls, collect_hir_var_names
 
@@ -1142,7 +1143,8 @@ class LowerToCppIRPass(Pass):
             common_blocks, unit_common_member_names, param_names,
             gs=ctx.global_symbols,
             exclude_vars=_exclude_vars,
-            default_int_width=ctx.int_width)
+            default_int_width=ctx.int_width,
+            unit_common_order=_collect_unit_common_order(hu.body))
 
         # Remove body-declared CppVarDecls that overlap with COMMON member names
         # (COMMON section already declares them)
@@ -1605,11 +1607,13 @@ class LowerToCppIRPass(Pass):
     def _build_common_bindings(common_blocks, declared_names, param_names,
                                gs=None,
                                exclude_vars=None,
-                               default_int_width=4):
+                               default_int_width=4,
+                               unit_common_order=None):
         """Emit COMMON block member declarations — delegates to common_hir."""
         return _build_common_bindings(common_blocks, declared_names, param_names,
                                       gs=gs, exclude_vars=exclude_vars,
-                                      default_int_width=default_int_width)
+                                      default_int_width=default_int_width,
+                                      unit_common_order=unit_common_order)
 
     def _lower_hir_if(self, stmt, hu, ctx, declared):
         """Lower HirIf — delegates to stmt_hir."""

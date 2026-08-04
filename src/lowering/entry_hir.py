@@ -559,6 +559,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── COMMON refs ──
     from src.lowering.common_hir import build_common_bindings
+    from src.lowering.common_hir import collect_unit_common_order
     from src.hir.nodes import HirDeclaration as _HirD
     entry_skip_names = set()
     for s in entry_body:
@@ -584,7 +585,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     common_entry_decls, _, _ = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
         gs=ctx.global_symbols,
-        default_int_width=ctx.int_width)
+        default_int_width=ctx.int_width,
+        unit_common_order=collect_unit_common_order(hu.body))
     entry_early_decls = common_entry_decls
 
     # ── ASSIGN tracking variable declarations ──

@@ -15,12 +15,38 @@ from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 
 
+def collect_unit_common_order(hu_body) -> Dict[str, List[str]]:
+    """Ordered per-unit COMMON view from the unit's HIR statements.
+
+    Returns ``{block_key: [member names in COMMON statement source order]}``.
+    This is the semantic authority for the layout a unit declares: the
+    runtime binder chains byte offsets sequentially in binding order, so the
+    member order must come from the COMMON statements themselves — NOT from
+    the scoped symbol table's insertion order, which type declarations that
+    precede the COMMON statement would perturb (a proxy, see AGENTS.md §5).
+
+    Members declared across multiple COMMON statements for the same block are
+    concatenated in source order (matching Fortran's cumulative layout).
+    """
+    from src.hir.nodes import HirDeclaration
+    order: Dict[str, List[str]] = {}
+    for stmt in hu_body:
+        if isinstance(stmt, HirDeclaration) and stmt.var_type == "COMMON":
+            key = (stmt.common_name or "_BLANK_").lower()
+            members = order.setdefault(key, [])
+            for v in getattr(stmt, 'variables', []):
+                if v.name and v.name.lower() not in members:
+                    members.append(v.name.lower())
+    return order
+
+
 def build_common_bindings(common_blocks: List[CppCommonBlock],
                           declared_names: Set[str],
                           param_names: Set[str],
                           gs=None,
                           exclude_vars: Optional[Set[str]] = None,
-                          default_int_width: int = 4) -> tuple:
+                          default_int_width: int = 4,
+                          unit_common_order: Optional[Dict[str, List[str]]] = None) -> tuple:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     The per-unit COMMON view (which blocks/members THIS unit declares, and
@@ -29,6 +55,12 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
     ``is_common`` set and the dimensions/types THIS unit declared.  No
     sidecar per-unit collections are needed — the scoped table is the single
     authority (LLVM-style).
+
+    ``unit_common_order`` (when supplied) overrides the ordering: it is the
+    block/member order taken directly from the unit's HIR COMMON statements
+    (see :func:`collect_unit_common_order`).  Scope insertion order is a
+    proxy that reorders members when type declarations precede the COMMON
+    statement, so the HIR order must be preferred whenever it is available.
 
     When ``gs`` is None (no scoped table), falls back to matching by member
     name overlap with ``declared_names``.
@@ -42,52 +74,77 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
     var_decls: List[CppStatement] = []
     unit_commons = []
 
-    # Per-unit COMMON view from the scoped symbol table
+    # Per-unit COMMON view.
+    # ``unit_common_order`` (the unit's HIR COMMON statements in source order)
+    # is the semantic authority for block/member ordering — the runtime
+    # binder chains byte offsets sequentially, so a merged-layout or
+    # scope-insertion order would bind members at wrong offsets when units
+    # declare overlapping blocks differently.  Block-name filtering falls
+    # back to the scoped symbol table only when the HIR order is absent.
     unit_block_names: Set[str] = set()
-    unit_member_by_block: Dict[str, Set[str]] = {}
-    if gs is not None:
+    if unit_common_order is not None:
+        unit_block_names = set(unit_common_order.keys())
+    elif gs is not None:
         for n in gs.current_scope_keys():
             sym = gs.lookup_current(n)
             if sym is not None and sym.is_common and sym.common_name:
-                bk = sym.common_name.lower() if sym.common_name else "_blank_"
-                unit_block_names.add(bk)
-                unit_member_by_block.setdefault(bk, set()).add(n)
+                unit_block_names.add(sym.common_name.lower() if sym.common_name else "_blank_")
 
-    for cb in common_blocks:
-        if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
-            continue
-
-        if gs is not None:
-            cb_key = cb.name.lower() if cb.name else "_blank_"
-            if cb_key not in unit_block_names:
+    if unit_common_order is not None:
+        # Iterate the unit's COMMON statements in source order, resolving
+        # each block to its merged-layout CppCommonBlock object.
+        cb_by_key: Dict[str, CppCommonBlock] = {}
+        for cb in common_blocks:
+            if hasattr(cb, 'cpp_name'):
+                cb_by_key[cb.name.lower() if cb.name else "_blank_"] = cb
+        for key in unit_common_order:
+            cb = cb_by_key.get(key)
+            if cb is not None:
+                unit_commons.append(cb)
+    else:
+        for cb in common_blocks:
+            if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
                 continue
-        else:
-            # Fallback: match by member name overlap (original behavior)
-            cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
-            if not (cb_names & declared_names):
-                continue
 
-        unit_commons.append(cb)
+            if gs is not None:
+                cb_key = cb.name.lower() if cb.name else "_blank_"
+                if cb_key not in unit_block_names:
+                    continue
+            else:
+                # Fallback: match by member name overlap (original behavior)
+                cb_names = {m.name.lower() for m in cb.members if hasattr(m, 'name') and m.name}
+                if not (cb_names & declared_names):
+                    continue
+
+            unit_commons.append(cb)
 
     exclude = exclude_vars or set()
     safe_names: Set[str] = set()
     for cb in unit_commons:
         if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
             continue
-        if gs is not None:
+        if unit_common_order is not None:
             cb_key = cb.name.lower() if cb.name else "_blank_"
-            cb_member_names = unit_member_by_block.get(cb_key, set())
+            cb_member_map = {m.name.lower(): m for m in cb.members
+                             if hasattr(m, 'name') and m.name}
+            member_order = [n for n in unit_common_order.get(cb_key, [])
+                            if n in cb_member_map]
         else:
-            cb_member_names = None
+            # Fallback: merged-layout member order, filtered to the members
+            # this unit declared.
+            member_order = [m.name.lower() for m in cb.members
+                            if hasattr(m, 'name') and m.name]
+            if any(mname not in declared_names for mname in member_order):
+                member_order = [mname for mname in member_order
+                                if mname in declared_names]
         cb_bindings = []
-        for m in cb.members:
-            if not (hasattr(m, 'name') and m.name):
+        for mname in member_order:
+            if not mname:
                 continue
-            mname = m.name.lower()
-            if cb_member_names is not None:
-                if mname not in cb_member_names:
-                    continue
-            elif mname not in declared_names:
+            m = cb_member_map.get(mname) if gs is not None else \
+                next((mm for mm in cb.members if getattr(mm, 'name', '') and
+                      mm.name.lower() == mname), None)
+            if m is None and gs is not None:
                 continue
             if mname in exclude:
                 continue

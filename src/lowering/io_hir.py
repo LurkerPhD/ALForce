@@ -138,7 +138,24 @@ def convert_hollerith_format(fmt: str) -> str:
 # Helpers
 # ═══════════════════════════════════════════════════════════════════
 
-def _unit_str(unit) -> str:
+def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
+    """Map a Fortran variable name to its C++ identifier.
+
+    Reads the symbol table's ``cpp_name`` — computed upstream by
+    DeclResolutionPass (safe_ident keyword / C-library collision rules) — so
+    I/O operands (unit, internal file) escape identically to every other
+    variable reference.  Falls back to plain lowercase when the name is not
+    a known symbol (e.g. a numeric unit string like ``"6"``).
+    """
+    if not name:
+        return name
+    sym = ctx.global_symbols.get(name.lower()) if ctx is not None else None
+    if sym is not None and getattr(sym, 'cpp_name', ''):
+        return sym.cpp_name
+    return name.lower()
+
+
+def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
     """Resolve I/O unit to a C++ string."""
     if unit is None:
         return "6"
@@ -147,10 +164,10 @@ def _unit_str(unit) -> str:
     if isinstance(unit, str) and unit == "*":
         return "6"          # * → stdout (unit 6 in gfortran)
     if hasattr(unit, 'name'):
-        return unit.name.lower()
+        return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
-        # Variable name as unit — lowercase to match C++ variable name
-        return unit.lower()
+        # Variable name as unit — resolve via symbol table cpp_name
+        return _cpp_var_name(unit, ctx)
     return str(unit)
 
 
@@ -231,7 +248,7 @@ def lower_io(stmt, ctx: LowerContext,
         format_labels = {}
 
     io_type = stmt.io_type.upper()
-    unit = _unit_str(stmt.unit)
+    unit = _unit_str(stmt.unit, ctx)
     # Keep the original case for Hollerith string preservation; the
     # assign-targets check needs lowercase (Fortran is case-insensitive).
     fmt_raw_orig = stmt.fmt or "*"
@@ -253,7 +270,7 @@ def lower_io(stmt, ctx: LowerContext,
             not (fmt_raw_orig.startswith("'") or
                  fmt_raw_orig.startswith('"') or
                  fmt_raw_orig.startswith("("))):
-            fmt_raw = fmt_raw_orig.lower()
+            fmt_raw = _cpp_var_name(fmt_raw_orig, ctx)
         else:
             fmt_raw = fmt_raw_orig
     # If fmt_expr is set (function-call-as-format), lower it and skip string resolution
@@ -296,8 +313,8 @@ def lower_io(stmt, ctx: LowerContext,
                         substring_lo = int(lo_node.value)
                         substring_hi = int(hi_node.value)
                     elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
-                        substring_lo = CppVariableRef(name=lo_node.name.lower())
-                        substring_hi = CppVariableRef(name=hi_node.name.lower())
+                        substring_lo = CppVariableRef(name=_cpp_var_name(lo_node.name, ctx))
+                        substring_hi = CppVariableRef(name=_cpp_var_name(hi_node.name, ctx))
 
             if _is_char_var(iname, ctx) or _is_char_array(iname, ctx):
                 indices = getattr(internal_file, 'indices', None) or []
@@ -311,39 +328,39 @@ def lower_io(stmt, ctx: LowerContext,
                     if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
                         internal_file_lo = int(lo_hir.value)
                         internal_file_hi = int(hi_hir.value)
-                        internal_file_str = iname
+                        internal_file_str = _cpp_var_name(iname, ctx)
                     else:
                         lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
                         hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
                         if lo_name and hi_name:
-                            internal_file_lo = CppVariableRef(name=lo_name.lower())
-                            internal_file_hi = CppVariableRef(name=hi_name.lower())
-                            internal_file_str = iname
+                            internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
+                            internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
+                            internal_file_str = _cpp_var_name(iname, ctx)
                         else:
-                            internal_file_str = iname
+                            internal_file_str = _cpp_var_name(iname, ctx)
                 elif indices and len(indices) > 0:
                     # Array element access: build expression with indices
                     idx_strs = []
                     for idx in indices:
                         if hasattr(idx, 'name'):
-                            idx_strs.append(idx.name.lower())
+                            idx_strs.append(_cpp_var_name(idx.name, ctx))
                         elif hasattr(idx, 'value'):
                             idx_strs.append(str(idx.value))
                         else:
                             idx_strs.append(str(idx))
-                    internal_file_str = f"{iname}({', '.join(idx_strs)})"
+                    internal_file_str = f"{_cpp_var_name(iname, ctx)}({', '.join(idx_strs)})"
                     if substring_lo is not None:
                         internal_file_lo = substring_lo
                         internal_file_hi = substring_hi
                 elif substring_lo is not None:
                     # Simple variable with substring range
-                    internal_file_str = iname
+                    internal_file_str = _cpp_var_name(iname, ctx)
                     internal_file_lo = substring_lo
                     internal_file_hi = substring_hi
                 elif _is_char_array(iname, ctx):
-                    internal_file_str = f"{iname}(1)"
+                    internal_file_str = f"{_cpp_var_name(iname, ctx)}(1)"
                 else:
-                    internal_file_str = iname
+                    internal_file_str = _cpp_var_name(iname, ctx)
             # else: INTEGER variable used as unit, not internal
         elif isinstance(internal_file, dict):
             # Raw AST dict from ast_to_hir — extract name via key lookup
@@ -359,27 +376,27 @@ def lower_io(stmt, ctx: LowerContext,
                            and 'value' in lo_node and 'value' in hi_node:
                             internal_file_lo = int(lo_node['value'])
                             internal_file_hi = int(hi_node['value'])
-                            internal_file_str = iname_lower
+                            internal_file_str = _cpp_var_name(iname_lower, ctx)
                         else:
                             # Variable bounds: extract name from raw Identifier dict
                             lo_name = lo_node.get('name', '') if isinstance(lo_node, dict) else ''
                             hi_name = hi_node.get('name', '') if isinstance(hi_node, dict) else ''
                             if lo_name and hi_name:
-                                internal_file_lo = CppVariableRef(name=lo_name.lower())
-                                internal_file_hi = CppVariableRef(name=hi_name.lower())
-                                internal_file_str = iname_lower
+                                internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
+                                internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
+                                internal_file_str = _cpp_var_name(iname_lower, ctx)
                             else:
-                                internal_file_str = iname_lower  # fallback: whole-string
+                                internal_file_str = _cpp_var_name(iname_lower, ctx)  # fallback: whole-string
                     elif _is_char_array(iname_lower, ctx):
-                        internal_file_str = f"{iname_lower}(1)"
+                        internal_file_str = f"{_cpp_var_name(iname_lower, ctx)}(1)"
                     else:
-                        internal_file_str = iname_lower
+                        internal_file_str = _cpp_var_name(iname_lower, ctx)
         elif isinstance(internal_file, str):
             if _is_char_var(internal_file, ctx):
                 if _is_char_array(internal_file, ctx):
-                    internal_file_str = f"{internal_file.lower()}(1)"
+                    internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
                 else:
-                    internal_file_str = internal_file.lower()
+                    internal_file_str = _cpp_var_name(internal_file, ctx)
 
     # ── Extract specifier values ──
     rec_raw = stmt.rec
@@ -392,7 +409,7 @@ def lower_io(stmt, ctx: LowerContext,
         else:
             rec_str = str(rec_raw)
 
-    iostat_var = stmt.iostat_var or ""
+    iostat_var = _cpp_var_name(stmt.iostat_var or "", ctx)
     err_label = stmt.err_label or 0
     end_label = stmt.end_label or 0
     advance = getattr(stmt, 'advance', '') or ""
@@ -411,15 +428,15 @@ def lower_io(stmt, ctx: LowerContext,
     elif io_type == "OPEN":
         return _lower_open(stmt, unit, ctx)
     elif io_type == "CLOSE":
-        return _lower_close(stmt, unit)
+        return _lower_close(stmt, unit, ctx)
     elif io_type == "INQUIRE":
         return _lower_inquire(stmt, unit, ctx)
     elif io_type == "REWIND":
-        return _lower_rewind(stmt, unit)
+        return _lower_rewind(stmt, unit, ctx)
     elif io_type == "BACKSPACE":
-        return _lower_backspace(stmt, unit)
+        return _lower_backspace(stmt, unit, ctx)
     elif io_type == "ENDFILE":
-        return _lower_endfile(stmt, unit)
+        return _lower_endfile(stmt, unit, ctx)
 
     # ── Generic runtime calls for unrecognized I/O ──
     if io_type in FORTRAN_INTRINSIC_TO_C:
@@ -550,8 +567,8 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
         delim=getattr(stmt, 'delim', '') or '',
         pad=getattr(stmt, 'pad', '') or '',
         blank=getattr(stmt, 'blank', '') or '',
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
-        newunit_var=getattr(stmt, 'newunit', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        newunit_var=_cpp_var_name(getattr(stmt, 'newunit', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,
     )]
 
@@ -560,12 +577,12 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
 # CLOSE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_close(stmt, unit: str) -> List[CppStatement]:
+def _lower_close(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     """Lower CLOSE to CppCloseStmt."""
     return [CppCloseStmt(
         unit=unit,
         status=getattr(stmt, 'status', '') or '',
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,
     )]
 
@@ -581,9 +598,9 @@ def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStateme
         if val is None:
             return ""
         if isinstance(val, dict):
-            return val.get("name", "")
+            return _cpp_var_name(val.get("name", ""), ctx)
         if hasattr(val, 'name'):
-            return val.name.lower()
+            return _cpp_var_name(val.name, ctx)
         return str(val)
 
     file_expr = None
@@ -609,7 +626,7 @@ def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStateme
         formatted_var=_var_name(getattr(stmt, 'formatted_var', None)),
         form_var=_var_name(getattr(stmt, 'form_var', None)),
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
@@ -617,25 +634,25 @@ def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStateme
 # REWIND / BACKSPACE / ENDFILE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_rewind(stmt, unit: str) -> List[CppStatement]:
+def _lower_rewind(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppRewindStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
-def _lower_backspace(stmt, unit: str) -> List[CppStatement]:
+def _lower_backspace(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppBackspaceStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
-def _lower_endfile(stmt, unit: str) -> List[CppStatement]:
+def _lower_endfile(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppEndfileStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=getattr(stmt, 'iostat_var', '') or '',
+        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]

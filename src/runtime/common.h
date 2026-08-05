@@ -703,6 +703,25 @@ inline U transfer(const T& src, const U& /*mold*/) {
     return result;
 }
 
+// ── common_ref forwarding for INDEX ───────────────────────────
+// Template argument deduction does not consider user-defined implicit
+// conversions, so INDEX on a COMMON-block CHARACTER (a
+// common_ref<fstring<N>>) cannot match the fstring<N> overloads in
+// fortran_string.h.  Unwrap common_ref arguments and re-dispatch —
+// the same pattern as the pow_int forwarding at the top of this file.
+template<size_t N, typename Sub>
+inline f2c_integer index(common_ref<fstring<N>> s, const Sub& sub, bool back = false) {
+    using U = typename detail::unwrap_common_ref<std::decay_t<const Sub&>>::type;
+    const U unwrapped = static_cast<U>(sub);
+    return f2c::index(static_cast<const fstring<N>&>(s), unwrapped, back);
+}
+
+// Symmetric: INDEX(fstring<N>, common_ref<fstring<M>>).
+template<size_t N, size_t M>
+inline f2c_integer index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = false) {
+    return f2c::index(s, static_cast<const fstring<M>&>(sub), back);
+}
+
 } // namespace f2c
 
 // ── Undefine C macros that conflict with common Fortran variable names ──

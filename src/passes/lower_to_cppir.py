@@ -1120,8 +1120,13 @@ class LowerToCppIRPass(Pass):
         body = _remaining
 
         # Deduplicate CppVarDecls (may come from both implicit_decls and lowered body)
+        # SAVE-hoisted variables live at file scope (shared_var_names) — seed the
+        # dedup set with them so nested duplicate declarations (e.g. a DO loop
+        # variable declared inside an enclosing loop body) are also removed.
+        # Fortran has no block scoping: every reference must bind to the single
+        # function/file-scoped variable, never a shadowing block-local.
         from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits, insert_assign_tracking_var
-        body = dedup_cpp_var_decls(body)
+        body = dedup_cpp_var_decls(body, {n.lower() for n in shared_var_names})
 
         # ── ASSIGN tracking variable declarations ──
         # ifort -i8 stores the label code directly in the variable (no tracking var).

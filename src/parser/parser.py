@@ -1861,6 +1861,22 @@ class FortranParser(_ExprMixin):
         if after_keyword and after_keyword.kind == TokenKind.DELIMITER and after_keyword.value == "(":
             if value == "MODULE":
                 return self.parse_assignment_or_call()
+            if value == "TYPE":
+                # TYPE(1) = expr is an array assignment when TYPE is a user
+                # variable (F77 code); TYPE(foo) :: var is a derived-type
+                # declaration.  Only the former has `=` after the closing paren.
+                depth = 1
+                scan = self.pos + 2
+                while depth > 0 and scan < len(self.tokens):
+                    t = self.tokens[scan]
+                    if t.kind == TokenKind.DELIMITER:
+                        if t.value == "(": depth += 1
+                        elif t.value == ")": depth -= 1
+                    scan += 1
+                if (scan < len(self.tokens) and
+                    self.tokens[scan].kind == TokenKind.OPERATOR and
+                    self.tokens[scan].value == "="):
+                    return self.parse_assignment_or_call()
 
         # Keyword statements
         if value == "STRUCTURE":

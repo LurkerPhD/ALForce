@@ -91,6 +91,17 @@
   },
   "agent": [
     {
+      "name": "reasonix",
+      "args": [
+        "reasonix",
+        "run",
+        "{prompt}",
+        "--permission-mode",
+        "auto",
+        "{continue}"
+      ]
+    },
+    {
       "name": "opencode",
       "args": [
         "opencode",
@@ -136,17 +147,6 @@
         "xxx",
         "--sandbox",
         "workspace-write",
-        "{continue}"
-      ]
-    },
-    {
-      "name": "reasonix",
-      "args": [
-        "reasonix",
-        "run",
-        "{prompt}",
-        "--permission-mode",
-        "auto",
         "{continue}"
       ]
     }

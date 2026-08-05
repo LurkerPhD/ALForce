@@ -393,6 +393,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 
 **Never write ad-hoc build/run scripts.** Use these existing tools; they handle edge cases, flag combinations, and error recovery correctly.
+**Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts/run.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
 ### `run.py` — Regression test suite (CMake wrapper)
 

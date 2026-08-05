@@ -34,10 +34,11 @@ CXX_KEYWORDS: FrozenSet[str] = frozenset({
 
 
 # ── C standard library global function names ─────────────────────
-# Names declared at GLOBAL namespace scope by the C standard library
-# headers pulled in via runtime/common.h (<math.h>, <stdlib.h>,
-# <cstdio>, <cstring>).  Generated code hoists Fortran locals to file
-# scope as ``static`` (-fno-automatic / SAVE), and e.g.
+# Names declared at GLOBAL namespace scope by the C/POSIX library
+# headers pulled in via runtime/common.h and runtime/intrinsics.h
+# (<math.h>, <stdlib.h>, <cstdio>, <cstring>, <sys/times.h>).
+# Generated code hoists Fortran locals to file scope as ``static``
+# (-fno-automatic / SAVE), and e.g.
 # ``static f2c_integer j1`` collides with ``double j1(double)``
 # (first-kind Bessel, <math.h>).  Escape with a trailing ``_`` exactly
 # like C++ keywords.  Names that are ALSO Fortran intrinsics

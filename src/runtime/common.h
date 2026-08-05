@@ -637,7 +637,13 @@ inline void* f2c_arg(T&& val) {
 // The macro returns a parenthesized temporary common_binder;
 // each , var binds the variable via operator, chaining.
 // Parentheses prevent C++ declaration parsing (most vexing parse).
-#define F2C_COMMON(block) (f2c::common_binder(block##_))
+// The block-base symbol is a global ABI symbol (extern "C" char foo_[N]),
+// so it is referenced with explicit :: qualification: a local symbol may
+// legally shadow it (e.g. COMMON /SYSTEM/ SYSTEM — the member SYSTEM is
+// escaped to system_ by safe_ident, colliding with the block base
+// system_).  Name lookup without :: would bind the local symbol instead
+// of the block base → common_binder(common_ref&) does not compile.
+#define F2C_COMMON(block) (f2c::common_binder(::block##_))
 
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2

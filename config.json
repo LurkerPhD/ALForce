@@ -96,8 +96,7 @@
         "reasonix",
         "run",
         "{prompt}",
-        "--permission-mode",
-        "auto",
+        "--yolo",
         "{continue}"
       ]
     },

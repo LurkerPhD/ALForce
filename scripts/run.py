@@ -286,17 +286,21 @@ def _todo_passing_configs(entry: dict) -> list[str]:
 
 
 def _generate_todo(fc_filter: Optional[str] = None,
-                   int8_filter: Optional[bool] = None) -> None:
+                   int8_filter: Optional[bool] = None,
+                   unit_failures: Optional[list[str]] = None) -> None:
     """Regenerate todo.md from matching build_test* directories.
 
     Preserves existing item order within each section (user may have manually
-    reordered). Adds a PASS section with [x]. Keeps all manual sections
-    (everything after the auto-generated sections) intact.
+    reordered). Adds a PASS section with [x]. Adds a pytest unit-test failure
+    section from ``unit_failures``. Keeps all manual sections (everything
+    after the auto-generated sections) intact.
 
     Args:
         fc_filter: if set, only scan dirs for this compiler
         int8_filter: True=only i8, False=only i4, None=both
+        unit_failures: pytest node IDs that failed (e.g. from _run_unit_tests)
     """
+    unit_failures = unit_failures or []
     agg = _todo_aggregate_all(fc_filter, int8_filter)
     if not agg:
         print(f"{ts()} {red('ERROR')}: No build_test* directories with results found — preserving existing todo.md.")
@@ -309,7 +313,7 @@ def _generate_todo(fc_filter: Optional[str] = None,
 
     # ── 1. Parse existing todo: per-section stem→line mapping + manual tail ──
     existing_order: dict[str, dict[str, str]] = {
-        'fail_f2c': {}, 'fail_cpp': {}, 'diff': {}, 'pass': {},
+        'fail_f2c': {}, 'fail_cpp': {}, 'diff': {}, 'pass': {}, 'unit': {},
     }
     manual_tail = ""
 
@@ -321,6 +325,7 @@ def _generate_todo(fc_filter: Optional[str] = None,
             'FAIL(f2c)': 'fail_f2c',
             'FAIL(CPP)': 'fail_cpp',
             'DIFF': 'diff',
+            'Unit 测试失败': 'unit',
         }
         # Also match PASS / 通过
         current_section: str | None = None
@@ -369,6 +374,11 @@ def _generate_todo(fc_filter: Optional[str] = None,
         new_set = set(cat_stems[cat])
         # Keep stems that belong here from new results OR were in old and weren't tested
         merged[cat] = [s for s in old_stems if s in new_set or s not in all_tested] + sorted(new_set - set(old_stems))
+
+    # pytest unit failures: keep still-failing old entries in place, append new
+    old_unit = list(existing_order['unit'].keys())
+    merged_unit = [s for s in old_unit if s in unit_failures] + \
+                  [s for s in unit_failures if s not in old_unit]
 
     # ── 4. Build content ──
     total = sum(len(v) for v in merged.values())
@@ -422,6 +432,7 @@ def _generate_todo(fc_filter: Optional[str] = None,
         f"| ❌ 编译失败 FAIL(CPP) | {len(merged['fail_cpp'])} |\n",
         f"| ⚠ 输出不一致 (DIFF) | {len(merged['diff'])} |\n",
         f"| ✅ 通过 (PASS) | {len(merged['pass'])} |\n",
+        f"| ❌ Unit 测试失败 (pytest) | {len(merged_unit)} |\n",
         f"| **总计** | **{total}** |\n\n",
         "### ❌ 编译失败 FAIL(f2c)\n\n",
         "> Fortran→C++ 转换错误\n\n",
@@ -454,6 +465,13 @@ def _generate_todo(fc_filter: Optional[str] = None,
     else:
         lines.append("_(无)_\n")
 
+    lines.append("\n### ❌ Unit 测试失败 (pytest)\n\n> pytest 单元测试失败\n\n")
+    if merged_unit:
+        for t in merged_unit:
+            lines.append(f" - [ ] {t} (单元测试失败)\n")
+    else:
+        lines.append("_(无)_\n")
+
     content = "".join(lines)
 
     # ── 5. Append all manual sections (unchanged) ──
@@ -474,8 +492,11 @@ def _update_todo_and_exit(fc_filter=None, int8_filter=None) -> None:
     sys.exit(0)
 
 
-def _run_unit_tests() -> tuple[int, int]:
-    """Run the pytest unit tests (tests/unit/). Returns (passed, failed)."""
+def _run_unit_tests() -> tuple[int, int, list[str]]:
+    """Run the pytest unit tests (tests/unit/).
+
+    Returns (passed, failed, failed_node_ids).
+    """
     cmd = [sys.executable, "-m", "pytest", str(TEST_DIR / "unit"),
            "-q", "-p", "no:cacheprovider", "--no-cov"]
     print(f"\n{ts()} {bold('Running unit tests (pytest)...')}")
@@ -486,6 +507,9 @@ def _run_unit_tests() -> tuple[int, int]:
     m_fail = re.search(r"(\d+) failed", out)
     passed = int(m_pass.group(1)) if m_pass else 0
     failed = int(m_fail.group(1)) if m_fail else 0
+    failed_ids = [m.group(1) for m in (re.match(r"FAILED\s+(\S+)", line)
+                                       for line in out.splitlines())
+                  if m is not None]
     elapsed = time.time() - t
     if failed:
         print(f"{ts()} {red(f'Unit: {passed} passed, {failed} failed')} ({elapsed:.1f}s)")
@@ -494,7 +518,7 @@ def _run_unit_tests() -> tuple[int, int]:
                 print(f"  {line}")
     else:
         print(f"{ts()} {green(f'Unit: {passed} passed')} ({elapsed:.1f}s)")
-    return passed, failed
+    return passed, failed, failed_ids
 
 
 def main():
@@ -530,8 +554,9 @@ def main():
 
     # ── Single-config path: --fc and/or -i explicitly given ──
     unit_passed = unit_failed = 0
+    unit_failures: list[str] = []
     if not args.names and not args.filter and not args.update_only and not args.dry_run:
-        unit_passed, unit_failed = _run_unit_tests()
+        unit_passed, unit_failed, unit_failures = _run_unit_tests()
 
     if args.fc is not None:
         rc = 0
@@ -540,7 +565,8 @@ def main():
                                     unit=(unit_passed, unit_failed))
         # Always regenerate todo.md after running tests (unless --update-only, in
         # which case we skip tests and just regenerate)
-        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i),
+                       unit_failures=unit_failures)
         if args.fix:
             tdd_cmd = [sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
             if args.agent:
@@ -550,7 +576,8 @@ def main():
 
     # ── --update-only: regenerate todo.md from existing logs ──
     if args.update_only:
-        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+        _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i),
+                       unit_failures=unit_failures)
         sys.exit(0)
 
     # ── Default: run all 4 configs ──
@@ -572,7 +599,8 @@ def main():
             exit_codes.append(rc)
 
     # Always regenerate todo.md after running all configs
-    _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i))
+    _generate_todo(fc_filter=args.fc, int8_filter=_i8_filter(args.i),
+                   unit_failures=unit_failures)
 
     if args.fix:
         tdd_cmd = [sys.executable or 'python3', str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]

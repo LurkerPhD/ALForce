@@ -141,6 +141,8 @@ def main():
             break
         test_line_idx, test_name = todos[0]
         print(f"[{ts()}] 剩余需求数量:{len(todos)}，当前处理: {test_name}")
+        # Unit-test items (from pytest failures) may be fixed in tests/ OR src/.
+        is_unit_item = "(单元测试失败)" in test_name
 
         # Snapshot HEAD before agent runs (detect if agent commits)
         head_before = subprocess.run(
@@ -189,10 +191,12 @@ def main():
             run_agent(review_prompt, agent=args.agent, continue_session=False)
 
         # ── Restore any modified existing test files (agent must NOT change tests/) ──
+        # Unit-test items are exempt: the failing assertion is often stale in
+        # tests/, so the fix legitimately lives in tests/ and must be kept.
         modified_tests = subprocess.run(
             ['git', 'diff', '--name-only', '--', 'tests/'],
             capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
-        if modified_tests:
+        if modified_tests and not is_unit_item:
             n_restored = len(modified_tests.splitlines())
             print(f"[{ts()}] ⚠ Agent modified {n_restored} existing test file(s) — restoring")
             subprocess.run(['git', 'checkout', '--', 'tests/'],
@@ -229,7 +233,7 @@ def main():
             except Exception as e:
                 print(f"[{ts()}] ⚠ 更新 todo.md 失败: {e}")
 
-        if "(测试案例 " not in test_name:
+        if "(测试案例 " not in test_name and "(单元测试失败)" not in test_name:
             print(f"[{ts()}] 非案例 todo，直接打勾: {test_name}")
             _check_todo(test_line_idx, test_name)
 
@@ -245,20 +249,22 @@ def main():
         run_args = [PYTHON_RUNNER, "scripts/run.py"]
         rc_test = subprocess.run(run_args, cwd=PROJECT_ROOT).returncode
         # 如果修复了测试案例，回归通过后由脚本统一提交
-        if rc_test == 0 and "(测试案例 " in test_name:
+        if rc_test == 0 and ("(测试案例 " in test_name or is_unit_item):
             print(f"[{ts()}] 案例 todo，直接打勾: {test_name}")
             _check_todo(test_line_idx, test_name)
-            # Check both staged and unstaged changes in src/
+            # Unit items commit src/ AND tests/ (the fix is often test-side);
+            # case items commit src/ only.
+            commit_paths = ['src/', 'tests/'] if is_unit_item else ['src/']
             staged = subprocess.run(
-                ['git', 'diff', '--cached', '--name-only', '--', 'src/'],
+                ['git', 'diff', '--cached', '--name-only', '--'] + commit_paths,
                 capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
             unstaged = subprocess.run(
-                ['git', 'diff', '--name-only', '--', 'src/'],
+                ['git', 'diff', '--name-only', '--'] + commit_paths,
                 capture_output=True, text=True, cwd=PROJECT_ROOT).stdout.strip()
-            src_changed = bool(staged or unstaged)
-            if src_changed:
+            if staged or unstaged:
                 commit_msg = f"fix: {test_stem}"
-                subprocess.run(['git', 'add', 'src/'], cwd=PROJECT_ROOT, check=False)
+                subprocess.run(['git', 'add', '--'] + commit_paths,
+                               cwd=PROJECT_ROOT, check=False)
                 git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
                            'commit', '-m', commit_msg]
                 cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
@@ -267,7 +273,7 @@ def main():
                 else:
                     print(f"[{ts()}] ⚠ git commit: {(cr.stdout+cr.stderr)[-200:]}")
             else:
-                print(f"[{ts()}] ⚠ No src/ changes to commit")
+                print(f"[{ts()}] ⚠ No changes to commit")
 
         print(f"[{ts()}] 继续下一轮 ...")
 

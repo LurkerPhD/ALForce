@@ -306,8 +306,10 @@ class TestF2CCommonBind:
         assert e.render() == "F2C_COMMON(blk), "
 
     def test_keyword_block_escaped(self):
+        # F2C_COMMON(block) macro appends the ABI '_' (block##_ →
+        # common_binder(class_)), so a keyword-named block is left as-is here.
         e = CppF2CCommonBind(block_name="class")
-        assert e.render() == "F2C_COMMON(class_), "
+        assert e.render() == "F2C_COMMON(class), "
 
 
 class TestDeref:

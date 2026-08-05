@@ -180,6 +180,12 @@ RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 
 STATE_FILE = 'f2c_state.json'
 
+# Virtual stem key used to attribute a baseline failure to no concrete stem:
+# the fix flow agent is told to analyze the build/benchmark log directly and
+# name gap tests after whatever stem it finds (or gap_baseline).  Never
+# stored in f2c_state.json — filtered on load, popped after the fix flow.
+_BASELINE_KEY = 'baseline/baseline'
+
 
 def _resolve_script(path_str: str, cfg: dict) -> Path:
     """Resolve a script path from config (relative to config dir)."""
@@ -949,15 +955,19 @@ def _run_fix_for_stem(
     fail_details: str, log_path: Path, build_curr: Path, mode: str,
     fix_attempts: dict, agent: str | None,
     me: str, agent_name: str, builder, cpp_candidates: Path, save,
+    baseline: bool = False,
 ) -> str:
     """Run the extract-gap -> TDD -> commit -> reconvert fix flow for one stem.
 
     *key* (``subdir/fname``) is the stem attributed as the source of the
-    failure *status*/*fail_details* whose build log is *log_path*.  Returns
-    'retry' when the flow failed to extract/verify a gap test (the stem is
-    left as STATE_WIP for immediate re-verification), 'done' when the fix
-    completed (stem left as STATE_WIP for re-verification), and 'giveup'
-    when MAX_FIX_ATTEMPTS is exhausted (stem status left untouched).
+    failure *status*/*fail_details* whose build log is *log_path*.  When
+    *baseline* is True, *key* is the virtual _BASELINE_KEY: no stem is
+    attributed, the agent analyzes the build/benchmark log directly, and any
+    ``gap_*`` test it creates is accepted.  Returns 'retry' when the flow
+    failed to extract/verify a gap test (the stem is left as STATE_WIP for
+    immediate re-verification), 'done' when the fix completed (stem left as
+    STATE_WIP for re-verification), and 'giveup' when MAX_FIX_ATTEMPTS is
+    exhausted (stem status left untouched).
     """
     n_attempts = fix_attempts.get(key, 0)
     if n_attempts >= MAX_FIX_ATTEMPTS:
@@ -996,6 +1006,15 @@ def _run_fix_for_stem(
                 f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
                 f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
                 f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
+        if baseline:
+            prompt += (
+                f"**注意：这是 baseline 失败（整个 PASS 集合的混合构建 + benchmark），"
+                f"不是单个 stem 的 .f→.cpp 转换失败，没有预设的归因 stem。\n"
+                f"请直接分析上述构建日志中的 build/benchmark 输出，定位真正出问题的 "
+                f"stem（.cpp 编译/链接错误，或 benchmark 失败用例对应的转换），"
+                f"据此提炼最小复现案例。\n"
+                f"测试命名：定位到具体 stem 时使用 gap_<stem>，无法定位时使用 "
+                f"gap_baseline（同名案例按 _2、_3 依次递增）。**\n\n")
         prompt += '\n'.join(prompt_json['prompt']['error_to_gap']).format(
             stem=next_stem, subdir=subdir, fail_summary=fail_summary,
             src_file=src_file, build_log=build_log)
@@ -1013,7 +1032,7 @@ def _run_fix_for_stem(
         # ── Verify A: agent must NOT modify protected paths ──
         gs = _git_status_all()
         t = gs['by_type']
-        gap_prefix = f'gap_{next_stem}'
+        gap_prefix = f'gap_{next_stem}' if not baseline else 'gap_'
 
         # Check tests/ — forbid modifying/deleting existing tests
         # (files belonging to THIS stem's gap_* tests are exempt)
@@ -1083,7 +1102,7 @@ def _run_fix_for_stem(
         # e2e_multi need both a failing C++ build AND a passing
         # Fortran reference, and e2e_multi additionally requires
         # CMakeLists.txt + f2c_convert.txt.
-        gap_prefix = f'gap_{next_stem}'
+        gap_prefix = f'gap_{next_stem}' if not baseline else 'gap_'
         new_test_entries: dict = {}  # format -> {test_name: commit_path}
         for t in changed_tests:
             fmt, tname, cpath = _classify_gap_test_path(t, gap_prefix)
@@ -1155,9 +1174,15 @@ def _run_fix_for_stem(
             break  # exit retry loop, proceed to Phase 4
 
         # ── Verification failed: discard only invalid test files ──
-        gap_prefix = f'gap_{next_stem}'
+        # Only untracked files may be deleted — tracked gap_* tests (already
+        # committed, possibly from earlier fixes) must never be removed from
+        # the working tree, especially in baseline mode where the prefix
+        # matches every gap_* name.
+        gap_prefix = f'gap_{next_stem}' if not baseline else 'gap_'
+        untracked_tests = set(t['untracked']['tests']['all'])
         gap_test_files = {t for t in changed_tests
-                          if _is_gap_test_path(t, gap_prefix)
+                          if t in untracked_tests
+                          and _is_gap_test_path(t, gap_prefix)
                           and any(tn in t for tn in invalid_test_names)}
         _cleanup_invalid_tests(gap_test_files)
         if verify_attempt < MAX_VERIFY_RETRIES - 1:
@@ -1167,10 +1192,11 @@ def _run_fix_for_stem(
     # ── End of Phase 1+2 retry loop ──
 
     if not all_valid or not new_test_names:
-        # Clean up only uncommitted gap test files from this stem
+        # Clean up only uncommitted (untracked) gap test files — tracked
+        # gap_* tests are never deleted from the working tree.
         gs_clean = _git_status_all()
-        gap_prefix = f'gap_{next_stem}'
-        gap_files = {f for f in gs_clean['all']
+        gap_prefix = f'gap_{next_stem}' if not baseline else 'gap_'
+        gap_files = {f for f in gs_clean['by_type']['untracked']['tests']['all']
                      if _is_gap_test_path(f, gap_prefix)}
         _cleanup_invalid_tests(gap_files)
         stem_status[key] = STATE_WIP
@@ -1337,7 +1363,10 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     if state_path.exists():
         print(f"{_ts()} Reading {state_path}")
         raw = json.loads(state_path.read_text()).get('stem_status', {})
-        stem_status = {k: _STATE_ALIAS.get(v, v) for k, v in raw.items()}
+        # Drop the virtual baseline-fix key if a previous run was interrupted
+        # mid-fix (it must never become a real stem).
+        stem_status = {k: _STATE_ALIAS.get(v, v) for k, v in raw.items()
+                       if k != _BASELINE_KEY}
         if reset:
             for k in list(stem_status.keys()):
                 stem_status[k] = STATE_TODO
@@ -1474,34 +1503,33 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             print(f"    {_ts()} log: {log_dir / 'baseline.log'}")
 
             # Baseline failure → abort immediately (even with -k), unless
-            # --fix is active: attribute the failure to the last PASS stem
-            # in scan order (i.e. the most recently converted one) and run
-            # the fix flow, then re-run the baseline to verify the whole
-            # PASS set again.
+            # --fix is active: run the fix flow with the virtual baseline
+            # key so the agent analyzes the build/benchmark log directly
+            # (no stem is pre-attributed), then re-run the baseline to
+            # verify the whole PASS set again.
             if baseline_status != STATE_PASS:
-                pass_keys = [k for k, st in stem_status.items() if st == STATE_PASS]
-                if fix and pass_keys and baseline_status in FIX_TRIGGER_STATES:
-                    fix_key = pass_keys[-1]
+                # Pure-Fortran baseline failures (no PASS stem, so no .cpp
+                # involved) are not conversion bugs — nothing to auto-fix.
+                if fix and n_pass > 0 and baseline_status in FIX_TRIGGER_STATES:
                     fail_lines = [l.strip() for l in build_output.splitlines()
                                   if l.strip().startswith((STATE_CRASHED, STATE_TIMEOUT, STATE_SLOW, 'FAIL '))]
                     baseline_fail_details = '; '.join(fail_lines) if fail_lines else baseline_status
                     print(f"    {_ts()} baseline {_color_status(baseline_status)} — "
-                          f"auto-fixing, attributed to {fix_key} (last PASS stem)")
+                          f"auto-fixing via build/benchmark log analysis")
                     outcome = _run_fix_for_stem(
-                        cfg, stem_status, fix_key, baseline_status,
+                        cfg, stem_status, _BASELINE_KEY, baseline_status,
                         baseline_fail_details, log_dir / 'baseline.log',
                         build_curr, mode, fix_attempts, agent, me, agent_name,
-                        builder, cpp_candidates, _save)
+                        builder, cpp_candidates, _save, baseline=True)
                     if outcome == 'giveup':
                         print(f"    {_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — "
                               f"auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — aborting{_C['reset']}")
                         sys.exit(1)
-                    # The fix flow left the attributed stem as WIP; keep it
-                    # PASS (all PASS+WIP stems were reconverted if src/
-                    # changed) and re-run the baseline.  A 'retry' outcome
-                    # means no gap test was extracted — the re-run simply
-                    # retriggers the fix flow until MAX_FIX_ATTEMPTS.
-                    stem_status[fix_key] = STATE_PASS
+                    # The fix flow left the virtual key as WIP; drop it (it
+                    # is not a real stem) and re-run the baseline.  A 'retry'
+                    # outcome means no gap test was extracted — the re-run
+                    # simply retriggers the fix flow until MAX_FIX_ATTEMPTS.
+                    stem_status.pop(_BASELINE_KEY, None)
                     _save()
                     print(f"    {_ts()} fix flow {outcome} — re-running baseline")
                     continue

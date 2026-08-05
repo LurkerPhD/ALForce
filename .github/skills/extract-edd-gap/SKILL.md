@@ -74,6 +74,52 @@ EDD 循环（`scripts/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C++ 
 | **diff / xxd / hexdump** | 当文本差异不够时进行二进制级别的输出比较 |
 | **bisect_revert.py** | 临时将之前 PASS 的 stem 从 `.cpp` 回退到 `.f` 以隔离跨周期耦合 |
 
+### 控制 Stem 的 cpp/h 切换 — 标准方法（禁止手动构建 / 临时脚本）
+
+排查交互问题时，常需要把某个 stem 在 `.cpp` 与 `.f` 之间来回切换。
+**不要手动运行编译器，不要编写临时构建脚本。**
+
+标准方法：**修改 `f2c_state.json` 的 `stem_status`，然后用标准构建入口触发构建。**
+
+`stem_status` 语义（见 `nastran95-build`）：
+- `PASS` / `WIP` → 该 stem 用 `cpp_candidates/` 中的 `.cpp`/`.h` 编译
+- 其它任何值（`TODO`、`BUILD_FAIL`、删除条目）→ 该 stem 用原始 `.f` 编译
+
+```bash
+# 将 mis/akapm 从 .cpp 切回 .f（排查该 stem 的副作用 / 崩溃）
+python3 -c "
+import json
+p = 'build_nastran/f2c_state.json'
+s = json.load(open(p))
+s['stem_status']['mis/akapm.f'] = 'TODO'
+json.dump(s, open(p, 'w'), indent=2)
+print('akapm 切回 .f')
+"
+
+# 触发标准构建（mixed build，读取 f2c_state.json）
+pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state build_nastran/f2c_state.json
+# 或走完整 edd 流程
+pypy3 scripts/edd_loop.py -c f2c_nastran95.json --resume
+```
+
+**备份纪律（每次修改都必须）：**
+
+1. **每次修改前先做文件备份。** `f2c_state.json` 被 `.gitignore` 忽略，**严禁进入 git**，
+   备份用普通文件副本，不用 git：
+   ```bash
+   cp build_nastran/f2c_state.json /tmp/f2c_state.bak.<stem>.<timestamp>.json
+   ```
+2. **逐一切换、逐一备份。** 每改一个 stem（或改一次状态）就做一次上面的副本备份，
+   不把多个切换混在一起，保证可以精确回滚到任意一步。
+3. **排查结束必须恢复。** 用最早的备份副本恢复原始状态，并重新触发一次标准构建确认回到排摸前状态：
+   ```bash
+   cp /tmp/f2c_state.bak.<stem>.<timestamp>.json build_nastran/f2c_state.json
+   pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state build_nastran/f2c_state.json
+   ```
+
+> ⚠️ 正常流程中 `f2c_state.json` 只由 `edd_loop.py` 修改。此处仅在**排查调试**场景下临时手动改，
+> 靠「改前副本备份 → 排查 → 恢复」保证最终系统状态不被污染、可精确回滚。
+
 ### 安装缺失工具
 
 如果某个需要的工具不可用，**尝试通过系统包管理器安装**，不要轻易放弃：

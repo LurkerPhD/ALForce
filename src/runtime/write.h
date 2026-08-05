@@ -2011,7 +2011,7 @@ struct write_builder {
         // Handle wrapper types (common_ref, data_var) by unwrapping
         // and updating col_pos based on the underlying type.
         using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
-        if constexpr (std::is_same<std::decay_t<T>, f2c_i8>::value)
+        if constexpr (std::is_same<col_type, f2c_i8>::value)
             col_pos += 21;  // " %20ld" = 21 chars total
         else if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
@@ -2021,9 +2021,9 @@ struct write_builder {
 #endif
         } else if constexpr (std::is_same<col_type, f2c_logical>::value)
             col_pos += 2;
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_i2>::value)
+        else if constexpr (std::is_same<col_type, f2c_i2>::value)
             col_pos += 7;
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_real>::value)
+        else if constexpr (std::is_same<col_type, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
             col_pos += 24;  // match ifort -r8 field width
 #elif defined(F2C_COMPILER_IFORT)
@@ -2031,13 +2031,13 @@ struct write_builder {
 #else
             col_pos += 17;
 #endif
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_r4>::value)
+        else if constexpr (std::is_same<col_type, f2c_r4>::value)
 #ifdef F2C_COMPILER_IFORT
             col_pos += 15;  // ifort i4: 15-char field
 #else
             col_pos += 17;  // REAL*4: 17-char field
 #endif
-        else if constexpr (std::is_same<std::decay_t<T>, f2c_double>::value)
+        else if constexpr (std::is_same<col_type, f2c_double>::value)
             col_pos += 24;
         else {
             // For variable-width types (char, string, fstring), compute

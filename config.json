@@ -86,7 +86,7 @@
       "SLOW",
       "TIMEOUT"
     ],
-    "max_fix_attempts": 2,
+    "max_fix_attempts": 100,
     "max_verify_retries": 3
   },
   "agent": [
@@ -96,7 +96,8 @@
         "reasonix",
         "run",
         "{prompt}",
-        "--yolo",
+        "--permission-mode",
+        "auto",
         "--effort",
         "max",
         "{continue}"

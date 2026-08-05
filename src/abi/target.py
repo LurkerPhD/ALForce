@@ -77,6 +77,10 @@ CLIB_GLOBAL_FUNCTION_NAMES: FrozenSet[str] = frozenset({
     # pull these in; TIME/CLOCK are common F77 timing variable names)
     "asctime", "clock", "ctime", "difftime", "gmtime", "localtime",
     "mktime", "strftime", "time",
+    # <sys/times.h> — process-times helper (runtime/intrinsics.h pulls
+    # it in for the SECOND/DTIME intrinsics); TIMES is a common F77
+    # timing counter variable name
+    "times",
     # <cstdio> — stream I/O helpers
     "clearerr", "fclose", "feof", "ferror", "fflush", "fgetc", "fgetpos",
     "fgets", "fopen", "fprintf", "fputc", "fputs", "fread", "freopen",

@@ -1,0 +1,5 @@
+# All source files are converted to C++ — the gap is that the caller's
+# header misses the declaration of the ENTRY-based procedures
+# (rshift_, lshift_) defined in mapfns_lib.f.
+gap_lshift_rshift.f
+mapfns_lib.f

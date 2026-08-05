@@ -7,9 +7,11 @@ user-invocable: true
 
 # commit-gap — Commit a Gap Test Case
 
-> Commits a **verified** gap test case (produced by `extract-edd-gap` /
-> `extract-f2c-gap`) into `tests/`. This skill only performs git operations —
-> it never modifies files.
+> Commits a gap test case (produced by `extract-edd-gap` / `extract-f2c-gap`)
+> into `tests/`. **Gate: only test cases that actually FAIL on the current
+> `src/` are committed** — a test that already PASSes is dead weight and is
+> discarded instead. Exceptions require explicit user instruction to
+> force-commit.
 
 ## When to Use
 
@@ -27,22 +29,56 @@ user-invocable: true
 
 ## Procedure
 
-1. **Inspect** — `git status --porcelain` to see the new test files under
-   `tests/` and confirm only the intended paths exist.
-2. **Stage** — `git add -- <paths>`.
-3. **Verify staged set** — check `git status`; if anything outside the given
+1. **Inspect** — `git status --porcelain` to see the new/modified test files
+   under `tests/` and confirm which paths exist.
+2. **Verify each test individually** — for every newly added or modified test
+   under `tests/`, run `python3 run.py <name>` (one test per run) and record
+   the result. This is the gate for what gets committed:
+   - **Only failing tests are worth committing.** A test that already PASSes
+     on the current `src/` provides no gap to fix — it is dead weight and
+     MUST NOT be committed.
+   - Tests that currently PASS are **discarded** (see step 4) — unless the
+     user explicitly instructed to force-commit a specific case.
+3. **Filter the commit set** — keep only the `paths` whose verification
+   actually FAILED (conversion error, build failure, or output DIFF). Drop
+   every test that passed.
+4. **Discard the useless cases** — remove the passing (non-committable) test
+   files entirely so the working tree stays clean:
+   - Single-file tests: `git rm -f -- <path>` (or `rm` if still untracked).
+   - Multi-file tests: remove the whole directory.
+   - Never keep an uncommitted passing test behind — it will confuse the next
+     EDD cycle and the `tests/` clean-tree invariant.
+5. **Stage** — `git add -- <kept paths>` (only the verified-failing tests).
+6. **Verify staged set** — check `git status`; if anything outside the kept
    test paths is staged, unstage it with `git reset -- <path>`.
-4. **Commit** —
+7. **Commit** —
    - Subject: `gap: <stem>` (optionally `gap: <stem> — <description>`).
    - **The commit message MUST be in English** — both subject and body. No
      Chinese in commit messages (repo hard rule).
    - When `author` is provided, use `git -c user.name=<author> commit -m "..."`.
-5. **No-op handling** — if nothing changed under `paths`, do NOT create an
-   empty commit; report `no changes to commit` and stop.
+8. **No-op handling** — if nothing changed under the kept `paths`, do NOT create an
+    empty commit; report `no changes to commit` and stop.
+
+## Example
+
+```bash
+# new test gap_foo.f currently PASSes on src/ → worthless, discard
+python3 run.py gap_foo          # → PASS
+rm tests/e2e_single/gap_foo.f   # discard
+
+# new test gap_bar.f FAILs → worth committing
+python3 run.py gap_bar          # → FAIL (BUILD_FAIL / DIFF / ...)
+git add tests/e2e_single/gap_bar.f
+git commit -m "gap: bar — <failure reason>"
+```
 
 ## Constraints
 
-- **Git operations only** — never modify files.
+- **Verification before commit** — never commit without first running
+  `python3 run.py <name>` for each candidate test; only FAILing tests are
+  committed, PASSing tests are discarded (unless force-committed by the user).
+- **Never modify test files** — verification and commit only; fixing the test
+  is out of scope (that is the TDD phase).
 - **Do not stage or commit anything outside the given test paths.**
 - **Do not run `git push`.**
 - **Commit message in English only** (subject and body).

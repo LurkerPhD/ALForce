@@ -79,46 +79,55 @@ EDD 循环（`scripts/edd_loop.py`）逐个将 Fortran `.f` 文件替换为 C++ 
 排查交互问题时，常需要把某个 stem 在 `.cpp` 与 `.f` 之间来回切换。
 **不要手动运行编译器，不要编写临时构建脚本。**
 
-标准方法：**修改 `f2c_state.json` 的 `stem_status`，然后用标准构建入口触发构建。**
+标准方法：**`f2c_state.json` 保持不动，建立它的副本并修改副本的 `stem_status`，
+然后用 `build_nastran95.py` 直接构建、`benchmark.py` 直接测试。**
 
 `stem_status` 语义（见 `nastran95-build`）：
 - `PASS` / `WIP` → 该 stem 用 `cpp_candidates/` 中的 `.cpp`/`.h` 编译
 - 其它任何值（`TODO`、`BUILD_FAIL`、删除条目）→ 该 stem 用原始 `.f` 编译
 
 ```bash
-# 将 mis/akapm 从 .cpp 切回 .f（排查该 stem 的副作用 / 崩溃）
+# 1. 建立副本（真实 f2c_state.json 不动）
+cp build_nastran/f2c_state.json /tmp/f2c_state.debug.json
+
+# 2. 只修改副本的 stem_status —— 将 mis/akapm 从 .cpp 切回 .f（排查该 stem 的副作用 / 崩溃）
 python3 -c "
 import json
-p = 'build_nastran/f2c_state.json'
+p = '/tmp/f2c_state.debug.json'
 s = json.load(open(p))
 s['stem_status']['mis/akapm.f'] = 'TODO'
 json.dump(s, open(p, 'w'), indent=2)
-print('akapm 切回 .f')
+print('副本中 akapm 切回 .f')
 "
 
-# 触发标准构建（mixed build，读取 f2c_state.json）
-pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state build_nastran/f2c_state.json
-# 或走完整 edd 流程
-pypy3 scripts/edd_loop.py -c f2c_nastran95.json --resume
+# 3. 标准构建入口：mixed build 直接读取副本的 stem_status
+pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py \
+    --f2c-state /tmp/f2c_state.debug.json \
+    -b build_nastran/debug_cpp
+
+# 4. benchmark.py 直接测试
+python3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
+    -x build_nastran/debug_cpp/bin/nastran \
+    -t <TEST>
 ```
 
-**备份纪律（每次修改都必须）：**
+> ✅ 副本放 `/tmp`，被 `.gitignore` 忽略，严禁进入 git。`cpp_candidates` 由构建脚本自动回退到
+> `build_nastran/cpp_candidates`，副本无需额外配置。
 
-1. **每次修改前先做文件备份。** `f2c_state.json` 被 `.gitignore` 忽略，**严禁进入 git**，
-   备份用普通文件副本，不用 git：
-   ```bash
-   cp build_nastran/f2c_state.json /tmp/f2c_state.bak.<stem>.<timestamp>.json
-   ```
-2. **逐一切换、逐一备份。** 每改一个 stem（或改一次状态）就做一次上面的副本备份，
+**切换纪律（每次修改都必须）：**
+
+1. **只改副本，绝不修改真实 `f2c_state.json`。** 真实状态只由 `edd_loop.py` 维护，排查过程不触碰。
+2. **逐一切换、逐一复制。** 每改一个 stem（或改一次状态）就重新从原文件复制一份新副本，
    不把多个切换混在一起，保证可以精确回滚到任意一步。
-3. **排查结束必须恢复。** 用最早的备份副本恢复原始状态，并重新触发一次标准构建确认回到排摸前状态：
+3. **排查结束清理副本。** 删除 `/tmp/f2c_state.debug.json` 与调试构建目录即可，真实系统状态未被触碰，无需恢复：
    ```bash
-   cp /tmp/f2c_state.bak.<stem>.<timestamp>.json build_nastran/f2c_state.json
-   pypy3 .github/skills/nastran95-build/scripts/build_nastran95.py --f2c-state build_nastran/f2c_state.json
+   rm -f /tmp/f2c_state.debug.json
+   rm -rf build_nastran/debug_cpp
    ```
 
-> ⚠️ 正常流程中 `f2c_state.json` 只由 `edd_loop.py` 修改。此处仅在**排查调试**场景下临时手动改，
-> 靠「改前副本备份 → 排查 → 恢复」保证最终系统状态不被污染、可精确回滚。
+> ⚠️ 此方法只使用「副本 + `build_nastran95.py` + `benchmark.py`」三件套，**不使用其它脚本，也不自建脚本**
+> （不要用 `edd_loop.py` 触发，不要写临时构建脚本）。`f2c_state.json` 永不被污染，
+> 无需「备份 → 修改 → 恢复」。
 
 ### 安装缺失工具
 
@@ -396,6 +405,8 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | `DIFF` — 不调用该 stem 的基准测试 | 副作用：COMMON 布局、`.init_array`、符号介入 | 比较 Fortran `.o` 与 C++ `.o` 的 `nm`；需要多文件测试 |
 | `DIFF` — 仅当 ≥2 个特定 stem 都是 `.cpp` 时才失败 | 跨周期耦合：当前 `.cpp` + 之前 `.cpp` 交互 | 用二分法找到耦合伙伴；用两个 stem 创建多文件测试 |
 | `CRASHED` — 二进制文件在启动或执行早期崩溃 | 不同 `.cpp` 文件之间的 COMMON 块变量类型不匹配：由于 IMPLICIT 规则，同一个 COMMON 变量在不同文件中具有不同类型（例如 `/BLANK/ ZCOM` 在一个文件中是 INTEGER，在另一个文件中是 REAL）。每个 `.cpp` 生成一个弱 `char blockname_[SIZE]`——链接器选择一个缓冲区，但访问大小不同 → 内存损坏。 | 比较共享该 COMMON 块的所有 PASS stem 中的 `COMMON /name/ var1, var2` 声明。检查 IMPLICIT INTEGER 与默认 REAL 类型。在二进制文件上运行 `nm` 以确认是单个弱定义。无法通过单文件/多文件测试单独复现——需要大约 10+ 个 `.cpp` 文件的完整组合，所有这些文件都声明了重叠的 COMMON 块。修复：确保所有文件对同一个 COMMON 变量的类型一致。 |
+| `DIFF` / `BUILD_FAIL` — TDD 修改 deepf2c 后 EDD 的 stem 回归（之前 PASS 变 FAIL） | 最近的 TDD 循环对 `src/` 的修复改变了转换行为，导致该 stem 重新生成的 `.cpp` 行为变化 | **阅读 `tddlog/*` 中对应时间段的日志**，确认是哪次 `src/` 修改引起的（`tdd_*.log` 记录了修复过程与回归结果）；用 `git log` 定位该 fix commit，必要时回滚或缩小范围 |
+| 任何 FAIL（BUILD_FAIL / DIFF / CRASHED / TIMEOUT） | `build_nastran95.py` 与 `benchmark.py` 经过大量检验，不大可能出现构建/测试本身的问题 | **不要优先排查构建/测试工具**——问题基本出在 deepf2c 本身（lexer/parser/passes/lowering/runtime）；直接聚焦当前 stem 的 `.f`→`.cpp` 转换与生成的 `.cpp` 行为 |
 
 ---
 

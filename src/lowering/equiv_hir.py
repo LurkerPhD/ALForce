@@ -987,10 +987,10 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if _msym and _msym.is_array and _msym.dimensions:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]
                 _prim_type = CppArrayType(element_type=_prim_cpp_type, extents=extents)
-                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type)
+                _alias_decl = CppVarDecl(name=safe_primary_name, type=_prim_type)
             else:
                 _prim_type = _prim_cpp_type
-                _alias_decl = CppVarDecl(name=primary_low, type=_prim_type, init="{0}")
+                _alias_decl = CppVarDecl(name=safe_primary_name, type=_prim_type, init="{0}")
             body_stmts.insert(insert_pos, _alias_decl)
             insert_pos += 1
             declared[primary_low] = _prim_type
@@ -1782,7 +1782,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         _primary_low = _primary.lower()
         if _primary_low not in aliased_names:
             continue
-        if _primary_low in _redeclared_names:
+        if safe_ident(_primary_low) in _redeclared_names:
             continue
         # Primary's declaration was removed but not re-declared.
         # Find the first member with indices to compute byte offset.
@@ -1804,7 +1804,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             _p2_low = _p2.lower()
             if _p2_low == _primary_low:
                 continue  # Not the same group
-            if _p2_low not in _redeclared_names and _p2_low not in aliased_names:
+            if safe_ident(_p2_low) not in _redeclared_names and _p2_low not in aliased_names:
                 # This primary keeps its declaration — check if its
                 # member is the same as our member
                 for _m2 in _g2[1:]:
@@ -1812,7 +1812,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     if _m2n.lower() == _mlow:
                         _base_name = _p2_low
                         break
-            elif _p2_low in _redeclared_names:
+            elif safe_ident(_p2_low) in _redeclared_names:
                 # This primary was re-declared — check if it backs
                 # the same member
                 for _m2 in _g2[1:]:
@@ -1837,11 +1837,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         else:
             _m0_off = f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))"
         alias_stmts.append(_make_ref_decl(
-            _ptype_name, _primary_low,
+            _ptype_name, safe_ident(_primary_low),
             CppPtrAdd(
                 base=CppReinterpretCast(
                     target_type="char*",
-                    inner=CppAddrOf(inner=CppVariableRef(name=_base_name))),
+                    inner=CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_name)))),
                 offset=_m0_off)))
 
     # Insert after declarations

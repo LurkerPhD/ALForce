@@ -582,12 +582,21 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                            for m in cb.members if hasattr(m, 'name') and m.name}
     entry_skip_names |= collect_cpp_var_names(entry_body) & common_member_names
     entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
-    common_entry_decls, _, _ = build_common_bindings(
+    common_entry_decls, _, safe_comm_names = build_common_bindings(
         common_blocks, entry_skip_names, entry_param_names_all,
         gs=ctx.global_symbols,
         default_int_width=ctx.int_width,
         unit_common_order=collect_unit_common_order(hu.body))
     entry_early_decls = common_entry_decls
+    # Remove entry-body CppVarDecls that overlap with COMMON member names
+    # (the COMMON bindings in early_decls already declare them).  Mirrors the
+    # main-path exclusion in lower_to_cppir.py — without it an ENTRY function
+    # gets both the common_ref binding and a duplicate local declaration of
+    # the same cpp name (e.g. COUNT → count_ when the name collides with a
+    # Fortran intrinsic), a C++ conflicting-declaration error.
+    entry_body = [s for s in entry_body
+                  if not (isinstance(s, CppVarDecl)
+                          and s.name.lower() in (safe_comm_names - entry_param_names_all))]
 
     # ── ASSIGN tracking variable declarations ──
     # FlowAnalysisPass collects these variables recursively (walking into

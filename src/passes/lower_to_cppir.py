@@ -1053,7 +1053,47 @@ class LowerToCppIRPass(Pass):
                     # _f2c_equiv_ buffer is created when aliases are
                     # smaller than the primary), so hoist it to file scope.
                     # COMMON members are excluded — their storage is already
-                    # global via F2C_COMMON bindings.
+                    # global via F2C_COMMON bindings.  The same exclusion
+                    # extends transitively: a variable EQUIVALENCE'd to a
+                    # COMMON member (directly or through a chain) shares the
+                    # COMMON storage, which is inherently static — SAVE has
+                    # no effect on it.  Hoisting such an alias to file scope
+                    # would emit 'static auto z = arr_view(...core.data()...)'
+                    # while 'core' exists only inside the function body
+                    # (F2C_COMMON binding) → compile error.  Collect the
+                    # transitive closure of COMMON-anchored names.
+                    _common_anchored: set = set()
+                    _closure_changed = True
+                    while _closure_changed:
+                        _closure_changed = False
+                        for _group in equiv_groups:
+                            if len(_group) < 2:
+                                continue
+                            _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+                            if not _gp:
+                                continue
+                            # Any member anchored in COMMON storage anchors the
+                            # WHOLE group: EQUIVALENCE makes every member share
+                            # one storage sequence, so if any member is a
+                            # COMMON member (or is itself aliased to one
+                            # through another group), the group's storage IS
+                            # the COMMON storage and the closure propagates to
+                            # all members.  Checking only the primary breaks
+                            # chains like IGPTH(1)->GPTH(1)->EST(6) where the
+                            # middle group's primary (IGPTH) is local while its
+                            # member (GPTH) is already COMMON-anchored.
+                            _group_anchored = False
+                            for _nm in {_gp} | {m.get("name", "").lower() for m in _group if isinstance(m, dict) and m.get("name")}:
+                                _gs_m = ctx.global_symbols.get(_nm) if _nm else None
+                                if _nm in _common_anchored or (_gs_m is not None and getattr(_gs_m, 'is_common', False)):
+                                    _group_anchored = True
+                                    break
+                            if not _group_anchored:
+                                continue
+                            for _nm in {_gp} | {m.get("name", "").lower() for m in _group if isinstance(m, dict) and m.get("name")}:
+                                if _nm not in _common_anchored:
+                                    _common_anchored.add(_nm)
+                                    _closure_changed = True
                     _save_primaries: set = set()
                     for _group in equiv_groups:
                         if len(_group) < 2:
@@ -1062,6 +1102,8 @@ class LowerToCppIRPass(Pass):
                         if not _gp or _gp in _save_primaries:
                             continue
                         _gs_p = ctx.global_symbols.get(_gp) if _gp else None
+                        if _gp in _common_anchored:
+                            continue
                         if _gs_p and getattr(_gs_p, 'is_common', False):
                             continue
                         for _gm in _group:
@@ -1087,7 +1129,20 @@ class LowerToCppIRPass(Pass):
                             # file scope, and the reference alias would shadow
                             # it (dedup previously removed the alias because the
                             # carrier stayed in the body).
+                            # Exception: bridge primaries of EQUIVALENCE chains
+                            # have no storage carrier of their own — their
+                            # storage lives on the chain's root primary, so the
+                            # reference alias is the ONLY binding and must be
+                            # kept in the body.
                             if isinstance(_s.type, CppReferenceType):
+                                _has_carrier = any(
+                                    isinstance(_s2, CppVarDecl)
+                                    and _s2.name.lower() == _s.name.lower()
+                                    and not isinstance(_s2.type, CppReferenceType)
+                                    for _s2 in body)
+                                if _has_carrier:
+                                    continue
+                                _new_body.append(_s)
                                 continue
                             _init_s = ""
                             if _s.init_expr is not None:

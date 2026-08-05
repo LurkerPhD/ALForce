@@ -1566,6 +1566,42 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                                        for d in dim_strs])
                                     ])))
                         else:
+                            # Scalar primary (no index) + array member: the
+                            # member's storage starts at the shared position
+                            # minus its own leading index offset.  EQUIVALENCE
+                            # (X, A(3)) means A(1) sits (3-1)*sizeof(elem)
+                            # bytes before X.
+                            _arr_ptr = None
+                            if member_idx:
+                                _mi_dims = []
+                                _mi_ok = True
+                                for _di in alias_dims:
+                                    _dv = _try_int(_dim_to_str(_di))
+                                    if _dv is None:
+                                        _mi_ok = False
+                                        break
+                                    _mi_dims.append(_dv)
+                                if _mi_ok:
+                                    _m_lin = _linear_offset(member_idx, _mi_dims)
+                                    if _m_lin is not None and _m_lin > 0:
+                                        _arr_ptr = CppReinterpretCast(
+                                            target_type=f"{cpp_name}*",
+                                            inner=CppPtrAdd(
+                                                base=CppReinterpretCast(
+                                                    target_type="char*",
+                                                    inner=CppAddrOf(
+                                                        inner=CppVariableRef(
+                                                            name=safe_primary_name))),
+                                                offset=_offset_str(
+                                                    str(-_m_lin), cpp_name)))
+                            if _arr_ptr is None:
+                                _arr_ptr = CppReinterpretCast(
+                                    target_type=f"{cpp_name}*",
+                                    inner=CppReinterpretCast(
+                                        target_type="char*",
+                                        inner=CppAddrOf(
+                                            inner=CppVariableRef(
+                                                name=safe_primary_name))))
                             alias_stmts.append(CppVarDecl(
                                 name=safe_mlow,
                                 type=CppFundamentalType("auto", 0),
@@ -1573,13 +1609,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[cpp_name, str(rank)],
                                     ctor_args=[
-                                        CppReinterpretCast(
-                                            target_type=f"{cpp_name}*",
-                                            inner=CppReinterpretCast(
-                                                target_type="char*",
-                                                inner=CppAddrOf(
-                                                    inner=CppVariableRef(
-                                                        name=safe_primary_name)))),
+                                        _arr_ptr,
                                         CppTemplateInstantiation(
                                             template_name="std::array",
                                             template_args=["int",

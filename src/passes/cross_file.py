@@ -12,7 +12,8 @@ from typing import Dict, List, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (HirUnitKind, HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
-                            HirWhere, HirForall, HirArithmeticIf, HirCase)
+                            HirWhere, HirForall, HirArithmeticIf, HirCase,
+                            HirIoStmt)
 
 
 class CrossFileIncludePass(Pass):
@@ -154,6 +155,27 @@ class CrossFileIncludePass(Pass):
                                               unit_param_names, interface_map,
                                               stmt_func_names, struct_names,
                                               local_var_names)
+
+            # HirIoStmt — io_list / unit / format expressions may contain
+            # function calls (e.g. PRINT *, RSHIFT(...)) that need
+            # cross-file includes just like any other call site.
+            elif isinstance(stmt, HirIoStmt):
+                for item in getattr(stmt, 'io_list', []):
+                    self._scan_expr_for_calls(item, current_fid, includes,
+                                              forward_decls, func_def_file,
+                                              file_id_to_header, unit_param_names,
+                                              interface_map, stmt_func_names,
+                                              struct_names, local_var_names)
+                for expr in (getattr(stmt, 'unit', None),
+                             getattr(stmt, 'fmt_expr', None),
+                             getattr(stmt, 'rec', None),
+                             getattr(stmt, 'internal_file', None),
+                             getattr(stmt, 'file_expr', None)):
+                    self._scan_expr_for_calls(expr, current_fid, includes,
+                                              forward_decls, func_def_file,
+                                              file_id_to_header, unit_param_names,
+                                              interface_map, stmt_func_names,
+                                              struct_names, local_var_names)
 
             # Recursive walk for nested HirFunctionCall in expressions
             if isinstance(stmt, HirAssignment):

@@ -1,0 +1,7 @@
+# All source files are converted to C++ — the gap is that statement
+# functions LSHIFT/RSHIFT defined in bufchk_lib.f globally mark the
+# symbols, so calls in gap_baseline.f are emitted as bare rshift()/lshift()
+# instead of F2C_ABI_PROC(...) (BUILD_FAIL).
+gap_baseline.f
+bufchk_lib.f
+mapfns_lib.f

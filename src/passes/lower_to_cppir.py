@@ -105,7 +105,7 @@ class LowerToCppIRPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {
-        "hir_units", "global_symbols", "common_blocks_ir", "equiv_groups",
+        "hir_units", "global_symbols", "common_blocks_ir", "file_common_blocks", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
         "module_proc_map", "module_rename_map",
@@ -374,8 +374,13 @@ class LowerToCppIRPass(Pass):
             includes = []  # header includes are structural (hardcoded in emitter)
             cpp_includes = list(ctx.file_includes.get(file_id, {}).get('includes', []))
             forward_decls = list(ctx.file_includes.get(file_id, {}).get('forward_decls', []))
+            # COMMON blocks owned by THIS file (per-file view precomputed by
+            # CommonLoweringPass — LLVM-style analysis output, lookup here):
+            # a unit with no COMMON statements must not emit project-wide
+            # COMMON storage declarations (gap_alg01_2).
+            file_common_blocks = list((ctx.file_common_blocks or {}).get(file_id, []))
             # Add common_blocks.h if this file has COMMON blocks
-            local_commons_all = list(ctx.common_blocks_ir or [])
+            local_commons_all = file_common_blocks
             if local_commons_all and '"common_blocks.h"' not in cpp_includes:
                 cpp_includes.append('"common_blocks.h"')
             struct_defs = list(ctx.struct_defs.get(file_id, []))
@@ -392,7 +397,8 @@ class LowerToCppIRPass(Pass):
                             break
 
                     # Get COMMON blocks (CppCommonBlock objects from CommonLoweringPass)
-                    local_commons = list(ctx.common_blocks_ir or [])
+                    # — this file's own blocks, not the project-wide list.
+                    local_commons = list(file_common_blocks)
 
                     if hu.kind == _HirUnitKind.BLOCK_DATA:
                         continue  # not callable — DATA init emitted as constructor

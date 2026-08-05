@@ -130,6 +130,10 @@ class PassContext:
     implicit_types: Dict[tuple, Dict[str, Any]] = field(default_factory=dict)
     common_layouts: Dict[str, Dict] = field(default_factory=dict)
     common_blocks_ir: List[Any] = field(default_factory=list)  # List[CppCommonBlock]
+    # Per-file COMMON view (analysis output): file_id -> CppCommonBlock list.
+    # Produced once by CommonLoweringPass; lowering looks it up instead of
+    # re-filtering the global common_blocks_ir per file (LLVM-style).
+    file_common_blocks: Dict[str, list] = field(default_factory=dict)
     equiv_groups: Dict[tuple, list] = field(default_factory=dict)
     blockdata_inits: List[dict] = field(default_factory=list)
     type_decls: Dict[tuple, Dict] = field(default_factory=dict)

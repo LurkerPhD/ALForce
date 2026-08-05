@@ -33,7 +33,7 @@ class CommonLoweringPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"common_layouts", "implicit_types", "global_symbols", "equiv_groups"}
-    produces: Set[str] = {"common_blocks_ir"}
+    produces: Set[str] = {"common_blocks_ir", "file_common_blocks"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
@@ -143,10 +143,21 @@ class CommonLoweringPass(Pass):
                 cpp_name=cpp_name,
                 size=cb_size,
                 members=members,
+                declaring_files=list(layout.get("declaring_files", [])),
             )
             common_blocks.append(cb)
 
         ctx.common_blocks_ir = common_blocks
+
+        # Per-file COMMON view (LLVM-style analysis output): one reverse
+        # index over the blocks' declaring_files, so lowering can look up
+        # "this file's blocks" in O(1) instead of re-filtering the global
+        # list per file.  Declaration order of common_blocks_ir is kept.
+        file_common_blocks: Dict[str, List[CppCommonBlock]] = {}
+        for cb in common_blocks:
+            for fid in cb.declaring_files:
+                file_common_blocks.setdefault(fid, []).append(cb)
+        ctx.file_common_blocks = file_common_blocks
         return PassResult.success(input_data)
 
     @staticmethod

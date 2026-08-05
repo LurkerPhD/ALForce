@@ -99,8 +99,16 @@ class CommonLayoutPass(Pass):
                 offset += total_size
 
             if key not in layouts:
-                layouts[key] = {"cpp_name": cpp_name, "size": 0, "members": []}
+                layouts[key] = {"cpp_name": cpp_name, "size": 0, "members": [],
+                                "declaring_files": []}
             layouts[key]["size"] = max(layouts[key]["size"], offset)
+            # Record every source file that declares this block.  This is the
+            # per-file ownership the lowering stage needs (a unit with no
+            # COMMON must not emit project-wide COMMON storage declarations).
+            refs = layouts[key]["declaring_files"]
+            fid = getattr(hu, 'file_id', '') or ''
+            if fid and fid not in refs:
+                refs.append(fid)
             existing_names = {m["name"] for m in layouts[key]["members"]}
             for m in members:
                 if m["name"] not in existing_names:

@@ -290,6 +290,13 @@ class CppCommonBlock:
     cpp_name: str = ""                   # mangled C++ name (e.g., "system_")
     size: int = 0                        # total bytes
     members: List[CppCommonMember] = field(default_factory=list)
+    # Source-file identities (parse file_id) of the units that DECLARE this
+    # block.  Per-file lowering uses this to decide which blocks a .cpp
+    # actually owns: a unit with no COMMON statements must not emit
+    # project-wide COMMON storage declarations (scope leakage, gap_alg01_2).
+    # The per-file view is precomputed into ctx.file_common_blocks by
+    # CommonLoweringPass (LLVM-style: analysis output, transform lookup).
+    declaring_files: List[str] = field(default_factory=list)
 
 
 @dataclass

@@ -2585,6 +2585,32 @@ inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
+// ── Hollerith format from REAL array ──
+// NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
+// characters are packed into the REAL bit pattern by f2c::hollerith
+// <f2c_real>).  Decode the bytes back into a format string.
+template<int N>
+inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+    static thread_local char _fmt_buf[65];  // enough for reasonable format
+    int pos = 0;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+        f2c_real fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_real)];
+        std::memcpy(bytes, &fval, sizeof(f2c_real));
+        for (size_t bi = 0; bi < sizeof(f2c_real) && pos < 64; ++bi) {
+            char c = bytes[bi];
+            if (c == '\0') break;
+            _fmt_buf[pos++] = c;
+        }
+    }
+    // Trim trailing spaces
+    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
+    _fmt_buf[pos] = '\0';
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
 // ── Unformatted WRITE helper ───────────────────────────────────
 // Usage: f2c::write(10).unformatted(), val;
 // The .unformatted() marks the builder; operator, writes binary.

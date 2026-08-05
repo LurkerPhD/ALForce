@@ -27,7 +27,7 @@ from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnit, HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
-    HirBinaryOp, HirAssignment, HirVariable, HirExpr,
+    HirBinaryOp, HirAssignment, HirVariable, HirExpr, HirArrayRef,
     HirDeclaration,
 )
 from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
@@ -183,6 +183,32 @@ def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
     return False
 
 
+def _assignment_element_type(assignment: HirAssignment,
+                             global_symbols: dict):
+    """Resolve the element cpp_type of an assignment target.
+
+    Supports scalar (HirVariable) and array-element (HirArrayRef) targets
+    (e.g. ``FF(1) = 4H(I5`` stores the Hollerith bit pattern in a REAL
+    array element).  Returns the element type (unwrapping CppArrayType),
+    or None when the target is not a known variable.
+    """
+    target = assignment.target
+    raw_name = None
+    if isinstance(target, HirVariable):
+        raw_name = target.name.lower()
+    elif isinstance(target, HirArrayRef):
+        raw_name = target.name.lower()
+    if raw_name is None:
+        return None
+    sym = global_symbols.get(raw_name)
+    if sym is None:
+        return None
+    cpp_type = getattr(sym, 'cpp_type', None)
+    if isinstance(cpp_type, CppArrayType):
+        cpp_type = cpp_type.element_type
+    return cpp_type
+
+
 def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
                                                global_symbols: dict) -> bool:
     """Check if assignment target is numeric and value is HOLLERITH literal.
@@ -194,24 +220,13 @@ def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
     ``f2c::hollerith<f2c_integer>("AAAA")`` (integral bit-shift, which
     loses the bit pattern on integer→float conversion).
     """
-    target = assignment.target
     value = assignment.value
-
-    if not isinstance(target, HirVariable):
-        return False
     if not isinstance(value, HirLiteral):
         return False
     if not _is_hollerith_literal(value):
         return False
-
-    raw_name = target.name.lower()
-    sym = global_symbols.get(raw_name)
-    if sym is None:
-        return False
-    if not _is_numeric_fundamental(sym.cpp_type):
-        return False
-
-    return True
+    cpp_type = _assignment_element_type(assignment, global_symbols)
+    return _is_numeric_fundamental(cpp_type)
 
 
 def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
@@ -222,24 +237,13 @@ def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
     directly.  This detects HOLLERITH assigned to CHARACTER and converts
     the HOLLERITH literal to a CHARACTER literal.
     """
-    target = assignment.target
     value = assignment.value
-
-    if not isinstance(target, HirVariable):
-        return False
     if not isinstance(value, HirLiteral):
         return False
     if not _is_hollerith_literal(value):
         return False
-
-    raw_name = target.name.lower()
-    sym = global_symbols.get(raw_name)
-    if sym is None:
-        return False
-    if not _is_character_type(sym.cpp_type):
-        return False
-
-    return True
+    cpp_type = _assignment_element_type(assignment, global_symbols)
+    return _is_character_type(cpp_type)
 
 
 def _transform_hollerith_to_character_inplace(literal: HirLiteral) -> None:
@@ -305,13 +309,10 @@ def _walk_body(body: list, global_symbols: dict) -> int:
                 _transform_hollerith_to_character_inplace(stmt.value)
                 converted += 1
             elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
-                target = stmt.target
-                if isinstance(target, HirVariable):
-                    raw_name = target.name.lower()
-                    sym = global_symbols.get(raw_name)
-                    if sym is not None and sym.cpp_type is not None:
-                        stmt.value.cpp_type = sym.cpp_type
-                        converted += 1
+                elem_type = _assignment_element_type(stmt, global_symbols)
+                if elem_type is not None:
+                    stmt.value.cpp_type = elem_type
+                    converted += 1
         # Walk expressions embedded in statements (e.g., IF conditions)
         for attr in ('condition', 'start', 'end', 'step',
                      'while_condition', 'computed_expr',

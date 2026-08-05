@@ -698,8 +698,13 @@ class LowerToCppIRPass(Pass):
 
         # Make global symbols available to LowerContext for lowering
         self._global_symbols = ctx.global_symbols
-        # Statement function names — pre-computed by StatementFunctionPass (Pass layer)
-        self._stmt_func_names: set = ctx.stmt_func_names.copy()
+        # Statement function names — collected per-unit during lowering
+        # (_lower_hir_assign adds each is_stmt_func assignment as it is
+        # lowered).  The project-wide ctx.stmt_func_names is NOT used here:
+        # a statement function is local to its defining unit, so a same-named
+        # procedure in another unit must keep its CppVarDecl / implicit
+        # declaration (cross-unit scope pollution).
+        self._stmt_func_names: set = set()
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
         ctx.global_symbols.set_current_unit(self._current_unit_name)

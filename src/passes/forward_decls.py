@@ -37,7 +37,7 @@ class ForwardDeclPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
-                          "interface_map", "stmt_func_names", "struct_defs",
+                          "interface_map", "struct_defs",
                           "module_rename_map", "func_def_file"}
     produces: Set[str] = {"_external_fwd_decls"}
 
@@ -46,7 +46,6 @@ class ForwardDeclPass(Pass):
         gs = ctx.global_symbols
         h_units = ctx.hir_units or []
         impl_types = ctx.implicit_types or {}
-        stmt_func_names = ctx.stmt_func_names or set()
         array_result_funcs = ctx.array_result_functions or set()
         struct_names: Set[str] = set()
         for file_defs in (ctx.struct_defs or {}).values():
@@ -162,15 +161,65 @@ class ForwardDeclPass(Pass):
         external_names = [name for name, sym in gs.items()
                           if getattr(sym, 'is_external', False)]
 
+        # ── Statement function names + callee types per source file ──
+        # A statement function is local to its defining program unit, so the
+        # role lives on the unit-scope symbol (see StatementFunctionPass).
+        # Only calls made INSIDE that file resolve to the unit's lambda —
+        # a same-named call in another file is an external procedure and
+        # must still get a fallback decl.
+        #
+        # Aggregation is per SOURCE FILE, matching the fallback-decl output
+        # (ctx._external_fwd_decls is keyed by source path — a file emits one
+        # declaration per name).  Same-file multi-unit name collisions (unit A
+        # defines stmt func F while unit B calls an external F) fall back to
+        # first-unit-wins; the pre-existing project-wide ctx.stmt_func_names
+        # set was wrong across ALL files, so per-file is strictly closer to
+        # Fortran semantics.
+        #
+        # The callee-type half is the explicit replacement for the implicit
+        # ``set_current_unit`` left behind by earlier passes: a file-level
+        # fallback decl must reflect what the CALLING unit declared (e.g.
+        # ``INTEGER CFRUNC`` beside ``EXTERNAL CFRUNC``), while the
+        # global-scope EXTERNAL symbol carries no type.
+        sf_names_by_source: Dict[str, Set[str]] = {}
+        file_callee_types: Dict[str, Dict[str, object]] = {}
+        for hu in h_units:
+            sf = hu.source_file or "_unknown_"
+            gs.set_current_unit(hu.name.lower() if hu.name else None)
+            for n in gs.current_scope_keys():
+                _s = gs.lookup_current(n)
+                if _s is None:
+                    continue
+                if getattr(_s, 'is_stmt_func', False):
+                    sf_names_by_source.setdefault(sf, set()).add(n)
+                # Only procedure-like symbols may contribute a callee return
+                # type: EXTERNAL declarations, statement functions, or names
+                # actually called as functions in this unit.  A plain local
+                # variable (e.g. `INTEGER X`) must not skew the fallback decl
+                # of a same-named EXTERNAL call in a sibling unit.
+                _is_callee_like = (
+                    getattr(_s, 'is_external', False)
+                    or getattr(_s, 'is_stmt_func', False)
+                    or getattr(_s, 'used_as_function', False))
+                if _is_callee_like and getattr(_s, 'cpp_type', None) is not None:
+                    file_callee_types.setdefault(sf, {}).setdefault(n, _s.cpp_type)
+        gs.set_current_unit(None)
+
         # ── Memoized ret-type resolver ──
+        # Keyed by (source_path, name): the caller unit-scope type is a
+        # per-file input, so a name resolved in one file must not be reused
+        # for a same-named call in another file.
         ret_memo: Dict[tuple, str] = {}
 
         def _resolve_ret(name, sym):
-            if name not in ret_memo:
-                ret_memo[name] = self._resolve_ret_type(
+            _key = (source_path, name)
+            if _key not in ret_memo:
+                caller_cpp = file_callee_types.get(source_path, {}).get(name)
+                ret_memo[_key] = self._resolve_ret_type(
                     name, sym, impl_type_by_name, unit_by_name, entry_by_name,
-                    alt_return_targets, array_result_funcs)
-            return ret_memo[name]
+                    alt_return_targets, array_result_funcs,
+                    caller_cpp_type=caller_cpp)
+            return ret_memo[_key]
 
         # ── Build decls per source file ──
         result: Dict[str, List[str]] = {}
@@ -212,10 +261,8 @@ class ForwardDeclPass(Pass):
                     continue  # contained function (lambda, not ABI-exported)
                 if cname in all_param_names:
                     continue  # dummy argument (function pointer)
-                _sf_gs = gs.get(cname)
-                if (_sf_gs is not None and getattr(_sf_gs, 'is_stmt_func', False)) \
-                        or cname in stmt_func_names:
-                    continue  # statement function (lambda)
+                if cname in sf_names_by_source.get(source_path, set()):
+                    continue  # statement function defined in THIS file (lambda)
                 if cname in struct_names:
                     continue
                 if any(cname in s for s in seen):
@@ -235,17 +282,32 @@ class ForwardDeclPass(Pass):
     def _resolve_ret_type(name: str, sym, impl_type_by_name: dict,
                           unit_by_name: dict, entry_by_name: set,
                           alt_return_targets: Set[str] = None,
-                          array_result_funcs: Set[str] = None) -> str:
+                          array_result_funcs: Set[str] = None,
+                          caller_cpp_type=None) -> str:
         """Determine the C++ return type for a function name.
 
         All lookups are O(1) dict/set probes against prebuilt indexes
         (no linear scans of the full HIR / implicit-types maps).
+
+        ``caller_cpp_type``: the calling unit's own declaration of *name*
+        (unit-scope symbol, e.g. ``INTEGER CFRUNC`` beside
+        ``EXTERNAL CFRUNC``).  It takes precedence over the global-scope
+        symbol: the unit's declaration is authoritative for how the call is
+        made, while the global EXTERNAL symbol carries no type.
         """
         from src.cpp_ir.cpp_types import CppStringType
 
         # 0) Array-valued function → hidden-parameter ABI → void
         if array_result_funcs and name in array_result_funcs:
             return "void"
+
+        # 0b) Caller unit-scope declaration (unit scope is authoritative)
+        if caller_cpp_type is not None and not is_void_cpp_type(caller_cpp_type):
+            # CppStringType: CHARACTER function → hidden-parameter ABI → void
+            if isinstance(caller_cpp_type, CppStringType):
+                return "void"
+            if hasattr(caller_cpp_type, 'name'):
+                return caller_cpp_type.name
 
         # 1) From HirSymbol.cpp_type
         if sym and not is_void_cpp_type(sym.cpp_type):

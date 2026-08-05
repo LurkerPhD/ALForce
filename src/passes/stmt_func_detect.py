@@ -90,14 +90,23 @@ class StatementFunctionPass(Pass):
                     stmt_func_names.add(name)
                     # ── Symbolize (audit finding #3): mark the statement
                     #    function's category + dummy-arg names on its symbol.
+                    # A statement function is LOCAL to its defining program
+                    # unit (Fortran standard): the role must live on the
+                    # unit-scope symbol only.  Never stamp it onto a
+                    # global-scope symbol — a same-named EXTERNAL/ENTRY/
+                    # procedure in another unit (e.g. an ENTRY RSHIFT vs a
+                    # local `RSHIFT(K,J)=...` statement function) would then
+                    # be mis-classified as a statement function in every
+                    # unit, lowering its calls as bare `rshift(...)` lambdas
+                    # that do not exist there (BUILD_FAIL).
                     dummy_names = [i.name.lower() for i in s.target.indices
                                    if isinstance(i, HirVariable) and i.name]
-                    _sym = gs.get(name)
+                    _sym = gs.lookup_current(name)
                     if _sym is None:
                         _sym = HirSymbol(name=name, cpp_name=name,
                                          is_stmt_func=True,
                                          stmt_func_params=dummy_names)
-                        gs[name] = _sym
+                        gs.declare_current(name, _sym)
                     else:
                         _sym.is_stmt_func = True
                         _sym.stmt_func_params = dummy_names

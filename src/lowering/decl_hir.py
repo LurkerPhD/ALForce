@@ -56,7 +56,13 @@ def build_implicit_decls(unit_implicit: set,
             _cur = ctx.global_symbols.lookup_current(vname.lower()) if ctx.global_symbols else None
             if not (_cur is not None and _cur.used_as_variable):
                 continue
-        if vname.lower() in ctx.stmt_func_names:
+        # Statement function names must not get an implicit CppVarDecl (they
+        # are lowered to lambdas).  The role is unit-scoped (see
+        # StatementFunctionPass): only the DEFINING unit's scope symbol
+        # carries is_stmt_func, so a same-named variable in another unit is
+        # still declared normally.
+        _sf_cur = gs.lookup_current(vname.lower())
+        if _sf_cur is not None and getattr(_sf_cur, 'is_stmt_func', False):
             continue
 
         gs_sym = gs.get(vname.lower())

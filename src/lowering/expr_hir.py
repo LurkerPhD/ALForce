@@ -860,12 +860,18 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         return None
 
     is_stmt_func = False
-    _sf_sym = gs.get(name)
+    # lookup() (not get()): get()'s flat merged fallback would re-scan every
+    # scope and could resolve a same-named statement-function symbol from an
+    # UNRELATED unit (no global symbol for it) — exactly the cross-unit
+    # pollution this per-unit role must prevent.
+    _sf_sym = gs.lookup(name)
     if _sf_sym is not None and getattr(_sf_sym, 'is_stmt_func', False):
-        is_stmt_func = True
-    elif name in ctx.stmt_func_names:
-        # Sidecar fallback: symbol may be out of scope or not symbolized in
-        # cross-unit call lowering.
+        # Statement functions are LOCAL to their defining program unit:
+        # the is_stmt_func role lives on the unit-scope symbol (see
+        # StatementFunctionPass), so innermost-first lookup resolves it
+        # only inside the defining unit.  A same-named EXTERNAL/ENTRY/
+        # procedure elsewhere resolves to the global-scope symbol, which
+        # never carries the role → normal ABI call.
         is_stmt_func = True
 
     args_with_len: List[CppExpression] = []

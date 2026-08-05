@@ -1588,6 +1588,13 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         cur_sym = ctx.global_symbols.lookup_current(vname) if ctx.global_symbols else None
         if cur_sym is not None and cur_sym.used_as_function:
             continue
+        # Statement function names must not get a CppVarDecl — they are
+        # lowered to lambdas (_lower_hir_stmt_func).  The role is unit-scoped
+        # (StatementFunctionPass stamps it on the DEFINING unit's scope
+        # symbol only), so a same-named variable in another unit is still
+        # declared normally.  Mirrors build_implicit_decls.
+        if cur_sym is not None and getattr(cur_sym, 'is_stmt_func', False):
+            continue
         if (ctx.global_symbols.is_procedure(vname)
                 and not (cur_sym is not None and cur_sym.used_as_variable)):
             continue

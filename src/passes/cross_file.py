@@ -31,7 +31,7 @@ class CrossFileIncludePass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"func_def_file", "file_id_to_header",
-                          "interface_map", "stmt_func_names", "struct_defs",
+                          "interface_map", "struct_defs",
                           "global_symbols", "entry_info"}
     produces: Set[str] = {"file_includes"}
 
@@ -39,7 +39,18 @@ class CrossFileIncludePass(Pass):
         func_def_file = ctx.func_def_file or {}
         file_id_to_header = ctx.file_id_to_header or {}
         interface_map = ctx.interface_map or {}
-        stmt_func_names = ctx.stmt_func_names or set()
+        # Statement function names per program unit — read from the unit-scope
+        # symbols (statement functions are local to their defining unit; the
+        # role is never stamped on global-scope symbols, see
+        # StatementFunctionPass).
+        sf_names_by_unit: Dict[str, Set[str]] = {}
+        for hu in ctx.hir_units:
+            ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
+            for n in ctx.global_symbols.current_scope_keys():
+                _s = ctx.global_symbols.lookup_current(n)
+                if _s is not None and getattr(_s, 'is_stmt_func', False):
+                    sf_names_by_unit.setdefault(hu.name.lower(), set()).add(n)
+        ctx.global_symbols.set_current_unit(None)
         struct_names: Set[str] = set()
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
@@ -73,8 +84,9 @@ class CrossFileIncludePass(Pass):
             for hu in units:
                 self._scan_hir_unit(hu, fid, includes, forward_decls,
                                     func_def_file, file_id_to_header,
-                                    interface_map, stmt_func_names, struct_names,
-                                    local_var_names)
+                                    interface_map,
+                                    sf_names_by_unit.get(hu.name.lower(), set()),
+                                    struct_names, local_var_names)
 
             file_includes[fid] = {
                 "includes": list(set(includes)),
@@ -89,7 +101,7 @@ class CrossFileIncludePass(Pass):
                         func_def_file: Dict[str, str],
                         file_id_to_header: Dict[str, str],
                         interface_map: Dict[str, list],
-                        stmt_func_names: Set[str],
+                        sf_names: Set[str],
                         struct_names: Set[str],
                         local_var_names: Set[str]):
         """Scan a HIR unit body for cross-file CALL references."""
@@ -99,12 +111,12 @@ class CrossFileIncludePass(Pass):
 
         self._scan_hir_body(hu.body, current_fid, includes, forward_decls,
                             func_def_file, file_id_to_header,
-                            unit_param_names, interface_map, stmt_func_names,
+                            unit_param_names, interface_map, sf_names,
                             struct_names, local_var_names)
         for child in getattr(hu, 'contains', []):
             self._scan_hir_unit(child, current_fid, includes, forward_decls,
                                 func_def_file, file_id_to_header,
-                                interface_map, stmt_func_names, struct_names,
+                                interface_map, sf_names, struct_names,
                                 local_var_names)
 
     def _scan_hir_body(self, body: list, current_fid: str,
@@ -113,7 +125,7 @@ class CrossFileIncludePass(Pass):
                         file_id_to_header: Dict[str, str],
                         unit_param_names: Set[str],
                         interface_map: Dict[str, list],
-                        stmt_func_names: Set[str],
+                        sf_names: Set[str],
                         struct_names: Set[str],
                         local_var_names: Set[str]):
         """Recursively scan HIR body for CALL/FunctionCall nodes."""
@@ -126,7 +138,7 @@ class CrossFileIncludePass(Pass):
                 self._check_call_target(stmt.name, current_fid, includes,
                                         func_def_file, file_id_to_header,
                                         unit_param_names, interface_map,
-                                        stmt_func_names, struct_names,
+                                        sf_names, struct_names,
                                         local_var_names)
                 # Recurse into HirCall args for nested HirFunctionCall
                 for arg in stmt.args:
@@ -134,7 +146,7 @@ class CrossFileIncludePass(Pass):
                                               current_fid, includes, forward_decls,
                                               func_def_file, file_id_to_header,
                                               unit_param_names, interface_map,
-                                              stmt_func_names, struct_names,
+                                              sf_names, struct_names,
                                               local_var_names)
 
             # HirFunctionCall — function reference in expression
@@ -143,7 +155,7 @@ class CrossFileIncludePass(Pass):
                     self._check_call_target(stmt.name, current_fid, includes,
                                             func_def_file, file_id_to_header,
                                             unit_param_names, interface_map,
-                                            stmt_func_names, struct_names,
+                                            sf_names, struct_names,
                                             local_var_names)
                 # Recurse into args even for intrinsics — an intrinsic's
                 # arguments may contain non-intrinsic function calls that
@@ -153,7 +165,7 @@ class CrossFileIncludePass(Pass):
                                               current_fid, includes, forward_decls,
                                               func_def_file, file_id_to_header,
                                               unit_param_names, interface_map,
-                                              stmt_func_names, struct_names,
+                                              sf_names, struct_names,
                                               local_var_names)
 
             # HirIoStmt — io_list / unit / format expressions may contain
@@ -164,7 +176,7 @@ class CrossFileIncludePass(Pass):
                     self._scan_expr_for_calls(item, current_fid, includes,
                                               forward_decls, func_def_file,
                                               file_id_to_header, unit_param_names,
-                                              interface_map, stmt_func_names,
+                                              interface_map, sf_names,
                                               struct_names, local_var_names)
                 for expr in (getattr(stmt, 'unit', None),
                              getattr(stmt, 'fmt_expr', None),
@@ -174,7 +186,7 @@ class CrossFileIncludePass(Pass):
                     self._scan_expr_for_calls(expr, current_fid, includes,
                                               forward_decls, func_def_file,
                                               file_id_to_header, unit_param_names,
-                                              interface_map, stmt_func_names,
+                                              interface_map, sf_names,
                                               struct_names, local_var_names)
 
             # Recursive walk for nested HirFunctionCall in expressions
@@ -182,70 +194,70 @@ class CrossFileIncludePass(Pass):
                 self._scan_expr_for_calls(stmt.target, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
                 self._scan_expr_for_calls(stmt.value, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
 
             elif isinstance(stmt, HirIf):
                 self._scan_expr_for_calls(stmt.condition, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
                 self._scan_hir_body(stmt.then_body, current_fid, includes,
                                     forward_decls, func_def_file,
                                     file_id_to_header, unit_param_names,
-                                    interface_map, stmt_func_names,
+                                    interface_map, sf_names,
                                     struct_names, local_var_names)
                 for elif_block in getattr(stmt, 'else_if_blocks', []):
                     self._scan_expr_for_calls(elif_block.condition, current_fid,
                                               includes, forward_decls,
                                               func_def_file, file_id_to_header,
                                               unit_param_names, interface_map,
-                                              stmt_func_names, struct_names,
+                                              sf_names, struct_names,
                                               local_var_names)
                     self._scan_hir_body(elif_block.body, current_fid, includes,
                                         forward_decls, func_def_file,
                                         file_id_to_header, unit_param_names,
-                                        interface_map, stmt_func_names,
+                                        interface_map, sf_names,
                                         struct_names, local_var_names)
                 self._scan_hir_body(stmt.else_body, current_fid, includes,
                                     forward_decls, func_def_file,
                                     file_id_to_header, unit_param_names,
-                                    interface_map, stmt_func_names,
+                                    interface_map, sf_names,
                                     struct_names, local_var_names)
 
             elif isinstance(stmt, HirArithmeticIf):
                 self._scan_expr_for_calls(stmt.condition, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
 
             elif isinstance(stmt, HirDoLoop):
                 self._scan_expr_for_calls(stmt.start, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
                 self._scan_expr_for_calls(stmt.end, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
                 self._scan_expr_for_calls(stmt.step, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
                 self._scan_hir_body(stmt.body, current_fid, includes,
                                     forward_decls, func_def_file,
                                     file_id_to_header, unit_param_names,
-                                    interface_map, stmt_func_names,
+                                    interface_map, sf_names,
                                     struct_names, local_var_names)
 
             elif isinstance(stmt, HirSelectCase):
@@ -253,20 +265,20 @@ class CrossFileIncludePass(Pass):
                                           current_fid, includes, forward_decls,
                                           func_def_file, file_id_to_header,
                                           unit_param_names, interface_map,
-                                          stmt_func_names, struct_names,
+                                          sf_names, struct_names,
                                           local_var_names)
                 for case in stmt.cases:
                     self._scan_hir_body(case.body, current_fid, includes,
                                         forward_decls, func_def_file,
                                         file_id_to_header, unit_param_names,
-                                        interface_map, stmt_func_names,
+                                        interface_map, sf_names,
                                         struct_names, local_var_names)
 
             elif isinstance(stmt, (HirWhere, HirForall)):
                 self._scan_hir_body(stmt.body, current_fid, includes,
                                     forward_decls, func_def_file,
                                     file_id_to_header, unit_param_names,
-                                    interface_map, stmt_func_names,
+                                    interface_map, sf_names,
                                     struct_names, local_var_names)
 
     def _scan_expr_for_calls(self, expr, current_fid: str,
@@ -275,7 +287,7 @@ class CrossFileIncludePass(Pass):
                               file_id_to_header: Dict[str, str],
                               unit_param_names: Set[str],
                               interface_map: Dict[str, list],
-                              stmt_func_names: Set[str],
+                              sf_names: Set[str],
                               struct_names: Set[str],
                               local_var_names: Set[str]):
         """Recursively scan a HIR expression tree for HirFunctionCall nodes."""
@@ -289,56 +301,56 @@ class CrossFileIncludePass(Pass):
                 self._check_call_target(expr.name, current_fid, includes,
                                         func_def_file, file_id_to_header,
                                         unit_param_names, interface_map,
-                                        stmt_func_names, struct_names, local_var_names)
+                                        sf_names, struct_names, local_var_names)
             for arg in expr.args:
                 self._scan_expr_for_calls(getattr(arg, 'expr', None), current_fid,
                                           includes, forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
         elif isinstance(expr, HirBinaryOp):
             self._scan_expr_for_calls(expr.left, current_fid, includes,
                                       forward_decls, func_def_file,
                                       file_id_to_header, unit_param_names,
-                                      interface_map, stmt_func_names,
+                                      interface_map, sf_names,
                                       struct_names, local_var_names)
             self._scan_expr_for_calls(expr.right, current_fid, includes,
                                       forward_decls, func_def_file,
                                       file_id_to_header, unit_param_names,
-                                      interface_map, stmt_func_names,
+                                      interface_map, sf_names,
                                       struct_names, local_var_names)
         elif isinstance(expr, HirUnaryOp):
             self._scan_expr_for_calls(expr.operand, current_fid, includes,
                                       forward_decls, func_def_file,
                                       file_id_to_header, unit_param_names,
-                                      interface_map, stmt_func_names,
+                                      interface_map, sf_names,
                                       struct_names, local_var_names)
         elif isinstance(expr, (HirArrayRef, HirSubstringRef)):
             for idx in getattr(expr, 'indices', []):
                 self._scan_expr_for_calls(idx, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
         elif isinstance(expr, HirMemberAccess):
             self._scan_expr_for_calls(expr.target, current_fid, includes,
                                       forward_decls, func_def_file,
                                       file_id_to_header, unit_param_names,
-                                      interface_map, stmt_func_names,
+                                      interface_map, sf_names,
                                       struct_names, local_var_names)
         elif isinstance(expr, HirImpliedDo):
             for item in expr.body:
                 self._scan_expr_for_calls(item, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
         elif isinstance(expr, HirArrayConstructor):
             for item in expr.elements:
                 self._scan_expr_for_calls(item, current_fid, includes,
                                           forward_decls, func_def_file,
                                           file_id_to_header, unit_param_names,
-                                          interface_map, stmt_func_names,
+                                          interface_map, sf_names,
                                           struct_names, local_var_names)
 
     def _check_call_target(self, cname: str, current_fid: str,
@@ -347,7 +359,7 @@ class CrossFileIncludePass(Pass):
                             file_id_to_header: Dict[str, str],
                             unit_param_names: Set[str],
                             interface_map: Dict[str, list],
-                            stmt_func_names: Set[str],
+                            sf_names: Set[str],
                             struct_names: Set[str],
                             local_var_names: Set[str]):
         """Check if a call target requires a cross-file include."""
@@ -370,7 +382,7 @@ class CrossFileIncludePass(Pass):
         if cname_lower in interface_map:
             return
         # Skip statement function names
-        if cname_lower in stmt_func_names:
+        if cname_lower in sf_names:
             return
         # Skip known variable names — FunctionCall whose name matches
         # a declared variable is actually an array reference.

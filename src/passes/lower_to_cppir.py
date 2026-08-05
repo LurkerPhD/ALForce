@@ -25,7 +25,8 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
     CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppStringType, CppNamedType)
+    CppArrayType, CppStringType, CppNamedType, CppReferenceType,
+    CppTemplateType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
@@ -1044,8 +1045,50 @@ class LowerToCppIRPass(Pass):
                 )
                 if _any_equiv_save:
                     _new_body = []
+                    # Collect primaries of EQUIVALENCE groups whose storage
+                    # must persist: when ANY member of a group is SAVE'd
+                    # (DATA-initialized, explicit SAVE, ...), the whole
+                    # shared storage sequence is SAVE'd in Fortran.  The
+                    # primary's declaration is the storage carrier (no
+                    # _f2c_equiv_ buffer is created when aliases are
+                    # smaller than the primary), so hoist it to file scope.
+                    # COMMON members are excluded — their storage is already
+                    # global via F2C_COMMON bindings.
+                    _save_primaries: set = set()
+                    for _group in equiv_groups:
+                        if len(_group) < 2:
+                            continue
+                        _gp = _group[0].get("name", "").lower() if isinstance(_group[0], dict) else ""
+                        if not _gp or _gp in _save_primaries:
+                            continue
+                        _gs_p = ctx.global_symbols.get(_gp) if _gp else None
+                        if _gs_p and getattr(_gs_p, 'is_common', False):
+                            continue
+                        for _gm in _group:
+                            _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                            _gsm = ctx.global_symbols.get(_mn) if _mn else None
+                            if _gsm and getattr(_gsm, 'is_save', False):
+                                _save_primaries.add(_gp)
+                                break
                     for _s in body:
                         if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):
+                            _init_s = ""
+                            if _s.init_expr is not None:
+                                _init_s = _s.init_expr.render()
+                            file_static_vars.append(CppGlobalVar(
+                                name=_s.name, type=_s.type,
+                                is_static=True, is_extern=False, init=_init_s,
+                            ))
+                            continue
+                        if (isinstance(_s, CppVarDecl)
+                                and _s.name.lower() in _save_primaries):
+                            # Drop any same-named alias (reference) declarations:
+                            # the hoisted storage carrier provides the name at
+                            # file scope, and the reference alias would shadow
+                            # it (dedup previously removed the alias because the
+                            # carrier stayed in the body).
+                            if isinstance(_s.type, CppReferenceType):
+                                continue
                             _init_s = ""
                             if _s.init_expr is not None:
                                 _init_s = _s.init_expr.render()
@@ -1138,7 +1181,7 @@ class LowerToCppIRPass(Pass):
         local_data_inits = ctx._local_data_inits or {}
         if local_data_inits:
             def _is_commontype(t):
-                return isinstance(t, CppNamedType) and 'common_ref' in t.name
+                return isinstance(t, CppTemplateType) and t.kind == KIND_COMMON_REF
             body = apply_data_inits(body, local_data_inits, _is_commontype)
 
         # Apply DATA initializers to SAVE static variables (hoisted to file_static_vars)

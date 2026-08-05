@@ -23,7 +23,7 @@ from src.cpp_ir.expressions import (
     CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
     CppArrayRef,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR
 from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -1306,9 +1306,9 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
         psym = gs.get(pname.lower())
         p_is_arr = False
         if psym and psym.cpp_type:
-            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppNamedType as _CppNamedType
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppTemplateType as _CTplType, KIND_PTR_ARRAY as _KPA
             p_is_arr = isinstance(psym.cpp_type, _CArrType) or (
-                isinstance(psym.cpp_type, _CppNamedType) and 'ptr_array' in psym.cpp_type.name
+                isinstance(psym.cpp_type, _CTplType) and psym.cpp_type.kind == _KPA
             )
         # Check if target is also an F90 pointer — skip CppAddrOf when it is
         t_is_ptr = tsym and tsym.is_f90_pointer
@@ -1391,9 +1391,9 @@ def _lower_hir_nullify(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         sym = gs.get(name.lower())
         is_ptr_array = False
         if sym and sym.cpp_type:
-            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppNamedType as _CppNamedType
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrType, CppTemplateType as _CTplType, KIND_PTR_ARRAY as _KPA
             is_ptr_array = isinstance(sym.cpp_type, _CArrType) or (
-                isinstance(sym.cpp_type, _CppNamedType) and 'ptr_array' in sym.cpp_type.name
+                isinstance(sym.cpp_type, _CTplType) and sym.cpp_type.kind == _KPA
             )
         if is_ptr_array:
             # arr<T,N> or ptr_array<T> array pointer → p.nullify()
@@ -1630,7 +1630,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             # rewrote cpp_type to scalar_ptr<T> or ptr_array<T>).
             if (gs_sym and gs_sym.is_f90_pointer
                     and not is_void_cpp_type(gs_sym.cpp_type)
-                    and isinstance(gs_sym.cpp_type, CppNamedType)):
+                    and isinstance(gs_sym.cpp_type, CppTemplateType)):
                 cpp_type = gs_sym.cpp_type
         if is_void_cpp_type(cpp_type):
             gs_sym = ctx.global_symbols.get(vname)
@@ -1653,7 +1653,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
         else:
             safe_name = _safe_ident(vname)
 
-        _is_ptr_array = isinstance(cpp_type, CppNamedType) and 'ptr_array' in cpp_type.name
+        _is_ptr_array = isinstance(cpp_type, CppTemplateType) and cpp_type.kind == KIND_PTR_ARRAY
         if sym.is_array and sym.dimensions and not _is_ptr_array:
             if isinstance(cpp_type, _CppArrType):
                 if _gs_fallback and _all_numeric_dims(sym.dimensions):
@@ -1701,8 +1701,8 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
             # For struct/derived types, skip {0} — use member initializers
             is_struct_type = isinstance(cpp_type, CppNamedType) and cpp_type.name in ctx.struct_types
             # For F90 pointer types (scalar_ptr, ptr_array), use default init
-            _is_ptr_type = isinstance(cpp_type, CppNamedType) and (
-                'scalar_ptr' in cpp_type.name or 'ptr_array' in cpp_type.name
+            _is_ptr_type = isinstance(cpp_type, CppTemplateType) and (
+                cpp_type.kind == KIND_PTR_ARRAY or cpp_type.kind == KIND_SCALAR_PTR
             )
             if sym.init_value:
                 init_val = expr_to_str(sym.init_value, ctx)

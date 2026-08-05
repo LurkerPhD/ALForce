@@ -119,6 +119,54 @@ class CppPointerType(CppType):
     signature: str = ""  # full text for function pointers
 
 
+# ── Reference types ─────────────────────────────────────────────────
+
+@dataclass
+class CppReferenceType(CppType):
+    """Reference type (``T&``).
+
+    Sibling of ``CppPointerType``: EQUIVALENCE aliases and similar
+    Fortran storage-sharing constructs lower to a C++ reference.  The
+    ``&`` spelling is produced by the emitter — never embedded in a
+    type name (architecture: C++ syntax decisions live in the emitter).
+    """
+    pointee_type: CppType = field(default_factory=CppFundamentalType)
+
+
+# ── Runtime template types ──────────────────────────────────────────
+
+# Semantic kind identifiers for C++ runtime template instantiations
+# (f2c::common_ref<T>, f2c::ptr_array<T>, f2c::scalar_ptr<T>).  Code
+# must branch on ``kind``, never on the rendered ``name`` text.
+KIND_COMMON_REF = "common_ref"
+KIND_PTR_ARRAY = "ptr_array"
+KIND_SCALAR_PTR = "scalar_ptr"
+
+
+@dataclass
+class CppTemplateType(CppType):
+    """A C++ runtime template instantiation (e.g. ``f2c::common_ref<T>``).
+
+    ``kind`` is the semantic identity (one of the KIND_* constants);
+    ``name`` carries the full rendered template text for emission.
+    The two never mix: semantic decisions read ``kind``, emission
+    reads ``name``.
+    """
+    kind: str = ""
+    name: str = ""
+
+    def __post_init__(self):
+        # A semantic kind without rendered text would silently emit an
+        # empty type; a rendered name without a kind would silently evade
+        # every KIND_* branch.  Keep the two halves consistent.
+        if self.kind and not self.name:
+            raise ValueError(
+                f"CppTemplateType kind={self.kind!r} requires a rendered name")
+        if self.name and not self.kind:
+            raise ValueError(
+                f"CppTemplateType name={self.name!r} requires a semantic kind")
+
+
 # ── Named / struct types ────────────────────────────────────────────
 
 @dataclass
@@ -138,6 +186,8 @@ _TYPE_KIND_MAP: Dict[str, type] = {
     "CppArrayType": CppArrayType,
     "CppStringType": CppStringType,
     "CppPointerType": CppPointerType,
+    "CppReferenceType": CppReferenceType,
+    "CppTemplateType": CppTemplateType,
     "CppNamedType": CppNamedType,
 }
 

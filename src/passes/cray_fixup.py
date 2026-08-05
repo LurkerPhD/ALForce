@@ -23,7 +23,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement, CppWriteStmt)
-from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppReferenceType
 from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStaticCast, CppDataRef, CppVariableRef,
     CppBinaryOp, CppUnaryOp, CppFunctionCall, CppArrayRef,
@@ -477,7 +477,7 @@ class CrayPointerFixupPass(Pass):
         equiv_primary_name = None
         for j, s in enumerate(body):
             if isinstance(s, CppVarDecl) and s.name.lower() == ptr_lower:
-                if isinstance(s.type, CppFundamentalType) and '&' in s.type.name:
+                if isinstance(s.type, CppReferenceType):
                     equiv_alias_idx = j
                     if s.init_expr is not None:
                         _pname = match_reinterpret_to_data(s.init_expr)

@@ -8,7 +8,7 @@ Consolidates compiler/OS differences that were previously scattered across
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import FrozenSet
+from typing import FrozenSet, Tuple
 
 
 # ── C++ reserved keywords ─────────────────────────────────────────
@@ -32,70 +32,336 @@ CXX_KEYWORDS: FrozenSet[str] = frozenset({
     "co_yield", "char8_t", "char16_t", "char32_t",
 })
 
-
 # ── C standard library global function names ─────────────────────
 # Names declared at GLOBAL namespace scope by the C/POSIX library
-# headers pulled in via runtime/common.h and runtime/intrinsics.h
-# (<math.h>, <stdlib.h>, <cstdio>, <cstring>, <sys/times.h>).
+# headers pulled in via runtime/common.h (directly or transitively:
+# <math.h>, <stdlib.h>, <cstdio>, <cstring>, <ctime>, <ctype.h>,
+# <sys/stat.h>, <unistd.h> ...).  The literal groups below were verified
+# by a compile probe against this exact include chain (glibc 2.39 / g++);
+# the <wchar.h>/<wctype.h>/<pthread.h> groups are kept as defensive
+# coverage even though they are not currently pulled in.
 # Generated code hoists Fortran locals to file scope as ``static``
 # (-fno-automatic / SAVE), and e.g.
-# ``static f2c_integer j1`` collides with ``double j1(double)``
-# (first-kind Bessel, <math.h>).  Escape with a trailing ``_`` exactly
-# like C++ keywords.  Names that are ALSO Fortran intrinsics
-# (abs/log/sin/cos/...) are kept here as a second line of defense:
-# DeclResolutionPass's intrinsic-collision rule escapes them for scoped
-# symbols, but paths that only consult ``safe_ident`` (statement
-# functions, ENTRY dummies, etc.) rely on this set.
+# ``static f2c_double dsqrtl`` collides with ``double dsqrtl(long double)``
+# (a TS 18661 narrowing function from <bits/mathcalls-narrow.h>).
+# Escape with a trailing ``_`` exactly like C++ keywords.  Names that are
+# ALSO Fortran intrinsics (abs/log/sin/cos/...) are kept here as a second
+# line of defense: DeclResolutionPass's intrinsic-collision rule escapes
+# them for scoped symbols, but paths that only consult ``safe_ident``
+# (statement functions, ENTRY dummies, etc.) rely on this set.
+#
+# The math variants (float/long double/_FloatN) are derived from base
+# names below so a new base function is covered automatically; the derived
+# set is a superset of what the headers declare (a few conservative extras
+# such as dadd/dmul are harmless — they only ever add a ``_`` suffix).
+# The literal groups are the compile-verified closure of the include
+# chain.  A future hardening could hoist SAVE locals into an anonymous
+# namespace instead of the global scope, which would remove the collision
+# class entirely; the set above remains the correct fix for now.
 
-CLIB_GLOBAL_FUNCTION_NAMES: FrozenSet[str] = frozenset({
-    # <math.h> — C99/C11 math functions
-    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
-    "cbrt", "ceil", "copysign", "cos", "cosh",
-    "erf", "erfc", "exp", "exp10", "exp2", "expm1",
-    "fabs", "fdim", "floor", "fma", "fmax", "fmin", "fmod", "frexp",
-    "hypot", "ilogb",
-    "j0", "j1", "jn",
-    "ldexp", "lgamma", "llrint", "llround", "log", "log10", "log1p",
-    "log2", "logb", "lrint", "lround",
-    "modf", "nan", "nearbyint", "nextafter", "nexttoward",
-    "pow", "remainder", "remquo", "rint", "round",
-    "scalbln", "scalbn", "sin", "sinh", "sqrt",
-    "tan", "tanh", "tgamma", "trunc",
-    "y0", "y1", "yn",
-    # glibc <math.h> extensions that are also declared globally
-    "canonicalize", "drem", "finite", "gamma", "scalb", "significand",
-    # <stdlib.h> — numeric / process helpers
-    "abort", "abs", "atexit", "atof", "atoi", "atol", "atoll",
-    "aligned_alloc",
-    "bsearch", "calloc", "div", "exit", "free", "getenv",
-    "labs", "ldiv", "llabs", "lldiv",
-    "malloc", "mblen", "mbstowcs", "mbtowc", "qsort", "quick_exit",
-    "rand", "realloc", "srand",
-    "strtod", "strtof", "strtol", "strtoll", "strtoul", "strtoull",
-    "strtold", "system",
-    "wcstombs", "wctomb",
-    # <ctime> — time helpers (runtime/fortran_string.h, intrinsics.h
-    # pull these in; TIME/CLOCK are common F77 timing variable names)
-    "asctime", "clock", "ctime", "difftime", "gmtime", "localtime",
-    "mktime", "strftime", "time",
-    # <sys/times.h> — process-times helper (runtime/intrinsics.h pulls
-    # it in for the SECOND/DTIME intrinsics); TIMES is a common F77
-    # timing counter variable name
-    "times",
-    # <cstdio> — stream I/O helpers
-    "clearerr", "fclose", "feof", "ferror", "fflush", "fgetc", "fgetpos",
-    "fgets", "fopen", "fprintf", "fputc", "fputs", "fread", "freopen",
-    "fscanf", "fseek", "fsetpos", "ftell", "fwrite", "getc", "getchar",
-    "gets", "perror", "printf", "putc", "putchar", "puts", "remove",
-    "rename", "rewind", "scanf", "setbuf", "setvbuf", "snprintf",
-    "sprintf", "sscanf", "tmpfile", "tmpnam", "ungetc", "vfprintf",
-    "vfscanf", "vprintf", "vscanf", "vsnprintf", "vsprintf", "vsscanf",
-    # <cstring> — string helpers
-    "memchr", "memcmp", "memcpy", "memmove", "memset",
-    "strcat", "strchr", "strcmp", "strcoll", "strcpy", "strcspn",
-    "strdup", "strerror", "strlen", "strncat", "strncmp", "strncpy",
-    "strpbrk", "strrchr", "strspn", "strstr", "strtok", "strxfrm",
+# <math.h> — C99 double-precision functions (base names;
+# float / long double / _FloatN variants derived below)
+_MATH_BASE: FrozenSet[str] = frozenset({
+"acos", "acosh", "asin", "asinh", "atan",
+"atan2", "atanh", "cbrt", "ceil", "copysign",
+"cos", "cosh", "erf", "erfc", "exp",
+"exp2", "expm1", "fabs", "fdim", "floor",
+"fma", "fmax", "fmin", "fmod", "frexp",
+"hypot", "ilogb", "j0", "j1", "jn",
+"ldexp", "lgamma", "llrint", "llround", "log",
+"log10", "log1p", "log2", "logb", "lrint",
+"lround", "modf", "nan", "nearbyint", "nextafter",
+"nexttoward", "pow", "remainder", "remquo", "rint",
+"round", "scalbln", "scalbn", "sin", "sinh",
+"sqrt", "tan", "tanh", "tgamma", "trunc",
+"y0", "y1", "yn",
 })
+
+# Suffix variants declared by <math.h> for each base name.
+_MATH_SUFFIXES: Tuple[str, ...] = ("f", "l", "f32", "f64", "f32x", "f64x", "f128")
+
+# glibc <math.h> extensions / C2X functions following the same
+# base+suffix pattern (incl. isinf/isnan which are macros in C++).
+_MATH_EXT_BASE: FrozenSet[str] = frozenset({
+"canonicalize", "drem", "exp10", "finite", "fmaximum",
+"fmaximum_mag", "fmaximum_mag_num", "fmaximum_num", "fmaxmag", "fminimum",
+"fminimum_mag", "fminimum_mag_num", "fminimum_num", "fminmag", "fromfp",
+"fromfpx", "gamma", "getpayload", "isinf", "isnan",
+"llogb", "nextdown", "nextup", "roundeven", "scalb",
+"setpayload", "setpayloadsig", "significand", "sincos", "totalorder",
+"totalordermag", "ufromfp", "ufromfpx",
+})
+
+# TS 18661-1 narrowing functions (glibc <bits/mathcalls-narrow.h>):
+# add/div/fma/mul/sqrt/sub narrowed to narrower types.
+_NARROW_BASE: FrozenSet[str] = frozenset({
+"add", "div", "fma", "mul", "sqrt",
+"sub",
+})
+
+# lgamma family with the _r suffix (thread-safe variants).
+_LIBM_R_SUFFIX: FrozenSet[str] = frozenset({
+"lgamma_r", "lgammaf128_r", "lgammaf32_r", "lgammaf32x_r", "lgammaf64_r",
+"lgammaf64x_r", "lgammaf_r", "lgammal_r",
+})
+
+
+# ── Literal groups by header (verified against glibc 2.39) ──
+_CLIB_CTYPE: FrozenSet[str] = frozenset({
+"isalnum", "isalnum_l", "isalpha", "isalpha_l", "isascii",
+"isblank", "isblank_l", "iscntrl", "iscntrl_l", "isctype",
+"isdigit", "isdigit_l", "isgraph", "isgraph_l", "islower",
+"islower_l", "isprint", "isprint_l", "ispunct", "ispunct_l",
+"isspace", "isspace_l", "isupper", "isupper_l", "isxdigit",
+"isxdigit_l", "toascii", "tolower", "tolower_l", "toupper",
+"toupper_l",
+})
+
+_CLIB_WCTYPE: FrozenSet[str] = frozenset({
+"iswalnum", "iswalnum_l", "iswalpha", "iswalpha_l", "iswblank",
+"iswblank_l", "iswcntrl", "iswcntrl_l", "iswctype", "iswctype_l",
+"iswdigit", "iswdigit_l", "iswgraph", "iswgraph_l", "iswlower",
+"iswlower_l", "iswprint", "iswprint_l", "iswpunct", "iswpunct_l",
+"iswspace", "iswspace_l", "iswupper", "iswupper_l", "iswxdigit",
+"iswxdigit_l", "towctrans", "towctrans_l", "towlower", "towlower_l",
+"towupper", "towupper_l",
+})
+
+_CLIB_WCHAR: FrozenSet[str] = frozenset({
+"btowc", "mbrlen", "mbrtowc", "mbsinit", "mbsnrtowcs",
+"mbsrtowcs", "wcpcpy", "wcpncpy", "wcrtomb", "wcscasecmp",
+"wcscasecmp_l", "wcscat", "wcschr", "wcschrnul", "wcscmp",
+"wcscoll", "wcscoll_l", "wcscpy", "wcscspn", "wcsdup",
+"wcsftime", "wcsftime_l", "wcslcat", "wcslcpy", "wcslen",
+"wcsncasecmp", "wcsncasecmp_l", "wcsncat", "wcsncmp", "wcsncpy",
+"wcsnlen", "wcsnrtombs", "wcspbrk", "wcsrchr", "wcsrtombs",
+"wcsspn", "wcsstr", "wcstod", "wcstod_l", "wcstof",
+"wcstof128", "wcstof128_l", "wcstof32", "wcstof32_l", "wcstof32x",
+"wcstof32x_l", "wcstof64", "wcstof64_l", "wcstof64x", "wcstof64x_l",
+"wcstof_l", "wcstok", "wcstol", "wcstol_l", "wcstold",
+"wcstold_l", "wcstoll", "wcstoll_l", "wcstoq", "wcstoul",
+"wcstoul_l", "wcstoull", "wcstoull_l", "wcstouq", "wcswcs",
+"wcswidth", "wcsxfrm", "wcsxfrm_l", "wctob", "wctrans",
+"wctrans_l", "wctype", "wctype_l", "wcwidth", "wmemchr",
+"wmemcmp", "wmemcpy", "wmemmove", "wmempcpy", "wmemset",
+})
+
+# <cstdio> — stream I/O helpers (incl. the fopencookie callback typedefs,
+# which are global-scope typedef names that collide just like functions)
+_CLIB_STDIO: FrozenSet[str] = frozenset({
+"asprintf", "clearerr", "clearerr_unlocked", "cookie_close_function_t", "cookie_read_function_t",
+"cookie_seek_function_t", "cookie_write_function_t", "dprintf", "fclose", "fcloseall",
+"fdopen", "feof", "feof_unlocked", "ferror", "ferror_unlocked",
+"fflush", "fflush_unlocked", "fgetc", "fgetc_unlocked", "fgetpos",
+"fgetpos64", "fgets", "fgets_unlocked", "fgetwc", "fgetwc_unlocked",
+"fgetws", "fgetws_unlocked", "fileno", "fileno_unlocked", "flockfile",
+"fmemopen", "fopen", "fopen64", "fopencookie", "fprintf",
+"fputc", "fputc_unlocked", "fputs", "fputs_unlocked", "fputwc",
+"fputwc_unlocked", "fputws", "fputws_unlocked", "fread", "fread_unlocked",
+"freopen", "freopen64", "fscanf", "fseek", "fseeko",
+"fseeko64", "fsetpos", "fsetpos64", "ftell", "ftello",
+"ftello64", "ftrylockfile", "funlockfile", "fwide", "fwprintf",
+"fwrite", "fwrite_unlocked", "fwscanf", "getc", "getc_unlocked",
+"getchar", "getchar_unlocked", "getdelim", "getline", "gets",
+"getw", "getwc", "getwc_unlocked", "getwchar", "getwchar_unlocked",
+"obstack_printf", "obstack_vprintf", "open_memstream", "open_wmemstream", "pclose",
+"perror", "popen", "printf", "putc", "putc_unlocked",
+"putchar", "putchar_unlocked", "puts", "putw", "putwc",
+"putwc_unlocked", "putwchar", "putwchar_unlocked", "remove", "rename",
+"renameat", "renameat2", "rewind", "scanf", "setbuf",
+"setbuffer", "setlinebuf", "setvbuf", "snprintf", "sprintf",
+"sscanf", "swprintf", "swscanf", "tempnam", "tmpfile",
+"tmpfile64", "tmpnam", "tmpnam_r", "ungetc", "ungetwc",
+"vasprintf", "vdprintf", "vfprintf", "vfscanf", "vfwprintf",
+"vfwscanf", "vprintf", "vscanf", "vsnprintf", "vsprintf",
+"vsscanf", "vswprintf", "vswscanf", "vwprintf", "vwscanf",
+"wprintf", "wscanf",
+})
+
+_CLIB_STDLIB: FrozenSet[str] = frozenset({
+"a64l", "abort", "abs", "aligned_alloc", "alloca",
+"arc4random", "arc4random_buf", "arc4random_uniform", "at_quick_exit", "atexit",
+"atof", "atoi", "atol", "atoll", "bsearch",
+"calloc", "canonicalize_file_name", "clearenv", "div", "drand48",
+"drand48_r", "erand48", "erand48_r", "exit", "fcvt",
+"fcvt_r", "free", "gcvt", "getenv", "getloadavg",
+"getsubopt", "grantpt", "initstate", "initstate_r", "jrand48",
+"jrand48_r", "l64a", "labs", "lcong48", "lcong48_r",
+"ldiv", "llabs", "lldiv", "lrand48", "lrand48_r",
+"malloc", "mblen", "mbstowcs", "mbtowc", "mkdtemp",
+"mkostemp", "mkostemp64", "mkostemps", "mkostemps64", "mkstemp",
+"mkstemp64", "mkstemps", "mkstemps64", "mktemp", "mrand48",
+"mrand48_r", "nrand48", "nrand48_r", "on_exit", "posix_memalign",
+"posix_openpt", "ptsname", "ptsname_r", "putenv", "qecvt",
+"qecvt_r", "qfcvt", "qfcvt_r", "qgcvt", "qsort",
+"qsort_r", "quick_exit", "rand", "rand_r", "random",
+"random_r", "realloc", "reallocarray", "realpath", "rpmatch",
+"secure_getenv", "seed48", "seed48_r", "setenv", "setstate",
+"setstate_r", "srand", "srand48", "srand48_r", "srandom",
+"srandom_r", "strfry", "strtod", "strtod_l", "strtof",
+"strtof128", "strtof128_l", "strtof32", "strtof32_l", "strtof32x",
+"strtof32x_l", "strtof64", "strtof64_l", "strtof64x", "strtof64x_l",
+"strtof_l", "strtol", "strtol_l", "strtold", "strtold_l",
+"strtoll", "strtoll_l", "strtoq", "strtoul", "strtoul_l",
+"strtoull", "strtoull_l", "strtouq", "system", "unlockpt",
+"unsetenv", "valloc", "wcstombs", "wctomb",
+})
+
+_CLIB_STRING: FrozenSet[str] = frozenset({
+"basename", "bcmp", "bcopy", "bzero", "explicit_bzero",
+"index", "memccpy", "memchr", "memcmp", "memcpy",
+"memfrob", "memmem", "memmove", "mempcpy", "memrchr",
+"memset", "rawmemchr", "rindex", "stpcpy", "stpncpy",
+"strcasecmp", "strcasecmp_l", "strcasestr", "strcat", "strchr",
+"strchrnul", "strcmp", "strcoll", "strcoll_l", "strcpy",
+"strcspn", "strdup", "strerror", "strerror_l", "strerror_r",
+"strerrordesc_np", "strerrorname_np", "strlcat", "strlcpy", "strlen",
+"strncasecmp", "strncasecmp_l", "strncat", "strncmp", "strncpy",
+"strndup", "strnlen", "strpbrk", "strrchr", "strsep",
+"strsignal", "strspn", "strstr", "strtok", "strtok_r",
+"strverscmp", "strxfrm", "strxfrm_l", "swab",
+})
+
+_CLIB_TIME: FrozenSet[str] = frozenset({
+"asctime", "asctime_r", "clock", "clock_adjtime", "clock_getcpuclockid",
+"clock_getres", "clock_gettime", "clock_nanosleep", "clock_settime", "ctime",
+"ctime_r", "difftime", "dysize", "gmtime", "gmtime_r",
+"localtime", "localtime_r", "mktime", "nanosleep", "strftime",
+"strftime_l", "strptime", "strptime_l", "time", "timegm",
+"timelocal", "times", "timespec_get", "timespec_getres", "tzset",
+})
+
+_CLIB_UNISTD: FrozenSet[str] = frozenset({
+"access", "acct", "alarm", "brk", "chdir",
+"chown", "chroot", "close", "close_range", "closefrom",
+"confstr", "copy_file_range", "crypt", "ctermid", "cuserid",
+"daemon", "dup", "dup2", "dup3", "eaccess",
+"ecvt", "ecvt_r", "endusershell", "euidaccess", "execl",
+"execle", "execlp", "execv", "execve", "execveat",
+"execvp", "execvpe", "faccessat", "fchdir", "fchown",
+"fchownat", "fdatasync", "fexecve", "ffs", "ffsl",
+"ffsll", "fork", "fpathconf", "fsync", "ftruncate",
+"ftruncate64", "get_current_dir_name", "getcwd", "getdomainname", "getdtablesize",
+"getegid", "getentropy", "geteuid", "getgid", "getgroups",
+"gethostid", "gethostname", "getlogin", "getlogin_r", "getopt",
+"getpagesize", "getpass", "getpgid", "getpgrp", "getpid",
+"getppid", "getpt", "getresgid", "getresuid", "getsid",
+"gettid", "getuid", "getusershell", "getwd", "group_member",
+"isatty", "lchown", "link", "linkat", "lockf",
+"lockf64", "lseek", "lseek64", "nice", "pathconf",
+"pause", "pipe", "pipe2", "pread", "pread64",
+"profil", "pselect", "pwrite", "pwrite64", "read",
+"readlink", "readlinkat", "revoke", "rmdir", "sbrk",
+"setdomainname", "setegid", "seteuid", "setgid", "sethostid",
+"sethostname", "setlogin", "setns", "setpgid", "setpgrp",
+"setregid", "setresgid", "setresuid", "setreuid", "setsid",
+"setuid", "setusershell", "sleep", "symlink", "symlinkat",
+"sync", "syncfs", "syscall", "sysconf", "tcgetpgrp",
+"tcsetpgrp", "truncate", "truncate64", "ttyname", "ttyname_r",
+"ttyslot", "ualarm", "unlink", "unlinkat", "usleep",
+"vfork", "vhangup", "write",
+})
+
+_CLIB_STAT: FrozenSet[str] = frozenset({
+"chmod", "fchmod", "fchmodat", "fstat", "fstat64",
+"fstatat", "fstatat64", "futimens", "getumask", "lchmod",
+"lstat", "lstat64", "mkdir", "mkdirat", "mkfifo",
+"mkfifoat", "mknod", "mknodat", "stat", "stat64",
+"statx", "umask", "utimensat",
+})
+
+_CLIB_PTHREAD: FrozenSet[str] = frozenset({
+"pthread_atfork", "pthread_attr_destroy", "pthread_attr_getaffinity_np", "pthread_attr_getdetachstate", "pthread_attr_getguardsize",
+"pthread_attr_getinheritsched", "pthread_attr_getschedparam", "pthread_attr_getschedpolicy", "pthread_attr_getscope", "pthread_attr_getsigmask_np",
+"pthread_attr_getstack", "pthread_attr_getstackaddr", "pthread_attr_getstacksize", "pthread_attr_init", "pthread_attr_setaffinity_np",
+"pthread_attr_setdetachstate", "pthread_attr_setguardsize", "pthread_attr_setinheritsched", "pthread_attr_setschedparam", "pthread_attr_setschedpolicy",
+"pthread_attr_setscope", "pthread_attr_setsigmask_np", "pthread_attr_setstack", "pthread_attr_setstackaddr", "pthread_attr_setstacksize",
+"pthread_barrier_destroy", "pthread_barrier_init", "pthread_barrier_wait", "pthread_barrierattr_destroy", "pthread_barrierattr_getpshared",
+"pthread_barrierattr_init", "pthread_barrierattr_setpshared", "pthread_cancel", "pthread_clockjoin_np", "pthread_cond_broadcast",
+"pthread_cond_clockwait", "pthread_cond_destroy", "pthread_cond_init", "pthread_cond_signal", "pthread_cond_timedwait",
+"pthread_cond_wait", "pthread_condattr_destroy", "pthread_condattr_getclock", "pthread_condattr_getpshared", "pthread_condattr_init",
+"pthread_condattr_setclock", "pthread_condattr_setpshared", "pthread_create", "pthread_detach", "pthread_equal",
+"pthread_exit", "pthread_getaffinity_np", "pthread_getattr_default_np", "pthread_getattr_np", "pthread_getconcurrency",
+"pthread_getcpuclockid", "pthread_getname_np", "pthread_getschedparam", "pthread_getspecific", "pthread_join",
+"pthread_key_create", "pthread_key_delete", "pthread_mutex_clocklock", "pthread_mutex_consistent", "pthread_mutex_consistent_np",
+"pthread_mutex_destroy", "pthread_mutex_getprioceiling", "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_setprioceiling",
+"pthread_mutex_timedlock", "pthread_mutex_trylock", "pthread_mutex_unlock", "pthread_mutexattr_destroy", "pthread_mutexattr_getprioceiling",
+"pthread_mutexattr_getprotocol", "pthread_mutexattr_getpshared", "pthread_mutexattr_getrobust", "pthread_mutexattr_getrobust_np", "pthread_mutexattr_gettype",
+"pthread_mutexattr_init", "pthread_mutexattr_setprioceiling", "pthread_mutexattr_setprotocol", "pthread_mutexattr_setpshared", "pthread_mutexattr_setrobust",
+"pthread_mutexattr_setrobust_np", "pthread_mutexattr_settype", "pthread_once", "pthread_rwlock_clockrdlock", "pthread_rwlock_clockwrlock",
+"pthread_rwlock_destroy", "pthread_rwlock_init", "pthread_rwlock_rdlock", "pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock",
+"pthread_rwlock_tryrdlock", "pthread_rwlock_trywrlock", "pthread_rwlock_unlock", "pthread_rwlock_wrlock", "pthread_rwlockattr_destroy",
+"pthread_rwlockattr_getkind_np", "pthread_rwlockattr_getpshared", "pthread_rwlockattr_init", "pthread_rwlockattr_setkind_np", "pthread_rwlockattr_setpshared",
+"pthread_self", "pthread_setaffinity_np", "pthread_setattr_default_np", "pthread_setcancelstate", "pthread_setcanceltype",
+"pthread_setconcurrency", "pthread_setname_np", "pthread_setschedparam", "pthread_setschedprio", "pthread_setspecific",
+"pthread_spin_destroy", "pthread_spin_init", "pthread_spin_lock", "pthread_spin_trylock", "pthread_spin_unlock",
+"pthread_testcancel", "pthread_timedjoin_np", "pthread_tryjoin_np", "pthread_yield",
+})
+
+# C/POSIX typedef names that collide with file-scope variables
+# (e.g. FILE, size_t, time_t, int64_t, pid_t) — verified by the same
+# compile probe as the function names above.  Also the stdio stream
+# objects stdin/stdout/stderr (extern FILE* in global scope).
+_CLIB_TYPES: FrozenSet[str] = frozenset({
+"FILE", "blkcnt64_t", "blkcnt_t", "blksize_t", "caddr_t",
+"clock_t", "clockid_t", "comparison_fn_t", "daddr_t", "dev_t",
+"div_t", "double_t", "error_t", "fd_mask", "float_t",
+"fpos64_t", "fpos_t", "fsblkcnt64_t", "fsblkcnt_t", "fsfilcnt64_t",
+"fsfilcnt_t", "fsid_t", "gid_t", "id_t", "ino64_t",
+"ino_t", "int16_t", "int32_t", "int64_t", "int8_t",
+"int_fast16_t", "int_fast32_t", "int_fast64_t", "int_fast8_t", "int_least16_t",
+"int_least32_t", "int_least64_t", "int_least8_t", "intmax_t", "intptr_t",
+"key_t", "ldiv_t", "lldiv_t", "locale_t", "loff_t",
+"mbstate_t", "mode_t", "nlink_t", "nullptr_t", "off64_t",
+"off_t", "pid_t", "pthread_attr_t", "pthread_key_t", "pthread_once_t",
+"pthread_spinlock_t", "pthread_t", "ptrdiff_t", "quad_t", "sigset_t",
+"size_t", "socklen_t", "ssize_t", "stdin", "stderr",
+"stdout", "suseconds_t", "time_t", "timer_t", "u_char",
+"u_int", "u_int16_t", "u_int32_t", "u_int64_t", "u_int8_t",
+"u_long", "u_quad_t", "u_short", "uid_t", "uint",
+"uint16_t",
+"uint32_t", "uint64_t", "uint8_t", "uint_fast16_t", "uint_fast32_t",
+"uint_fast64_t", "uint_fast8_t", "uint_least16_t", "uint_least32_t", "uint_least64_t",
+"uint_least8_t", "uintmax_t", "uintptr_t", "ulong", "useconds_t",
+"ushort", "va_list", "wctrans_t", "wctype_t", "wint_t",
+})
+
+# Remaining libc/POSIX globals (locale/sched/timer/select/signal helpers and
+# the strfrom* math-string family) — no single header group dominates.
+_CLIB_MISC: FrozenSet[str] = frozenset({
+"clone", "duplocale", "freelocale", "getcpu", "getdate", "getdate_r",
+"localeconv", "newlocale", "sched_get_priority_max", "sched_get_priority_min", "sched_getaffinity", "sched_getcpu", "sched_getparam",
+"sched_getscheduler", "sched_rr_get_interval", "sched_setaffinity", "sched_setparam", "sched_setscheduler",
+"sched_yield", "select", "setlocale", "sigabbrev_np", "sigdescr_np",
+"strfromd", "strfromf", "strfromf128", "strfromf32", "strfromf32x",
+"strfromf64", "strfromf64x", "strfroml", "timer_create", "timer_delete",
+"timer_getoverrun", "timer_gettime", "timer_settime", "unshare", "uselocale",
+})
+
+CLIB_GLOBAL_FUNCTION_NAMES: FrozenSet[str] = frozenset(
+    _MATH_BASE
+    | {n + s for n in _MATH_BASE for s in _MATH_SUFFIXES}
+    | _MATH_EXT_BASE
+    | {n + s for n in _MATH_EXT_BASE for s in _MATH_SUFFIXES}
+    | {p + n + s for p in ("f", "d") for n in _NARROW_BASE for s in ("", "l")}
+    | {f"f32{n}{s}" for n in _NARROW_BASE for s in ("f128", "f32x", "f64", "f64x")}
+    | {f"f32x{n}{s}" for n in _NARROW_BASE for s in ("f128", "f64", "f64x")}
+    | {f"f64{n}{s}" for n in _NARROW_BASE for s in ("f128", "f64x")}
+    | {f"f64x{n}f128" for n in _NARROW_BASE}
+    | _LIBM_R_SUFFIX
+    | _CLIB_CTYPE
+    | _CLIB_WCTYPE
+    | _CLIB_WCHAR
+    | _CLIB_STDIO
+    | _CLIB_STDLIB
+    | _CLIB_STRING
+    | _CLIB_TIME
+    | _CLIB_UNISTD
+    | _CLIB_STAT
+    | _CLIB_PTHREAD
+    | _CLIB_MISC
+    | _CLIB_TYPES
+)
 
 
 @dataclass(frozen=True)
@@ -139,3 +405,5 @@ class AbiTarget:
 # ── Default target (gfortran on Linux) ────────────────────────────
 
 DEFAULT_TARGET = AbiTarget()
+
+

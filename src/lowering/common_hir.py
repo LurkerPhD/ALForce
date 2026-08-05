@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Set
 from src.cpp_ir.nodes import (
     CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppNamedType, CppFundamentalType, CppType
+from src.cpp_ir.cpp_types import CppArrayType, CppFundamentalType, CppType, CppTemplateType, KIND_COMMON_REF
 from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 
@@ -232,7 +232,9 @@ def build_common_bindings(common_blocks: List[CppCommonBlock],
                 else:
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                 var_decls.append(CppVarDecl(
-                    name=safe_mname, type=CppNamedType(name=common_ref_type_name(mt_name)),
+                    name=safe_mname,
+                    type=CppTemplateType(kind=KIND_COMMON_REF,
+                                         name=common_ref_type_name(mt_name)),
                     init="{}", lead_comment=_block_lead_comment(first_decl, cb)))
             first_decl = False
             cb_bindings.append(safe_mname)

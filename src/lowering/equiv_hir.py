@@ -12,7 +12,9 @@ import re
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppCommonBlock, CppIf, CppCompound, CppFor,
                                CppGoto, CppSwitch, CppLabel)
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType, CppArrayType, CppType, CppNamedType
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppStringType, CppArrayType,
+                                  CppType, CppNamedType, CppReferenceType,
+                                  CppTemplateType, CppPointerType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import (
     CppTemplateInstantiation, CppDeref, CppReinterpretCast,
     CppPtrAdd, CppVariableRef, CppDataRef, CppAddrOf, CppLiteral,
@@ -126,7 +128,7 @@ def _make_ref_decl(type_name: str, var_name: str, addr_expr) -> CppVarDecl:
     """Create a C++ reference declaration: ``type& name = *reinterpret_cast<type*>(addr);``"""
     return CppVarDecl(
         name=var_name,
-        type=CppFundamentalType(f"{type_name}&", 0),
+        type=CppReferenceType(pointee_type=CppFundamentalType(type_name, 0)),
         init_expr=CppDeref(inner=CppReinterpretCast(
             target_type=f"{type_name}*",
             inner=addr_expr)))
@@ -371,7 +373,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         if getattr(psym, 'is_common', False):
             continue
         ptype = declared.get(plow)
-        if isinstance(ptype, CppNamedType) and 'common_ref<' in (ptype.name if hasattr(ptype, 'name') else ''):
+        if isinstance(ptype, CppTemplateType) and ptype.kind == KIND_COMMON_REF:
             continue
         prim_extent = 1
         if isinstance(ptype, CppArrayType) and ptype.extents:
@@ -930,7 +932,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         _psym = symtab.lookup(primary_low) if symtab else None
                         _p_is_arr = _psym and _psym.is_array and _psym.dimensions
                         _base_type = declared.get(_base_prim)
-                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        _base_is_common_ref = isinstance(_base_type, CppTemplateType) and _base_type.kind == KIND_COMMON_REF
                         if _p_is_arr:
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
@@ -1025,7 +1027,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         _psym = symtab.lookup(primary_low) if symtab else None
                         _p_is_arr = _psym and _psym.is_array and _psym.dimensions
                         _base_type = declared.get(_base_prim)
-                        _base_is_common_ref = isinstance(_base_type, CppNamedType) and 'common_ref<' in _base_type.name
+                        _base_is_common_ref = isinstance(_base_type, CppTemplateType) and _base_type.kind == KIND_COMMON_REF
                         if _p_is_arr:
                             _dims = [_dim_to_str(d) for d in _psym.dimensions]
                             _rank = len(_dims)
@@ -1109,7 +1111,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 p0 = _expr_val(primary_idx[0])
                 m0 = _expr_val(member_idx[0])
                 prim_type = declared.get(primary_low)
-                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
+                prim_is_common_ref = isinstance(prim_type, CppTemplateType) and prim_type.kind == KIND_COMMON_REF
                 if prim_is_arr:
                     addr_prim = f"{primary_name}.data()"
                 elif prim_is_common_ref:
@@ -1266,7 +1268,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 m0 = _expr_val(member_idx[0])
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
-                    type=CppFundamentalType(f"{cpp_name}*", 0),
+                    type=CppPointerType(pointee_type=CppFundamentalType(cpp_name, 0)),
                     init_expr=CppReinterpretCast(
                         target_type=f"{cpp_name}*",
                         inner=CppAddrOf(inner=CppFortranArrayRef(
@@ -1277,7 +1279,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 m0 = _expr_val(member_idx[0])
                 alias_stmts.append(CppVarDecl(
                     name=safe_mlow,
-                    type=CppFundamentalType(f"{cpp_name}*", 0),
+                    type=CppPointerType(pointee_type=CppFundamentalType(cpp_name, 0)),
                     init_expr=CppReinterpretCast(
                         target_type=f"{cpp_name}*",
                         inner=CppAddrOf(inner=CppFortranArrayRef(
@@ -1286,7 +1288,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             elif primary_idx and not member_idx:
                 p0 = _expr_val(primary_idx[0])
                 prim_type = declared.get(primary_low)
-                prim_is_common_ref = isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name
+                prim_is_common_ref = isinstance(prim_type, CppTemplateType) and prim_type.kind == KIND_COMMON_REF
                 if prim_is_arr:
                     addr_expr = CppDataRef(inner=CppVariableRef(name=safe_primary_name))
                 elif prim_is_common_ref:
@@ -1493,7 +1495,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                 alias_stmts.append(_make_ref_decl(
                                     cpp_name, safe_mlow,
                                     CppDataRef(inner=CppVariableRef(name=safe_primary_name))))
-                            elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                            elif isinstance(prim_type, CppTemplateType) and prim_type.kind == KIND_COMMON_REF:
                                 alias_stmts.append(_make_ref_decl(
                                     cpp_name, safe_mlow,
                                     CppReinterpretCast(
@@ -1526,7 +1528,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         alias_stmts.append(_make_ref_decl(
                             cpp_name, safe_mlow,
                             CppDataRef(inner=CppVariableRef(name=safe_primary_name))))
-                    elif isinstance(prim_type, CppNamedType) and 'common_ref<' in prim_type.name:
+                    elif isinstance(prim_type, CppTemplateType) and prim_type.kind == KIND_COMMON_REF:
                         alias_stmts.append(_make_ref_decl(
                             cpp_name, safe_mlow,
                             CppReinterpretCast(

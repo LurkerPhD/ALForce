@@ -60,6 +60,26 @@ user-invocable: true
   grep -nE '\.render\(\).*re\.(match|search|findall|sub)' src/ --include="*.py"
   ```
 
+### 🔴 铁律 6b — 不对类型 name 文本做子串判断 / 不把 C++ 语法拼进类型 name
+- **检测模式（2026-08 实测漏网，已全量清除）：**
+  1. `'<text>' in <expr>.type.name`、`'common_ref<' in t.name`、`'ptr_array' in t.name`
+     —— 用渲染文本反推 CppIR 类型语义。正确做法：`isinstance(t, CppReferenceType)`、
+     `t.kind == KIND_COMMON_REF`（`CppTemplateType.kind` 常量）等结构化判断。
+  2. `CppFundamentalType(f"{n}&")` / `CppFundamentalType(f"{n}*")` /
+     `CppNamedType(name=f"...<...")` —— 把 C++ 语法（`&`、`*`、模板参数）
+     编码进类型节点 name。正确做法：`CppReferenceType` / `CppPointerType` /
+     `CppTemplateType(kind=..., name=...)`，拼写由 `abi/types.py::type_to_string` 发射。
+- **自动化守卫（pytest，随 run.py Unit 阶段执行）：**
+  `tests/unit/test_type_name_judgment_guards.py` — 三个测试分别拦截
+  `.type.name` 子串判断、模板 kind 子串判断（common_ref/ptr_array/scalar_ptr/hollerith）、
+  类型构造 name 拼接 C++ 语法。新增 src/ 代码若引入这些模式，回归即失败。
+- **检测命令（人工复核时用）：**
+  ```bash
+  grep -rnE "'[a-z_]+' in .*\.type\.name" src/ --include="*.py"
+  grep -rnE "Cpp(Fundamental|Named)Type\(f?\"[^\"]*[&*<]" src/ --include="*.py"
+  python3 -m pytest tests/unit/test_type_name_judgment_guards.py -q
+  ```
+
 ### 🔴 铁律 7 — 不静默吞异常
 - **检测模式：** `except Exception:` 块内只有 `pass` / 赋默认值 / `return`，无诊断输出
 - **⚠️ 守卫测试盲区：** `test_no_bare_except_pass` 只检查裸 `except:`，不覆盖 `except Exception: pass`。审查时必须两者都查。

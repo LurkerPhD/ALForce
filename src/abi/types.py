@@ -14,7 +14,8 @@ Usage::
 
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType,
-    CppStringType, CppPointerType, CppNamedType,
+    CppStringType, CppPointerType, CppReferenceType,
+    CppTemplateType, CppNamedType,
 )
 
 
@@ -41,6 +42,10 @@ def type_to_string(t: CppType) -> str:
         if t.is_function:
             return t.signature
         return f"{type_to_string(t.pointee_type)}*"
+    if isinstance(t, CppReferenceType):
+        return f"{type_to_string(t.pointee_type)}&"
+    if isinstance(t, CppTemplateType):
+        return t.name
     if isinstance(t, CppNamedType):
         return t.name
     return "f2c_integer"

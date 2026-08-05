@@ -19,7 +19,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppFunction,
     CppVarDecl, CppExprStmt, CppStatement, CppCommonBlock,
     CppExternBlock)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
-    CppNamedType)
+    CppTemplateType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 from src.type_mapping import common_ref_type_name
@@ -132,7 +132,8 @@ class CommonDataInitPass(Pass):
                     mt_name = m.type.name if (hasattr(m.type, 'name') and m.type.name) else "f2c_integer"
                     data_common_body.append(CppVarDecl(
                         name=mn,
-                        type=CppNamedType(name=common_ref_type_name(mt_name)),
+                        type=CppTemplateType(kind=KIND_COMMON_REF,
+                                             name=common_ref_type_name(mt_name)),
                         init="{}"))
 
             # Emit F2C_COMMON binding (iterate cb.members list, NOT cb_names set,

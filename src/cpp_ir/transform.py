@@ -22,7 +22,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppFor, CppWhile, CppIf, CppCompound)
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppReferenceType
 from src.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppDataRef,
     CppReinterpretCast, CppArrayRef, CppFortranArrayRef,
@@ -303,6 +303,19 @@ def apply_data_inits(
                     new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
                         left=CppVariableRef(name=s.name),
                         op=" = ",
+                        right=CppLiteral(value=dv))))
+            elif isinstance(s.type, CppReferenceType):
+                # EQUIVALENCE alias (reference) — the declaration binds the
+                # alias to shared storage; DATA initialization must write
+                # through the alias into that storage.  Replacing the alias
+                # init would bind a reference to an rvalue (ill-formed).
+                new_body.append(s)
+                if '(' in dv.lstrip():
+                    pass  # keep original body assignment (function-call DATA init)
+                else:
+                    new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
+                        left=CppVariableRef(name=s.name),
+                        op=_ASSIGN_OP,
                         right=CppLiteral(value=dv))))
             else:
                 s.is_static = True

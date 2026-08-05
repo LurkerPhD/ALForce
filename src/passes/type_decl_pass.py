@@ -10,7 +10,8 @@ from typing import Dict, List
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppTemplateType, KIND_PTR_ARRAY,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructMember
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, ptr_array_type_name
@@ -174,7 +175,8 @@ class TypeDeclPass(Pass):
 
                 if m.is_pointer and extents:
                     elem_name = type_to_string(cpp_elem)
-                    ptr_type = CppNamedType(name=ptr_array_type_name(elem_name))
+                    ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
+                                               name=ptr_array_type_name(elem_name))
                     members.append(CppStructMember(
                         name=m.name, type=ptr_type, array_extents=[], init=None,
                     ))

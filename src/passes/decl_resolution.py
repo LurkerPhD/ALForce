@@ -27,7 +27,8 @@ def _resolve_dim_expr(dim_expr: str, gs: dict) -> str:
 
 
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
+    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
 )
 from src.abi.mangle import safe_ident
 from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
@@ -273,12 +274,14 @@ class DeclResolutionPass(Pass):
                     # Strip any array wrapper if present (keep element type)
                     if isinstance(sym.cpp_type, CppArrayType):
                         elem_str = type_to_string(sym.cpp_type.element_type)
-                    sym.cpp_type = CppNamedType(name=ptr_array_type_name(elem_str))
+                    sym.cpp_type = CppTemplateType(
+                        kind=KIND_PTR_ARRAY, name=ptr_array_type_name(elem_str))
                     # ptr_array is self-contained — prevent re-wrapping by lowering
                     sym.is_array = False
                     sym.dimensions = []
                 else:
                     # Scalar pointer — use scalar_ptr<T>
-                    sym.cpp_type = CppNamedType(name=scalar_ptr_type_name(elem_str))
+                    sym.cpp_type = CppTemplateType(
+                        kind=KIND_SCALAR_PTR, name=scalar_ptr_type_name(elem_str))
 
         return PassResult.success(input_data)

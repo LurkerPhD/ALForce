@@ -71,11 +71,25 @@ class ParamTypeResolutionPass(Pass):
                     vname = sym.name.lower()
                     if not is_void_cpp_type(sym.cpp_type):
                         dt = sym.cpp_type
+                        # Fortran specification statements merge: a type
+                        # statement (e.g. DOUBLE PRECISION A) following a
+                        # DIMENSION A(1) carries no dimensions on its own
+                        # HirSymbol — the array attribute is already merged
+                        # onto the scope symbol by SymbolCollector.  Read it
+                        # from there so the type statement cannot drop the
+                        # DIMENSION attribute.
+                        dims = getattr(sym, 'dimensions', [])
+                        is_arr = getattr(sym, 'is_array', False)
+                        if not (is_arr and dims):
+                            _scope_sym = gs.get(vname)
+                            if (_scope_sym is not None and _scope_sym.is_array
+                                    and _scope_sym.dimensions):
+                                is_arr = True
+                                dims = _scope_sym.dimensions
                         # Wrap scalar type in CppArrayType if the declaration
                         # has array dimensions (e.g. character*1 x(*) where
                         # cpp_type is CppStringType but the variable is an array).
-                        dims = getattr(sym, 'dimensions', [])
-                        if (getattr(sym, 'is_array', False) and dims
+                        if (is_arr and dims
                                 and not isinstance(dt, CppArrayType)):
                             extents = []
                             lower_bounds = []
@@ -105,7 +119,7 @@ class ParamTypeResolutionPass(Pass):
                                 is_assumed_size=is_assumed,
                                 is_assumed_shape=is_assumed_shape_flag)
                         elif (isinstance(dt, CppArrayType) and dims
-                              and getattr(sym, 'is_array', False)):
+                              and is_arr):
                             if any(d.dim_expr == ":" for d in dims):
                                 dt.is_assumed_shape = True
                             if any(d.dim_expr == "*" for d in dims):
@@ -136,7 +150,11 @@ class ParamTypeResolutionPass(Pass):
                         # DIMENSION-only declarations carry "DIMENSION" as
                         # fortran_type, which is not a real Fortran type.
                         # Look up the element type from global_symbols or
-                        # implicit rules instead.
+                        # implicit rules instead.  (No scope-symbol dims
+                        # fallback needed here: a DIMENSION-only HirSymbol
+                        # always carries its own dimensions — the merged
+                        # dims are only missing on type statements, which
+                        # take the branch above.)
                         if sym.fortran_type == 'DIMENSION':
                             gs_sym = gs.get(vname)
                             if gs_sym and gs_sym.cpp_type and not is_void_cpp_type(gs_sym.cpp_type):

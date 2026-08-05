@@ -117,7 +117,7 @@ if(INT8)
 endif()
 add_test(NAME "alt_ret_main2cpp"
     COMMAND ${Python3_EXECUTABLE}
-        "${F2C_PROJ_ROOT}/scripts/f2c_diff.py"
+        "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
         --name "alt_ret_main2cpp" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})

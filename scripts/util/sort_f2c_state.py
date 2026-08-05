@@ -2,8 +2,8 @@
 """Sort f2c_state.json stem_status by status priority.
 
 Usage:
-    python3 scripts/sort_f2c_state.py <f2c_state.json>
-    python3 scripts/sort_f2c_state.py build_nastran/f2c_state.json -o sorted.json
+    python3 scripts/util/sort_f2c_state.py <f2c_state.json>
+    python3 scripts/util/sort_f2c_state.py build_nastran/f2c_state.json -o sorted.json
 
 Priority (top to bottom):
   BUILD_FAIL → CRASHED → DIFF → TIMEOUT → SLOW → TODO → PASS

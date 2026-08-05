@@ -181,7 +181,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         add_dependencies(all_convert f2c_${NAME}_convert)
         add_test(NAME "${NAME}"
             COMMAND ${Python3_EXECUTABLE}
-                "${F2C_PROJ_ROOT}/scripts/f2c_check.py"
+                "${F2C_PROJ_ROOT}/scripts/util/f2c_check.py"
                 --name "${NAME}" --src "${FORT_SRC_ABS}"
                 --build-dir "${CMAKE_BINARY_DIR}")
         set_tests_properties("${NAME}" PROPERTIES
@@ -274,7 +274,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
     add_test(NAME "${NAME}"
         COMMAND ${Python3_EXECUTABLE}
-            "${F2C_PROJ_ROOT}/scripts/f2c_diff.py"
+            "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
             --name "${NAME}" --fc "${FC_COMPILER}"
             --build-dir "${CMAKE_BINARY_DIR}"
             ${_int8_flag})

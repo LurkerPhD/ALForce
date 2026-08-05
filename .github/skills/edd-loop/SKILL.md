@@ -96,7 +96,7 @@ edd-loop                    # encounters FAIL/DIFF
   │
   ▼
 extract-f2c-gap              # 1. isolate minimal test case under tests/
-  │                          # 2. commit it (no src/ changes)
+  │                          # 2. commit it (no src/ changes) via commit-gap
   ▼
 deepf2c-tdd                  # 3. fix src/ driven by the new test case
   │                          # 4. full regression (run.py + run.py -i8)
@@ -110,7 +110,8 @@ active and a stem fails, the agent is prompted to:
 
 1. Investigate (no `src/` changes)
 2. Call `extract-f2c-gap` to produce a minimal test case
-3. Commit the test case immediately once it passes the legal criteria
+3. Commit the test case immediately once it passes the legal criteria (via the
+   [`commit-gap`](../commit-gap/SKILL.md) skill, English `gap:` message)
 4. Switch context to `deepf2c-tdd` to fix `src/`
 5. Return to edd loop verification on the next iteration
 

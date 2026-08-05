@@ -1,0 +1,48 @@
+---
+name: commit-fix
+description: 'Commit a deepf2c TDD fix after regression passes. Stages the fix paths and commits with an English `fix: <stem>` message. Trigger words: commit fix, tdd fix commit, commit tdd fix, 提交修复, 提交 fix.'
+argument-hint: 'stem + paths [+ author] — stage and commit the passed TDD fix (English message)'
+user-invocable: true
+---
+
+# commit-fix — Commit a TDD Fix
+
+> Commits a deepf2c fix that has **already passed regression**. This skill only
+> performs git operations — it never modifies source or test files.
+
+## When to Use
+
+- After `tdd_loop.py` regression passes and the fix must be committed
+- After a manual fix passes `run.py` and needs committing
+- Replaces script-level `git commit` for TDD fixes
+
+## Inputs (passed by the caller in the prompt)
+
+| Input | Meaning |
+|-------|---------|
+| `stem` | Test stem used in the commit subject, e.g. `fix: <stem>` |
+| `paths` | Paths to stage & commit — `src/` for case items; `src/ tests/` for unit-test items (the fix is often test-side) |
+| `author` | (optional) Overrides `user.name` for this commit, e.g. `lurker/opencode` |
+
+## Procedure
+
+1. **Inspect** — `git status --porcelain` and `git diff --name-only` to see what
+   changed under `paths`. Only commit fix-related changes.
+2. **Stage** — `git add -- <paths>`.
+3. **Verify staged set** — check `git status`; if unrelated files are staged,
+   unstage them with `git reset -- <path>`.
+4. **Commit** —
+   - Subject: `fix: <stem>` (optionally append a short description:
+     `fix: <stem> — <short description>`).
+   - **The commit message MUST be in English** — both subject and body. No
+     Chinese in commit messages (repo hard rule).
+   - When `author` is provided, use `git -c user.name=<author> commit -m "..."`.
+5. **No-op handling** — if nothing changed under `paths`, do NOT create an
+   empty commit; report `no changes to commit` and stop.
+
+## Constraints
+
+- **Git operations only** — never modify files.
+- **Do not stage or commit anything outside `paths`.**
+- **Do not run `git push`.**
+- **Commit message in English only** (subject and body).

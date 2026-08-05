@@ -65,6 +65,7 @@ def build_and_bench(ss, log_path=None):
     r = subprocess.run(
         [sys.executable, str(BENCHMARK),
          '-x', str(BUILD_DIR / 'bin' / 'nastran'),
+         '--baseline', str(ORIGIN_DIR),
          '--timeout', '10', '--max-test-time', '30', '--retry', '2'],
         cwd=PROJECT, capture_output=True, text=True, timeout=600)
     bench_output = r.stdout + r.stderr
@@ -128,13 +129,14 @@ def main():
     parser.add_argument('--resume', metavar='DIR',
                         help='Resume from a previous bisect session directory')
     args = parser.parse_args()
-    global _LOG_DIR, _log_seq, STATE_PATH, BUILD_DIR, TMP, LOG_BASE
+    global _LOG_DIR, _log_seq, STATE_PATH, BUILD_DIR, TMP, LOG_BASE, ORIGIN_DIR
 
     build_root = PROJECT / args.build_dir
     STATE_PATH = build_root / 'f2c_state.json'
     BUILD_DIR = build_root / 'curr'
     TMP = build_root / 'tmp_clean.json'
     LOG_BASE = build_root / 'bisect_logs'
+    ORIGIN_DIR = build_root / 'origin'
 
     if args.resume:
         # ── Resume from checkpoint ──

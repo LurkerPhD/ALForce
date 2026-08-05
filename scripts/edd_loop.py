@@ -41,8 +41,8 @@ _ALL_FAILS     = (STATE_BUILD, STATE_DIFF, STATE_TIMEOUT, STATE_SLOW, STATE_CRAS
 
 # ── Retry-configurable states ─────────────────────────────────
 # When --retry is used, these states are reset back to TODO.
-# Edit this list to control which failure types get retried.
-RETRY_RESET_STATES = (
+# Overridable via config.json "edd.retry_reset_states".
+RETRY_RESET_STATES_DEFAULT = (
     STATE_WIP,
     STATE_BUILD,
     STATE_CRASHED,
@@ -53,14 +53,26 @@ RETRY_RESET_STATES = (
 
 # ── Fix-trigger states ─────────────────────────────────────────
 # When --fix is active, only these failure types trigger auto-fix.
-# Edit this list to control which failures get the agent loop.
-FIX_TRIGGER_STATES = (
+# Overridable via config.json "edd.fix_trigger_states".
+FIX_TRIGGER_STATES_DEFAULT = (
     STATE_BUILD,
     STATE_CRASHED,
     STATE_DIFF,
     STATE_SLOW,
     STATE_TIMEOUT,
 )
+
+# ── Fix loop limits ────────────────────────────────────────────
+# Overridable via config.json "edd.max_fix_attempts" / "edd.max_verify_retries".
+MAX_FIX_ATTEMPTS_DEFAULT = 2
+MAX_VERIFY_RETRIES_DEFAULT = 3  # Phase 2 retries within one fix attempt
+
+# Effective values — populated from config.json's "edd" section by
+# _load_edd_tuning(); the module defaults apply when keys are absent.
+RETRY_RESET_STATES = RETRY_RESET_STATES_DEFAULT
+FIX_TRIGGER_STATES = FIX_TRIGGER_STATES_DEFAULT
+MAX_FIX_ATTEMPTS = MAX_FIX_ATTEMPTS_DEFAULT
+MAX_VERIFY_RETRIES = MAX_VERIFY_RETRIES_DEFAULT
 
 
 # ── Status colors ──────────────────────────────────────────────
@@ -156,7 +168,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / 'scripts') not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / 'scripts'))
+if str(PROJECT_ROOT / 'scripts' / 'util') not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / 'scripts' / 'util'))
 from agent_runner import load_agent_config, list_agent_names, run_agent
+from git_utils import (
+    git_config_user_name, git_status, git_dirty, git_checkout,
+    git_commit, snapshot_mtimes, newest_mtime, oldest_mtime,
+)
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
 
@@ -272,6 +290,33 @@ def load_config(config_path: Path) -> dict:
     return cfg
 
 
+def _load_edd_tuning() -> None:
+    """Load EDD tuning values from config.json's ``edd`` section.
+
+    Falls back to the module defaults for any missing or invalid key.
+    """
+    global RETRY_RESET_STATES, FIX_TRIGGER_STATES, MAX_FIX_ATTEMPTS, MAX_VERIFY_RETRIES
+    try:
+        root_cfg = json.loads((PROJECT_ROOT / 'config.json').read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    tuning = root_cfg.get('edd')
+    if not isinstance(tuning, dict):
+        return
+    retry = tuning.get('retry_reset_states')
+    if isinstance(retry, (list, tuple)) and retry:
+        RETRY_RESET_STATES = tuple(retry)
+    fix = tuning.get('fix_trigger_states')
+    if isinstance(fix, (list, tuple)) and fix:
+        FIX_TRIGGER_STATES = tuple(fix)
+    max_fa = tuning.get('max_fix_attempts')
+    if isinstance(max_fa, int) and not isinstance(max_fa, bool) and max_fa > 0:
+        MAX_FIX_ATTEMPTS = max_fa
+    max_vr = tuning.get('max_verify_retries')
+    if isinstance(max_vr, int) and not isinstance(max_vr, bool) and max_vr > 0:
+        MAX_VERIFY_RETRIES = max_vr
+
+
 # ═══════════════════════════════════════════════════════════════
 # Action: f2c — scan + convert
 # ═══════════════════════════════════════════════════════════════
@@ -385,15 +430,6 @@ def action_f2c(cfg: dict, reset: bool = False,
 # Action: prod — 1-by-1 incremental replacement
 # ═══════════════════════════════════════════════════════════════
 
-def _snapshot_src_files() -> dict[str, float]:
-    """Return {relpath: mtime} for all files under src/ (detects content changes)."""
-    src_dir = PROJECT_ROOT / 'src'
-    if not src_dir.is_dir():
-        return {}
-    return {str(p.relative_to(PROJECT_ROOT)): p.stat().st_mtime
-            for p in src_dir.rglob('*') if p.is_file()}
-
-
 def _is_gap_test_path(rel: str, gap_prefix: str) -> bool:
     """True if a tests/-relative path belongs to a gap test for *gap_prefix*.
 
@@ -500,23 +536,11 @@ def _check_and_reconcile_cpp_candidates(
     done_sentinel = cpp_candidates / '_pipeline_done'
 
     # Newest .py (excluding runtime/) and newest runtime .h
-    newest_py = 0.0
-    newest_rt_h = 0.0
-    for py in PROJECT_ROOT.glob('src/**/*.py'):
-        m = py.stat().st_mtime
-        if m > newest_py:
-            newest_py = m
-    for h in PROJECT_ROOT.glob('src/runtime/*.h'):
-        m = h.stat().st_mtime
-        if m > newest_rt_h:
-            newest_rt_h = m
+    newest_py = newest_mtime(PROJECT_ROOT, 'src/**/*.py')
+    newest_rt_h = newest_mtime(PROJECT_ROOT, 'src/runtime/*.h')
 
     # Oldest artifact in cpp_candidates
-    oldest_cpp = 0.0
-    for cpp in cpp_candidates.rglob('*.cpp'):
-        m = cpp.stat().st_mtime
-        if oldest_cpp == 0.0 or m < oldest_cpp:
-            oldest_cpp = m
+    oldest_cpp = oldest_mtime(cpp_candidates, '*.cpp', recursive=True)
     if oldest_cpp == 0.0 and done_sentinel.exists():
         oldest_cpp = done_sentinel.stat().st_mtime
 
@@ -673,50 +697,15 @@ def _git_status_all() -> dict:
         gs['by_type']['untracked']['tests']['by_stem']['gap_rfopen']  # untracked files for one stem
         gs['by_type']['modified']['src']['runtime']  # modified src/runtime/*.h
     """
-    # --untracked-files=all: list untracked FILES individually instead of
-    # collapsing a wholly-untracked directory (e.g. a brand-new multi-file
-    # gap test) into one "dir/" entry.  The test-name identification below
-    # needs the individual file paths to derive "gap_<stem>" from the
-    # parent directory name.
-    r = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=all'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    modified, untracked, deleted, staged = [], [], [], []
-    for line in r.stdout.splitlines():
-        if not line.rstrip():
-            continue
-        xy = line[:2]
-        path = line[3:].rstrip()
-        if xy == '??':
-            untracked.append(path)
-        elif 'M' in xy[1]:
-            modified.append(path)
-        elif xy[0] == ' ' and xy[1] == 'D':
-            deleted.append(path)
-        else:
-            staged.append(path)
-    return {
-        'modified': modified, 'untracked': untracked,
-        'deleted': deleted, 'staged': staged,
-        'all': modified + untracked + deleted + staged,
-        'by_type': {
-            'modified': _categorize_paths(modified),
-            'untracked': _categorize_paths(untracked),
-            'deleted': _categorize_paths(deleted),
-            'staged': _categorize_paths(staged),
-        },
+    gs = git_status(PROJECT_ROOT)
+    gs['by_type'] = {
+        'modified': _categorize_paths(gs['modified']),
+        'untracked': _categorize_paths(gs['untracked']),
+        'deleted': _categorize_paths(gs['deleted']),
+        'staged': _categorize_paths(gs['staged']),
     }
+    return gs
 
-
-def _git_diff_dir(dirname: str) -> list[str]:
-    """Return list of files under dirname/ modified (unstaged) since last commit."""
-    r = subprocess.run(['git', 'diff', '--name-only', '--', dirname + '/'],
-                       capture_output=True, text=True, cwd=PROJECT_ROOT)
-    return [l for l in r.stdout.splitlines() if l.strip()]
-
-def _git_restore_dir(dirname: str) -> None:
-    """Discard all unstaged changes under dirname/."""
-    subprocess.run(['git', 'checkout', '--', dirname + '/'],
-                   capture_output=True, text=True, cwd=PROJECT_ROOT)
 
 def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     """If condition is False, print fail_msg, rollback if dir given, return False."""
@@ -724,7 +713,7 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
         print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {fail_msg}")
         if rollback_dir:
             print(f"    [{_C['yellow']}rollback{_C['reset']}] git checkout -- {rollback_dir}/ ...")
-            _git_restore_dir(rollback_dir)
+            git_checkout(PROJECT_ROOT, [rollback_dir + '/'])
         return False
     print(f"    [{_C['green']}VERIFY OK{_C['reset']}] {fail_msg}")
     return True
@@ -750,7 +739,7 @@ def _verify_unit_test_fails(test_file: Path) -> bool:
     for line in vout.splitlines()[-12:]:
         print(f"      | {line}")
     if vr.returncode != 0:
-        print(f"    [{_C['red']}VERIFY{_C['reset']}] unit test {test_file.name} FAILs (expected)")
+        print(f"    [{_C['green']}VERIFY{_C['reset']}] unit test {test_file.name} FAILs (expected)")
         return True
     print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] unit test {test_file.name} PASSES — invalid test case")
     return False
@@ -988,9 +977,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
       rotate    — copy curr→latest on PASS, keep .o, advance WIP only
     """
     _reset_ts()
-    me = subprocess.run(
-        ['git', 'config', 'user.name'], capture_output=True, text=True,
-        cwd=PROJECT_ROOT).stdout.strip()
+    _load_edd_tuning()
+    me = git_config_user_name(PROJECT_ROOT)
     agent_name = load_agent_config(agent)["name"]
 
     # ── 自动 setup（如果 benchmarks/ 目录不存在）──
@@ -1009,17 +997,8 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
     # Paths like scripts/, docs/, *.md, *.json may have uncommitted
     # changes (e.g. workflow development) — those are allowed.
     gs_start = _git_status_all()
-    t0 = gs_start['by_type']
-    critical_dirty = (
-        t0['modified']['src']['all'] + t0['untracked']['src']['all']
-        + t0['deleted']['src']['all']
-        + t0['modified']['tests']['all'] + t0['untracked']['tests']['all']
-        + t0['deleted']['tests']['all']
-        + t0['modified']['nastran'] + t0['untracked']['nastran']
-        + t0['deleted']['nastran']
-        + t0['modified']['build_nastran'] + t0['untracked']['build_nastran']
-        + t0['deleted']['build_nastran']
-    )
+    critical_dirty = git_dirty(PROJECT_ROOT,
+                               ['src/', 'tests/', 'benchmarks/NASTRAN-95/', 'build_nastran'])
     if critical_dirty:
         dirty_list = '\n      '.join(critical_dirty[:20])
         print(f"{_ts()} {_C['red']}ERROR:{_C['reset']} Uncommitted changes in critical paths:")
@@ -1083,8 +1062,6 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
         state_path.write_text(json.dumps(state, indent=2) + '\n')
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    MAX_FIX_ATTEMPTS = 2
-    MAX_VERIFY_RETRIES = 3  # Phase 2 retries within one fix attempt
     fix_attempts: dict[str, int] = {}
 
     # -k=keep_going: fallback to Fortran on failure; default: keep .cpp
@@ -1325,7 +1302,7 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
             n_attempts = fix_attempts.get(next_key, 0)
             if n_attempts < MAX_FIX_ATTEMPTS:
                 fix_attempts[next_key] = n_attempts + 1
-                src_before = _snapshot_src_files()
+                src_before = snapshot_mtimes(PROJECT_ROOT, 'src')
                 key = f"{subdir}/{next_stem}"
                 # ── Collect context for the agent ──
                 fail_summary = fail_details if fail_details else status
@@ -1497,23 +1474,22 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                                     break
 
                     if all_valid:
-                        # ── Verification passed: commit valid test files ──
+                        # ── Verification passed: commit valid test files via commit-gap skill ──
                         print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
-                        commit_msg = f"gap: {next_stem} — {fail_summary[:60]}"
                         # Use the real relative paths gathered from git status:
                         # single-file tests are added by path, multi-file tests
                         # by directory (pulls in CMakeLists.txt, f2c_convert.txt,
                         # and all .f files together).
-                        add_args = sorted(new_test_paths)
-                        subprocess.run(['git', 'add'] + add_args, cwd=PROJECT_ROOT, check=False)
-                        git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
-                                   'commit', '-m', commit_msg]
-                        cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
-                        if cr.returncode == 0:
-                            print(f"    [{_C['green']}OK{_C['reset']}] Committed: {commit_msg[:80]}")
-                        else:
-                            err = (cr.stdout + cr.stderr)[-200:]
-                            print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit: {err}")
+                        commit_prompt = '\n'.join(
+                            prompt_json['prompt']['commit_gap']).format(
+                            stem=next_stem, paths=' '.join(sorted(new_test_paths)),
+                            description=fail_summary[:60], author=f"{me}/{agent_name}")
+                        rc = _run_agent_wrapper(commit_prompt,
+                                                f"commit-gap for {next_stem}",
+                                                agent=agent,
+                                                continue_session=False)
+                        if rc != 0:
+                            print(f"    [{_C['yellow']}WARN{_C['reset']}] commit-gap skill failed (rc={rc}) — 请人工检查")
                         break  # exit retry loop, proceed to Phase 4
 
                     # ── Verification failed: discard only invalid test files ──
@@ -1580,19 +1556,16 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 src_dirty = tt['modified']['src']['all'] + tt['untracked']['src']['all']
                 if src_dirty:
                     commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
-                    subprocess.run(['git', 'add'] + src_dirty,
-                                   cwd=PROJECT_ROOT, check=False)
-                    git_cmd = ['git', '-c', f'user.name={me}/{agent_name}',
-                               'commit', '-m', commit_msg]
-                    cr = subprocess.run(git_cmd, cwd=PROJECT_ROOT, capture_output=True, text=True)
-                    if cr.returncode == 0:
+                    rc, out = git_commit(PROJECT_ROOT, src_dirty,
+                                         commit_msg, author=f"{me}/{agent_name}")
+                    if rc == 0:
                         print(f"    [{_C['green']}OK{_C['reset']}] Committed fix: {commit_msg[:80]}")
                     else:
-                        err = (cr.stdout + cr.stderr)[-200:]
+                        err = out[-200:]
                         print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit src/: {err}")
 
                 # ── Reconvert after src/ changes ──────────────────
-                src_after = _snapshot_src_files()
+                src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
                 if src_after != src_before:
                     print(f"    src/ modified — reconverting all PASS+WIP stems ...")
                     if cpp_candidates.exists():

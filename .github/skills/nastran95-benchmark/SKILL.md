@@ -155,6 +155,48 @@ Exit code is 0 if all tests pass, 1 if any test fails.
 | Test SKIP (no baseline) | Missing `.out` file | Run with `--update-baselines` to create baseline |
 | Warning: `UNABLE TO OPEN` file | Missing RSCARDS/etc. | Check test directory for required support files |
 
+### Diagnosing DIFFs — `find_bad_apples.py`
+
+When the mixed build shows benchmark DIFFs, a PASS-marked stem's `.cpp` may be
+the culprit. `scripts/find_bad_apples.py` BFS-bisects the PASS stems in
+`f2c_state.json` to find exactly which ones produce DIFF when compiled as C++.
+
+```bash
+# Bisect the current PASS stems
+python3 scripts/find_bad_apples.py
+
+# Start from ALL stems as C++, then bisect on failure
+python3 scripts/find_bad_apples.py --all-cpp
+
+# Finer batch granularity per level
+python3 scripts/find_bad_apples.py --batches 8
+
+# Resume an interrupted bisect from its log directory
+python3 scripts/find_bad_apples.py --resume build_nastran/bisect_logs/20260805_131917
+
+# Custom build dir
+python3 scripts/find_bad_apples.py --build-dir build_nastran
+```
+
+How it works:
+
+- **Level by level** — split the suspect stems into `--batches` groups; build
+  each group's stems as C++ (the rest as Fortran) and run the benchmark.
+- **Clean set only grows** — a batch with 0 DIFF is merged into the clean set;
+  a failing batch is split further. Batches of size ≤ 2 are tested one stem at
+  a time to pin the exact bad stem.
+- **Checkpointed** — `Ctrl-C` saves state under
+  `build_nastran/bisect_logs/<ts>/checkpoint.json`; resume with `--resume`.
+- **Output** — on completion it rewrites `f2c_state.json`: clean stems → `PASS`,
+  bad stems → `TODO`. Build+benchmark logs per attempt live in the bisect log dir.
+
+Prerequisites:
+
+- `build_nastran/f2c_state.json` with the current stem status
+- `build_nastran/origin/` — generated pure-Fortran golden `.out` files (created
+  by `edd_loop.py`; `find_bad_apples.py` passes it as `--baseline`, never the
+  bundled `verification/` goldens)
+
 ## Related Skills
 
 - `nastran95-build-fort` — Build NASTRAN-95 executables from source (prerequisite)

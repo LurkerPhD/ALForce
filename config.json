@@ -1,10 +1,10 @@
 {
   "prompt": {
     "tdd": [
-      "处理问题(注意目标是新的codegen路径，老的generator.py是fallback,不允许对它做修改): {first_todo}，流程为（严格按照该顺序执行）：",
+      "处理问题: {first_todo}，流程为（严格按照该顺序执行）：",
       "1. 只允许修改 src/，修复 src/ 使其 PASS，修复时先扫描runtime中是否已实现对应的功能，找到转为cpp后语法结构和原fortran最为接近的方法",
-      "2. 修改必需先理解当前架构的设计意图，必须符合标准转译器的最佳实践，不允许ad hoc，职责分明，lower只做纯翻译，所有语义分析要放在前序的pass。做任何改动前先看看有没有对应的pass,思考代码到底应该放在哪里更符合最佳实践。如果有必要，就新增节点，禁止在语义分析时做字符串拼接",
-      "3. 不做全量回归测试，全量测试由我来做，你只允许一次对单个或若干个最小复现算例进行测试",
+      "2. 修改必需先参考知识库，并理解当前架构的设计意图，必须符合标准转译器的最佳实践，不允许ad hoc，分层明确，职责解耦，思考代码到底应该放在哪里更符合最佳实践。修改时必须思考当前方案是否是由更深的根因导致的，不允许打补丁解决症状的行为，必须从根因上解决问题，修复不允许产生平行路线，必须在原有架构上修复，不能引入多轨冗余设计",
+      "3. 不做全量回归测试，全量测试由外部来做，你只允许一次对单个或部分算例集合进行测试",
       "4. 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本在验证通过后统一处理。",
       "5. 绝对禁止修改或删除 tests/ 下已有的任何测试案例文件，禁止修改 cache txt 文件。",
       "6. 尽可能将活交给runtime来封装,生成的代码可读性越高越好",
@@ -34,51 +34,121 @@
       "   - 阅读 f2c_log/ 下的构建日志了解二进制组装历史",
       "   - 阅读 Fortran 源文件 + 生成的 C++ 代码",
       "2. 提炼最小测试案例到 tests/ 下（BUILD_FAIL 也必须要创建测试案例！）：",
-      "   - 单文件案例: tests/gap_{{stem}}.f",
-      "   - 多文件案例: tests/gap_{{stem}}/ (含 CMakeLists.txt + f2c_convert.txt)",
-      "   - 必须满足合法案例的全部 5 项标准（见 extract-edd-gap skill）",
-      "   - 对于 BUILD_FAIL：将原 Fortran 源文件精简后放入 tests/gap_{{stem}}.f，",
-      "     确保 deepf2c 转换后产生相同的编译错误。这是 TDD 修复的基础。",
+      "   - 选择一种测试最简单、代价最小的复现方案来体现问题：",
+      "     单元测试可复现问题: tests/unit/gap_{{stem}}.f",
+      "     convert-only 可复现问题: tests/e2e_convert_only/gap_{{stem}}.f",
+      "     单文件可复现问题: tests/e2e_single/gap_{{stem}}.f",
+      "     多文件可复现问题: tests/e2e_multi/gap_{{stem}}/ (含 CMakeLists.txt + f2c_convert.txt)",
+      "   - 必须满足合法案例的全部 5 项标准（见 extract-edd-gap skill），确保 deepf2c 转换后产生相同的编译/运行错误。这是 TDD 修复的基础。",
       "   - 禁止跳过文件创建！必须在 tests/ 下真实创建文件，不能仅输出文字。",
-      "   - 同名案例处理：同一原代码可能生成多个最小案例，如果 tests/gap_{{stem}}.f 已存在，",
-      "     创建 tests/gap_{{stem}}_2.f（依次递增 _2、_3...）。",
+      "   - 同名案例处理：同一原代码可能生成多个最小案例，如果 gap_{{stem}} 案例已存在，",
+      "     创建 gap_{{stem}}_2 案例（依次递增 _2、_3...）。",
       "     禁止修改已有案例！确保每个 gap 案例独立且可累加。",
       "3. 验证（必须全部通过）：",
       "   - gfortran 编译 + 运行正确（exit 0，stdout 有自检输出）",
-      "   - python3 run.py --filter gap_{{stem}} 显示 Fortran PASS / C++ FAIL 或 DIFF",
+      "   - python3 run.py --filter xxx 显示 Fortran PASS / C++ FAIL 或 DIFF",
       "     （用 --filter 确保覆盖所有同名 _2、_3 后缀案例）",
       "   - 如果验证失败（测试 PASS 而非 FAIL），使用 extract-edd-gap skill 中的逐级提取策略重试",
       "",
-      "",
       "## 约束",
-      "- 禁止修改 src/、f2c_state.json、任何 NASTRAN 源文件",
-      "- 绝对禁止修改或删除 tests/ 下已有的任何测试案例文件。只允许新增。",
-      "- 禁止修改 build_nastran*/ 下的任何文件",
-      "- 禁止执行任何 git 操作（add、commit、push 等）。提交由外部脚本统一处理。",
-      "- 只允许在 tests/ 下新增文件",
+      "- 只允许在 tests/ 下新增案例，其他文件夹一律不允许修改、新增或删除文件",
       "- 不要泛化或做超出范围的改动"
+    ],
+    "commit_fix": [
+      "调用 commit-fix skill 提交本次已通过回归测试的 TDD 修复。只做 git 操作，禁止改动任何文件。",
+      "stem: {stem}",
+      "paths: {paths}",
+      "author: {author}",
+      "提交信息（subject 与 body）必须全部使用英文，禁止中文。"
+    ],
+    "commit_gap": [
+      "调用 commit-gap skill 提交本次已通过验证的 gap 测试案例。只做 git 操作，禁止改动任何文件。",
+      "stem: {stem}",
+      "paths: {paths}",
+      "description: {description}",
+      "author: {author}",
+      "提交信息（subject 与 body）必须全部使用英文，禁止中文。"
     ]
+  },
+  "edd": {
+    "retry_reset_states": [
+      "WIP",
+      "BUILD_FAIL",
+      "CRASHED",
+      "DIFF",
+      "SLOW",
+      "TIMEOUT"
+    ],
+    "fix_trigger_states": [
+      "BUILD_FAIL",
+      "CRASHED",
+      "DIFF",
+      "SLOW",
+      "TIMEOUT"
+    ],
+    "max_fix_attempts": 2,
+    "max_verify_retries": 3
   },
   "agent": [
     {
       "name": "opencode",
-      "args": ["opencode", "run", "{prompt}", "--model", "deepseek(pera)/deepseek-v4-flash", "--auto", "{continue}"]
+      "args": [
+        "opencode",
+        "run",
+        "{prompt}",
+        "--model",
+        "deepseek(pera)/deepseek-v4-flash",
+        "--auto",
+        "{continue}"
+      ]
     },
     {
       "name": "copilot",
-      "args": ["copilot", "-p", "{prompt}", "--model", "auto", "--allow-all-tools", "{continue}"]
+      "args": [
+        "copilot",
+        "-p",
+        "{prompt}",
+        "--model",
+        "auto",
+        "--allow-all-tools",
+        "{continue}"
+      ]
     },
     {
       "name": "claude",
-      "args": ["claude", "-p", "{prompt}", "--model", "xxx", "--dangerously-skip-permissions", "{continue}"]
+      "args": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "xxx",
+        "--dangerously-skip-permissions",
+        "{continue}"
+      ]
     },
     {
       "name": "codex",
-      "args": ["codex", "exec", "{prompt}", "--model", "xxx", "--sandbox", "workspace-write", "{continue}"]
+      "args": [
+        "codex",
+        "exec",
+        "{prompt}",
+        "--model",
+        "xxx",
+        "--sandbox",
+        "workspace-write",
+        "{continue}"
+      ]
     },
     {
       "name": "reasonix",
-      "args": ["reasonix", "run", "{prompt}", "--permission-mode", "auto", "{continue}"]
+      "args": [
+        "reasonix",
+        "run",
+        "{prompt}",
+        "--permission-mode",
+        "auto",
+        "{continue}"
+      ]
     }
   ]
 }

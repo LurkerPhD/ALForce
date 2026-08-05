@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Optional
 
 # ── Per-agent environment loaded from .vscode/agent.json ──────────
-_AGENT_CONFIG_PATH = Path(__file__).resolve().parent / '.vscode' / 'agent.json'
-_CONFIG_PATH = Path(__file__).resolve().parent.parent / 'config.json'
+_AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
+_CONFIG_PATH = Path(__file__).resolve().parents[2] / 'config.json'
 
 
 def load_agent_config(name: Optional[str] = None,

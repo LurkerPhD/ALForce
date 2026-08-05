@@ -25,7 +25,7 @@ field is referenced from a ctx alias that is subsequently mutated.  A field is
 class body at all.
 
 Usage:
-  python3 scripts/check_pass_metadata.py [--verbose]
+  python3 scripts/util/check_pass_metadata.py [--verbose]
 
 Exit code 0 = metadata consistent; 1 = discrepancies found; 2 = error.
 """
@@ -35,7 +35,7 @@ import argparse
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PASSES_DIR = PROJECT_ROOT / "src" / "passes"
 
 # ctx fields written directly by PassPipeline infrastructure, not by passes.

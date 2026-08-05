@@ -11,7 +11,7 @@ Side-by-side diff is printed to stdout.
 import argparse, subprocess, sys, re, os
 
 _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "build_test"))
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))
 
 # ── Intel oneAPI environment setup (required for ifort-linked executables) ──
 _INTEL_ENV = None
@@ -184,7 +184,7 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 
 def _test_dir() -> str:
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    return os.path.normpath(os.path.join(script_dir, ".."))
+    return os.path.normpath(os.path.join(script_dir, "..", ".."))
 
 def _cache_txt_path(name: str, fc: str, int8_suffix: str) -> str:
     """Cached Fortran output .txt — centralized in tests/cache/."""

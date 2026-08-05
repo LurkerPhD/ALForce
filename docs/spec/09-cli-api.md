@@ -64,12 +64,12 @@ regression, commits `src/` fixes on PASS.
 |------|--------|
 | `--agent PROFILE` | Agent profile from `config.json["agent"]` |
 
-## 4. Agent Runner: `python3 scripts/agent_runner.py`
+## 4. Agent Runner: `python3 scripts/util/agent_runner.py`
 
 Builds/executes the agent command from `config.json["agent"]` profiles.
 
 - Library API: `from agent_runner import run_agent; run_agent(prompt, agent="opencode2")`
-- CLI: `python3 scripts/agent_runner.py "prompt" [--agent opencode1]`
+- CLI: `python3 scripts/util/agent_runner.py "prompt" [--agent opencode1]`
 
 ## 5. EDD Loop: `python3 scripts/edd_loop.py`
 

@@ -37,7 +37,7 @@ python3 tdd_loop.py --agent opencode1   # optional: select agent profile
 1. Read `todo.md` → pick first FAIL/DIFF
 2. Call agent (profile from `config.json["agent"]`, or `--agent`) to fix `src/`
 3. Full regression via `python3 run.py` (all 4 configs) — must show 0 FAIL, 0 DIFF
-4. Commit fix
+4. Commit fix via the [`commit-fix`](../commit-fix/SKILL.md) skill (English message)
 5. Repeat until all tests PASS
 
 The agent backend is a profile in `config.json["agent"]`; `--agent` selects it.
@@ -55,6 +55,7 @@ Manual inspection may be needed for complex cases.
 | `agent_runner.py` | Unified interface for profiles defined in `config.json["agent"]` |
 | `run.py` | CMake-based regression: build Fortran, convert, build C++, compare |
 | `run_pipeline.py` | Run deepf2c pipeline stages individually |
+| [`commit-fix`](../commit-fix/SKILL.md) | Commits a passed fix via the agent (English message, staged paths only) |
 
 ## Prompt Template
 
@@ -64,7 +65,8 @@ agent on each iteration. Currently:
 1. Fix deepf2c `src/` to make the test PASS
 2. Full regression — `run.py` and `run.py -i8`, 0 FAIL, 0 DIFF
 3. Update `todo.md`
-4. Commit with English message
+4. Commit with English message via the [`commit-fix`](../commit-fix/SKILL.md) skill
+   (`prompt.commit_fix` in `config.json`)
 
 ## Bridge to Outer Loop (Three-Skill Handoff)
 

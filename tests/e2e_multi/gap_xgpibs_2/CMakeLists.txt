@@ -53,7 +53,7 @@ if(INT8)
 endif()
 add_test(NAME "gap_xgpibs_2"
     COMMAND ${Python3_EXECUTABLE}
-        "${F2C_PROJ_ROOT}/scripts/f2c_diff.py"
+        "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
         --name "gap_xgpibs_2" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})

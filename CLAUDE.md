@@ -113,7 +113,7 @@ tests/                  650+ test cases (.f/.f90 files + multi-file dirs)
 
 - **CMake-based**: `tests/CMakeLists.txt` auto-globs `.f`/`.f90`
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
-- **Diff via CTest**: `f2c_diff.py` compares stdout character-for-character
+- **Diff via CTest**: `scripts/util/f2c_diff.py` compares stdout character-for-character
 - **Fortran output cache**: `tests/<name>_{FC}_{mode}.txt` (git-managed)
 - **Multi-file tests**: subdirectories with own `CMakeLists.txt` + `f2c_convert.txt`
 - **Gap tests**: `gap_*.f` are known-unsupported patterns — do not fix them

@@ -80,7 +80,7 @@ def is_convert_only(name: str) -> bool:
 
     Convert-only tests are converted by the pipeline but NOT runnable on their
     own (e.g. a BLOCK DATA unit).  Correctness is verified by ``CHECK:``
-    structural assertions (see scripts/f2c_check.py) instead of a
+    structural assertions (see scripts/util/f2c_check.py) instead of a
     run-and-diff comparison.
     """
     src = _find_source(name)

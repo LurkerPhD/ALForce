@@ -4,7 +4,7 @@ Mandatory evidence gate: before making any claim about test behavior,
 run this script to produce actual ground truth.
 
 Usage:
-  python3 scripts/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]
+  python3 scripts/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]
 
 Exit codes:
   0 — PASS (test passes on matched configurations)
@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def main():
@@ -50,7 +50,7 @@ def main():
             i += 1
 
     if not filter_arg:
-        print("Usage: python3 scripts/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]")
+        print("Usage: python3 scripts/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]")
         sys.exit(3)
 
     if i_arg:

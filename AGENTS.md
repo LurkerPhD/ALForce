@@ -422,11 +422,11 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 | `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
 **Flow:** Read `todo.md` → call agent to fix → run `python3 run.py` (all 4 configs) → commit src/ on PASS → repeat until empty.
 
-### `agent_runner.py` — Unified agent interface
+### `scripts/util/agent_runner.py` — Unified agent interface
 
 **Purpose:** Build and run the agent command from `config.json["agent"]` profiles. Each profile's `args` is the full command (first element = executable, `{prompt}` = prompt text, `{continue}` = `--continue` when resuming a session). Used internally by `tdd_loop.py`, `edd_loop.py`, and `run.py`.
 **Usage (as library):** `from agent_runner import run_agent; run_agent(prompt)` — profile from `config.json`; `run_agent(prompt, agent="opencode2")` selects a profile.
-**Also callable directly:** `python3 agent_runner.py "prompt" [--agent opencode1]`
+**Also callable directly:** `python3 scripts/util/agent_runner.py "prompt" [--agent opencode1]`
 
 ### `src/pipeline.py` — deepf2c transpiler pipeline
 

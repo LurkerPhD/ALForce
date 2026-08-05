@@ -104,7 +104,7 @@ parse.json (dict AST)
 
 - **Auto-discovery**: `tests/CMakeLists.txt` globs `.f`/`.f90`
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
-- **Diff via CTest**: `f2c_diff.py` compares stdout
+- **Diff via CTest**: `scripts/util/f2c_diff.py` compares stdout
 - **Fortran cache**: `tests/{name}_{FC}_i{mode}.txt`
 - **Unit tests**: `tests/unit/` — Pass-level unit tests (EmitPass, planned: lowering, HIR)
 - **Gap tests**: `gap_*.f` — known unsupported patterns (do NOT fix)

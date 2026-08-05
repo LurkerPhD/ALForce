@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Single-point git / repo-state operations shared by edd_loop.py and tdd_loop.py.
+
+Every git subprocess call in the workflow scripts routes through this module so
+the porcelain parsing, commit plumbing, and mtime-based change detection live in
+exactly one place.
+
+Conventions:
+  * All functions take an explicit *cwd* (the repo root) — never implicit.
+  * List-returning functions return ``[]`` rather than None.
+  * commit helpers return ``(returncode, output)`` so callers decide messaging.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+
+def git(cwd: Path | str, *args: str, check: bool = False) -> subprocess.CompletedProcess:
+    """Run ``git <args>`` in *cwd*; returns the CompletedProcess."""
+    return subprocess.run(['git', *args], capture_output=True, text=True,
+                          cwd=str(cwd), check=check)
+
+
+def git_config_user_name(cwd: Path | str) -> str:
+    """Return ``git config user.name`` (empty string if unset)."""
+    return git(cwd, 'config', 'user.name').stdout.strip()
+
+
+def git_head(cwd: Path | str) -> str:
+    """Return the current HEAD sha (empty if the repo has no commits yet)."""
+    return git(cwd, 'rev-parse', 'HEAD').stdout.strip()
+
+
+# ── Clean / dirty checks ─────────────────────────────────────
+
+def git_status(cwd: Path | str, paths: list[str] | None = None) -> dict:
+    """Parsed ``git status --porcelain --untracked-files=all``.
+
+    Returns ``{'modified', 'untracked', 'deleted', 'staged', 'all'}`` — flat
+    relative paths.  *paths* restricts the query to those prefixes
+    (e.g. ``['src/', 'tests/']``).
+
+    ``--untracked-files=all`` lists untracked FILES individually instead of
+    collapsing a wholly-untracked directory into one ``dir/`` entry — callers
+    that identify files by path (e.g. gap-test names) need the individual paths.
+    """
+    args = ['status', '--porcelain', '--untracked-files=all']
+    if paths:
+        args += ['--'] + paths
+    r = git(cwd, *args)
+    modified, untracked, deleted, staged = [], [], [], []
+    for line in r.stdout.splitlines():
+        if not line.rstrip():
+            continue
+        xy = line[:2]
+        path = line[3:].rstrip()
+        if xy == '??':
+            untracked.append(path)
+        elif 'M' in xy[1]:
+            modified.append(path)
+        elif xy[0] == ' ' and xy[1] == 'D':
+            deleted.append(path)
+        else:
+            staged.append(path)
+    return {
+        'modified': modified, 'untracked': untracked,
+        'deleted': deleted, 'staged': staged,
+        'all': modified + untracked + deleted + staged,
+    }
+
+
+def git_dirty(cwd: Path | str, paths: list[str] | None = None) -> list[str]:
+    """Dirty files (modified/untracked/deleted) under *paths*."""
+    st = git_status(cwd, paths)
+    return st['modified'] + st['untracked'] + st['deleted']
+
+
+def git_is_clean(cwd: Path | str, paths: list[str] | None = None) -> bool:
+    """True if *paths* have no modified/untracked/deleted files."""
+    return not git_dirty(cwd, paths)
+
+
+# ── Diff queries ─────────────────────────────────────────────
+
+def git_diff_names(cwd: Path | str, paths: list[str] | None = None,
+                   staged: bool = False, filters: str | None = None) -> list[str]:
+    """Files changed under *paths* via ``git diff --name-only``.
+
+    staged=True → ``--cached``; filters e.g. 'A' → ``--diff-filter=A``.
+    """
+    args = ['diff']
+    if staged:
+        args.append('--cached')
+    args.append('--name-only')
+    if filters:
+        args.append(f'--diff-filter={filters}')
+    if paths:
+        args += ['--'] + paths
+    r = git(cwd, *args)
+    return [l for l in r.stdout.splitlines() if l.strip()]
+
+
+# ── Reset / restore ──────────────────────────────────────────
+
+def git_checkout(cwd: Path | str, paths: list[str]) -> None:
+    """Discard tracked-file changes under *paths* (``git checkout -- ...``)."""
+    git(cwd, 'checkout', '--', *paths)
+
+
+def git_reset_soft(cwd: Path | str, rev: str) -> None:
+    """``git reset --soft <rev>`` — uncommit but keep file changes."""
+    git(cwd, 'reset', '--soft', rev)
+
+
+# ── Staging / commit ─────────────────────────────────────────
+
+def git_add(cwd: Path | str, paths: list[str]) -> None:
+    """``git add -- <paths>`` (no-op if *paths* empty)."""
+    if paths:
+        git(cwd, 'add', '--', *paths)
+
+
+def git_commit(cwd: Path | str, paths: list[str], message: str,
+               author: str | None = None) -> tuple[int, str]:
+    """Stage *paths* and commit with *message*.
+
+    *author* (e.g. ``'lurker/opencode'``) overrides ``user.name`` for this one
+    commit via ``-c user.name=...``.  Returns ``(returncode, output)``.
+    """
+    git_add(cwd, paths)
+    args = []
+    if author:
+        args += ['-c', f'user.name={author}']
+    args += ['commit', '-m', message]
+    r = git(cwd, *args)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+# ── File-state timestamps (change detection) ─────────────────
+
+def snapshot_mtimes(cwd: Path | str, rel_dir: str) -> dict[str, float]:
+    """Return ``{repo-relpath: mtime}`` for every file under *cwd*/*rel_dir*."""
+    root = Path(cwd) / rel_dir
+    if not root.is_dir():
+        return {}
+    return {str(p.relative_to(Path(cwd))): p.stat().st_mtime
+            for p in root.rglob('*') if p.is_file()}
+
+
+def newest_mtime(base: Path | str, pattern: str, recursive: bool = False) -> float:
+    """Max mtime among files matching *pattern* under *base* (0.0 if none)."""
+    it = Path(base).rglob(pattern) if recursive else Path(base).glob(pattern)
+    return max((p.stat().st_mtime for p in it if p.is_file()), default=0.0)
+
+
+def oldest_mtime(base: Path | str, pattern: str, recursive: bool = False) -> float:
+    """Min mtime among files matching *pattern* under *base* (0.0 if none)."""
+    it = Path(base).rglob(pattern) if recursive else Path(base).glob(pattern)
+    return min((p.stat().st_mtime for p in it if p.is_file()), default=0.0)

@@ -11,11 +11,14 @@ import re
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.type_mapping import (TypeMappingFlags, double_precision_size,
-                              fstring_type_name, is_fstring_type_name)
+                              fstring_type_name, is_fstring_type_name,
+                              hollerith_chars, hollerith_type_name)
 from src.cpp_ir.nodes import (
     CppFunction, CppVarDecl, CppExprStmt, CppIf,
 )
-from src.cpp_ir.expressions import CppUnaryOp, CppBinaryOp, CppVariableRef, CppLiteral, CppReinterpretCast, CppStringLiteral
+from src.cpp_ir.expressions import (CppUnaryOp, CppBinaryOp, CppVariableRef,
+                                    CppLiteral, CppReinterpretCast,
+                                    CppStringLiteral, CppFunctionCall)
 
 
 class BlockDataGenPass(Pass):
@@ -46,6 +49,24 @@ class BlockDataGenPass(Pass):
         return var_name.lower().strip(), []
 
     @staticmethod
+    def _dim_bounds(d):
+        """Normalize a dimension entry to (lo, hi).
+
+        Handles both ``[lo, hi]`` and bare-upper-bound ``[hi]`` forms
+        (the latter appears in COMMON layout dimensions); non-numeric
+        bounds fall back to (1, 1) so the extent degenerates to 1 element.
+        """
+        if len(d) >= 2:
+            lo, hi = d[0], d[-1]
+        elif len(d) == 1:
+            lo, hi = 1, d[0]
+        else:
+            lo, hi = 1, 1
+        if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)):
+            return 1, 1
+        return lo, hi
+
+    @staticmethod
     def _element_offset(indices, dims, elem_size):
         """Compute byte offset in column-major order for a subscripted array element."""
         if not indices or not dims:
@@ -53,16 +74,56 @@ class BlockDataGenPass(Pass):
         flat = 0
         stride = 1
         for k in range(len(indices)):
-            lo = dims[k][0] if len(dims[k]) > 0 else 1
-            hi = dims[k][-1] if len(dims[k]) >= 2 else lo
-            if not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)):
-                lo, hi = 1, 0
+            lo, hi = BlockDataGenPass._dim_bounds(dims[k]) if k < len(dims) else (1, 1)
             extent = int(hi) - int(lo) + 1
             if extent < 1:
                 extent = 1
             flat += (int(indices[k]) - int(lo)) * stride
             stride *= extent
         return flat * elem_size
+
+    @staticmethod
+    def _flat_element_offset(flat_idx, dims, elem_size):
+        """Byte offset of the ``flat_idx``-th element of an array (column-major).
+
+        Used for bare-array initializers (``DATA A /1,2,3/``): the values fill
+        the array in Fortran column-major order, honoring each dimension's
+        lower bound.
+        """
+        offset = 0
+        stride = 1
+        for k in range(len(dims or [])):
+            lo, hi = BlockDataGenPass._dim_bounds(dims[k])
+            extent = int(hi) - int(lo) + 1
+            if extent < 1:
+                extent = 1
+            idx = int(lo) + (flat_idx % extent)
+            flat_idx //= extent
+            offset += (idx - int(lo)) * stride
+            stride *= extent
+        return offset * elem_size
+
+    @staticmethod
+    def _init_value_expr(val, cpp_type_str: str, is_char: bool):
+        """Build the RHS CppExpression for one DATA initializer value.
+
+        Hollerith literals (``4HEQSS``) are packed with the runtime helper
+        ``f2c::hollerith<T>`` — the same mapping the expression lowering uses.
+        """
+        lit_type = getattr(val, 'lit_type', None)
+        raw = getattr(val, 'value', val)
+        if lit_type and str(lit_type).upper() == "HOLLERITH":
+            chars = hollerith_chars(raw)
+            if chars is not None:
+                chars = chars.replace("\\", "\\\\").replace('"', '\\"')
+                if is_char:
+                    return CppStringLiteral(value=f'"{chars}"')
+                return CppFunctionCall(
+                    name=hollerith_type_name(cpp_type_str),
+                    args=[CppStringLiteral(value=f'"{chars}"')])
+        if is_char:
+            return CppStringLiteral(value=BlockDataGenPass._fortran_char_to_cpp(raw))
+        return CppLiteral(value=str(raw))
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         inits = ctx.blockdata_inits or []
@@ -86,8 +147,10 @@ class BlockDataGenPass(Pass):
             key = cname.lower() if cname else "_blank_"
             layout = layouts.get(key) or {}
             member_offsets = {}
+            member_dims = {}
             for m in layout.get("members", []):
                 member_offsets[m["name"].lower()] = m.get("offset", 0)
+                member_dims[m["name"].lower()] = m.get("dimensions") or []
 
             offsets = {}
             elem_sizes = {}
@@ -128,24 +191,36 @@ class BlockDataGenPass(Pass):
                         elem_size = elem_sizes.get(vn, self._type_size(vt, flags))
                         var_dims = vd
                         break
-                element_offset = self._element_offset(indices, var_dims, elem_size)
-                total_offset = var_offset + element_offset
+                # Dimensions are authoritative in the COMMON layout (the
+                # BLOCK DATA unit's COMMON declaration may omit them, e.g.
+                # DIMENSION/type declarations elsewhere in the unit).
+                if base_name in member_dims:
+                    var_dims = member_dims[base_name]
+                # Values: a single literal, or a list for array-valued
+                # initializers (DATA A /1,2,3/ — one element per value).
+                values = init_val if isinstance(init_val, list) else [init_val]
                 is_char = is_fstring_type_name(cpp_type_str)
-                if is_char:
-                    right_expr = CppStringLiteral(value=self._fortran_char_to_cpp(init_val))
-                else:
-                    right_expr = CppLiteral(value=str(init_val))
-                init_stmts.append(
-                    CppExprStmt(expr_obj=CppBinaryOp(
-                        left=CppUnaryOp(op="*", operand=CppReinterpretCast(
-                            target_type=f"{cpp_type_str}*",
-                            inner=CppBinaryOp(
-                                left=CppVariableRef(name=cb_sym),
-                                op=" + ",
-                                right=CppLiteral(value=str(total_offset))))),
-                        op=" = ",
-                        right=right_expr))
-                )
+                for i, val in enumerate(values):
+                    if indices:
+                        # Explicitly subscripted target (e.g. A(2)): values
+                        # fill the successive array elements.
+                        element_offset = (self._element_offset(indices, var_dims, elem_size) +
+                                          self._flat_element_offset(i, var_dims, elem_size))
+                    else:
+                        # Bare array name: expand element i in column-major order
+                        element_offset = self._flat_element_offset(i, var_dims, elem_size)
+                    total_offset = var_offset + element_offset
+                    init_stmts.append(
+                        CppExprStmt(expr_obj=CppBinaryOp(
+                            left=CppUnaryOp(op="*", operand=CppReinterpretCast(
+                                target_type=f"{cpp_type_str}*",
+                                inner=CppBinaryOp(
+                                    left=CppVariableRef(name=cb_sym),
+                                    op=" + ",
+                                    right=CppLiteral(value=str(total_offset))))),
+                            op=" = ",
+                            right=self._init_value_expr(val, cpp_type_str, is_char)))
+                    )
 
             if init_stmts:
                 guard = "_f2c_comdata_init"

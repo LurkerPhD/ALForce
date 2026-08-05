@@ -30,7 +30,7 @@ class BlockDataPass(Pass):
                 continue
             common_name = ""
             common_vars = []
-            data_inits: Dict[str, str] = {}
+            data_inits: Dict[str, Any] = {}
 
             # The BLOCK DATA unit's OWN type declarations are authoritative for
             # the COMMON members it initializes (Fortran requires a BLOCK DATA
@@ -125,28 +125,31 @@ class BlockDataPass(Pass):
         return type_map
 
     @staticmethod
-    def _collect_hir_data(stmt: HirDataStmt, data_map: Dict[str, str]):
-        """Extract DATA initializer pairs from a HIR DataStmt."""
+    def _collect_hir_data(stmt: HirDataStmt, data_map: Dict[str, Any]):
+        """Extract DATA initializer pairs from a HIR DataStmt.
+
+        Values are kept as HIR expression nodes (with ``lit_type``) so
+        downstream passes can distinguish HOLLERITH from numeric literals.
+        Array-valued initializers (a single target consuming multiple values,
+        e.g. ``DATA A / 1, 2, 3 /``) are stored as value lists and expanded
+        element-by-element by BlockDataGenPass.
+        """
         pairs = stmt.pairs
         if not pairs:
             return
-        # If single target with multiple values, combine as array init
+        # Single target with multiple values: array init (DATA A /1,2,3/)
+        if len(pairs) == 1 and pairs[0].array_values:
+            p = pairs[0]
+            data_map[p.target.lower()] = list(p.array_values)
+            return
+        # Multiple pairs with the same target: combine as array init
         if len(pairs) > 1 and all(p.target == pairs[0].target for p in pairs):
             tname = pairs[0].target.lower()
-            all_vals = []
-            for p in pairs:
-                val = p.value
-                if hasattr(val, 'value'):
-                    all_vals.append(str(val.value))
-                elif hasattr(val, 'lit_type') and val.lit_type:
-                    all_vals.append(str(val.value))
+            all_vals = [p.value for p in pairs if p.value is not None]
             if all_vals:
-                data_map[tname] = "{" + ", ".join(all_vals) + "}"
+                data_map[tname] = all_vals
         else:
             for p in pairs:
                 tname = p.target.lower()
-                val = p.value
-                if hasattr(val, 'value'):
-                    data_map[tname] = str(val.value)
-                elif hasattr(val, 'lit_type') and val.lit_type:
-                    data_map[tname] = str(val.value)
+                if p.value is not None:
+                    data_map[tname] = p.value

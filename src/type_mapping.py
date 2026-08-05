@@ -12,6 +12,7 @@ Usage::
 
 from dataclasses import dataclass, field
 from typing import Dict, Optional
+import re
 
 from src.ast_nodes import FortranType, ScalarType, ArrayType, CharacterType, DerivedType
 from src.cpp_ir.cpp_types import (
@@ -203,6 +204,19 @@ def scalar_ptr_type_name(elem_name: str) -> str:
 def hollerith_type_name(inner_name: str) -> str:
     """C++ runtime type name for a HOLLERITH literal wrapper."""
     return f"f2c::hollerith<{inner_name}>"
+
+
+def hollerith_chars(text: str) -> Optional[str]:
+    """Extract the character payload of a Hollerith constant.
+
+    ``4HEQSS`` → ``EQSS`` (count chars after the ``nH`` marker).
+    Returns ``None`` when ``text`` is not a ``nH...`` Hollerith constant.
+    """
+    m = re.match(r'(\d+)H(.*)', str(text), re.IGNORECASE)
+    if not m:
+        return None
+    count = int(m.group(1))
+    return m.group(2)[:count]
 
 
 def is_fstring_type_name(name: str) -> bool:

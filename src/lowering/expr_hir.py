@@ -23,7 +23,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT
 from src.abi.mangle import safe_ident as _safe_ident
 from src.intrinsics import runtime_name as _rn
-from src.type_mapping import hollerith_type_name
+from src.type_mapping import hollerith_type_name, hollerith_chars
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -238,12 +238,10 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
         # The runtime template handles INTEGER/REAL via specialization.
         # Template type T is determined from expr.cpp_type (set by upstream passes).
         h_str = str(value)
-        m = re.match(r'(\d+)H(.*)', h_str, re.IGNORECASE)
-        if m:
+        chars = hollerith_chars(h_str)
+        if chars is not None:
             # Determine template parameter from the literal's cpp_type
             template_type = _get_hollerith_template_type(expr)
-            count = int(m.group(1))
-            chars = m.group(2)[:count]
             chars = chars.replace("\\", "\\\\").replace('"', '\\"')
             return CppFunctionCall(
                 name=hollerith_type_name(template_type),

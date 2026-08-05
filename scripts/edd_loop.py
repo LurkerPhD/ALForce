@@ -944,6 +944,309 @@ def _ensure_origin(cfg: dict, origin_dir: Path, mode: str = 'debug',
     return True
 
 
+def _run_fix_for_stem(
+    cfg: dict, stem_status: dict, key: str, status: str,
+    fail_details: str, log_path: Path, build_curr: Path, mode: str,
+    fix_attempts: dict, agent: str | None,
+    me: str, agent_name: str, builder, cpp_candidates: Path, save,
+) -> str:
+    """Run the extract-gap -> TDD -> commit -> reconvert fix flow for one stem.
+
+    *key* (``subdir/fname``) is the stem attributed as the source of the
+    failure *status*/*fail_details* whose build log is *log_path*.  Returns
+    'retry' when the flow failed to extract/verify a gap test (the stem is
+    left as STATE_WIP for immediate re-verification), 'done' when the fix
+    completed (stem left as STATE_WIP for re-verification), and 'giveup'
+    when MAX_FIX_ATTEMPTS is exhausted (stem status left untouched).
+    """
+    n_attempts = fix_attempts.get(key, 0)
+    if n_attempts >= MAX_FIX_ATTEMPTS:
+        return 'giveup'
+    fix_attempts[key] = n_attempts + 1
+    src_before = snapshot_mtimes(PROJECT_ROOT, 'src')
+    subdir, fname = key.split('/', 1)
+    next_stem = Path(fname).stem
+    # ── Collect context for the agent ──
+    fail_summary = fail_details if fail_details else status
+    # Source file path
+    src_file = ""
+    for sd in cfg.get('source_dirs', []):
+        for ext in ('.f', '.f90', '.F', '.F90'):
+            p = Path(sd) / f'{next_stem}{ext}'
+            if p.exists():
+                src_file = str(p.resolve())
+                break
+        if src_file:
+            break
+    # Build log path (agent reads file directly)
+    build_log = str(log_path)
+
+    # ── Phase 1+2 loop: extract + verify (up to MAX_VERIFY_RETRIES) ──
+    all_valid = False
+    new_test_names = set()
+    for verify_attempt in range(MAX_VERIFY_RETRIES):
+        if verify_attempt > 0:
+            print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
+
+        # ── Phase 1: extract-edd-gap ──────────────
+        prompt_json = json.loads((PROJECT_ROOT / 'config.json').read_text())
+        prompt = ''
+        if verify_attempt > 0:
+            prompt += (
+                f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
+                f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
+                f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
+        prompt += '\n'.join(prompt_json['prompt']['error_to_gap']).format(
+            stem=next_stem, subdir=subdir, fail_summary=fail_summary,
+            src_file=src_file, build_log=build_log)
+        print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
+        rc = _run_agent_wrapper(prompt,
+            f"extract-edd-gap for {key}",
+            agent=agent,
+            continue_session=(verify_attempt > 0))
+        if rc != 0:
+            print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
+            _gs_fail = _git_status_all()
+            _cleanup_invalid_tests(set(_gs_fail['by_type']['untracked']['tests']['all']))
+            break
+
+        # ── Verify A: agent must NOT modify protected paths ──
+        gs = _git_status_all()
+        t = gs['by_type']
+        gap_prefix = f'gap_{next_stem}'
+
+        # Check tests/ — forbid modifying/deleting existing tests
+        # (files belonging to THIS stem's gap_* tests are exempt)
+        old_test_mods = [f for f in t['modified']['tests']['all'] + t['deleted']['tests']['all']
+                         if not _is_gap_test_path(f, gap_prefix)]
+        if not _verify(not old_test_mods,
+                f'Agent modified existing test files: {old_test_mods}', 'tests'):
+            _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # Check src/ (runtime + non-runtime)
+        src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
+        if not _verify(not src_mods,
+                f'Agent modified src/: {src_mods}', 'src'):
+            _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # Check NASTRAN source/
+        if not _verify(not (t['modified']['nastran'] + t['untracked']['nastran']),
+                f'Agent modified NASTRAN source: {t["modified"]["nastran"] + t["untracked"]["nastran"]}',
+                'benchmarks/NASTRAN-95/source'):
+            _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # Check build_nastran/
+        if not _verify(not (t['modified']['build_nastran'] + t['untracked']['build_nastran']),
+                f'Agent modified build_nastran/: {t["modified"]["build_nastran"] + t["untracked"]["build_nastran"]}'):
+            _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # Also catch src/ changes via deleted/staged (renames etc.)
+        src_all = t['modified']['src']['all'] + t['untracked']['src']['all']
+        src_bad = [f for f in gs['all'] if f.startswith('src/') and f not in src_all]
+        if not _verify(not src_bad,
+                f'Agent changed src/ (non-obvious): {src_bad}', 'src'):
+            _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # ── Phase 2: Verify changed test cases (new or modified) ──
+        print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying changed test cases ...")
+        changed_tests = set(t['modified']['tests']['all'] + t['untracked']['tests']['all'] + t['deleted']['tests']['all'])
+        if not changed_tests:
+            print(f"    [{_C['red']}FAIL{_C['reset']}] No new or modified test under tests/")
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # Collect test names + their real relative paths from the
+        # changed files, classified by test format.  The test name
+        # always derives from the Fortran stem (rfopen →
+        # gap_rfopen, gap_rfopen_2, ...), but the agent may place
+        # it in tests/unit/, tests/e2e_single/, tests/convert_only/,
+        # or tests/e2e_multi/<name>/ per the extract-f2c-gap format
+        # ladder.  Each format is verified and committed
+        # separately: unit tests run via pytest (no Fortran exe),
+        # convert_only tests need no Fortran binary, e2e_single/
+        # e2e_multi need both a failing C++ build AND a passing
+        # Fortran reference, and e2e_multi additionally requires
+        # CMakeLists.txt + f2c_convert.txt.
+        gap_prefix = f'gap_{next_stem}'
+        new_test_entries: dict = {}  # format -> {test_name: commit_path}
+        for t in changed_tests:
+            fmt, tname, cpath = _classify_gap_test_path(t, gap_prefix)
+            if fmt and tname:
+                new_test_entries.setdefault(fmt, {})[tname] = cpath
+
+        new_test_names = {tn for m in new_test_entries.values() for tn in m}
+        new_test_paths = {cp for m in new_test_entries.values() for cp in m.values()}
+
+        if not new_test_names:
+            print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {changed_tests}")
+            if verify_attempt < MAX_VERIFY_RETRIES - 1:
+                continue
+            break
+
+        # ── Verify B: per-format structural checks ──
+        all_valid = True
+        for fmt in sorted(new_test_entries):
+            for tn, cp in sorted(new_test_entries[fmt].items()):
+                if fmt == 'e2e_multi':
+                    test_dir = PROJECT_ROOT / cp.rstrip('/')
+                    missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
+                               if not (test_dir / n).exists()]
+                    if missing:
+                        print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {cp} missing: {', '.join(missing)}")
+                        all_valid = False
+                        break
+
+        # ── Verify C: test must FAIL on deepf2c ──
+        invalid_test_names: set[str] = set()
+        for fmt in sorted(new_test_entries):
+            if not all_valid:
+                break
+            for tn, cp in sorted(new_test_entries[fmt].items()):
+                print(f"    Verifying {tn} ({fmt}) ...")
+                if fmt == 'unit':
+                    fails = _verify_unit_test_fails(PROJECT_ROOT / cp)
+                else:
+                    fails = _verify_test_fails(tn)
+                if not _verify(fails,
+                        f'{fmt} test {tn} does not FAIL — invalid test case'):
+                    all_valid = False
+                    invalid_test_names.add(tn)
+                    break
+                if fmt in ('e2e_single', 'e2e_multi'):
+                    if not _verify(_verify_test_passes_fortran(tn),
+                            f'Fortran binary not found for {tn}'):
+                        all_valid = False
+                        invalid_test_names.add(tn)
+                        break
+
+        if all_valid:
+            # ── Verification passed: commit valid test files via commit-gap skill ──
+            print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
+            # Use the real relative paths gathered from git status:
+            # single-file tests are added by path, multi-file tests
+            # by directory (pulls in CMakeLists.txt, f2c_convert.txt,
+            # and all .f files together).
+            commit_prompt = '\n'.join(
+                prompt_json['prompt']['commit_gap']).format(
+                stem=next_stem, paths=' '.join(sorted(new_test_paths)),
+                description=fail_summary[:60], author=f"{me}/{agent_name}")
+            rc = _run_agent_wrapper(commit_prompt,
+                                    f"commit-gap for {next_stem}",
+                                    agent=agent,
+                                    continue_session=False)
+            if rc != 0:
+                print(f"    [{_C['yellow']}WARN{_C['reset']}] commit-gap skill failed (rc={rc}) — 请人工检查")
+            break  # exit retry loop, proceed to Phase 4
+
+        # ── Verification failed: discard only invalid test files ──
+        gap_prefix = f'gap_{next_stem}'
+        gap_test_files = {t for t in changed_tests
+                          if _is_gap_test_path(t, gap_prefix)
+                          and any(tn in t for tn in invalid_test_names)}
+        _cleanup_invalid_tests(gap_test_files)
+        if verify_attempt < MAX_VERIFY_RETRIES - 1:
+            print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")
+        else:
+            print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — cleaned up")
+    # ── End of Phase 1+2 retry loop ──
+
+    if not all_valid or not new_test_names:
+        # Clean up only uncommitted gap test files from this stem
+        gs_clean = _git_status_all()
+        gap_prefix = f'gap_{next_stem}'
+        gap_files = {f for f in gs_clean['all']
+                     if _is_gap_test_path(f, gap_prefix)}
+        _cleanup_invalid_tests(gap_files)
+        stem_status[key] = STATE_WIP
+        (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
+        save()
+        return 'retry'
+
+    # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
+    print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py for TDD fix ...")
+    loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
+    if agent:
+        loop_cmd += ['--agent', agent]
+    try:
+        lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)
+    except subprocess.TimeoutExpired:
+        print(f"    [{_C['red']}TIMEOUT{_C['reset']}] tdd_loop.py timed out after 3600s — treating as failure")
+        stem_status[key] = STATE_WIP
+        (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
+        save()
+        return 'retry'
+
+    # ── Verify C: tdd_loop.py MUST NOT modify tests/ ──
+    gs_tdd = _git_status_all()
+    tt = gs_tdd['by_type']
+    tdd_tests_dirty = tt['modified']['tests']['all'] + tt['untracked']['tests']['all'] + tt['deleted']['tests']['all']
+    if not _verify(not tdd_tests_dirty,
+            f'tdd_loop.py modified tests/: {tdd_tests_dirty}', 'tests'):
+        stem_status[key] = STATE_WIP
+        save()
+        return 'retry'
+
+    # ── Verify D: full regression must PASS ──
+    if lr.returncode != 0:
+        reg_rc, reg_out = _run_full_regression()
+        if not _verify(reg_rc == 0,
+                f'Full regression FAILED (exit={reg_rc}):\n{reg_out[-500:]}',
+                'src'):
+            stem_status[key] = STATE_WIP
+            save()
+            return 'retry'
+    else:
+        print(f"    [{_C['green']}OK{_C['reset']}] tdd_loop.py completed — all tests PASS")
+
+    # ── Commit the src/ fix (separate from gap test) ──
+    src_dirty = tt['modified']['src']['all'] + tt['untracked']['src']['all']
+    if src_dirty:
+        commit_msg = f"fix: {key} — {fail_summary[:60]}"
+        rc, out = git_commit(PROJECT_ROOT, src_dirty,
+                             commit_msg, author=f"{me}/{agent_name}")
+        if rc == 0:
+            print(f"    [{_C['green']}OK{_C['reset']}] Committed fix: {commit_msg[:80]}")
+        else:
+            err = out[-200:]
+            print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit src/: {err}")
+
+    # ── Reconvert after src/ changes ──────────────────
+    src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
+    if src_after != src_before:
+        print(f"    src/ modified — reconverting all PASS+WIP stems ...")
+        if cpp_candidates.exists():
+            shutil.rmtree(cpp_candidates)
+        action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
+        pass_wip2 = {s for s, st in stem_status.items()
+                     if st in (STATE_PASS, STATE_WIP)}
+        f2, c2 = builder._get_flags(mode)
+        builder._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
+    else:
+        print(f"    src/ unchanged — skipping reconvert")
+
+    # Stay on this stem for re-verification next cycle
+    stem_status[key] = STATE_WIP
+    (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
+    save()
+    print(f"    [{_C['green']}fix done{_C['reset']}] Stem {key} kept as WIP for re-verification")
+    return 'done'
+
 def _strategy_next_key(stem_status: dict[str, str]) -> str:
     """Pick next stem: TODO/WIP first, BUILD_FAIL only as fallback."""
     build_fail_key = ''
@@ -1170,8 +1473,38 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
                 print(f"    {_ts()} benchmark {bench_tag}")
             print(f"    {_ts()} log: {log_dir / 'baseline.log'}")
 
-            # Baseline failure → abort immediately (even with -k)
+            # Baseline failure → abort immediately (even with -k), unless
+            # --fix is active: attribute the failure to the last PASS stem
+            # in scan order (i.e. the most recently converted one) and run
+            # the fix flow, then re-run the baseline to verify the whole
+            # PASS set again.
             if baseline_status != STATE_PASS:
+                pass_keys = [k for k, st in stem_status.items() if st == STATE_PASS]
+                if fix and pass_keys and baseline_status in FIX_TRIGGER_STATES:
+                    fix_key = pass_keys[-1]
+                    fail_lines = [l.strip() for l in build_output.splitlines()
+                                  if l.strip().startswith((STATE_CRASHED, STATE_TIMEOUT, STATE_SLOW, 'FAIL '))]
+                    baseline_fail_details = '; '.join(fail_lines) if fail_lines else baseline_status
+                    print(f"    {_ts()} baseline {_color_status(baseline_status)} — "
+                          f"auto-fixing, attributed to {fix_key} (last PASS stem)")
+                    outcome = _run_fix_for_stem(
+                        cfg, stem_status, fix_key, baseline_status,
+                        baseline_fail_details, log_dir / 'baseline.log',
+                        build_curr, mode, fix_attempts, agent, me, agent_name,
+                        builder, cpp_candidates, _save)
+                    if outcome == 'giveup':
+                        print(f"    {_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — "
+                              f"auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — aborting{_C['reset']}")
+                        sys.exit(1)
+                    # The fix flow left the attributed stem as WIP; keep it
+                    # PASS (all PASS+WIP stems were reconverted if src/
+                    # changed) and re-run the baseline.  A 'retry' outcome
+                    # means no gap test was extracted — the re-run simply
+                    # retriggers the fix flow until MAX_FIX_ATTEMPTS.
+                    stem_status[fix_key] = STATE_PASS
+                    _save()
+                    print(f"    {_ts()} fix flow {outcome} — re-running baseline")
+                    continue
                 print(f"    {_ts()} {_C['red']}Baseline {_color_status(baseline_status)} — aborting{_C['reset']}")
                 sys.exit(1)
 
@@ -1297,298 +1630,21 @@ def action_edd(cfg: dict, jobs: int, mode: str = 'debug',
         (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
         _save()
 
-        # Copilot retry (only for configured failure types)
         if fix and status in FIX_TRIGGER_STATES:
-            n_attempts = fix_attempts.get(next_key, 0)
-            if n_attempts < MAX_FIX_ATTEMPTS:
-                fix_attempts[next_key] = n_attempts + 1
-                src_before = snapshot_mtimes(PROJECT_ROOT, 'src')
-                key = f"{subdir}/{next_stem}"
-                # ── Collect context for the agent ──
-                fail_summary = fail_details if fail_details else status
-                # Source file path
-                src_file = ""
-                for sd in cfg.get('source_dirs', []):
-                    for ext in ('.f', '.f90', '.F', '.F90'):
-                        p = Path(sd) / f'{next_stem}{ext}'
-                        if p.exists():
-                            src_file = str(p.resolve())
-                            break
-                    if src_file:
-                        break
-                # Build log path (agent reads file directly)
-                build_log = str(log_path)
-
-                # ── Phase 1+2 loop: extract + verify (up to MAX_VERIFY_RETRIES) ──
-                all_valid = False
-                new_test_names = set()
-                for verify_attempt in range(MAX_VERIFY_RETRIES):
-                    if verify_attempt > 0:
-                        print(f"    [{_C['cyan']}fix phase 1 retry{_C['reset']}] Verify attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES} ...")
-
-                    # ── Phase 1: extract-edd-gap ──────────────
-                    prompt_json = json.loads((PROJECT_ROOT / 'config.json').read_text())
-                    prompt = ''
-                    if verify_attempt > 0:
-                        prompt += (
-                            f"**注意：这是你第{verify_attempt+1}次尝试生成最小复现案例，"
-                            f"前面生成的案例已经被弃用了。事实证明前面的尝试和已有复现案例都没有抓住关键问题，"
-                            f"请换一种思路重新生成。不要在前面的基础上修修补补。**\n\n")
-                    prompt += '\n'.join(prompt_json['prompt']['error_to_gap']).format(
-                        stem=next_stem, subdir=subdir, fail_summary=fail_summary,
-                        src_file=src_file, build_log=build_log)
-                    print(f"    [{_C['cyan']}fix phase 1/4{_C['reset']}] extract-edd-gap for {key} (attempt {verify_attempt+1}/{MAX_VERIFY_RETRIES}) ...")
-                    rc = _run_agent_wrapper(prompt,
-                        f"extract-edd-gap for {key}",
-                        agent=agent,
-                        continue_session=(verify_attempt > 0))
-                    if rc != 0:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
-                        _gs_fail = _git_status_all()
-                        _cleanup_invalid_tests(set(_gs_fail['by_type']['untracked']['tests']['all']))
-                        break
-
-                    # ── Verify A: agent must NOT modify protected paths ──
-                    gs = _git_status_all()
-                    t = gs['by_type']
-                    gap_prefix = f'gap_{next_stem}'
-
-                    # Check tests/ — forbid modifying/deleting existing tests
-                    # (files belonging to THIS stem's gap_* tests are exempt)
-                    old_test_mods = [f for f in t['modified']['tests']['all'] + t['deleted']['tests']['all']
-                                     if not _is_gap_test_path(f, gap_prefix)]
-                    if not _verify(not old_test_mods,
-                            f'Agent modified existing test files: {old_test_mods}', 'tests'):
-                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # Check src/ (runtime + non-runtime)
-                    src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
-                    if not _verify(not src_mods,
-                            f'Agent modified src/: {src_mods}', 'src'):
-                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # Check NASTRAN source/
-                    if not _verify(not (t['modified']['nastran'] + t['untracked']['nastran']),
-                            f'Agent modified NASTRAN source: {t["modified"]["nastran"] + t["untracked"]["nastran"]}',
-                            'benchmarks/NASTRAN-95/source'):
-                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # Check build_nastran/
-                    if not _verify(not (t['modified']['build_nastran'] + t['untracked']['build_nastran']),
-                            f'Agent modified build_nastran/: {t["modified"]["build_nastran"] + t["untracked"]["build_nastran"]}'):
-                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # Also catch src/ changes via deleted/staged (renames etc.)
-                    src_all = t['modified']['src']['all'] + t['untracked']['src']['all']
-                    src_bad = [f for f in gs['all'] if f.startswith('src/') and f not in src_all]
-                    if not _verify(not src_bad,
-                            f'Agent changed src/ (non-obvious): {src_bad}', 'src'):
-                        _cleanup_invalid_tests(set(t['untracked']['tests']['all']))
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # ── Phase 2: Verify changed test cases (new or modified) ──
-                    print(f"    [{_C['cyan']}fix phase 2/4{_C['reset']}] Verifying changed test cases ...")
-                    changed_tests = set(t['modified']['tests']['all'] + t['untracked']['tests']['all'] + t['deleted']['tests']['all'])
-                    if not changed_tests:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] No new or modified test under tests/")
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # Collect test names + their real relative paths from the
-                    # changed files, classified by test format.  The test name
-                    # always derives from the Fortran stem (rfopen →
-                    # gap_rfopen, gap_rfopen_2, ...), but the agent may place
-                    # it in tests/unit/, tests/e2e_single/, tests/convert_only/,
-                    # or tests/e2e_multi/<name>/ per the extract-f2c-gap format
-                    # ladder.  Each format is verified and committed
-                    # separately: unit tests run via pytest (no Fortran exe),
-                    # convert_only tests need no Fortran binary, e2e_single/
-                    # e2e_multi need both a failing C++ build AND a passing
-                    # Fortran reference, and e2e_multi additionally requires
-                    # CMakeLists.txt + f2c_convert.txt.
-                    gap_prefix = f'gap_{next_stem}'
-                    new_test_entries: dict = {}  # format -> {test_name: commit_path}
-                    for t in changed_tests:
-                        fmt, tname, cpath = _classify_gap_test_path(t, gap_prefix)
-                        if fmt and tname:
-                            new_test_entries.setdefault(fmt, {})[tname] = cpath
-
-                    new_test_names = {tn for m in new_test_entries.values() for tn in m}
-                    new_test_paths = {cp for m in new_test_entries.values() for cp in m.values()}
-
-                    if not new_test_names:
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Could not identify test names from: {changed_tests}")
-                        if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                            continue
-                        break
-
-                    # ── Verify B: per-format structural checks ──
-                    all_valid = True
-                    for fmt in sorted(new_test_entries):
-                        for tn, cp in sorted(new_test_entries[fmt].items()):
-                            if fmt == 'e2e_multi':
-                                test_dir = PROJECT_ROOT / cp.rstrip('/')
-                                missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
-                                           if not (test_dir / n).exists()]
-                                if missing:
-                                    print(f"    [{_C['red']}VERIFY FAIL{_C['reset']}] {cp} missing: {', '.join(missing)}")
-                                    all_valid = False
-                                    break
-
-                    # ── Verify C: test must FAIL on deepf2c ──
-                    invalid_test_names: set[str] = set()
-                    for fmt in sorted(new_test_entries):
-                        if not all_valid:
-                            break
-                        for tn, cp in sorted(new_test_entries[fmt].items()):
-                            print(f"    Verifying {tn} ({fmt}) ...")
-                            if fmt == 'unit':
-                                fails = _verify_unit_test_fails(PROJECT_ROOT / cp)
-                            else:
-                                fails = _verify_test_fails(tn)
-                            if not _verify(fails,
-                                    f'{fmt} test {tn} does not FAIL — invalid test case'):
-                                all_valid = False
-                                invalid_test_names.add(tn)
-                                break
-                            if fmt in ('e2e_single', 'e2e_multi'):
-                                if not _verify(_verify_test_passes_fortran(tn),
-                                        f'Fortran binary not found for {tn}'):
-                                    all_valid = False
-                                    invalid_test_names.add(tn)
-                                    break
-
-                    if all_valid:
-                        # ── Verification passed: commit valid test files via commit-gap skill ──
-                        print(f"    [{_C['cyan']}fix phase 2b/4{_C['reset']}] Committing gap test ...")
-                        # Use the real relative paths gathered from git status:
-                        # single-file tests are added by path, multi-file tests
-                        # by directory (pulls in CMakeLists.txt, f2c_convert.txt,
-                        # and all .f files together).
-                        commit_prompt = '\n'.join(
-                            prompt_json['prompt']['commit_gap']).format(
-                            stem=next_stem, paths=' '.join(sorted(new_test_paths)),
-                            description=fail_summary[:60], author=f"{me}/{agent_name}")
-                        rc = _run_agent_wrapper(commit_prompt,
-                                                f"commit-gap for {next_stem}",
-                                                agent=agent,
-                                                continue_session=False)
-                        if rc != 0:
-                            print(f"    [{_C['yellow']}WARN{_C['reset']}] commit-gap skill failed (rc={rc}) — 请人工检查")
-                        break  # exit retry loop, proceed to Phase 4
-
-                    # ── Verification failed: discard only invalid test files ──
-                    gap_prefix = f'gap_{next_stem}'
-                    gap_test_files = {t for t in changed_tests
-                                      if _is_gap_test_path(t, gap_prefix)
-                                      and any(tn in t for tn in invalid_test_names)}
-                    _cleanup_invalid_tests(gap_test_files)
-                    if verify_attempt < MAX_VERIFY_RETRIES - 1:
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] Verification failed — cleaning up gap files and retrying Phase 1+2")
-                    else:
-                        print(f"    [{_C['red']}FAIL{_C['reset']}] Verification failed after {MAX_VERIFY_RETRIES} attempts — cleaned up")
-                # ── End of Phase 1+2 retry loop ──
-
-                if not all_valid or not new_test_names:
-                    # Clean up only uncommitted gap test files from this stem
-                    gs_clean = _git_status_all()
-                    gap_prefix = f'gap_{next_stem}'
-                    gap_files = {f for f in gs_clean['all']
-                                 if _is_gap_test_path(f, gap_prefix)}
-                    _cleanup_invalid_tests(gap_files)
-                    stem_status[next_key] = STATE_WIP
-                    (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
-                    _save()
-                    continue
-
-                # ── Phase 4: TDD fix via tdd_loop.py ───────────────────
-                print(f"    [{_C['cyan']}fix phase 4/4{_C['reset']}] Running tdd_loop.py for TDD fix ...")
-                loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts' / 'tdd_loop.py')]
-                if agent:
-                    loop_cmd += ['--agent', agent]
-                try:
-                    lr = subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200)
-                except subprocess.TimeoutExpired:
-                    print(f"    [{_C['red']}TIMEOUT{_C['reset']}] tdd_loop.py timed out after 3600s — treating as failure")
-                    stem_status[next_key] = STATE_WIP
-                    (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
-                    _save()
-                    continue
-
-                # ── Verify C: tdd_loop.py MUST NOT modify tests/ ──
-                gs_tdd = _git_status_all()
-                tt = gs_tdd['by_type']
-                tdd_tests_dirty = tt['modified']['tests']['all'] + tt['untracked']['tests']['all'] + tt['deleted']['tests']['all']
-                if not _verify(not tdd_tests_dirty,
-                        f'tdd_loop.py modified tests/: {tdd_tests_dirty}', 'tests'):
-                    stem_status[next_key] = STATE_WIP
-                    _save()
-                    continue
-
-                # ── Verify D: full regression must PASS ──
-                if lr.returncode != 0:
-                    reg_rc, reg_out = _run_full_regression()
-                    if not _verify(reg_rc == 0,
-                            f'Full regression FAILED (exit={reg_rc}):\n{reg_out[-500:]}',
-                            'src'):
-                        stem_status[next_key] = STATE_WIP
-                        _save()
-                        continue
-                else:
-                    print(f"    [{_C['green']}OK{_C['reset']}] tdd_loop.py completed — all tests PASS")
-
-                # ── Commit the src/ fix (separate from gap test) ──
-                src_dirty = tt['modified']['src']['all'] + tt['untracked']['src']['all']
-                if src_dirty:
-                    commit_msg = f"fix: {next_key} — {fail_summary[:60]}"
-                    rc, out = git_commit(PROJECT_ROOT, src_dirty,
-                                         commit_msg, author=f"{me}/{agent_name}")
-                    if rc == 0:
-                        print(f"    [{_C['green']}OK{_C['reset']}] Committed fix: {commit_msg[:80]}")
-                    else:
-                        err = out[-200:]
-                        print(f"    [{_C['yellow']}WARN{_C['reset']}] git commit src/: {err}")
-
-                # ── Reconvert after src/ changes ──────────────────
-                src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
-                if src_after != src_before:
-                    print(f"    src/ modified — reconverting all PASS+WIP stems ...")
-                    if cpp_candidates.exists():
-                        shutil.rmtree(cpp_candidates)
-                    action_f2c(cfg, reset=False, force=False, timeout=1800, explicit=False)
-                    pass_wip2 = {s for s, st in stem_status.items()
-                                 if st in (STATE_PASS, STATE_WIP)}
-                    f2, c2 = builder._get_flags(mode)
-                    builder._regenerate_makefiles(build_curr, pass_wip2, f2, c2)
-                else:
-                    print(f"    src/ unchanged — skipping reconvert")
-
-                # Stay on this stem for re-verification next cycle
-                stem_status[next_key] = STATE_WIP
-                (build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
-                _save()
-                print(f"    [{_C['green']}fix done{_C['reset']}] Stem {next_key} kept as WIP for re-verification")
-            else:
+            outcome = _run_fix_for_stem(
+                cfg, stem_status, next_key, status, fail_details, log_path,
+                build_curr, mode, fix_attempts, agent, me, agent_name,
+                builder, cpp_candidates, _save)
+            if outcome == 'giveup':
                 print(f"    auto-fix gave up after {MAX_FIX_ATTEMPTS} attempts — "
                       f"{next_key} stays {_color_status(status)}")
                 # Advance to next TODO on give-up
                 _advance_next_todo(stem_status, build_curr)
                 _save()
+            elif outcome == 'retry':
+                # Fix flow failed to extract/verify a gap test — retry this
+                # stem next cycle (mirrors the original `continue`).
+                continue
         else:
             # Advance to next TODO even on failure (non-fix mode)
             _advance_next_todo(stem_status, build_curr)

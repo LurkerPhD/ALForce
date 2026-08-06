@@ -404,21 +404,24 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
     class FakeProg:
         def __init__(self):
             self.stems = {}
-            self._target_total = 0
-            self._target_done = 0
+            self.phases = []      # (name, total) recorded per phase()
+            self.phase_done_n = 0
             self.verbose = True
 
-        def add_targets(self, n):
-            self._target_total += n
+        def phase(self, name, total):
+            self.phases.append((name, total))
 
-        def target_done(self, n=1):
-            self._target_done += n
+        def phase_done(self, n=1):
+            self.phase_done_n += n
+
+        def end_phase(self):
+            pass
+
+        def operating(self, stem, op):
+            pass
 
         def update(self, result):
             self.stems[result.test] = result.status
-
-        def building(self, name):
-            pass
 
     fp2 = FakeProg()
 
@@ -447,7 +450,7 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
 
     results = runner.run_config('gfortran', False, ['t1', 't2', 't3'],
                                 jobs=1, on_result=fp2.update)
-    # convert (3) + build (3 fortran + 3 cpp = 6) + ctest (3) = 12 targets
-    assert fp2._target_total == 12, fp2._target_total
-    assert fp2._target_done == 12, fp2._target_done
+    # three phases: convert(3) / build(6: 3 fortran + 3 cpp) / diff(3)
+    assert fp2.phases == [('convert', 3), ('build', 6), ('diff', 3)], fp2.phases
+    assert fp2.phase_done_n == 12, fp2.phase_done_n
     assert len(results) == 3

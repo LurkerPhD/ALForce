@@ -324,26 +324,46 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     ninja_targets = _ninja_targets(build_dir, build_env)
     has_convert = {t for t in std_todo
                    if f'f2c_{t}_convert' in ninja_targets}
-
-    # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
     conv_targets = [f'f2c_{t}_convert' for t in sorted(has_convert)]
-    conv_log = build_dir / 'cmake_convert.log'
+
+    # ── Progress: per-phase counters (each starts from 0) ──
+    # The bar shows ONE phase at a time: [convert k/N] <stem>: op.
+    # When a phase ends its final counter stays on screen.  Counts of
+    # PASS/DIFF/etc live ONLY in the final summary table.
     _prog = getattr(getattr(on_result, '__self__', None),
-                    'target_done', None)
-    _prog_add = getattr(getattr(on_result, '__self__', None),
-                        'add_targets', None)
-    if _prog_add:
-        _prog_add(len(conv_targets))
+                    'phase_done', None)
+    _prog_phase = getattr(getattr(on_result, '__self__', None),
+                          'phase', None)
+    _prog_end = getattr(getattr(on_result, '__self__', None),
+                        'end_phase', None)
+    _prog_op = getattr(getattr(on_result, '__self__', None),
+                       'operating', None)
+    # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
+    if _prog_phase:
+        _prog_phase('convert', len(conv_targets))
+    conv_log = build_dir / 'cmake_convert.log'
     t1 = time.monotonic()
     if conv_targets:  # never run bare `ninja` — it would build ALL
         conv_cmd = ['ninja', '-k', '0']
         if jobs > 1:
             conv_cmd += ['-j', str(jobs)]
-        _cmake(conv_cmd + conv_targets, build_env, conv_log, cwd=build_dir)
+
+        def _conv_on_line(line: str) -> None:
+            # ninja convert output: "  [k/N] [f2c] <stem>" — the current
+            # stem (no extension; a multi-file case shares one stem).
+            if _prog_op:
+                m = re.search(r'\[f2c\]\s+(\S+)', line)
+                if m:
+                    _prog_op(m.group(1), 'converting')
+
+        _cmake(conv_cmd + conv_targets, build_env, conv_log, cwd=build_dir,
+               on_line=_conv_on_line if _prog_op else None)
     if _prog:
         # Convert is a fast batch: count the whole phase as done at once
         # (ninja may skip no-op targets; the bar still reaches its total).
         _prog(len(conv_targets))
+    if _prog_end:
+        _prog_end()
     # A convert target may legitimately produce no artifacts ("nothing to
     # convert" no-op, e.g. multi_fallback_subdir whose validation runs in
     # its own test script) — such tests are not failures, they just skip
@@ -387,6 +407,9 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     if not to_build and not no_artifact and not custom:
         log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
               f"fresh — reused results/")
+        # Cached results were streamed via on_result but must ALSO land in
+        # the returned list (summary table / save_results / todo sync).
+        results.extend(cached)
         return results
 
     # ── Phase C: compile + run for the non-redundant tests ──
@@ -402,22 +425,18 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     build_log = build_dir / 'cmake_build.log'
     build_failed_live: set[str] = set()   # tests already reported BUILD_FAIL
     _build_done = getattr(getattr(on_result, '__self__', None),
-                          'target_done', None)
-    _build_add = getattr(getattr(on_result, '__self__', None),
-                         'add_targets', None)
-    if _build_add:
-        _build_add(len(targets))
+                          'phase_done', None)
+    if _prog_phase:
+        # Build phase: fortran + cpp targets in ONE phase (user model:
+        # each stage is its own [k/N], counting from 0).  Cache-skipped
+        # tests' targets are not in `targets` — they advance instantly.
+        _prog_phase('build', len(targets))
     t2 = time.monotonic()
     if targets:  # never run bare `ninja` — it would build ALL
         ninja_cmd = ['ninja', '-k', '0']
         if jobs > 1:
             ninja_cmd += ['-j', str(jobs)]
         ninja_cmd += targets
-
-        # v1-style live build feedback: each linked target advances the
-        # progress bar (Linking Fortran/CXX executable lines).
-        _progress = getattr(getattr(on_result, '__self__', None),
-                            'building', None)
 
         _linked = 0
 
@@ -431,8 +450,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                 _linked += 1
                 if _build_done is not None:
                     _build_done(1)
-                if _progress is not None:
-                    _progress(m.group(1))
+                if _prog_op is not None:
+                    _prog_op(m.group(1), 'building')
                 return
             if line.startswith('FAILED:'):
                 _pending_failed = True
@@ -451,9 +470,11 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         code, lines = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir,
                              on_line=_on_build_line)
     if _build_done:
-        # ninja skips already-built targets — reconcile the remaining
-        # delta so the bar reaches the announced total.
+        # ninja skips already-built targets — reconcile so the bar
+        # reaches the announced phase total.
         _build_done(len(targets) - _linked if targets else 0)
+    if _prog_end:
+        _prog_end()
     build_elapsed = time.monotonic() - t2
 
     # Build success per target (artifact existence)
@@ -488,11 +509,9 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     timed_out: set[str] = set()
     ctest_seen: set[str] = set()
     _ctest_done = getattr(getattr(on_result, '__self__', None),
-                          'target_done', None)
-    _ctest_add = getattr(getattr(on_result, '__self__', None),
-                         'add_targets', None)
-    if _ctest_add:
-        _ctest_add(len(runnable))
+                          'phase_done', None)
+    if _prog_phase:
+        _prog_phase('diff', len(runnable))
     if runnable:
         pattern = '|'.join(f'^{tn}$' for tn in runnable)
         ctest_cmd = ['ctest', '--test-dir', str(build_dir)]
@@ -505,8 +524,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             # Live per-test status from the ctest stream:
             # " 12/863 Test #42: name ...... Passed 0.07 sec" (parallel,
             # unordered).  Forward each completed test to on_result so the
-            # progress bar updates in real time (audit §七 -v live display);
-            # each completed ctest is one diff target on the bar.
+            # progress bar updates in real time; each completed ctest is
+            # one diff target on the bar.
             nonlocal passed, diffed, timed_out, ctest_seen
             m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             if not m:
@@ -517,6 +536,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             ctest_seen.add(name)
             if _ctest_done is not None:
                 _ctest_done(1)
+            if _prog_op is not None:
+                _prog_op(name, 'diffing')
             if '***Failed' in line:
                 diffed.add(name)
                 r = RunResult(name, fc, int8, DIFF, detail='output diff')
@@ -537,6 +558,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         # Reconcile any ctest not streamed (e.g. skipped) so the bar
         # reaches the announced total.
         _ctest_done(len(runnable) - len(ctest_seen))
+    if _prog_end:
+        _prog_end()
 
     # ── Assemble results ──
     # EVERY test in phase_c must land in `results` — run_config's contract

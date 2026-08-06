@@ -1,23 +1,22 @@
 """
-Live test progress display (v1-style) — single policy module.
+Live test progress display — single policy module.
 
 Encapsulates everything about HOW results are shown so the display can
 change without touching the runner:
 
-  - ``TestProgress``: two-dimensional live display.
-      * Progress bar ``[target_done/target_total]`` where a TARGET is one
-        pipeline unit — convert, Fortran build, C++ build, or the ctest
-        diff.  The runner reports each phase's planned target count via
-        ``add_targets`` and each completed target via ``target_done``.
-      * Results are folded per STEM (unique test name, across configs);
-        the final summary table counts stems, not (test × config) rows.
-  - ``summary_table``: v1-style grouped results table (Test / Convert /
-    Unit rows × Total/PASS/DIFF/FAIL/Skip columns + Total row), where
-    Total is the stem count (one row per unique test name, worst status
-    across configs).
+  - ``TestProgress``: per-phase live progress bar.  Each pipeline stage
+    (convert / fortran build / cpp build / ctest diff) is its OWN
+    ``[k/N]`` counter starting from 0.  The bar shows ``[phase k/N]
+    <stem>: <operation>`` — the CURRENT stem and the operation being
+    performed on it; result counts live ONLY in the final summary table.
+    When a phase completes, its final counter stays on screen (a
+    permanent phase line).  FAIL events print a permanent line too.
+  - ``summary_table``: the one place counts are shown — v1-style grouped
+    table (Test/Convert/Unit × Total/PASS/DIFF/FAIL/Skip + Total),
+    Total = unique stems (worst status across configs).
 
-The runner only calls ``on_result(result)`` / the progress hooks; it
-never formats output.
+The runner only reports phase begin/done and per-result events; it never
+formats output.
 """
 
 from __future__ import annotations
@@ -53,43 +52,67 @@ _STATUS_RANK = {
 
 
 class TestProgress:
-    """Two-dimensional live progress: target-level bar + stem-level table.
+    """Per-phase live progress bar; counts live only in the summary table.
 
     Usage::
 
-        prog = TestProgress(stem_total=..., verbose=True)
-        runner.run_all(..., on_result=prog.update)
+        prog = TestProgress(verbose=True)
+        runner.run_all(..., on_result=prog.update,
+                            on_phase=prog.phase, on_op=prog.operating)
         prog.finish(results)
 
-    The runner additionally reports per-phase planned target counts
-    (``add_targets``) and per-target completion (``target_done``) so the
-    bar reflects convert/build/diff pipeline steps, not just results.
+    ``phase(name, total)`` starts a phase counter from 0 and (once the
+    phase ends) prints its final ``[name k/N]`` permanently.
+    ``operating(stem, op)`` updates the bar's current stem+operation.
+    ``update(result)`` folds into the stem table (worst status across
+    configs) and prints a permanent FAIL line when the result fails.
     """
 
-    def __init__(self, stem_total: int, verbose: bool = True):
-        self.stem_total = stem_total      # unique test names (table Total)
+    def __init__(self, verbose: bool = True):
         self.verbose = verbose
-        # target-level progress
-        self._target_total = 0            # accumulated planned targets
-        self._target_done = 0
+        # current phase progress (reset on every phase())
+        self.phase_name = ''
+        self._phase_total = 0
+        self._phase_done = 0
+        self._phase_open = False       # True while the phase bar is live
+        # current stem + operation shown on the bar
+        self._cur_stem = ''
+        self._cur_op = ''
         # stem-level results (unique test name → worst status across cfgs)
         self.stems: dict = {}
         self._bar_dirty = False
 
     # ── runner hooks ─────────────────────────────────────────────
 
-    def add_targets(self, n: int) -> None:
-        """Announce ``n`` planned targets for the upcoming phase."""
-        self._target_total += n
+    def phase(self, name: str, total: int) -> None:
+        """Close the previous phase (its final counter stays on screen),
+        then start a new phase counting from 0."""
+        self._end_phase()
+        self.phase_name = name
+        self._phase_total = total
+        self._phase_done = 0
+        self._phase_open = True
+        self._cur_stem = ''
+        self._cur_op = ''
         self._render_bar()
 
-    def target_done(self, n: int = 1) -> None:
-        """Advance the target counter by ``n`` (default 1)."""
-        self._target_done += n
+    def phase_done(self, n: int = 1) -> None:
+        """Advance the current phase's counter by ``n`` (default 1)."""
+        self._phase_done += n
+        self._render_bar()
+
+    def end_phase(self) -> None:
+        """Explicitly close the current phase (prints its final counter)."""
+        self._end_phase()
+
+    def operating(self, stem: str, op: str) -> None:
+        """Show the current stem + operation on the bar."""
+        self._cur_stem = stem
+        self._cur_op = op
         self._render_bar()
 
     def update(self, result) -> None:
-        """Fold *result* into the stem table (worst status wins)."""
+        """Fold *result* into the stem table; print a permanent FAIL line."""
         cur = self.stems.get(result.test)
         if cur is None or _STATUS_RANK.get(result.status, 0) > \
                 _STATUS_RANK.get(cur, 0):
@@ -101,28 +124,36 @@ class TestProgress:
 
     # ── rendering ────────────────────────────────────────────────
 
-    def _fail_line(self, result, with_index: bool = False) -> str:
-        # The live bar already carries [target_done/target_total]; a
-        # permanent failure line does not need its own index (it would
-        # duplicate the bar and go stale as targets keep completing).
+    def _fail_line(self, result) -> str:
         tag = log.color(result.status, _STATUS_COLOR.get(result.status, 'red'))
         return (f"{tag:<11} {result.test} [{result.config}]"
                 + (f" {result.detail}" if result.detail else ""))
 
+    def _end_phase(self) -> None:
+        """If a phase bar is live, print its final counter permanently."""
+        if self._phase_open and self.verbose:
+            self._clear_bar()
+            log.raw(self._phase_line())
+            self._phase_open = False
+
+    def _phase_line(self) -> str:
+        return (f"[{self._phase_done:>4}/{self._phase_total}]"
+                f" {self.phase_name} done")
+
     def _render_bar(self) -> None:
-        """Refresh the single progress line in place."""
+        """Refresh the single progress line in place.
+
+        Format: ``[k/N] op... stem`` — e.g. ``[123/933] converting... foo.f``.
+        The operation comes first, the current stem last; the phase name
+        is not shown on the bar (it is implied by the operation).
+        """
         if not self.verbose:
             return
-        c = Counter(self.stems.values())
-        parts = [f"{log.color(str(c.get(runner.PASS, 0)), 'green')} PASS",
-                 f"{log.color(str(c.get(runner.DIFF, 0)), 'yellow')} DIFF",
-                 f"{log.color(str(c.get(runner.BUILD_FAIL, 0)), 'red')} "
-                 f"BUILD_FAIL",
-                 f"{log.color(str(c.get(runner.TIMEOUT, 0)), 'yellow')} "
-                 f"TIMEOUT",
-                 f"{c.get(runner.SKIP, 0)} SKIP"]
-        bar = (f"[{self._target_done:>4}/{self._target_total}] " + ', '.join(parts))
-        sys.stdout.write('\r' + bar + ' ' * 24)
+        bar = (f"[{self._phase_done:>4}/{self._phase_total}]"
+               f" {self._cur_op or '...'}")
+        if self._cur_stem:
+            bar += f" {self._cur_stem}"
+        sys.stdout.write('\r' + bar + ' ' * 40)
         sys.stdout.flush()
         self._bar_dirty = True
 
@@ -134,21 +165,20 @@ class TestProgress:
             self._bar_dirty = False
 
     def finish(self, results: list) -> None:
-        """Final newline (bar is stale), then failure list + summary table.
+        """Close the last phase, then failure list + summary table.
 
-        Verbose mode already printed each failure on its own permanent
-        line the moment it was known — do NOT re-print them here (that
-        would duplicate every failure).  Non-verbose mode has no live
-        bar, so the failure list is printed now.  The table folds results
-        per stem (unique test name, worst status across configs)."""
-        self._clear_bar()
+        Verbose mode already printed each failure permanently as it
+        happened — do NOT re-print here (no duplication).  Non-verbose
+        mode has no live bar, so the failure list is printed now.  Counts
+        live ONLY in the summary table."""
+        self._end_phase()
         if self.verbose:
             sys.stdout.write('\n')
             sys.stdout.flush()
         else:
             for r in results:
                 if r.status in FAIL_STATUSES:
-                    log.raw(self._fail_line(r, with_index=False))
+                    log.raw(self._fail_line(r))
         log.info(runner_summary(results))
         summary_table(results)
 
@@ -184,7 +214,7 @@ def _stem_status(results: list) -> dict:
 def summary_table(results: list) -> None:
     """v1-style grouped results table (Test/Convert/Unit rows × status
     columns).  Total counts STEMS (unique test names, worst status across
-    configs) — not (test × config) result rows.
+    configs) — the ONLY place counts are shown.
 
     Mirrors scripts.bak/run.py's final Results table, where each row
     counts one test name.

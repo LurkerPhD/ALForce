@@ -60,13 +60,10 @@ def _kind_of(name: str) -> str:
 def _make_progress(tests, args) -> 'progress.TestProgress':
     """Build the live progress display.
 
-    The progress bar's total is the number of TARGETS (convert + Fortran
-    build + C++ build + ctest diff per test per config), announced by the
-    runner per phase.  The summary table folds results per STEM (unique
-    test name) across configs — that count is what this initializes."""
-    all_t = tests if tests is not None else runner.discover_tests()
-    return progress.TestProgress(stem_total=len(all_t),
-                                 verbose=args.verbose)
+    Per-phase bar: each pipeline stage (convert / build / diff) is its
+    own [k/N] counter starting from 0, showing the current stem + op.
+    Counts live only in the final summary table (stem-folded)."""
+    return progress.TestProgress(verbose=args.verbose)
 
 
 def cmd_list(args) -> int:

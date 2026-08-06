@@ -32,13 +32,13 @@ def _prog(results, verbose=True):
     """A live TestProgress pre-fed with *results* (as if the runner had
     streamed them) — mirrors what cmd_run does across the 4 configs.
 
-    The bar's total is a TARGET count; announce one target per result so
-    the [i/n] index matches len(results) for assertion clarity."""
-    p = progress.TestProgress(stem_total=len(results), verbose=verbose)
-    p.add_targets(len(results))
+    One 'diff' phase sized len(results); each result updates the stem
+    table and advances the phase by one."""
+    p = progress.TestProgress(verbose=verbose)
+    p.phase('diff', len(results))
     for r in results:
         p.update(r)
-        p.target_done(1)
+        p.phase_done(1)
     return p
 
 
@@ -51,9 +51,9 @@ def test_report_verbose_progress_lines(capsys):
     assert re.search(r'\[\s*1/3\]', out)
     assert re.search(r'\[\s*2/3\]', out)
     assert re.search(r'\[\s*3/3\]', out)
-    assert 'PASS' in out and 'DIFF' in out
-    # the failure got a permanent line, config-tagged (no index — the bar
-    # carries the target progress)
+    # counts live only in the summary table — the bar shows stem+op
+    assert 'PASS' not in out
+    # the failure got a permanent line, config-tagged
     assert re.search(r'DIFF\s+b \[i8_ifort\]', out)
     # PASS/SKIP only refreshed the bar — the single permanent line is
     # the DIFF (no index; status word starts the line).
@@ -85,7 +85,6 @@ def test_report_verbose_failure_line_not_duplicated(capsys):
     out = _strip_ansi(capsys.readouterr().out)
     assert '[FAIL]' not in out
     assert out.count('DIFF b [i8_ifort]') == 1
-    assert re.search(r'\[\s*1/1\].*DIFF', out)
 
 
 def test_summary_table_folds_per_stem(capsys):

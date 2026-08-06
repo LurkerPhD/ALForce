@@ -25,6 +25,27 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.type_mapping import fstring_type_name, ARR_VIEW_TEMPLATE
 
 
+def _cpp_decl_name(fname, symtab):
+    """Fortran name → C++ declaration name, read from the symbol table.
+
+    DeclResolutionPass writes the resolved ``cpp_name`` (safe_ident plus the
+    trailing ``_`` for Fortran intrinsic name collisions, e.g. COUNT →
+    ``count_``) onto every HirSymbol — that is the single authority for the
+    C++ spelling of a declared name.  Variable references (expr_hir) and
+    COMMON bindings (common_hir) already read it; EQUIVALENCE aliases must do
+    the same so the alias addresses the same identifier the declaration
+    emits.  Falls back to ``safe_ident`` only for names that are not
+    declared symbols (synthetic buffers such as ``_f2c_equiv_*``).
+    """
+    if fname and symtab:
+        sym = symtab.lookup(fname.lower())
+        if sym and sym.cpp_name:
+            return sym.cpp_name
+    # Match decl_hir/entry_hir/common_hir fallbacks: safe_ident over the
+    # lowercased name, so synthetic names stay lowercase like declarations.
+    return safe_ident(fname.lower())
+
+
 _INT_RE = re.compile(r'^[+-]?\d+$')
 
 
@@ -516,11 +537,12 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if not primary_idx:
                     aliased_names.add(primary_low)
     # Remove CppVarDecl for aliased names (they become reference aliases)
-    # IMPORTANT: aliased_names uses original Fortran names (e.g. "switch") but
-    # CppVarDecl names use safe_ident (e.g. "switch_"). Convert to safe_ident
-    # so remove_cpp_var_decls matches correctly for keyword-conflicted names.
+    # IMPORTANT: aliased_names uses original Fortran names (e.g. "count") but
+    # CppVarDecl names use the resolved cpp_name (e.g. "count_" for an
+    # intrinsic collision, "switch_" for a C++ keyword).  Convert through
+    # _cpp_decl_name so remove_cpp_var_decls matches correctly for both.
     from src.cpp_ir.transform import remove_cpp_var_decls, find_var_decl_insert_pos, dedup_stmt_by_text
-    body_stmts[:] = remove_cpp_var_decls(body_stmts, {safe_ident(n) for n in aliased_names})
+    body_stmts[:] = remove_cpp_var_decls(body_stmts, {_cpp_decl_name(n, symtab) for n in aliased_names})
 
     # Find position after the initial block of CppVarDecls.
     insert_pos = find_var_decl_insert_pos(body_stmts)
@@ -819,7 +841,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 _rrank = len(_rdims)
                 if _rdims and _buf_cpp_name:
                     _redirect_decls.append(CppVarDecl(
-                        name=safe_ident(_root),
+                        name=_cpp_decl_name(_root, symtab),
                         type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
                             template_name=ARR_VIEW_TEMPLATE,
@@ -838,7 +860,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 elif _rdims:
                     _prim_elem_name = _cpp_type_name(declared.get(_root))
                     _redirect_decls.append(CppVarDecl(
-                        name=safe_ident(_root),
+                        name=_cpp_decl_name(_root, symtab),
                         type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
                             template_name=ARR_VIEW_TEMPLATE,
@@ -961,11 +983,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         p_off = max_off - (p_start - 1)
         if p_off:
             alias_stmts.append(_make_ref_decl(
-                _cpp_type_name(prim_type), safe_ident(primary_low),
+                _cpp_type_name(prim_type), _cpp_decl_name(primary_low, symtab),
                 CppPtrAdd(base=CppVariableRef(name=buf_data), offset=str(p_off))))
         else:
             alias_stmts.append(_make_ref_decl(
-                _cpp_type_name(prim_type), safe_ident(primary_low),
+                _cpp_type_name(prim_type), _cpp_decl_name(primary_low, symtab),
                 CppVariableRef(name=buf_data)))
 
     for group in equiv_groups:
@@ -977,7 +999,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         if not primary:
             continue
         primary_name = primary_low
-        safe_primary_name = safe_ident(primary_name)
+        safe_primary_name = _cpp_decl_name(primary_name, symtab)
 
         # Ensure primary variable is declared (may be implicitly typed via EQUIVALENCE)
         if primary_low not in declared and primary_low not in aliased_names:
@@ -1047,22 +1069,22 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                               and _base_elem_name == _ptype_name)
                             if _base_is_typed:
                                 _alias_ptr = CppPtrAdd(
-                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    base=CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab))),
                                     offset=str(_byte_off))
                             else:
                                 if _base_sym and _base_sym.is_array:
-                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                                 elif _base_is_common_ref:
-                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                    _addr_expr = CppVariableRef(name=f"{_cpp_decl_name(_base_prim, symtab)}._ptr")
                                 else:
-                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                                 _alias_ptr = CppReinterpretCast(
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
                                         offset=_offset_str(str(_byte_off), _member_elem_name)))
                             alias_stmts.append(CppVarDecl(
-                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                name=_cpp_decl_name(primary_low, symtab), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
                                     template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[_ptype_name, str(_rank)],
@@ -1076,13 +1098,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         else:
                             _base_sym2 = symtab.lookup(_base_prim) if symtab else None
                             if _base_is_common_ref:
-                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                _addr_expr = CppVariableRef(name=f"{_cpp_decl_name(_base_prim, symtab)}._ptr")
                             elif _base_sym2 and _base_sym2.is_array:
-                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                             else:
-                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                             alias_stmts.append(_make_ref_decl(
-                                _ptype_name, safe_ident(primary_low),
+                                _ptype_name, _cpp_decl_name(primary_low, symtab),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
                                     offset=_offset_str(str(_byte_off), _member_elem_name))))
@@ -1095,7 +1117,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             if not mname:
                 continue
             mlow = mname.lower()
-            safe_mlow = safe_ident(mlow)
+            safe_mlow = _cpp_decl_name(mlow, symtab)
             if mlow in emitted_aliases:
                 # Bridge variable: this member was already aliased by a
                 # previous group.  If the current primary is a bridge
@@ -1142,22 +1164,22 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                               and _base_elem_name == _ptype_name)
                             if _base_is_typed:
                                 _alias_ptr = CppPtrAdd(
-                                    base=CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim))),
+                                    base=CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab))),
                                     offset=str(_byte_off))
                             else:
                                 if _base_sym and _base_sym.is_array:
-                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                    _addr_expr = CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                                 elif _base_is_common_ref:
-                                    _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                    _addr_expr = CppVariableRef(name=f"{_cpp_decl_name(_base_prim, symtab)}._ptr")
                                 else:
-                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                    _addr_expr = CppAddrOf(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                                 _alias_ptr = CppReinterpretCast(
                                     target_type=f"{_ptype_name}*",
                                     inner=CppPtrAdd(
                                         base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
                                         offset=_offset_str(str(_byte_off), _member_elem_name)))
                             alias_stmts.append(CppVarDecl(
-                                name=safe_ident(primary_low), type=CppFundamentalType("auto", 0),
+                                name=_cpp_decl_name(primary_low, symtab), type=CppFundamentalType("auto", 0),
                                 init_expr=CppTemplateInstantiation(
                                     template_name=ARR_VIEW_TEMPLATE,
                                     template_args=[_ptype_name, str(_rank)],
@@ -1171,13 +1193,13 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         else:
                             _base_sym2 = symtab.lookup(_base_prim) if symtab else None
                             if _base_is_common_ref:
-                                _addr_expr = CppVariableRef(name=f"{safe_ident(_base_prim)}._ptr")
+                                _addr_expr = CppVariableRef(name=f"{_cpp_decl_name(_base_prim, symtab)}._ptr")
                             elif _base_sym2 and _base_sym2.is_array:
-                                _addr_expr = CppDataRef(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _addr_expr = CppDataRef(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                             else:
-                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_prim)))
+                                _addr_expr = CppAddrOf(inner=CppVariableRef(name=_cpp_decl_name(_base_prim, symtab)))
                             alias_stmts.append(_make_ref_decl(
-                                _ptype_name, safe_ident(primary_low),
+                                _ptype_name, _cpp_decl_name(primary_low, symtab),
                                 CppPtrAdd(
                                     base=CppReinterpretCast(target_type="char*", inner=_addr_expr),
                                     offset=_offset_str(str(_byte_off), _member_elem_name))))
@@ -1218,11 +1240,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 prim_type = declared.get(primary_low)
                 prim_is_common_ref = isinstance(prim_type, CppTemplateType) and prim_type.kind == KIND_COMMON_REF
                 if prim_is_arr:
-                    addr_prim = f"{primary_name}.data()"
+                    addr_prim = f"{safe_primary_name}.data()"
                 elif prim_is_common_ref:
-                    addr_prim = f"{primary_name}._ptr"
+                    addr_prim = f"{safe_primary_name}._ptr"
                 else:
-                    addr_prim = f"&{primary_name}"
+                    addr_prim = f"&{safe_primary_name}"
                 alias_total = 1
                 for ds in alias_dim_strs:
                     dv = _try_int(ds)
@@ -1782,7 +1804,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         _primary_low = _primary.lower()
         if _primary_low not in aliased_names:
             continue
-        if safe_ident(_primary_low) in _redeclared_names:
+        if _cpp_decl_name(_primary_low, symtab) in _redeclared_names:
             continue
         # Primary's declaration was removed but not re-declared.
         # Find the first member with indices to compute byte offset.
@@ -1804,7 +1826,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             _p2_low = _p2.lower()
             if _p2_low == _primary_low:
                 continue  # Not the same group
-            if safe_ident(_p2_low) not in _redeclared_names and _p2_low not in aliased_names:
+            if _cpp_decl_name(_p2_low, symtab) not in _redeclared_names and _p2_low not in aliased_names:
                 # This primary keeps its declaration — check if its
                 # member is the same as our member
                 for _m2 in _g2[1:]:
@@ -1812,7 +1834,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     if _m2n.lower() == _mlow:
                         _base_name = _p2_low
                         break
-            elif safe_ident(_p2_low) in _redeclared_names:
+            elif _cpp_decl_name(_p2_low, symtab) in _redeclared_names:
                 # This primary was re-declared — check if it backs
                 # the same member
                 for _m2 in _g2[1:]:
@@ -1837,11 +1859,11 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         else:
             _m0_off = f"({_m0} - 1) * static_cast<int>(sizeof({_mtype_name}))"
         alias_stmts.append(_make_ref_decl(
-            _ptype_name, safe_ident(_primary_low),
+            _ptype_name, _cpp_decl_name(_primary_low, symtab),
             CppPtrAdd(
                 base=CppReinterpretCast(
                     target_type="char*",
-                    inner=CppAddrOf(inner=CppVariableRef(name=safe_ident(_base_name)))),
+                    inner=CppAddrOf(inner=CppVariableRef(name=_cpp_decl_name(_base_name, symtab)))),
                 offset=_m0_off)))
 
     # Insert after declarations

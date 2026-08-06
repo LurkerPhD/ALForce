@@ -46,6 +46,29 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _report(results: list, verbose: bool) -> list:
+    """Show results.
+
+    verbose  → one progress line per test, config-tagged (not grouped by
+               config): ``[i/n] STATUS test [config]`` (v1-style counting).
+    always   → summary line; without verbose, also the failure list.
+    Returns the failing results (BAD_STATUSES).
+    """
+    bad = [r for r in results if r.status in BAD_STATUSES]
+    if verbose:
+        total = len(results)
+        ordered = sorted(results, key=lambda r: (r.config, r.test))
+        for i, r in enumerate(ordered, 1):
+            tag = log.color(r.status,
+                            'green' if r.status == runner.PASS else 'red')
+            log.raw(f"[{i:>4}/{total}] {tag:<11} {r.test} [{r.config}]")
+    log.info(f"{count.test_summary(results)}")
+    if not verbose:
+        for r in sorted(bad, key=lambda r: (r.config, r.test)):
+            log.fail(f"{r.status:<11} {r.test} [{r.config}] {r.detail}")
+    return bad
+
+
 def cmd_run(args) -> int:
     tests = args.names or None
     if args.filter:
@@ -62,19 +85,14 @@ def cmd_run(args) -> int:
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode, cc=args.cc)
     runner.save_results(results, RESULTS_DIR)
-    log.info(f"{count.test_summary(results)}")
-    bad = [r for r in results if r.status in BAD_STATUSES]
-    for r in bad:
-        log.fail(f"{r.status:<11} {r.test} "
-              f"[{r.config}] {r.detail}")
-    return 1 if bad else 0
+    return 1 if _report(results, args.verbose) else 0
 
 
 def cmd_update(args) -> int:
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode)
     runner.save_results(results, RESULTS_DIR)
-    log.info(f"{count.test_summary(results)}")
+    _report(results, args.verbose)
 
     # Kind-dispatched aggregation: unit failures go through the
     # unit_failures channel (kind=unit, no configs), everything else
@@ -132,6 +150,8 @@ def main() -> int:
                        help='only run tests of this kind (e2e_single/e2e_multi/'
                             'convert_only/unit)')
     p_run.add_argument('--cc', default='g++')
+    p_run.add_argument('-v', '--verbose', action='store_true',
+                       help='one progress line per test, config-tagged')
     p_run.set_defaults(func=cmd_run)
 
     p_upd = sub.add_parser('update', help='run all + write todo_v2.md')
@@ -140,6 +160,8 @@ def main() -> int:
     p_upd.add_argument('-j', '--jobs', type=int, default=16)
     p_upd.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
                        default='release')
+    p_upd.add_argument('-v', '--verbose', action='store_true',
+                       help='one progress line per test, config-tagged')
     p_upd.set_defaults(func=cmd_update)
 
     p_rep = sub.add_parser('report', help='summarize results/')

@@ -50,7 +50,7 @@ def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
 
 
 def _gap_report_id(key: str) -> str:
-    return f'gap_{Path(key).split("/")[-1]}'
+    return f'gap_{Path(key).name}'
 
 
 def _find_src_file(cfg: dict, stem: str) -> str:

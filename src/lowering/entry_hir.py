@@ -452,37 +452,64 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         lbl = getattr(s, 'label', 0)
         if lbl:
             entry_body_labels.add(lbl)
-    # Collect all label positions before body_index, sorted ascending
-    pre_body_label_positions: List[tuple] = []  # (position, label_value)
-    for i in range(0, body_index):
-        s = hu.body[i]
-        lbl = getattr(s, 'label', 0)
-        if lbl and lbl in all_entry_targets and lbl not in entry_body_labels:
-            pre_body_label_positions.append((i, lbl))
-    pre_body_label_positions.sort()
-    # Save context for entry body - these labels go into the entry function
-    _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
-    pass_inst._current_has_alt_return = has_alt_return
-    for idx, (pos, lbl_val) in enumerate(pre_body_label_positions):
-        # Range end: next label position, or body_index
-        if idx + 1 < len(pre_body_label_positions):
-            range_end = pre_body_label_positions[idx + 1][0]
-        else:
-            range_end = body_index
-        for j in range(pos, range_end):
-            s = hu.body[j]
-            if type(s).__name__ == 'HirEntry':
-                continue
-            if isinstance(s, HirDeclaration):
-                continue
-            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-            if lowered:
-                if isinstance(lowered, list):
-                    label_stmts.extend(lowered)
-                else:
-                    label_stmts.append(lowered)
-    # Restore context for parent body processing
-    pass_inst._current_has_alt_return = _saved_label_har
+    # Recursive expansion: copying a pre-body label segment may introduce
+    # NEW goto targets that point to OTHER pre-body labels (e.g. gap_fndpnt:
+    # ENTRY goto 40, the label-40 segment itself does goto 10, so label 10
+    # must also be copied).  Iterate until no new pre-body target appears.
+    label_stmts = []
+    copied_labels: Set[int] = set()
+    pending_targets: Set[int] = set(all_entry_targets)
+    while True:
+        # Collect label positions before body_index for the pending targets
+        # that are not yet copied and not defined in the entry body.
+        pre_body_label_positions: List[tuple] = []
+        for i in range(0, body_index):
+            s = hu.body[i]
+            lbl = getattr(s, 'label', 0)
+            if (lbl and lbl in pending_targets
+                    and lbl not in entry_body_labels
+                    and lbl not in copied_labels):
+                pre_body_label_positions.append((i, lbl))
+        if not pre_body_label_positions:
+            break
+        pre_body_label_positions.sort()
+        # Save context for entry body - these labels go into the entry function
+        _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
+        pass_inst._current_has_alt_return = has_alt_return
+        new_targets: Set[int] = set()
+        # All label positions before body_index (copied or not) bound each
+        # segment's range end — a segment must stop at the NEXT label even if
+        # that label was already copied, otherwise later labels get duplicated.
+        all_pre_positions = sorted(
+            i for i in range(0, body_index)
+            if getattr(hu.body[i], 'label', 0))
+        for idx, (pos, lbl_val) in enumerate(pre_body_label_positions):
+            copied_labels.add(lbl_val)
+            # Range end: next label position (any label), or body_index
+            _next_positions = [p for p in all_pre_positions if p > pos]
+            range_end = _next_positions[0] if _next_positions else body_index
+            for j in range(pos, range_end):
+                s = hu.body[j]
+                if type(s).__name__ == 'HirEntry':
+                    continue
+                if isinstance(s, HirDeclaration):
+                    continue
+                lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+                if lowered:
+                    if isinstance(lowered, list):
+                        label_stmts.extend(lowered)
+                    else:
+                        label_stmts.append(lowered)
+                # Any goto in the copied segment may target yet-uncopied labels
+                _seg_targets: Set[int] = set()
+                _scan_goto_targets([s], _seg_targets)
+                new_targets |= _seg_targets
+        # Restore context for parent body processing
+        pass_inst._current_has_alt_return = _saved_label_har
+        # Loop with the newly discovered targets
+        if not new_targets:
+            break
+        pending_targets |= new_targets
 
     # Order declarations: scalars before arrays (arrays may use scalar dim vars).
     # Apply to the WHOLE leading block (implicit locals + inherited parent decls):

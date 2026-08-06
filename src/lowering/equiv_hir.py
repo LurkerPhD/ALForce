@@ -840,15 +840,22 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 _rdims = [_dim_to_str(d) for d in _root_sym.dimensions]
                 _rrank = len(_rdims)
                 if _rdims and _buf_cpp_name:
+                    # Root primary view must use the primary's OWN element
+                    # type (declared type), not the buffer's — the buffer is
+                    # shared storage whose element type may differ (e.g. an
+                    # f2c_integer buffer backing an f2c_real primary).  The
+                    # reinterpret_cast bridges the byte-level aliasing.
+                    _root_elem_name = _cpp_type_name(declared.get(_root)) \
+                        or _buf_cpp_name
                     _redirect_decls.append(CppVarDecl(
                         name=_cpp_decl_name(_root, symtab),
                         type=CppFundamentalType("auto", 0),
                         init_expr=CppTemplateInstantiation(
                             template_name=ARR_VIEW_TEMPLATE,
-                            template_args=[_buf_cpp_name, str(_rrank)],
+                            template_args=[_root_elem_name, str(_rrank)],
                             ctor_args=[
                                 CppReinterpretCast(
-                                    target_type=f"{_buf_cpp_name}*",
+                                    target_type=f"{_root_elem_name}*",
                                     inner=CppReinterpretCast(
                                         target_type="char*",
                                         inner=CppVariableRef(name=_buf_data_expr))),
@@ -1006,6 +1013,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
             first = primary_low[0] if primary_low else 'x'
             _prim_cpp_type = CppFundamentalType("f2c_integer", int_width)
             _msym = symtab.lookup(primary_low) if symtab else None
+            if _msym and _msym.cpp_type:
+                _prim_cpp_type = _msym.cpp_type
             if _msym and _msym.is_array and _msym.dimensions:
                 extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in _msym.dimensions]
                 _prim_type = CppArrayType(element_type=_prim_cpp_type, extents=extents)
@@ -1293,7 +1302,9 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                         if _shared_buf:
                             _sb_name, _sb_cpp_name, _sb_extent, _sb_low = _shared_buf
                             buf_name = _sb_name
-                            _use_typed = _is_typed_equiv_type(_sb_cpp_name) if _sb_cpp_name else False
+                            _use_typed = (_is_typed_equiv_type(_sb_cpp_name)
+                                          and _sb_cpp_name == cpp_name) \
+                                if _sb_cpp_name else False
                             # Position the member relative to the primary's byte
                             # offset inside the shared component buffer.
                             # (Typed buffers keep the legacy element-unit math.)

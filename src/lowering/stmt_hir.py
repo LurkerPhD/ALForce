@@ -683,6 +683,12 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
         return _wrap_construct_name_while(result, stmt.construct_name)
 
     var = stmt.var_name.lower()
+    # Use the resolved cpp_name (safe_ident + intrinsic-collision rename) so
+    # the declaration matches the references (expr_hir reads cpp_name).  A
+    # DO variable like IF (C++ keyword) must be declared as 'if_', not 'if'.
+    var_sym = ctx.global_symbols.lookup(var) if ctx.global_symbols else None
+    if var_sym and var_sym.cpp_name:
+        var = var_sym.cpp_name
     start_s = expr_to_str(stmt.start, ctx) if stmt.start else "1"
     end_s = expr_to_str(stmt.end, ctx) if stmt.end else "1"
     step_s = expr_to_str(stmt.step, ctx) if stmt.step else None

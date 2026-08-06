@@ -24,7 +24,8 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     """
     from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                                 HirSubstringRef, HirAssignment, HirCall,
-                                HirCallArg, HirFunctionCall, HirIoStmt)
+                                HirCallArg, HirFunctionCall, HirIoStmt,
+                                HirDoLoop)
 
     names: Set[str] = set()
 
@@ -57,6 +58,18 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
                     names.add(item.lower())
                 elif hasattr(item, 'name') and item.name:
                     names.add(item.name.lower())
+
+        # HirDoLoop — the loop variable is a variable reference (e.g.
+        # DO 100 IF = 1, N → 'if' must be collected so it gets the same
+        # cpp_name (safe_ident) as the references inside the body); the
+        # start/end/step expressions may reference PARAMETERs (e.g.
+        # DO 100 I = 1, MAXFCB → 'maxfcb' must be collected so a consumer
+        # unit emits its extern declaration)
+        if isinstance(stmt, HirDoLoop):
+            if stmt.var_name:
+                names.add(stmt.var_name.lower())
+            for _e in (stmt.start, stmt.end, stmt.step):
+                _visit_expr(_e)
 
         # Recursion into sub-blocks
         for attr in ('body', 'then_body', 'else_body', 'elseif_bodies',

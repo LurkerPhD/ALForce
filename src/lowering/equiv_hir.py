@@ -101,6 +101,23 @@ def _is_typed_equiv_type(cpp_name: str) -> bool:
     return cpp_name and "::" not in cpp_name and cpp_name != "auto"
 
 
+def _equiv_primary_elem_name(prim_sym2, fallback: str) -> str:
+    """C++ element type name of the EQUIVALENCE primary variable.
+
+    A subscripted primary is always an array, so its element type drives
+    stride/byte math.  Falls back to *fallback* when the primary symbol
+    has no usable array element type (defensive only — subscripts are
+    constants per the standard).
+    """
+    if prim_sym2 and prim_sym2.cpp_type:
+        pt = prim_sym2.cpp_type
+        if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'length'):
+            return fstring_type_name(pt.element_type.length)
+        if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
+            return pt.element_type.name
+    return fallback
+
+
 def _expr_val(node) -> str:
     """Extract a simple value from an equiv group index expression.
 
@@ -1264,9 +1281,20 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 _p0i = _try_int(p0)
                 _m0i = _try_int(m0)
                 if _p0i is not None and _m0i is not None:
-                    _alias_off = _offset_str(str(_p0i - _m0i), cpp_name)
+                    # EQUIVALENCE (P(p0), M(m0)) shares the same starting
+                    # byte, so M's storage base sits at P's base plus the
+                    # difference of each member's OWN in-variable byte
+                    # offset.  A single sizeof() is wrong when the pair
+                    # mixes element sizes (e.g. COMPLEX*16 vs REAL*4).
+                    _alias_off = str(_byte_in_var(group[0], prim_type, symtab, int_width)
+                                     - _byte_in_var(member, mtype, symtab, int_width))
                 else:
-                    _alias_off = f"({p0} - {m0}) * static_cast<int>(sizeof({cpp_name}))"
+                    # Non-constant subscript (defensive; EQUIVALENCE
+                    # subscripts are constants per the standard): keep a
+                    # runtime expression with each member's own element size.
+                    _prim_elem_name = _equiv_primary_elem_name(prim_sym2, cpp_name)
+                    _alias_off = (f"(({p0} - 1) * static_cast<int>(sizeof({_prim_elem_name}))"
+                                  f" - ({m0} - 1) * static_cast<int>(sizeof({cpp_name})))")
                 _use_typed = False
                 if prim_is_arr and not prim_is_common_ref and not prim_is_common and alias_total > 0:
                     prim_extent = 1
@@ -1436,13 +1464,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 # Use the primary's element type for stride calculation.
                 # When the primary is an array with an index (e.g. s3(2)),
                 # the offset is (index-1) * sizeof(element), NOT sizeof(member).
-                stride_name = cpp_name
-                if prim_sym2 and prim_sym2.cpp_type:
-                    pt = prim_sym2.cpp_type
-                    if isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'length'):
-                        stride_name = fstring_type_name(pt.element_type.length)
-                    elif isinstance(pt, CppArrayType) and hasattr(pt.element_type, 'name') and pt.element_type.name:
-                        stride_name = pt.element_type.name
+                stride_name = _equiv_primary_elem_name(prim_sym2, cpp_name)
                 _p0i = _try_int(p0)
                 if _p0i is not None:
                     _p0_off = _offset_str(str(_p0i - 1), stride_name)

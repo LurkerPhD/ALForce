@@ -159,15 +159,19 @@ class TestSemanticQueries:
         assert st.is_function("mysub") is True
         assert st.is_function("not_a_function") is False
 
-    def test_flat_fallback_skips_common(self):
-        # With no current unit, get()'s flat merged fallback still resolves
-        # non-COMMON names (cross-unit structural reads) but must never return
-        # a COMMON member the caller never declared.
+    def test_no_cross_unit_get_fallback(self):
+        # get() must NOT resolve names from other units' local scopes — the
+        # scope-pollution vector (AUDIT 发现 3).  With no current unit it
+        # resolves only the global scope; cross-unit structural reads must go
+        # through the explicit lookup_flat()/lookup_global().
         st = ScopedSymbolTable()
         st.enter_scope("sub")
         st.declare_current("x", _sym("x"))
         st.declare_current("cm", _sym("cm", is_common=True))
+        st.enter_scope("other")
+        st.declare_current("x", _sym("x2"))
         st.set_current_unit(None)
-        assert st.get("x") is not None   # non-COMMON flat fallback
-        assert st.get("cm") is None      # COMMON hidden
+        assert st.get("x") is None            # another unit's local is hidden
+        assert st.get("cm") is None           # COMMON member hidden too
+        assert st.lookup_flat("x") is not None  # explicit cross-unit read
         assert st.lookup_flat("cm") is not None

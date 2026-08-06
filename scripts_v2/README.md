@@ -77,7 +77,7 @@ MY_FLOW = ['todo_parse',
 | agent | 自由 agent + skill 提交(双轨) | 固定任务书 + report 契约 + 脚本提交 |
 | test.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |
-| tdd 迭代 | 无上限 | --max-iterations / --max-entry-attempts |
+| tdd 迭代 | 无上限 | 无上限(验证通过即 done,commit 不阻断;--max-iterations 只防条目级死循环) |
 
 ## Git 钩子(scripts_v2 自测门禁)
 

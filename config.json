@@ -109,8 +109,7 @@
         "--permission-mode",
         "auto",
         "--effort",
-        "max",
-        "{continue}"
+        "max"
       ]
     },
     {
@@ -121,8 +120,7 @@
         "{prompt}",
         "--model",
         "ccr/deepseek-v4-flash",
-        "--auto",
-        "{continue}"
+        "--auto"
       ]
     },
     {
@@ -133,8 +131,7 @@
         "{prompt}",
         "--model",
         "auto",
-        "--allow-all-tools",
-        "{continue}"
+        "--allow-all-tools"
       ]
     },
     {
@@ -145,8 +142,7 @@
         "{prompt}",
         "--model",
         "xxx",
-        "--dangerously-skip-permissions",
-        "{continue}"
+        "--dangerously-skip-permissions"
       ]
     },
     {
@@ -158,8 +154,7 @@
         "--model",
         "xxx",
         "--sandbox",
-        "workspace-write",
-        "{continue}"
+        "workspace-write"
       ]
     }
   ]

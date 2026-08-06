@@ -22,7 +22,6 @@ def fake_args():
     class Args:
         agent = None
         max_iterations = 100
-        max_entry_attempts = 3
         jobs = 4
         strategy = 'overwrite'
         keep_going = False

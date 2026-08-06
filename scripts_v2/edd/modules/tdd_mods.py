@@ -18,14 +18,6 @@ from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
-def has_open_entry(ctx) -> bool:
-    return todo_v2.next_open(todo_v2.parse(ctx.todo_path)) is not None
-
-
-def entry_not_done(ctx) -> bool:
-    return ctx.entry is not None and ctx.entry.status == 'open'
-
-
 def entry_kind(ctx) -> str:
     return 'unit' if ctx.entry.kind in ('unit', 'unit_test') else 'default'
 
@@ -33,8 +25,10 @@ def entry_kind(ctx) -> str:
 # ── modules ───────────────────────────────────────────────────
 @register
 def todo_parse(ctx) -> str:
+    """Validate the todo file format; each later module re-reads it fresh
+    (no state snapshot)."""
     try:
-        ctx.entries = todo_v2.parse(ctx.todo_path)
+        todo_v2.parse(ctx.todo_path)
         return NEXT
     except todo_v2.TodoFormatError as e:
         log.error(f"todo_v2.md format: {e}")
@@ -43,8 +37,8 @@ def todo_parse(ctx) -> str:
 
 @register
 def todo_next_entry(ctx) -> str:
-    ctx.entries = todo_v2.parse(ctx.todo_path)  # fresh (statuses change)
-    entry = todo_v2.next_open(ctx.entries)
+    entries = todo_v2.parse(ctx.todo_path)  # fresh — no state snapshot
+    entry = todo_v2.next_open(entries)
     if entry is None:
         log.ok(f"todo_v2.md 已无 open 条目{C['reset']}")
         return EXIT
@@ -53,7 +47,7 @@ def todo_next_entry(ctx) -> str:
               f"需人工确认后标记 done{C['reset']}")
         return EXIT
     ctx.entry = entry
-    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id} (attempt {entry.retries + 1})\n{'=' * 60}")
+    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id}\n{'=' * 60}")
     return NEXT
 
 
@@ -69,7 +63,7 @@ def todo_focus_entry(ctx) -> str:
         log.info(f"条目 {entry.id} 状态 = {entry.status},无需处理", indent=0)
         return EXIT
     ctx.entry = entry
-    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id} (attempt {entry.retries + 1})\n{'=' * 60}")
+    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id}\n{'=' * 60}")
     return NEXT
 
 
@@ -82,7 +76,7 @@ def agent_tdd_task(ctx) -> str:
                        continue_session=False)
     if rc != 0:
         log.fail(f"agent exited rc={rc}")
-        return RETRY
+        return ABORT   # flow failure — the caller (edd) decides to retry
     return NEXT
 
 
@@ -93,11 +87,11 @@ def check_report_contract(ctx) -> str:
     if errs:
         for e in errs:
             log.fail(f"{e}")
-        return RETRY
+        return ABORT   # contract failure — no report means no fix to trust
     if rep['conclusion'] != 'fixed':
         log.warn(f"conclusion={rep['conclusion']} "
               f"— not fixed")
-        return RETRY
+        return ABORT
     ctx.report = rep
     return NEXT
 
@@ -117,7 +111,7 @@ def check_git_guard(ctx) -> str:
             git_checkout(ctx.root, ['tests/'])
             from ..gap import cleanup_invalid_tests
             cleanup_invalid_tests(set(tests_dirty))
-        return RETRY
+        return ABORT
     return NEXT
 
 
@@ -140,88 +134,53 @@ def verify_regression(ctx) -> str:
 
 @register
 def verify_full_regression(ctx) -> str:
-    ok = verify.run_full_regression(jobs=getattr(ctx.args, 'jobs', 16))
-    if not ok:
-        log.warn(f"full regression has failures — "
-              f"entry not committed; unrelated failures are reported honestly "
-              f"in the next attempt's report")
-    return NEXT if ok else RETRY
+    """Run the full suite; todo_v2.yml reconciliation decides the verdict.
+
+    ``run_full_regression`` runs every test and syncs todo_v2.yml (PASS on
+    all configs → done, any failing config → stays open).  No judgement is
+    made here — the entry's post-sync status in the table is the truth;
+    the next run simply re-reads it."""
+    verify.run_full_regression(jobs=getattr(ctx.args, 'jobs', 16),
+                               todo_path=ctx.todo_path)
+    return NEXT
 
 
 @register
 def commit_src(ctx) -> str:
+    """Commit the src/ fix.  Independent of the entry's todo status: a
+    failed or skipped commit must never roll the entry back to open (the
+    external harness may own the commit), so this only warns and
+    continues."""
     me = git_config_user_name(ctx.root)
     agent_name = agent_mod.agent_name(ctx.args.agent)
     if not _commit_src(ctx.root, ctx.entry, f"{me}/{agent_name}",
                        files_changed=ctx.report.get('files_changed')
                        if ctx.report else None):
-        log.warn(f"no src/ changes to commit")
-        return RETRY
-    return NEXT
-
-
-@register
-def todo_mark_done(ctx) -> str:
-    todo_v2.mark_done(ctx.todo_path, ctx.entry.id)
-    ctx.entry.status = 'done'  # keep the in-memory entry in sync
-    log.ok(f"{ctx.entry.id} fixed and committed")
-    return NEXT
-
-
-@register
-def todo_bump_retries(ctx) -> str:
-    if ctx.entry.status == 'open':  # only failed attempts count
-        todo_v2.bump_retries(ctx.todo_path, ctx.entry.id)
-        ctx.entry.retries += 1
-        log.warn(f"{ctx.entry.id} attempt failed "
-              f"({ctx.entry.retries}/{ctx.args.max_entry_attempts})")
-    return NEXT
-
-
-@register
-def todo_mark_skip_if_exhausted(ctx) -> str:
-    if ctx.entry.status == 'open' \
-            and ctx.entry.retries >= ctx.args.max_entry_attempts:
-        todo_v2.mark_skip(ctx.todo_path, ctx.entry.id)
-        ctx.entry.status = 'skip'
-        log.fail(f"{ctx.entry.id} 连续失败 "
-              f"{ctx.args.max_entry_attempts} 次,标记 skip(人工介入){C['reset']}")
+        log.warn(f"commit skipped/failed — src/ left uncommitted")
     return NEXT
 
 
 # ── flow factory ──────────────────────────────────────────────
 def tdd_flow(args) -> list:
-    """TDD flow: fix every open todo_v2 entry (bounded per-entry attempts).
+    """TDD flow: fix ONE open todo_v2 entry per run.
 
-    Entry loop: for each open entry, attempt the fixed sequence until the
-    entry is done or max_entry_attempts is hit (then skipped).  Global
-    max_iterations bounds the whole flow.
+    Linear flow, NO loop and NO state snapshot: read the first open entry
+    from todo_v2.yml, run one agent fix + full regression (which syncs the
+    table — PASS → done, fail → stays open), commit, and exit.  A fixed
+    entry is moved to done by the sync and is never re-dispatched; a
+    failed one stays open and is picked up again on the next run.  The
+    todo_v2.yml status is the only authority — no in-memory judgement.
     """
     return [
         'todo_parse',
-        {'loop': 'entry_loop',
-         'cond': has_open_entry,
-         'max_iter': args.max_iterations,
-         'body': [
-             'todo_next_entry',
-             {'loop': 'attempt_loop',
-              'cond': entry_not_done,
-              'max_iter': args.max_entry_attempts,
-              'body': [
-                  # count the attempt FIRST so retried bodies (RETRY
-                  # restarts from the top) always accumulate attempts
-                  'todo_bump_retries',
-                  'agent_tdd_task',
-                  'check_report_contract',
-                  'check_git_guard',
-                  {'branch': 'verify_kind',
-                   'selector': entry_kind,
-                   'cases': {'unit': ['unit_pytest'],
-                             'default': ['verify_regression']}},
-                  'verify_full_regression',
-                  'commit_src',
-                  'todo_mark_done',
-              ]},
-             'todo_mark_skip_if_exhausted',
-         ]},
+        'todo_next_entry',
+        'agent_tdd_task',
+        'check_report_contract',
+        'check_git_guard',
+        {'branch': 'verify_kind',
+         'selector': entry_kind,
+         'cases': {'unit': ['unit_pytest'],
+                   'default': ['verify_regression']}},
+        'verify_full_regression',
+        'commit_src',
     ]

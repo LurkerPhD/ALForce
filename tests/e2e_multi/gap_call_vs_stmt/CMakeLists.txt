@@ -45,3 +45,18 @@ get_property(_FNAME GLOBAL PROPERTY DEEPF2C_FCHECK_NAME)
 if(_FNAME)
     add_dependencies(${_FNAME} f2c_gap_call_vs_stmt_${FC_COMPILER})
 endif()
+
+# ── 4) CTest ─────────────────────────────────────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
+add_test(NAME "gap_call_vs_stmt"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
+        --name "gap_call_vs_stmt" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
+        ${_int8_flag})
+set_tests_properties("gap_call_vs_stmt" PROPERTIES
+    ENVIRONMENT "CTEST_NAME=gap_call_vs_stmt;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"
+)

@@ -22,11 +22,23 @@ from edd.modules import tdd_mods  # noqa: E402
 @pytest.fixture
 def flow_env(tmp_project, fake_args, monkeypatch):
     """A scratch git repo with one committed file, an open todo entry,
-    and all heavy gates mocked."""
+    and all heavy gates mocked.  The full-regression gate runs the REAL
+    run_full_regression (side effects: save + todo_v2 sync) with run_all
+    stubbed to report the entry PASSing on all 4 configs — so the sync
+    moves it to done and the loop exits, exactly like production."""
     monkeypatch.setattr(agent_mod, 'run', lambda *a, **k: 0)
     monkeypatch.setattr(verify, 'verify_regression', lambda *a, **k: True)
-    monkeypatch.setattr(verify, 'run_full_regression', lambda *a, **k: True)
     monkeypatch.setattr(verify, 'verify_unit_test_fails', lambda *a, **k: False)
+
+    from edd import runner as runner_mod
+    monkeypatch.setattr(runner_mod, 'run_all', lambda *a, **k: [
+        runner_mod.RunResult('gap_demo', fc, i8, runner_mod.PASS)
+        for fc, i8 in (('gfortran', False), ('gfortran', True),
+                       ('ifort', False), ('ifort', True))])
+    monkeypatch.setattr(runner_mod, 'save_results', lambda *a, **k: None)
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: [])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(verify, 'PROJECT_ROOT', tmp_project)
 
     (tmp_project / 'src').mkdir()
     f = tmp_project / 'src' / 'passes' / 'a.py'
@@ -58,6 +70,33 @@ def _write_report(root, entry_id, conclusion='fixed', files=None):
         'root_cause': 'root', 'files_changed': files
         or ['src/passes/a.py'],
         'verification': [{'command': 'pytest x', 'result': 'pass'}]}))
+
+
+def _agent_report_sequence(root, entry_id, steps):
+    """Stateful agent mock driven by an explicit step list.  Each step is:
+
+    - ``1``                 → agent run fails (rc=1)
+    - ``None``              → agent returns 0 but writes NO report
+    - ``(conclusion, files)`` → agent writes a report and returns 0
+
+    The sequence is consumed once per agent call; the last step repeats if
+    the flow retries past the end.  Lets a test exercise the unbounded
+    retry path (git guard, contract, scope checks) to a successful end
+    without looping forever.
+    """
+    calls = {'n': 0}
+
+    def fake(*a, **k):
+        calls['n'] += 1
+        step = steps[min(calls['n'] - 1, len(steps) - 1)]
+        if step == 1:
+            return 1
+        if step is None:
+            return 0
+        conclusion, files = step
+        _write_report(root, entry_id, conclusion=conclusion, files=files)
+        return 0
+    return fake
 
 
 def test_focus_entry_not_found(flow_env):
@@ -95,48 +134,77 @@ def test_full_success_path_commits_and_marks_done(flow_env):
     assert not any(l.strip().startswith('src/') for l in status.splitlines())
 
 
-def test_missing_report_retries_then_skip(flow_env):
+def test_missing_report_retries_until_success(flow_env, monkeypatch):
     ctx, root = flow_env
-    ctx.args.max_entry_attempts = 2
+    # single run: agent writes the report once; contract check passes;
+    # full-regression sync moves the entry to done (no retry needed)
+    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
+        root, 'gap_demo', [('fixed', None)]))
+    f = root / 'src' / 'passes' / 'a.py'
+    f.write_text('fixed')
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
     entries = todo_v2.parse(root / 'todo_v2.md')
-    assert entries[0].status == 'skip'   # retries exhausted
-    assert entries[0].retries == 2
+    # verified in one run — sync marks done
+    assert entries[0].status == 'done'
 
 
-def test_agent_failure_bumps_retries(flow_env, monkeypatch):
+def test_agent_failure_keeps_open(flow_env, monkeypatch):
     ctx, root = flow_env
-    monkeypatch.setattr(agent_mod, 'run', lambda *a, **k: 1)
-    ctx.args.max_entry_attempts = 2
+    # agent fails once — flow ABORTs (process failure, distinct from
+    # "entry not fixed"), the entry stays open for the next run (no
+    # in-run retry, no skip, no attempt counter)
+    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
+        root, 'gap_demo', [1]))
+    f = root / 'src' / 'passes' / 'a.py'
+    f.write_text('fixed')
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig != ABORT
+    assert sig == ABORT   # agent failure is a flow failure, not "fixed"
     entries = todo_v2.parse(root / 'todo_v2.md')
-    assert entries[0].status == 'skip'
+    assert entries[0].status == 'open'   # picked up on the next run
 
 
-def test_bad_report_conclusion_not_committed(flow_env):
+def test_bad_report_conclusion_keeps_open(flow_env, monkeypatch):
     ctx, root = flow_env
-    _write_report(root, 'gap_demo', conclusion='need_help')
+    # bad conclusion once — contract fails, run ends, entry stays open
+    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
+        root, 'gap_demo', [('need_help', None)]))
     f = root / 'src' / 'passes' / 'a.py'
     f.write_text('fixed')
     run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     entries = todo_v2.parse(root / 'todo_v2.md')
-    # contract failure retries; attempts exhausted → skip (never done, never committed)
-    assert entries[0].status == 'skip'
+    assert entries[0].status == 'open'
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
         capture_output=True, text=True).stdout
 
 
-def test_out_of_scope_files_rejected(flow_env):
+def test_out_of_scope_files_keeps_open(flow_env, monkeypatch):
     ctx, root = flow_env
-    _write_report(root, 'gap_demo', files=['tests/evil.f'])
+    # out-of-scope report once — contract fails, run ends, entry stays open
+    monkeypatch.setattr(agent_mod, 'run', _agent_report_sequence(
+        root, 'gap_demo', [('fixed', ['tests/evil.f'])]))
     f = root / 'src' / 'passes' / 'a.py'
     f.write_text('fixed')
     run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     entries = todo_v2.parse(root / 'todo_v2.md')
-    assert entries[0].status == 'skip'   # out-of-scope report never commits
+    assert entries[0].status == 'open'
+
+
+def test_commit_failure_keeps_done(flow_env, monkeypatch):
+    ctx, root = flow_env
+    _write_report(root, 'gap_demo')
+    f = root / 'src' / 'passes' / 'a.py'
+    f.write_text('fixed')
+    # break the underlying git commit helper: commit fails but the entry
+    # must stay done (mark_done already ran before commit_src)
+    from edd import tdd as tdd_mod
+    monkeypatch.setattr(tdd_mod, 'git_commit',
+                        lambda *a, **k: (1, 'boom'))
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT
+    entries = todo_v2.parse(root / 'todo_v2.md')
+    assert entries[0].status == 'done'
 
 
 def test_unit_kind_dispatch(flow_env):
@@ -151,6 +219,127 @@ def test_unit_kind_dispatch(flow_env):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+
+
+def test_full_regression_syncs_todo(tmp_project, monkeypatch):
+    """Full-regression results reconcile todo_v2.yml: an entry that PASSes
+    on all configs moves to done, one with any failing config stays open.
+    This is exactly the "fixed stem lands in done on the next test.py
+    update" mechanism (gap_dschk_2 case): verification output drives the
+    todo table, so a green entry is never re-dispatched."""
+    from edd import verify
+    from edd import runner as runner_mod
+    tp = tmp_project / 'todo_v2.yml'
+    todo_v2.write(tp, todo_v2.generate(
+        {'gap_passed': {'configs': ['i4_gfortran'], 'fail_type': 'BUILD_FAIL',
+                        'kind': 'e2e_single'},
+         'gap_still_fails': {'configs': ['i4_gfortran'],
+                             'fail_type': 'BUILD_FAIL', 'kind': 'e2e_single'}},
+        [], None))
+    results = []
+    for fc, i8 in (('gfortran', False), ('gfortran', True),
+                   ('ifort', False), ('ifort', True)):
+        results.append(runner_mod.RunResult('gap_passed', fc, i8,
+                                            runner_mod.PASS))
+        results.append(runner_mod.RunResult(
+            'gap_still_fails', fc, i8,
+            runner_mod.DIFF if (fc, i8) == ('gfortran', False)
+            else runner_mod.PASS))
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: [])
+    monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
+    verify.sync_todo_v2_from_results(results, todo_path=tp)
+    by_id = {e.id: e for e in todo_v2.parse(tp)}
+    assert by_id['gap_passed'].status == 'done'
+    assert by_id['gap_still_fails'].status == 'open'
+
+
+def test_full_regression_unrelated_open_failure_does_not_retry(
+        tmp_project, monkeypatch):
+    """The full-regression gate must not spin forever when OTHER open
+    entries still fail: only regressions on already-fixed entries block.
+    The verified entry goes done after ONE agent pass; the unrelated open
+    entry stays open for the next TDD iteration."""
+    from edd import verify
+    from edd import runner as runner_mod
+    (tmp_project / 'config.json').write_text(json.dumps(
+        {'prompt': {'tdd': ['x {first_todo}']}}))
+    f = tmp_project / 'src' / 'passes' / 'a.py'
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('original')
+    subprocess.run(['git', '-C', str(tmp_project), 'add', '-A'], check=True)
+    subprocess.run(['git', '-C', str(tmp_project), 'commit', '-qm', 'base'],
+                   check=True)
+    tp = tmp_project / 'todo_v2.yml'
+    todo_v2.write(tp, todo_v2.generate(
+        {'gap_demo': {'configs': ['i4_gfortran'], 'fail_type': 'BUILD_FAIL',
+                      'kind': 'e2e_single'},
+         'gap_other': {'configs': ['i4_gfortran'], 'fail_type': 'BUILD_FAIL',
+                       'kind': 'e2e_single'}},
+        [], None))
+
+    class Args:
+        agent = None
+        max_iterations = 100
+        entry = 'gap_demo'   # edd 实际以 --entry focus 模式调用 tdd_loop
+        jobs = 4
+    ctx = FlowCtx(args=Args(), root=tmp_project, todo_path=tp)
+
+    # 与 tdd_loop.py --entry 的 focus flow 一致:线性处理指定条目一次,
+    # 全量回归 sync 后 done;失败留 open 下次运行再处理
+    focus_flow = ['todo_parse', 'todo_focus_entry',
+                  'agent_tdd_task',
+                  'check_report_contract',
+                  'check_git_guard',
+                  {'branch': 'verify_kind',
+                   'selector': tdd_mods.entry_kind,
+                   'cases': {'unit': ['unit_pytest'],
+                             'default': ['verify_regression']}},
+                  'verify_full_regression',
+                  'commit_src']
+
+    calls = {'n': 0}
+    def fake_agent_run(prompt, label, root, agent=None, continue_session=False):
+        calls['n'] += 1
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        p = report_mod.report_path(root, 'gap_demo')
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({'schema_version': 1, 'id': 'gap_demo',
+                                 'conclusion': 'fixed', 'root_cause': 'r',
+                                 'files_changed': ['src/passes/a.py'],
+                                 'verification': [{'command': 'x',
+                                                   'result': 'pass'}]}))
+        return 0
+
+    def fake_run_all(tests, jobs=16, fc=None, int8=None):
+        if isinstance(tests, str):
+            tests = [tests]
+        tests = list(tests) if tests is not None else ['gap_demo', 'gap_other']
+        results = []
+        for t in tests:
+            for fc_, i8 in (('gfortran', False), ('gfortran', True),
+                            ('ifort', False), ('ifort', True)):
+                status = runner_mod.PASS
+                if t == 'gap_other' and (fc_, i8) == ('gfortran', False):
+                    status = runner_mod.BUILD_FAIL  # unrelated open entry
+                results.append(runner_mod.RunResult(t, fc_, i8, status))
+        return results
+
+    with monkeypatch.context() as m:
+        m.setattr(agent_mod, 'run', fake_agent_run)
+        m.setattr(verify, 'runner', runner_mod)
+        m.setattr(runner_mod, 'run_all', fake_run_all)
+        m.setattr(runner_mod, 'save_results', lambda *a, **k: None)
+        m.setattr(runner_mod, 'discover_tests', lambda: [])
+        m.setattr(runner_mod, 'load_blacklist', lambda: {})
+        m.setattr(verify, 'PROJECT_ROOT', tmp_project)
+        sig = run_flow(ctx, focus_flow)
+
+    by_id = {e.id: e for e in todo_v2.parse(tp)}
+    assert sig != ABORT
+    assert calls['n'] == 1, \
+        f"agent 应只跑 1 次（其他 open 条目失败不得触发重试）, 实际 {calls['n']}"
+    assert by_id['gap_demo'].status == 'done'
+    assert by_id['gap_other'].status == 'open'  # 留给下一轮 TDD
 
 
 def test_todo_parse_format_error_aborts(flow_env):

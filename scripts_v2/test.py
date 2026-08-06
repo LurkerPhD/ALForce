@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'uti
 from edd import count, runner, todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd import log
-from edd.log import C, ts  # noqa: E402
+from edd.log import C  # noqa: E402
 
 RESULTS_DIR = runner.RESULTS_DIR  # tests/cache/results
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
@@ -89,12 +89,13 @@ def cmd_run(args) -> int:
 
 
 def cmd_update(args) -> int:
+    from edd import verify
     todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md', TODO_PATH)
     # Validate the existing table FIRST — a corrupted file must stop the
     # update before the full run (and never be rebuilt from an empty
     # table, which would lose human-managed entries).
     try:
-        entries = todo_v2.parse(TODO_PATH)
+        todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
         log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
         return 1
@@ -106,14 +107,11 @@ def cmd_update(args) -> int:
     # Reconcile the full status table: move every test entry between
     # open/done/skip per the latest results; append newly discovered
     # tests; drop entries for removed tests; keep human-managed entries
-    # (requirement, ...) untouched.
-    known = {t: runner.classify_test(t) for t in runner.discover_tests()}
-    bl_all = set().union(*runner.load_blacklist().values())
-    entries = todo_v2.sync_with_results(entries, results, known, bl_all)
-    todo_v2.write(TODO_PATH, entries)
-    n_open = sum(1 for e in entries if e.status == 'open')
-    log.info(f"{C['green']}todo_v2.yml updated{C['reset']} — {n_open} open entries")
-    return 1 if n_open else 0
+    # (requirement, ...) untouched.  Same helper the TDD full-regression
+    # gate uses — one source of truth for result→todo sync.
+    verify.sync_todo_v2_from_results(results)
+    return 1 if sum(1 for e in todo_v2.parse(TODO_PATH)
+                    if e.status == 'open') else 0
 
 
 def cmd_report(args) -> int:

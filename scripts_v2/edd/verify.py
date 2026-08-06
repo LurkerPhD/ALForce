@@ -13,7 +13,6 @@ from pathlib import Path
 from . import count, runner
 from .config import PROJECT_ROOT
 from . import log
-from .log import C
 
 
 def verify_test_fails(test_name: str, fc: str | None = None,
@@ -92,22 +91,44 @@ def verify_regression(entry, jobs: int = 16) -> bool:
     return ok
 
 
-def run_full_regression(jobs: int = 16) -> bool:
-    """Full-suite gate: run ALL tests on all 4 configs; True when all PASS.
+def run_full_regression(jobs: int = 16, todo_path: Path | None = None) -> None:
+    """Run the FULL suite on all 4 configs and reconcile todo_v2.yml.
 
-    Runs after every accepted fix (per user decision) so a fix can never be
-    committed while the suite is red.
+    This is deliberately a side-effect-only step: it runs every test,
+    saves results, then lets ``sync_todo_v2_from_results`` move entries
+    between open/done per the actual outcome — PASS on all configs →
+    done, any failing config → stays open.  No pass/fail judgement is made
+    here; the caller reads the entry's post-sync status from todo_v2.yml
+    to decide whether the fix is accepted.  A fix that failed simply stays
+    open and is picked up again on the next loop.
     """
     log.info(f"full suite (all tests × 4 configs) ...")
     results = runner.run_all(None, jobs=jobs)
+    runner.save_results(results, runner.RESULTS_DIR)
+    sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")
-    bad = [r for r in results if r.status in (runner.BUILD_FAIL, runner.DIFF,
-                                              runner.TIMEOUT, runner.NOT_FOUND)]
-    for r in bad[:20]:
-        log.raw(f"      {C['red']}{r.status:<11}{C['reset']} {r.test} [{r.config}]")
-    if not bad:
-        log.ok(f"full regression PASSES")
-        return True
-    log.fail(f"{len(bad)} failing result(s) "
-          f"(may include unrelated entries)")
-    return False
+
+
+def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
+    """Reconcile todo_v2.yml with the latest full-suite results.
+
+    Entries that PASS on every config move to done; entries with any
+    failing config stay open; blacklisted tests are marked skip.  Called
+    after every full regression so an entry that just turned green is
+    reflected in todo_v2 immediately — the next loop never re-dispatches
+    a fixed stem.  Shared by ``scripts_v2/test.py update`` and the TDD
+    full-regression gate (single source of truth for result→todo sync).
+    """
+    from . import todo_v2
+    todo_path = todo_path or (PROJECT_ROOT / 'todo_v2.yml')
+    try:
+        entries = todo_v2.parse(todo_path)
+    except todo_v2.TodoFormatError:
+        log.warn(f"todo_v2.yml unparseable — skipping sync")
+        return
+    known = {t: runner.classify_test(t) for t in runner.discover_tests()}
+    bl_all = set().union(*runner.load_blacklist().values())
+    entries = todo_v2.sync_with_results(entries, results, known, bl_all)
+    todo_v2.write(todo_path, entries)
+    n_open = sum(1 for e in entries if e.status == 'open')
+    log.info(f"todo_v2.yml synced — {n_open} open entries")

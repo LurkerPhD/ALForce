@@ -3,11 +3,14 @@
 
 Runs the TDD_FLOW: every open todo_v2.yml entry goes through the fixed
 agent sequence (task book → report contract → git guard → regression →
-full-suite gate → commit → done), bounded per-entry attempts.
+full-suite gate → done → commit), with unbounded per-entry attempts — an
+entry stays open until verification passes, never skipped for exhausting
+attempts.  Committing is independent of marking done: a failed/skipped
+commit leaves the entry done (the external harness may own the commit).
 
 Usage:
   python3 scripts_v2/tdd_loop.py [--agent PROFILE] [--max-iterations N]
-                                 [--max-entry-attempts N] [-j N]
+                                 [-j N]
                                  [--entry ID] [--commit ID] [--reopen ID]
 """
 
@@ -22,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'uti
 
 from edd import log, todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
-from edd.mod import FlowCtx, EXIT, ABORT, run_flow  # noqa: E402
+from edd.mod import FlowCtx, ABORT, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)
 from edd.tdd import commit_entry  # noqa: E402
 
@@ -32,9 +35,8 @@ def main() -> int:
     ap.add_argument('--agent', default=None,
                     help='agent profile 名称(默认: config.json 第一个 profile)')
     ap.add_argument('--max-iterations', type=int, default=100,
-                    help='全局循环上限(防死循环, 默认 100)')
-    ap.add_argument('--max-entry-attempts', type=int, default=5,
-                    help='单条目连续失败上限, 超过标记 skip(默认 5)')
+                    help='全局循环上限(防死循环, 默认 100; 只限制处理的条目数,'
+                         '不限制单条目尝试次数)')
     ap.add_argument('--entry', default=None,
                     help='只处理指定条目 id(供 edd fix 流程聚焦调用)')
     ap.add_argument('--commit', metavar='ENTRY_ID', default=None,
@@ -61,25 +63,19 @@ def main() -> int:
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,
                   todo_path=PROJECT_ROOT / 'todo_v2.yml')
     if getattr(args, 'entry', None):
-        # Focus mode: only the named entry, bounded attempt series.
+        # Focus mode: fix exactly the named entry once, no loop and no
+        # state snapshot — the full-regression sync moves it to done, or
+        # it stays open for the next run.
         flow = ['todo_parse', 'todo_focus_entry',
-                {'loop': 'attempt_loop',
-                 'cond': tdd_mods.entry_not_done,
-                 'max_iter': args.max_entry_attempts,
-                 'body': [
-                     'agent_tdd_task',
-                     'check_report_contract',
-                     'check_git_guard',
-                     {'branch': 'verify_kind',
-                      'selector': tdd_mods.entry_kind,
-                      'cases': {'unit': ['unit_pytest'],
-                                'default': ['verify_regression']}},
-                     'verify_full_regression',
-                     'commit_src',
-                     'todo_mark_done',
-                     'todo_bump_retries',
-                 ]},
-                'todo_mark_skip_if_exhausted']
+                'agent_tdd_task',
+                'check_report_contract',
+                'check_git_guard',
+                {'branch': 'verify_kind',
+                 'selector': tdd_mods.entry_kind,
+                 'cases': {'unit': ['unit_pytest'],
+                           'default': ['verify_regression']}},
+                'verify_full_regression',
+                'commit_src']
     else:
         flow = tdd_mods.tdd_flow(args)
     sig = run_flow(ctx, flow)

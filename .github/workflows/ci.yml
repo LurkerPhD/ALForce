@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run check_pass_metadata
-        run: python scripts/check_pass_metadata.py
+        run: python scripts_v2/util/check_pass_metadata.py
 
   determinism-check:
     name: Output determinism (PYTHONHASHSEED)
@@ -41,4 +41,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run check_determinism on sample
-        run: python scripts/check_determinism.py --single tests/2int.f
+        run: python scripts_v2/util/check_determinism.py --single tests/e2e_single/2int.f

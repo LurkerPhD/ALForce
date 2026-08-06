@@ -20,11 +20,17 @@ from .config import PROJECT_ROOT
 def run_benchmark_suite(exe_path: Path, cfg: dict,
                         origin_dir: Path | None = None,
                         keep_going: bool = False,
-                        timeout: int = 120) -> tuple[str, bool]:
+                        timeout: int = 1800) -> tuple[str, bool]:
     """Run the configured benchmark suite. Returns ``(output, ok)``.
 
     *origin_dir*, when given, is passed as ``--baseline`` so comparisons
     use the generated origin instead of the project's bundled goldens.
+
+    ``timeout`` bounds the whole benchmark.py *process* (a hang guard).
+    It must be generous: benchmark.py runs the suite serially (per-test
+    timeouts like ``--timeout 10 --max-test-time 30 --retry 3`` are its
+    own loop), so a tight process timeout (120s) kills a legitimate
+    full-suite run mid-way (audit finding 7.2.1).
     """
     bscript = cfg_mod.benchmark_script_path(cfg or {})
     cmd = [sys.executable, '-u', str(bscript), '-x', str(exe_path),

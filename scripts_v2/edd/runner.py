@@ -516,7 +516,13 @@ def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
         if is_convert_only(t):
             continue
         cache_path = txt_path(t, fc_short, int8)
-        if cache_path.exists():
+        src = find_source(t)
+        # Re-run when the cache is missing OR stale (older than the test
+        # source).  A leftover .txt from a previous version of the test
+        # would otherwise be used as the Fortran reference forever,
+        # silently comparing against the wrong output (audit 7.2.2).
+        if cache_path.exists() and src is not None \
+                and cache_path.stat().st_mtime >= src.stat().st_mtime:
             continue
         exe = build_dir / 'gen' / t / f'f2c_{t}_{fc_short}'
         if not exe.is_file():

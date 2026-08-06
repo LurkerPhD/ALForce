@@ -4,7 +4,7 @@ Mandatory evidence gate: before making any claim about test behavior,
 run this script to produce actual ground truth.
 
 Usage:
-  python3 scripts/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]
+  python3 scripts_v2/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]
 
 Exit codes:
   0 — PASS (test passes on matched configurations)
@@ -17,27 +17,27 @@ Output:
   Remaining lines: actual test output verbatim
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+TEST_PY = PROJECT_ROOT / "scripts_v2" / "test.py"
+
+# Strip ANSI colour codes from scripts_v2/test.py verbose output.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def main():
-    args = [sys.executable, str(PROJECT_ROOT / 'run.py')]
     filter_arg = None
     i_arg = None
     fc_arg = None
-    j_arg = ['-j', '4']
 
     i = 1
     while i < len(sys.argv):
         a = sys.argv[i]
-        if a == '--filter' and i + 1 < len(sys.argv):
-            filter_arg = sys.argv[i + 1]
-            i += 2
-        elif a == '-i' and i + 1 < len(sys.argv):
+        if a == '-i' and i + 1 < len(sys.argv):
             i_arg = sys.argv[i + 1]
             i += 2
         elif a == '--fc' and i + 1 < len(sys.argv):
@@ -50,72 +50,49 @@ def main():
             i += 1
 
     if not filter_arg:
-        print("Usage: python3 scripts/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]")
+        print("Usage: python3 scripts_v2/util/verify_behavior.py <test_name> [-i 4|8] [--fc gfortran|ifort]")
         sys.exit(3)
 
+    args = [sys.executable, str(TEST_PY), 'run', filter_arg, '-j', '4', '-v']
     if i_arg:
-        args.extend(['-i', i_arg])
+        args += ['-i', i_arg]
     if fc_arg:
-        args.extend(['--fc', fc_arg])
-    args.extend(['--filter', filter_arg])
-    args.extend(j_arg)
+        args += ['--fc', fc_arg]
 
-    r = subprocess.run(args, capture_output=True, text=True, timeout=300)
-    out = (r.stdout or '') + (r.stderr or '')
+    r = subprocess.run(args, capture_output=True, text=True, timeout=900)
+    out = _ANSI_RE.sub('', (r.stdout or '') + (r.stderr or ''))
 
-    # Check if test exists
-    if 'test(s) not found' in out.lower():
+    # Parse per-config status lines: "[  i/n] STATUS test [config]"
+    statuses = {'PASS': 0, 'DIFF': 0, 'FAIL': 0, 'BUILD_FAIL': 0,
+                'TIMEOUT': 0, 'NOT_FOUND': 0}
+    for line in out.splitlines():
+        m = re.search(r'\]\s+(\w+)\s+\S+\s+\[', line)
+        if m:
+            st = m.group(1)
+            if st in statuses:
+                statuses[st] += 1
+
+    total = sum(statuses.values())
+    if total == 0:
+        # Nothing matched the verbose pattern — the run produced no results.
         print("NOT_FOUND")
         print(out)
         sys.exit(3)
-
-    # Parse results
-    lines = out.splitlines()
-    pass_count = 0
-    diff_count = 0
-    fail_count = 0
-
-    for line in lines:
-        if 'PASS' in line and 'gap_' not in line.lower().split('PASS')[0] if 'PASS' in line else False:
-            # Count PASS lines that contain a test name
-            pass
-        if 'PASS ' in line and ('gap_' in line or line.strip().startswith('PASS')):
-            pass_count += 1
-        if 'DIFF ' in line and ('gap_' in line or line.strip().startswith('DIFF')):
-            diff_count += 1
-        if 'FAIL ' in line and 'PASS' not in line and ('gap_' in line or line.strip().startswith('FAIL')):
-            fail_count += 1
-
-    # Simpler: read the results table
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith('Test') and 'PASS' in stripped and 'DIFF' in stripped and 'FAIL' in stripped:
-            continue
-        parts = stripped.split()
-        if len(parts) >= 5 and parts[0] == 'Test':
-            try:
-                pass_count = int(parts[1])
-                diff_count = int(parts[2])
-                fail_count = int(parts[3])
-            except (ValueError, IndexError):
-                pass
-
-    has_failure = (fail_count > 0)
-    has_diff = (diff_count > 0)
-    all_pass = (pass_count > 0 and diff_count == 0 and fail_count == 0)
-
-    if all_pass:
-        print("PASS")
-    elif has_diff:
+    if statuses['NOT_FOUND'] > 0 and statuses['NOT_FOUND'] == total:
+        print("NOT_FOUND")
+        print(out)
+        sys.exit(3)
+    if statuses['DIFF'] > 0:
         print("DIFF")
-    elif has_failure:
+        print(out)
+        sys.exit(1)
+    if statuses['BUILD_FAIL'] > 0 or statuses['FAIL'] > 0 or statuses['TIMEOUT'] > 0:
         print("FAIL")
-    else:
-        print("UNKNOWN")
-
-    # Print actual output for reference
+        print(out)
+        sys.exit(2)
+    print("PASS")
     print(out)
-    sys.exit(0 if all_pass else (1 if has_diff else 2))
+    sys.exit(0)
 
 
 if __name__ == '__main__':

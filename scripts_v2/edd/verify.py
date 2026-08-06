@@ -52,8 +52,15 @@ def verify_unit_test_fails(test_file: Path) -> bool:
 
 def verify_test_passes_fortran(test_name: str) -> bool:
     """True if the Fortran reference executable exists, or a cached .txt
-    proves Fortran already built and ran successfully."""
-    for build_dir in sorted(PROJECT_ROOT.glob('build_test*')):
+    proves Fortran already built and ran successfully.
+
+    Only the *active* v2 build dirs are consulted: a leftover executable
+    under a stale ``build_test*`` (v1) dir would otherwise pass the check
+    even though it is not a current build product (audit 7.2.3).  The
+    cached-output fallback (a non-empty ``.txt`` proves Fortran once
+    built and ran) is kept — the diff gate itself uses that cache.
+    """
+    for build_dir in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
         if not build_dir.is_dir():
             continue
         for fc in ('ifort', 'gfortran'):

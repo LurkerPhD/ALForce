@@ -25,7 +25,7 @@ field is referenced from a ctx alias that is subsequently mutated.  A field is
 class body at all.
 
 Usage:
-  python3 scripts/util/check_pass_metadata.py [--verbose]
+  python3 scripts_v2/util/check_pass_metadata.py [--verbose]
 
 Exit code 0 = metadata consistent; 1 = discrepancies found; 2 = error.
 """

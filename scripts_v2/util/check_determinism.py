@@ -10,9 +10,9 @@ and EDD DIFF comparisons.  This script runs the pipeline under 3 seeds and
 byte-compares the generated output.
 
 Usage:
-  python3 scripts/util/check_determinism.py --config <project.json> [--out-dir DIR] [--jobs N]
-  python3 scripts/util/check_determinism.py --single path/to/file.f [--out-dir DIR]
-  python3 scripts/util/check_determinism.py --target-dir <dir>   # already-built output: just re-run
+  python3 scripts_v2/util/check_determinism.py --config <project.json> [--out-dir DIR] [--jobs N]
+  python3 scripts_v2/util/check_determinism.py --single path/to/file.f [--out-dir DIR]
+  python3 scripts_v2/util/check_determinism.py --target-dir <dir>   # already-built output: just re-run
 
 Exit code 0 = deterministic; 1 = differences found; 2 = error.
 """
@@ -27,7 +27,7 @@ import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUN_PIPELINE = PROJECT_ROOT / "scripts" / "run_pipeline.py"
+RUN_PIPELINE = PROJECT_ROOT / "scripts_v2" / "run_pipeline.py"
 SEEDS = (0, 1, 2)
 
 

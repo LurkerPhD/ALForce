@@ -140,8 +140,6 @@
         "claude",
         "-p",
         "{prompt}",
-        "--model",
-        "xxx",
         "--dangerously-skip-permissions"
       ]
     },
@@ -151,8 +149,6 @@
         "codex",
         "exec",
         "{prompt}",
-        "--model",
-        "xxx",
         "--sandbox",
         "workspace-write"
       ]

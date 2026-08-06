@@ -34,7 +34,10 @@ import yaml
 
 REQUIRED_FIELDS = ('id', 'status', 'kind')
 VALID_STATUS = ('open', 'done', 'skip')
-VALID_KIND = ('test_case', 'unit_test', 'requirement')
+# Four test kinds (kind-dispatched verification in tdd/verify) plus
+# human-managed requirements; legacy test_case/unit_test still parse.
+VALID_KIND = ('e2e_single', 'e2e_multi', 'convert_only', 'unit',
+              'requirement', 'test_case', 'unit_test')
 
 _HEADER_RE = re.compile(r'^###\s+(.+?)\s*$')
 _FENCE = '```yaml'
@@ -244,7 +247,7 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
         result.append(Entry(
             id=test,
             status=old.status if old and old.status == 'done' else 'open',
-            kind=old.kind if old else 'test_case',
+            kind=info.get('kind', 'test_case'),
             stem=old.stem if old else '',
             test=test,
             fail_type=info.get('fail_type', 'OTHER'),
@@ -259,7 +262,7 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
         result.append(Entry(
             id=uid,
             status=old.status if old and old.status == 'done' else 'open',
-            kind='unit_test',
+            kind='unit',
             stem=old.stem if old else '',
             test=old.test if old else '',
             fail_type='UNIT',

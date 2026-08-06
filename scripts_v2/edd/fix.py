@@ -73,13 +73,18 @@ def _find_src_file(cfg: dict, stem: str) -> str:
     return ''
 
 
-def _add_todo_entry(root: Path, stem: str, fail_type: str, configs: list[str]) -> None:
-    """Register the new gap test as an open todo_v2 entry for the tdd phase."""
+def _add_todo_entry(root: Path, stem: str, fail_type: str, configs: list[str],
+                    kind: str = 'e2e_single') -> None:
+    """Register the new gap test as an open todo_v2 entry for the tdd phase.
+
+    *kind* is one of the four test kinds (e2e_single/e2e_multi/
+    convert_only/unit) — the tdd phase dispatches its verification by it.
+    """
     gap_name = f'gap_{stem}'
     entry = todo_v2.Entry(
         id=gap_name,
         status='open',
-        kind='test_case',
+        kind=kind,
         stem=stem,
         test=gap_name,
         fail_type=fail_type,
@@ -238,8 +243,9 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
                 print(f"    [{C['green']}OK{C['reset']}] Committed gap test: {msg}")
             else:
                 print(f"    [{C['yellow']}WARN{C['reset']}] git commit gap: {out[-200:]}")
-            # Register in todo_v2.md for the tdd phase
-            _add_todo_entry(root, stem, status, [])
+            # Register in todo_v2.md for the tdd phase (kind = gap format)
+            first_fmt = sorted(new_test_entries)[0]
+            _add_todo_entry(root, stem, status, [], kind=first_fmt)
             break
 
         # ── Verification failed: discard only invalid untracked files ──

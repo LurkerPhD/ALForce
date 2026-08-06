@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,8 @@ def find_source(name: str) -> Path | None:
 
 
 def discover_tests() -> list[str]:
+    """Discover all four test kinds: e2e_single, e2e_multi, convert_only,
+    unit (pytest test_*.py)."""
     tests: set[str] = set()
     for d in (SINGLE_DIR, CONVERT_DIR):
         if not d.is_dir():
@@ -102,14 +105,47 @@ def discover_tests() -> list[str]:
         for entry in MULTI_DIR.iterdir():
             if entry.is_dir() and (entry / 'CMakeLists.txt').exists():
                 tests.add(entry.name)
+    if UNIT_DIR.is_dir():
+        for entry in UNIT_DIR.iterdir():
+            if entry.suffix == '.py' and entry.name.startswith('test_') \
+                    and entry.name != 'conftest.py':
+                tests.add(entry.stem)
     return sorted(tests)
+
+
+# ── test kinds ────────────────────────────────────────────────
+KIND_E2E_SINGLE = 'e2e_single'
+KIND_E2E_MULTI = 'e2e_multi'
+KIND_CONVERT_ONLY = 'convert_only'
+KIND_UNIT = 'unit'
+ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CONVERT_ONLY, KIND_UNIT)
+
+
+def classify_test(name: str) -> str:
+    """Classify a test into one of the four kinds.
+
+    Order (matching v1 semantics): unit directory → e2e_convert_only
+    directory → CONVERT_ONLY content marker (may live in any dir, e.g.
+    multi-file convert-only tests) → e2e_multi dir → e2e_single fallback.
+    """
+    if (UNIT_DIR / f'{name}.py').is_file():
+        return KIND_UNIT
+    for ext in FORTRAN_EXTS:
+        if (CONVERT_DIR / f'{name}{ext}').is_file():
+            return KIND_CONVERT_ONLY
+    src = find_source(name)
+    if src is not None and 'CONVERT_ONLY' in src.read_text(errors='replace'):
+        return KIND_CONVERT_ONLY
+    d = MULTI_DIR / name
+    if d.is_dir() and (d / 'CMakeLists.txt').exists():
+        return KIND_E2E_MULTI
+    return KIND_E2E_SINGLE
 
 
 def is_convert_only(name: str) -> bool:
     """Convert-only tests are converted but not run; correctness is checked
     by structural CHECK assertions (f2c_check) via the CMake convert target."""
-    src = find_source(name)
-    return bool(src) and 'CONVERT_ONLY' in src.read_text(errors='replace')
+    return classify_test(name) == KIND_CONVERT_ONLY
 
 
 def load_blacklist() -> dict[str, set[str]]:
@@ -167,6 +203,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         results.append(RunResult(t, fc, int8, NOT_FOUND, detail='test not found'))
     for t in sorted(set(selected) & bl):
         results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
+    # unit tests never reach the CMake backend (run_all dispatches them to
+    # pytest); defend direct run_config calls.
+    for t in [t for t in active if classify_test(t) == KIND_UNIT]:
+        results.append(RunResult(t, fc, int8, SKIP,
+                                 detail='unit test (run via pytest)'))
+    active = [t for t in active if classify_test(t) != KIND_UNIT]
 
     if not active:
         return results
@@ -375,25 +417,77 @@ def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
 
 
 # ── aggregate API (used by run.py CLI, tdd, edd) ──────────────
+def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
+    """Run one pytest unit test (no compiler configs — run once)."""
+    test_file = UNIT_DIR / f'{name}.py'
+    t0 = time.monotonic()
+    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
+                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+                        capture_output=True, text=True, cwd=PROJECT_ROOT,
+                        timeout=timeout)
+    elapsed = time.monotonic() - t0
+    detail = ''
+    if vr.returncode != 0:
+        tail = ((vr.stdout or '') + (vr.stderr or '')).splitlines()[-3:]
+        detail = 'pytest failed: ' + ' | '.join(tail)
+    status = PASS if vr.returncode == 0 else BUILD_FAIL
+    return RunResult(name, 'pytest', False, status, elapsed=elapsed,
+                     detail=detail)
+
+
 def run_all(tests: list[str] | None = None, fc: str | None = None,
             int8: int | None = None, jobs: int = 16,
             mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
     """Run the requested tests across the requested configs.
 
     ``tests=None`` → all discovered tests. ``fc`` / ``int8`` filter configs
-    (None = all).  Returns flat per-(test, config) results.
+    (None = all).  Unit tests run once via pytest (kind-dispatched, no
+    compiler configs); everything else runs per config through the CMake
+    backend.  Returns flat per-(test, config) results.
     """
     if tests is None:
         tests = discover_tests()
     elif isinstance(tests, str):
         tests = [tests]
-    int8_modes = [False, True] if int8 is None else ([True] if int8 == 8 else [False])
-    fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+
+    unit_tests = [t for t in tests if classify_test(t) == KIND_UNIT]
+    build_tests = [t for t in tests if classify_test(t) != KIND_UNIT]
+
     results: list[RunResult] = []
-    for i8 in int8_modes:
-        for f in fc_list:
-            results += run_config(f, i8, tests, jobs=jobs, mode=mode, cc=cc)
+    for t in unit_tests:
+        r = _load_cached_unit(t)
+        if r is None:
+            r = _run_unit_test(t)
+        results.append(r)
+
+    if build_tests:
+        int8_modes = [False, True] if int8 is None \
+            else ([True] if int8 == 8 else [False])
+        fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+        for i8 in int8_modes:
+            for f in fc_list:
+                results += run_config(f, i8, build_tests, jobs=jobs,
+                                      mode=mode, cc=cc)
     return results
+
+
+def _load_cached_unit(name: str) -> RunResult | None:
+    """Reuse results/<name>_i4_pytest.json when the unit test file and src/
+    fingerprints still match (unit results are saved with fc='pytest')."""
+    p = RESULTS_DIR / f'{name}_i4_pytest.json'
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, OSError):
+        return None
+    src = UNIT_DIR / f'{name}.py'
+    m = src.stat().st_mtime if src.exists() else 0.0
+    m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
+    m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
+    if d.get('fingerprint') != f'{m:.6f}':
+        return None
+    return RunResult.from_dict(d)
 
 
 def _fingerprint(test: str) -> str:
@@ -430,10 +524,13 @@ def save_results(results: list[RunResult], results_dir: Path) -> None:
 
 
 def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:
-    """Group failing results: ``{test: {"configs": [...], "fail_type": str}}``.
+    """Group failing results: ``{test: {"configs": [...], "fail_type": str,
+    "kind": str}}``.
 
     fail_type is the worst status across configs, mapped to the todo_v2
-    vocabulary (BUILD_FAIL / DIFF / TIMEOUT / ...).
+    vocabulary (BUILD_FAIL / DIFF / TIMEOUT / ...).  kind comes from
+    :func:`classify_test` (unit tests are excluded — callers pass them via
+    the unit_failures channel of :func:`todo_v2.generate`).
     """
     FAIL_TYPE_RANK = {BUILD_FAIL: 3, DIFF: 2, TIMEOUT: 1}
     out: dict[str, dict] = {}
@@ -444,6 +541,7 @@ def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:
             rank = FAIL_TYPE_RANK.get(r.status, 0)
             if FAIL_TYPE_RANK.get(e['fail_type'], 0) < rank:
                 e['fail_type'] = r.status
+            e['kind'] = classify_test(r.test)
     return out
 
 

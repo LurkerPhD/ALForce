@@ -155,7 +155,7 @@ def process_entry(entry: todo_v2.Entry, args, root: Path) -> str:
         return 'failed'
 
     # ④ regression gate (the test on ALL 4 configs)
-    if entry.kind == 'unit_test':
+    if entry.kind in ('unit', 'unit_test'):
         test_file = root / 'tests' / 'unit' / f'{entry.id}.py'
         # verify_unit_test_fails returns True while the test still FAILs;
         # after a real fix it must PASS, so success = not still failing.

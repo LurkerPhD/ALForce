@@ -33,30 +33,14 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.DIFF, runner.TIMEOUT,
                 runner.NOT_FOUND}
 
 
-def _run_unit_tests() -> list[str]:
-    """Run pytest on tests/unit; return failing node IDs."""
-    import subprocess
-    vr = subprocess.run([sys.executable, '-m', 'pytest',
-                         str(PROJECT_ROOT / 'tests' / 'unit'),
-                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
-                        capture_output=True, text=True, cwd=PROJECT_ROOT,
-                        timeout=600)
-    failures: list[str] = []
-    for line in (vr.stdout or '').splitlines():
-        s = line.strip()
-        if s and not s.startswith(('=', '-', 'pytest', 'tests/unit')):
-            # pytest failure lines are like "tests/unit/test_x.py::test_y"
-            if '::' in s and 'FAILED' in s:
-                node = s.split('FAILED')[0].strip().split()[-1]
-                failures.append(node.split('::')[-1])
-    if vr.returncode != 0:
-        print(f"{ts()} pytest unit tests: {len(failures)} failed")
-    return failures
+def _kind_of(name: str) -> str:
+    return runner.classify_test(name)
 
 
 def cmd_list(args) -> int:
     for t in runner.discover_tests():
-        tag = ' [convert_only]' if runner.is_convert_only(t) else ''
+        kind = _kind_of(t)
+        tag = f" [{kind}]"
         print(f"{t}{tag}")
     return 0
 
@@ -68,6 +52,12 @@ def cmd_run(args) -> int:
         tests = [t for t in all_t if args.filter.lower() in t.lower()]
         if args.names:
             tests = [t for t in tests if t in args.names]
+    if args.kind:
+        tests = [t for t in (tests or runner.discover_tests())
+                 if runner.classify_test(t) == args.kind]
+        if not tests:
+            print(f"{ts()} {C['yellow']}no {args.kind} tests selected{C['reset']}")
+            return 0
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode, cc=args.cc)
     runner.save_results(results, RESULTS_DIR)
@@ -83,10 +73,17 @@ def cmd_update(args) -> int:
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode)
     runner.save_results(results, RESULTS_DIR)
-    unit_failures = _run_unit_tests()
     print(f"{ts()} {runner.summary(results)}")
 
-    failures = runner.aggregate_failures(results)
+    # Kind-dispatched aggregation: unit failures go through the
+    # unit_failures channel (kind=unit, no configs), everything else
+    # through the failures channel with its real kind.
+    unit_failures = [r.test for r in results
+                     if r.status != runner.PASS
+                     and runner.classify_test(r.test) == runner.KIND_UNIT]
+    failures = runner.aggregate_failures(
+        [r for r in results if runner.classify_test(r.test) != runner.KIND_UNIT])
+
     try:
         existing = todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
@@ -130,6 +127,9 @@ def main() -> int:
     p_run.add_argument('-j', '--jobs', type=int, default=16)
     p_run.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
                        default='release')
+    p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,
+                       help='only run tests of this kind (e2e_single/e2e_multi/'
+                            'convert_only/unit)')
     p_run.add_argument('--cc', default='g++')
     p_run.set_defaults(func=cmd_run)
 

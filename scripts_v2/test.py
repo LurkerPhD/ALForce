@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
-from edd import count, runner, todo_v2  # noqa: E402
+from edd import runner, todo_v2  # noqa: E402
+from edd import progress  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd import log
 from edd.log import C  # noqa: E402
@@ -34,8 +35,39 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.DIFF, runner.TIMEOUT,
                 runner.NOT_FOUND}
 
 
+def purge_build_dirs() -> None:
+    """Remove every build_test_v2_* dir before a run.
+
+    User decision: every test.py run starts from a clean build.  A failed
+    conversion (e.g. a gap test that reproduces a bug) leaves the previous
+    .cpp in gen/<test>, and ninja's incremental build can then report a
+    BUILD_FAIL from that stale artifact — an intermittent false failure
+    that vanishes on re-run (seen with 6 gap tests in the 2026-08-07 full
+    run).  Purge guarantees results come from current src/, at the cost of
+    a full rebuild per run.
+    """
+    import shutil
+    for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
+        if bd.is_dir():
+            shutil.rmtree(bd)
+            log.info(f"purged {bd.name}")
+
+
 def _kind_of(name: str) -> str:
     return runner.classify_test(name)
+
+
+def _make_progress(tests, args) -> 'progress.TestProgress':
+    """Build the live progress bar.  v2 runs the 4 configs in ONE pass, so
+    the bar's total spans all (fc, i4/i8) results together — unit tests
+    run once (no configs), everything else once per config."""
+    all_t = tests if tests is not None else runner.discover_tests()
+    n_unit = sum(1 for t in all_t
+                 if runner.classify_test(t) == runner.KIND_UNIT)
+    n_build = len(all_t) - n_unit
+    n_cfg = (2 if args.i is None else 1) * (2 if args.fc is None else 1)
+    return progress.TestProgress(total=n_unit + n_build * n_cfg,
+                                 verbose=args.verbose)
 
 
 def cmd_list(args) -> int:
@@ -46,26 +78,19 @@ def cmd_list(args) -> int:
     return 0
 
 
-def _report(results: list, verbose: bool) -> list:
-    """Show results.
+def _report(results: list, prog=None) -> list:
+    """Show results (display policy lives in edd.progress).
 
-    verbose  → one progress line per test, config-tagged (not grouped by
-               config): ``[i/n] STATUS test [config]`` (v1-style counting).
-    always   → summary line; without verbose, also the failure list.
+    ``prog`` — the TestProgress used during the run: its ``finish`` prints
+    the permanent failure lines + summary + grouped table.  Without a live
+    progress (e.g. ``report`` subcommand) just the table is printed.
     Returns the failing results (BAD_STATUSES).
     """
     bad = [r for r in results if r.status in BAD_STATUSES]
-    if verbose:
-        total = len(results)
-        ordered = sorted(results, key=lambda r: (r.config, r.test))
-        for i, r in enumerate(ordered, 1):
-            tag = log.color(r.status,
-                            'green' if r.status == runner.PASS else 'red')
-            log.raw(f"[{i:>4}/{total}] {tag:<11} {r.test} [{r.config}]")
-    log.info(f"{count.test_summary(results)}")
-    if not verbose:
-        for r in sorted(bad, key=lambda r: (r.config, r.test)):
-            log.fail(f"{r.status:<11} {r.test} [{r.config}] {r.detail}")
+    if prog is not None:
+        prog.finish(results)
+    else:
+        progress.summary_table(results)
     return bad
 
 
@@ -82,10 +107,13 @@ def cmd_run(args) -> int:
         if not tests:
             log.info(f"{C['yellow']}no {args.kind} tests selected{C['reset']}")
             return 0
+    purge_build_dirs()
+    prog = _make_progress(tests, args)
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
-                             jobs=args.jobs, mode=args.mode, cc=args.cc)
+                             jobs=args.jobs, mode=args.mode, cc=args.cc,
+                             on_result=prog.update)
     runner.save_results(results, RESULTS_DIR)
-    return 1 if _report(results, args.verbose) else 0
+    return 1 if _report(results, prog) else 0
 
 
 def cmd_update(args) -> int:
@@ -99,10 +127,13 @@ def cmd_update(args) -> int:
     except todo_v2.TodoFormatError as e:
         log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
         return 1
+    purge_build_dirs()
+    prog = _make_progress(None, args)
     results = runner.run_all(None, fc=args.fc, int8=args.i,
-                             jobs=args.jobs, mode=args.mode)
+                             jobs=args.jobs, mode=args.mode,
+                             on_result=prog.update)
     runner.save_results(results, RESULTS_DIR)
-    _report(results, args.verbose)
+    _report(results, prog)
 
     # Reconcile the full status table: move every test entry between
     # open/done/skip per the latest results; append newly discovered
@@ -122,11 +153,7 @@ def cmd_report(args) -> int:
     for f in sorted(RESULTS_DIR.glob('*.json')):
         results.append(runner.RunResult.from_dict(
             __import__('json').loads(f.read_text())))
-    log.info(f"{count.test_summary(results)}")
-    bad = [r for r in results if r.status in BAD_STATUSES]
-    for r in bad:
-        log.fail(f"{r.status:<11} {r.test} [{r.config}] {r.detail}")
-    return 1 if bad else 0
+    return 1 if _report(results) else 0
 
 
 def main() -> int:

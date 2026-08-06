@@ -93,6 +93,30 @@ def find_source(name: str) -> Path | None:
     return None
 
 
+def find_sources(name: str) -> list[Path]:
+    """Return ALL Fortran source paths for a test (single-file tests yield
+    one path; multi-file tests yield every ``.f`` under the test dir).
+
+    Unlike :func:`find_source` (first match only), this is the full input
+    set for fingerprints and freshness checks: a multi-file test's Fortran
+    reference executable compiles every ``.f`` in the directory — including
+    files NOT listed in ``f2c_convert.txt``.  Fingerprinting only the first
+    source left edits to those files invisible to the cache, producing stale
+    PASS hits on changed reference output."""
+    for ext in FORTRAN_EXTS:
+        hits = [d for d in (SINGLE_DIR, CONVERT_DIR)
+                if (d / f'{name}{ext}').is_file()]
+        if hits:
+            return [(hits[0] / f'{name}{ext}')]
+    d = MULTI_DIR / name
+    if d.is_dir():
+        all_src = sorted({p for ext in FORTRAN_EXTS for p in d.rglob(f'*{ext}')})
+        if all_src:
+            return all_src
+    src = find_source(name)
+    return [src] if src is not None else []
+
+
 def discover_tests() -> list[str]:
     """Discover all four test kinds: e2e_single, e2e_multi, convert_only,
     unit (pytest test_*.py)."""
@@ -194,8 +218,13 @@ def _build_dir(fc: str, int8: bool) -> Path:
 
 
 def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
-               mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
+               mode: str = 'release', cc: str = 'g++',
+               on_result=None) -> list[RunResult]:
     """Run tests for one (fc, int8) configuration. Returns per-test results.
+
+    ``on_result`` — optional ``Callable[[RunResult], None]`` invoked the
+    moment each result is known (live progress display).  It must not
+    mutate the results list.
 
     Three phases — the results cache only shortcuts the EXPENSIVE parts
     (compile + run), never the conversion:
@@ -224,14 +253,19 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     missing = [t for t in selected if t not in known]
     active = [t for t in selected if t in known and t not in bl]
     for t in missing:
-        results.append(RunResult(t, fc, int8, NOT_FOUND, detail='test not found'))
+        r = RunResult(t, fc, int8, NOT_FOUND, detail='test not found')
+        results.append(r)
+        if on_result: on_result(r)
     for t in sorted(set(selected) & bl):
-        results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
+        r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
+        results.append(r)
+        if on_result: on_result(r)
     # unit tests never reach the CMake backend (run_all dispatches them to
     # pytest); defend direct run_config calls.
     for t in [t for t in active if classify_test(t) == KIND_UNIT]:
-        results.append(RunResult(t, fc, int8, SKIP,
-                                 detail='unit test (run via pytest)'))
+        r = RunResult(t, fc, int8, SKIP, detail='unit test (run via pytest)')
+        results.append(r)
+        if on_result: on_result(r)
     active = [t for t in active if classify_test(t) != KIND_UNIT]
 
     if not active:
@@ -268,7 +302,9 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             and t not in bl]
     skip_extra = [t for t in active if t not in todo]
     for t in skip_extra:
-        results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
+        r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
+        results.append(r)
+        if on_result: on_result(r)
 
     # custom scenario tests (hand-written CMakeLists, own validation
     # method) skip the convert/cache pipeline entirely; standard tests go
@@ -316,10 +352,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         converted |= retried
         convert_failed = [t for t in convert_failed if t not in retried]
     for t in convert_failed:
-        results.append(RunResult(t, fc, int8, BUILD_FAIL,
-                                 detail='convert failed'
-                                 + _convert_error(t, conv_log,
-                                                  build_dir / 'cmake_convert_retry.log')))
+        r = RunResult(t, fc, int8, BUILD_FAIL,
+                      detail='convert failed'
+                      + _convert_error(t, conv_log,
+                                       build_dir / 'cmake_convert_retry.log'))
+        results.append(r)
+        if on_result: on_result(r)
     no_artifact = [t for t in sorted(has_convert) if t not in converted]
 
     # ── Phase B: results cache on the re-converted artifact content ──
@@ -329,9 +367,9 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         r = _load_cached(t, fc, int8)
         if r is not None:
             cached.append(r)
+            if on_result: on_result(r)
         else:
             to_build.append(t)
-    results += cached
     if not to_build and not no_artifact and not custom:
         log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
               f"fresh — reused results/")
@@ -348,13 +386,45 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                [f'f2c_{t}_cpp' for t in phase_c if not is_convert_only(t)
                 and f'f2c_{t}_cpp' in ninja_targets])
     build_log = build_dir / 'cmake_build.log'
+    build_failed_live: set[str] = set()   # tests already reported BUILD_FAIL
     t2 = time.monotonic()
     if targets:  # never run bare `ninja` — it would build ALL
         ninja_cmd = ['ninja', '-k', '0']
         if jobs > 1:
             ninja_cmd += ['-j', str(jobs)]
         ninja_cmd += targets
-        code, _ = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir)
+
+        # v1-style live build feedback.  on_result here is the
+        # TestProgress.update bound method; its owning TestProgress exposes
+        # .building() to show the current link target on the bar.
+        _progress = getattr(getattr(on_result, '__self__', None),
+                            'building', None)
+
+        def _on_build_line(line: str) -> None:
+            # Ninja emits "FAILED: <target>" then the failing command on
+            # the NEXT line — remember the pending FAILED marker so the
+            # following line's target can be reported live.
+            nonlocal _pending_failed
+            m = re.search(r'Linking (?:Fortran|CXX) executable gen/(\S+)/', line)
+            if m and _progress is not None:
+                _progress(m.group(1))
+                return
+            if line.startswith('FAILED:'):
+                _pending_failed = True
+                return
+            if _pending_failed:
+                _pending_failed = False
+                tgt = line.strip()
+                lp, name = _target_label(tgt, fc_short)
+                if lp == 'f2c' and name not in build_failed_live:
+                    build_failed_live.add(name)
+                    if on_result:
+                        on_result(RunResult(name, fc, int8, BUILD_FAIL,
+                                            detail='build failed'))
+
+        _pending_failed = False
+        code, lines = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir,
+                             on_line=_on_build_line)
     build_elapsed = time.monotonic() - t2
 
     # Build success per target (artifact existence)
@@ -387,6 +457,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     passed: set[str] = set()
     diffed: set[str] = set()
     timed_out: set[str] = set()
+    ctest_seen: set[str] = set()
     if runnable:
         pattern = '|'.join(f'^{tn}$' for tn in runnable)
         ctest_cmd = ['ctest', '--test-dir', str(build_dir)]
@@ -394,21 +465,41 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             ctest_cmd += ['-j', str(jobs)]
         ctest_cmd += ['-R', pattern]
         ctest_log = build_dir / 'ctest_output.log'
-        code, lines = _cmake(ctest_cmd, build_env, ctest_log)
-        for line in lines:
+
+        def _on_ctest_line(line: str) -> None:
+            # Live per-test status from the ctest stream:
+            # " 12/863 Test #42: name ...... Passed 0.07 sec" (parallel,
+            # unordered).  Forward each completed test to on_result so the
+            # progress bar updates in real time (audit §七 -v live display).
+            nonlocal passed, diffed, timed_out, ctest_seen
             m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             if not m:
-                continue
+                return
             name = m.group(1)
+            if name in ctest_seen:
+                return
+            ctest_seen.add(name)
             if '***Failed' in line:
                 diffed.add(name)
+                r = RunResult(name, fc, int8, DIFF, detail='output diff')
             elif '***Timeout' in line:
                 timed_out.add(name)
+                r = RunResult(name, fc, int8, TIMEOUT, detail='ctest timeout')
             elif ' Passed ' in line:
                 passed.add(name)
+                r = RunResult(name, fc, int8, PASS)
+            else:
+                return
+            if on_result:
+                on_result(r)
 
-    # ── Assemble results ──
+        code, lines = _cmake(ctest_cmd, build_env, ctest_log,
+                             on_line=_on_ctest_line)
+
+    # ── Assemble results (skip tests already streamed live) ──
     for t in sorted(phase_c):
+        if t in ctest_seen or t in build_failed_live:
+            continue  # already reported via on_result (ctest / build live)
         if t in to_build and t in build_failed_tests:
             status, detail = BUILD_FAIL, 'build failed'
         elif t in timed_out:
@@ -421,8 +512,10 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             status, detail = BUILD_FAIL, 'convert failed'
         else:
             status, detail = BUILD_FAIL, 'no artifact'
-        results.append(RunResult(t, fc, int8, status,
-                                 elapsed=build_elapsed, detail=detail))
+        r = RunResult(t, fc, int8, status,
+                      elapsed=build_elapsed, detail=detail)
+        results.append(r)
+        if on_result: on_result(r)
     return results
 
 
@@ -440,8 +533,13 @@ def _target_label(t: str, fc_short: str) -> tuple[str, str]:
 
 
 def _cmake(cmd: list[str], env: dict, log_path: Path,
-           cwd: Path = PROJECT_ROOT) -> tuple[int, list[str]]:
-    """Run a subprocess, tee output to *log_path*, return (rc, lines)."""
+           cwd: Path = PROJECT_ROOT,
+           on_line=None) -> tuple[int, list[str]]:
+    """Run a subprocess, tee output to *log_path*, return (rc, lines).
+
+    ``on_line`` — optional ``Callable[[str], None]`` invoked per output
+    line as it is produced (live progress parsing, e.g. ctest status).
+    """
     lines: list[str] = []
     with log_path.open('w', encoding='utf-8') as lf:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -453,6 +551,8 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
             lines.append(line)
             lf.write(line + '\n')
             lf.flush()
+            if on_line:
+                on_line(line)
         rc = p.wait()
     return rc, lines
 
@@ -501,9 +601,10 @@ def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
         if is_convert_only(t):
             continue
         txt = txt_path(t, fc_short, int8)
-        src = find_source(t)
-        if txt.is_file() and src is not None \
-                and txt.stat().st_mtime >= src.stat().st_mtime:
+        srcs = find_sources(t)
+        if txt.is_file() and srcs \
+                and txt.stat().st_mtime >= max(s.stat().st_mtime
+                                               for s in srcs):
             cached.add(t)
     return cached
 
@@ -516,13 +617,16 @@ def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
         if is_convert_only(t):
             continue
         cache_path = txt_path(t, fc_short, int8)
-        src = find_source(t)
-        # Re-run when the cache is missing OR stale (older than the test
+        srcs = find_sources(t)
+        # Re-run when the cache is missing OR stale (older than ANY test
         # source).  A leftover .txt from a previous version of the test
         # would otherwise be used as the Fortran reference forever,
-        # silently comparing against the wrong output (audit 7.2.2).
-        if cache_path.exists() and src is not None \
-                and cache_path.stat().st_mtime >= src.stat().st_mtime:
+        # silently comparing against the wrong output (audit 7.2.2).  All
+        # sources matter: a multi-file reference compiles every .f, even
+        # ones outside f2c_convert.txt.
+        if cache_path.exists() and srcs \
+                and cache_path.stat().st_mtime >= max(s.stat().st_mtime
+                                                      for s in srcs):
             continue
         exe = build_dir / 'gen' / t / f'f2c_{t}_{fc_short}'
         if not exe.is_file():
@@ -560,13 +664,17 @@ def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
 
 def run_all(tests: list[str] | None = None, fc: str | None = None,
             int8: int | None = None, jobs: int = 16,
-            mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
+            mode: str = 'release', cc: str = 'g++',
+            on_result=None) -> list[RunResult]:
     """Run the requested tests across the requested configs.
 
     ``tests=None`` → all discovered tests. ``fc`` / ``int8`` filter configs
     (None = all).  Unit tests run once via pytest (kind-dispatched, no
     compiler configs); everything else runs per config through the CMake
     backend.  Returns flat per-(test, config) results.
+
+    ``on_result`` — optional per-result callback (live progress display),
+    forwarded to each ``run_config`` and used for the unit tests.
     """
     if tests is None:
         tests = discover_tests()
@@ -582,6 +690,8 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         if r is None:
             r = _run_unit_test(t)
         results.append(r)
+        if on_result:
+            on_result(r)
 
     if build_tests:
         int8_modes = [False, True] if int8 is None \
@@ -590,7 +700,7 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         for i8 in int8_modes:
             for f in fc_list:
                 results += run_config(f, i8, build_tests, jobs=jobs,
-                                      mode=mode, cc=cc)
+                                      mode=mode, cc=cc, on_result=on_result)
     return results
 
 
@@ -676,10 +786,10 @@ def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
     set + runtime headers + compiler.  A missing artifact set (never
     converted) yields a marker that can never match a saved cache."""
     build_dir = _build_dir(fc, int8)
-    src = find_source(test)
+    srcs = find_sources(test)
     parts = [
-        _md5_text(src.read_text(encoding='utf-8', errors='replace'))
-        if src is not None else '',
+        _md5_files(srcs),  # ALL sources — incl. unconverted .f feeding the
+                           # Fortran reference (cache-hole regression)
         _md5_files(_gen_artifacts(build_dir, test)),
         _runtime_fp(),
         compiler_id(),

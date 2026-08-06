@@ -162,6 +162,37 @@ def test_multi_file_artifact_set_any_cpp_changes_fp(tmp_path, monkeypatch):
     assert fp1 != fp2
 
 
+def test_multi_file_fp_changes_on_any_source_incl_unconverted(tmp_path, monkeypatch):
+    """A multi-file test's fingerprint must change when ANY of its Fortran
+    sources changes — including sources NOT in f2c_convert.txt (they still
+    feed the Fortran reference executable).  Regression for the cache hole
+    where only find_source's single first file was fingerprinted, so an
+    unconverted .f edit left the cache hit on stale output."""
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
+    monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
+    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
+    monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
+    (tmp_path / 'src' / 'runtime').mkdir(parents=True)
+    (tmp_path / 'src' / 'runtime' / 'common.h').write_text('h')
+    (runner.MULTI_DIR / 'multi1').mkdir(parents=True)
+    (runner.MULTI_DIR / 'multi1' / 'CMakeLists.txt').write_text('')
+    (runner.MULTI_DIR / 'multi1' / 'f2c_convert.txt').write_text('main.f\n')
+    (runner.MULTI_DIR / 'multi1' / 'main.f').write_text('x')
+    (runner.MULTI_DIR / 'multi1' / 'sub.f').write_text('y')  # NOT converted
+    gd = tmp_path / 'build_test_v2_i4_gfortran' / 'gen' / 'multi1'
+    gd.mkdir(parents=True)
+    (gd / 'main.cpp').write_text('a1')
+    runner._COMPILER_ID = None
+    runner._RUNTIME_FP = None
+    fp1 = runner._fingerprint('multi1', 'gfortran', False)
+    # Only the unconverted source changes — generated artifacts untouched.
+    (runner.MULTI_DIR / 'multi1' / 'sub.f').write_text('z')
+    fp2 = runner._fingerprint('multi1', 'gfortran', False)
+    assert fp1 != fp2
+
+
 def test_convert_only_fingerprint_conservative(tmp_path, monkeypatch):
     """convert_only has no runnable artifacts: src/ mtime changes DO
     invalidate it (outcome decided by the transpiler itself)."""

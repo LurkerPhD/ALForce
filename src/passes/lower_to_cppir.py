@@ -1666,3 +1666,30 @@ class LowerToCppIRPass(Pass):
                                       gs=gs, exclude_vars=exclude_vars,
                                       default_int_width=default_int_width,
                                       unit_common_order=unit_common_order)
+
+    # ── Utility ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _finalize_params(params: list, name: str, ctx: PassContext) -> list:
+        """Apply char_len defaults and pad params to match max call args.
+
+        Shared by ``_lower_hir_unit_full`` and ``src.lowering.entry_hir.lower_entry``
+        (architecture audit N-2).
+        """
+        # Set default values for trailing char len params
+        for pi in range(len(params) - 1, -1, -1):
+            if params[pi].name.startswith("_f2c_len_"):
+                params[pi].default_value = "-1"
+            else:
+                break
+
+        # Pad to match max call args
+        call_counts = ctx.call_arg_counts or {}
+        max_args = call_counts.get(name, -1)
+        if max_args > len(params):
+            for pi in range(len(params), max_args):
+                params.append(CppParam(
+                    name=f"_extra_{pi}",
+                    type=CppFundamentalType("void", 0),
+                    is_void_ptr=True))
+        return params

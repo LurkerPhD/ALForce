@@ -1294,7 +1294,10 @@ class LowerToCppIRPass(Pass):
             is_ac = hp.is_assumed_char
             from src.abi.mangle import safe_ident as _si
             _pname = _si(hp.name.lower())
-            _sym = ctx.global_symbols.get(_pname)
+            # Symbol table keys are the Fortran names (lowercased), not the
+            # safe_ident form.  Look up with the Fortran name so renames
+            # (e.g. shadowed-variable "case" → "case_var") are honored.
+            _sym = ctx.global_symbols.get(hp.name.lower())
             _cpp_name = _sym.cpp_name if (_sym and _sym.cpp_name) else _pname
             # INTENT(IN): declare the typed alias const (audit #7 consumer).
             _is_const = bool(_sym) and str(getattr(_sym, 'intent', '')).upper() == "IN"
@@ -1422,7 +1425,8 @@ class LowerToCppIRPass(Pass):
                 for hp in child_hu.params:
                     ptype = hp.cpp_type or CppFundamentalType("void", 0)
                     _cpname = _si(hp.name.lower())
-                    _csym = ctx.global_symbols.get(_cpname)
+                    # Symbol table keys are the Fortran names (lowercased).
+                    _csym = ctx.global_symbols.get(hp.name.lower())
                     _ccpp_name = _csym.cpp_name if (_csym and _csym.cpp_name) else _cpname
                     child_params.append(CppParam(
                         name=_cpname, cpp_name=_ccpp_name, type=ptype, is_void_ptr=True,

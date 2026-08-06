@@ -34,7 +34,7 @@ TASK_TEMPLATE = """你是 deepf2c 的修复执行器。严格按以下固定步�
 ① 读取上下文:todo_v2.md 中该条目、失败日志(若有)、源码(stem 对应文件或 tests/ 下测试)、cpp_candidates/ 中生成的对应 .cpp
 ② 只修改 src/(含 src/runtime/)下的文件,修复根因
 ③ 局部验证:只允许运行单个或子集测试验证
-   - test_case 类: scripts_v2/run.py run {test} [--fc <fc>] [-i 4|8](按失败配置)
+   - test_case 类: scripts_v2/test.py run {test} [--fc <fc>] [-i 4|8](按失败配置)
    - unit_test 类: pytest tests/unit/ 下对应测试文件
 ④ 把修复结果写入报告文件 {report_path}(JSON,契约见下)
 ⑤ 停止。禁止:git 操作(add/commit/push/checkout)、修改 tests/ 或 todo_v2.md 或 config.json、

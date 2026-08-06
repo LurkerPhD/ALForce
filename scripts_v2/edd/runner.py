@@ -1,4 +1,4 @@
-"""run.py v2 core — structured test runner.
+"""test.py v2 core — structured test runner.
 
 The build backend (CMake/Ninja/CTest) is fully encapsulated behind
 ``run_config()``: callers only see ``RunResult`` objects.  Swapping the
@@ -495,7 +495,7 @@ def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
             cache_path.write_text('', encoding='utf-8')
 
 
-# ── aggregate API (used by run.py CLI, tdd, edd) ──────────────
+# ── aggregate API (used by test.py CLI, tdd, edd) ──────────────
 def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
     """Run one pytest unit test (no compiler configs — run once)."""
     test_file = UNIT_DIR / f'{name}.py'

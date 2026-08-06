@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scripts_v2/run.py — test runner v2 (subcommand CLI).
+"""scripts_v2/test.py — test runner v2 (subcommand CLI).
 
 Subcommands:
   list                      list discovered tests

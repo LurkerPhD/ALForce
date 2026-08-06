@@ -6,7 +6,7 @@
    解析不依赖正文文本(修掉 v1 的字符串匹配脆弱性)。
 2. **tdd 固定流程 + 输出契约**:agent 不是自由 agent,而是执行固定步骤的
    "工人",必须产出 `<id>_report.json`,脚本逐项校验契约。
-3. **run.py v2**:重新设计(CLI 子命令 / 结构化结果 / 明确退出码)。
+3. **test.py v2**:重新设计(CLI 子命令 / 结构化结果 / 明确退出码)。
 
 ---
 
@@ -16,7 +16,7 @@
 # DeepF2C 待办列表 (v2)
 
 > 更新: 2026-08-06 12:00:00
-> 生成: scripts_v2/run.py update
+> 生成: scripts_v2/test.py update
 > 来源配置: i4_gfortran, i4_ifort, i8_gfortran, i8_ifort
 
 ## open
@@ -28,7 +28,7 @@ id: gap_ifp1g
 status: open
 kind: test_case            # test_case | unit_test | requirement
 stem: ifp1g                # 源码 stem(requirement 可为空)
-test: gap_ifp1g            # run.py 的测试名(requirement 可为空)
+test: gap_ifp1g            # test.py 的测试名(requirement 可为空)
 fail_type: BUILD_FAIL      # BUILD_FAIL|DIFF|TIMEOUT|CRASHED|F2C_FAIL|UNIT|OTHER
 configs: [i8_gfortran]     # 失败配置;空列表 = 全部配置
 log_path: ""
@@ -64,7 +64,7 @@ retries: 0
 ```
 ① 读 todo 条目元数据 + 相关上下文(fail log / 源文件 / 生成代码)
 ② 只修改 src/(含 src/runtime/)修复根因
-③ 局部验证:只允许单个或子集测试(scripts_v2/run.py run <test> --filter)
+③ 局部验证:只允许单个或子集测试(scripts_v2/test.py run <test> --filter)
 ④ 写报告 tdd_log/<id>_report.json
 ⑤ 结束(禁止:git 操作 / 改 tests/ / 跑全量回归 / 改配置文件)
 ```
@@ -99,7 +99,7 @@ retries: 0
 1. **契约校验**(report.py)
 2. **git 校验**:HEAD 未变(agent 没 commit)、`tests/` 零改动、
    `src/` 有改动(结论为 fixed 时)
-3. **回归验证**:`scripts_v2/run.py run <test> [--fc … -i …]`
+3. **回归验证**:`scripts_v2/test.py run <test> [--fc … -i …]`
    按条目 `configs` 跑;退出码 0 且无 DIFF 才算过
 4. 全过 → 提交 `src/`(commit 由脚本做,agent 不做)→ 条目 `status: done`
 5. 任一失败 → `retries+1`,清理违约产物,重新发起(continue_session=True)
@@ -123,16 +123,16 @@ for attempt in 1..max_iterations:          # 默认 100,CLI 可配
 
 ---
 
-## 3. run.py v2(重新设计)
+## 3. test.py v2(重新设计)
 
 ### 3.1 CLI
 
 ```
-scripts_v2/run.py list                     # 列出测试
-scripts_v2/run.py run [tests...]           # 跑测试(默认全部)
+scripts_v2/test.py list                     # 列出测试
+scripts_v2/test.py run [tests...]           # 跑测试(默认全部)
     --filter STR  --fc gfortran|ifort  -i 4|8  -j N  --timeout S
-scripts_v2/run.py update                   # 全量跑 + 生成 todo_v2.md
-scripts_v2/run.py report                   # 汇总 results/
+scripts_v2/test.py update                   # 全量跑 + 生成 todo_v2.md
+scripts_v2/test.py report                   # 汇总 results/
 ```
 
 ### 3.2 结果与退出码
@@ -172,7 +172,7 @@ scripts_v2/run.py report                   # 汇总 results/
 
 ```
 scripts_v2/
-├── run.py              薄 CLI → edd.runner
+├── test.py              薄 CLI → edd.runner
 ├── tdd_loop.py         薄 CLI → edd.tdd
 ├── edd_loop.py         (后续)
 └── edd/
@@ -191,7 +191,7 @@ scripts_v2/
     ├── report.py       agent 输出契约 schema 校验         [新增]
     ├── gap.py          gap 测试路径分类/清理              [新增]
     ├── verify.py       测试失败/通过验证、回归             [新增]
-    ├── runner.py       run.py v2 实现(CMake 编排+结果)    [新增]
+    ├── runner.py       test.py v2 实现(CMake 编排+结果)    [新增]
     ├── tdd.py          tdd 固定流程编排                   [新增]
     └── fix.py          edd fix 流程(extract-gap→tdd)     [新增]
 ```
@@ -203,6 +203,6 @@ scripts_v2/
 
 ## 5. 待确认的可调整项
 
-1. run.py v2 复用 CMake/CTest 构建体系(推荐)还是彻底自建构建?
+1. test.py v2 复用 CMake/CTest 构建体系(推荐)还是彻底自建构建?
 2. `requirements` 类条目(无 test 字段)的验证方式:人工确认后手动标 done?
 3. gap 测试提取(extract-gap)是否也套同一份 report 契约(输出文件清单)?

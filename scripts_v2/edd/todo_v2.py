@@ -153,7 +153,7 @@ def write(path: Path, entries: list[Entry]) -> None:
         "# DeepF2C 待办列表 (v2)",
         "",
         f"> 更新: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        "> 生成: scripts_v2/run.py update",
+        "> 生成: scripts_v2/test.py update",
         "",
     ]
     n_open = sum(1 for e in entries if e.status == 'open')

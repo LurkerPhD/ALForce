@@ -4,7 +4,7 @@ state.py / runner.py just delegate or call back.
 
     BenchCounts   — parse benchmark.py output (external contract)
     StemStats     — PASS/BUILD_FAIL/runtime/F2C_FAIL over f2c_state.json
-    test_summary  — one-line summary over run.py v2 RunResults
+    test_summary  — one-line summary over test.py v2 RunResults
 """
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ class StemStats:
 
 # ── test-result summary ───────────────────────────────────────
 def test_summary(results) -> str:
-    """One-line summary over run.py v2 RunResults, by status."""
+    """One-line summary over test.py v2 RunResults, by status."""
     from collections import Counter
     c = Counter(r.status for r in results)
     from .runner import PASS, DIFF, BUILD_FAIL, TIMEOUT, SKIP

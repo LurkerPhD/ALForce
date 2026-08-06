@@ -1,7 +1,7 @@
 """Verification blocks: a gap test must FAIL on deepf2c and its Fortran
 reference must build/run; full-regression gate after a fix.
 
-All verification goes through the v2 runner (scripts_v2/run.py semantics:
+All verification goes through the v2 runner (scripts_v2/test.py semantics:
 FAIL/DIFF/TIMEOUT → non-zero exit), never through ad-hoc scripts.
 """
 

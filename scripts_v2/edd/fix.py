@@ -43,7 +43,7 @@ GAP_TASK_TEMPLATE = """你是 deepf2c 的 gap 提取执行器。严格按以下�
    - 单文件:   tests/e2e_single/gap_{stem}.f
    - 多文件:   tests/e2e_multi/gap_{stem}/ (含 CMakeLists.txt + f2c_convert.txt)
 ③ 局部验证:确认 deepf2c 对该测试转换失败/构建失败/运行 DIFF
-   (scripts_v2/run.py run gap_{stem} 必须非 0;unit 用 pytest)
+   (scripts_v2/test.py run gap_{stem} 必须非 0;unit 用 pytest)
 ④ 把结果写入报告文件 {report_path}(JSON,契约见下)
 ⑤ 停止。禁止:git 操作、修改 src/、修改 tests/ 已有文件、修改 todo_v2.md/config.json
 

@@ -24,7 +24,7 @@ from src.hir.nodes import (
     HirAssignment, HirCall, HirFunctionCall, HirDoLoop,
     HirDataStmt, HirIoStmt, HirIf, HirArithmeticIf,
     HirSelectCase, HirWhere, HirForall, HirAllocate,
-    HirPointerAssignment, HirVariable, HirBinaryOp,
+    HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
     HirImpliedDo, HirLiteral, HirSymbol,
 )
@@ -369,6 +369,25 @@ class ImplicitResolverPass(Pass):
                         name = pair.target.lower().split('(')[0]
                         result.add(name)
                         ImplicitResolverPass._record_loc(first_locs, name, stmt)
+
+            elif isinstance(stmt, HirEquivStmt):
+                # EQUIVALENCE members are variables: per the Fortran
+                # standard, a member that is not explicitly declared is
+                # subject to implicit typing (the EQUIVALENCE statement
+                # itself references the name).  Collect every member of
+                # every group so implicit symbols exist for them — a
+                # member never referenced in executable statements (e.g.
+                # the primary of a pure-local EQUIVALENCE like
+                # EQUIVALENCE (NZZ,BUF1) with only BUF1 used in the
+                # body) would otherwise have no symbol at all, and an
+                # ENTRY function sharing this unit's EQUIVALENCE storage
+                # could not declare/alias against it.
+                for _grp in stmt.groups:
+                    for _mem in _grp:
+                        _mn = getattr(_mem, 'name', '')
+                        if _mn:
+                            result.add(_mn.lower())
+                            ImplicitResolverPass._record_loc(first_locs, _mn.lower(), stmt)
 
             elif isinstance(stmt, HirIoStmt):
                 for item in stmt.io_list:

@@ -415,6 +415,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         for s in stmts:
             if isinstance(s, HirGoto) and s.target_label:
                 targets.add(s.target_label)
+            if isinstance(s, HirGoto) and s.computed_labels:
+                targets.update(s.computed_labels)
             if isinstance(s, HirArithmeticIf):
                 targets.add(s.neg_label)
                 targets.add(s.zero_label)

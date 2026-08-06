@@ -88,7 +88,7 @@ def main() -> None:
     # ── Run the composed EDD flow ──
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
     if sig == ABORT:
-        log.info(f"{log.C['red']}EDD loop aborted{C['reset']}")
+        log.info(f"{log.C['red']}EDD loop aborted{log.C['reset']}")
         sys.exit(1)
     sys.exit(0)
 

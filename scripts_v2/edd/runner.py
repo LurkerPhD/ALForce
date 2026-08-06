@@ -560,7 +560,8 @@ def _load_cached_unit(name: str) -> RunResult | None:
         d = json.loads(p.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError):
         return None
-    if d.get('fingerprint') != _unit_fingerprint(name):
+    if d.get('fingerprint') != _unit_fingerprint(name) \
+            or d.get('status') != PASS:
         return None
     return RunResult.from_dict(d)
 
@@ -686,18 +687,30 @@ def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
     except (json.JSONDecodeError, OSError):
         return None
     fp = _fingerprint(test, fc, int8)
-    if fp == 'MISSING-ARTIFACTS' or d.get('fingerprint') != fp:
+    if fp == 'MISSING-ARTIFACTS' or d.get('fingerprint') != fp \
+            or d.get('status') != PASS:
         return None
     return RunResult.from_dict(d)
 
 
 def save_results(results: list[RunResult], results_dir: Path) -> None:
+    """Persist only PASS results as reusable cache entries.
+
+    A FAIL/DIFF/TIMEOUT/BUILD_FAIL result never produces a fingerprint:
+    the cache holds only the LAST PASS, so any failed test re-runs on
+    every invocation until it passes (a stale PASS cache entry is
+    naturally bypassed once the artifacts change).  Existing cache files
+    for non-PASS results are removed to keep the directory honest.
+    """
     results_dir.mkdir(parents=True, exist_ok=True)
     for r in results:
+        p = results_dir / f'{r.test}_{r.config}.json'
+        if r.status != PASS:
+            p.unlink(missing_ok=True)
+            continue
         d = r.to_dict()
         d['fingerprint'] = _fingerprint(r.test, r.fc, r.int8)
-        (results_dir / f'{r.test}_{r.config}.json').write_text(
-            json.dumps(d, indent=2), encoding='utf-8')
+        p.write_text(json.dumps(d, indent=2), encoding='utf-8')
 
 
 def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:

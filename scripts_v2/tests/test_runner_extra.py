@@ -229,3 +229,30 @@ def test_custom_kind_classification():
     assert runner.classify_test('multi_survey') == runner.KIND_CUSTOM
     assert runner.classify_test('multi_fallback_subdir') == runner.KIND_E2E_MULTI
     assert runner.classify_test('2int') == runner.KIND_E2E_SINGLE
+
+
+def test_save_results_only_persists_pass(tmp_path):
+    """FAIL never produces a fingerprint — the cache holds only the last
+    PASS; stale non-PASS cache files are removed."""
+    monkeypatch = __import__('pytest').MonkeyPatch()
+    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(runner, '_fingerprint',
+                        lambda t, fc, i8: f'fp-{t}-{fc}-{i8}')
+    ok = runner.RunResult('a', 'gfortran', False, runner.PASS)
+    bad = runner.RunResult('b', 'gfortran', False, runner.DIFF)
+    # pre-existing stale FAIL cache for b
+    (tmp_path / 'b_i4_gfortran.json').write_text(json.dumps(
+        {'test': 'b', 'status': 'DIFF', 'fingerprint': 'old'}))
+    runner.save_results([ok, bad], tmp_path)
+    assert (tmp_path / 'a_i4_gfortran.json').exists()
+    assert not (tmp_path / 'b_i4_gfortran.json').exists()  # FAIL not cached
+
+
+def test_load_cached_rejects_non_pass_entries(tmp_path, monkeypatch):
+    """Old FAIL cache entries (written by earlier versions) never match."""
+    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(runner, '_fingerprint', lambda t, fc, i8: 'same')
+    (tmp_path / 'x_i4_gfortran.json').write_text(json.dumps(
+        {'fingerprint': 'same', 'status': 'DIFF', 'test': 'x',
+         'fc': 'gfortran', 'int8': False}))
+    assert runner._load_cached('x', 'gfortran', False) is None

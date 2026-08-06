@@ -154,6 +154,9 @@ scripts_v2/run.py report                   # 汇总 results/
     src/ 改动若未改变某测试的 .cpp 集合 → 该测试跳过编译+运行(冗余);
     多文件测试按整个产物集合判定。`MISSING-ARTIFACTS`(转换失败)
     永不命中 —— 失败的转换不被缓存,每次重试。
+  - **缓存只记录最后一次 PASS**:FAIL/DIFF/TIMEOUT/BUILD_FAIL 不产生
+    指纹(save_results 删除其缓存文件),失败的测试每次调用都真跑,
+    直到通过;旧的非 PASS 缓存条目在 load 时一律拒绝。
   - unit / convert_only 无运行产物,保持保守指纹(测试源内容 +
     src/ mtime)。
 

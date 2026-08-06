@@ -78,3 +78,13 @@ MY_FLOW = ['todo_parse',
 | run.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |
 | tdd 迭代 | 无上限 | --max-iterations / --max-entry-attempts |
+
+## Git 钩子(scripts_v2 自测门禁)
+
+提交暂存区涉及 `scripts_v2/` 时,pre-commit 钩子强制跑 `scripts_v2/tests/`
+单测套件(约 0.6s),失败则阻止提交。钩子脚本在 `.githooks/pre-commit`(已入库):
+
+```bash
+git config core.hooksPath .githooks   # 启用(新 clone 后执行一次)
+git commit --no-verify                # 有意绕过(如 WIP)
+```

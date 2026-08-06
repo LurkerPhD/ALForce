@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Enforce the scripts_v2 test suite before any commit that touches
+# scripts_v2/ (the v2 scripts are themselves tested — this keeps them so).
+#
+# Enabled via:  git config core.hooksPath .githooks
+# Bypass (deliberate, e.g. WIP):  git commit --no-verify
+set -u
+
+if ! echo "$(git diff --cached --name-only)" | grep -q '^scripts_v2/'; then
+    exit 0
+fi
+
+echo "[pre-commit] scripts_v2/ changed — running scripts_v2 test suite..."
+if ! python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider --no-cov; then
+    echo "[pre-commit] FAILED: scripts_v2 tests must pass."
+    echo "[pre-commit] (override with: git commit --no-verify)"
+    exit 1
+fi
+echo "[pre-commit] scripts_v2 tests OK."
+exit 0

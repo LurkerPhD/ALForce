@@ -247,6 +247,16 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.EOF:
                 break
 
+            # Per-unit state reset (audit finding 5 — cross-unit pollution):
+            # PARAMETER values, NAMELIST group names and any residual COMMON
+            # declarations are unit-scoped in Fortran.  Reset at every
+            # top-level unit boundary so unit A's PARAMETER (N=5) cannot
+            # leak into unit B's CHARACTER*(N).
+            self._param_values = {}
+            self._namelist_groups = set()
+            if hasattr(self, '_pending_decls'):
+                self._pending_decls = []
+
             # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             stmt_label = 0
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
@@ -496,6 +506,14 @@ class FortranParser(_ExprMixin):
                     # After END, skip any stray identifier/whitespace at unit boundary
                     while self.peek().kind == TokenKind.IDENTIFIER:
                         self.advance()
+                    # Drain any COMMON declarations that were stored as pending
+                    # (e.g. the second block of a multi-block COMMON statement
+                    # that was the unit's last statement).  Without this the
+                    # pending list leaks into the next unit's body (audit
+                    # finding 5 — cross-unit state pollution).
+                    if hasattr(self, '_pending_decls') and self._pending_decls:
+                        body.extend(self._pending_decls)
+                        self._pending_decls = []
                     break
 
             # Check for CONTAINS — stop body parsing; subroutine/function parser handles it

@@ -763,7 +763,17 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         tests = [tests]
 
     unit_tests = [t for t in tests if classify_test(t) == KIND_UNIT]
-    build_tests = [t for t in tests if classify_test(t) != KIND_UNIT]
+    # convert-only and custom tests are CONFIG-INDEPENDENT: they validate
+    # conversion / self-run behaviour, not per-(fc, int8) ABI results.
+    # Run them ONCE (under the first config), before the 4-config e2e
+    # sweep; their single result is reused for every config so the stem
+    # table counts them once.
+    single_kinds = [t for t in tests
+                    if classify_test(t) in (KIND_CONVERT_ONLY, KIND_CUSTOM)]
+    build_tests = [t for t in tests
+                   if classify_test(t) not in (KIND_UNIT,
+                                               KIND_CONVERT_ONLY,
+                                               KIND_CUSTOM)]
 
     results: list[RunResult] = []
     for t in unit_tests:
@@ -773,6 +783,24 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         results.append(r)
         if on_result:
             on_result(r)
+
+    if single_kinds:
+        int8_modes = [False, True] if int8 is None \
+            else ([True] if int8 == 8 else [False])
+        fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+        # first (fc, int8) of the requested matrix
+        first_i8 = int8_modes[0]
+        first_fc = fc_list[0]
+        single = run_config(first_fc, first_i8, single_kinds, jobs=jobs,
+                            mode=mode, cc=cc, on_result=on_result)
+        # config-independent: replicate the same result for every config
+        # so callers see a result per (test, config) as before.
+        for i8 in int8_modes:
+            for f in fc_list:
+                for r in single:
+                    dup = RunResult(r.test, f, i8, r.status,
+                                    elapsed=r.elapsed, detail=r.detail)
+                    results.append(dup)
 
     if build_tests:
         int8_modes = [False, True] if int8 is None \

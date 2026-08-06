@@ -94,17 +94,12 @@ macro(deepf2c_setup)
         "${F2C_PROJ_ROOT}/src/runtime/*.h")
     set(F2C_RUNTIME_HDRS "${F2C_RUNTIME_HDRS}" CACHE INTERNAL "")
 
-    # Pipeline Python scripts
+    # Pipeline Python scripts — every src/ .py (any change must re-run the
+    # converter; a partial GLOB here silently masks src/ fixes behind stale
+    # generated artifacts).
     file(GLOB_RECURSE F2C_PIPELINE_DEPS
         "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py"
-        "${F2C_PROJ_ROOT}/src/pipeline*.py"
-        "${F2C_PROJ_ROOT}/src/ast_nodes.py"
-        "${F2C_PROJ_ROOT}/src/steps/*.py"
-        "${F2C_PROJ_ROOT}/src/codegen/*.py"
-        "${F2C_PROJ_ROOT}/src/parser/*.py"
-        "${F2C_PROJ_ROOT}/src/lexer/*.py"
-        "${F2C_PROJ_ROOT}/src/semantic/*.py"
-        "${F2C_PROJ_ROOT}/src/transformer/*.py")
+        "${F2C_PROJ_ROOT}/src/*.py")
     set(F2C_PIPELINE_DEPS "${F2C_PIPELINE_DEPS}" CACHE INTERNAL "")
 
     message(STATUS "  deepf2c setup: root=${F2C_PROJ_ROOT}  fc=${FC_COMPILER}")

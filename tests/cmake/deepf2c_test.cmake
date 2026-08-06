@@ -110,6 +110,26 @@ macro(deepf2c_setup)
     message(STATUS "  deepf2c setup: root=${F2C_PROJ_ROOT}  fc=${FC_COMPILER}")
 endmacro()
 
+# ── UTF-8-safe COMMON-block detection ─────────────────────────────
+# CMake's file(STRINGS) splits lines that contain multibyte characters,
+# which can promote a "COMMON/" substring inside a Chinese comment into a
+# false positive (the fragment becomes a line of its own starting with a
+# space, matching the fixed-form COMMON regex).  file(READ) preserves raw
+# bytes, so read the whole file, split on newlines, and regex each line.
+function(deepf2c_has_common out_var src)
+    set(${out_var} FALSE)
+    file(READ "${src}" _content)
+    string(REPLACE "\n" ";" _lines "${_content}")
+    foreach(_l IN LISTS _lines)
+        string(REGEX MATCH "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/" _m "${_l}")
+        if(_m)
+            set(${out_var} TRUE)
+            break()
+        endif()
+    endforeach()
+    set(${out_var} ${${out_var}} PARENT_SCOPE)
+endfunction()
+
 function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
     set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py")
     foreach(f ${source_files})
@@ -159,11 +179,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     file(STRINGS "${FORT_SRC_ABS}" _conv_marker REGEX "CONVERT_ONLY")
     if(_conv_marker)
         # Check for COMMON blocks → common_blocks.cpp is also generated
-        set(HAS_COMMON FALSE)
-        file(STRINGS "${FORT_SRC_ABS}" _common_lines REGEX "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/")
-        if(_common_lines)
-            set(HAS_COMMON TRUE)
-        endif()
+        deepf2c_has_common(HAS_COMMON "${FORT_SRC_ABS}")
         set(CONVERT_OUTPUTS "${CPP_OUT}" "${HDR_OUT}")
         if(HAS_COMMON)
             list(APPEND CONVERT_OUTPUTS "${GEN_DIR}/common_blocks.cpp")
@@ -190,11 +206,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
 
     # Check for COMMON blocks → common_blocks.cpp
-    set(HAS_COMMON FALSE)
-    file(STRINGS "${FORT_SRC_ABS}" _common_lines REGEX "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/")
-    if(_common_lines)
-        set(HAS_COMMON TRUE)
-    endif()
+    deepf2c_has_common(HAS_COMMON "${FORT_SRC_ABS}")
 
     # ── 1. Fortran executable ──────────────────────────────────
     add_executable(f2c_${NAME}_${FC_COMPILER} "${FORT_SRC_ABS}")
@@ -324,7 +336,7 @@ function(deepf2c_add_convert NAME)
     # Check for COMMON blocks → common_blocks.cpp
     set(HAS_COMMON FALSE)
     foreach(f ${CONVERT_INPUTS})
-        file(STRINGS "${f}" _c REGEX "^[^cC*!][^!]*[Cc][Oo][Mm][Mm][Oo][Nn][ \\t]*/")
+        deepf2c_has_common(_c "${f}")
         if(_c)
             set(HAS_COMMON TRUE)
         endif()

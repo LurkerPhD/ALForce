@@ -6,7 +6,7 @@ Subcommands:
   run [tests...]            run tests (default: all) and save results/
       --filter STR  --fc FC  -i 4|8  -j N  --mode debug|release  --cc CC
   update                    run all configs + pytest unit tests, write
-                            todo_v2.md from the failures
+                            todo_v2.yml from the failures
   report                    summarize saved results/
 
 Exit code: any FAIL/DIFF/TIMEOUT/BUILD_FAIL/NOT_FOUND → 1 (never 0 on
@@ -28,7 +28,7 @@ from edd import log
 from edd.log import C, ts  # noqa: E402
 
 RESULTS_DIR = PROJECT_ROOT / 'results'
-TODO_PATH = PROJECT_ROOT / 'todo_v2.md'
+TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
 
 BAD_STATUSES = {runner.BUILD_FAIL, runner.DIFF, runner.TIMEOUT,
                 runner.NOT_FOUND}
@@ -89,6 +89,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_update(args) -> int:
+    todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md', TODO_PATH)
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode)
     runner.save_results(results, RESULTS_DIR)
@@ -103,12 +104,12 @@ def cmd_update(args) -> int:
     try:
         entries = todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
-        log.error(f"existing todo_v2.md invalid: {e}")
+        log.error(f"existing todo_v2.yml invalid: {e}")
         entries = []
     entries = todo_v2.sync_with_results(entries, results, known, bl_all)
     todo_v2.write(TODO_PATH, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    log.info(f"{C['green']}todo_v2.md updated{C['reset']} — {n_open} open entries")
+    log.info(f"{C['green']}todo_v2.yml updated{C['reset']} — {n_open} open entries")
     return 1 if n_open else 0
 
 
@@ -151,7 +152,7 @@ def main() -> int:
                        help='one progress line per test, config-tagged')
     p_run.set_defaults(func=cmd_run)
 
-    p_upd = sub.add_parser('update', help='run all + write todo_v2.md')
+    p_upd = sub.add_parser('update', help='run all + write todo_v2.yml')
     p_upd.add_argument('--fc', default=None)
     p_upd.add_argument('-i', type=int, choices=[4, 8], default=None)
     p_upd.add_argument('-j', '--jobs', type=int, default=16)

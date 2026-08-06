@@ -193,7 +193,7 @@ def gap_commit(ctx) -> str:
         log.ok(f"Committed gap test: {msg}")
     else:
         log.warn(f"git commit gap: {out[-200:]}")
-    # Register in todo_v2.md (kind = gap format) for the tdd phase
+    # Register in todo_v2.yml (kind = gap format) for the tdd phase
     first_fmt = sorted(ctx.gap_tests)[0]
     gap_name = f'gap_{ctx.stem}' if not ctx.baseline else ctx.report_id
     import time
@@ -201,7 +201,7 @@ def gap_commit(ctx) -> str:
         id=gap_name, status='open', kind=first_fmt, stem=ctx.stem,
         test=gap_name, fail_type=ctx.fail_status, configs=[],
         created=time.strftime('%Y-%m-%d %H:%M:%S'))
-    todo_v2.add_entry(root / 'todo_v2.md', entry)
+    todo_v2.add_entry(root / 'todo_v2.yml', entry)
     ctx.gap_done = True
     ctx.gap_entry_id = gap_name
     return NEXT
@@ -250,7 +250,7 @@ def gap_verify_tdd(ctx) -> str:
         ctx.fix_outcome = 'retry'
         return RETRY
     try:
-        entries = todo_v2.parse(root / 'todo_v2.md')
+        entries = todo_v2.parse(root / 'todo_v2.yml')
         entry = next((e for e in entries if e.id == ctx.gap_entry_id), None)
         done = entry is not None and entry.status == 'done'
     except todo_v2.TodoFormatError:

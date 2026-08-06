@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """scripts_v2/tdd_loop.py — deterministic TDD fix flow (v2, flow-composed).
 
-Runs the TDD_FLOW: every open todo_v2.md entry goes through the fixed
+Runs the TDD_FLOW: every open todo_v2.yml entry goes through the fixed
 agent sequence (task book → report contract → git guard → regression →
 full-suite gate → commit → done), bounded per-entry attempts.
 
@@ -49,7 +49,9 @@ def main() -> int:
         return commit_entry(args)
     if args.reopen:
         try:
-            todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.md', args.reopen)
+            todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md',
+                                    PROJECT_ROOT / 'todo_v2.yml')
+            todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.yml', args.reopen)
             log.ok(f"条目 {args.reopen} 已重新打开为 open", indent=0)
             return 0
         except todo_v2.TodoFormatError as e:
@@ -57,7 +59,7 @@ def main() -> int:
             return 2
 
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,
-                  todo_path=PROJECT_ROOT / 'todo_v2.md')
+                  todo_path=PROJECT_ROOT / 'todo_v2.yml')
     if getattr(args, 'entry', None):
         # Focus mode: only the named entry, bounded attempt series.
         flow = ['todo_parse', 'todo_focus_entry',

@@ -1,28 +1,31 @@
-"""todo_v2.md: Markdown + YAML-metadata todo list.
+"""todo_v2.yml: the full test-status table, pure YAML.
 
-The YAML block is the machine truth; the prose below the header is for
-humans and never parsed.  Format errors are fatal (never silently ignored),
-so a corrupted file stops the loop instead of derailing it.
+Every test has one entry; ``update`` only moves entries between
+open/done/skip; human-managed entries (kind=requirement, ...) are never
+touched.  The machine truth is the whole file — no prose sections.
 
 Layout::
 
-    ### <id>
+    updated: 2026-08-06 14:47:24
+    generator: scripts_v2/test.py update
+    entries:
+      - id: gap_fndpnt
+        status: open
+        kind: e2e_single
+        test: gap_fndpnt
+        fail_type: BUILD_FAIL
+        configs: [i4_gfortran]
+        created: '2026-08-06 10:57:24'
+      - id: req_manual_audit      # human-managed, untouched by update
+        status: open
+        kind: requirement
+        body: |
+          - [ ] 人工审计 COMMON 布局
 
-    ```yaml
-    id: gap_ifp1g
-    status: open          # open | done | skip
-    kind: test_case       # test_case | unit_test | requirement
-    stem: ifp1g
-    test: gap_ifp1g
-    fail_type: BUILD_FAIL # BUILD_FAIL|DIFF|TIMEOUT|CRASHED|F2C_FAIL|UNIT|OTHER
-    configs: [i8_gfortran]
-    log_path: ""
-    created: "2026-08-06 10:57:24"
-    retries: 0
-    ```
-
-    - [ ] human-readable prose (not parsed)
+Format errors are fatal (never silently ignored), so a corrupted file
+stops the loop instead of derailing it.
 """
+
 
 
 import re
@@ -45,7 +48,7 @@ _FENCE_CLOSE = '```'
 
 
 class TodoFormatError(Exception):
-    """Raised when todo_v2.md violates the format contract."""
+    """Raised on any structural problem in the todo file (fatal)."""
 
 
 @dataclass
@@ -63,125 +66,176 @@ class Entry:
     body: str = ''  # human-readable prose, not parsed
 
 
-# ── Parsing / writing ─────────────────────────────────────────
+def _to_dict(e: Entry) -> dict:
+    """Serialize an entry, omitting default/empty fields (compact file)."""
+    d = {'id': e.id, 'status': e.status, 'kind': e.kind}
+    if e.stem:
+        d['stem'] = e.stem
+    if e.test:
+        d['test'] = e.test
+    if e.fail_type and e.fail_type != 'OTHER':
+        d['fail_type'] = e.fail_type
+    if e.configs:
+        d['configs'] = e.configs
+    if e.log_path:
+        d['log_path'] = e.log_path
+    if e.created:
+        d['created'] = e.created
+    if e.retries:
+        d['retries'] = e.retries
+    if e.body:
+        d['body'] = e.body
+    return d
+
+
+def _from_dict(d: dict) -> Entry:
+    return Entry(
+        id=d['id'],
+        status=d.get('status', 'open'),
+        kind=d.get('kind', 'test_case'),
+        stem=d.get('stem', ''),
+        test=d.get('test', ''),
+        fail_type=d.get('fail_type', 'OTHER'),
+        configs=list(d.get('configs', [])),
+        log_path=d.get('log_path', ''),
+        created=d.get('created', ''),
+        retries=d.get('retries', 0),
+        body=d.get('body', ''),
+    )
+
+
 def parse(path: Path) -> list[Entry]:
-    """Parse todo_v2.md into entries. Raises TodoFormatError on any
-    structural violation (missing YAML block, missing required field, ...).
-    """
+    """Parse the pure-YAML table.  Any structural problem is fatal."""
     if not path.exists():
         return []
-    lines = path.read_text(encoding='utf-8').split('\n')
-
+    try:
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    except yaml.YAMLError as e:
+        raise TodoFormatError(f"{path.name} yaml parse error: {e}")
+    if not isinstance(data, dict) or 'entries' not in data:
+        raise TodoFormatError(f"{path.name}: missing 'entries' list")
+    entries_raw = data['entries']
+    if not isinstance(entries_raw, list):
+        raise TodoFormatError(f"{path.name}: 'entries' must be a list")
+    seen: set[str] = set()
     entries: list[Entry] = []
-    i = 0
-    n = len(lines)
-    while i < n:
-        m = _HEADER_RE.match(lines[i].rstrip())
-        if not m:
-            i += 1
-            continue
-        entry_id = m.group(1).strip()
-        # Find the yaml fence after this header (before the next header)
-        j = i + 1
-        while j < n and not _HEADER_RE.match(lines[j].rstrip()):
-            if lines[j].strip() == _FENCE:
-                break
-            j += 1
-        if j >= n or lines[j].strip() != _FENCE:
-            raise TodoFormatError(
-                f"entry '{entry_id}' has no ```yaml block after its header")
-        # Collect yaml body
-        k = j + 1
-        yaml_lines = []
-        while k < n and lines[k].strip() != _FENCE_CLOSE:
-            yaml_lines.append(lines[k])
-            k += 1
-        if k >= n:
-            raise TodoFormatError(f"entry '{entry_id}' yaml block is not closed")
-        # Human prose after the yaml block, up to the next header
-        body_lines = []
-        kk = k + 1
-        while kk < n and not _HEADER_RE.match(lines[kk].rstrip()):
-            body_lines.append(lines[kk])
-            kk += 1
-        try:
-            meta = yaml.safe_load('\n'.join(yaml_lines)) or {}
-        except yaml.YAMLError as e:
-            raise TodoFormatError(f"entry '{entry_id}' yaml parse error: {e}")
-        if not isinstance(meta, dict):
-            raise TodoFormatError(f"entry '{entry_id}' yaml block must be a mapping")
+    for i, raw in enumerate(entries_raw):
+        if not isinstance(raw, dict):
+            raise TodoFormatError(f"{path.name}: entry #{i} must be a mapping")
         for f in REQUIRED_FIELDS:
-            if f not in meta:
-                raise TodoFormatError(f"entry '{entry_id}' missing required field '{f}'")
-        if meta['status'] not in VALID_STATUS:
-            raise TodoFormatError(f"entry '{entry_id}' bad status: {meta['status']}")
-        if meta['kind'] not in VALID_KIND:
-            raise TodoFormatError(f"entry '{entry_id}' bad kind: {meta['kind']}")
-        if meta.get('id') != entry_id:
+            if f not in raw:
+                raise TodoFormatError(
+                    f"{path.name}: entry #{i} missing required field '{f}'")
+        if raw['status'] not in VALID_STATUS:
             raise TodoFormatError(
-                f"entry id mismatch: header '{entry_id}' vs yaml '{meta.get('id')}'")
-        entries.append(Entry(
-            id=meta['id'],
-            status=meta['status'],
-            kind=meta['kind'],
-            stem=meta.get('stem', ''),
-            test=meta.get('test', ''),
-            fail_type=meta.get('fail_type', 'OTHER'),
-            configs=list(meta.get('configs', [])),
-            log_path=meta.get('log_path', ''),
-            created=meta.get('created', ''),
-            retries=int(meta.get('retries', 0)),
-            body='\n'.join(body_lines).strip(),
-        ))
-        i = kk
+                f"{path.name}: entry '{raw['id']}' bad status: {raw['status']}")
+        if raw['kind'] not in VALID_KIND:
+            raise TodoFormatError(
+                f"{path.name}: entry '{raw['id']}' bad kind: {raw['kind']}")
+        if raw['id'] in seen:
+            raise TodoFormatError(
+                f"{path.name}: duplicate entry id: {raw['id']}")
+        seen.add(raw['id'])
+        entries.append(_from_dict(raw))
     return entries
 
 
-def _entry_block(e: Entry) -> str:
-    yaml_text = yaml.safe_dump({
-        'id': e.id, 'status': e.status, 'kind': e.kind,
-        'stem': e.stem, 'test': e.test, 'fail_type': e.fail_type,
-        'configs': e.configs, 'log_path': e.log_path,
-        'created': e.created, 'retries': e.retries,
-    }, sort_keys=False, allow_unicode=True).rstrip()
-    return f"### {e.id}\n\n{_FENCE}\n{yaml_text}\n{_FENCE_CLOSE}\n"
-
-
 def write(path: Path, entries: list[Entry]) -> None:
-    """Serialize entries back to todo_v2.md (preserving order)."""
-    parts = [
-        "# DeepF2C 待办列表 (v2)",
-        "",
-        f"> 更新: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        "> 生成: scripts_v2/test.py update",
-        "",
-    ]
-    n_open = sum(1 for e in entries if e.status == 'open')
-    n_done = sum(1 for e in entries if e.status == 'done')
-    n_skip = sum(1 for e in entries if e.status == 'skip')
-    parts += ["## 统计", "", f"- open: {n_open}", f"- done: {n_done}",
-              f"- skip: {n_skip}", ""]
-    parts.append("## open\n")
-    for e in entries:
-        if e.status == 'open':
-            parts.append(_entry_block(e))
-            if e.body:
-                parts.append(e.body)
-            parts.append("")
-    parts.append("## done\n")
-    for e in entries:
-        if e.status == 'done':
-            parts.append(_entry_block(e))
-            parts.append("")
-    parts.append("## skip\n")
-    for e in entries:
-        if e.status == 'skip':
-            parts.append(_entry_block(e))
-            parts.append("")
-    path.write_text('\n'.join(parts), encoding='utf-8')
+    """Serialize the table (open → done → skip, id-sorted within each)."""
+    rank = {'open': 0, 'done': 1, 'skip': 2}
+    ordered = sorted(entries, key=lambda e: (rank.get(e.status, 9), e.id))
+    data = {
+        'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'generator': 'scripts_v2/test.py update',
+        'entries': [_to_dict(e) for e in ordered],
+    }
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False,
+                          default_flow_style=False)
+    path.write_text(f"# DeepF2C 待办列表 (v2) — full test status table\n{text}",
+                    encoding='utf-8')
 
 
-# ── Queries / mutations ───────────────────────────────────────
+def _parse_markdown(path: Path) -> list[Entry]:
+    """Legacy parser for the old todo_v2.md layout — used only by
+    :func:`migrate_legacy`."""
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding='utf-8').splitlines()
+    n = len(lines)
+    entries: list[Entry] = []
+    entry_id = None
+    yaml_lines: list[str] = []
+    body_lines: list[str] = []
+    k = 0
+    while k < n:
+        line = lines[k]
+        m = _HEADER_RE.match(line.rstrip())
+        if m:
+            if entry_id is not None:
+                entries.append(_finish_legacy_entry(
+                    entry_id, yaml_lines, body_lines))
+            entry_id = m.group(1)
+            yaml_lines, body_lines = [], []
+        elif entry_id is not None and line.strip() == _FENCE:
+            k += 1
+            while k < n and lines[k].strip() != _FENCE_CLOSE:
+                yaml_lines.append(lines[k])
+                k += 1
+            if k >= n:
+                raise TodoFormatError(
+                    f"entry '{entry_id}' yaml block is not closed")
+        elif entry_id is not None and not line.strip().startswith(('###', '##')):
+            body_lines.append(line)
+        k += 1
+    if entry_id is not None:
+        entries.append(_finish_legacy_entry(entry_id, yaml_lines, body_lines))
+    return entries
+
+
+def _finish_legacy_entry(entry_id: str, yaml_lines: list[str],
+                         body_lines: list[str]) -> Entry:
+    try:
+        meta = yaml.safe_load('\n'.join(yaml_lines)) or {}
+    except yaml.YAMLError as e:
+        raise TodoFormatError(f"entry '{entry_id}' yaml parse error: {e}")
+    if not isinstance(meta, dict):
+        raise TodoFormatError(f"entry '{entry_id}' yaml block must be a mapping")
+    for f in REQUIRED_FIELDS:
+        if f not in meta:
+            raise TodoFormatError(
+                f"entry '{entry_id}' missing required field '{f}'")
+    if meta['status'] not in VALID_STATUS:
+        raise TodoFormatError(f"entry '{entry_id}' bad status: {meta['status']}")
+    if meta['kind'] not in VALID_KIND:
+        raise TodoFormatError(f"entry '{entry_id}' bad kind: {meta['kind']}")
+    e = Entry(
+        id=meta['id'],
+        status=meta['status'],
+        kind=meta['kind'],
+        stem=meta.get('stem', ''),
+        test=meta.get('test', ''),
+        fail_type=meta.get('fail_type', 'OTHER'),
+        configs=list(meta.get('configs', [])),
+        log_path=meta.get('log_path', ''),
+        created=meta.get('created', ''),
+        retries=meta.get('retries', 0),
+        body=meta.get('body', ''),
+    )
+    if body_lines and not e.body:
+        e.body = '\n'.join(body_lines).strip('\n')
+    return e
+
+
+def migrate_legacy(md_path: Path, yml_path: Path) -> bool:
+    """One-time migration of the old todo_v2.md layout to pure YAML."""
+    if yml_path.exists() or not md_path.exists():
+        return False
+    entries = _parse_markdown(md_path)
+    write(yml_path, entries)
+    md_path.unlink()
+    return True
+
+
 def next_open(entries: list[Entry]) -> Entry | None:
     for e in entries:
         if e.status == 'open':

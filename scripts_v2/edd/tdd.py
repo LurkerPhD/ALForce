@@ -2,7 +2,7 @@
 
 The agent is treated as a constrained worker: a fixed task book, a fixed
 output contract (report.json), and script-side post-checks.  All git
-operations and todo_v2.md mutations are done by the script, never by the
+operations and todo_v2.yml mutations are done by the script, never by the
 agent.
 """
 
@@ -31,13 +31,13 @@ TASK_TEMPLATE = """你是 deepf2c 的修复执行器。严格按以下固定步�
 - 失败日志: {log_path}  # 空 = 无
 
 ## 固定步骤(顺序执行,不可跳过、不可增删)
-① 读取上下文:todo_v2.md 中该条目、失败日志(若有)、源码(stem 对应文件或 tests/ 下测试)、cpp_candidates/ 中生成的对应 .cpp
+① 读取上下文:todo_v2.yml 中该条目、失败日志(若有)、源码(stem 对应文件或 tests/ 下测试)、cpp_candidates/ 中生成的对应 .cpp
 ② 只修改 src/(含 src/runtime/)下的文件,修复根因
 ③ 局部验证:只允许运行单个或子集测试验证
    - test_case 类: scripts_v2/test.py run {test} [--fc <fc>] [-i 4|8](按失败配置)
    - unit_test 类: pytest tests/unit/ 下对应测试文件
 ④ 把修复结果写入报告文件 {report_path}(JSON,契约见下)
-⑤ 停止。禁止:git 操作(add/commit/push/checkout)、修改 tests/ 或 todo_v2.md 或 config.json、
+⑤ 停止。禁止:git 操作(add/commit/push/checkout)、修改 tests/ 或 todo_v2.yml 或 config.json、
    运行全量回归、修改本任务书之外的文件
 
 ## 报告契约(必须写到 {report_path})
@@ -139,9 +139,9 @@ def commit_entry(args) -> int:
     root = PROJECT_ROOT
     entry_id = args.commit
     try:
-        entries = todo_v2.parse(root / 'todo_v2.md')
+        entries = todo_v2.parse(root / 'todo_v2.yml')
     except todo_v2.TodoFormatError as e:
-        log.error(f"todo_v2.md format: {e}")
+        log.error(f"todo_v2.yml format: {e}")
         return 2
     entry = next((e for e in entries if e.id == entry_id), None)
     if entry is None:

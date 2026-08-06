@@ -54,27 +54,12 @@ def test_bump_retries_and_skip(todo_path):
 
 
 def test_prose_body_roundtrip(todo_path):
-    todo_path.write_text("""### gap_x
-
-```yaml
-id: gap_x
-status: open
-kind: test_case
-stem: x
-test: gap_x
-fail_type: DIFF
-configs: [i4_gfortran]
-created: "2026-08-06"
-retries: 0
-```
-
-- [ ] 这是人工写的描述
-- 多行正文
-""", encoding='utf-8')
-    p = todo_v2.parse(todo_path)
-    assert p[0].body == '- [ ] 这是人工写的描述\n- 多行正文'
-    todo_v2.write(todo_path, p)
-    assert '- [ ] 这是人工写的描述' in todo_v2.parse(todo_path)[0].body
+    entries = [todo_v2.Entry(id='gap_x', status='open', kind='test_case',
+                             test='gap_x',
+                             body='- [ ] 这是人工写的描述\n- 多行正文')]
+    todo_v2.write(todo_path, entries)
+    assert todo_v2.parse(todo_path)[0].body \
+        == '- [ ] 这是人工写的描述\n- 多行正文'
 
 
 def test_mark_reopen(todo_path):

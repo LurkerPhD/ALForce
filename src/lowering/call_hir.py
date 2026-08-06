@@ -11,13 +11,13 @@ from typing import Dict, List, Optional
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppCompound, CppParam, CppVarDecl,
-    CppGoto, CppIf, CppLambda,
+    CppGoto, CppIf, CppFor,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppF2CAbiCall, CppDataRef,
     CppAddrOf, CppReinterpretCast, CppVariableRef,
     CppLiteral, CppFunctionCall, CppFunctionPtrCall, CppStringLen,
-    CppBinaryOp, CppF2CArg,
+    CppBinaryOp, CppF2CArg, CppFortranArrayRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
@@ -358,40 +358,69 @@ def _lower_builtin_runtime(name: str, stmt, ctx: LowerContext) -> Optional[List[
 # ── ELEMENTAL function call expansion ──────────────────────────────
 
 def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower an ELEMENTAL function call with array arguments.
+    """Lower an ELEMENTAL procedure call (CALL statement) with array
+    arguments.
 
-    Generates an f2c::ido(1, N, [&](auto idx) { return func(...); })
-    wrapper to expand element-wise.
+    Generates an ``f2c::ido(1, N, [&](int _i) { proc(...); })`` wrapper
+    that expands element-wise, mirroring the expression-level elemental
+    lowering in ``expr_hir._lower_elemental_expr_call``.  This is the
+    statement form for ``CALL elem_sub(array)`` (elemental functions
+    arrive through the expression path).
     """
+    from src.hir.nodes import HirVariable as _HirVar
+    from src.intrinsics import runtime_name as _rn
+
     def _expr(a):
         return a.expr if hasattr(a, 'expr') else a
 
     raw_args = [_expr(a) for a in stmt.args]
-    arg_exprs = []
-    for a in raw_args:
-        e = lower_expr(a, ctx)
-        if e is None:
-            e = _NULLPTR
-        arg_exprs.append(e)
+    gs = ctx.global_symbols
 
-    # If no array args, emit normal call
-    is_array_call = False
+    # Determine loop size from the first array argument (whole-array ref).
+    array_size = 0
     for a in raw_args:
-        if hasattr(a, 'name'):
-            gs = ctx.global_symbols
+        if isinstance(a, _HirVar) and a.name:
             sym = gs.get(a.name.lower())
-            if sym and sym.is_array:
-                is_array_call = True
-                break
-    if not is_array_call:
-        call_args = [CppF2CArg(inner=e) for e in arg_exprs]
+            if sym and sym.is_array and sym.dimensions:
+                d = sym.dimensions[0]
+                if d.upper is not None and d.lower is not None:
+                    array_size = d.upper - d.lower + 1
+                elif d.upper is not None:
+                    array_size = d.upper
+                if array_size > 0:
+                    break
+
+    if array_size <= 0:
+        # No array argument / unknown extent: emit a plain ABI call.
+        call_args = [CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR)
+                     for a in raw_args]
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=call_args))]
 
-    # Elemental: wrap in f2c::ido
-    call_expr = CppF2CAbiCall(name=name, args=[CppF2CArg(inner=a) for a in arg_exprs])
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=_rn("elemental"),
-        args=[CppLiteral(value="1"), CppLiteral(value="0"),
-              CppLambda(name="", params=[],
-                        body=[CppExprStmt(expr_obj=call_expr)],
-                        return_type=CppFundamentalType("auto", 0))]))]
+    # Elemental: wrap the per-element ABI call in f2c::ido.  Array args
+    # are indexed by the loop variable; scalars pass through unchanged.
+    loop_var = CppVariableRef(name="_i")
+    call_args = []
+    for a in raw_args:
+        if isinstance(a, _HirVar) and a.name:
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array:
+                call_args.append(CppF2CArg(
+                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var])))
+                continue
+        lowered = lower_expr(a, ctx) or _NULLPTR
+        call_args.append(CppF2CArg(inner=lowered))
+
+    mod_name = ctx.module_proc_map.get(name, "")
+    call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
+
+    # Elemental CALL must run the per-element call immediately.  f2c::ido
+    # is a lazy implied-DO (it only executes when consumed by for_each),
+    # so emit a plain for loop over the element indices instead.
+    return [CppFor(
+        init="f2c_integer _i = 1",
+        cond_obj=CppBinaryOp(
+            left=CppVariableRef(name="_i"),
+            op=" <= ",
+            right=CppLiteral(value=str(array_size))),
+        incr="++_i",
+        body=[CppExprStmt(expr_obj=call_expr)])]

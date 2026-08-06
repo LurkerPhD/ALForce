@@ -1,7 +1,14 @@
-"""Logging: tee, timestamps, colors, log files.
+"""Logging: tee, timestamps, colors, and the UNIFIED output API.
 
-All progress output in v2 goes through this module so the format is
-uniform and the log layout is defined in one place.
+Every user-facing line in scripts_v2 goes through this module so the
+format is uniform:
+
+    {indent}{ts()} [{TAG}] {message}
+
+TAG is colored by level: OK(green), WARN(yellow), FAIL(red), ERROR(red),
+INFO(cyan), VERIFY OK/FAIL, agent.  Raw subprocess output uses ``raw()``
+(no decoration).  Default indent=1 (4 spaces) for module output; entry
+code may pass indent=0.
 """
 from __future__ import annotations
 
@@ -73,8 +80,52 @@ def ts(step_override: float | None = None) -> str:
     return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
 
+# ── Unified output API ────────────────────────────────────────
+_INDENT = '    '
+
+
+def _emit(tag: str, color_name: str, msg: str, indent: int) -> None:
+    prefix = _INDENT * indent
+    tag_c = color(tag, color_name)
+    print(f"{prefix}{ts()} [{tag_c}] {msg}")
+
+
+def info(msg: str, indent: int = 1) -> None:
+    _emit('INFO', 'cyan', msg, indent)
+
+
+def ok(msg: str, indent: int = 1) -> None:
+    _emit('OK', 'green', msg, indent)
+
+
+def warn(msg: str, indent: int = 1) -> None:
+    _emit('WARN', 'yellow', msg, indent)
+
+
+def fail(msg: str, indent: int = 1) -> None:
+    _emit('FAIL', 'red', msg, indent)
+
+
+def error(msg: str, indent: int = 0) -> None:
+    _emit('ERROR', 'red', msg, indent)
+
+
+def verify(ok_flag: bool, msg: str, indent: int = 1) -> None:
+    _emit('VERIFY OK' if ok_flag else 'VERIFY FAIL',
+          'green' if ok_flag else 'red', msg, indent)
+
+
+def agent(label: str, indent: int = 1) -> None:
+    _emit('agent', 'cyan', label, indent)
+
+
+def raw(msg: str) -> None:
+    """Undecorated passthrough (subprocess output, progress lines)."""
+    print(msg)
+
+
 def step_header(title: str) -> None:
-    """Section separator line with a title."""
+    """Compatibility alias for :func:`step` (older modules)."""
     print(f"  {'─' * 56}")
     print(f"  [{title}]")
 

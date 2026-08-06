@@ -23,7 +23,7 @@ Layout::
 
     - [ ] human-readable prose (not parsed)
 """
-from __future__ import annotations
+
 
 import re
 import time

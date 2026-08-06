@@ -10,7 +10,7 @@ Usage:
       [--batches N] [--suspect mis/a.f mis/b.f ...] [--resume]
       [-j N] [-m debug|release]
 """
-from __future__ import annotations
+
 
 import argparse
 import os
@@ -48,7 +48,7 @@ def main() -> None:
         args.jobs = cfg['jobs']
     log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
     log.reset_ts()
-    print(f"{log.ts()} Config: {Path(args.config).name}")
+    log.info(f"Config: {Path(args.config).name}")
 
     ctx = EddContext(cfg, args)
     sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))

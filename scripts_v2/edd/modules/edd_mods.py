@@ -3,14 +3,14 @@
 The main EDD loop is a composition of these module names (EDD_FLOW
 factory).  ctx is an EddContext; modules only touch the fields they own.
 """
-from __future__ import annotations
+
 
 import shutil
 from pathlib import Path
 
 import convert_project  # noqa: F401  (sys.path set by edd/__init__)
 
-from .. import bench
+from .. import bench, count
 from .. import build
 from .. import decision
 from .. import f2c as f2c_mod
@@ -19,8 +19,8 @@ from .. import reconcile
 from .. import state as st
 from ..config import PROJECT_ROOT
 from ..gitguard import check_critical_clean, git_status_all
-from ..log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, register
+from ..log import C
+from ..mod import NEXT, EXIT, ABORT, register
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
 
 
@@ -37,17 +37,17 @@ def stem_result_sig(ctx) -> str:
 def edd_git_critical(ctx) -> str:
     critical_dirty = check_critical_clean(PROJECT_ROOT)
     if critical_dirty:
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} Uncommitted changes in "
+        log.error(f"Uncommitted changes in "
               f"critical paths:")
         for f in critical_dirty[:20]:
-            print(f"      {f}")
+            log.raw(f"      {f}")
         if len(critical_dirty) > 20:
-            print(f"      ... and {len(critical_dirty) - 20} more")
+            log.raw(f"      ... and {len(critical_dirty) - 20} more")
         return ABORT
     gs = git_status_all(PROJECT_ROOT)
     non_critical = [f for f in gs['all'] if f not in critical_dirty]
     if non_critical:
-        print(f"{ts()} {C['yellow']}NOTE:{C['reset']} Non-critical paths have "
+        log.warn(f"Non-critical paths have "
               f"uncommitted changes ({len(non_critical)} file(s)) — continuing")
     return NEXT
 
@@ -63,7 +63,7 @@ def edd_prepare(ctx) -> str:
 def edd_ensure_candidates(ctx) -> str:
     if not ctx.cpp_candidates.exists() \
             or not list(ctx.cpp_candidates.rglob('*.cpp')):
-        print(f"{ts()} cpp_candidates not found — auto-running f2c pipeline ...")
+        log.info(f"cpp_candidates not found — auto-running f2c pipeline ...")
         f2c_mod.run(ctx, reset=(not ctx.args.resume), force=False,
                     timeout=7200, explicit=False)
     return NEXT
@@ -74,10 +74,10 @@ def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
     if ctx.args.reset:
         n = st.reset_all(ctx.stem_status)
-        print(f"{ts()} --reset: all {n} stems → TODO")
+        log.info(f"--reset: all {n} stems → TODO")
     elif ctx.args.retry:
         n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
-        print(f"{ts()} --retry: reset {n} stems → TODO")
+        log.info(f"--retry: reset {n} stems → TODO")
     all_sources = convert_project.scan_sources(ctx.cfg['source_dirs'])
     stem_to_subdir = convert_project.build_stem_map(
         all_sources, ctx.cfg['source_dirs'])
@@ -85,7 +85,7 @@ def edd_load_state(ctx) -> str:
         key = f"{stem_to_subdir[src.stem]}/{src.name}"
         ctx.stem_status.setdefault(key, st.STATE_TODO)
     ctx.save()
-    print(f"{ts()} EDD — {len(ctx.stem_status)} stems, "
+    log.info(f"EDD — {len(ctx.stem_status)} stems, "
           f"strategy={ctx.strategy}")
     return NEXT
 
@@ -102,9 +102,9 @@ def edd_ensure_origin(ctx) -> str:
 def bl_setup(ctx) -> str:
     n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
     log.step_header(st.color_status('baseline'))
-    print(f"    {ctx.stats_line()} stems")
+    log.raw(f"    {ctx.stats_line()} stems")
     log.reset_step_ts()
-    print(f"    {C['yellow']}baseline build → purging {ctx.build_curr}{C['reset']}")
+    log.raw(f"    {C['yellow']}baseline build → purging {ctx.build_curr}{C['reset']}")
     if ctx.build_curr.exists():
         shutil.rmtree(ctx.build_curr)
     reconcile.check_and_reconcile(ctx)
@@ -136,26 +136,23 @@ def bl_build_bench(ctx) -> str:
 
 @register
 def bl_classify(ctx) -> str:
-    bc = bench.parse_bench_counts(ctx.bl_output)
+    bc = count.BenchCounts.parse(ctx.bl_output)
     ctx.bl_bc = bc
     if not ctx.bl_ok:
         ctx.bl_status = st.STATE_BUILD
-    elif bc['crash'] > 0:
+    elif bc.crash > 0:
         ctx.bl_status = st.STATE_CRASHED
-    elif bc['timeout'] > 0:
+    elif bc.timeout > 0:
         ctx.bl_status = st.STATE_TIMEOUT
-    elif bc['diff'] > 0:
+    elif bc.diff > 0:
         ctx.bl_status = st.STATE_DIFF
     else:
         ctx.bl_status = st.STATE_PASS
-    tag = ctx.bl_status.lower()
-    cnt = bc.get(tag if tag in ('crash', 'timeout', 'diff') else 'p', bc['p'])
-    bench_tag = f"{st.color_status(ctx.bl_status)}({cnt})" if cnt \
-        else st.color_status(ctx.bl_status)
-    print(f"    {ts()} baseline {st.color_status(ctx.bl_status)}")
+    bench_tag = bc.format(ctx.bl_status)
+    log.info(f"baseline {st.color_status(ctx.bl_status)}")
     if ctx.bl_status != st.STATE_BUILD:
-        print(f"    {ts()} benchmark {bench_tag}")
-    print(f"    {ts()} log: {ctx.log_dir / 'baseline.log'}")
+        log.info(f"benchmark {bench_tag}")
+    log.info(f"log: {ctx.log_dir / 'baseline.log'}")
     return NEXT
 
 
@@ -175,28 +172,28 @@ def bl_apply(ctx) -> str:
             ctx.stem = 'baseline'
             ctx.log_path = ctx.log_dir / 'baseline.log'
             ctx.baseline = True
-            print(f"    {ts()} baseline {st.color_status(status)} — "
+            log.info(f"baseline {st.color_status(status)} — "
                   f"auto-fixing via build/benchmark log analysis")
             sig = _run_fix(ctx)
             if ctx.fix_outcome == 'giveup':
-                print(f"    {ts()} {C['red']}Baseline "
+                log.info(f"{C['red']}Baseline "
                       f"{st.color_status(status)} — auto-fix gave up — "
                       f"aborting{C['reset']}")
                 return ABORT
             ctx.stem_status.pop(st.BASELINE_KEY, None)
             ctx.save()
-            print(f"    {ts()} fix flow {ctx.fix_outcome} — re-running baseline")
+            log.info(f"fix flow {ctx.fix_outcome} — re-running baseline")
             return NEXT  # loop re-runs the baseline iteration
-        print(f"    {ts()} {C['red']}Baseline {st.color_status(status)} — "
+        log.info(f"{C['red']}Baseline {st.color_status(status)} — "
               f"aborting{C['reset']}")
         return ABORT
 
     # baseline PASS
     if ctx.advance == 0:
-        print(f"{ts()} --advance=0 — baseline done, exiting")
+        log.info(f"--advance=0 — baseline done, exiting")
         return EXIT
     if not decision.advance_next(ctx.stem_status, ctx.build_curr):
-        print(f"{ts()} All stems processed — exiting")
+        log.info(f"All stems processed — exiting")
         ctx.save()
         return EXIT
     ctx.save()
@@ -220,7 +217,7 @@ def _run_fix(ctx) -> str:
 @register
 def stem_select(ctx) -> str:
     if ctx.advance is not None and ctx.n_processed >= ctx.advance:
-        print(f"{ts()} --advance={ctx.advance} — processed "
+        log.info(f"--advance={ctx.advance} — processed "
               f"{ctx.n_processed} stems, exiting")
         return EXIT
     key = decision.select_next_stem(ctx.stem_status)
@@ -242,8 +239,8 @@ def stem_mark_wip(ctx) -> str:
         ctx.save()
     pass_wip = ctx.pass_wip_set()
     n_cpp, n_f = len(pass_wip), len(ctx.stem_status) - len(pass_wip)
-    print(f"  {'─' * 56}")
-    print(f"  [{st.color_status(ctx.stem_status[ctx.key])}] {ctx.key} "
+    log.raw(f"  {'─' * 56}")
+    log.raw(f"  [{st.color_status(ctx.stem_status[ctx.key])}] {ctx.key} "
           f"({n_cpp} cpp, {n_f} f)")
     return NEXT
 
@@ -256,7 +253,7 @@ def stem_reconcile_setup(ctx) -> str:
             shutil.rmtree(ctx.build_curr)
     elif ctx.use_latest and ctx.build_latest.exists() \
             and not ctx.build_curr.exists():
-        print(f"    copying {ctx.build_latest.name} → {ctx.build_curr.name} ...")
+        log.raw(f"    copying {ctx.build_latest.name} → {ctx.build_curr.name} ...")
         shutil.copytree(str(ctx.build_latest), str(ctx.build_curr),
                         symlinks=True)
     ctx.build_curr.mkdir(parents=True, exist_ok=True)
@@ -280,7 +277,7 @@ def stem_build_bench(ctx) -> str:
 
 @register
 def stem_classify(ctx) -> str:
-    bc = bench.parse_bench_counts(ctx.output)
+    bc = count.BenchCounts.parse(ctx.output)
     ctx.stem_result = decision.classify(ctx.build_ok, ctx.fail_details, bc)
     _print_result(ctx, ctx.stem_result, ctx.bench_elapsed, ctx.log_path,
                   ctx.fail_details, bc)
@@ -292,7 +289,7 @@ def stem_apply_pass(ctx) -> str:
     ctx.stem_status[ctx.key] = st.STATE_PASS
     decision.advance_next(ctx.stem_status, ctx.build_curr)
     ctx.save()
-    print(f"    {ctx.stats_line()}")  # stats after landing
+    log.raw(f"    {ctx.stats_line()}")  # stats after landing
     if ctx.use_latest:
         _copy_curr_to_latest(ctx)
     return NEXT
@@ -309,12 +306,12 @@ def stem_apply_fail(ctx) -> str:
     ctx.save()
     ctx.stem_retry = False
     status = ctx.stem_result
-    print(f"    {ctx.stats_line()} {ctx.fail_details[:40]}")  # stats after landing
+    log.raw(f"    {ctx.stats_line()} {ctx.fail_details[:40]}")  # stats after landing
     if ctx.fix and status in ctx.tuning.fix_trigger_states:
         ctx.fail_status = status
         _run_fix(ctx)
         if ctx.fix_outcome == 'giveup':
-            print(f"    {ctx.key} stays {st.color_status(status)}")
+            log.raw(f"    {ctx.key} stays {st.color_status(status)}")
             decision.advance_next(ctx.stem_status, ctx.build_curr)
             ctx.save()
         elif ctx.fix_outcome == 'retry':
@@ -339,10 +336,11 @@ def stem_exit_check(ctx) -> str:
 def edd_summary(ctx) -> str:
     n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
     n_fail = sum(1 for v in ctx.stem_status.values() if v in st.ALL_FAILS)
-    print(f"\n{ts()} EDD loop complete: {st.color_status(st.STATE_PASS)} "
-          f"{n_pass}, {n_fail} FAIL, {len(ctx.stem_status)} total")
+    log.ok(f"EDD loop complete: {st.color_status(st.STATE_PASS)} "
+           f"{n_pass}, {n_fail} FAIL, {len(ctx.stem_status)} total",
+           indent=0)
     if ctx.build_latest.exists():
-        print(f"{ts()} Latest: {ctx.build_latest}")
+        log.info(f"Latest: {ctx.build_latest}")
     return NEXT
 
 

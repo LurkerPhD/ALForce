@@ -9,17 +9,18 @@ a bad apple).  Checkpoint per batch so the run can resume.
 Unlike v1, the temporary PASS set lives in memory (ctx.stem_status) —
 f2c_state.json is never touched.
 """
-from __future__ import annotations
+
 
 import json
 import time
-from pathlib import Path
+
 
 from .. import build
-from .. import bench
+from .. import count
 from .. import state as st
-from ..log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, register
+from .. import log
+from ..log import C
+from ..mod import NEXT, register
 
 CKPT_NAME = 'bisect_ckpt.json'
 
@@ -52,21 +53,21 @@ def bisect_prepare(ctx) -> str:
             ctx.clean = set(data['clean'])
             ctx.suspect = list(data['suspect'])
             ctx.bad = set(data['bad'])
-            print(f"{ts()} resumed: clean={len(ctx.clean)}, "
+            log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
     if getattr(ctx.args, 'suspect', None):
         ctx.suspect = [k for k in ctx.args.suspect if k in ctx.stem_status]
         missing = [k for k in ctx.args.suspect if k not in ctx.stem_status]
         if missing:
-            print(f"{ts()} {C['yellow']}WARN:{C['reset']} unknown suspect "
+            log.info(f"{C['yellow']}WARN:{C['reset']} unknown suspect "
                   f"keys: {missing}")
     else:
         ctx.suspect = [k for k, v in ctx.stem_status.items()
                        if v == st.STATE_PASS]
     ctx.clean = set()
     ctx.bad = set()
-    print(f"{ts()} BFS bisect: {len(ctx.suspect)} suspect stems, "
+    log.info(f"BFS bisect: {len(ctx.suspect)} suspect stems, "
           f"{getattr(ctx.args, 'batches', 4)} batches per level")
     return NEXT
 
@@ -79,7 +80,7 @@ def bisect_split(ctx) -> str:
     size = max(1, (len(suspect) + n_batches - 1) // n_batches)
     ctx.batches = [suspect[i:i + size] for i in range(0, len(suspect), size)]
     ctx.batch_queue = list(range(len(ctx.batches)))
-    print(f"{ts()} level: {len(suspect)} suspect → {len(ctx.batches)} batches "
+    log.info(f"level: {len(suspect)} suspect → {len(ctx.batches)} batches "
           f"(size ≤ {size})")
     return NEXT
 
@@ -90,8 +91,8 @@ def bisect_batch_build(ctx) -> str:
     idx = ctx.batch_queue.pop(0)
     ctx.batch_idx = idx
     batch = ctx.batches[idx]
-    print(f"  {'─' * 50}")
-    print(f"  batch {idx + 1}/{len(ctx.batches)}: {len(batch)} stems")
+    log.raw(f"  {'─' * 50}")
+    log.raw(f"  batch {idx + 1}/{len(ctx.batches)}: {len(batch)} stems")
     # Temporary PASS set = clean + this batch; everything else TODO.
     saved_status = dict(ctx.stem_status)
     for k in ctx.stem_status:
@@ -110,24 +111,24 @@ def bisect_batch_build(ctx) -> str:
 @register
 def bisect_batch_classify(ctx) -> str:
     """Batch PASS → clean; FAIL → suspect (single stem → bad apple)."""
-    bc = bench.parse_bench_counts(ctx.output)
+    bc = count.BenchCounts.parse(ctx.output)
     batch = ctx.batches[ctx.batch_idx]
-    passed = ctx.build_ok and bc['crash'] == 0 and bc['timeout'] == 0 \
-        and bc['diff'] == 0
+    passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
+        and bc.diff == 0
     if passed:
         ctx.clean |= set(batch)
         ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
-        print(f"    {C['green']}batch PASS{C['reset']} — {len(batch)} stems "
+        log.ok(f"— {len(batch)} stems "
               f"→ clean (clean={len(ctx.clean)}, "
               f"suspect={len(ctx.suspect)})")
     else:
         if len(batch) == 1:
             ctx.bad |= set(batch)
             ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
-            print(f"    {C['red']}BAD APPLE{C['reset']}: {batch[0]}")
+            log.fail(f"{batch[0]}")
         else:
             ctx.suspect = batch  # re-split next level
-            print(f"    {C['yellow']}batch FAIL{C['reset']} — {len(batch)} "
+            log.warn(f"— {len(batch)} "
                   f"stems stay suspect")
     return NEXT
 
@@ -145,14 +146,14 @@ def bisect_checkpoint(ctx) -> str:
 @register
 def bisect_report(ctx) -> str:
     if ctx.bad:
-        print(f"\n{ts()} {C['red']}Bad apples ({len(ctx.bad)}):{C['reset']}")
+        log.fail(f"Bad apples ({len(ctx.bad)}):", indent=0)
         for k in sorted(ctx.bad):
-            print(f"  {k}")
+            log.raw(f"  {k}")
     else:
-        print(f"\n{ts()} {C['green']}No bad apples — all {len(ctx.clean)} "
-              f"stems are clean{C['reset']}")
-    print(f"{ts()} clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
-          f"bad={len(ctx.bad)}")
+        log.ok(f"No bad apples — all {len(ctx.clean)} stems are clean",
+               indent=0)
+    log.info(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
+             f"bad={len(ctx.bad)}")
     return NEXT
 
 

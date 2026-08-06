@@ -5,16 +5,17 @@ The config JSON schema is identical to v1 (``source_dirs`` / ``target_dir``
 ``pipeline_args`` / ``include_dirs`` / ``jobs``), plus the root
 ``config.json`` ``edd`` section for retry/fix tuning.
 """
-from __future__ import annotations
+
 
 import importlib
 import json
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-from .log import C, ts
+from . import log
+from .log import C
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,7 +61,7 @@ class Tuning:
 def load_config(config_path: Path) -> dict:
     """Load project config JSON, resolve paths relative to its directory."""
     if not config_path.exists():
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} config not found: {config_path}",
+        log.error(f"config not found: {config_path}",
               file=sys.stderr)
         sys.exit(1)
     cfg = json.loads(config_path.read_text())
@@ -97,7 +98,7 @@ def import_builder(cfg: dict):
     """
     script = cfg.get('build_script')
     if not script:
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} config must specify 'build_script'",
+        log.error(f"config must specify 'build_script'",
               file=sys.stderr)
         sys.exit(1)
     script_path = resolve_script(script, cfg)
@@ -111,7 +112,7 @@ def import_builder(cfg: dict):
 def benchmark_script_path(cfg: dict) -> Path:
     script = cfg.get('benchmark_script')
     if not script:
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} config must specify 'benchmark_script'",
+        log.error(f"config must specify 'benchmark_script'",
               file=sys.stderr)
         sys.exit(1)
     return resolve_script(script, cfg)
@@ -131,17 +132,17 @@ def run_setup_if_needed(cfg: dict) -> None:
 
     script_path = resolve_script(script, cfg)
     if not script_path.exists():
-        print(f"{ts()} {C['yellow']}WARNING:{C['reset']} setup_script not found: {script_path}")
+        log.info(f"{C['yellow']}WARNING:{C['reset']} setup_script not found: {script_path}")
         return
-    print(f"{ts()} 运行 setup_script: {script_path.name} ...")
+    log.info(f"运行 setup_script: {script_path.name} ...")
     result = subprocess.run([sys.executable, str(script_path)],
                             cwd=PROJECT_ROOT, capture_output=True, text=True)
     if result.stdout:
         for line in result.stdout.splitlines():
-            print(f"  {line}")
+            log.raw(f"  {line}")
     if result.returncode != 0:
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} setup_script 失败")
+        log.error(f"setup_script 失败")
         if result.stderr:
-            print(f"  {result.stderr[:500]}")
+            log.raw(f"  {result.stderr[:500]}")
         sys.exit(1)
-    print(f"{ts()} {C['green']}setup OK{C['reset']}")
+    log.info(f"{C['green']}setup OK{C['reset']}")

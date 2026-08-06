@@ -4,7 +4,7 @@ Determinism comes from the contract: the agent must produce a report with
 exactly these fields, and the script refuses to proceed when the contract
 is violated (missing report, wrong id, out-of-scope files, ...).
 """
-from __future__ import annotations
+
 
 import json
 from pathlib import Path

@@ -4,7 +4,7 @@ Same behavior as v1's _check_and_reconcile_cpp_candidates: compares the
 newest src/ .py / runtime .h mtime against the oldest cpp_candidates
 artifact; stale output is purged and regenerated.
 """
-from __future__ import annotations
+
 
 import shutil
 
@@ -39,7 +39,7 @@ def check_and_reconcile(ctx) -> bool:
     rt_stale = newest_rt_h > oldest_cpp
 
     if py_stale:
-        print(f"    {log.C['yellow']}.py newer than cpp_candidates → purging & reconverting{log.C['reset']}")
+        log.raw(f"    {log.C['yellow']}.py newer than cpp_candidates → purging & reconverting{log.C['reset']}")
         shutil.rmtree(cpp_candidates)
         f2c.run(ctx, reset=False, force=False, timeout=7200, explicit=False)
         pass_wip = ctx.pass_wip_set()
@@ -47,7 +47,7 @@ def check_and_reconcile(ctx) -> bool:
                                           ctx.fflags, ctx.cxxflags)
         return True
     if rt_stale:
-        print(f"    {log.C['yellow']}runtime .h newer than cpp_candidates → purging all .o{log.C['reset']}")
+        log.raw(f"    {log.C['yellow']}runtime .h newer than cpp_candidates → purging all .o{log.C['reset']}")
         for sub in ('mis', 'mds', 'bd'):
             d = ctx.build_curr / sub
             for f in d.glob('*.o'):

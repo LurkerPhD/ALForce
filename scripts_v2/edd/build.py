@@ -3,7 +3,7 @@
 Wraps the project's build script (builder module) — the contract is
 identical to v1: PASS+WIP stems compile from .cpp, everything else from .f.
 """
-from __future__ import annotations
+
 
 import time
 from pathlib import Path

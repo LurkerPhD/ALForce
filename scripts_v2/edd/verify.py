@@ -4,15 +4,16 @@ reference must build/run; full-regression gate after a fix.
 All verification goes through the v2 runner (scripts_v2/run.py semantics:
 FAIL/DIFF/TIMEOUT → non-zero exit), never through ad-hoc scripts.
 """
-from __future__ import annotations
+
 
 import subprocess
 import sys
 from pathlib import Path
 
-from . import runner
+from . import count, runner
 from .config import PROJECT_ROOT
-from .log import C, ts
+from . import log
+from .log import C
 
 
 def verify_test_fails(test_name: str, fc: str | None = None,
@@ -21,32 +22,32 @@ def verify_test_fails(test_name: str, fc: str | None = None,
 
     A passing test is invalid — the TDD fix must make it green.
     """
-    print(f"    [{C['cyan']}verify{C['reset']}] run {test_name} ...")
+    log.info(f"run {test_name} ...")
     results = runner.run_all([test_name], fc=fc, int8=int8)
     bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.DIFF,
            runner.TIMEOUT}
     failed = any(r.status in bad for r in results)
     if failed:
-        print(f"    [{C['green']}VERIFY{C['reset']}] deepf2c FAILs on {test_name} (expected)")
+        log.ok(f"deepf2c FAILs on {test_name} (expected)")
     else:
-        print(f"    [{C['red']}VERIFY FAIL{C['reset']}] deepf2c PASSES on {test_name} — invalid test case")
+        log.fail(f"deepf2c PASSES on {test_name} — invalid test case")
     return failed
 
 
 def verify_unit_test_fails(test_file: Path) -> bool:
     """True if ``pytest <test_file>`` FAILS (expected for a gap unit test)."""
-    print(f"    [{C['cyan']}verify{C['reset']}] pytest {test_file.name} ...")
+    log.info(f"pytest {test_file.name} ...")
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
                          '-q', '-p', 'no:cacheprovider', '--no-cov'],
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
                         timeout=180)
     vout = (vr.stdout or '') + (vr.stderr or '')
     for line in vout.splitlines()[-12:]:
-        print(f"      | {line}")
+        log.raw(f"      | {line}")
     if vr.returncode != 0:
-        print(f"    [{C['green']}VERIFY{C['reset']}] unit test {test_file.name} FAILs (expected)")
+        log.ok(f"unit test {test_file.name} FAILs (expected)")
         return True
-    print(f"    [{C['red']}VERIFY FAIL{C['reset']}] unit test {test_file.name} PASSES — invalid test case")
+    log.fail(f"unit test {test_file.name} PASSES — invalid test case")
     return False
 
 
@@ -60,15 +61,15 @@ def verify_test_passes_fortran(test_name: str) -> bool:
             exe = build_dir / 'gen' / test_name \
                 / f'f2c_{test_name}_{runner.compiler_short(fc)}'
             if exe.exists():
-                print(f"    [{C['green']}VERIFY PASS{C['reset']}] Fortran binary found for {test_name} "
+                log.ok(f"Fortran binary found for {test_name} "
                       f"({build_dir.name}/{fc})")
                 return True
     for txt in sorted(runner.CACHE_DIR.glob(f'{test_name}_*.txt')):
         if txt.stat().st_size > 0:
-            print(f"    [{C['green']}VERIFY PASS{C['reset']}] Fortran cached output found for {test_name} "
+            log.ok(f"Fortran cached output found for {test_name} "
                   f"({txt.name})")
             return True
-    print(f"    [{C['red']}VERIFY FAIL{C['reset']}] Fortran binary NOT found for {test_name}")
+    log.fail(f"Fortran binary NOT found for {test_name}")
     return False
 
 
@@ -80,14 +81,14 @@ def verify_regression(entry, jobs: int = 16) -> bool:
     not just on the configs that originally failed.
     """
     test = entry.test or entry.id
-    print(f"    [{C['cyan']}regression{C['reset']}] run {test} (all 4 configs) ...")
+    log.info(f"run {test} (all 4 configs) ...")
     results = runner.run_all([test], jobs=jobs)
     ok = all(r.status == runner.PASS for r in results)
-    print(f"    {runner.summary(results)}")
+    log.raw(f"    {count.test_summary(results)}")
     if ok:
-        print(f"    [{C['green']}VERIFY OK{C['reset']}] {test} PASSES on all 4 configs")
+        log.ok(f"{test} PASSES on all 4 configs")
     else:
-        print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {test} still failing")
+        log.fail(f"{test} still failing")
     return ok
 
 
@@ -97,16 +98,16 @@ def run_full_regression(jobs: int = 16) -> bool:
     Runs after every accepted fix (per user decision) so a fix can never be
     committed while the suite is red.
     """
-    print(f"    [{C['cyan']}regression{C['reset']}] full suite (all tests × 4 configs) ...")
+    log.info(f"full suite (all tests × 4 configs) ...")
     results = runner.run_all(None, jobs=jobs)
-    print(f"    {runner.summary(results)}")
+    log.raw(f"    {count.test_summary(results)}")
     bad = [r for r in results if r.status in (runner.BUILD_FAIL, runner.DIFF,
                                               runner.TIMEOUT, runner.NOT_FOUND)]
     for r in bad[:20]:
-        print(f"      {C['red']}{r.status:<11}{C['reset']} {r.test} [{r.config}]")
+        log.raw(f"      {C['red']}{r.status:<11}{C['reset']} {r.test} [{r.config}]")
     if not bad:
-        print(f"    [{C['green']}VERIFY OK{C['reset']}] full regression PASSES")
+        log.ok(f"full regression PASSES")
         return True
-    print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {len(bad)} failing result(s) "
+    log.fail(f"{len(bad)} failing result(s) "
           f"(may include unrelated entries)")
     return False

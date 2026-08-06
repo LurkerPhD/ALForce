@@ -4,7 +4,7 @@ Everything the blocks need lives here: resolved paths, config, stem status,
 fix-attempt counters, processed count.  This replaces v1's module-level
 globals and nested closures (``_save`` / ``_fmt_stats``).
 """
-from __future__ import annotations
+
 
 import shutil
 from pathlib import Path
@@ -58,7 +58,8 @@ class EddContext:
         return not any(v == st.STATE_WIP for v in self.stem_status.values())
 
     def stats_line(self) -> str:
-        return st.fmt_stats(self.stem_status)
+        from .count import StemStats
+        return StemStats.from_status(self.stem_status).line()
 
     def pass_wip_set(self) -> set[str]:
         return {s for s, v in self.stem_status.items()
@@ -70,9 +71,9 @@ class EddContext:
         for bd in PROJECT_ROOT.glob('build_test*'):
             if bd.is_dir():
                 shutil.rmtree(bd)
-                print(f"{log.ts()} Purged {bd.name}")
+                log.info(f"Purged {bd.name}")
 
     def clean_log_dir(self) -> None:
         if self.log_dir.exists():
             shutil.rmtree(self.log_dir)
-            print(f"{log.ts()} Cleaned {self.log_dir}")
+            log.info(f"Cleaned {self.log_dir}")

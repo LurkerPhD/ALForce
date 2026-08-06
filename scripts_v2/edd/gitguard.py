@@ -1,17 +1,18 @@
 """Git guard: categorize changes, enforce clean critical paths, rollback,
 commit.  Uses the low-level helpers from scripts/util/git_utils.py (unchanged).
 """
-from __future__ import annotations
+
 
 from pathlib import Path
-from typing import Optional
+
 
 from git_utils import (  # noqa: F401  (re-exported for callers)
     git_config_user_name, git_status, git_dirty, git_checkout,
     git_commit, snapshot_mtimes,
 )
 
-from .log import C, ts
+from . import log
+
 
 CRITICAL_PATHS = ['src/', 'tests/', 'benchmarks/NASTRAN-95/', 'build_nastran']
 
@@ -84,10 +85,10 @@ def verify(condition: bool, fail_msg: str, root: Path,
            rollback_dir: str = '') -> bool:
     """Check a guard condition; on failure print + optionally rollback."""
     if not condition:
-        print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {fail_msg}")
+        log.fail(f"{fail_msg}")
         if rollback_dir:
-            print(f"    [{C['yellow']}rollback{C['reset']}] git checkout -- {rollback_dir}/ ...")
+            log.warn(f"git checkout -- {rollback_dir}/ ...")
             git_checkout(root, [rollback_dir + '/'])
         return False
-    print(f"    [{C['green']}VERIFY OK{C['reset']}] {fail_msg}")
+    log.ok(f"{fail_msg}")
     return True

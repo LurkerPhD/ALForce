@@ -3,7 +3,7 @@
 The state file format is identical to v1 (``{stem_status, updated}``);
 v2 only owns reading/writing it, never its content semantics.
 """
-from __future__ import annotations
+
 
 import json
 import time
@@ -87,31 +87,3 @@ def reset_retry(stem_status: dict[str, str],
         if stem_status[k] in retry_reset_states:
             stem_status[k] = STATE_TODO
     return sum(1 for v in stem_status.values() if v == STATE_TODO)
-
-
-# ── Stats ─────────────────────────────────────────────────────
-def stats(stem_status: dict[str, str]) -> dict[str, int]:
-    n_pass = sum(1 for v in stem_status.values() if v == STATE_PASS)
-    n_build = sum(1 for v in stem_status.values() if v == STATE_BUILD)
-    n_runtime = sum(1 for v in stem_status.values() if v in RUNTIME_FAILS)
-    n_f2c = sum(1 for v in stem_status.values() if v == STATE_F2C_FAIL)
-    return {'pass': n_pass, 'build_fail': n_build,
-            'runtime_fail': n_runtime, 'f2c_fail': n_f2c,
-            'total': n_pass + n_build + n_runtime + n_f2c}
-
-
-def fmt_stats(stem_status: dict[str, str]) -> str:
-    """One-line stats: ``[PASS(p%) | BUILD_FAIL(b%) | runtime(e%) | F2C(f%)] total``."""
-    s = stats(stem_status)
-    total = s['total']
-    if not total:
-        zero = color_status('0(0.0%)')
-        return f"[{zero} | {zero} | {zero} | {zero}] 0"
-
-    def _part(key: str) -> str:
-        n = s[key]
-        p = n * 100.0 / total
-        return color_status(f"{n}({p:.1f}%)")
-
-    return (f"[{_part('pass')} | {_part('build_fail')} | "
-            f"{_part('runtime_fail')} | {_part('f2c_fail')}] {total}")

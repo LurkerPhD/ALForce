@@ -2,7 +2,7 @@
 committed gap test + tdd repair.  Reuses library functions from fix.py;
 the flow (FIX_FLOW factory) is a composition of these module names.
 """
-from __future__ import annotations
+
 
 from git_utils import git_config_user_name
 
@@ -15,8 +15,9 @@ from ..config import PROJECT_ROOT
 from ..fix import (GAP_TASK_TEMPLATE, _find_src_file, _gap_report_id,
                    _run_tdd)
 from ..gitguard import git_status_all, verify as gverify
-from ..log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, register
+from .. import log
+
+from ..mod import NEXT, RETRY, register
 from .. import state as st
 
 
@@ -35,7 +36,7 @@ def gap_ctx_prepare(ctx) -> str:
     key = ctx.key
     n_attempts = ctx.fix_attempts.get(key, 0)
     if n_attempts >= ctx.tuning.max_fix_attempts:
-        print(f"    auto-fix gave up after {ctx.tuning.max_fix_attempts} "
+        log.warn(f"    auto-fix gave up after {ctx.tuning.max_fix_attempts} "
               f"attempts — {key} stays {st.color_status(ctx.stem_status[key])}")
         ctx.fix_outcome = 'giveup'
         return NEXT
@@ -49,7 +50,7 @@ def gap_ctx_prepare(ctx) -> str:
     ctx.src_file = _find_src_file(ctx.cfg, ctx.stem) if not ctx.baseline else ''
     ctx.report_id = _gap_report_id(ctx.key)
     ctx.rpath = report_mod.report_path(PROJECT_ROOT, ctx.report_id)
-    print(f"    [{C['cyan']}fix{C['reset']}] {key} "
+    log.info(f"{key} "
           f"({ctx.fail_status}) attempt {n_attempts + 1}")
     return NEXT
 
@@ -73,7 +74,7 @@ def gap_agent_extract(ctx) -> str:
                        agent=ctx.args.agent,
                        continue_session=(ctx.verify_attempt > 1))
     if rc != 0:
-        print(f"    [{C['red']}FAIL{C['reset']}] Agent returned non-zero")
+        log.fail(f"Agent returned non-zero")
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(PROJECT_ROOT)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -126,7 +127,7 @@ def gap_collect_tests(ctx) -> str:
         if fmt and tname:
             ctx.gap_tests.setdefault(fmt, {})[tname] = cpath
     if not ctx.gap_tests:
-        print(f"    [{C['yellow']}WARN{C['reset']}] No gap test files found under tests/")
+        log.warn(f"No gap test files found under tests/")
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(root)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -144,7 +145,7 @@ def gap_verify_structure(ctx) -> str:
                 missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
                            if not (test_dir / n).exists()]
                 if missing:
-                    print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {cp} "
+                    log.fail(f"{cp} "
                           f"missing: {', '.join(missing)}")
                     ok = False
     return NEXT if ok else RETRY
@@ -156,7 +157,7 @@ def gap_verify_fails(ctx) -> str:
     ok = True
     for fmt in sorted(ctx.gap_tests):
         for tn, cp in sorted(ctx.gap_tests[fmt].items()):
-            print(f"    Verifying {tn} ({fmt}) ...")
+            log.info(f"    Verifying {tn} ({fmt}) ...")
             if fmt == 'unit':
                 fails = verify.verify_unit_test_fails(PROJECT_ROOT / cp)
             else:
@@ -189,9 +190,9 @@ def gap_commit(ctx) -> str:
     rc, out = git_commit(root, commit_paths, msg,
                          author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
     if rc == 0:
-        print(f"    [{C['green']}OK{C['reset']}] Committed gap test: {msg}")
+        log.ok(f"Committed gap test: {msg}")
     else:
-        print(f"    [{C['yellow']}WARN{C['reset']}] git commit gap: {out[-200:]}")
+        log.warn(f"git commit gap: {out[-200:]}")
     # Register in todo_v2.md (kind = gap format) for the tdd phase
     first_fmt = sorted(ctx.gap_tests)[0]
     gap_name = f'gap_{ctx.stem}' if not ctx.baseline else ctx.report_id
@@ -219,7 +220,7 @@ def gap_check_extracted(ctx) -> str:
     gap_mod.cleanup_invalid_tests(files)
     ctx.stem_status[ctx.key] = st.STATE_WIP
     ctx.save()
-    print(f"    [{C['red']}FAIL{C['reset']}] gap extraction failed — "
+    log.fail(f"gap extraction failed — "
           f"stem stays WIP")
     ctx.fix_outcome = 'retry'
     return RETRY
@@ -230,7 +231,7 @@ def gap_tdd(ctx) -> str:
     """Run the tdd flow focused on the new gap entry."""
     rc = _run_tdd(ctx, ctx.gap_entry_id)
     if rc != 0:
-        print(f"    [{C['red']}FAIL{C['reset']}] tdd_loop.py exited {rc}")
+        log.fail(f"tdd_loop.py exited {rc}")
         ctx.fix_outcome = 'retry'
         return RETRY
     return NEXT
@@ -267,9 +268,9 @@ def edd_reconvert(ctx) -> str:
     from git_utils import snapshot_mtimes
     src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
     if src_after == getattr(ctx, 'src_before', {}):
-        print(f"    src/ unchanged — skipping reconvert")
+        log.info(f"    src/ unchanged — skipping reconvert")
         return NEXT
-    print(f"    src/ modified — reconverting all PASS+WIP stems ...")
+    log.info(f"    src/ modified — reconverting all PASS+WIP stems ...")
     if ctx.cpp_candidates.exists():
         import shutil
         shutil.rmtree(ctx.cpp_candidates)
@@ -287,7 +288,7 @@ def stem_keep_wip(ctx) -> str:
     (ctx.build_curr / ctx.key.split('/', 1)[0] / f'{stem}.o').unlink(
         missing_ok=True)
     ctx.save()
-    print(f"    [{C['green']}fix done{C['reset']}] Stem {ctx.key} kept as WIP "
+    log.ok(f"Stem {ctx.key} kept as WIP "
           f"for re-verification")
     ctx.fix_outcome = 'done'
     return NEXT

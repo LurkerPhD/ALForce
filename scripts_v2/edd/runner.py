@@ -7,7 +7,7 @@ build system later means changing the inside of ``run_config()`` only.
 Exit-code contract (v2, fixes v1's ambiguity): any FAIL/DIFF/TIMEOUT/
 BUILD_FAIL/NOT_FOUND → non-zero.
 """
-from __future__ import annotations
+
 
 import json
 import os
@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import PROJECT_ROOT
@@ -224,7 +224,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             to_build.append(t)
     results += cached
     if not to_build:
-        print(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
+        log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
               f"fresh — reused results/")
         return results
     active = to_build
@@ -543,14 +543,3 @@ def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:
                 e['fail_type'] = r.status
             e['kind'] = classify_test(r.test)
     return out
-
-
-def summary(results: list[RunResult]) -> str:
-    from collections import Counter
-    c = Counter(r.status for r in results)
-    parts = [f"{log.color(f'{c.get(PASS, 0)}', 'green')} PASS",
-             f"{log.color(f'{c.get(DIFF, 0)}', 'yellow')} DIFF",
-             f"{log.color(f'{c.get(BUILD_FAIL, 0)}', 'red')} BUILD_FAIL",
-             f"{log.color(f'{c.get(TIMEOUT, 0)}', 'yellow')} TIMEOUT",
-             f"{c.get(SKIP, 0)} SKIP"]
-    return f"{len(results)} tests: " + ', '.join(parts)

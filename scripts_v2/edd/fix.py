@@ -4,7 +4,7 @@ Same phase structure as v1, but deterministic: the extract-gap agent follows
 a fixed task book and must write a gap report (files under tests/ only);
 git commits and todo_v2.md mutations are done by the script, never the agent.
 """
-from __future__ import annotations
+
 
 import shutil
 import subprocess
@@ -22,7 +22,8 @@ from . import todo_v2
 from . import verify
 from .config import PROJECT_ROOT
 from .gitguard import git_status_all, verify as gverify
-from .log import C, ts
+from . import log
+from .log import C
 
 GAP_TASK_TEMPLATE = """你是 deepf2c 的 gap 提取执行器。严格按以下固定步骤执行,不得做任何额外操作。
 
@@ -103,16 +104,16 @@ def _run_tdd(ctx, entry_id: str) -> int:
     try:
         return subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200).returncode
     except subprocess.TimeoutExpired:
-        print(f"    [{C['red']}TIMEOUT{C['reset']}] tdd_loop.py timed out after 7200s")
+        log.raw(f"    [{C['red']}TIMEOUT{C['reset']}] tdd_loop.py timed out after 7200s")
         return -1
 
 
 def _reconvert_if_needed(ctx, src_before: dict) -> None:
     src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
     if src_after == src_before:
-        print(f"    src/ unchanged — skipping reconvert")
+        log.info(f"    src/ unchanged — skipping reconvert")
         return
-    print(f"    src/ modified — reconverting all PASS+WIP stems ...")
+    log.info(f"    src/ modified — reconverting all PASS+WIP stems ...")
     if ctx.cpp_candidates.exists():
         shutil.rmtree(ctx.cpp_candidates)
     f2c.run(ctx, reset=False, force=False, timeout=1800, explicit=False)
@@ -148,7 +149,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
     gap_prefix = 'gap_' if baseline else f'gap_{stem}'
     for verify_attempt in range(tuning.max_verify_retries):
         if verify_attempt > 0:
-            print(f"    [{C['cyan']}fix phase 1 retry{C['reset']}] "
+            log.raw(f"    [{C['cyan']}fix phase 1 retry{C['reset']}] "
                   f"Verify attempt {verify_attempt + 1}/{tuning.max_verify_retries} ...")
         prompt = GAP_TASK_TEMPLATE.format(
             stem=stem, subdir=key.split('/', 1)[0],
@@ -166,7 +167,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
                            root, agent=ctx.args.agent,
                            continue_session=(verify_attempt > 0))
         if rc != 0:
-            print(f"    [{C['red']}FAIL{C['reset']}] Agent returned non-zero")
+            log.fail(f"Agent returned non-zero")
             _cleanup_untracked_tests()
             break
 
@@ -188,7 +189,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
             if fmt and tname:
                 new_test_entries.setdefault(fmt, {})[tname] = cpath
         if not new_test_entries:
-            print(f"    [{C['yellow']}WARN{C['reset']}] No gap test files found under tests/")
+            log.warn(f"No gap test files found under tests/")
             _cleanup_untracked_tests()
             if verify_attempt < tuning.max_verify_retries - 1:
                 continue
@@ -202,7 +203,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
                     missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
                                if not (test_dir / n).exists()]
                     if missing:
-                        print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {cp} missing: "
+                        log.fail(f"{cp} missing: "
                               f"{', '.join(missing)}")
                         all_valid = False
                         break
@@ -215,7 +216,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
         if all_valid:
             for fmt in sorted(new_test_entries):
                 for tn, cp in sorted(new_test_entries[fmt].items()):
-                    print(f"    Verifying {tn} ({fmt}) ...")
+                    log.info(f"    Verifying {tn} ({fmt}) ...")
                     if fmt == 'unit':
                         fails = verify.verify_unit_test_fails(root / cp)
                     else:
@@ -240,9 +241,9 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
             msg = f"gap: {stem} — {fail_summary[:60]}"
             rc, out = git_commit(root, commit_paths, msg, author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
             if rc == 0:
-                print(f"    [{C['green']}OK{C['reset']}] Committed gap test: {msg}")
+                log.ok(f"Committed gap test: {msg}")
             else:
-                print(f"    [{C['yellow']}WARN{C['reset']}] git commit gap: {out[-200:]}")
+                log.warn(f"git commit gap: {out[-200:]}")
             # Register in todo_v2.md for the tdd phase (kind = gap format)
             first_fmt = sorted(new_test_entries)[0]
             _add_todo_entry(root, stem, status, [], kind=first_fmt)
@@ -251,9 +252,9 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
         # ── Verification failed: discard only invalid untracked files ──
         _cleanup_invalid_gap_files(gap_prefix)
         if verify_attempt < tuning.max_verify_retries - 1:
-            print(f"    [{C['yellow']}WARN{C['reset']}] Verification failed — retrying Phase 1+2")
+            log.warn(f"Verification failed — retrying Phase 1+2")
         else:
-            print(f"    [{C['red']}FAIL{C['reset']}] Verification failed after "
+            log.fail(f"Verification failed after "
                   f"{tuning.max_verify_retries} attempts")
     # ── End of Phase 1+2 ──
 
@@ -267,7 +268,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
     entry_id = f'gap_{stem}' if not baseline else _gap_report_id(key)
     tdd_rc = _run_tdd(ctx, entry_id)
     if tdd_rc != 0:
-        print(f"    [{C['red']}FAIL{C['reset']}] tdd_loop.py exited {tdd_rc}")
+        log.fail(f"tdd_loop.py exited {tdd_rc}")
         ctx.stem_status[key] = 'WIP'
         ctx.save()
         return 'retry'
@@ -300,7 +301,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
     ctx.stem_status[key] = 'WIP'
     (ctx.build_curr / key.split('/', 1)[0] / f'{stem}.o').unlink(missing_ok=True)
     ctx.save()
-    print(f"    [{C['green']}fix done{C['reset']}] Stem {key} kept as WIP for re-verification")
+    log.ok(f"Stem {key} kept as WIP for re-verification")
     return 'done'
 
 

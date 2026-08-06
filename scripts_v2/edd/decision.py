@@ -3,7 +3,7 @@
 These are the "judgment" blocks of the EDD loop — no side effects, so the
 flow can be re-ordered or replaced without touching the rest.
 """
-from __future__ import annotations
+
 
 from pathlib import Path
 

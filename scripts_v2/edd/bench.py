@@ -1,17 +1,18 @@
 """Benchmark block: run the configured benchmark suite, parse counts,
 manage the origin (generated golden) directory.
 """
-from __future__ import annotations
+
 
 import os
 import shutil
 import signal
 import subprocess
 import sys
-import time
+
 from pathlib import Path
 
 from . import config as cfg_mod
+from . import count
 from . import log
 from .config import PROJECT_ROOT
 
@@ -47,29 +48,6 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
             proc.kill()
         stdout, stderr = proc.communicate()
         return (stdout or '') + '\n' + (stderr or ''), False
-
-
-# ── Count parsing ─────────────────────────────────────────────
-def parse_bench_counts(output: str) -> dict:
-    """Parse benchmark output into ``{p, diff, timeout, crash}`` counts."""
-    result = {'p': 0, 'diff': 0, 'timeout': 0, 'crash': 0}
-    for line in output.splitlines():
-        s = line.strip()
-        # Lines: "CRASHED(exit=-11)   D11-01-1A       0.5s"
-        #        "FAIL        D11-01-1B       10 diffs"
-        #        "TIMEOUT     T03-13-1A       10.0s"
-        if s.startswith('CRASHED'):
-            result['crash'] += 1
-        elif s.startswith('TIMEOUT') or s.startswith('SLOW'):
-            result['timeout'] += 1
-        elif s.startswith('FAIL '):
-            result['diff'] += 1
-        elif s.startswith('PASS:'):
-            try:
-                result['p'] = int(s.split()[1])
-            except (IndexError, ValueError):
-                pass
-    return result
 
 
 def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
@@ -117,11 +95,11 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     """
     origin_dir = ctx.origin_dir
     if origin_ready(origin_dir):
-        print(f"{log.ts()} origin {origin_dir} already exists — using directly")
+        log.info(f"origin {origin_dir} already exists — using directly")
         return True
 
     origin_dir = Path(origin_dir).resolve()
-    print(f"{log.ts()} origin missing — generating from original build ...")
+    log.info(f"origin missing — generating from original build ...")
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
     jobs = ctx.cfg.get('jobs') or 1
@@ -132,18 +110,18 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     builder._setup_build_dir(build_dir, cpp_candidates_dir=None)
     ok, build_output = builder._build_fort(build_dir, jobs, fflags, clean=True)
     if not ok:
-        print(f"{log.ts()} {log.C['red']}ERROR:{log.C['reset']} origin build failed — cannot run EDD loop")
+        log.error(f"origin build failed — cannot run EDD loop")
         return False
     exe_path = build_dir / 'bin' / builder.BINARY_NAME
     # Run the FULL suite on the original.  origin_dir doesn't exist yet, so
     # no golden is compared; -k keeps going so every test's .out is captured.
     bench_output, _ = run_benchmark_suite(exe_path, timeout=timeout, cfg=ctx.cfg,
                                           origin_dir=origin_dir, keep_going=True)
-    bc = parse_bench_counts(bench_output)
-    if bc['crash'] > 0 or bc['timeout'] > 0:
-        print(f"{log.ts()} {log.C['red']}ERROR:{log.C['reset']} origin run failed "
-              f"({bc['crash']} crash, {bc['timeout']} timeout) — cannot proceed")
+    bc = count.BenchCounts.parse(bench_output)
+    if bc.crash > 0 or bc.timeout > 0:
+        log.error(f"origin run failed "
+              f"({bc.crash} crash, {bc.timeout} timeout) — cannot proceed")
         return False
     n = save_origin(build_dir / 'benchmark_results', origin_dir)
-    print(f"{log.ts()} origin generated: {origin_dir} ({n} .out files)")
+    log.info(f"origin generated: {origin_dir} ({n} .out files)")
     return True

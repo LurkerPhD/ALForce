@@ -2,7 +2,7 @@
 atomic, registered module.  The flow itself (TDD_FLOW factory) is just an
 ordering of these names — reorder/replace to change the flow.
 """
-from __future__ import annotations
+
 
 from git_utils import git_config_user_name, git_head
 
@@ -10,10 +10,11 @@ from .. import agent as agent_mod
 from .. import report as report_mod
 from .. import todo_v2
 from .. import verify
-from ..config import PROJECT_ROOT
+
 from ..gitguard import git_status_all
+from .. import log
 from ..log import C, ts
-from ..mod import NEXT, RETRY, EXIT, ABORT, Mod, register
+from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
@@ -36,7 +37,7 @@ def todo_parse(ctx) -> str:
         ctx.entries = todo_v2.parse(ctx.todo_path)
         return NEXT
     except todo_v2.TodoFormatError as e:
-        print(f"[{ts()}] {C['red']}ERROR:{C['reset']} todo_v2.md format: {e}")
+        log.error(f"todo_v2.md format: {e}")
         return ABORT
 
 
@@ -45,10 +46,10 @@ def todo_next_entry(ctx) -> str:
     ctx.entries = todo_v2.parse(ctx.todo_path)  # fresh (statuses change)
     entry = todo_v2.next_open(ctx.entries)
     if entry is None:
-        print(f"[{ts()}] {C['green']}🎉 todo_v2.md 已无 open 条目{C['reset']}")
+        log.ok(f"todo_v2.md 已无 open 条目{C['reset']}")
         return EXIT
     if entry.kind == 'requirement':
-        print(f"[{ts()}] {C['yellow']}条目 {entry.id} 是 requirement,"
+        log.warn(f"{entry.id} 是 requirement,"
               f"需人工确认后标记 done{C['reset']}")
         return EXIT
     ctx.entry = entry
@@ -62,10 +63,10 @@ def todo_focus_entry(ctx) -> str:
     entries = todo_v2.parse(ctx.todo_path)
     entry = next((e for e in entries if e.id == ctx.args.entry), None)
     if entry is None:
-        print(f"[{ts()}] {C['red']}条目不存在:{C['reset']} {ctx.args.entry}")
+        log.error(f"{ctx.args.entry}")
         return ABORT
     if entry.status != 'open':
-        print(f"[{ts()}] 条目 {entry.id} 状态 = {entry.status},无需处理")
+        log.info(f"条目 {entry.id} 状态 = {entry.status},无需处理", indent=0)
         return EXIT
     ctx.entry = entry
     print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id} (attempt {entry.retries + 1})\n{'=' * 60}")
@@ -80,7 +81,7 @@ def agent_tdd_task(ctx) -> str:
                        agent=ctx.args.agent,
                        continue_session=(ctx.entry.retries > 0))
     if rc != 0:
-        print(f"    [{C['red']}FAIL{C['reset']}] agent exited rc={rc}")
+        log.fail(f"agent exited rc={rc}")
         return RETRY
     return NEXT
 
@@ -91,10 +92,10 @@ def check_report_contract(ctx) -> str:
     rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id)
     if errs:
         for e in errs:
-            print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {e}")
+            log.fail(f"{e}")
         return RETRY
     if rep['conclusion'] != 'fixed':
-        print(f"    [{C['yellow']}WARN{C['reset']}] conclusion={rep['conclusion']} "
+        log.warn(f"conclusion={rep['conclusion']} "
               f"— not fixed")
         return RETRY
     ctx.report = rep
@@ -106,12 +107,12 @@ def check_git_guard(ctx) -> str:
     errs = git_guard_check(ctx.root, ctx.entry, ctx.head_before)
     if errs:
         for e in errs:
-            print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {e}")
+            log.fail(f"{e}")
         gs = git_status_all(ctx.root)
         tests_dirty = (gs['by_type']['modified']['tests']['all']
                        + gs['by_type']['untracked']['tests']['all'])
         if tests_dirty:
-            print(f"    [{C['yellow']}rollback{C['reset']}] restoring tests/ ...")
+            log.warn(f"restoring tests/ ...")
             from git_utils import git_checkout
             git_checkout(ctx.root, ['tests/'])
             from ..gap import cleanup_invalid_tests
@@ -126,7 +127,7 @@ def unit_pytest(ctx) -> str:
     still_fails = verify.verify_unit_test_fails(test_file)
     if still_fails:
         return RETRY
-    print(f"    [{C['green']}VERIFY OK{C['reset']}] unit test {ctx.entry.id} now PASSES")
+    log.ok(f"unit test {ctx.entry.id} now PASSES")
     return NEXT
 
 
@@ -141,7 +142,7 @@ def verify_regression(ctx) -> str:
 def verify_full_regression(ctx) -> str:
     ok = verify.run_full_regression(jobs=getattr(ctx.args, 'jobs', 16))
     if not ok:
-        print(f"    [{C['yellow']}WARN{C['reset']}] full regression has failures — "
+        log.warn(f"full regression has failures — "
               f"entry not committed; unrelated failures are reported honestly "
               f"in the next attempt's report")
     return NEXT if ok else RETRY
@@ -154,7 +155,7 @@ def commit_src(ctx) -> str:
     if not _commit_src(ctx.root, ctx.entry, f"{me}/{agent_name}",
                        files_changed=ctx.report.get('files_changed')
                        if ctx.report else None):
-        print(f"    [{C['yellow']}WARN{C['reset']}] no src/ changes to commit")
+        log.warn(f"no src/ changes to commit")
         return RETRY
     return NEXT
 
@@ -163,7 +164,7 @@ def commit_src(ctx) -> str:
 def todo_mark_done(ctx) -> str:
     todo_v2.mark_done(ctx.todo_path, ctx.entry.id)
     ctx.entry.status = 'done'  # keep the in-memory entry in sync
-    print(f"    [{C['green']}DONE{C['reset']}] {ctx.entry.id} fixed and committed")
+    log.ok(f"{ctx.entry.id} fixed and committed")
     return NEXT
 
 
@@ -172,7 +173,7 @@ def todo_bump_retries(ctx) -> str:
     if ctx.entry.status == 'open':  # only failed attempts count
         todo_v2.bump_retries(ctx.todo_path, ctx.entry.id)
         ctx.entry.retries += 1
-        print(f"    [{C['yellow']}WARN{C['reset']}] {ctx.entry.id} attempt failed "
+        log.warn(f"{ctx.entry.id} attempt failed "
               f"({ctx.entry.retries}/{ctx.args.max_entry_attempts})")
     return NEXT
 
@@ -183,7 +184,7 @@ def todo_mark_skip_if_exhausted(ctx) -> str:
             and ctx.entry.retries >= ctx.args.max_entry_attempts:
         todo_v2.mark_skip(ctx.todo_path, ctx.entry.id)
         ctx.entry.status = 'skip'
-        print(f"    [{C['red']}条目 {ctx.entry.id} 连续失败 "
+        log.fail(f"{ctx.entry.id} 连续失败 "
               f"{ctx.args.max_entry_attempts} 次,标记 skip(人工介入){C['reset']}")
     return NEXT
 

@@ -5,7 +5,7 @@ output contract (report.json), and script-side post-checks.  All git
 operations and todo_v2.md mutations are done by the script, never by the
 agent.
 """
-from __future__ import annotations
+
 
 from pathlib import Path
 
@@ -15,7 +15,8 @@ from . import report as report_mod
 from . import todo_v2
 from .config import PROJECT_ROOT
 from .gitguard import git_status_all
-from .log import C, ts
+from . import log
+
 
 # ── Task book template (fixed; the agent follows it step by step) ──
 TASK_TEMPLATE = """你是 deepf2c 的修复执行器。严格按以下固定步骤执行,不得做任何额外操作。
@@ -110,7 +111,7 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
         files_changed = [f for f in files_changed if f in src_dirty]
         undeclared = [f for f in src_dirty if f not in files_changed]
         if undeclared:
-            print(f"    [{C['yellow']}WARN{C['reset']}] src/ changes not declared "
+            log.warn(f"src/ changes not declared "
                   f"in report (left uncommitted): {undeclared[:10]}")
         if not files_changed:
             return False
@@ -118,10 +119,10 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
     msg = f"fix: {entry.id} — {entry.fail_type}"
     rc, out = git_commit(root, src_dirty, msg, author=author)
     if rc == 0:
-        print(f"    [{C['green']}OK{C['reset']}] Committed fix: {msg} "
+        log.ok(f"Committed fix: {msg} "
               f"({len(src_dirty)} file(s))")
         return True
-    print(f"    [{C['yellow']}WARN{C['reset']}] git commit src/: {out[-200:]}")
+    log.warn(f"git commit src/: {out[-200:]}")
     return False
 
 
@@ -140,27 +141,27 @@ def commit_entry(args) -> int:
     try:
         entries = todo_v2.parse(root / 'todo_v2.md')
     except todo_v2.TodoFormatError as e:
-        print(f"[{ts()}] {C['red']}ERROR:{C['reset']} todo_v2.md format: {e}")
+        log.error(f"todo_v2.md format: {e}")
         return 2
     entry = next((e for e in entries if e.id == entry_id), None)
     if entry is None:
-        print(f"[{ts()}] {C['red']}条目不存在:{C['reset']} {entry_id}")
+        log.error(f"{entry_id}")
         return 2
     if entry.status != 'done':
-        print(f"[{ts()}] {C['red']}条目状态 {entry.status},须为 done 才能提交:{C['reset']} {entry_id}")
+        log.error(f"条目状态 {entry.status},须为 done 才能提交: {entry_id}", indent=0)
         return 2
     rpath = report_mod.report_path(root, entry_id)
     rep, errs = report_mod.validate_report_file(rpath, entry_id)
     if errs:
         for e in errs:
-            print(f"[{ts()}] {C['red']}VERIFY FAIL:{C['reset']} {e}")
+            log.fail(f"VERIFY FAIL: {e}", indent=0)
         return 2
     me = git_config_user_name(root)
     if not commit_src(root, entry, f"{me}/human-backfill",
                       files_changed=rep.get('files_changed')):
-        print(f"[{ts()}] {C['red']}没有可提交的 src/ 改动{C['reset']}")
+        log.error(f"没有可提交的 src/ 改动", indent=0)
         return 1
-    print(f"[{ts()}] {C['green']}OK:{C['reset']} {entry_id} committed (human backfill)")
+    log.ok(f"{entry_id} committed (human backfill)", indent=0)
     return 0
 
 

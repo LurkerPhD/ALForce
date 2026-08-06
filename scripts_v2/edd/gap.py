@@ -10,13 +10,14 @@ Four formats, verified/committed separately (same rules as v1):
     e2e_multi     tests/e2e_multi/<name>/…        run.py FAIL + Fortran binary
                                                   + CMakeLists/f2c_convert.txt
 """
-from __future__ import annotations
+
 
 import shutil
 from pathlib import Path
 
 from .config import PROJECT_ROOT
-from .log import C, ts
+from . import log
+
 
 GAP_EXTS = {'.f', '.f90', '.F', '.F90', '.for', '.f77'}
 
@@ -81,9 +82,9 @@ def cleanup_invalid_tests(new_tests: set[str]) -> None:
         try:
             if p.is_dir() and not p.is_symlink():
                 shutil.rmtree(p)
-                print(f"    cleaned: {rel}/")
+                log.raw(f"    cleaned: {rel}/")
             elif p.exists():
                 p.unlink(missing_ok=True)
-                print(f"    cleaned: {rel}")
+                log.raw(f"    cleaned: {rel}")
         except OSError as e:
-            print(f"    [{C['yellow']}WARN{C['reset']}] Could not remove {rel}: {e}")
+            log.warn(f"Could not remove {rel}: {e}")

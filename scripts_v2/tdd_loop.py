@@ -10,7 +10,7 @@ Usage:
                                  [--max-entry-attempts N] [-j N]
                                  [--entry ID] [--commit ID] [--reopen ID]
 """
-from __future__ import annotations
+
 
 import argparse
 import sys
@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'util'))
 
-from edd import todo_v2  # noqa: E402
+from edd import log, todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd.mod import FlowCtx, EXIT, ABORT, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)
@@ -50,10 +50,10 @@ def main() -> int:
     if args.reopen:
         try:
             todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.md', args.reopen)
-            print(f"条目 {args.reopen} 已重新打开为 open")
+            log.ok(f"条目 {args.reopen} 已重新打开为 open", indent=0)
             return 0
         except todo_v2.TodoFormatError as e:
-            print(f"ERROR: {e}")
+            log.error(f"ERROR: {e}", indent=0)
             return 2
 
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,

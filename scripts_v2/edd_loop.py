@@ -9,7 +9,7 @@ Usage:
                                  [--fix] [-k] [-s clean|overwrite|rotate]
                                  [--advance N] [-j N] [-m debug|release]
 """
-from __future__ import annotations
+
 
 import argparse
 import os
@@ -69,15 +69,15 @@ def main() -> None:
 
     log.install_tee(Path(target_dir) / 'edd_loop.log')
     log.reset_ts()
-    print(f"{log.ts()} Config: {Path(args.config).name}")
-    print(f"{log.ts()} Target: {target_dir}")
+    log.info(f"Config: {Path(args.config).name}")
+    log.info(f"Target: {target_dir}")
 
     if args.fresh:
         if target_dir.exists():
-            print(f"{log.ts()} {log.C['red']}--fresh:{log.C['reset']} wiping "
+            log.error(f"wiping "
                   f"{target_dir} ...")
             shutil.rmtree(target_dir)
-            print(f"{log.ts()} {log.C['green']}--fresh:{log.C['reset']} "
+            log.ok(f""
                   f"target directory removed")
     if args.retry:
         args.resume = True
@@ -88,7 +88,7 @@ def main() -> None:
     # ── Run the composed EDD flow ──
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
     if sig == ABORT:
-        print(f"{log.ts()} {log.C['red']}EDD loop aborted{C['reset']}")
+        log.info(f"{log.C['red']}EDD loop aborted{C['reset']}")
         sys.exit(1)
     sys.exit(0)
 

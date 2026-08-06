@@ -17,9 +17,11 @@ Flow nodes:
                                         without re-checking cond
     Branch(selector, cases, default)  — pick a sub-flow by selector(ctx)
 """
-from __future__ import annotations
 
-import sys
+
+from . import log
+
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -161,7 +163,7 @@ def _run_loop(ctx, loop: Loop) -> str:
             return NEXT
         loop.attempts += 1
         if loop.max_iter is not None and loop.attempts > loop.max_iter:
-            print(f"    loop [{loop.name}] exceeded max_iter="
+            log.raw(f"    loop [{loop.name}] exceeded max_iter="
                   f"{loop.max_iter} — giving up this loop")
             try:
                 ctx.loop_limit = (loop.name, loop.attempts)

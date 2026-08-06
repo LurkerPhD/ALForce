@@ -12,7 +12,7 @@ Subcommands:
 Exit code: any FAIL/DIFF/TIMEOUT/BUILD_FAIL/NOT_FOUND → 1 (never 0 on
 failure — this is the v2 contract that replaces v1's ambiguous behavior).
 """
-from __future__ import annotations
+
 
 import argparse
 import sys
@@ -22,8 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'util'))
 
-from edd import runner, todo_v2  # noqa: E402
+from edd import count, runner, todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
+from edd import log
 from edd.log import C, ts  # noqa: E402
 
 RESULTS_DIR = PROJECT_ROOT / 'results'
@@ -56,15 +57,15 @@ def cmd_run(args) -> int:
         tests = [t for t in (tests or runner.discover_tests())
                  if runner.classify_test(t) == args.kind]
         if not tests:
-            print(f"{ts()} {C['yellow']}no {args.kind} tests selected{C['reset']}")
+            log.info(f"{C['yellow']}no {args.kind} tests selected{C['reset']}")
             return 0
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode, cc=args.cc)
     runner.save_results(results, RESULTS_DIR)
-    print(f"{ts()} {runner.summary(results)}")
+    log.info(f"{count.test_summary(results)}")
     bad = [r for r in results if r.status in BAD_STATUSES]
     for r in bad:
-        print(f"    {C['red']}{r.status:<11}{C['reset']} {r.test} "
+        log.fail(f"{r.status:<11} {r.test} "
               f"[{r.config}] {r.detail}")
     return 1 if bad else 0
 
@@ -73,7 +74,7 @@ def cmd_update(args) -> int:
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode)
     runner.save_results(results, RESULTS_DIR)
-    print(f"{ts()} {runner.summary(results)}")
+    log.info(f"{count.test_summary(results)}")
 
     # Kind-dispatched aggregation: unit failures go through the
     # unit_failures channel (kind=unit, no configs), everything else
@@ -87,27 +88,27 @@ def cmd_update(args) -> int:
     try:
         existing = todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
-        print(f"{ts()} {C['red']}ERROR:{C['reset']} existing todo_v2.md invalid: {e}")
+        log.error(f"existing todo_v2.md invalid: {e}")
         existing = []
     entries = todo_v2.generate(failures, unit_failures, existing)
     todo_v2.write(TODO_PATH, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    print(f"{ts()} {C['green']}todo_v2.md updated{C['reset']} — {n_open} open entries")
+    log.info(f"{C['green']}todo_v2.md updated{C['reset']} — {n_open} open entries")
     return 1 if (failures or unit_failures) else 0
 
 
 def cmd_report() -> int:
     if not RESULTS_DIR.exists():
-        print(f"{ts()} no results/ directory — run `run` first")
+        log.info(f"no results/ directory — run `run` first")
         return 1
     results: list[runner.RunResult] = []
     for f in sorted(RESULTS_DIR.glob('*.json')):
         results.append(runner.RunResult.from_dict(
             __import__('json').loads(f.read_text())))
-    print(f"{ts()} {runner.summary(results)}")
+    log.info(f"{count.test_summary(results)}")
     bad = [r for r in results if r.status in BAD_STATUSES]
     for r in bad:
-        print(f"    {C['red']}{r.status:<11}{C['reset']} {r.test} [{r.config}] {r.detail}")
+        log.fail(f"{r.status:<11} {r.test} [{r.config}] {r.detail}")
     return 1 if bad else 0
 
 

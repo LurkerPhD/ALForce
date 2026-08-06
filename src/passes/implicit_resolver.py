@@ -373,6 +373,20 @@ class ImplicitResolverPass(Pass):
             elif isinstance(stmt, HirIoStmt):
                 for item in stmt.io_list:
                     ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
+                # I/O specifier variables (IOSTAT=, ERR=, END=, INQUIRE
+                # EXIST/OPENED/... targets) are implicit variables too —
+                # e.g. WRITE(..., IOSTAT=IERR) with no other use of IERR.
+                for _spec_attr in ('iostat_var', 'exist_var', 'opened_var',
+                                   'named_var', 'number_var', 'recl_var',
+                                   'nextrec_var', 'name_var', 'sequential_var',
+                                   'pos_var', 'size_var', 'iolength_expr'):
+                    _sv = getattr(stmt, _spec_attr, None)
+                    if isinstance(_sv, str) and _sv:
+                        result.add(_sv.lower().split('(')[0])
+                        ImplicitResolverPass._record_loc(first_locs, _sv, stmt)
+                    elif _sv is not None:
+                        ImplicitResolverPass._collect_from_expr(
+                            _sv, result, func_names, first_locs, stmt)
 
             elif isinstance(stmt, HirAllocate):
                 for alloc in stmt.allocations:

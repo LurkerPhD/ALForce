@@ -90,6 +90,14 @@ def cmd_run(args) -> int:
 
 def cmd_update(args) -> int:
     todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md', TODO_PATH)
+    # Validate the existing table FIRST — a corrupted file must stop the
+    # update before the full run (and never be rebuilt from an empty
+    # table, which would lose human-managed entries).
+    try:
+        entries = todo_v2.parse(TODO_PATH)
+    except todo_v2.TodoFormatError as e:
+        log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
+        return 1
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode)
     runner.save_results(results, RESULTS_DIR)
@@ -101,11 +109,6 @@ def cmd_update(args) -> int:
     # (requirement, ...) untouched.
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     bl_all = set().union(*runner.load_blacklist().values())
-    try:
-        entries = todo_v2.parse(TODO_PATH)
-    except todo_v2.TodoFormatError as e:
-        log.error(f"existing todo_v2.yml invalid: {e}")
-        entries = []
     entries = todo_v2.sync_with_results(entries, results, known, bl_all)
     todo_v2.write(TODO_PATH, entries)
     n_open = sum(1 for e in entries if e.status == 'open')

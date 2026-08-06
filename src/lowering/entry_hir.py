@@ -27,6 +27,36 @@ if TYPE_CHECKING:
 from src.abi.mangle import safe_ident as _safe_ident
 
 
+def _collect_var_refs(node, out: Set[str]) -> None:
+    """Collect every variable name referenced by a CppIR statement/expression.
+
+    Structured replacement for the old rendered-text substring check
+    (audit finding 12): a declaration is 'used' when its exact name appears
+    as a variable reference in the body — not when a substring of its name
+    happens to occur in the rendered C++ text (e.g. `&temp` containing
+    'temp' is a coincidence that could also misfire the other way).
+    """
+    from src.cpp_ir.expressions import (
+        CppVariableRef, CppArrayRef, CppFortranArrayRef, CppMemberAccess,
+    )
+    import dataclasses
+    if node is None:
+        return
+    if isinstance(node, (CppVariableRef, CppArrayRef, CppFortranArrayRef)):
+        if node.name:
+            out.add(node.name.lower())
+    if isinstance(node, CppMemberAccess) and node.target is not None:
+        _collect_var_refs(node.target, out)
+    if dataclasses.is_dataclass(node) and not isinstance(node, (str, int, float)):
+        for f in dataclasses.fields(node):
+            v = getattr(node, f.name, None)
+            if isinstance(v, list):
+                for item in v:
+                    _collect_var_refs(item, out)
+            elif v is not None and not isinstance(v, (str, int, float, bool)):
+                _collect_var_refs(v, out)
+
+
 def _hir_scan_goto_targets(hir_stmts: list, targets: set):
     """Recursively collect GOTO/alt-return label targets from HIR statements.
 
@@ -176,9 +206,17 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     extents = [str(d.upper) if d.upper else "1" for d in gs_sym.dimensions]
                     ptype = CppArrayType(element_type=elem, extents=extents)
         else:
-            first = pname[0] if pname else 'i'
-            type_name = "f2c_integer"
-            ptype = CppFundamentalType(type_name, ctx.int_width)
+            # Undeclared entry param: implicit typing.  Consult the unit's
+            # own IMPLICIT rules (implicit_resolver), else the standard I-N
+            # default — never hardcode f2c_integer (audit finding 13; a
+            # REAL/CHARACTER entry param would get the wrong type).
+            unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
+            ptype = unit_impl.get(pname)
+            if ptype is None:
+                first = pname[0] if pname else 'i'
+                dflt = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                ptype = CppFundamentalType(
+                    dflt, ctx.int_width if first in 'ijklmn' else ctx.real_width)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the
@@ -388,9 +426,14 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             if gs_sym and gs_sym.cpp_type:
                 ptype = gs_sym.cpp_type
             else:
-                first = pname[0] if pname else 'i'
-                type_name = "f2c_integer"
-                ptype = CppFundamentalType(type_name, ctx.int_width)
+                # Undeclared inherited param: implicit typing (audit 13).
+                unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
+                ptype = unit_impl.get(pname)
+                if ptype is None:
+                    first = pname[0] if pname else 'i'
+                    dflt = "f2c_integer" if first in 'ijklmn' else "f2c_real"
+                    ptype = CppFundamentalType(
+                        dflt, ctx.int_width if first in 'ijklmn' else ctx.real_width)
         # Use cpp_name from DeclResolutionPass when available (handles intrinsic
         # name collisions like INDEX → index_), fall back to safe_ident for
         # C++ keyword safety.
@@ -539,9 +582,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── Remove unused CppVarDecls (e.g. parent return var not referenced in entry body) ──
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck2
-    # EQUIVALENCE members are referenced via &name inside aliases whose
-    # rendered text may not contain the plain name (e.g. `&temp` contains
-    # 'temp', but a same-named substring match can still misfire); keep
+    # EQUIVALENCE members are referenced via &name inside aliases; keep
     # their declarations unconditionally.
     _equiv_member_names = set()
     for _grp in equiv_groups:
@@ -549,13 +590,17 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             _emn = _mem.get("name", "") if isinstance(_mem, dict) else ""
             if _emn:
                 _equiv_member_names.add(_emn.lower())
-    _non_decl_render = '\n'.join(
-        s.render() if hasattr(s, 'render') else str(s)
-        for s in entry_body if not isinstance(s, CppVarDecl)
-    ).lower()
+    # Structured reference collection (audit finding 12): a declaration
+    # survives iff its exact name appears as a variable reference in the
+    # body's non-declaration statements — no rendered-text substring match.
+    _ref_names: Set[str] = set()
+    for _s in entry_body:
+        if isinstance(_s, CppVarDecl):
+            continue
+        _collect_var_refs(_s, _ref_names)
     entry_body = [s for s in entry_body
                   if not (isinstance(s, CppVarDecl)
-                          and s.name.lower() not in _non_decl_render
+                          and s.name.lower() not in _ref_names
                           and s.name.lower() not in _equiv_member_names
                           and not isinstance(s.type, _CppArrTypeCheck2))]
 

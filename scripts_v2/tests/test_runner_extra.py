@@ -220,3 +220,12 @@ def test_classify_unit_dispatch(monkeypatch):
     unit = [t for t in runner.discover_tests()
             if runner.classify_test(t) == runner.KIND_UNIT]
     assert unit
+
+
+def test_custom_kind_classification():
+    """Scenario tests (hand-written CMakeLists, own validation method) are
+    classified as custom — standard multi-file tests keep e2e_multi."""
+    assert runner.classify_test('multi_fallback') == runner.KIND_CUSTOM
+    assert runner.classify_test('multi_survey') == runner.KIND_CUSTOM
+    assert runner.classify_test('multi_fallback_subdir') == runner.KIND_E2E_MULTI
+    assert runner.classify_test('2int') == runner.KIND_E2E_SINGLE

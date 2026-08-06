@@ -29,7 +29,7 @@ SINGLE_DIR = TEST_DIR / 'e2e_single'
 CONVERT_DIR = TEST_DIR / 'e2e_convert_only'
 MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
-BLACKLIST_PATH = PROJECT_ROOT / 'run_blacklist.json'
+BLACKLIST_PATH = TEST_DIR / 'blacklist.json'
 CACHE_DIR = TEST_DIR / 'cache'
 RESULTS_DIR = PROJECT_ROOT / 'results'
 
@@ -116,17 +116,26 @@ def discover_tests() -> list[str]:
 # ── test kinds ────────────────────────────────────────────────
 KIND_E2E_SINGLE = 'e2e_single'
 KIND_E2E_MULTI = 'e2e_multi'
+KIND_CUSTOM = 'custom'
 KIND_CONVERT_ONLY = 'convert_only'
 KIND_UNIT = 'unit'
-ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CONVERT_ONLY, KIND_UNIT)
+ALL_KINDS = (KIND_E2E_SINGLE, KIND_E2E_MULTI, KIND_CUSTOM,
+             KIND_CONVERT_ONLY, KIND_UNIT)
 
 
 def classify_test(name: str) -> str:
-    """Classify a test into one of the four kinds.
+    """Classify a test into one of the five kinds.
 
     Order (matching v1 semantics): unit directory → e2e_convert_only
     directory → CONVERT_ONLY content marker (may live in any dir, e.g.
-    multi-file convert-only tests) → e2e_multi dir → e2e_single fallback.
+    multi-file convert-only tests) → e2e_multi dir (standard vs custom)
+    → e2e_single fallback.
+
+    ``custom``: scenario tests that validate a mechanism under a complex
+    scenario with a method provided by the test itself (hand-written
+    CMakeLists + own CTest / test_*.py, e.g. e2e_multi/multi_fallback).
+    They are detected by the absence of the standard deepf2c_add_convert
+    call in their CMakeLists.txt — no standard convert/cpp pipeline applies.
     """
     if (UNIT_DIR / f'{name}.py').is_file():
         return KIND_UNIT
@@ -138,6 +147,9 @@ def classify_test(name: str) -> str:
         return KIND_CONVERT_ONLY
     d = MULTI_DIR / name
     if d.is_dir() and (d / 'CMakeLists.txt').exists():
+        if 'deepf2c_add_convert' not in (d / 'CMakeLists.txt') \
+                .read_text(errors='replace'):
+            return KIND_CUSTOM
         return KIND_E2E_MULTI
     return KIND_E2E_SINGLE
 
@@ -256,20 +268,38 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     for t in skip_extra:
         results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
 
+    # custom scenario tests (hand-written CMakeLists, own validation
+    # method) skip the convert/cache pipeline entirely; standard tests go
+    # through the three phases.
+    custom = [t for t in todo if classify_test(t) == KIND_CUSTOM]
+    std_todo = [t for t in todo if classify_test(t) != KIND_CUSTOM]
+
+    # Which ninja targets actually exist?  Hand-written CMakeLists may
+    # omit f2c_<t>_convert or define custom targets — requesting a
+    # non-existent target makes ninja fail the whole invocation, so every
+    # target list is filtered against this set (safety net on top of the
+    # explicit custom classification).
+    ninja_targets = _ninja_targets(build_dir, build_env)
+    has_convert = {t for t in std_todo
+                   if f'f2c_{t}_convert' in ninja_targets}
+
     # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
-    conv_targets = [f'f2c_{t}_convert' for t in todo]
+    conv_targets = [f'f2c_{t}_convert' for t in sorted(has_convert)]
     conv_log = build_dir / 'cmake_convert.log'
     t1 = time.monotonic()
-    conv_cmd = ['ninja', '-k', '0']
-    if jobs > 1:
-        conv_cmd += ['-j', str(jobs)]
-    _cmake(conv_cmd + conv_targets, build_env, conv_log, cwd=build_dir)
-    converted = {t for t in todo
-                 if any((build_dir / 'gen' / t).glob('*.cpp'))}
-    convert_failed = [t for t in todo if t not in converted]
-    for t in convert_failed:
-        results.append(RunResult(t, fc, int8, BUILD_FAIL,
-                                 detail='convert failed'))
+    if conv_targets:  # never run bare `ninja` — it would build ALL
+        conv_cmd = ['ninja', '-k', '0']
+        if jobs > 1:
+            conv_cmd += ['-j', str(jobs)]
+        _cmake(conv_cmd + conv_targets, build_env, conv_log, cwd=build_dir)
+    # A convert target may legitimately produce no artifacts ("nothing to
+    # convert" no-op, e.g. multi_fallback_subdir whose validation runs in
+    # its own test script) — such tests are not failures, they just skip
+    # the convert/cache pipeline and go straight to their own CTest.
+    converted = {t for t in has_convert
+                 if any((build_dir / 'gen' / t).glob('*.cpp'))
+                 or any((build_dir / 'gen' / t).glob('*.h'))}
+    no_artifact = [t for t in sorted(has_convert) if t not in converted]
 
     # ── Phase B: results cache on the re-converted artifact content ──
     cached: list[RunResult] = []
@@ -281,23 +311,29 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         else:
             to_build.append(t)
     results += cached
-    if not to_build:
+    if not to_build and not no_artifact and not custom:
         log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
               f"fresh — reused results/")
         return results
 
     # ── Phase C: compile + run for the non-redundant tests ──
-    cached_tests = _fortran_cache(to_build, fc_short, int8)
-    targets = ([f'f2c_{t}_{fc_short}' for t in to_build
-                if t not in cached_tests and not is_convert_only(t)] +
-               [f'f2c_{t}_cpp' for t in to_build if not is_convert_only(t)])
+    # no_artifact (convert no-op) and custom tests validate themselves via
+    # their own CTest — no compile of converted artifacts needed.
+    phase_c = to_build + no_artifact + custom
+    cached_tests = _fortran_cache(phase_c, fc_short, int8)
+    targets = ([f'f2c_{t}_{fc_short}' for t in phase_c
+                if t not in cached_tests and not is_convert_only(t)
+                and f'f2c_{t}_{fc_short}' in ninja_targets] +
+               [f'f2c_{t}_cpp' for t in phase_c if not is_convert_only(t)
+                and f'f2c_{t}_cpp' in ninja_targets])
     build_log = build_dir / 'cmake_build.log'
     t2 = time.monotonic()
-    ninja_cmd = ['ninja', '-k', '0']
-    if jobs > 1:
-        ninja_cmd += ['-j', str(jobs)]
-    ninja_cmd += targets
-    code, _ = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir)
+    if targets:  # never run bare `ninja` — it would build ALL
+        ninja_cmd = ['ninja', '-k', '0']
+        if jobs > 1:
+            ninja_cmd += ['-j', str(jobs)]
+        ninja_cmd += targets
+        code, _ = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir)
     build_elapsed = time.monotonic() - t2
 
     # Build success per target (artifact existence)
@@ -319,11 +355,14 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
 
     # ── Run Fortran executables → cache outputs ──
-    _run_fortran_and_cache(built_tests, to_build, fc_short, int8, build_dir)
+    _run_fortran_and_cache(built_tests, phase_c, fc_short, int8, build_dir)
 
     # ── ctest (run-and-diff) ──
-    runnable = [t for t in to_build if not is_convert_only(t)
-                and t not in build_failed_tests]
+    # Standard tests whose build failed are excluded; no_artifact/custom
+    # tests validate themselves via their own CTest regardless of the
+    # (intentionally sometimes broken) reference-build state.
+    runnable = [t for t in phase_c if not is_convert_only(t)
+                and (t not in to_build or t not in build_failed_tests)]
     passed: set[str] = set()
     diffed: set[str] = set()
     timed_out: set[str] = set()
@@ -348,8 +387,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                 passed.add(name)
 
     # ── Assemble results ──
-    for t in sorted(to_build):
-        if t in build_failed_tests:
+    for t in sorted(phase_c):
+        if t in to_build and t in build_failed_tests:
             status, detail = BUILD_FAIL, 'build failed'
         elif t in timed_out:
             status, detail = TIMEOUT, 'ctest timeout'
@@ -357,6 +396,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             status, detail = DIFF, 'output diff'
         elif t in passed or is_convert_only(t):
             status, detail = PASS, ''
+        elif t in no_artifact:
+            status, detail = BUILD_FAIL, 'convert failed'
         else:
             status, detail = BUILD_FAIL, 'no artifact'
         results.append(RunResult(t, fc, int8, status,
@@ -393,6 +434,26 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
             lf.flush()
         rc = p.wait()
     return rc, lines
+
+
+def _ninja_targets(build_dir: Path, build_env: dict) -> set[str]:
+    """All ninja target names for *build_dir* (via ``ninja -t targets all``).
+
+    Used to filter target requests: a non-existent target makes ninja fail
+    the whole invocation, and hand-written test CMakeLists (custom tests
+    like e2e_multi/multi_fallback) do not define the standard f2c_<t>_
+    convert/cpp/<fc> targets."""
+    log_path = build_dir / 'cmake_targets.log'
+    rc, lines = _cmake(['ninja', '-t', 'targets', 'all'], build_env,
+                       log_path, cwd=build_dir)
+    if rc != 0:
+        return set()
+    targets: set[str] = set()
+    for line in lines:
+        m = re.match(r'([^:]+):', line)
+        if m:
+            targets.add(m.group(1).strip())
+    return targets
 
 
 def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:

@@ -192,20 +192,29 @@ class FortranASTToHIRPass(Pass):
     # Unit conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_unit(self, unit: dict, source_file: str, file_id: str = "") -> Optional[HirUnit]:
+    def _convert_unit(self, unit: dict, source_file: str, file_id: str = "",
+                      inherited_arrays: Optional[Set[str]] = None,
+                      inherited_sizes: Optional[Dict[str, int]] = None,
+                      inherited_stmt_funcs: Optional[Set[str]] = None,
+                      inherited_params: Optional[Dict[str, Any]] = None) -> Optional[HirUnit]:
         utype = unit.get("__type__", "")
         kind = _UNIT_KIND_MAP.get(utype)
         if kind is None:
             return None
 
         self._param_values.clear()
+        if inherited_params:
+            self._param_values.update(inherited_params)
 
         # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall
         # AND statement function definitions (so FunctionCall to stmt func names
         # is NOT marked as intrinsic — they shadow the intrinsic).
-        self._known_arrays: set = set()
-        self._known_array_sizes: dict = {}
-        self._unit_stmt_funcs: set = set()
+        # CONTAINS units start from the host's environment (host association:
+        # internal procedures inherit the host unit's variables); their own
+        # declarations are added on top below.
+        self._known_arrays: set = set(inherited_arrays or ())
+        self._known_array_sizes: dict = dict(inherited_sizes or {})
+        self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
         body_nodes = unit.get("body", [])
 
         # Pre-collect PARAMETER values for dimension/DATA resolution
@@ -426,9 +435,23 @@ class FortranASTToHIRPass(Pass):
         if result_name:
             hir.result_name = result_name
 
-        # CONTAINS (recursive)
+        # CONTAINS (recursive) — children see the host's symbols via host
+        # association (arrays, sizes, statement functions, PARAMETERs). The
+        # host env is captured once so sibling contains units each start from
+        # the same baseline; inherited_params is copied because _convert_unit
+        # clears self._param_values in place.
+        host_arrays = self._known_arrays
+        host_sizes = self._known_array_sizes
+        host_stmt_funcs = self._unit_stmt_funcs
+        host_params = dict(self._param_values)
         for child in unit.get("contains", []):
-            child_hir = self._convert_unit(child, source_file, file_id)
+            child_hir = self._convert_unit(
+                child, source_file, file_id,
+                inherited_arrays=host_arrays,
+                inherited_sizes=host_sizes,
+                inherited_stmt_funcs=host_stmt_funcs,
+                inherited_params=host_params,
+            )
             if child_hir:
                 hir.contains.append(child_hir)
 

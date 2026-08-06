@@ -64,8 +64,11 @@ def main():
         "timestamp": datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
         "config": {},
         "summary": {
-            "total_files": len(generate_result.get("outputs", [])),
-            "converted": len(generate_result.get("outputs", [])),
+            # step6_transpile writes {"files": [...], "shared": ...} to
+            # generate.json (audit §2.7 K1 — 'outputs' never existed, so
+            # total_files/converted were always 0).
+            "total_files": len(generate_result.get("files", [])),
+            "converted": len(generate_result.get("files", [])),
             "failed": 0,
             "warnings": 0,
         },

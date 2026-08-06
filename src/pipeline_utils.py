@@ -108,7 +108,9 @@ STEP_OUTPUT_FILES = {
     "preproc":    "preproc.json",
     "parse":      "parse.json",
     "fallback":   "fallback.json",
-    "transpile":  "transpile.json",
+    # step6_transpile actually writes generate.json (audit §2.7 K1 —
+    # 'transpile.json' made incremental skip and --status never work).
+    "transpile":  "generate.json",
     "package":    "f2c_report.json",
 }
 

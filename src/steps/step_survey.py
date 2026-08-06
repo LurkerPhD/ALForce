@@ -40,7 +40,8 @@ def _parse_params(paren_content: str) -> list:
 
 # Program-unit headers: case-insensitive, fixed/free format
 _RE_PROGRAM    = re.compile(r'^\s*(?:program|subroutine|function|module|block\s*data)\b', re.I)
-_RE_END        = re.compile(r'^\s*end\b', re.I)
+_RE_END        = re.compile(
+    r'^\s*end\b(?!\s*(?:do|if|select|where|forall|interface|type|block)\b)', re.I)
 _RE_SUBROUTINE = re.compile(r'^\s*subroutine\s+(\w+)', re.I)
 _RE_FUNCTION   = re.compile(r'^\s*(?:.*?function\s+)?(\w+)\s*\(', re.I)
 _RE_FUNCTION2  = re.compile(

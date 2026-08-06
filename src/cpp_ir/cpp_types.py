@@ -41,39 +41,10 @@ class CppFundamentalType(CppType):
     size: int = 4  # bytes
 
 
-_FUNDAMENTAL_TYPE_MAP: Dict[str, CppFundamentalType] = {}
-"""Registry of named fundamental types (singletons)."""
-
-
-def _register_ftype(ft: CppFundamentalType) -> CppFundamentalType:
-    _FUNDAMENTAL_TYPE_MAP[ft.name] = ft
-    return ft
-
-
-# Predefined fundamental type singletons
-# (size varies by -i8 / -r8 flags; these are defaults)
-
-_F2C_VOID      = _register_ftype(CppFundamentalType("void", 0))
-_F2C_INTEGER   = _register_ftype(CppFundamentalType("f2c_integer", 4))
-_F2C_REAL      = _register_ftype(CppFundamentalType("f2c_real", 4))
-_F2C_R8        = _register_ftype(CppFundamentalType("f2c_r8", 8))
-_F2C_DOUBLE    = _register_ftype(CppFundamentalType("f2c_double", 8))
-_F2C_COMPLEX   = _register_ftype(CppFundamentalType("f2c_complex", 8))
-_F2C_DCMPLX    = _register_ftype(CppFundamentalType("f2c_dcomplex", 16))
-_F2C_LOGICAL   = _register_ftype(CppFundamentalType("f2c_logical", 4))
-_F2C_I1        = _register_ftype(CppFundamentalType("f2c_i1", 1))
-_F2C_I2        = _register_ftype(CppFundamentalType("f2c_i2", 2))
-_F2C_I4        = _register_ftype(CppFundamentalType("f2c_i4", 4))
-_F2C_I8        = _register_ftype(CppFundamentalType("f2c_i8", 8))
-_F2C_R4        = _register_ftype(CppFundamentalType("f2c_r4", 4))
-_F2C_R16       = _register_ftype(CppFundamentalType("f2c_r16", 16))
-_F2C_L1        = _register_ftype(CppFundamentalType("f2c_l1", 1))
-_F2C_L2        = _register_ftype(CppFundamentalType("f2c_l2", 2))
-_F2C_CHAR      = _register_ftype(CppFundamentalType("char", 1))
-_F2C_C32       = _register_ftype(CppFundamentalType("f2c_c32", 32))
-# Platform-specific
-_F2C_SIZE_T    = _register_ftype(CppFundamentalType("std::size_t", 8))
-_F2C_BOOL      = _register_ftype(CppFundamentalType("bool", 1))
+# NOTE: an earlier singleton registry (_FUNDAMENTAL_TYPE_MAP + _F2C_* globals)
+# was never consumed by production code — every consumer constructs
+# CppFundamentalType directly.  Removed (audit finding 22); the width-aware
+# defaults live in src/type_mapping.py (fortran_to_cpp_type).
 
 
 # ── Array types ─────────────────────────────────────────────────────

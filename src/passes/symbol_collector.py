@@ -6,7 +6,7 @@ global symbol table.  No longer reads the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Set
+from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -215,26 +215,6 @@ class SymbolCollectorPass(Pass):
                         if self._symbols.lookup_current(eplow) is None:
                             self._symbols.declare_current(
                                 eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
-
-        # ── Collect PARAMETER values for dim resolution ──
-        if not hasattr(self, '_param_values'):
-            self._param_values = {}
-        for stmt in hu.body:
-            if isinstance(stmt, HirDeclaration) and (
-                stmt.var_type == "PARAMETER" or
-                "PARAMETER" in [a.upper() for a in stmt.attributes]
-            ):
-                for sym in stmt.variables:
-                    vname = sym.name.lower()
-                    if not vname:
-                        continue
-                    init_val = sym.init_value
-                    if init_val is not None:
-                        from src.hir.nodes import HirLiteral
-                        if isinstance(init_val, HirLiteral) and init_val.lit_type == "INTEGER":
-                            val = init_val.value
-                            if isinstance(val, (int, float)):
-                                self._param_values[vname] = int(val)
 
         # ── Collect IMPLICIT rules ──
         self._implicit_rules = {}
@@ -619,100 +599,4 @@ class SymbolCollectorPass(Pass):
         else:
             self._symbols[name] = HirSymbol(name=name, cpp_name=name, **kwargs)
 
-    # ── Old AST-based methods (kept only during transition) ──
 
-
-
-
-# ═══════════════════════════════════════════════════════════════
-# Old AST-based COMMON, type resolution, and dimension helpers
-# (kept for reference during migration)
-# ═══════════════════════════════════════════════════════════════
-
-    @staticmethod
-    def _resolve_dim(val, param_values: dict) -> Optional[int]:
-        """Resolve a dimension bound: int -> int, PARAMETER name -> value, else None."""
-        if isinstance(val, int):
-            return val
-        if isinstance(val, str):
-            # Case-insensitive lookup for PARAMETER names
-            val_lower = val.lower()
-            for k, v in param_values.items():
-                if k.lower() == val_lower:
-                    return v
-            if val in param_values:
-                return param_values[val]
-        # Try to evaluate arithmetic expression like "6*2*N3Dmax"
-        if isinstance(val, str):
-            import re
-            # Tokenize: numbers, identifiers, operators
-            tokens = re.findall(r'\d+|[a-zA-Z_]\w*|[+*/().-]', val)
-            if tokens:
-                result = SymbolCollectorPass._eval_dim_tokens(tokens, param_values)
-                if result is not None:
-                    return result
-        return None
-
-    @staticmethod
-    def _eval_dim_tokens(tokens: list, param_values: dict) -> Optional[int]:
-        """Evaluate a simple arithmetic expression token list.
-        Supports +, -, *, / on integers and named constants."""
-        # Parse and evaluate multiplication/division first
-        def _parse_term(toks, i):
-            """Parse a term: factor [*/ factor]*"""
-            left, i = _parse_factor(toks, i)
-            if left is None:
-                return None, i
-            while i < len(toks):
-                op = toks[i]
-                if op not in ('*', '/'):
-                    break
-                right, i = _parse_factor(toks, i + 1)
-                if right is None:
-                    return None, i
-                if op == '*':
-                    left = left * right
-                elif op == '/':
-                    left = left // right if right != 0 else None
-                    if left is None:
-                        return None, i
-            return left, i
-
-        def _parse_factor(toks, i):
-            """Parse a factor: number, identifier, or (expr)."""
-            if i >= len(toks):
-                return None, i
-            t = toks[i]
-            if t == '(':
-                inner, i = _parse_expr(toks, i + 1)
-                if inner is None:
-                    return None, i
-                if i < len(toks) and toks[i] == ')':
-                    return inner, i + 1
-                return None, i
-            if t.isdigit():
-                return int(t), i + 1
-            if t[0].isalpha() or t[0] == '_':
-                return param_values.get(t.lower()), i + 1
-            return None, i
-
-        def _parse_expr(toks, i=0):
-            """Parse expression: term [+ term]*"""
-            left, i = _parse_term(toks, i)
-            if left is None:
-                return None, i
-            while i < len(toks):
-                op = toks[i]
-                if op not in ('+', '-'):
-                    break
-                right, i = _parse_term(toks, i + 1)
-                if right is None:
-                    return None, i
-                if op == '+':
-                    left = left + right
-                elif op == '-':
-                    left = left - right
-            return left, i
-
-        result, _ = _parse_expr(tokens, 0)
-        return result

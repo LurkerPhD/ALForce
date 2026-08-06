@@ -39,7 +39,6 @@ from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
-from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_hir_var_names
 
 
@@ -1603,11 +1602,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_decl as _impl
         return _impl(stmt, self._build_lower_ctx(), declared)
 
-    def _lower_hir_slice_assign(self, stmt, ctx):
-        """Lower array slice assignment — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_slice_assign as _impl
-        return _impl(stmt, self._build_lower_ctx())
-
     def _lower_hir_assign(self, stmt, ctx):
         """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""
         from src.hir.nodes import HirVariable
@@ -1623,12 +1617,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_assign as _impl
         return _impl(stmt, self._build_lower_ctx())
 
-
-    @staticmethod
-    def _is_simple_var(expr) -> bool:
-        """Check if a HIR expression is a simple variable reference."""
-        from src.hir.nodes import HirVariable
-        return isinstance(expr, HirVariable)
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str,
                              mixed: bool = False):
@@ -1678,63 +1666,3 @@ class LowerToCppIRPass(Pass):
                                       gs=gs, exclude_vars=exclude_vars,
                                       default_int_width=default_int_width,
                                       unit_common_order=unit_common_order)
-
-    def _lower_hir_if(self, stmt, hu, ctx, declared):
-        """Lower HirIf — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_if as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
-    def _lower_hir_do(self, stmt, hu, ctx, declared):
-        """Lower HirDoLoop — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_do as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
-    def _lower_hir_io(self, stmt, ctx):
-        """Lower HirIoStmt — delegates to io_hir."""
-        lower_ctx = self._build_lower_ctx()
-        return _lower_io(stmt, lower_ctx,
-                        format_labels=lower_ctx.format_labels,
-                        hir_units=ctx.hir_units)
-
-    def _lower_hir_select_case(self, stmt, hu, ctx, declared):
-        """Lower HirSelectCase — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_select_case as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
-    # ── Utility ──────────────────────────────────────────────────────
-
-    @staticmethod
-    def _finalize_params(params: list, name: str, ctx: PassContext) -> list:
-        """Apply char_len defaults and pad params to match max call args.
-
-        Shared by ``_lower_hir_unit_full`` and ``src.lowering.entry_hir.lower_entry``
-        (architecture audit N-2).
-        """
-        # Set default values for trailing char len params
-        for pi in range(len(params) - 1, -1, -1):
-            if params[pi].name.startswith("_f2c_len_"):
-                params[pi].default_value = "-1"
-            else:
-                break
-
-        # Pad to match max call args
-        call_counts = ctx.call_arg_counts or {}
-        max_args = call_counts.get(name, -1)
-        if max_args > len(params):
-            for pi in range(len(params), max_args):
-                params.append(CppParam(
-                    name=f"_extra_{pi}",
-                    type=CppFundamentalType("void", 0),
-                    is_void_ptr=True))
-        return params
-
-    @staticmethod
-    def _call_args_exprs(args):
-        """Extract HirExpr list from HirCallArg list."""
-        return [(a.expr if hasattr(a, 'expr') else a) for a in args]

@@ -36,10 +36,16 @@ def _collect_var_refs(node, out: Set[str]) -> None:
     as a variable reference in the body — not when a substring of its name
     happens to occur in the rendered C++ text (e.g. `&temp` containing
     'temp' is a coincidence that could also misfire the other way).
+
+    I/O statements carry some variable names as plain strings instead of
+    expression nodes (internal-file targets, IOSTAT vars, NAMELIST members,
+    variable unit/record numbers) — those are collected here too so the
+    declarations backing them survive the unused-declaration sweep.
     """
     from src.cpp_ir.expressions import (
         CppVariableRef, CppArrayRef, CppFortranArrayRef, CppMemberAccess,
     )
+    from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt
     import dataclasses
     if node is None:
         return
@@ -48,6 +54,19 @@ def _collect_var_refs(node, out: Set[str]) -> None:
             out.add(node.name.lower())
     if isinstance(node, CppMemberAccess) and node.target is not None:
         _collect_var_refs(node.target, out)
+    if isinstance(node, (CppWriteStmt, CppReadStmt)):
+        # String-typed variable-name fields (skipped by the dataclass walk
+        # below, which only descends into non-scalar fields).  internal_file
+        # may be "d" or "d(1)" for an array-element target — strip indices.
+        for f in ("internal_file", "iostat_var", "unit", "rec", "pos"):
+            v = getattr(node, f, None)
+            if v:
+                _name = str(v).split("(")[0].strip()
+                if _name:
+                    out.add(_name.lower())
+        for vn in (getattr(node, "namelist_vars", None) or []):
+            if vn:
+                out.add(str(vn).lower())
     if dataclasses.is_dataclass(node) and not isinstance(node, (str, int, float)):
         for f in dataclasses.fields(node):
             v = getattr(node, f.name, None)
@@ -155,7 +174,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     Returns:
         CppFunction for the entry point, or None on failure.
     """
-    from src.hir.nodes import HirUnitKind, HirDeclaration, HirGoto, HirArithmeticIf
+    from src.hir.nodes import (HirUnitKind, HirDeclaration, HirGoto,
+                               HirArithmeticIf, HirEntry)
 
     ename = entry.name.lower()
     body_index = entry.body_index

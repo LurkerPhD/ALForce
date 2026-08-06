@@ -256,3 +256,22 @@ def test_load_cached_rejects_non_pass_entries(tmp_path, monkeypatch):
         {'fingerprint': 'same', 'status': 'DIFF', 'test': 'x',
          'fc': 'gfortran', 'int8': False}))
     assert runner._load_cached('x', 'gfortran', False) is None
+
+
+def test_convert_error_extracts_excerpt(tmp_path):
+    log = tmp_path / 'conv.log'
+    log.write_text("""[1/1] cd ... gap_a82int
+FAILED: gen/gap_a82int/gap_a82int.cpp
+Traceback (most recent call last):
+  File "pipeline.py", line 99, in <module>
+TypeError: boom
+""")
+    d = runner._convert_error('gap_a82int', log)
+    assert 'Traceback' in d and 'TypeError' in d and len(d) <= 230
+
+
+def test_convert_error_empty_when_no_match(tmp_path):
+    log = tmp_path / 'conv.log'
+    log.write_text('nothing to convert\n')
+    assert runner._convert_error('gap_x', log) == ''
+    assert runner._convert_error('gap_x', tmp_path / 'missing.log') == ''

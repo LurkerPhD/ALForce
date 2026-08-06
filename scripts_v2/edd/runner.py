@@ -299,6 +299,25 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     converted = {t for t in has_convert
                  if any((build_dir / 'gen' / t).glob('*.cpp'))
                  or any((build_dir / 'gen' / t).glob('*.h'))}
+    # Transient-failure guard: a conversion that failed under load is
+    # retried once, serialized — tests must not permanently fail because
+    # of a sibling's resource pressure.
+    convert_failed = [t for t in sorted(has_convert) if t not in converted]
+    if convert_failed:
+        retry_log = build_dir / 'cmake_convert_retry.log'
+        _cmake(['ninja', '-k', '0', '-j', '1']
+               + [f'f2c_{t}_convert' for t in convert_failed],
+               build_env, retry_log, cwd=build_dir)
+        retried = {t for t in convert_failed
+                   if any((build_dir / 'gen' / t).glob('*.cpp'))
+                   or any((build_dir / 'gen' / t).glob('*.h'))}
+        converted |= retried
+        convert_failed = [t for t in convert_failed if t not in retried]
+    for t in convert_failed:
+        results.append(RunResult(t, fc, int8, BUILD_FAIL,
+                                 detail='convert failed'
+                                 + _convert_error(t, conv_log,
+                                                  build_dir / 'cmake_convert_retry.log')))
     no_artifact = [t for t in sorted(has_convert) if t not in converted]
 
     # ── Phase B: results cache on the re-converted artifact content ──
@@ -434,6 +453,23 @@ def _cmake(cmd: list[str], env: dict, log_path: Path,
             lf.flush()
         rc = p.wait()
     return rc, lines
+
+
+def _convert_error(test: str, *logs: Path) -> str:
+    """Extract a short error excerpt for *test* from conversion logs, for
+    the BUILD_FAIL detail (empty when nothing relevant is found)."""
+    for log_path in logs:
+        if not log_path.is_file():
+            continue
+        lines = log_path.read_text(encoding='utf-8',
+                                   errors='replace').splitlines()
+        for i, line in enumerate(lines):
+            if test in line and ('FAILED' in line or 'Traceback' in line
+                                 or 'rror' in line):
+                ctx = lines[max(0, i - 1):i + 4]
+                excerpt = ' | '.join(x.strip() for x in ctx if x.strip())
+                return ': ' + excerpt[:220]
+    return ''
 
 
 def _ninja_targets(build_dir: Path, build_env: dict) -> set[str]:

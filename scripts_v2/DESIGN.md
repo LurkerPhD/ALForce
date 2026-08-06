@@ -102,7 +102,7 @@ retries: 0
 3. **回归验证**:`scripts_v2/test.py run <test> [--fc … -i …]`
    按条目 `configs` 跑;退出码 0 且无 DIFF 才算过
 4. 全过 → 提交 `src/`(commit 由脚本做,agent 不做)→ 条目 `status: done`
-5. 任一失败 → `retries+1`,清理违约产物,重新发起(continue_session=True)
+5. 任一失败 → `retries+1`,清理违约产物,重新发起(不接续会话,每次新起)
 
 ### 2.4 tdd_loop 主循环(伪代码)
 

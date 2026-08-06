@@ -69,7 +69,7 @@ def gap_agent_extract(ctx) -> str:
     from .. import agent as agent_mod
     rc = agent_mod.run(prompt, f'extract-gap for {ctx.key}', PROJECT_ROOT,
                        agent=ctx.args.agent,
-                       continue_session=(ctx.verify_attempt > 1))
+                       continue_session=False)
     if rc != 0:
         log.fail(f"Agent returned non-zero")
         gap_mod.cleanup_invalid_tests(

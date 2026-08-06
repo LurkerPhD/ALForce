@@ -153,7 +153,7 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
               args: Optional[list] = None,
               env: Optional[dict] = None,
               cwd: Optional[str] = None,
-              continue_session: bool = True,
+              continue_session: bool = False,
               **kwargs) -> int:
     """运行 agent 执行指定提示。
 

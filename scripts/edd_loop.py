@@ -725,7 +725,7 @@ def _verify(condition: bool, fail_msg: str, rollback_dir: str = '') -> bool:
     return True
 
 def _run_agent_wrapper(prompt: str, label: str, agent: str = None,
-                       env: dict = None, continue_session: bool = True) -> int:
+                       env: dict = None, continue_session: bool = False) -> int:
     """Run agent (profile name/args from config.json) with prompt."""
     print(f"    [{_C['cyan']}agent{_C['reset']}] {label} ...")
     return run_agent(prompt, agent=agent, cwd=PROJECT_ROOT,
@@ -1022,7 +1022,7 @@ def _run_fix_for_stem(
         rc = _run_agent_wrapper(prompt,
             f"extract-edd-gap for {key}",
             agent=agent,
-            continue_session=(verify_attempt > 0))
+            continue_session=False)
         if rc != 0:
             print(f"    [{_C['red']}FAIL{_C['reset']}] Agent returned non-zero")
             _gs_fail = _git_status_all()

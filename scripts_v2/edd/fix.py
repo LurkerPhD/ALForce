@@ -153,7 +153,7 @@ def run_fix_for_stem(ctx, key: str, status: str, fail_details: str,
 
         rc = agent_mod.run(prompt, f'extract-gap for {key}',
                            root, agent=ctx.args.agent,
-                           continue_session=(verify_attempt > 0))
+                           continue_session=False)
         if rc != 0:
             log.fail(f"Agent returned non-zero")
             _cleanup_untracked_tests()

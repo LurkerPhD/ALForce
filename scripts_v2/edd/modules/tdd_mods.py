@@ -79,7 +79,7 @@ def agent_tdd_task(ctx) -> str:
     rc = agent_mod.run(build_task(ctx.entry, ctx.root),
                        f'tdd fix {ctx.entry.id}', ctx.root,
                        agent=ctx.args.agent,
-                       continue_session=(ctx.entry.retries > 0))
+                       continue_session=False)
     if rc != 0:
         log.fail(f"agent exited rc={rc}")
         return RETRY

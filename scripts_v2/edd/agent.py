@@ -15,7 +15,7 @@ from . import log
 
 
 def run(prompt: str, label: str, root, agent: Optional[str] = None,
-        continue_session: bool = True) -> int:
+        continue_session: bool = False) -> int:
     """Run the configured agent with *prompt*. Returns the exit code."""
     log.agent(f"{label} ...")
     return run_agent(prompt, agent=agent, cwd=root,

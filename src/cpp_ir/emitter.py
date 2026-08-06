@@ -29,6 +29,7 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.expressions import CppExpression
 from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
+from src.pipeline_utils import PipelineError
 
 
 # `emit_type` (type_to_string) is imported lazily inside each use site:
@@ -72,7 +73,11 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
         else:
             init = f"({dim_args})"
     else:
-        is_string = "fstring" in cpp_type_str
+        # Structural check — the rendered type string is not a reliable
+        # string-identification source (audit finding 19): a
+        # common_ref<f2c::fstring<N>> also contains 'fstring' but is not
+        # a CppStringType.
+        is_string = isinstance(cpp_type, CppStringType)
         if stmt.init_expr is not None:
             init_val = stmt.init_expr.render(emit_type)
             # CppStringType cannot be zero-initialized with {0} (ambiguous constructors)
@@ -678,6 +683,13 @@ def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
         _emit_where(stmt, lines, indent)
     elif isinstance(stmt, CppForallStmt):
         _emit_forall(stmt, lines, indent)
+    else:
+        # Unknown statement node: fail loudly instead of silently dropping
+        # it from the output (audit finding 20 — a silently skipped
+        # statement yields compiling-but-wrong C++).
+        raise PipelineError(
+            f"emitter: no emission rule for statement type "
+            f"{type(stmt).__name__}")
 
 
 # ── Function emission ───────────────────────────────────────────

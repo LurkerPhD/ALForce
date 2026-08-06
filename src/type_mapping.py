@@ -183,6 +183,21 @@ def fstring_type_name(length: int) -> str:
     return f"f2c::fstring<{length}>"
 
 
+def fstring_view_type_name() -> str:
+    """C++ runtime type name for an assumed-length string view."""
+    return "f2c::fstring_view"
+
+
+def f2c_len_type_name() -> str:
+    """C++ runtime type name for a Fortran CHARACTER length slot."""
+    return "f2c_len"
+
+
+def resolve_len_name() -> str:
+    """C++ runtime helper that resolves a hidden CHARACTER length."""
+    return "::f2c::resolve_len"
+
+
 def arr_type_name(elem_name: str, ndim: int, is_view: bool = False,
                   assumed_size: bool = False, omit_rank: bool = False) -> str:
     """C++ runtime array type name (f2c::arr / f2c::arr_view).

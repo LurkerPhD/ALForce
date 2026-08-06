@@ -103,12 +103,20 @@ class TestFindInsertPos:
 
 class TestDedupStmt:
     def test_found(self):
+        # A CppVarDecl with the exact name counts as a duplicate.
+        stmts = [CppVarDecl(name="buf", type=CppFundamentalType("char", 1))]
+        assert dedup_stmt_by_text(stmts, "buf")
+
+    def test_name_in_expr_is_not_declaration(self):
+        # The name appearing inside an expression (e.g. a rendered buffer
+        # access) is NOT a declaration — structured match, no repr
+        # substring (audit finding 21).
         stmts = [CppExprStmt(expr_obj=CppLiteral(value="buf[0] = x"))]
-        assert dedup_stmt_by_text(stmts, "buf[0]")
+        assert not dedup_stmt_by_text(stmts, "buf")
 
     def test_not_found(self):
         stmts = [CppExprStmt(expr_obj=CppLiteral(value="other"))]
-        assert not dedup_stmt_by_text(stmts, "buf[0]")
+        assert not dedup_stmt_by_text(stmts, "buf")
 
 
 # ── CppIR structured pattern matchers ───────────────────────────

@@ -162,10 +162,17 @@ def expand_void_params(params) -> tuple:
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
         len_var = f"_f2c_len_{safe_pname}"
-        # If hidden length is -1 (unspecified), compute from strlen
+        # Hidden length -1 (unspecified) → compute from strlen.  Runtime
+        # names come from type_mapping helpers (audit finding 17 — no
+        # hardcoded f2c:: strings in the ABI layer).
+        from src.type_mapping import (
+            fstring_view_type_name, f2c_len_type_name, resolve_len_name,
+        )
         deref_lines.append(
-            f"f2c_len {len_var}_safe = ::f2c::resolve_len(static_cast<const char*>({vname}), {len_var});")
+            f"{f2c_len_type_name()} {len_var}_safe = {resolve_len_name()}"
+            f"(static_cast<const char*>({vname}), {len_var});")
         deref_lines.append(
-            f"::f2c::fstring_view {safe_pname}(static_cast<char*>({vname}), {len_var}_safe);")
+            f"{fstring_view_type_name()} {safe_pname}"
+            f"(static_cast<char*>({vname}), {len_var}_safe);")
 
     return deref_lines, decl_lines

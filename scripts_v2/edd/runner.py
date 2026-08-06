@@ -31,7 +31,9 @@ MULTI_DIR = TEST_DIR / 'e2e_multi'
 UNIT_DIR = TEST_DIR / 'unit'
 BLACKLIST_PATH = TEST_DIR / 'blacklist.json'
 CACHE_DIR = TEST_DIR / 'cache'
-RESULTS_DIR = PROJECT_ROOT / 'results'
+# Results cache lives with the Fortran output cache under
+# tests/cache/ (both are gitignored run caches).
+RESULTS_DIR = CACHE_DIR / 'results'
 
 # status values
 PASS = 'PASS'

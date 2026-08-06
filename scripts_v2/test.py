@@ -27,7 +27,7 @@ from edd.config import PROJECT_ROOT  # noqa: E402
 from edd import log
 from edd.log import C, ts  # noqa: E402
 
-RESULTS_DIR = PROJECT_ROOT / 'results'
+RESULTS_DIR = runner.RESULTS_DIR  # tests/cache/results
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
 
 BAD_STATUSES = {runner.BUILD_FAIL, runner.DIFF, runner.TIMEOUT,
@@ -116,7 +116,7 @@ def cmd_update(args) -> int:
     return 1 if n_open else 0
 
 
-def cmd_report() -> int:
+def cmd_report(args) -> int:
     if not RESULTS_DIR.exists():
         log.info(f"no results/ directory — run `run` first")
         return 1

@@ -132,12 +132,12 @@ scripts_v2/test.py list                     # 列出测试
 scripts_v2/test.py run [tests...]           # 跑测试(默认全部)
     --filter STR  --fc gfortran|ifort  -i 4|8  -j N  --timeout S
 scripts_v2/test.py update                   # 全量跑 + 生成 todo_v2.md
-scripts_v2/test.py report                   # 汇总 results/
+scripts_v2/test.py report                   # 汇总 tests/cache/results/
 ```
 
 ### 3.2 结果与退出码
 
-- 每个 (test × config) 结果写 `results/<test>_<fc>_<i4|i8>.json`:
+- 每个 (test × config) 结果写 `tests/cache/results/<test>_<fc>_<i4|i8>.json`:
   ```json
   {"test": "...", "fc": "...", "int": 4, "status": "PASS|FAIL|DIFF|TIMEOUT|BUILD_FAIL|SKIP",
    "elapsed": 12.3, "log": "…尾部…"}

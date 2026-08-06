@@ -188,6 +188,17 @@ class CallABIClassifierPass(Pass):
         is_character_param = declared_char_len > 0
         if is_character_param and not isinstance(expr, HirVariable):
             return "char_star"
+        # A CHARACTER variable passed to an unknown/undefinable callee (e.g.
+        # an external library routine with no definition in the conversion)
+        # still needs its hidden length parameter — the ABI demands it.  The
+        # argument's own declared type is the authority here.
+        if isinstance(expr, HirVariable) and declared_char_len <= 0:
+            _vname = expr.name.lower()
+            _vsym = gs.lookup(_vname) if gs is not None else None
+            if _vsym is not None and _vsym.cpp_type is not None:
+                from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+                if isinstance(_vsym.cpp_type, _CppStrT):
+                    return "char_star"
 
         # Literal or expression → literal
         if isinstance(expr, HirLiteral) or not isinstance(expr, HirVariable):

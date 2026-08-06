@@ -98,6 +98,13 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         callee_is_ac = False
         if callee_params and i < len(callee_params):
             callee_is_ac = callee_params[i].is_assumed_char
+        elif not callee_params and getattr(a, 'arg_abi', '') == 'char_star':
+            # Unknown callee (no definition in the conversion, e.g. an
+            # external library routine): the forward declaration counts a
+            # hidden CHARACTER length slot (see forward_decls
+            # _count_call_args), so the call must pass it too — assume
+            # assumed-length to force the hidden length argument.
+            callee_is_ac = True
 
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
@@ -107,6 +114,12 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         call_args.append(wrapped)
         n_present_visible += 1
         if second is not None:
+            if not callee_params:
+                # Unknown callee: the fallback fwd decl types every slot
+                # (including the hidden CHARACTER length) as void*, so the
+                # length literal must be cast.
+                from src.cpp_ir.expressions import CppReinterpretCast as _CRC
+                second = _CRC(target_type="void*", inner=second)
             hidden_args.append(second)
 
         # Add hidden dimension arguments for assumed-shape callee params

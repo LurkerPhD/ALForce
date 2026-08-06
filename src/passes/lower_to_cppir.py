@@ -990,6 +990,8 @@ class LowerToCppIRPass(Pass):
             if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_size:
                 continue
             safe_vname = gs_sym.cpp_name if gs_sym.cpp_name else _safe_ident(vname)
+            if safe_vname in shared_var_names:
+                continue  # already hoisted by an earlier scope/unit pass
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)
             if cpp_type and hasattr(cpp_type, 'extents') and cpp_type.extents:
@@ -1130,6 +1132,7 @@ class LowerToCppIRPass(Pass):
                                 if _gps and _gps.cpp_name:
                                     _save_primaries.add(_gps.cpp_name)
                                 break
+                    _hoisted_names: set = set()
                     for _s in body:
                         if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):
                             _init_s = ""
@@ -1142,34 +1145,18 @@ class LowerToCppIRPass(Pass):
                             continue
                         if (isinstance(_s, CppVarDecl)
                                 and _s.name.lower() in _save_primaries):
-                            # Drop any same-named alias (reference) declarations:
-                            # the hoisted storage carrier provides the name at
-                            # file scope, and the reference alias would shadow
-                            # it (dedup previously removed the alias because the
-                            # carrier stayed in the body).
-                            # Exception: bridge primaries of EQUIVALENCE chains
-                            # have no storage carrier of their own — their
-                            # storage lives on the chain's root primary, so the
-                            # reference alias is the ONLY binding and must be
-                            # kept in the body.
-                            if isinstance(_s.type, CppReferenceType):
-                                _has_carrier = any(
-                                    isinstance(_s2, CppVarDecl)
-                                    and _s2.name.lower() == _s.name.lower()
-                                    and not isinstance(_s2.type, CppReferenceType)
-                                    for _s2 in body)
-                                if _has_carrier:
-                                    continue
+                            # Skip if already hoisted by the SAVE path above
+                            # (shared_var_names) — a variable can be both a
+                            # SAVE local and an EQUIVALENCE primary.
+                            if _s.name.lower() in shared_var_names:
                                 _new_body.append(_s)
                                 continue
-                            _init_s = ""
-                            if _s.init_expr is not None:
-                                _init_s = _s.init_expr.render()
-                            file_static_vars.append(CppGlobalVar(
-                                name=_s.name, type=_s.type,
-                                is_static=True, is_extern=False, init=_init_s,
-                            ))
-                            continue
+                            # Multiple declarations of the same name in body
+                            # (e.g. parent + shared-tail decls) hoist only once.
+                            if _s.name.lower() in _hoisted_names:
+                                _new_body.append(_s)
+                                continue
+                            _hoisted_names.add(_s.name.lower())
                         _new_body.append(_s)
                     body = _new_body
 

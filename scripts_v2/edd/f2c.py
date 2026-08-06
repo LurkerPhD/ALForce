@@ -15,7 +15,7 @@ from . import state as st
 from . import log
 from .config import PROJECT_ROOT
 
-RUN_PIPELINE = PROJECT_ROOT / 'scripts' / 'run_pipeline.py'
+RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
 
 
 def run(ctx, reset: bool = False, force: bool = False,

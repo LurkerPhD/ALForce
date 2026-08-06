@@ -539,6 +539,16 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── Remove unused CppVarDecls (e.g. parent return var not referenced in entry body) ──
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck2
+    # EQUIVALENCE members are referenced via &name inside aliases whose
+    # rendered text may not contain the plain name (e.g. `&temp` contains
+    # 'temp', but a same-named substring match can still misfire); keep
+    # their declarations unconditionally.
+    _equiv_member_names = set()
+    for _grp in equiv_groups:
+        for _mem in _grp:
+            _emn = _mem.get("name", "") if isinstance(_mem, dict) else ""
+            if _emn:
+                _equiv_member_names.add(_emn.lower())
     _non_decl_render = '\n'.join(
         s.render() if hasattr(s, 'render') else str(s)
         for s in entry_body if not isinstance(s, CppVarDecl)
@@ -546,6 +556,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     entry_body = [s for s in entry_body
                   if not (isinstance(s, CppVarDecl)
                           and s.name.lower() not in _non_decl_render
+                          and s.name.lower() not in _equiv_member_names
                           and not isinstance(s.type, _CppArrTypeCheck2))]
 
     # ── Fix array extents that reference removed/unavailable scalars ──
@@ -603,8 +614,20 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     # the parent's local decl is not visible here and the
                     # alias emits `&base` against a function-scoped name.
                     _cname = _msym.cpp_name or _safe_ident(_ml)
-                    if _cname.lower() not in existing_var_names \
-                            and _cname.lower() not in skip_names:
+                    if _cname.lower() in skip_names:
+                        continue
+                    # If a declaration already exists later in the body (e.g.
+                    # a DO-loop variable), move it to the head so the alias
+                    # (emitted at the top) sees it — never duplicate.
+                    _moved = False
+                    for _bi, _bs in enumerate(entry_body):
+                        if isinstance(_bs, CppVarDecl) \
+                                and _bs.name.lower() == _cname.lower() \
+                                and type(_bs.type).__name__ != 'CppReferenceType':
+                            entry_body.insert(0, entry_body.pop(_bi))
+                            _moved = True
+                            break
+                    if not _moved:
                         entry_body.insert(0, CppVarDecl(
                             name=_cname, type=_msym.cpp_type, init="{0}"))
                         existing_var_names.add(_cname.lower())

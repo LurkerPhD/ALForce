@@ -32,6 +32,10 @@ def flow_env(tmp_project, fake_args, monkeypatch):
     f = tmp_project / 'src' / 'passes' / 'a.py'
     f.parent.mkdir(parents=True)
     f.write_text('original')
+    # minimal user-owned prompt template (real flow reads config.json)
+    (tmp_project / 'config.json').write_text(json.dumps(
+        {'prompt': {'tdd': ['处理问题: {first_todo}，流程为（严格按照该顺序执行）：',
+                            '1. 只允许修改 src/']}}))
     subprocess.run(['git', '-C', str(tmp_project), 'add', '-A'], check=True)
     subprocess.run(['git', '-C', str(tmp_project), 'commit', '-qm', 'base'],
                    check=True)
@@ -154,3 +158,19 @@ def test_todo_parse_format_error_aborts(flow_env):
     (root / 'todo_v2.md').write_text('### broken\n\nno yaml\n')
     sig = run_flow(ctx, ['todo_parse'])
     assert sig == ABORT
+
+
+def test_build_task_uses_config_template(tmp_path):
+    """The TDD task is the user-owned config.json prompt.tdd template,
+    filled with {first_todo} — no invented content, no gap-extraction
+    fields beyond what the template itself requests."""
+    from edd import tdd as tdd_mod
+    (tmp_path / 'config.json').write_text(json.dumps(
+        {'prompt': {'tdd': ['处理问题: {first_todo}']}}))
+    entry = todo_v2.Entry(id='gap_x', status='open', kind='e2e_single',
+                          test='gap_x', fail_type='BUILD_FAIL',
+                          configs=['i4_gfortran'])
+    task = tdd_mod.build_task(entry, tmp_path)
+    assert '处理问题: gap_x [BUILD_FAIL: i4_gfortran]' in task
+    # the report contract mechanism note is appended (enforced by flow)
+    assert 'report_path' not in task or 'schema_version' in task

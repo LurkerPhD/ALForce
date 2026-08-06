@@ -12,7 +12,7 @@ from .. import report as report_mod
 from .. import todo_v2
 from .. import verify
 from ..config import PROJECT_ROOT
-from ..fix import (GAP_TASK_TEMPLATE, _find_src_file, _gap_report_id,
+from ..fix import (gap_task_prompt, _find_src_file, _gap_report_id,
                    _run_tdd)
 from ..gitguard import git_status_all, verify as gverify
 from .. import log
@@ -58,13 +58,10 @@ def gap_ctx_prepare(ctx) -> str:
 @register
 def gap_agent_extract(ctx) -> str:
     ctx.verify_attempt = getattr(ctx, 'verify_attempt', 0) + 1
-    prompt = GAP_TASK_TEMPLATE.format(
+    prompt = gap_task_prompt(
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],
         fail_summary=ctx.fail_summary[:200], src_file=ctx.src_file,
-        build_log=ctx.log_path,
-        baseline_note=('**注意:这是 baseline 失败(整个 PASS 集合的混合构建'
-                       '+benchmark),无预设归因 stem,请从日志定位真正出问题的 '
-                       'stem。**' if ctx.baseline else ''),
+        build_log=ctx.log_path, baseline=bool(ctx.baseline),
         report_path=ctx.rpath, report_id=ctx.report_id)
     if ctx.verify_attempt > 1:
         prompt = (f"**注意:这是你第{ctx.verify_attempt}次尝试,前面的案例已被弃用,"

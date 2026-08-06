@@ -25,27 +25,18 @@ from .gitguard import git_status_all, verify as gverify
 from . import log
 from .log import C
 
-GAP_TASK_TEMPLATE = """你是 deepf2c 的 gap 提取执行器。严格按以下固定步骤执行,不得做任何额外操作。
+def _load_prompt(key: str, root: Path) -> list[str]:
+    """Load a prompt template from config.json (user-owned)."""
+    import json
+    cfg = json.loads((root / 'config.json').read_text(encoding='utf-8'))
+    lines = cfg['prompt'][key]
+    return lines if isinstance(lines, list) else [lines]
 
-## 失败上下文
-- 失败 stem: {stem}
-- 子目录: {subdir}
-- 失败类型: {fail_summary}
-- Fortran 源文件: {src_file}(空 = 未知)
-- 构建日志: {build_log}(读取它定位失败)
-{baseline_note}
-## 固定步骤(顺序执行,不可跳过、不可增删)
-① 阅读 f2c_state.json、f2c_log/ 构建日志、Fortran 源文件与 cpp_candidates/ 生成的对应 .cpp,定位根因
-② 只创建/修改 tests/ 下的 gap 测试文件(禁止 src/、tests/ 已有文件、NASTRAN 源码、配置文件)
-   格式阶梯(选代价最小的可复现方案):
-   - 单元测试: tests/unit/test_gap_{stem}.py(pytest 可复现)
-   - 纯转换:   tests/e2e_convert_only/gap_{stem}.f
-   - 单文件:   tests/e2e_single/gap_{stem}.f
-   - 多文件:   tests/e2e_multi/gap_{stem}/ (含 CMakeLists.txt + f2c_convert.txt)
-③ 局部验证:确认 deepf2c 对该测试转换失败/构建失败/运行 DIFF
-   (scripts_v2/test.py run gap_{stem} 必须非 0;unit 用 pytest)
-④ 把结果写入报告文件 {report_path}(JSON,契约见下)
-⑤ 停止。禁止:git 操作、修改 src/、修改 tests/ 已有文件、修改 todo_v2.md/config.json
+
+# Mechanism note appended after the user-owned error_to_gap template:
+# the gap report contract is enforced by the flow (verify phase).  If the
+# config template ever includes it, remove this note.
+GAP_REPORT_NOTE = """
 
 ## 报告契约(必须写到 {report_path})
 {{
@@ -59,6 +50,23 @@ GAP_TASK_TEMPLATE = """你是 deepf2c 的 gap 提取执行器。严格按以下�
   ]
 }}
 """
+
+
+def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
+                    src_file: str, build_log: str, baseline: bool,
+                    report_path: Path, report_id: str) -> str:
+    """Assemble the gap-extraction task: the user-owned error_to_gap
+    template from config.json, filled in, plus mechanism notes."""
+    prompt = '\n'.join(_load_prompt('error_to_gap', PROJECT_ROOT)).format(
+        stem=stem, subdir=subdir, fail_summary=fail_summary,
+        src_file=src_file, build_log=build_log)
+    if baseline:
+        prompt += ('\n\n**注意:这是 baseline 失败(整个 PASS 集合的混合构建'
+                   '+benchmark),无预设归因 stem,请从日志定位真正出问题的 '
+                   'stem。**')
+    prompt += GAP_REPORT_NOTE.format(report_path=report_path,
+                                     report_id=report_id)
+    return prompt
 
 
 def _gap_report_id(key: str) -> str:

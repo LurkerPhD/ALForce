@@ -7,6 +7,7 @@ agent.
 """
 
 
+import json
 from pathlib import Path
 
 from git_utils import git_config_user_name, git_head, git_commit
@@ -19,26 +20,17 @@ from . import log
 
 
 # ── Task book template (fixed; the agent follows it step by step) ──
-TASK_TEMPLATE = """你是 deepf2c 的修复执行器。严格按以下固定步骤执行,不得做任何额外操作。
+def _load_prompt(key: str, root: Path) -> list[str]:
+    """Load a prompt template from config.json (user-owned)."""
+    cfg = json.loads((root / 'config.json').read_text(encoding='utf-8'))
+    lines = cfg['prompt'][key]
+    return lines if isinstance(lines, list) else [lines]
 
-## 任务条目
-- 条目 ID: {entry_id}
-- 类型: {kind}          # test_case | unit_test | requirement
-- 失败类型: {fail_type}
-- 失败配置: {configs}
-- 测试名: {test}        # 空 = 无自动测试
-- 源码 stem: {stem}     # 空 = 未知
-- 失败日志: {log_path}  # 空 = 无
 
-## 固定步骤(顺序执行,不可跳过、不可增删)
-① 读取上下文:todo_v2.yml 中该条目、失败日志(若有)、源码(stem 对应文件或 tests/ 下测试)、cpp_candidates/ 中生成的对应 .cpp
-② 只修改 src/(含 src/runtime/)下的文件,修复根因
-③ 局部验证:只允许运行单个或子集测试验证
-   - test_case 类: scripts_v2/test.py run {test} [--fc <fc>] [-i 4|8](按失败配置)
-   - unit_test 类: pytest tests/unit/ 下对应测试文件
-④ 把修复结果写入报告文件 {report_path}(JSON,契约见下)
-⑤ 停止。禁止:git 操作(add/commit/push/checkout)、修改 tests/ 或 todo_v2.yml 或 config.json、
-   运行全量回归、修改本任务书之外的文件
+# Mechanism note appended after the user-owned template: the report
+# contract is enforced by the flow (check_report_contract).  If the
+# config template ever includes it, remove this note.
+_REPORT_NOTE = """
 
 ## 报告契约(必须写到 {report_path})
 {{
@@ -59,16 +51,17 @@ conclusion=fixed 且 files_changed 全部在 src/ 下,verification 如实记录�
 
 
 def build_task(entry: todo_v2.Entry, root: Path) -> str:
-    return TASK_TEMPLATE.format(
-        entry_id=entry.id,
-        kind=entry.kind,
-        fail_type=entry.fail_type,
-        configs=', '.join(entry.configs) or '全部',
-        test=entry.test or '',
-        stem=entry.stem or '',
-        log_path=entry.log_path or '',
+    """Assemble the TDD task: the user-owned prompt.tdd template from
+    config.json, filled in, plus the mechanism note (report contract)."""
+    first_todo = f"{entry.id} [{entry.fail_type}: {', '.join(entry.configs)}]" \
+        if entry.configs else entry.id
+    task = '\n'.join(_load_prompt('tdd', root)).format(
+        first_todo=first_todo)
+    task += _REPORT_NOTE.format(
         report_path=report_mod.report_path(root, entry.id),
-    )
+        entry_id=entry.id)
+    return task
+
 
 
 # ── Post-checks ───────────────────────────────────────────────

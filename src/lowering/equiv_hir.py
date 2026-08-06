@@ -143,8 +143,8 @@ def _expr_val(node) -> str:
 
 def _dim_to_str(d) -> str:
     """Convert a dimension spec to string. Handles HirDim and legacy formats."""
-    type_name = type(d).__name__
-    if type_name == 'HirDim':
+    from src.hir.nodes import HirDim
+    if isinstance(d, HirDim):
         if d.upper is not None:
             return str(d.upper)
         if d.lower is not None:

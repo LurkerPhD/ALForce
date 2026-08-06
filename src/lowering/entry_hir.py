@@ -18,7 +18,8 @@ from src.cpp_ir.nodes import (
     CppCommonBlock, CppGlobalVar, CppLabel, CppReturn,
 )
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, is_void_cpp_type,
+    CppType, CppFundamentalType, CppArrayType, CppReferenceType,
+    is_void_cpp_type,
 )
 from src.cpp_ir.emitter import emit_abi_func_name
 
@@ -64,7 +65,7 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set):
     HirDoLoop (body), HirSelectCase (cases), HirArithmeticIf,
     and HirCall alt-return labels.
     """
-    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall
+    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall, HirEntry
     for s in hir_stmts:
         if isinstance(s, HirGoto):
             if s.target_label:
@@ -535,7 +536,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             range_end = _next_positions[0] if _next_positions else body_index
             for j in range(pos, range_end):
                 s = hu.body[j]
-                if type(s).__name__ == 'HirEntry':
+                if isinstance(s, HirEntry):
                     continue
                 if isinstance(s, HirDeclaration):
                     continue
@@ -668,7 +669,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     for _bi, _bs in enumerate(entry_body):
                         if isinstance(_bs, CppVarDecl) \
                                 and _bs.name.lower() == _cname.lower() \
-                                and type(_bs.type).__name__ != 'CppReferenceType':
+                                and not isinstance(_bs.type, CppReferenceType):
                             entry_body.insert(0, entry_body.pop(_bi))
                             _moved = True
                             break

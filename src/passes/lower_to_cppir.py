@@ -1396,7 +1396,8 @@ class LowerToCppIRPass(Pass):
             saved_ret_type = ret_type
             for child_hu in hu.contains:
                 c_name = child_hu.name.lower()
-                is_child_func = child_hu.kind.name == 'FUNCTION'
+                from src.hir.nodes import HirUnitKind as _HirUnitKind
+                is_child_func = child_hu.kind == _HirUnitKind.FUNCTION
                 child_ret = child_hu.return_type if is_child_func else None
 
                 # Set naming context to child for return variable mapping

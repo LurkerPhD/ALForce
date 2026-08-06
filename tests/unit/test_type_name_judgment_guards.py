@@ -135,3 +135,96 @@ def test_no_cpp_syntax_in_type_constructor_names():
         "CppTemplateType) and let type_to_string render. "
         f"Violations: {violations}"
     )
+
+
+def test_no_getattr_name_judgment():
+    """No ``'<text>' in getattr(x, 'name', '')`` comparisons in src/.
+
+    The audit found this variant of the type-name substring anti-pattern
+    (e.g. ``'arr' not in getattr(_cpp_t, 'name', '')``): like ``.type.name``,
+    judging a type by its name text is a proxy that breaks when the text
+    shape changes.  Use isinstance() on the node instead.
+    """
+    violations = []
+    for pyfile in _py_files():
+        tree = ast.parse(pyfile.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            for op, right in zip(node.ops, node.comparators):
+                if not isinstance(op, ast.In):
+                    continue
+                if not isinstance(right, ast.Call):
+                    continue
+                fn = right.func
+                if not (isinstance(fn, ast.Name) and fn.id == "getattr"):
+                    continue
+                if right.args and isinstance(right.args[1], ast.Constant) \
+                        and right.args[1].value == "name":
+                    violations.append(f"{pyfile}:{node.lineno}")
+    assert not violations, (
+        "CppIR type semantics must not be judged via getattr(x, 'name') "
+        "substring matching — use isinstance() on the type node. "
+        f"Violations: {violations}"
+    )
+
+
+def test_no_classname_string_judgment():
+    """No ``type(x).__name__ == '...'`` class-name comparisons in src/.
+
+    Comparing a node's class by its ``__name__`` string is the same proxy
+    as text-matching a type name: use isinstance() (a renamed/moved class
+    silently breaks the comparison).
+    """
+    violations = []
+    for pyfile in _py_files():
+        tree = ast.parse(pyfile.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            for left, op in zip([node.left], node.ops):
+                if not isinstance(op, ast.Eq):
+                    continue
+                if not (isinstance(left, ast.Attribute)
+                        and left.attr == "__name__"):
+                    continue
+                violations.append(f"{pyfile}:{node.lineno}")
+    assert not violations, (
+        "Node classes must not be identified by type(x).__name__ string "
+        "comparison — use isinstance(). "
+        f"Violations: {violations}"
+    )
+
+
+def test_no_type_name_string_eq():
+    """No ``x.kind.name == '...'`` / rendered-type-string equality judgments.
+
+    Comparing an enum's ``.name`` (e.g. ``child_hu.kind.name == 'FUNCTION'``)
+    or a rendered type string to a literal to decide semantics is a proxy —
+    use the enum member / is_void_cpp_type() / isinstance() instead.
+    ``CppFundamentalType.name == 'char'`` is EXEMPT: for a fundamental type
+    the ``name`` field IS the semantic identity (there is no richer node to
+    consult), unlike a rendered string or an enum name.
+    """
+    violations = []
+    for pyfile in _py_files():
+        tree = ast.parse(pyfile.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            for op, right in zip(node.ops, node.comparators):
+                if not isinstance(op, ast.Eq):
+                    continue
+                if not (isinstance(right, ast.Constant)
+                        and isinstance(right.value, str)):
+                    continue
+                left = node.left
+                if isinstance(left, ast.Attribute) and left.attr == "name" \
+                        and isinstance(left.value, ast.Attribute) \
+                        and left.value.attr == "kind":
+                    violations.append(f"{pyfile}:{node.lineno} (.kind.name == text)")
+    assert not violations, (
+        "Enum identity must not be decided by .kind.name string equality — "
+        "compare the enum member directly. "
+        f"Violations: {violations}"
+    )

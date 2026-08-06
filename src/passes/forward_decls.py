@@ -16,7 +16,7 @@ from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
-from src.hir.nodes import HirUnitKind
+from src.hir.nodes import HirUnitKind, HirCall, HirVariable
 from src.passes.hir_utils import collect_func_calls
 
 # Names handled by lowering.call_hir._lower_builtin_runtime() — lowered to
@@ -105,8 +105,7 @@ class ForwardDeclPass(Pass):
             tset = file_call_targets.setdefault(sf, set())
             cst = call_stmt_targets.setdefault(sf, set())
             for s in hu.body:
-                nm = type(s).__name__
-                if nm == 'HirCall' and hasattr(s, 'name'):
+                if isinstance(s, HirCall) and hasattr(s, 'name'):
                     tset.add(s.name.lower())
                     cst.add(s.name.lower())
                 collect_func_calls(s, tset, include_names=external_lower,
@@ -118,7 +117,7 @@ class ForwardDeclPass(Pass):
                 # symbol table (is_external) is the semantic authority.
                 for _a in getattr(s, 'args', []):
                     _ae = getattr(_a, 'expr', _a)
-                    if type(_ae).__name__ == 'HirVariable' \
+                    if isinstance(_ae, HirVariable) \
                             and getattr(_ae, 'name', ''):
                         _an = _ae.name.lower()
                         _asym = gs.lookup(_an)

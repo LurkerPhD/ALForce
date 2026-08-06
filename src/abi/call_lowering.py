@@ -58,6 +58,12 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     second_arg: Optional[CppExpression] = None
 
     if abi == "char_star":
+        # COMMON CHARACTER members are already lowered to a void* cast by
+        # call_hir (common_ref has no .data()) — pass through.
+        from src.cpp_ir.expressions import CppReinterpretCast as _CRC
+        if isinstance(arg_expr, _CRC) \
+                and getattr(arg_expr, 'target_type', '') == 'void*':
+            return arg_expr, extra_stmts, tc, None
         if _is_simple_var(ea) or _is_array_elem_var(ea):
             # Addressable lvalue: pass pointer into the actual storage.
             # No temporary copy needed — the callee reads/writes the original.

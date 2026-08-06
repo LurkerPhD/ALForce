@@ -76,7 +76,25 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     for i, a in enumerate(stmt.args):
         ea = _expr(a)
-        arg_expr = _lower_arg_expr(ea, ctx)
+        # A COMMON-block CHARACTER member is bound as f2c::common_ref<T>
+        # (no .data() / .size()); passing it as an argument must use the
+        # underlying storage pointer `._ptr`.
+        if hasattr(ea, 'name'):
+            _a_gs = ctx.global_symbols.get(ea.name.lower())
+            if _a_gs is not None and getattr(_a_gs, 'is_common', False) \
+                    and not getattr(_a_gs, 'is_array', False):
+                from src.cpp_ir.cpp_types import CppStringType as _CppStrT2
+                if isinstance(_a_gs.cpp_type, _CppStrT2):
+                    arg_expr = CppReinterpretCast(
+                        target_type="void*",
+                        inner=CppVariableRef(
+                            name=f"{_a_gs.cpp_name or ea.name.lower()}._ptr"))
+                else:
+                    arg_expr = _lower_arg_expr(ea, ctx)
+            else:
+                arg_expr = _lower_arg_expr(ea, ctx)
+        else:
+            arg_expr = _lower_arg_expr(ea, ctx)
         abi = getattr(a, 'arg_abi', '') or "scalar"
         chl = getattr(a, 'char_len', 0)
 

@@ -146,7 +146,7 @@ class CrayPointerFixupPass(Pass):
         Pointees whose cpp_type is already CppArrayType are always arrays,
         even if dimensions are placeholders (assumed-size or symbolic dims).
         """
-        sym = self._gs.get(pointee_name.lower())
+        sym = self._gs.lookup_flat(pointee_name.lower())
         if not sym:
             return True  # Unknown → treat as scalar for safety
         # Pointees with CppArrayType cpp_type are always arrays (handled by
@@ -163,7 +163,7 @@ class CrayPointerFixupPass(Pass):
 
     def _is_target_array(self, target_name: str) -> bool:
         """Check if a LOC target is an array type (has .data())."""
-        sym = self._gs.get(target_name.lower())
+        sym = self._gs.lookup_flat(target_name.lower())
         if not sym:
             return False
         # Array: either is_array+dimensions, or cpp_type is CppArrayType
@@ -202,7 +202,7 @@ class CrayPointerFixupPass(Pass):
         expression (e.g. 'f2c_integer', 'f2c_real', 'char').
         """
         from src.cpp_ir.cpp_types import CppStringType
-        sym = self._gs.get(pointee_name.lower())
+        sym = self._gs.lookup_flat(pointee_name.lower())
         if not sym or not sym.cpp_type:
             return None
         ct = sym.cpp_type
@@ -223,7 +223,7 @@ class CrayPointerFixupPass(Pass):
         """
         if not dim_expr:
             return None
-        sym = self._gs.get(dim_expr.lower())
+        sym = self._gs.lookup_flat(dim_expr.lower())
         if sym and sym.is_parameter and sym.init_value is not None:
             iv = sym.init_value
             if isinstance(iv, (int, str)):
@@ -234,7 +234,7 @@ class CrayPointerFixupPass(Pass):
                                 safe_ptr: str) -> Optional[CppExprStmt]:
         """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
         from src.abi.types import type_to_string as _type_to_str
-        sym = self._gs.get(pointee_name.lower())
+        sym = self._gs.lookup_flat(pointee_name.lower())
         if not sym:
             return None
         if self._is_scalar_pointee(pointee_name):

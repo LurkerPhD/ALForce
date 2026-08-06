@@ -18,6 +18,27 @@ from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
+def has_open_entry(ctx) -> bool:
+    """Loop condition: re-read todo_v2.yml each time (no snapshot) and
+    continue while any entry is open.  This is the ONLY end condition of
+    the TDD loop — it runs until the table has no open entries left."""
+    try:
+        return todo_v2.next_open(todo_v2.parse(ctx.todo_path)) is not None
+    except todo_v2.TodoFormatError:
+        return False
+
+
+def focus_still_open(ctx) -> bool:
+    """Focus-mode loop condition: re-read todo_v2.yml each time (no
+    snapshot) and continue while the named entry is open."""
+    try:
+        entries = todo_v2.parse(ctx.todo_path)
+    except todo_v2.TodoFormatError:
+        return False
+    return any(e.id == ctx.args.entry and e.status == 'open'
+               for e in entries)
+
+
 def entry_kind(ctx) -> str:
     return 'unit' if ctx.entry.kind in ('unit', 'unit_test') else 'default'
 
@@ -75,8 +96,8 @@ def agent_tdd_task(ctx) -> str:
                        agent=ctx.args.agent,
                        continue_session=False)
     if rc != 0:
-        log.fail(f"agent exited rc={rc}")
-        return ABORT   # flow failure — the caller (edd) decides to retry
+        log.fail(f"agent exited rc={rc} — entry stays open, retrying")
+        return RETRY   # loop back; the entry is still open in todo_v2
     return NEXT
 
 
@@ -87,11 +108,11 @@ def check_report_contract(ctx) -> str:
     if errs:
         for e in errs:
             log.fail(f"{e}")
-        return ABORT   # contract failure — no report means no fix to trust
+        return RETRY   # no valid report — entry stays open, retry
     if rep['conclusion'] != 'fixed':
         log.warn(f"conclusion={rep['conclusion']} "
-              f"— not fixed")
-        return ABORT
+              f"— not fixed, entry stays open")
+        return RETRY
     ctx.report = rep
     return NEXT
 
@@ -111,7 +132,7 @@ def check_git_guard(ctx) -> str:
             git_checkout(ctx.root, ['tests/'])
             from ..gap import cleanup_invalid_tests
             cleanup_invalid_tests(set(tests_dirty))
-        return ABORT
+        return RETRY   # guard failure — entry stays open, retry
     return NEXT
 
 
@@ -162,25 +183,33 @@ def commit_src(ctx) -> str:
 
 # ── flow factory ──────────────────────────────────────────────
 def tdd_flow(args) -> list:
-    """TDD flow: fix ONE open todo_v2 entry per run.
+    """TDD flow: fix every open todo_v2 entry, looping until none remain.
 
-    Linear flow, NO loop and NO state snapshot: read the first open entry
-    from todo_v2.yml, run one agent fix + full regression (which syncs the
-    table — PASS → done, fail → stays open), commit, and exit.  A fixed
-    entry is moved to done by the sync and is never re-dispatched; a
-    failed one stays open and is picked up again on the next run.  The
-    todo_v2.yml status is the only authority — no in-memory judgement.
+    The loop's ONLY end condition is todo_v2.yml having no open entries
+    (``has_open_entry`` re-reads the table each iteration — no state
+    snapshot).  Each iteration takes the FIRST open entry, runs one agent
+    fix + full regression (which syncs the table: PASS → done, fail →
+    stays open), commits, then loops back and re-reads.  A fixed entry
+    leaves the open list; a failed one stays open and is retried until it
+    passes — nothing is ever skipped for exhausting attempts.
+    ``max_iterations`` is only a dead-loop fuse against the table never
+    shrinking (default 100), not a per-entry attempt limit.
     """
     return [
         'todo_parse',
-        'todo_next_entry',
-        'agent_tdd_task',
-        'check_report_contract',
-        'check_git_guard',
-        {'branch': 'verify_kind',
-         'selector': entry_kind,
-         'cases': {'unit': ['unit_pytest'],
-                   'default': ['verify_regression']}},
-        'verify_full_regression',
-        'commit_src',
+        {'loop': 'entry_loop',
+         'cond': has_open_entry,
+         'max_iter': args.max_iterations,
+         'body': [
+             'todo_next_entry',
+             'agent_tdd_task',
+             'check_report_contract',
+             'check_git_guard',
+             {'branch': 'verify_kind',
+              'selector': entry_kind,
+              'cases': {'unit': ['unit_pytest'],
+                        'default': ['verify_regression']}},
+             'verify_full_regression',
+             'commit_src',
+         ]},
     ]

@@ -63,19 +63,26 @@ def main() -> int:
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,
                   todo_path=PROJECT_ROOT / 'todo_v2.yml')
     if getattr(args, 'entry', None):
-        # Focus mode: fix exactly the named entry once, no loop and no
-        # state snapshot — the full-regression sync moves it to done, or
-        # it stays open for the next run.
-        flow = ['todo_parse', 'todo_focus_entry',
-                'agent_tdd_task',
-                'check_report_contract',
-                'check_git_guard',
-                {'branch': 'verify_kind',
-                 'selector': tdd_mods.entry_kind,
-                 'cases': {'unit': ['unit_pytest'],
-                           'default': ['verify_regression']}},
-                'verify_full_regression',
-                'commit_src']
+        # Focus mode: loop on the named entry until it is done in
+        # todo_v2.yml (re-read each iteration, no snapshot).  A failed
+        # attempt leaves it open and the loop retries; the full-regression
+        # sync moves it to done when it finally passes.
+        flow = ['todo_parse',
+                {'loop': 'focus_loop',
+                 'cond': tdd_mods.focus_still_open,
+                 'max_iter': args.max_iterations,
+                 'body': [
+                     'todo_focus_entry',
+                     'agent_tdd_task',
+                     'check_report_contract',
+                     'check_git_guard',
+                     {'branch': 'verify_kind',
+                      'selector': tdd_mods.entry_kind,
+                      'cases': {'unit': ['unit_pytest'],
+                                'default': ['verify_regression']}},
+                     'verify_full_regression',
+                     'commit_src',
+                 ]}]
     else:
         flow = tdd_mods.tdd_flow(args)
     sig = run_flow(ctx, flow)

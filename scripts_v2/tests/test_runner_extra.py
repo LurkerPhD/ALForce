@@ -454,3 +454,65 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
     assert fp2.phases == [('convert', 3), ('build', 6), ('diff', 3)], fp2.phases
     assert fp2.phase_done_n == 12, fp2.phase_done_n
     assert len(results) == 3
+
+
+def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
+    """Partial cache-hit: cached (PASS) tests must land in the returned
+    results list alongside freshly built ones.
+
+    Regression: cached entries were streamed via on_result but only the
+    all-hit fast path appended them to `results`; a mix of cache-hit and
+    to-build tests dropped the cached PASS results, so todo_v2 sync never
+    saw them and a fully-green stem stayed open."""
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
+    monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
+    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
+    monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
+    (tmp_path / 'src' / 'runtime').mkdir(parents=True)
+    (tmp_path / 'src' / 'runtime' / 'common.h').write_text('h')
+    (runner.SINGLE_DIR).mkdir(parents=True)
+    for t in ('cached_t', 'fresh_t'):
+        (runner.SINGLE_DIR / f'{t}.f').write_text(f'prog {t}\nend')
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    for t in ('cached_t', 'fresh_t'):
+        gd = bd / 'gen' / t
+        gd.mkdir(parents=True)
+        (gd / f'{t}.cpp').write_text('a')
+        (bd / 'gen' / t / f'f2c_{t}_gfortran').write_text('exe')
+        (bd / 'gen' / t / f'f2c_{t}_cpp').write_text('exe')
+
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+        if 'ctest' in cmd:
+            for i, t in enumerate(('fresh_t',), 1):
+                if on_line:
+                    on_line(f" 1/1 Test #1: {t} ...... Passed 0.01 sec")
+        log_path.write_text('')
+        return 0, []
+
+    monkeypatch.setattr(runner, '_cmake', fake_cmake)
+    monkeypatch.setattr(runner, '_ninja_targets',
+                        lambda bd, env: {tg for t in ('cached_t', 'fresh_t')
+                                         for tg in (f'f2c_{t}_convert',
+                                                    f'f2c_{t}_gfortran',
+                                                    f'f2c_{t}_cpp')})
+    monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(runner, 'discover_tests', lambda: ['cached_t', 'fresh_t'])
+    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
+    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    # cached_t hits the results cache; fresh_t does not.
+    cached_r = runner.RunResult('cached_t', 'gfortran', False, runner.PASS)
+    monkeypatch.setattr(runner, '_load_cached',
+                        lambda t, fc, i8: cached_r if t == 'cached_t' else None)
+    # fingerprint of cached_t must be computable (artifacts exist)
+    monkeypatch.setattr(runner, '_fingerprint', lambda t, fc, i8: 'fp')
+
+    results = runner.run_config('gfortran', False, ['cached_t', 'fresh_t'],
+                                jobs=1)
+    names = {r.test for r in results}
+    assert 'cached_t' in names, f"cached PASS dropped: {results}"
+    assert 'fresh_t' in names, f"fresh result missing: {results}"
+    by = {r.test: r.status for r in results}
+    assert by['cached_t'] == runner.PASS and by['fresh_t'] == runner.PASS, by

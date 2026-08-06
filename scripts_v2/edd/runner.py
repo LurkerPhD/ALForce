@@ -412,6 +412,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         results.extend(cached)
         return results
 
+    # Cache-hit tests (partial case): their PASS results were streamed via
+    # on_result but must ALSO land in `results` — otherwise the summary
+    # table / save_results / todo_v2 sync never see them and a fully-green
+    # stem stays open.  (The all-hit fast path above extends results too.)
+    results.extend(cached)
+
     # ── Phase C: compile + run for the non-redundant tests ──
     # no_artifact (convert no-op) and custom tests validate themselves via
     # their own CTest — no compile of converted artifacts needed.

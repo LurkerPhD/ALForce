@@ -107,77 +107,98 @@ def _from_dict(d: dict) -> Entry:
 def parse(path: Path) -> list[Entry]:
     """Parse the pure-YAML table.  Any structural problem is fatal.
 
-    Accepts both the sectioned layout (``open:`` / ``done:`` / ``skip:``
-    top-level lists — editor-collapsible) and the legacy single
-    ``entries:`` list (converted on next write)."""
+    Accepts three layouts:
+      - sectioned list (``- open: [...]`` — editor-collapsible, current);
+      - sectioned dict (``open: [...]`` / ``done:`` / ``skip:``);
+      - legacy single ``entries:`` list.
+    """
     if not path.exists():
         return []
     try:
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
     except yaml.YAMLError as e:
         raise TodoFormatError(f"{path.name} yaml parse error: {e}")
-    if not isinstance(data, dict):
-        raise TodoFormatError(f"{path.name}: top level must be a mapping")
-    if 'entries' in data:
-        sections = [('entries', data['entries'])]
+    if isinstance(data, list):
+        # - open: [...]  - done: [...]  - skip: [...]
+        raw_all: list = []
+        for i, item in enumerate(data):
+            if not isinstance(item, dict) or len(item) != 1:
+                raise TodoFormatError(
+                    f"{path.name}: section #{i} must be a single-key mapping")
+            section, section_raw = next(iter(item.items()))
+            if not isinstance(section_raw, list):
+                raise TodoFormatError(
+                    f"{path.name}: '{section}' must be a list")
+            raw_all += section_raw
+        entries_raw: list = raw_all
+    elif isinstance(data, dict):
+        if 'entries' in data:
+            entries_raw = data['entries']
+        else:
+            sections = [(k, data.get(k)) for k in ('open', 'done', 'skip')]
+            if not any(v for _, v in sections):
+                raise TodoFormatError(f"{path.name}: missing 'entries' or "
+                                      f"'open'/'done'/'skip' lists")
+            entries_raw = []
+            for section, section_raw in sections:
+                if section_raw is None:
+                    continue
+                if not isinstance(section_raw, list):
+                    raise TodoFormatError(
+                        f"{path.name}: '{section}' must be a list")
+                entries_raw += section_raw
     else:
-        sections = [(k, data.get(k)) for k in ('open', 'done', 'skip')]
-        if not any(v for _, v in sections):
-            raise TodoFormatError(f"{path.name}: missing 'entries' or "
-                                  f"'open'/'done'/'skip' lists")
+        raise TodoFormatError(f"{path.name}: top level must be a list "
+                              f"or a mapping")
     seen: set[str] = set()
     entries: list[Entry] = []
-    for section, entries_raw in sections:
-        if entries_raw is None:
-            continue
-        if not isinstance(entries_raw, list):
-            raise TodoFormatError(f"{path.name}: '{section}' must be a list")
-        for i, raw in enumerate(entries_raw):
-            if not isinstance(raw, dict):
+    for i, raw in enumerate(entries_raw):
+        if not isinstance(raw, dict):
+            raise TodoFormatError(
+                f"{path.name}: entry #{i} must be a mapping")
+        for f in REQUIRED_FIELDS:
+            if f not in raw:
                 raise TodoFormatError(
-                    f"{path.name}: {section}[{i}] must be a mapping")
-            for f in REQUIRED_FIELDS:
-                if f not in raw:
-                    raise TodoFormatError(
-                        f"{path.name}: {section}[{i}] missing required "
-                        f"field '{f}'")
-            if raw['status'] not in VALID_STATUS:
-                raise TodoFormatError(
-                    f"{path.name}: entry '{raw['id']}' bad status: "
-                    f"{raw['status']}")
-            if raw['kind'] not in VALID_KIND:
-                raise TodoFormatError(
-                    f"{path.name}: entry '{raw['id']}' bad kind: "
-                    f"{raw['kind']}")
-            if raw['id'] in seen:
-                raise TodoFormatError(
-                    f"{path.name}: duplicate entry id: {raw['id']}")
-            seen.add(raw['id'])
-            entries.append(_from_dict(raw))
+                    f"{path.name}: entry #{i} missing required field '{f}'")
+        if raw['status'] not in VALID_STATUS:
+            raise TodoFormatError(
+                f"{path.name}: entry '{raw['id']}' bad status: "
+                f"{raw['status']}")
+        if raw['kind'] not in VALID_KIND:
+            raise TodoFormatError(
+                f"{path.name}: entry '{raw['id']}' bad kind: "
+                f"{raw['kind']}")
+        if raw['id'] in seen:
+            raise TodoFormatError(
+                f"{path.name}: duplicate entry id: {raw['id']}")
+        seen.add(raw['id'])
+        entries.append(_from_dict(raw))
     return entries
 
 
 def write(path: Path, entries: list[Entry]) -> None:
-    """Serialize the table as three editor-collapsible sections.
+    """Serialize the table as three editor-collapsible list sections.
 
-    Top-level ``open:`` / ``done:`` / ``skip:`` lists (id-sorted within
-    each) — any YAML-aware editor folds a whole section, so the state of
-    the 988-entry table is visible at a glance from the header stats.
+    Top level is a LIST of single-key mappings (``- open: [...]``, etc.)
+    because editors only show fold arrows on list items — a plain
+    ``open:`` mapping key does not fold.  Metadata lives in header
+    comments; the stats line shows the state at a glance.
     """
     rank = {'open': 0, 'done': 1, 'skip': 2}
     ordered = sorted(entries, key=lambda e: (rank.get(e.status, 9), e.id))
-    data = {
-        'updated': time.strftime('%Y-%m-%d %H:%M:%S'),
-        'generator': 'scripts_v2/test.py update',
-        'open': [_to_dict(e) for e in ordered if e.status == 'open'],
-        'done': [_to_dict(e) for e in ordered if e.status == 'done'],
-        'skip': [_to_dict(e) for e in ordered if e.status == 'skip'],
-    }
-    n_open, n_done, n_skip = len(data['open']), len(data['done']), \
-        len(data['skip'])
+    sections: list[dict] = []
+    for status in ('open', 'done', 'skip'):
+        items = [e for e in ordered if e.status == status]
+        if items:
+            sections.append({status: [_to_dict(e) for e in items]})
+    n_open = sum(len(s.get('open', [])) for s in sections if 'open' in s)
+    n_done = sum(len(s.get('done', [])) for s in sections if 'done' in s)
+    n_skip = sum(len(s.get('skip', [])) for s in sections if 'skip' in s)
     header = (f"# DeepF2C 待办列表 (v2) — open: {n_open}  "
-              f"done: {n_done}  skip: {n_skip}\n")
-    path.write_text(header + yaml.safe_dump(data, allow_unicode=True,
+              f"done: {n_done}  skip: {n_skip}\n"
+              f"# updated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+              f"# generator: scripts_v2/test.py update\n")
+    path.write_text(header + yaml.safe_dump(sections, allow_unicode=True,
                                             sort_keys=False,
                                             default_flow_style=False),
                     encoding='utf-8')

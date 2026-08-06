@@ -165,8 +165,9 @@ def test_sync_skip_respects_real_result():
 
 
 def test_write_sections_collapsible_and_stats_header(tmp_path):
-    """The table is written as three top-level sections (open/done/skip)
-    so editors can fold each; the header line shows counts at a glance."""
+    """The table is written as top-level LIST sections (- open: [...])
+    so editors show fold arrows on each section; the header line shows
+    counts at a glance."""
     entries = [todo_v2.Entry(id='a', status='open', kind='e2e_single'),
                todo_v2.Entry(id='b', status='done', kind='e2e_single'),
                todo_v2.Entry(id='c', status='skip', kind='custom')]
@@ -175,10 +176,11 @@ def test_write_sections_collapsible_and_stats_header(tmp_path):
     text = p.read_text()
     assert 'open: 1  done: 1  skip: 1' in text.splitlines()[0]
     data = __import__('yaml').safe_load(text)
-    assert list(data.keys())[2:] == ['open', 'done', 'skip']
-    assert [e['id'] for e in data['open']] == ['a']
-    assert [e['id'] for e in data['done']] == ['b']
-    assert [e['id'] for e in data['skip']] == ['c']
+    assert isinstance(data, list)          # list items → fold arrows
+    assert list(data[0].keys()) == ['open']
+    assert [e['id'] for e in data[0]['open']] == ['a']
+    assert [e['id'] for e in data[1]['done']] == ['b']
+    assert [e['id'] for e in data[2]['skip']] == ['c']
     # round-trip
     assert [e.id for e in todo_v2.parse(p)] == ['a', 'b', 'c']
 
@@ -191,10 +193,10 @@ def test_parse_legacy_entries_layout(tmp_path):
                  "    status: open\n"
                  "    kind: e2e_single\n")
     assert [e.id for e in todo_v2.parse(p)] == ['a']
-    # next write converts it to the sectioned layout
+    # next write converts it to the sectioned list layout
     todo_v2.write(p, todo_v2.parse(p))
     data = __import__('yaml').safe_load(p.read_text())
-    assert 'entries' not in data and data['open'][0]['id'] == 'a'
+    assert isinstance(data, list) and data[0]['open'][0]['id'] == 'a'
 
 
 def test_parse_sections_with_missing_section(tmp_path):

@@ -111,6 +111,20 @@ class ForwardDeclPass(Pass):
                     cst.add(s.name.lower())
                 collect_func_calls(s, tset, include_names=external_lower,
                                    call_stmt_result=cst)
+                # EXTERNAL procedures passed as call arguments (e.g.
+                # CALL INVP3(NORM11, SUB1, ...)) — the argument is a
+                # function reference, so its forward declaration must be
+                # emitted even though it is never directly CALLed.  The
+                # symbol table (is_external) is the semantic authority.
+                for _a in getattr(s, 'args', []):
+                    _ae = getattr(_a, 'expr', _a)
+                    if type(_ae).__name__ == 'HirVariable' \
+                            and getattr(_ae, 'name', ''):
+                        _an = _ae.name.lower()
+                        _asym = gs.lookup(_an)
+                        if _asym and getattr(_asym, 'is_external', False):
+                            tset.add(_an)
+                            cst.add(_an)
         # Remove interface names — they are not real callable functions
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).

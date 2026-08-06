@@ -36,6 +36,7 @@ class CrossFileIncludePass(Pass):
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._gs = ctx.global_symbols
         func_def_file = ctx.func_def_file or {}
         file_id_to_header = ctx.file_id_to_header or {}
         interface_map = ctx.interface_map or {}
@@ -142,8 +143,23 @@ class CrossFileIncludePass(Pass):
                                         local_var_names)
                 # Recurse into HirCall args for nested HirFunctionCall
                 for arg in stmt.args:
-                    self._scan_expr_for_calls(getattr(arg, 'expr', None),
-                                              current_fid, includes, forward_decls,
+                    _ae = getattr(arg, 'expr', None)
+                    # EXTERNAL procedure passed as an argument (e.g.
+                    # CALL INVP3(NORM11, SUB1)) — the argument is a function
+                    # reference, so its defining header must be included
+                    # (mirrors forward_decls' arg-target collection).
+                    if type(_ae).__name__ == 'HirVariable' \
+                            and getattr(_ae, 'name', ''):
+                        _an = _ae.name.lower()
+                        _asym = self._gs.lookup(_an) if self._gs else None
+                        if _asym and getattr(_asym, 'is_external', False):
+                            self._check_call_target(
+                                _an, current_fid, includes,
+                                func_def_file, file_id_to_header,
+                                unit_param_names, interface_map,
+                                sf_names, struct_names, local_var_names)
+                    self._scan_expr_for_calls(_ae, current_fid, includes,
+                                              forward_decls,
                                               func_def_file, file_id_to_header,
                                               unit_param_names, interface_map,
                                               sf_names, struct_names,
@@ -364,9 +380,16 @@ class CrossFileIncludePass(Pass):
                             local_var_names: Set[str]):
         """Check if a call target requires a cross-file include."""
         cname_lower = cname.lower()
-        # Skip call targets that are dummy arguments (function pointers)
+        # Skip call targets that are plain dummy arguments (function pointers).
+        # EXTERNAL dummy parameters are still called as real procedures in
+        # this unit (e.g. SUBROUTINE INVP3(NORM1,SUB,MTIMSU,XTRNSY) with
+        # EXTERNAL + CALL MTIMSU(...)) — their defining header must be
+        # included so the call site sees the declaration.
         if cname_lower in unit_param_names:
-            return
+            _csym = self._gs.lookup(cname_lower) if self._gs else None
+            if not (getattr(_csym, 'is_external', False)
+                    or getattr(_csym, 'used_as_function', False)):
+                return
         # If the target is a defined function (in func_def_file), always process
         # it regardless of local_var_names — module procedure names, ENTRY names,
         # and other callable symbols may appear in global_symbols but are real

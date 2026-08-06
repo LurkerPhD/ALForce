@@ -249,6 +249,14 @@ def _wrap_arg_addr_for_scalar(a, ctx: LowerContext, _default=None):
     ea = a.expr if hasattr(a, 'expr') else a
     e = _lower_arg_expr(ea, ctx)
     a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
+    # EXTERNAL procedure passed as an argument (e.g. CALL SUB(FUNC)) — the
+    # arg is the function's address, not a variable: emit the ABI-mangled
+    # function name (&F2C_ABI_PROC(name)), which the forward-decl header
+    # declares.  A CppVariableRef of the raw cpp_name would take the address
+    # of an undeclared "variable" named like the function.
+    if hasattr(ea, 'name') and ctx.global_symbols.is_procedure(ea.name.lower()):
+        from src.cpp_ir.emitter import emit_abi_func_name
+        return CppVariableRef(name=emit_abi_func_name(ea.name.lower()))
     return CppDataRef(inner=e) if (a_gs and a_gs.is_array) else CppAddrOf(inner=e)
 
 

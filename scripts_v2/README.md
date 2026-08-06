@@ -78,3 +78,4 @@ MY_FLOW = ['todo_parse',
 | run.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |
 | tdd 迭代 | 无上限 | --max-iterations / --max-entry-attempts |
+# hook trigger test

@@ -582,6 +582,32 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
 
     # ── EQUIVALENCE aliases ──
     if equiv_groups:
+        # The ENTRY shares the parent unit's EQUIVALENCE storage: every
+        # member's base variable (e.g. J1 in EQUIVALENCE (J1,ZJ1)) must be
+        # declared inside the entry function too — the parent's local decl
+        # is not visible here.  Seed entry_declared from the symbol table so
+        # emit_equiv_aliases emits the aliases against declared bases.
+        _gs = ctx.global_symbols
+        for _grp in equiv_groups:
+            for _mem in _grp:
+                _mn = _mem.get("name", "") if isinstance(_mem, dict) else ""
+                if not _mn:
+                    continue
+                _ml = _mn.lower()
+                if _ml in static_names:
+                    continue
+                _msym = _gs.lookup(_ml) if _gs else None
+                if _msym and _msym.cpp_type and not is_void_cpp_type(_msym.cpp_type):
+                    entry_declared[_ml] = _msym.cpp_type
+                    # Also declare the base variable in THIS entry function —
+                    # the parent's local decl is not visible here and the
+                    # alias emits `&base` against a function-scoped name.
+                    _cname = _msym.cpp_name or _safe_ident(_ml)
+                    if _cname.lower() not in existing_var_names \
+                            and _cname.lower() not in skip_names:
+                        entry_body.insert(0, CppVarDecl(
+                            name=_cname, type=_msym.cpp_type, init="{0}"))
+                        existing_var_names.add(_cname.lower())
         from src.lowering.equiv_hir import emit_equiv_aliases
         emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
                            symtab=ctx.global_symbols, int_width=ctx.int_width)

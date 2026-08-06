@@ -1116,6 +1116,12 @@ class LowerToCppIRPass(Pass):
                             _gsm = ctx.global_symbols.get(_mn) if _mn else None
                             if _gsm and getattr(_gsm, 'is_save', False):
                                 _save_primaries.add(_gp)
+                                # The body declares the cpp_name (e.g. 'j1_'
+                                # when J1 collides with a C library function);
+                                # the hoist match below must see both spellings.
+                                _gps = ctx.global_symbols.get(_gp) if _gp else None
+                                if _gps and _gps.cpp_name:
+                                    _save_primaries.add(_gps.cpp_name)
                                 break
                     for _s in body:
                         if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):

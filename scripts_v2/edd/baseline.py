@@ -20,8 +20,6 @@ from .log import C, ts
 def run(ctx) -> str:
     """One baseline iteration. Returns 'exit' | 'continue' | 'abort'."""
     n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
-    n_f2c_fail = sum(1 for v in ctx.stem_status.values()
-                     if v == st.STATE_F2C_FAIL)
     log.step_header(st.color_status('baseline'))
     print(f"    {ctx.stats_line()} stems")
     log.reset_step_ts()

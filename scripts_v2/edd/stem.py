@@ -69,7 +69,6 @@ def run(ctx) -> str:
     # ── classify (judgment block) ──
     bc = bench.parse_bench_counts(output)
     status = decision.classify(build_ok, fail_details, bc)
-    _print_result(ctx, status, bench_elapsed, log_path, fail_details, bc)
 
     ctx.n_processed += 1
 
@@ -78,6 +77,7 @@ def run(ctx) -> str:
         ctx.stem_status[key] = st.STATE_PASS
         decision.advance_next(ctx.stem_status, ctx.build_curr)
         ctx.save()
+        _print_result(ctx, status, bench_elapsed, log_path, fail_details, bc)
         if ctx.use_latest:
             _copy_curr_to_latest(ctx)
         return 'continue'
@@ -88,6 +88,7 @@ def run(ctx) -> str:
         (ctx.build_curr / subdir / f'{next_stem}{ext}').unlink(missing_ok=True)
     (ctx.build_curr / subdir / f'{next_stem}.o').unlink(missing_ok=True)
     ctx.save()
+    _print_result(ctx, status, bench_elapsed, log_path, fail_details, bc)
 
     if ctx.fix and status in ctx.tuning.fix_trigger_states:
         outcome = fix.run_fix_for_stem(ctx, key, status, fail_details, log_path)

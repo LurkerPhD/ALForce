@@ -95,16 +95,34 @@ def git_guard_check(root: Path, entry: todo_v2.Entry,
     return errs
 
 
-def commit_src(root: Path, entry: todo_v2.Entry, author: str) -> bool:
+def commit_src(root: Path, entry: todo_v2.Entry, author: str,
+               files_changed: list[str] | None = None) -> bool:
+    """Commit the src/ changes for this entry.
+
+    When *files_changed* (from the report contract) is given, only those
+    files are committed — anything else dirty in src/ is left alone (the
+    agent declared exactly what it changed; undeclared changes are not
+    smuggled into the fix commit).
+    """
     gs = git_status_all(root)
     src_dirty = (gs['by_type']['modified']['src']['all']
                  + gs['by_type']['untracked']['src']['all'])
     if not src_dirty:
         return False
+    if files_changed:
+        files_changed = [f for f in files_changed if f in src_dirty]
+        undeclared = [f for f in src_dirty if f not in files_changed]
+        if undeclared:
+            print(f"    [{C['yellow']}WARN{C['reset']}] src/ changes not declared "
+                  f"in report (left uncommitted): {undeclared[:10]}")
+        if not files_changed:
+            return False
+        src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"
     rc, out = git_commit(root, src_dirty, msg, author=author)
     if rc == 0:
-        print(f"    [{C['green']}OK{C['reset']}] Committed fix: {msg}")
+        print(f"    [{C['green']}OK{C['reset']}] Committed fix: {msg} "
+              f"({len(src_dirty)} file(s))")
         return True
     print(f"    [{C['yellow']}WARN{C['reset']}] git commit src/: {out[-200:]}")
     return False
@@ -177,7 +195,8 @@ def process_entry(entry: todo_v2.Entry, args, root: Path) -> str:
         return 'failed'
 
     # ⑥ commit src/ (script-side; agent never commits)
-    if not commit_src(root, entry, f"{me}/{agent_name}"):
+    if not commit_src(root, entry, f"{me}/{agent_name}",
+                      files_changed=report.get('files_changed')):
         print(f"    [{C['yellow']}WARN{C['reset']}] no src/ changes to commit")
         return 'failed'
     todo_v2.mark_done(root / 'todo_v2.md', entry.id)
@@ -208,13 +227,14 @@ def commit_entry(args) -> int:
         print(f"[{ts()}] {C['red']}条目状态 {entry.status},须为 done 才能提交:{C['reset']} {entry_id}")
         return 2
     rpath = report_mod.report_path(root, entry_id)
-    _, errs = report_mod.validate_report_file(rpath, entry_id)
+    rep, errs = report_mod.validate_report_file(rpath, entry_id)
     if errs:
         for e in errs:
             print(f"[{ts()}] {C['red']}VERIFY FAIL:{C['reset']} {e}")
         return 2
     me = git_config_user_name(root)
-    if not commit_src(root, entry, f"{me}/human-backfill"):
+    if not commit_src(root, entry, f"{me}/human-backfill",
+                      files_changed=rep.get('files_changed')):
         print(f"[{ts()}] {C['red']}没有可提交的 src/ 改动{C['reset']}")
         return 1
     print(f"[{ts()}] {C['green']}OK:{C['reset']} {entry_id} committed (human backfill)")

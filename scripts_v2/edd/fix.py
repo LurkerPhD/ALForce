@@ -323,9 +323,11 @@ def _verify_a(key: str, gap_prefix: str) -> bool:
                   root, 'benchmarks/NASTRAN-95/source')
     bd_mods = t['modified']['build_nastran'] + t['untracked']['build_nastran']
     ok &= gverify(not bd_mods, f'Agent modified build_nastran/: {bd_mods}', root)
-    src_bad = [f for f in gs['all'] if f.startswith('src/')
-               and f not in t['modified']['src']['all'] + t['untracked']['src']['all']]
-    ok &= gverify(not src_bad, f'Agent changed src/ (non-obvious): {src_bad}', root, 'src')
+    # Any other src/ change (deleted / staged) is equally forbidden — use
+    # the pre-categorized git status instead of re-deriving from raw paths.
+    src_bad = t['deleted']['src']['all'] + t['staged']['src']['all']
+    ok &= gverify(not src_bad, f'Agent changed src/ (deleted/staged): {src_bad}',
+                  root, 'src')
     return ok
 
 

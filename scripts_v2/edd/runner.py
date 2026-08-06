@@ -496,11 +496,26 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         code, lines = _cmake(ctest_cmd, build_env, ctest_log,
                              on_line=_on_ctest_line)
 
-    # ── Assemble results (skip tests already streamed live) ──
+    # ── Assemble results ──
+    # EVERY test in phase_c must land in `results` — run_config's contract
+    # is "return the full per-test result list" (consumers: summary table,
+    # save_results, todo_v2 sync).  Tests already streamed live via
+    # on_result (ctest / build phase) are re-appended here WITHOUT calling
+    # on_result again (no duplicate progress lines).
     for t in sorted(phase_c):
-        if t in ctest_seen or t in build_failed_live:
-            continue  # already reported via on_result (ctest / build live)
-        if t in to_build and t in build_failed_tests:
+        if t in build_failed_live:
+            r = RunResult(t, fc, int8, BUILD_FAIL, detail='build failed',
+                          elapsed=build_elapsed)
+        elif t in ctest_seen:
+            if t in timed_out:
+                status, detail = TIMEOUT, 'ctest timeout'
+            elif t in diffed:
+                status, detail = DIFF, 'output diff'
+            else:
+                status, detail = PASS, ''
+            r = RunResult(t, fc, int8, status, detail=detail,
+                          elapsed=build_elapsed)
+        elif t in to_build and t in build_failed_tests:
             status, detail = BUILD_FAIL, 'build failed'
         elif t in timed_out:
             status, detail = TIMEOUT, 'ctest timeout'
@@ -515,7 +530,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         r = RunResult(t, fc, int8, status,
                       elapsed=build_elapsed, detail=detail)
         results.append(r)
-        if on_result: on_result(r)
+        if on_result and t not in ctest_seen and t not in build_failed_live:
+            on_result(r)
     return results
 
 

@@ -306,3 +306,73 @@ def test_convert_error_empty_when_no_match(tmp_path):
     log.write_text('nothing to convert\n')
     assert runner._convert_error('gap_x', log) == ''
     assert runner._convert_error('gap_x', tmp_path / 'missing.log') == ''
+
+
+def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
+    """run_config must return the FULL per-test result list.
+
+    The ctest phase streams per-test outcomes live via on_result; those
+    tests must ALSO land in the returned `results` list (summary table /
+    save_results / todo_v2 sync consume the list, not the stream).  A
+    regression here dropped every streamed PASS/DIFF from the summary.
+    """
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
+    monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
+    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
+    monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
+    (tmp_path / 'src' / 'runtime').mkdir(parents=True)
+    (tmp_path / 'src' / 'runtime' / 'common.h').write_text('h')
+    (runner.SINGLE_DIR).mkdir(parents=True)
+    (runner.SINGLE_DIR / 't1.f').write_text('prog t1\nend')
+    (runner.SINGLE_DIR / 't2.f').write_text('prog t2\nend')
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    gd = bd / 'gen' / 't1'
+    gd.mkdir(parents=True)
+    (gd / 't1.cpp').write_text('a')
+    gd2 = bd / 'gen' / 't2'
+    gd2.mkdir(parents=True)
+    (gd2 / 't2.cpp').write_text('b')
+    # built exes exist so the Fortran-cache phase does not re-run them
+    for t in ('t1', 't2'):
+        (bd / 'gen' / t / f'f2c_{t}_gfortran').write_text('exe')
+        (bd / 'gen' / t / f'f2c_{t}_cpp').write_text('exe')
+
+    streamed = []
+    collected = []
+
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+        # Convert phase (ninja f2c_*_convert) → produce artifacts; ctest
+        # phase → emit Passed lines the runner parses live.
+        if 'ctest' in cmd:
+            for ln in [" 1/2 Test #1: t1 ...... Passed 0.01 sec",
+                       " 2/2 Test #2: t2 ......***Failed 0.01 sec"]:
+                if on_line:
+                    on_line(ln)
+        log_path.write_text('')
+        return 0, []
+
+    monkeypatch.setattr(runner, '_cmake', fake_cmake)
+    monkeypatch.setattr(runner, '_ninja_targets',
+                        lambda bd, env: {f'f2c_{t}_convert' for t in ('t1', 't2')})
+    monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(runner, 'discover_tests', lambda: ['t1', 't2'])
+    monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
+    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    # make phase_c require build+ctest, not convert-only/cached
+    monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
+    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+
+    def on_result(r):
+        streamed.append(r.test)
+
+    results = runner.run_config('gfortran', False, ['t1', 't2'],
+                                jobs=1, on_result=on_result)
+    collected = [(r.test, r.status) for r in results]
+    statuses = dict(collected)
+    assert 't1' in statuses and statuses['t1'] == runner.PASS, collected
+    assert 't2' in statuses and statuses['t2'] == runner.DIFF, collected
+    assert len(collected) == 2, collected
+    # streamed exactly once each (live + no assemble duplicate)
+    assert sorted(streamed) == ['t1', 't2'], streamed

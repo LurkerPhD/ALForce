@@ -45,6 +45,20 @@ from src.passes.hir_utils import collect_hir_var_names
 _INT_RE = re.compile(r'^[+-]?\d+$')
 
 
+def _is_cpp_side_impl(unit_name: str) -> bool:
+    """EDD conversion contract: a stem already converted to C++ keeps its
+    Fortran source as a ``cpp_``-prefixed stub, and that stub must not bind
+    BLOCK DATA-initialized COMMON members (the C++ side owns that storage).
+
+    This is the deepf2c incremental-conversion naming convention (see
+    edd_loop / cpp_candidates), not an arbitrary Fortran rule — kept as a
+    single named predicate so the convention is documented in one place
+    (audit finding 8).  In single-file conversion the prefix is the only
+    signal available that the unit has a C++-side twin.
+    """
+    return unit_name.startswith('cpp_')
+
+
 def _try_int(s) -> Optional[int]:
     """Parse ``s`` as a plain integer literal, or return None if symbolic."""
     if isinstance(s, bool):
@@ -1177,14 +1191,14 @@ class LowerToCppIRPass(Pass):
             if _s is not None and _s.is_common and _s.common_name:
                 ref_block_names.add(_s.common_name.lower())
         # In multi-file BLOCK DATA scenarios, "C++ side" subroutines
-        # (convention: name prefix "cpp_") should not bind the last
-        # BLOCK DATA-initialized COMMON member as a common_ref.
-        # This matches the old generator behavior where such variables
+        # (EDD convention, see _is_cpp_side_impl) should not bind the last
+        # BLOCK DATA-initialized COMMON member as a common_ref.  This
+        # matches the old generator behavior where such variables
         # remained as local (zero-initialized) instead of reading from
         # the BLOCK DATA-initialized COMMON storage.
         _exclude_vars: Set[str] = set()
         _bd_inits = ctx.blockdata_inits or []
-        if _bd_inits and name.startswith('cpp_') and not is_prog and not is_mod:
+        if _bd_inits and _is_cpp_side_impl(name) and not is_prog and not is_mod:
             for _bd in _bd_inits:
                 _cn = _bd.get("common_name", "")
                 if _cn.lower() in ref_block_names:

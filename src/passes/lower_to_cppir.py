@@ -975,6 +975,13 @@ class LowerToCppIRPass(Pass):
             # Skip COMMON variables — they are handled by F2C_COMMON bindings
             if gs_sym and gs_sym.is_common:
                 continue
+            # Skip function/ENTRY names — a FUNCTION's return variable (e.g.
+            # INTEGER AND with ENTRY AND) shares the function's name; hoisting
+            # it to a file-scope static collides with F2C_ABI_PROC(and)()
+            # (C++ forbids a variable and function with the same name).
+            if vname == (hu.name.lower() if hu.name else None) \
+                    or any(vname == e.name.lower() for e in hu.entries):
+                continue
             # Skip assumed-size arrays — they have no compile-time known extent,
             # and the local declaration (from a DIMENSION or type declaration in
             # the current unit) provides the correct per-unit type with proper

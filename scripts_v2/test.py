@@ -58,15 +58,14 @@ def _kind_of(name: str) -> str:
 
 
 def _make_progress(tests, args) -> 'progress.TestProgress':
-    """Build the live progress bar.  v2 runs the 4 configs in ONE pass, so
-    the bar's total spans all (fc, i4/i8) results together — unit tests
-    run once (no configs), everything else once per config."""
+    """Build the live progress display.
+
+    The progress bar's total is the number of TARGETS (convert + Fortran
+    build + C++ build + ctest diff per test per config), announced by the
+    runner per phase.  The summary table folds results per STEM (unique
+    test name) across configs — that count is what this initializes."""
     all_t = tests if tests is not None else runner.discover_tests()
-    n_unit = sum(1 for t in all_t
-                 if runner.classify_test(t) == runner.KIND_UNIT)
-    n_build = len(all_t) - n_unit
-    n_cfg = (2 if args.i is None else 1) * (2 if args.fc is None else 1)
-    return progress.TestProgress(total=n_unit + n_build * n_cfg,
+    return progress.TestProgress(stem_total=len(all_t),
                                  verbose=args.verbose)
 
 

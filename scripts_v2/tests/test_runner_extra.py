@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd import runner  # noqa: E402
+from edd import progress  # noqa: E402
 
 
 def _r(test, status, config='i8_gfortran'):
@@ -376,3 +377,77 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
     assert len(collected) == 2, collected
     # streamed exactly once each (live + no assemble duplicate)
     assert sorted(streamed) == ['t1', 't2'], streamed
+
+
+def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
+    """The progress bar's target total must cover convert + fortran build
+    + cpp build + ctest diff targets (not just build/linked lines)."""
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
+    monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
+    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
+    monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
+    (tmp_path / 'src' / 'runtime').mkdir(parents=True)
+    (tmp_path / 'src' / 'runtime' / 'common.h').write_text('h')
+    (runner.SINGLE_DIR).mkdir(parents=True)
+    for t in ('t1', 't2', 't3'):
+        (runner.SINGLE_DIR / f'{t}.f').write_text(f'prog {t}\nend')
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    for t in ('t1', 't2', 't3'):
+        gd = bd / 'gen' / t
+        gd.mkdir(parents=True)
+        (gd / f'{t}.cpp').write_text('a')
+        (bd / 'gen' / t / f'f2c_{t}_gfortran').write_text('exe')
+        (bd / 'gen' / t / f'f2c_{t}_cpp').write_text('exe')
+
+    class FakeProg:
+        def __init__(self):
+            self.stems = {}
+            self._target_total = 0
+            self._target_done = 0
+            self.verbose = True
+
+        def add_targets(self, n):
+            self._target_total += n
+
+        def target_done(self, n=1):
+            self._target_done += n
+
+        def update(self, result):
+            self.stems[result.test] = result.status
+
+        def building(self, name):
+            pass
+
+    fp2 = FakeProg()
+
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+        if 'convert' in str(cmd):
+            pass  # convert batch — runner counts whole phase after
+        elif 'ctest' in cmd:
+            for i, t in enumerate(('t1', 't2', 't3'), 1):
+                if on_line:
+                    on_line(f" {i}/3 Test #{i}: {t} ...... Passed 0.01 sec")
+        log_path.write_text('')
+        return 0, []
+
+    monkeypatch.setattr(runner, '_cmake', fake_cmake)
+    monkeypatch.setattr(runner, '_ninja_targets',
+                        lambda bd, env: {tg for t in ('t1', 't2', 't3')
+                                         for tg in (f'f2c_{t}_convert',
+                                                    f'f2c_{t}_gfortran',
+                                                    f'f2c_{t}_cpp')})
+    monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(runner, 'discover_tests', lambda: ['t1', 't2', 't3'])
+    monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
+    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
+    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+
+    results = runner.run_config('gfortran', False, ['t1', 't2', 't3'],
+                                jobs=1, on_result=fp2.update)
+    # convert (3) + build (3 fortran + 3 cpp = 6) + ctest (3) = 12 targets
+    assert fp2._target_total == 12, fp2._target_total
+    assert fp2._target_done == 12, fp2._target_done
+    assert len(results) == 3

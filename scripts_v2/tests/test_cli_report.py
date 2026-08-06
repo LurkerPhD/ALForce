@@ -16,12 +16,6 @@ spec.loader.exec_module(v2test)
 
 from edd import runner, progress  # noqa: E402
 
-
-def _mk(status, test='t', config='i4_gfortran'):
-    fc = config.split('_', 1)[1]
-    return runner.RunResult(test, fc, config.startswith('i8'), status)
-
-
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -29,12 +23,22 @@ def _strip_ansi(text):
     return _ANSI_RE.sub("", text)
 
 
+def _mk(status, test='t', config='i4_gfortran'):
+    fc = config.split('_', 1)[1]
+    return runner.RunResult(test, fc, config.startswith('i8'), status)
+
+
 def _prog(results, verbose=True):
     """A live TestProgress pre-fed with *results* (as if the runner had
-    streamed them) — mirrors what cmd_run does across the 4 configs."""
-    p = progress.TestProgress(total=len(results), verbose=verbose)
+    streamed them) — mirrors what cmd_run does across the 4 configs.
+
+    The bar's total is a TARGET count; announce one target per result so
+    the [i/n] index matches len(results) for assertion clarity."""
+    p = progress.TestProgress(stem_total=len(results), verbose=verbose)
+    p.add_targets(len(results))
     for r in results:
         p.update(r)
+        p.target_done(1)
     return p
 
 
@@ -48,17 +52,17 @@ def test_report_verbose_progress_lines(capsys):
     assert re.search(r'\[\s*2/3\]', out)
     assert re.search(r'\[\s*3/3\]', out)
     assert 'PASS' in out and 'DIFF' in out
-    # the failure got a permanent line, config-tagged
-    assert re.search(r'\[\s*2/3\]\s+DIFF\s+b \[i8_ifort\]', out)
+    # the failure got a permanent line, config-tagged (no index — the bar
+    # carries the target progress)
+    assert re.search(r'DIFF\s+b \[i8_ifort\]', out)
     # PASS/SKIP only refreshed the bar — the single permanent line is
-    # the DIFF (splitlines splits on \r, so only count status-bearing
-    # lines; the bar refreshes carry no status word after the index).
+    # the DIFF (no index; status word starts the line).
     permanent = [l for l in out.splitlines()
-                 if re.search(r'\[\s*\d/3\]\s+(?:DIFF|BUILD_FAIL|TIMEOUT)', l)]
+                 if re.match(r'DIFF\s+b \[i8_ifort\]', l.strip())]
     assert len(permanent) == 1 and 'b [i8_ifort]' in permanent[0]
 
     bad = v2test._report(results, prog)
-    out2 = capsys.readouterr().out
+    out2 = _strip_ansi(capsys.readouterr().out)
     assert 'Results' in out2  # summary table
     assert bad == [r for r in results if r.status == runner.DIFF]
 
@@ -67,9 +71,9 @@ def test_report_default_shows_failure_list(capsys):
     results = [_mk(runner.PASS, 'a'), _mk(runner.BUILD_FAIL, 'b')]
     prog = _prog(results, verbose=False)  # non-verbose: no live bar
     v2test._report(results, prog)
-    out = capsys.readouterr().out
+    out = _strip_ansi(capsys.readouterr().out)
     assert 'BUILD_FAIL' in out and 'b' in out and '[i4_gfortran]' in out
-    assert 'tests:' in out  # summary line
+    assert 'results:' in out  # summary line
     assert 'Results' in out  # summary table
 
 
@@ -84,17 +88,21 @@ def test_report_verbose_failure_line_not_duplicated(capsys):
     assert re.search(r'\[\s*1/1\].*DIFF', out)
 
 
-def test_summary_table_rows(capsys):
-    """Grouped table: Test/Convert/Unit rows + Total, aggregated."""
-    from edd import runner as _r
-    # fabricate one of each kind (unit/convert_only via classify)
+def test_summary_table_folds_per_stem(capsys):
+    """The grouped table counts STEMS (unique test names, worst status
+    across configs), not (test × config) result rows."""
+    # 3 unique stems across 6 results: a PASS in 2 configs → PASS;
+    # b DIFF in one, PASS in another → DIFF (worst); c BUILD_FAIL once.
     results = [
-        _r.RunResult('t1', 'gfortran', False, _r.PASS),
-        _r.RunResult('t2', 'ifort', False, _r.DIFF),
-        _r.RunResult('u1', 'gfortran', False, _r.PASS),
+        _mk(runner.PASS, 'a', 'i4_gfortran'),
+        _mk(runner.PASS, 'a', 'i4_ifort'),
+        _mk(runner.PASS, 'b', 'i4_gfortran'),
+        _mk(runner.DIFF, 'b', 'i4_ifort'),
+        _mk(runner.PASS, 'c', 'i4_gfortran'),
+        _mk(runner.BUILD_FAIL, 'c', 'i4_ifort'),
     ]
     progress.summary_table(results)
-    out = capsys.readouterr().out
-    assert 'Results' in out
-    assert 'Total' in out
-    assert 'Test' in out
+    out = _strip_ansi(capsys.readouterr().out)
+    # Total row folds to 3 stems: 1 PASS + 1 DIFF + 1 BUILD_FAIL
+    total_line = [l for l in out.splitlines() if 'Total' in l][-1]
+    assert re.search(r'Total\s+3\s+1\s+1\s+1\s+0', total_line), total_line

@@ -163,14 +163,15 @@ def test_todo_parse_format_error_aborts(flow_env):
 def test_build_task_uses_config_template(tmp_path):
     """The TDD task is the user-owned config.json prompt.tdd template,
     filled with {first_todo} — no invented content, no gap-extraction
-    fields beyond what the template itself requests."""
+    fields beyond what the template itself requests.  The report contract
+    lives IN the template ({{ }} escaped for .format)."""
     from edd import tdd as tdd_mod
     (tmp_path / 'config.json').write_text(json.dumps(
-        {'prompt': {'tdd': ['处理问题: {first_todo}']}}))
+        {'prompt': {'tdd': ['处理问题: {first_todo}',
+                            '## 报告契约 {{"schema_version": 1}}']}}))
     entry = todo_v2.Entry(id='gap_x', status='open', kind='e2e_single',
                           test='gap_x', fail_type='BUILD_FAIL',
                           configs=['i4_gfortran'])
     task = tdd_mod.build_task(entry, tmp_path)
     assert '处理问题: gap_x [BUILD_FAIL: i4_gfortran]' in task
-    # the report contract mechanism note is appended (enforced by flow)
-    assert 'report_path' not in task or 'schema_version' in task
+    assert '"schema_version": 1' in task  # contract from the template

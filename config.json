@@ -9,7 +9,13 @@
       "5. 绝对禁止修改或删除 tests/ 下已有的任何测试案例文件，禁止修改 cache txt 文件。",
       "6. 尽可能将活交给runtime来封装,生成的代码可读性越高越好",
       "7. 完成后调用code_review skill做审计",
-      "8. 记录修改的内容、原因、审计等信息，用中文写在tdd_log/下的日志中，日志文件名为tdd_(timestamp)_(stem).log"
+      "8. 记录修改的内容、原因、审计等信息，用中文写在tdd_log/下的日志中，日志文件名为tdd_(timestamp)_(stem).log",
+      "",
+      "## 报告契约",
+      "修复结果必须写入 tdd_log/<条目ID>_report.json,内容为以下 JSON(schema_version=1):",
+      "{{\"schema_version\": 1, \"id\": \"<条目ID>\", \"conclusion\": \"fixed | not_fixed | need_help\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"src/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}",
+      "## 完成标准",
+      "conclusion=fixed 且 files_changed 全部在 src/ 下,verification 如实记录。外部脚本会做最终回归验证与提交,你不需要也不允许做 git 操作。"
     ],
     "error_to_gap": [
       "仅从当前失败的循环 stem: {stem} 中提取最小复现案例，可以调查原因来帮助最小复现案例的生成，但绝对不允许直接修复deepf2c。",
@@ -35,14 +41,14 @@
       "   - 阅读 Fortran 源文件 + 生成的 C++ 代码",
       "2. 提炼最小测试案例到 tests/ 下（BUILD_FAIL 也必须要创建测试案例！）：",
       "   - 选择一种测试最简单、代价最小的复现方案来体现问题：",
-      "     单元测试可复现问题: tests/unit/gap_{{stem}}.f",
-      "     convert-only 可复现问题: tests/e2e_convert_only/gap_{{stem}}.f",
-      "     单文件可复现问题: tests/e2e_single/gap_{{stem}}.f",
-      "     多文件可复现问题: tests/e2e_multi/gap_{{stem}}/ (含 CMakeLists.txt + f2c_convert.txt)",
+      "     单元测试可复现问题: tests/unit/gap_{stem}.f",
+      "     convert-only 可复现问题: tests/e2e_convert_only/gap_{stem}.f",
+      "     单文件可复现问题: tests/e2e_single/gap_{stem}.f",
+      "     多文件可复现问题: tests/e2e_multi/gap_{stem}/ (含 CMakeLists.txt + f2c_convert.txt)",
       "   - 必须满足合法案例的全部 5 项标准（见 extract-edd-gap skill），确保 deepf2c 转换后产生相同的编译/运行错误。这是 TDD 修复的基础。",
       "   - 禁止跳过文件创建！必须在 tests/ 下真实创建文件，不能仅输出文字。",
-      "   - 同名案例处理：同一原代码可能生成多个最小案例，如果 gap_{{stem}} 案例已存在，",
-      "     创建 gap_{{stem}}_2 案例（依次递增 _2、_3...）。",
+      "   - 同名案例处理：同一原代码可能生成多个最小案例，如果 gap_{stem} 案例已存在，",
+      "     创建 gap_{stem}_2 案例（依次递增 _2、_3...）。",
       "     禁止修改已有案例！确保每个 gap 案例独立且可累加。",
       "3. 验证（必须全部通过）：",
       "   - gfortran 编译 + 运行正确（exit 0，stdout 有自检输出）",
@@ -52,7 +58,11 @@
       "",
       "## 约束",
       "- 只允许在 tests/ 下新增案例，其他文件夹一律不允许修改、新增或删除文件",
-      "- 不要泛化或做超出范围的改动"
+      "- 不要泛化或做超出范围的改动",
+      "",
+      "## 报告契约",
+      "结果必须写入 tdd_log/<报告ID>_report.json,内容为以下 JSON(schema_version=1):",
+      "{{\"schema_version\": 1, \"id\": \"<报告ID>\", \"conclusion\": \"created | not_created\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"tests/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}"
     ],
     "commit_fix": [
       "调用 commit-fix skill 提交本次已通过回归测试的 TDD 修复。只做 git 操作，禁止改动任何文件。",
@@ -110,7 +120,7 @@
         "run",
         "{prompt}",
         "--model",
-        "deepseek(pera)/deepseek-v4-flash",
+        "ccr/deepseek-v4-flash",
         "--auto",
         "{continue}"
       ]

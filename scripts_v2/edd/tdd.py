@@ -27,40 +27,13 @@ def _load_prompt(key: str, root: Path) -> list[str]:
     return lines if isinstance(lines, list) else [lines]
 
 
-# Mechanism note appended after the user-owned template: the report
-# contract is enforced by the flow (check_report_contract).  If the
-# config template ever includes it, remove this note.
-_REPORT_NOTE = """
-
-## 报告契约(必须写到 {report_path})
-{{
-  "schema_version": 1,
-  "id": "{entry_id}",
-  "conclusion": "fixed | not_fixed | need_help",
-  "root_cause": "根因分析(必填)",
-  "files_changed": ["src/...", ...],
-  "verification": [
-    {{"command": "实际运行的验证命令", "result": "pass | fail", "note": "说明"}}
-  ]
-}}
-
-## 完成标准
-conclusion=fixed 且 files_changed 全部在 src/ 下,verification 如实记录。
-外部脚本会做最终回归验证与提交,你不需要也不允许做 git 操作。
-"""
-
-
 def build_task(entry: todo_v2.Entry, root: Path) -> str:
     """Assemble the TDD task: the user-owned prompt.tdd template from
-    config.json, filled in, plus the mechanism note (report contract)."""
+    config.json (contract included in the template), filled in."""
     first_todo = f"{entry.id} [{entry.fail_type}: {', '.join(entry.configs)}]" \
         if entry.configs else entry.id
-    task = '\n'.join(_load_prompt('tdd', root)).format(
+    return '\n'.join(_load_prompt('tdd', root)).format(
         first_todo=first_todo)
-    task += _REPORT_NOTE.format(
-        report_path=report_mod.report_path(root, entry.id),
-        entry_id=entry.id)
-    return task
 
 
 

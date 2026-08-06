@@ -33,30 +33,12 @@ def _load_prompt(key: str, root: Path) -> list[str]:
     return lines if isinstance(lines, list) else [lines]
 
 
-# Mechanism note appended after the user-owned error_to_gap template:
-# the gap report contract is enforced by the flow (verify phase).  If the
-# config template ever includes it, remove this note.
-GAP_REPORT_NOTE = """
-
-## 报告契约(必须写到 {report_path})
-{{
-  "schema_version": 1,
-  "id": "{report_id}",
-  "conclusion": "created | not_created",
-  "root_cause": "根因分析(必填)",
-  "files_changed": ["tests/...", ...],      # 只能是 tests/ 下的新 gap 文件
-  "verification": [
-    {{"command": "实际运行的验证命令", "result": "pass | fail", "note": "说明"}}
-  ]
-}}
-"""
-
-
 def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
                     src_file: str, build_log: str, baseline: bool,
                     report_path: Path, report_id: str) -> str:
     """Assemble the gap-extraction task: the user-owned error_to_gap
-    template from config.json, filled in, plus mechanism notes."""
+    template from config.json (contract included in the template), filled
+    in, plus the baseline note for baseline failures."""
     prompt = '\n'.join(_load_prompt('error_to_gap', PROJECT_ROOT)).format(
         stem=stem, subdir=subdir, fail_summary=fail_summary,
         src_file=src_file, build_log=build_log)
@@ -64,8 +46,6 @@ def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
         prompt += ('\n\n**注意:这是 baseline 失败(整个 PASS 集合的混合构建'
                    '+benchmark),无预设归因 stem,请从日志定位真正出问题的 '
                    'stem。**')
-    prompt += GAP_REPORT_NOTE.format(report_path=report_path,
-                                     report_id=report_id)
     return prompt
 
 

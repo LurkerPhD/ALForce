@@ -1,0 +1,50 @@
+"""Tests for git change categorization (edd/gitguard.py)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from edd import gitguard  # noqa: E402
+
+
+def test_categorize_paths_all_buckets():
+    paths = [
+        'src/passes/a.py', 'src/runtime/common.h', 'tests/e2e_single/x.f',
+        'tests/e2e_multi/gap_abc/main.f', 'benchmarks/NASTRAN-95/source/m.f',
+        'build_nastran/f2c_state.json', 'scripts/foo.py', 'README.md',
+    ]
+    cat = gitguard.categorize_paths(paths)
+    assert cat['src']['runtime'] == ['src/runtime/common.h']
+    assert cat['src']['non_runtime'] == ['src/passes/a.py']
+    assert cat['tests']['all'] == ['tests/e2e_single/x.f',
+                                   'tests/e2e_multi/gap_abc/main.f']
+    # by_stem keys are the first path segment under tests/ (dir name)
+    assert cat['tests']['by_stem']['e2e_single'] == ['tests/e2e_single/x.f']
+    assert cat['tests']['by_stem']['e2e_multi'] == \
+        ['tests/e2e_multi/gap_abc/main.f']
+    assert cat['nastran'] == ['benchmarks/NASTRAN-95/source/m.f']
+    assert cat['build_nastran'] == ['build_nastran/f2c_state.json']
+    assert cat['other'] == ['scripts/foo.py', 'README.md']
+
+
+def test_verify_ok_and_fail(tmp_path, capsys):
+    import re
+    assert gitguard.verify(True, 'fine', tmp_path)
+    assert not gitguard.verify(False, 'broken', tmp_path)
+    out = capsys.readouterr().out
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+    assert '[OK] fine' in plain and '[FAIL] broken' in plain
+
+
+def test_check_critical_clean_detects_src(tmp_project):
+    (tmp_project / 'src').mkdir()
+    (tmp_project / 'src' / 'a.py').write_text('x')
+    dirty = gitguard.check_critical_clean(tmp_project)
+    assert dirty  # uncommitted src/ change
+
+
+def test_git_status_all_categories(tmp_project):
+    (tmp_project / 'src').mkdir()
+    (tmp_project / 'src' / 'a.py').write_text('x')
+    gs = gitguard.git_status_all(tmp_project)
+    assert gs['by_type']['untracked']['src']['all'] == ['src/a.py']

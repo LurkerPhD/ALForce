@@ -64,7 +64,7 @@ def classify_gap_test_path(rel: str, gap_prefix: str):
 
     # single-file .f: convert_only vs e2e_single
     if p.suffix.lower() in GAP_EXTS and p.stem.startswith(gap_prefix):
-        if len(parts) >= 2 and parts[1] == 'convert_only':
+        if len(parts) >= 2 and parts[1] == 'e2e_convert_only':
             return ('convert_only', p.stem, rel)
         if len(parts) >= 2 and parts[1] == 'e2e_single':
             return ('e2e_single', p.stem, rel)

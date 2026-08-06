@@ -61,10 +61,13 @@ class Tuning:
 def load_config(config_path: Path) -> dict:
     """Load project config JSON, resolve paths relative to its directory."""
     if not config_path.exists():
-        log.error(f"config not found: {config_path}",
-              file=sys.stderr)
+        log.error(f"config not found: {config_path}")
         sys.exit(1)
-    cfg = json.loads(config_path.read_text())
+    try:
+        cfg = json.loads(config_path.read_text())
+    except json.JSONDecodeError as e:
+        log.error(f"config {config_path} is not valid JSON: {e}")
+        sys.exit(1)
     cfg['_config_dir'] = config_path.resolve().parent
 
     if 'target_dir' in cfg:
@@ -98,8 +101,7 @@ def import_builder(cfg: dict):
     """
     script = cfg.get('build_script')
     if not script:
-        log.error(f"config must specify 'build_script'",
-              file=sys.stderr)
+        log.error(f"config must specify 'build_script'")
         sys.exit(1)
     script_path = resolve_script(script, cfg)
     sys.path.insert(0, str(script_path.parent))
@@ -112,8 +114,7 @@ def import_builder(cfg: dict):
 def benchmark_script_path(cfg: dict) -> Path:
     script = cfg.get('benchmark_script')
     if not script:
-        log.error(f"config must specify 'benchmark_script'",
-              file=sys.stderr)
+        log.error(f"config must specify 'benchmark_script'")
         sys.exit(1)
     return resolve_script(script, cfg)
 

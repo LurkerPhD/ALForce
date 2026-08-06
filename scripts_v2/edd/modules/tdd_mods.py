@@ -208,6 +208,9 @@ def tdd_flow(args) -> list:
               'cond': entry_not_done,
               'max_iter': args.max_entry_attempts,
               'body': [
+                  # count the attempt FIRST so retried bodies (RETRY
+                  # restarts from the top) always accumulate attempts
+                  'todo_bump_retries',
                   'agent_tdd_task',
                   'check_report_contract',
                   'check_git_guard',
@@ -218,7 +221,6 @@ def tdd_flow(args) -> list:
                   'verify_full_regression',
                   'commit_src',
                   'todo_mark_done',
-                  'todo_bump_retries',
               ]},
              'todo_mark_skip_if_exhausted',
          ]},

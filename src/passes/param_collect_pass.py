@@ -92,6 +92,10 @@ class ParamCollectPass(Pass):
                 if gs_sym and gs_sym.cpp_type:
                     cpp_type = gs_sym.cpp_type
                 else:
+                    # Meta declarations (PARAMETER etc.) carry fortran_type=""
+                    # (ast_to_hir — they have no Fortran type of their own);
+                    # the default INTEGER applies, matching Fortran's
+                    # implicit-typing fallback for a bare constant.
                     ft = sym.fortran_type or "INTEGER"
                     from src.ast_nodes import FortranType
                     if ft.startswith("CHARACTER"):

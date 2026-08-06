@@ -52,10 +52,10 @@ class BlockDataPass(Pass):
                             vtype = unit_types[vname]
                         else:
                             global_sym = ctx.global_symbols.get(vname)
-                            if global_sym and hasattr(global_sym, 'fortran_type') and global_sym.fortran_type:
-                                resolved = global_sym.fortran_type
-                                if resolved not in ("COMMON", "DIMENSION", ""):
-                                    vtype = resolved
+                            if global_sym and global_sym.fortran_type:
+                                # Meta declarations carry fortran_type=""
+                                # (ast_to_hir) — only genuine types reach here.
+                                vtype = global_sym.fortran_type
                         # Augment CHARACTER type with length from cpp_type
                         if vtype == "CHARACTER" and hasattr(sym, 'cpp_type') and sym.cpp_type:
                             ct = sym.cpp_type
@@ -100,10 +100,12 @@ class BlockDataPass(Pass):
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
                 continue
-            vt = stmt.var_type.upper()
-            if vt in ("", "COMMON", "DIMENSION", "SAVE", "EXTERNAL",
-                      "NAMELIST", "PARAMETER", "IMPLICIT"):
+            # Meta statements (PARAMETER/COMMON/DIMENSION/SAVE/EXTERNAL/
+            # NAMELIST/IMPLICIT) carry a keyword, not a Fortran type —
+            # classified once at AST→HIR time (HirDeclaration.is_meta).
+            if stmt.is_meta:
                 continue
+            vt = stmt.var_type.upper()
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if not vname:

@@ -218,12 +218,15 @@ class ImplicitResolverPass(Pass):
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
                 continue
-            vt = stmt.var_type
-            if vt in ("COMMON",):
+            # Meta statements: COMMON members are still typed variables
+            # (implicit typing applies to them), every other meta keyword
+            # (PARAMETER/IMPLICIT/SAVE/DIMENSION/EXTERNAL/NAMELIST) is not
+            # a declaration of a typed variable — skip via is_meta.
+            if stmt.var_type == "COMMON":
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())
-            elif vt not in ("PARAMETER", "IMPLICIT", "", "SAVE"):
+            elif not stmt.is_meta:
                 for sym in stmt.variables:
                     if sym.name:
                         declared.add(sym.name.lower())

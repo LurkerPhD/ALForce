@@ -1162,6 +1162,16 @@ class FortranASTToHIRPass(Pass):
                     raw_length = -1
                     break
 
+        # Meta statements (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL /
+        # NAMELIST / IMPLICIT) carry a keyword, not a Fortran type — classify
+        # ONCE here; both the HirDeclaration and its HirSymbols read it
+        # (flang R802: these are attr-spec statements).
+        vt_upper = var_type.upper()
+        is_meta = vt_upper in (
+            "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
+            "COMMON", "IMPLICIT", "",
+        )
+
         decl = HirDeclaration(
             var_type=var_type,
             kind=node.get("kind", 0),
@@ -1170,6 +1180,7 @@ class FortranASTToHIRPass(Pass):
             implicit_rules=dict(node.get("implicit_rules", {})),
             attributes=list(node.get("attributes", [])),
             label=label,
+            is_meta=is_meta,
         )
 
         # Convert variables to HirSymbol
@@ -1222,17 +1233,13 @@ class FortranASTToHIRPass(Pass):
                 init_val = self._convert_expr(raw_init)
 
             cpp_type = None
-            vt_upper = var_type.upper()
             if vt_upper == "CHARACTER":
                 cl = vi.get("char_len", 0) or node.get("length", 0)
                 if cl == 0:
                     cl = 1  # bare CHARACTER → character*1
                 if cl > 0:
                     cpp_type = CppStringType(length=cl)
-            elif vt_upper and vt_upper not in (
-                "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
-                "COMMON", "",
-            ):
+            elif vt_upper and not is_meta:
                 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
                 from src.ast_nodes import FortranType
                 flags = TypeMappingFlags(
@@ -1250,7 +1257,7 @@ class FortranASTToHIRPass(Pass):
                 name=vname,
                 cpp_name=vname,
                 cpp_type=cpp_type,
-                fortran_type=vi.get("type", var_type),
+                fortran_type="" if is_meta else vi.get("type", var_type),
                 is_array=len(dims) > 0,
                 dimensions=dims,
                 init_value=init_val,

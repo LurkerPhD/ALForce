@@ -83,8 +83,11 @@ class TypeDeclPass(Pass):
             kind = stmt.kind
             length = stmt.length
 
-            if var_type in ("PARAMETER", "IMPLICIT", "COMMON", "SAVE",
-                             "EXTERNAL", "NAMELIST"):
+            # Meta statements carry a keyword, not a Fortran type — except
+            # DIMENSION, whose variables still register as array symbols
+            # (with no type of their own; the type comes from a separate
+            # type statement or implicit rules).
+            if stmt.is_meta and var_type != "DIMENSION":
                 continue
 
             effective_vt = "" if var_type == "DIMENSION" else var_type

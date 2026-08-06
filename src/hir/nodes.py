@@ -308,6 +308,12 @@ class HirDeclaration(HirStmt):
     var_type: str = ""                     # Fortran type keyword
     kind: int = 0                          # e.g. INTEGER*8 → kind=8
     length: int = 0                        # e.g. CHARACTER*10 → length=10
+    # True when var_type is an attribute/statement keyword, NOT a Fortran
+    # type (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL / NAMELIST /
+    # IMPLICIT).  Computed once at AST→HIR time (the single Fortran-keyword
+    # classification point); consumers read this instead of re-inlining the
+    # keyword set (flang R802 attr-spec — these are attribute statements).
+    is_meta: bool = False
     variables: List[HirSymbol] = field(default_factory=list)
     common_name: str = ""                  # for COMMON blocks
     implicit_rules: Dict[str, str] = field(default_factory=dict)  # first_letter → type

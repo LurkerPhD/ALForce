@@ -66,8 +66,7 @@ class SaveParamPass(Pass):
             for stmt in body:
                 if not isinstance(stmt, HirDeclaration):
                     continue
-                vt = stmt.var_type.upper()
-                if vt in ("EXTERNAL", "PARAMETER", "COMMON", "IMPLICIT", "NAMELIST"):
+                if stmt.is_meta:
                     continue
                 for sym in stmt.variables:
                     vname = sym.name.lower()
@@ -89,8 +88,7 @@ class SaveParamPass(Pass):
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
-            vt = stmt.var_type.upper()
-            if vt in ("SAVE", "PARAMETER", "EXTERNAL", "COMMON", "IMPLICIT", "NAMELIST"):
+            if stmt.is_meta:
                 continue
             for sym in stmt.variables:
                 if sym.init_value is not None:

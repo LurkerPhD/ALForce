@@ -383,13 +383,10 @@ class SymbolCollectorPass(Pass):
                     continue
                 hdims = sym.dimensions if sym.is_array else []
                 # Resolve type from explicit declaration or implicit rules.
-                # sym.fortran_type may be the declaration's var_type (e.g. "COMMON")
-                # rather than an actual Fortran type — treat those as non-informative.
-                ft_raw = (sym.fortran_type or "").upper() if hasattr(sym, 'fortran_type') else ""
-                if ft_raw in ("", "COMMON", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
-                    ft_sym = ""
-                else:
-                    ft_sym = ft_raw
+                # Meta COMMON declarations carry fortran_type="" (ast_to_hir);
+                # a real type string is only present when the member is
+                # explicitly typed (e.g. `integer j` in `common /y/ j`).
+                ft_sym = (sym.fortran_type or "").upper()
                 cpp_type = None
                 imp_type = ""
                 if ft_sym and ft_sym not in ("", "INTEGER", "REAL"):
@@ -512,7 +509,14 @@ class SymbolCollectorPass(Pass):
                 vname = sym.name.lower()
                 if not vname:
                     continue
-                ft = sym.fortran_type or var_type
+                # ast_to_hir already resolved which declarations carry a real
+                # Fortran type: meta declarations (PARAMETER / DIMENSION /
+                # COMMON / SAVE / EXTERNAL / NAMELIST) have fortran_type=""
+                # (they are attribute statements, not type statements — see
+                # flang R802 attr-spec).  Trust that resolution; never fall
+                # back to the statement's var_type (which would feed
+                # "DIMENSION" into fortran_to_cpp_type).
+                ft = sym.fortran_type
                 # Handle TYPE(name) declarations
                 if ft.startswith("TYPE(") and ft.endswith(")"):
                     type_name = ft[5:-1].strip().lower()
@@ -520,7 +524,7 @@ class SymbolCollectorPass(Pass):
                 else:
                     # Map type to CppType
                     cpp_type = sym.cpp_type
-                    if cpp_type is None and ft and ft.upper() not in ("DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER"):
+                    if cpp_type is None and ft:
                         ft_obj = FortranType.from_decl(ft, kind, length)
                         cpp_type = fortran_to_cpp_type(ft_obj, flags)
                 if cpp_type is None:
@@ -548,8 +552,7 @@ class SymbolCollectorPass(Pass):
                 if existing is None:
                     existing = HirSymbol(name=vname, cpp_name=vname)
                     self._symbols.declare_current(vname, existing)
-                _is_explicit_ft = ft and ft.upper() not in (
-                    "", "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "IMPLICIT")
+                _is_explicit_ft = bool(ft)
                 if ft and _is_explicit_ft and (not existing.fortran_type or existing.is_common):
                     existing.fortran_type = ft
                 _type_was_set = cpp_type and (

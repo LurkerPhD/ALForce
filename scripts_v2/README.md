@@ -58,9 +58,15 @@ MY_FLOW = ['todo_parse',
 1. **todo_v2.md** — Markdown + YAML 元数据块,格式错误即报错。
 2. **固定流程 + 输出契约** — agent 执行固定任务书,必须产出
    `tdd_log/<id>_report.json`;脚本逐项校验后再回归、再提交。
-3. **run.py v2** — 子命令 CLI / 结构化 results/ JSON(指纹缓存)/
-   任何失败 → 非 0 退出;四类测试(e2e_single/e2e_multi/convert_only/
-   unit)显式分类,测试方法与验证方法各自分流。
+3. **run.py v2** — 子命令 CLI / 结构化 results/ JSON(内容指纹缓存)/
+   任何失败 → 非 0 退出;五类测试(e2e_single/e2e_multi/custom/
+   convert_only/unit)显式分类,测试方法与验证方法各自分流。
+   - `custom`:测试复杂场景下某机制是否正常的场景测试,案例自带验证
+     方法(手写 CMakeLists + 自己的 CTest,如 multi_fallback /
+     multi_survey);判据 = 多文件目录 CMakeLists 无 deepf2c_add_convert。
+   - 三阶段 run_config:转换(全部)→ 内容指纹判定(重转后 .cpp 集合
+     没变的测试跳过构建+运行)→ 构建+运行对比;convert no-op 的测试
+     走自己的 CTest。
 
 ### 与 v1 的差异
 
@@ -69,6 +75,6 @@ MY_FLOW = ['todo_parse',
 | 流程组织 | 硬编码编排(edd_loop.py 1775 行) | 模块表 + 流程=模块列表 |
 | todo 文件 | todo.md(checkbox 文本解析) | todo_v2.md(YAML 元数据块) |
 | agent | 自由 agent + skill 提交(双轨) | 固定任务书 + report 契约 + 脚本提交 |
-| run.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;四类测试分流 |
+| run.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |
 | tdd 迭代 | 无上限 | --max-iterations / --max-entry-attempts |

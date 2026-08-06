@@ -80,9 +80,15 @@ class ForwardDeclPass(Pass):
         for hu in h_units:
             for hp in hu.params:
                 all_param_names.add(hp.name.lower())
+        # EXTERNAL shadows the intrinsic of the same name: the name is a
+        # user procedure (subroutine/function defined outside this unit),
+        # not the runtime intrinsic.  Kept so the intrinsic filter below
+        # does not drop these names from per-file call targets.
+        external_lower: Set[str] = set()
         for name, sym in gs.items():
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 all_units_lower.add(name)
+                external_lower.add(name)
 
         # ── Collect call targets per source file ──
         # Only functions a file actually calls may get a fallback decl;
@@ -90,14 +96,21 @@ class ForwardDeclPass(Pass):
         interface_map: Dict[str, list] = ctx.interface_map or {}
         func_def_file: Dict[str, str] = ctx.func_def_file or {}
         file_call_targets: Dict[str, Set[str]] = {}
+        # CALL-statement targets per file (subroutine calls), never filtered
+        # by INTRINSIC_NAMES — used to resolve the return type of an
+        # EXTERNAL-shadowing name to void (a CALL target is a subroutine).
+        call_stmt_targets: Dict[str, Set[str]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
             tset = file_call_targets.setdefault(sf, set())
+            cst = call_stmt_targets.setdefault(sf, set())
             for s in hu.body:
                 nm = type(s).__name__
                 if nm == 'HirCall' and hasattr(s, 'name'):
                     tset.add(s.name.lower())
-                collect_func_calls(s, tset)
+                    cst.add(s.name.lower())
+                collect_func_calls(s, tset, include_names=external_lower,
+                                   call_stmt_result=cst)
         # Remove interface names — they are not real callable functions
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).
@@ -109,7 +122,10 @@ class ForwardDeclPass(Pass):
         intrin_lower = {n.lower() for n in INTRINSIC_NAMES}
         for sf in list(file_call_targets):
             file_call_targets[sf] -= set(interface_map.keys())
-            file_call_targets[sf] -= intrin_lower
+            # EXTERNAL-shadowed intrinsic names are user procedures, not
+            # intrinsics — keep them as call targets so a fallback decl is
+            # emitted for them.
+            file_call_targets[sf] -= (intrin_lower - external_lower)
             file_call_targets[sf] -= all_alias_names
 
         # ── file_id is available directly on each HirUnit ──
@@ -234,6 +250,10 @@ class ForwardDeclPass(Pass):
 
             # (A) EXTERNAL-declared functions THIS FILE calls and that are
             # not defined anywhere in the conversion → fallback decl.
+            # An EXTERNAL declaration shadows the intrinsic of the same name
+            # (e.g. ``EXTERNAL WRITE`` + ``CALL WRITE(...)`` is a user
+            # subroutine call), so no INTRINSIC_NAMES exclusion applies here.
+            sf_call_stmts = call_stmt_targets.get(source_path, set())
             for name in external_names:
                 if name not in local_targets:
                     continue
@@ -241,11 +261,14 @@ class ForwardDeclPass(Pass):
                     continue  # defined elsewhere → cross-file include handles it
                 if name in all_param_names:
                     continue
-                if name.upper() in INTRINSIC_NAMES:
-                    continue
                 if name in h_unit_names:
                     continue
-                ret = _resolve_ret(name, gs[name])
+                if name in sf_call_stmts:
+                    # Called via CALL statement → subroutine → void return.
+                    # A CALL target is never an intrinsic I/O statement.
+                    ret = "void"
+                else:
+                    ret = _resolve_ret(name, gs[name])
                 n_args = call_arg_counts.get(name, 1)
                 sig = emit_abi_fwd_decl(ret, name, n_args)
                 if sig not in seen:

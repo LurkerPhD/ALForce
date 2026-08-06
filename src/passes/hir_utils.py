@@ -113,7 +113,9 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     return names
 
 
-def collect_func_calls(node, result: Set[str]):
+def collect_func_calls(node, result: Set[str],
+                       include_names: Set[str] = None,
+                       call_stmt_result: Set[str] = None):
     """Recursively collect HirFunctionCall and HirCall names from HIR nodes.
 
     Traverses HirAssignment, HirIf, HirDoLoop, and generic
@@ -123,40 +125,51 @@ def collect_func_calls(node, result: Set[str]):
     Args:
         node: A HIR statement or expression node.
         result: Mutable set to accumulate function/subroutine names (lowercased).
+        include_names: Names that must NOT be filtered out by the intrinsic
+            check.  An ``EXTERNAL`` declaration shadows the intrinsic of the
+            same name, so a call to it is a user procedure call that still
+            needs a forward declaration.
+        call_stmt_result: Optional set to accumulate CALL-statement targets
+            only (subroutine calls).  Unlike ``result``, it is NOT filtered
+            by INTRINSIC_NAMES — a CALL target is always a subroutine, never
+            an intrinsic I/O statement.
     """
     from src.hir.nodes import HirFunctionCall, HirCall, HirAssignment, HirIf, HirDoLoop, HirIoStmt
     from src.ast_nodes import INTRINSIC_NAMES
 
     if isinstance(node, HirCall):
-        if node.name.upper() not in INTRINSIC_NAMES:
+        if node.name.upper() not in INTRINSIC_NAMES or (include_names and node.name.lower() in include_names):
             result.add(node.name.lower())
+        if call_stmt_result is not None:
+            call_stmt_result.add(node.name.lower())
     if isinstance(node, HirFunctionCall):
-        if not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES:
+        if (not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES) or (include_names and node.name.lower() in include_names):
             result.add(node.name.lower())
     if isinstance(node, HirAssignment):
-        collect_func_calls(node.target, result)
-        collect_func_calls(node.value, result)
+        collect_func_calls(node.target, result, include_names, call_stmt_result)
+        collect_func_calls(node.value, result, include_names, call_stmt_result)
     if isinstance(node, HirIf):
-        collect_func_calls(node.condition, result)
+        collect_func_calls(node.condition, result, include_names, call_stmt_result)
         for s in node.then_body:
-            collect_func_calls(s, result)
+            collect_func_calls(s, result, include_names, call_stmt_result)
         for s in node.else_body:
-            collect_func_calls(s, result)
+            collect_func_calls(s, result, include_names, call_stmt_result)
     if isinstance(node, HirDoLoop):
-        collect_func_calls(node.start, result)
-        collect_func_calls(node.end, result)
+        collect_func_calls(node.start, result, include_names, call_stmt_result)
+        collect_func_calls(node.end, result, include_names, call_stmt_result)
         for s in node.body:
-            collect_func_calls(s, result)
+            collect_func_calls(s, result, include_names, call_stmt_result)
     if isinstance(node, HirIoStmt):
         for item in getattr(node, 'io_list', []):
-            collect_func_calls(item, result)
+            collect_func_calls(item, result, include_names, call_stmt_result)
     if hasattr(node, 'body') and isinstance(node.body, list):
         for s in node.body:
-            collect_func_calls(s, result)
+            collect_func_calls(s, result, include_names, call_stmt_result)
     if hasattr(node, 'target'):
-        collect_func_calls(node.target, result)
+        collect_func_calls(node.target, result, include_names, call_stmt_result)
     if hasattr(node, 'value'):
-        collect_func_calls(node.value, result)
+        collect_func_calls(node.value, result, include_names, call_stmt_result)
     if hasattr(node, 'args'):
         for a in node.args:
-            collect_func_calls(a.expr if hasattr(a, 'expr') else a, result)
+            collect_func_calls(a.expr if hasattr(a, 'expr') else a,
+                               result, include_names, call_stmt_result)

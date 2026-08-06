@@ -99,6 +99,10 @@ def flow_desc(flow: list) -> str:
             parts.append(f"loop[{item.name}:{len(item.body)}]")
         elif isinstance(item, Branch):
             parts.append(f"branch[{item.name}]")
+        elif isinstance(item, dict) and 'loop' in item:
+            parts.append(f"loop[{item['loop']}:{len(item['body'])}]")
+        elif isinstance(item, dict) and 'branch' in item:
+            parts.append(f"branch[{item['branch']}]")
         else:
             parts.append(item)
     return ' → '.join(parts)

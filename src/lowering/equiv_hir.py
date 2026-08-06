@@ -1076,7 +1076,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                             _m0 = _try_int(_expr_val(_curr_mi_tmp[0])) if _curr_mi_tmp else 1
                             _p0 = _try_int(_expr_val(_pmi_tmp[0])) if _pmi_tmp else 1
                             if _bp0 is None or _bm0 is None or _m0 is None or _p0 is None:
-                                _byte_off = 0
+                                # Non-constant subscript: emit a runtime
+                                # index expression instead of silently
+                                # zeroing the offset (audit finding 14) —
+                                # a 0 offset would alias the wrong element.
+                                _bpv = _expr_val(_bpi_tmp[0]) if _bpi_tmp else "1"
+                                _bmv = _expr_val(_bmi_tmp[0]) if _bmi_tmp else "1"
+                                _mv = _expr_val(_curr_mi_tmp[0]) if _curr_mi_tmp else "1"
+                                _pv = _expr_val(_pmi_tmp[0]) if _pmi_tmp else "1"
+                                _byte_off = f"({_bpv} - {_bmv} + {_mv} - {_pv})"
                             else:
                                 _byte_off = (_bp0 - _bm0 + _m0 - _p0)
                         _ptype = declared.get(primary_low)

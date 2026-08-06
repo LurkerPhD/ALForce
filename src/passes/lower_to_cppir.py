@@ -39,11 +39,24 @@ from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
 from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
-from src.lowering.io_hir import lower_io as _lower_io
 from src.passes.hir_utils import collect_hir_var_names
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
+
+
+def _is_cpp_side_impl(unit_name: str) -> bool:
+    """EDD conversion contract: a stem already converted to C++ keeps its
+    Fortran source as a ``cpp_``-prefixed stub, and that stub must not bind
+    BLOCK DATA-initialized COMMON members (the C++ side owns that storage).
+
+    This is the deepf2c incremental-conversion naming convention (see
+    edd_loop / cpp_candidates), not an arbitrary Fortran rule — kept as a
+    single named predicate so the convention is documented in one place
+    (audit finding 8).  In single-file conversion the prefix is the only
+    signal available that the unit has a C++-side twin.
+    """
+    return unit_name.startswith('cpp_')
 
 
 def _try_int(s) -> Optional[int]:
@@ -1178,14 +1191,14 @@ class LowerToCppIRPass(Pass):
             if _s is not None and _s.is_common and _s.common_name:
                 ref_block_names.add(_s.common_name.lower())
         # In multi-file BLOCK DATA scenarios, "C++ side" subroutines
-        # (convention: name prefix "cpp_") should not bind the last
-        # BLOCK DATA-initialized COMMON member as a common_ref.
-        # This matches the old generator behavior where such variables
+        # (EDD convention, see _is_cpp_side_impl) should not bind the last
+        # BLOCK DATA-initialized COMMON member as a common_ref.  This
+        # matches the old generator behavior where such variables
         # remained as local (zero-initialized) instead of reading from
         # the BLOCK DATA-initialized COMMON storage.
         _exclude_vars: Set[str] = set()
         _bd_inits = ctx.blockdata_inits or []
-        if _bd_inits and name.startswith('cpp_') and not is_prog and not is_mod:
+        if _bd_inits and _is_cpp_side_impl(name) and not is_prog and not is_mod:
             for _bd in _bd_inits:
                 _cn = _bd.get("common_name", "")
                 if _cn.lower() in ref_block_names:
@@ -1383,7 +1396,8 @@ class LowerToCppIRPass(Pass):
             saved_ret_type = ret_type
             for child_hu in hu.contains:
                 c_name = child_hu.name.lower()
-                is_child_func = child_hu.kind.name == 'FUNCTION'
+                from src.hir.nodes import HirUnitKind as _HirUnitKind
+                is_child_func = child_hu.kind == _HirUnitKind.FUNCTION
                 child_ret = child_hu.return_type if is_child_func else None
 
                 # Set naming context to child for return variable mapping
@@ -1603,11 +1617,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_decl as _impl
         return _impl(stmt, self._build_lower_ctx(), declared)
 
-    def _lower_hir_slice_assign(self, stmt, ctx):
-        """Lower array slice assignment — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_slice_assign as _impl
-        return _impl(stmt, self._build_lower_ctx())
-
     def _lower_hir_assign(self, stmt, ctx):
         """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""
         from src.hir.nodes import HirVariable
@@ -1623,12 +1632,6 @@ class LowerToCppIRPass(Pass):
         from src.lowering.stmt_hir import _lower_hir_assign as _impl
         return _impl(stmt, self._build_lower_ctx())
 
-
-    @staticmethod
-    def _is_simple_var(expr) -> bool:
-        """Check if a HIR expression is a simple variable reference."""
-        from src.hir.nodes import HirVariable
-        return isinstance(expr, HirVariable)
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str,
                              mixed: bool = False):
@@ -1679,34 +1682,6 @@ class LowerToCppIRPass(Pass):
                                       default_int_width=default_int_width,
                                       unit_common_order=unit_common_order)
 
-    def _lower_hir_if(self, stmt, hu, ctx, declared):
-        """Lower HirIf — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_if as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
-    def _lower_hir_do(self, stmt, hu, ctx, declared):
-        """Lower HirDoLoop — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_do as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
-    def _lower_hir_io(self, stmt, ctx):
-        """Lower HirIoStmt — delegates to io_hir."""
-        lower_ctx = self._build_lower_ctx()
-        return _lower_io(stmt, lower_ctx,
-                        format_labels=lower_ctx.format_labels,
-                        hir_units=ctx.hir_units)
-
-    def _lower_hir_select_case(self, stmt, hu, ctx, declared):
-        """Lower HirSelectCase — delegates to stmt_hir."""
-        from src.lowering.stmt_hir import _lower_hir_select_case as _impl
-        flow_info = getattr(self, '_do_flow_by_key', {}) or {}
-        return _impl(stmt, hu, self._build_lower_ctx(), declared,
-                    call_lowerer=_lower_call, flow_info=flow_info)
-
     # ── Utility ──────────────────────────────────────────────────────
 
     @staticmethod
@@ -1733,8 +1708,3 @@ class LowerToCppIRPass(Pass):
                     type=CppFundamentalType("void", 0),
                     is_void_ptr=True))
         return params
-
-    @staticmethod
-    def _call_args_exprs(args):
-        """Extract HirExpr list from HirCallArg list."""
-        return [(a.expr if hasattr(a, 'expr') else a) for a in args]

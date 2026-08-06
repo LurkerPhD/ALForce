@@ -247,6 +247,16 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.EOF:
                 break
 
+            # Per-unit state reset (audit finding 5 — cross-unit pollution):
+            # PARAMETER values, NAMELIST group names and any residual COMMON
+            # declarations are unit-scoped in Fortran.  Reset at every
+            # top-level unit boundary so unit A's PARAMETER (N=5) cannot
+            # leak into unit B's CHARACTER*(N).
+            self._param_values = {}
+            self._namelist_groups = set()
+            if hasattr(self, '_pending_decls'):
+                self._pending_decls = []
+
             # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             stmt_label = 0
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
@@ -496,6 +506,14 @@ class FortranParser(_ExprMixin):
                     # After END, skip any stray identifier/whitespace at unit boundary
                     while self.peek().kind == TokenKind.IDENTIFIER:
                         self.advance()
+                    # Drain any COMMON declarations that were stored as pending
+                    # (e.g. the second block of a multi-block COMMON statement
+                    # that was the unit's last statement).  Without this the
+                    # pending list leaks into the next unit's body (audit
+                    # finding 5 — cross-unit state pollution).
+                    if hasattr(self, '_pending_decls') and self._pending_decls:
+                        body.extend(self._pending_decls)
+                        self._pending_decls = []
                     break
 
             # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
@@ -1752,6 +1770,29 @@ class FortranParser(_ExprMixin):
                                line=first.line, col=first.col,
                                source_file=first.source_file)
         del toks[self.pos + 1:end]
+
+    def _consume_stmt_label(self) -> int:
+        """Pre-consume a statement label (LABEL token or free-form
+        INTEGER_LIT at statement start), mirroring ``_parse_do_body`` and the
+        top-level loop.  Block bodies (IF/ELSE/SELECT/WHERE/FORALL) must use
+        this so labeled statements keep their GOTO target instead of the label
+        being consumed and discarded (or looping forever on INTEGER_LIT)."""
+        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            return int(self.advance().value)
+        return 0
+
+    @staticmethod
+    def _attach_label(stmt, label: int) -> None:
+        """Attach a pre-consumed statement label to ``stmt`` (or to each
+        element when ``stmt`` is a list, e.g. a multi-block COMMON)."""
+        if not label or stmt is None:
+            return
+        if isinstance(stmt, (list, tuple)):
+            for s in stmt:
+                if s is not None:
+                    s.label = label
+        else:
+            stmt.label = label
 
     def parse_statement(self) -> Optional[ASTNode]:
         """Parse a single statement (stamping source position onto the node).
@@ -3923,8 +3964,11 @@ class FortranParser(_ExprMixin):
                                     break  # Allow ELSE (nested ELSE) - unusual but valid
                                 _consume_end_if(elbl, if_block)
                                 break
+                            _bl = self._consume_stmt_label()
                             stmt = self.parse_statement()
-                            if stmt: if_block.else_body.append(stmt)
+                            if stmt:
+                                self._attach_label(stmt, _bl)
+                                if_block.else_body.append(stmt)
                         break
                     if kw == "ELSEIF":
                         # Consume ELSEIF keyword (possibly with label prefix, possibly "ELSE IF")
@@ -3951,16 +3995,22 @@ class FortranParser(_ExprMixin):
                             ekw2, _ = _peek_if_end()
                             if ekw2 in ("ELSE", "ELSEIF", "ENDIF"):
                                 break
+                            _bl = self._consume_stmt_label()
                             stmt = self.parse_statement()
-                            if stmt: eblock.then_body.append(stmt)
+                            if stmt:
+                                self._attach_label(stmt, _bl)
+                                eblock.then_body.append(stmt)
                         # Don't break here — continue to ELSE/ELSEIF/ENDIF
                     elif kw == "ENDIF":
                         _consume_end_if(lbl, if_block)
                         self.skip_to_eol()
                         break
                     else:
+                        _bl = self._consume_stmt_label()
                         stmt = self.parse_statement()
-                        if stmt: if_block.then_body.append(stmt)
+                        if stmt:
+                            self._attach_label(stmt, _bl)
+                            if_block.then_body.append(stmt)
 
                 return if_block
             else:
@@ -4140,8 +4190,10 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 break
             else:
+                _bl = self._consume_stmt_label()
                 stmt = self.parse_statement()
                 if stmt:
+                    self._attach_label(stmt, _bl)
                     current_body.append(stmt)
 
         return select_node
@@ -4202,8 +4254,10 @@ class FortranParser(_ExprMixin):
                         self.pos = saved  # not END WHERE, restore
 
             # Parse a regular statement
+            _bl = self._consume_stmt_label()
             stmt = self.parse_statement()
             if stmt:
+                self._attach_label(stmt, _bl)
                 if in_elsewhere and node.elsewhere_body:
                     node.elsewhere_body[-1][1].append(stmt)
                 else:
@@ -4294,8 +4348,10 @@ class FortranParser(_ExprMixin):
                         self.pos = saved  # not END FORALL, restore
 
             # Parse a regular statement
+            _bl = self._consume_stmt_label()
             stmt = self.parse_statement()
             if stmt:
+                self._attach_label(stmt, _bl)
                 node.body.append(stmt)
 
         return node

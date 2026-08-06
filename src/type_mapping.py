@@ -15,6 +15,7 @@ from typing import Dict, Optional
 import re
 
 from src.ast_nodes import FortranType, ScalarType, ArrayType, CharacterType, DerivedType
+from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
     CppType,
     CppFundamentalType,
@@ -52,6 +53,7 @@ _BASE_MAP: Dict[str, str] = {
     "REAL*8":           "f2c_r8",
     "REAL*16":          "f2c_r16",
     "DOUBLE PRECISION": "f2c_double",
+    "DOUBLEPRECISION":  "f2c_double",
     "DOUBLE":           "f2c_double",
     "COMPLEX":          "f2c_complex",     # depends on -r8
     "COMPLEX*8":        "f2c_complex",
@@ -78,6 +80,9 @@ _SIZE_MAP: Dict[str, int] = {
     "REAL*8":           8,
     "REAL*16":          16,
     "DOUBLE PRECISION": 8,
+    "DOUBLEPRECISION":  8,
+    "DOUBLE":           8,
+    "DOUBLE COMPLEX":   16,
     "COMPLEX":          8,       # 8 or 16 depending on -r8
     "COMPLEX*8":        8,
     "COMPLEX*16":       16,
@@ -103,7 +108,9 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     """Return the C++ type name for a given Fortran base type + width."""
     name = _BASE_MAP.get(base, "")
     if not name:
-        return "f2c_integer"  # fallback
+        raise PipelineError(
+            f"type_mapping: no C++ type for Fortran base '{base}' — "
+            "refusing to silently fall back to f2c_integer")
     # For bare types (no explicit kind), width-dependent:
     if base == "INTEGER":
         return "f2c_integer"  # same name, just different size
@@ -137,7 +144,12 @@ def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags =
         return effective_width * 2
     if base == "LOGICAL":
         return effective_width
-    return _SIZE_MAP.get(base, 4)
+    size = _SIZE_MAP.get(base)
+    if size is None:
+        raise PipelineError(
+            f"type_mapping: no byte size for Fortran base '{base}' — "
+            "refusing to silently fall back to 4 bytes")
+    return size
 
 
 def double_precision_size(flags: TypeMappingFlags = None) -> int:
@@ -169,6 +181,21 @@ ARR_VIEW_TEMPLATE = "f2c::arr_view"
 def fstring_type_name(length: int) -> str:
     """C++ runtime type name for a fixed-length Fortran string."""
     return f"f2c::fstring<{length}>"
+
+
+def fstring_view_type_name() -> str:
+    """C++ runtime type name for an assumed-length string view."""
+    return "f2c::fstring_view"
+
+
+def f2c_len_type_name() -> str:
+    """C++ runtime type name for a Fortran CHARACTER length slot."""
+    return "f2c_len"
+
+
+def resolve_len_name() -> str:
+    """C++ runtime helper that resolves a hidden CHARACTER length."""
+    return "::f2c::resolve_len"
 
 
 def arr_type_name(elem_name: str, ndim: int, is_view: bool = False,
@@ -329,6 +356,9 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
         cpp_size = _SIZE_MAP.get(kind_key)
         if cpp_name and cpp_size:
             return CppFundamentalType(name=cpp_name, size=cpp_size)
+        raise PipelineError(
+            f"type_mapping: no C++ type for '{kind_key}' (base={clean_base}, "
+            f"kind={ft.kind}) — refusing to silently drop the kind")
     eff_w = _resolve_width(clean_base, flags)
     cpp_name = _fundamental_name(clean_base, eff_w)
     cpp_size = _fundamental_size(clean_base, eff_w, flags)
@@ -352,4 +382,6 @@ def _cpp_type_to_name(t: CppType) -> str:
         return f"{_cpp_type_to_name(t.pointee_type)}*"
     if isinstance(t, CppNamedType):
         return t.name
-    return "f2c_integer"
+    raise PipelineError(
+        f"type_mapping: cannot render unknown CppType {type(t).__name__} "
+        "to a C++ type name — refusing to emit f2c_integer")

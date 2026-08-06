@@ -28,6 +28,7 @@ from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_a
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
+from src.pipeline_utils import PipelineError
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -231,19 +232,11 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
         elif ctx.result_name and raw_name == ctx.result_name:
             tgt = CppVariableRef(name=f"_ret_{ctx.unit_name}_")
 
-    # Complex → real part extraction: if target is REAL but value is COMPLEX, extract .r
-    if isinstance(stmt.target, HirVariable):
-        raw_name = stmt.target.name.lower()
-        gs = ctx.global_symbols
-        sym = gs.get(raw_name)
-        if sym and sym.cpp_type:
-            target_type_str = str(sym.cpp_type)
-            if target_type_str in ("f2c_real", "f2c_double") and not sym.is_array:
-                # Check if value could be complex (complex literal, complex variable, complex function)
-                # Simplistic: wrap in .r via CppDataRef
-                val_render = val.render()
-                if 'f2c_complex' in val_render or 'f2c_dcomplex' in val_render or 'cmplx' in val_render:
-                    val = CppDataRef(inner=val)
+    # NOTE: complex→real assignment (REAL target = COMPLEX value) needs no
+    # explicit .r extraction — the runtime types carry implicit conversions
+    # (f2c_complex::operator f2c_r4, f2c_dcomplex::operator f2c_r8) that
+    # yield the real part.  An earlier branch tried str(CppType) ∈ {...},
+    # which never matched (CppType has no __str__) and was dead code.
 
     # char ← string-literal conversion: if target is `char` and value is
     # a single-character string literal, emit `'c'` instead of `"c"`.
@@ -920,11 +913,14 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # ── Computed GOTO: GOTO (L1, L2, ..., Ln), expr ──
     if stmt.is_computed and stmt.computed_labels:
         computed_expr = stmt.computed_expr
-        # Fallback: use target_label as integer expression
-        if computed_expr is not None:
-            expr_obj = lower_expr(computed_expr, ctx)
-        else:
-            expr_obj = CppVariableRef(name="1")
+        if computed_expr is None:
+            # The parser only builds a computed GOTO when an index expression
+            # follows the label list; reaching here is a lowering invariant
+            # violation.  Fail loudly rather than emit an invalid '1'
+            # identifier (audit finding 11).
+            raise PipelineError(
+                f"computed GOTO in {ctx.unit_name} has no index expression")
+        expr_obj = lower_expr(computed_expr, ctx)
 
         cases = []
         for i, lbl in enumerate(stmt.computed_labels, start=1):
@@ -937,7 +933,12 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Assigned GOTO with label list: GOTO var, (L1, L2, ..., Ln) ──
     if stmt.is_assigned and stmt.computed_labels:
-        label_var = (stmt.label_variable or "unknown").lower()
+        label_var = stmt.label_variable.lower()
+        if not label_var:
+            # Parser always sets label_variable for assigned GOTO; reaching
+            # here is a lowering invariant violation (audit finding 11).
+            raise PipelineError(
+                f"assigned GOTO in {ctx.unit_name} has no label variable")
         if ctx.use_label_codes:
             # ifort -i8: variable holds a label code → switch on the variable,
             # one case per label that was ever ASSIGNed (others are unreachable).
@@ -968,7 +969,10 @@ def _lower_hir_goto(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Assigned GOTO without label list: GOTO var ──
     if stmt.is_assigned:
-        label_var = (stmt.label_variable or "unknown").lower()
+        label_var = stmt.label_variable.lower()
+        if not label_var:
+            raise PipelineError(
+                f"assigned GOTO in {ctx.unit_name} has no label variable")
         if ctx.use_label_codes:
             expr_obj = CppVariableRef(name=label_var)
             targets = ctx.assigned_targets.get(label_var, set())

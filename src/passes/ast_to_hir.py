@@ -1230,7 +1230,8 @@ class FortranASTToHIRPass(Pass):
                 if cl > 0:
                     cpp_type = CppStringType(length=cl)
             elif vt_upper and vt_upper not in (
-                "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER", "",
+                "DIMENSION", "SAVE", "EXTERNAL", "NAMELIST", "PARAMETER",
+                "COMMON", "",
             ):
                 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
                 from src.ast_nodes import FortranType

@@ -155,7 +155,7 @@ class ParamTypeResolutionPass(Pass):
                         # always carries its own dimensions — the merged
                         # dims are only missing on type statements, which
                         # take the branch above.)
-                        if sym.fortran_type == 'DIMENSION':
+                        if sym.fortran_type in ('DIMENSION', 'COMMON'):
                             gs_sym = gs.get(vname)
                             if gs_sym and gs_sym.cpp_type and not is_void_cpp_type(gs_sym.cpp_type):
                                 # Get element type from global symbol (may be CppArrayType wrapper)

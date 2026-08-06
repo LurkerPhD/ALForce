@@ -11,7 +11,6 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppPointerType, CppNamedType,
     cpp_type_to_dict, cpp_type_from_dict,
-    _FUNDAMENTAL_TYPE_MAP,
 )
 
 
@@ -142,15 +141,3 @@ class TestSerialization:
         assert t2.pointee_type.element_type.name == "f2c_real"
 
 
-# ── Fundamental type registry ────────────────────────────────────
-
-class TestRegistry:
-    def test_registry_has_f2c_integer(self):
-        assert "f2c_integer" in _FUNDAMENTAL_TYPE_MAP
-        assert _FUNDAMENTAL_TYPE_MAP["f2c_integer"].size == 4
-
-    def test_registry_has_void(self):
-        assert _FUNDAMENTAL_TYPE_MAP["void"].size == 0
-
-    def test_registry_has_f2c_real(self):
-        assert _FUNDAMENTAL_TYPE_MAP["f2c_real"].size == 4

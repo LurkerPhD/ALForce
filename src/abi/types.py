@@ -17,6 +17,7 @@ from src.cpp_ir.cpp_types import (
     CppStringType, CppPointerType, CppReferenceType,
     CppTemplateType, CppNamedType,
 )
+from src.pipeline_utils import PipelineError
 
 
 def type_to_string(t: CppType) -> str:
@@ -48,7 +49,9 @@ def type_to_string(t: CppType) -> str:
         return t.name
     if isinstance(t, CppNamedType):
         return t.name
-    return "f2c_integer"
+    raise PipelineError(
+        f"abi.types: cannot render unknown CppType {type(t).__name__} "
+        "to a C++ type name — refusing to emit f2c_integer")
 
 
 # Backward-compatible alias for old code that imports emit_type

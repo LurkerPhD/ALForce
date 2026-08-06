@@ -16,7 +16,7 @@ from src.cpp_ir.expressions import (
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
     CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef,
-    CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
+    CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref,
 )
@@ -498,7 +498,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
                 _param_is_arr = isinstance(_cpp_t, _CAT)
             if _param_is_arr:
                 return CppFortranArrayRef(name=safe_name, indices=indices)
-            return CppArrayRef(name=f"(&{safe_name})", indices=adj_indices)
+            # Scalar parameter accessed with array subscripts (F77 passes a
+            # scalar where an array is expected): (&name)[idx-lb] as pointer
+            # arithmetic, expressed structurally (audit finding 9 — the C++
+            # '&' syntax must not be baked into a node name).
+            return CppDeref(
+                inner=CppPtrAdd(
+                    base=CppAddrOf(inner=CppVariableRef(name=safe_name)),
+                    offset="(" + ", ".join(a.render() for a in adj_indices) + ")"))
         _ext = getattr(_cpp_t, 'extents', []) if isinstance(_cpp_t, _CAT) else []
         return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
@@ -1145,7 +1152,10 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
     """Convert HirMemberAccess to CppMemberAccess."""
     target = lower_expr(expr.target, ctx)
     if target is None:
-        return CppMemberAccess(target=CppVariableRef(name="/* ? */"), member=expr.member)
+        # Failed target lowering: propagate None (callers fall back to a
+        # neutral literal) instead of emitting an invalid '/* ? */'
+        # identifier (audit finding 10).
+        return None
     # Member access on array slice: o%items(1:3)%value
     # Emit f2c::ido() to iterate the slice and project the member
     if isinstance(target, CppSubstringRef) and target.is_char_array:

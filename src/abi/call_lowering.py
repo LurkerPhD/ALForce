@@ -170,12 +170,32 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
 
 def _is_simple_var(expr) -> bool:
-    """Check if a HIR expression is a simple variable reference."""
-    from src.hir.nodes import HirVariable
-    return isinstance(expr, HirVariable)
+    """True if *expr* is a HIR simple variable reference (addressable lvalue).
+
+    Duck-typed instead of importing HIR classes: the ABI layer must not
+    depend on ``src.hir`` (audit finding 16).  A HIR simple variable
+    carries ``name`` and ``symbol`` (a resolved HirSymbol) and none of
+    ``indices``/``args``/``start`` (array-element, call, and substring
+    refs all have one of those).  ``symbol`` also excludes lowered
+    CppIR nodes (CppVariableRef has no ``symbol``).
+    """
+    return (expr is not None
+            and hasattr(expr, 'name')
+            and hasattr(expr, 'symbol')
+            and not hasattr(expr, 'indices')
+            and not hasattr(expr, 'args')
+            and not hasattr(expr, 'start'))
 
 
 def _is_array_elem_var(expr) -> bool:
-    """Check if a HIR expression is an array element reference (addressable lvalue)."""
-    from src.hir.nodes import HirArrayRef
-    return isinstance(expr, HirArrayRef)
+    """True if *expr* is a HIR array-element reference (addressable lvalue).
+
+    Duck-typed: carries ``name``, ``symbol`` and ``indices`` (HirArrayRef).
+    ``start`` must be absent — HirSubstringRef also carries
+    name/symbol/indices but is a (start:end) substring, not an
+    addressable whole element."""
+    return (expr is not None
+            and hasattr(expr, 'name')
+            and hasattr(expr, 'symbol')
+            and hasattr(expr, 'indices')
+            and not hasattr(expr, 'start'))

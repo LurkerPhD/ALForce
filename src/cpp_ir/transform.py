@@ -101,12 +101,16 @@ def find_var_decl_insert_pos(body: List[CppStatement]) -> int:
 def dedup_stmt_by_text(
     stmts: List[CppStatement], match_text: str
 ) -> bool:
-    """Check if any statement's rendered text contains ``match_text``.
+    """True if any statement declares a variable named ``match_text``.
 
-    Used to prevent duplicate alias declarations when the same
-    buffer name would be emitted multiple times.
+    Structured replacement for the old repr-substring check (audit
+    finding 21): ``str(s)`` is a dataclass repr, and a substring match
+    could misfire (the name appearing inside some other field's value).
+    All callers pass a buffer/variable name and mean 'a declaration with
+    this exact name already exists'.
     """
-    return any(match_text in str(s) for s in stmts)
+    return any(isinstance(s, CppVarDecl) and s.name == match_text
+               for s in stmts)
 
 
 # ── Cray pointer structured pattern matchers ──────────────────────

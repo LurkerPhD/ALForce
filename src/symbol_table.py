@@ -161,20 +161,15 @@ class ScopedSymbolTable:
         """Dict-protocol get — per-unit resolution.
 
         Same semantics as ``lookup()`` (unit scope, then non-COMMON global).
-        The flat merged fallback SKIPS COMMON members: a unit-local name must
-        never resolve to a COMMON member the unit never declared (the
-        scope-pollution vector).  Cross-unit structural reads wanting COMMON
-        members call ``lookup_flat()`` / ``lookup_global()`` explicitly.
+        No flat cross-unit fallback: a unit-local name must never resolve to
+        another unit's local variable (the scope-pollution vector; AGENTS.md
+        §5 — the unit's own declarations are the semantic authority).
+        Cross-unit structural reads wanting COMMON members call
+        ``lookup_flat()`` / ``lookup_global()`` explicitly.
         """
         sym = self.lookup(name)
         if sym is not None:
             return sym
-        low = name.lower()
-        for sc in reversed(self._scopes):
-            if low in sc:
-                sym = sc[low]
-                if not sym.is_common:
-                    return sym
         return default
 
     def __getitem__(self, name):

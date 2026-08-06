@@ -46,7 +46,9 @@ def expand_void_params(params) -> tuple:
     """
     # Lazy import to avoid circular dependency: caller loads cpp_ir → emitter → calling
     from src.type_mapping import arr_type_name
-    from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppStringType
+    from src.cpp_ir.cpp_types import (
+        CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
+    )
     from src.abi.types import type_to_string as _emit_type_str
 
     void_params = [p for p in params if p.is_void_ptr and not p.is_assumed_char]
@@ -69,13 +71,13 @@ def expand_void_params(params) -> tuple:
 
     # Phase 1: scalar derefs first (other params may depend on them)
     for p in void_params:
-        cpp_type_name = _emit_type_str(p.type)
-        if cpp_type_name == "void":
+        if is_void_cpp_type(p.type):
             continue
         if not p.name:
             continue  # unnamed param (alternate return) — no deref
         if isinstance(p.type, CppArrayType):
             continue  # ALL arrays deferred to phase 2 (fixed, assumed-size, assumed-shape)
+        cpp_type_name = _emit_type_str(p.type)
         # Skip unconditional deref for OPTIONAL scalar params — they may be
         # nullptr. The deref happens inline where needed (via CppPtrDeref or
         # inside present_ checks).
@@ -100,13 +102,13 @@ def expand_void_params(params) -> tuple:
 
     # Phase 2: array derefs (scalar deps already available)
     for p in void_params:
-        cpp_type_name = _emit_type_str(p.type)
-        if cpp_type_name == "void":
+        if is_void_cpp_type(p.type):
             continue
         if not p.name:
             continue
         if not isinstance(p.type, CppArrayType):
             continue  # already handled in phase 1
+        cpp_type_name = _emit_type_str(p.type)
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
@@ -162,10 +164,17 @@ def expand_void_params(params) -> tuple:
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
         len_var = f"_f2c_len_{safe_pname}"
-        # If hidden length is -1 (unspecified), compute from strlen
+        # Hidden length -1 (unspecified) → compute from strlen.  Runtime
+        # names come from type_mapping helpers (audit finding 17 — no
+        # hardcoded f2c:: strings in the ABI layer).
+        from src.type_mapping import (
+            fstring_view_type_name, f2c_len_type_name, resolve_len_name,
+        )
         deref_lines.append(
-            f"f2c_len {len_var}_safe = ::f2c::resolve_len(static_cast<const char*>({vname}), {len_var});")
+            f"{f2c_len_type_name()} {len_var}_safe = {resolve_len_name()}"
+            f"(static_cast<const char*>({vname}), {len_var});")
         deref_lines.append(
-            f"::f2c::fstring_view {safe_pname}(static_cast<char*>({vname}), {len_var}_safe);")
+            f"{fstring_view_type_name()} {safe_pname}"
+            f"(static_cast<char*>({vname}), {len_var}_safe);")
 
     return deref_lines, decl_lines

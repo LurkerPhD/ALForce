@@ -23,6 +23,7 @@ from src.type_mapping import (
     _SIZE_MAP,
 )
 from src.ast_nodes import FortranType, ArrayType
+from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppStringType,
@@ -279,10 +280,34 @@ class TestTableConsistency:
         assert _SIZE_MAP["COMPLEX*16"] == 16
 
 
-# ── Unknown types fall back safely ───────────────────────────────
+# ── No silent type fallbacks (AUDIT 发现 1/2/15) ────────────────
 
-class TestFallback:
-    def test_unknown_base_falls_back(self):
-        # Unknown base → _fundamental_name returns f2c_integer (fallback)
-        cpp = fortran_to_cpp_type(FortranType(base="WEIRD"))
-        assert cpp.name == "f2c_integer"
+class TestNoSilentFallback:
+    def test_doubleprecision_single_token(self):
+        # F77 legal single-token spelling must map to f2c_double/8,
+        # not silently degrade to f2c_integer/4.
+        cpp = fortran_to_cpp_type(FortranType(base="DOUBLEPRECISION"))
+        assert cpp.name == "f2c_double"
+        assert cpp.size == 8
+
+    def test_double_size_entry(self):
+        assert _SIZE_MAP["DOUBLE"] == 8
+
+    def test_double_complex_size(self):
+        # _SIZE_MAP must carry DOUBLE COMPLEX so EQUIVALENCE/COMMON byte
+        # offsets are computed with the real 16-byte width.
+        cpp = fortran_to_cpp_type(FortranType(base="DOUBLE COMPLEX"))
+        assert cpp.name == "f2c_dcomplex"
+        assert cpp.size == 16
+        assert _SIZE_MAP["DOUBLE COMPLEX"] == 16
+
+    def test_unknown_base_raises(self):
+        # Unmatched base must be a fatal diagnostic, never f2c_integer.
+        with pytest.raises(PipelineError):
+            fortran_to_cpp_type(FortranType(base="WEIRD"))
+
+    def test_unsupported_kind_raises(self):
+        # INTEGER*16 (kind=16) has no runtime type; must not silently
+        # degrade to f2c_integer via the width-default path.
+        with pytest.raises(PipelineError):
+            fortran_to_cpp_type(FortranType(base="INTEGER", kind=16))

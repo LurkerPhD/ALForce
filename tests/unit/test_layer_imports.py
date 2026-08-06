@@ -262,3 +262,24 @@ def test_abi_no_fortran_names_in_node_fields():
                     f"Use a C++-generic name instead (legacy fields in "
                     f"LEGACY_IO_FIELDS are exempted)."
                 )
+
+
+def test_abi_never_imports_hir():
+    """abi/ must not import from hir/ — the ABI layer wraps lowered CppIR.
+
+    audit finding 16: src/abi/call_lowering.py imported HirVariable/
+    HirArrayRef to classify actuals.  The ABI layer must stay above the
+    Fortran layer; lowering classifies and passes flags, or the ABI
+    layer uses duck-typed structural checks.
+    """
+    abi_dir = SRC / "abi"
+    violations = []
+    for fpath in sorted(abi_dir.glob("*.py")):
+        for imp in _get_imports(fpath):
+            if imp.startswith("src.hir") or imp == "hir":
+                violations.append(f"{fpath.name} -> {imp}")
+    assert not violations, (
+        f"abi/ must not import from hir/.  "
+        f"Lowering must classify HIR before calling ABI wrapping.  "
+        f"Violations: {violations}"
+    )

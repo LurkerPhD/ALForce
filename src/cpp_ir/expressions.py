@@ -9,6 +9,15 @@ the C++ source text, given a type-to-string emitter function.
 from dataclasses import dataclass, field
 from typing import Optional, Callable, List, Union, TYPE_CHECKING
 
+# ABI argument wrapper (audit finding 18): the f2c_arg / f2c_integer /
+# f2c_real names come from the runtime ABI contract.  They cannot live in
+# type_mapping here — type_mapping imports cpp_ir.cpp_types, so importing
+# it from cpp_ir would cycle.  Kept as named module constants (single
+# source within cpp_ir) instead of inline string literals.
+F2C_ARG_WRAPPER = "f2c_arg"
+F2C_INTEGER_CTOR = "f2c_integer"
+F2C_REAL_CTOR = "f2c_real"
+
 
 if TYPE_CHECKING:
     from src.cpp_ir.cpp_types import CppType
@@ -96,10 +105,10 @@ class CppF2CArg(CppExpression):
         # C++ built-in-int operands in generated code — any variable or
         # function operand is already f2c_*-typed and propagates the width.
         if self._is_integer_literal_expr(self.inner):
-            return f"f2c_arg(f2c_integer({inner_str}))"
+            return f"{F2C_ARG_WRAPPER}({F2C_INTEGER_CTOR}({inner_str}))"
         if self._is_float_literal(inner_str):
-            return f"f2c_arg(f2c_real({inner_str}))"
-        return f"f2c_arg({inner_str})"
+            return f"{F2C_ARG_WRAPPER}({F2C_REAL_CTOR}({inner_str}))"
+        return f"{F2C_ARG_WRAPPER}({inner_str})"
 
     @classmethod
     def _is_integer_literal_expr(cls, e) -> bool:

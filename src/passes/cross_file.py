@@ -13,7 +13,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (HirUnitKind, HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf, HirCase,
-                            HirIoStmt)
+                            HirIoStmt, HirVariable)
 
 
 class CrossFileIncludePass(Pass):
@@ -148,7 +148,7 @@ class CrossFileIncludePass(Pass):
                     # CALL INVP3(NORM11, SUB1)) — the argument is a function
                     # reference, so its defining header must be included
                     # (mirrors forward_decls' arg-target collection).
-                    if type(_ae).__name__ == 'HirVariable' \
+                    if isinstance(_ae, HirVariable) \
                             and getattr(_ae, 'name', ''):
                         _an = _ae.name.lower()
                         _asym = self._gs.lookup(_an) if self._gs else None

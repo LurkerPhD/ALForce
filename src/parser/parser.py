@@ -278,7 +278,7 @@ class FortranParser(_ExprMixin):
                     continue
                 keyword = self.peek().value.upper()
                 # Handle the function/subroutine after the prefix
-                if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+                if keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
                     save_pos = self.pos
                     self.advance()
                     if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
@@ -321,7 +321,7 @@ class FortranParser(_ExprMixin):
                     continue
 
             # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
-            if keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+            if keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
                 # Look ahead: scan forward to find FUNCTION keyword, skipping
                 # type suffix like *N, *(N), *(*), (LEN=N), etc.
                 save_pos = self.pos
@@ -349,7 +349,7 @@ class FortranParser(_ExprMixin):
                 unit = self._try_parse_unit(self.parse_subroutine)
                 if unit:
                     units.append(unit)
-            elif keyword in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL",
+            elif keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
                            "CHARACTER", "BYTE",
                            "DIMENSION", "COMMON", "PARAMETER",
                            "IMPLICIT", "SAVE", "EXTERNAL", "INTRINSIC", "DATA",
@@ -724,7 +724,7 @@ class FortranParser(_ExprMixin):
                     child.is_pure = child.is_pure or is_pure
                     prog.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     save = self.pos
                     self.advance()
                     is_func = False
@@ -843,7 +843,7 @@ class FortranParser(_ExprMixin):
                     child.is_pure = child.is_pure or is_pure
                     sub.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     # Type-prefixed function: INTEGER FUNCTION foo(...)
                     # Peek past the type to check for FUNCTION
                     save = self.pos
@@ -942,12 +942,9 @@ class FortranParser(_ExprMixin):
 
         # Handle type prefix: INTEGER FUNCTION, REAL FUNCTION, etc.
         return_type = ""
-        if self.peek().value.upper() in ("INTEGER", "REAL", "DOUBLE", "COMPLEX",
-                                          "LOGICAL", "CHARACTER", "BYTE"):
-            return_type = self.advance().value.upper()
-            if return_type == "DOUBLE" and self.match(TokenKind.KEYWORD, "PRECISION"):
-                self.advance()
-                return_type = "DOUBLE PRECISION"
+        if self.peek().value.upper() in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
+                                          "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+            return_type = self._normalize_double_type(self.advance().value.upper())
 
         name = ""
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -1021,7 +1018,7 @@ class FortranParser(_ExprMixin):
                     child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     save = self.pos
                     self.advance()
                     is_func = False
@@ -1061,6 +1058,9 @@ class FortranParser(_ExprMixin):
         """Parse a FUNCTION with a type prefix, e.g., CHARACTER*4 FUNCTION name(args)."""
         # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
         return_type = self.advance().value.upper()  # e.g., "CHARACTER"
+        # Fold whitespace-free DOUBLE spellings (DOUBLEPRECISION) and the
+        # two-token DOUBLE PRECISION / DOUBLE COMPLEX forms into canonical names.
+        return_type = self._normalize_double_type(return_type)
         return_kind = 0
         return_length = 0
 
@@ -1087,9 +1087,6 @@ class FortranParser(_ExprMixin):
                         return_kind = val
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()  # skip )
-        elif self.match(TokenKind.KEYWORD, "PRECISION") and return_type == "DOUBLE":
-            self.advance()
-            return_type = "DOUBLE PRECISION"
 
         # Now expect FUNCTION keyword
         if not (self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION"):
@@ -1168,7 +1165,7 @@ class FortranParser(_ExprMixin):
                     child.is_pure = child.is_pure or is_pure
                     func.contains.append(child)
                     self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                     save = self.pos
                     self.advance()
                     is_func = False
@@ -1284,7 +1281,7 @@ class FortranParser(_ExprMixin):
                         func.is_pure = func.is_pure or is_pure
                         contains.append(func)
                         self.skip_eol()
-                    elif kw in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                    elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                         # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
                         save = self.pos
                         self.advance()
@@ -1424,7 +1421,7 @@ class FortranParser(_ExprMixin):
             # Parse member declaration (INTEGER, REAL, etc.)
             tok = self.peek()
             if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
-                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+                "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
                 "DOUBLECOMPLEX", "TYPE"
             ):
                 mem_decl = self.parse_declaration()
@@ -1501,7 +1498,7 @@ class FortranParser(_ExprMixin):
             # Parse member declaration (INTEGER, REAL, etc.)
             tok = self.peek()
             if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
-                "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+                "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
                 "DOUBLECOMPLEX"
             ):
                 mem_decl = self.parse_declaration()
@@ -1833,7 +1830,7 @@ class FortranParser(_ExprMixin):
             return self.parse_interface()
 
         if tok.kind == TokenKind.KEYWORD and value not in (
-            "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+            "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
             "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT", "SAVE",
             "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
             "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
@@ -1883,7 +1880,7 @@ class FortranParser(_ExprMixin):
             return self.parse_structure_block()
         elif value == "RECORD":
             return self.parse_record_declaration()
-        elif value in ("INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
+        elif value in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
             return self.parse_declaration()
         elif value == "DIMENSION":
             return self.parse_dimension()
@@ -2028,21 +2025,40 @@ class FortranParser(_ExprMixin):
 
     # ── Declarations ───────────────────────────────────────────
 
+    def _normalize_double_type(self, var_type: str) -> str:
+        """Fold DOUBLE-prefixed type spellings into their canonical form.
+
+        Fortran treats whitespace inside a type keyword as insignificant:
+        ``DOUBLE PRECISION`` and ``DOUBLEPRECISION`` are the same type (and
+        likewise the extension ``DOUBLE COMPLEX`` / ``DOUBLECOMPLEX``).  The
+        lexer emits the whitespace-free spellings as single KEYWORD tokens, so
+        every spelling must be folded to the canonical 'DOUBLE PRECISION' /
+        'DOUBLE COMPLEX' used by downstream passes.
+        """
+        if var_type == "DOUBLE":
+            if self.match(TokenKind.KEYWORD, "PRECISION"):
+                self.advance()
+                return "DOUBLE PRECISION"
+            if self.match(TokenKind.KEYWORD, "COMPLEX"):
+                self.advance()
+                return "DOUBLE COMPLEX"
+            return "DOUBLE"
+        if var_type == "DOUBLEPRECISION":
+            return "DOUBLE PRECISION"
+        if var_type == "DOUBLECOMPLEX":
+            return "DOUBLE COMPLEX"
+        return var_type
+
     def parse_declaration(self) -> Declaration:
         """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, TYPE(name), etc."""
         type_token = self.advance()
         var_type = type_token.value.upper()
 
-        # Handle DOUBLE PRECISION / DOUBLE COMPLEX
-        if var_type == "DOUBLE":
-            if self.match(TokenKind.KEYWORD, "PRECISION"):
-                self.advance()
-                var_type = "DOUBLE PRECISION"
-            elif self.match(TokenKind.KEYWORD, "COMPLEX"):
-                self.advance()
-                var_type = "DOUBLE COMPLEX"
-        elif var_type == "DOUBLECOMPLEX":
-            var_type = "DOUBLE COMPLEX"
+        # Handle DOUBLE PRECISION / DOUBLE COMPLEX — both the two-token
+        # spelling and the whitespace-free single-token spelling
+        # (DOUBLEPRECISION / DOUBLECOMPLEX), which Fortran treats as
+        # identical.  Canonicalize to the spaced form used downstream.
+        var_type = self._normalize_double_type(var_type)
 
         # Handle TYPE(name) — parse the type name and reset var_type
         if var_type == "TYPE" and self.match(TokenKind.DELIMITER, "("):
@@ -2790,14 +2806,7 @@ class FortranParser(_ExprMixin):
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             # Parse type: INTEGER, REAL, DOUBLE PRECISION, etc.
             type_tok = self.advance()
-            var_type = type_tok.value.upper()
-            if var_type == "DOUBLE":
-                if self.match(TokenKind.KEYWORD, "PRECISION"):
-                    self.advance()
-                    var_type = "DOUBLE PRECISION"
-                elif self.match(TokenKind.KEYWORD, "COMPLEX"):
-                    self.advance()
-                    var_type = "DOUBLE COMPLEX"
+            var_type = self._normalize_double_type(type_tok.value.upper())
 
             # Parse optional kind: *4, *8
             kind = 0

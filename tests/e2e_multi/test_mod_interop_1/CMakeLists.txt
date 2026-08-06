@@ -76,7 +76,7 @@ if(INT8)
 endif()
 add_test(NAME "test_mod_interop_1"
     COMMAND ${Python3_EXECUTABLE}
-        "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
         --name "test_mod_interop_1" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})

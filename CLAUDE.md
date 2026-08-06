@@ -24,8 +24,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 > **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
 | Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |
-| Build pure Fortran NASTRAN | `./scripts/build_nastran_manual.sh` |
-| EDD loop (incremental replacement) | `pypy3 scripts/edd_loop.py -c <config>.json -a edd --resume` |
+| Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
+| EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py -c <config>.json -a edd --resume` |
 | Benchmark NASTRAN | `python3 benchmark.py -x <nastran_exe>` |
 | Auto-TDD loop | `python3 tdd_loop.py` (agent backend from `config.json["agent"]`) |
 
@@ -113,7 +113,7 @@ tests/                  650+ test cases (.f/.f90 files + multi-file dirs)
 
 - **CMake-based**: `tests/CMakeLists.txt` auto-globs `.f`/`.f90`
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
-- **Diff via CTest**: `scripts/util/f2c_diff.py` compares stdout character-for-character
+- **Diff via CTest**: `scripts_v2/util/f2c_diff.py` compares stdout character-for-character
 - **Fortran output cache**: `tests/<name>_{FC}_{mode}.txt` (git-managed)
 - **Multi-file tests**: subdirectories with own `CMakeLists.txt` + `f2c_convert.txt`
 - **Gap tests**: `gap_*.f` are known-unsupported patterns — do not fix them

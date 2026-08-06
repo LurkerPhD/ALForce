@@ -1,12 +1,12 @@
 # DeepF2C — CLI / API Reference
 
-## 1. Regression Runner: `python3 scripts/run.py`
+## 1. Regression Runner: `python3 scripts_v2/test.py`
 
 Builds Fortran reference binaries + runs deepf2c + builds C++ + compares
 stdout via CTest.
 
 ```
-python3 scripts/run.py [test_names...] [options]
+python3 scripts_v2/test.py [test_names...] [options]
 ```
 
 | Flag | Effect |
@@ -27,7 +27,7 @@ python3 scripts/run.py [test_names...] [options]
 Do NOT pass `-j` for full regression.  `BLACKLIST` / `run_blacklist.json` is
 user-controlled — never touch.
 
-## 2. Transpiler Pipeline: `python3 scripts/run_pipeline.py`
+## 2. Transpiler Pipeline: `python3 scripts_v2/run_pipeline.py`
 
 Single-file / project conversion.  See `src/pipeline.py`.
 
@@ -55,7 +55,7 @@ Single-file / project conversion.  See `src/pipeline.py`.
 Pipeline stages: `discover → survey → preproc → parse → fallback → analyze →
 transform → generate → package`.
 
-## 3. Agent / TDD Loop: `python3 scripts/tdd_loop.py`
+## 3. Agent / TDD Loop: `python3 scripts_v2/tdd_loop.py`
 
 Reads `todo.md`, invokes the configured agent per failing item, runs full
 regression, commits `src/` fixes on PASS.
@@ -64,14 +64,14 @@ regression, commits `src/` fixes on PASS.
 |------|--------|
 | `--agent PROFILE` | Agent profile from `config.json["agent"]` |
 
-## 4. Agent Runner: `python3 scripts/util/agent_runner.py`
+## 4. Agent Runner: `python3 scripts_v2/util/agent_runner.py`
 
 Builds/executes the agent command from `config.json["agent"]` profiles.
 
 - Library API: `from agent_runner import run_agent; run_agent(prompt, agent="opencode2")`
-- CLI: `python3 scripts/util/agent_runner.py "prompt" [--agent opencode1]`
+- CLI: `python3 scripts_v2/util/agent_runner.py "prompt" [--agent opencode1]`
 
-## 5. EDD Loop: `python3 scripts/edd_loop.py`
+## 5. EDD Loop: `python3 scripts_v2/edd_loop.py`
 
 Production-driven incremental Fortran→C++ replacement.
 
@@ -108,5 +108,5 @@ from src.passes.infrastructure import PassContext, PassPipeline
 
 ```
 python3 -m pytest tests/unit          # 672 tests (with coverage)
-python3 scripts/run.py --filter NAME  # targeted e2e regression
+python3 scripts_v2/test.py --filter NAME  # targeted e2e regression
 ```

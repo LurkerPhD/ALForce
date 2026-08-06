@@ -21,7 +21,7 @@ MAIN_C = TEST_DIR / "main.c"
 
 def run_pipeline(output_dir: Path):
     cmd = [
-        sys.executable, "scripts/run_pipeline.py",
+        sys.executable, "scripts_v2/run_pipeline.py",
         "--single", str(F90),
         "--output-dir", str(output_dir),
         "--force",

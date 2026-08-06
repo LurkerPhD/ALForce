@@ -121,7 +121,7 @@ user-invocable: true
   for s in 0 1 2; do PYTHONHASHSEED=$s python3 run_pipeline.py --config <cfg> --force; cp -r <out> /tmp/out.$s; done
   diff -r /tmp/out.0 /tmp/out.1 && diff -r /tmp/out.1 /tmp/out.2
   ```
-- **⚠️ 可自动化性：** 上述命令需手动替换 `<cfg>` 和 `<out>` 占位符，无法直接集成到 CI。审查时若频繁触发此检查，应将检测逻辑封装为 `scripts/util/check_determinism.py`。
+- **⚠️ 可自动化性：** 上述命令需手动替换 `<cfg>` 和 `<out>` 占位符，无法直接集成到 CI。审查时若频繁触发此检查，应将检测逻辑封装为 `scripts_v2/util/check_determinism.py`。
 
 ### 🔴 铁律 11 — 诊断必须能追溯到 Fortran 源位置（外挂映射，不侵入节点）
 
@@ -274,8 +274,8 @@ user-invocable: true
   # 对每个 Pass：解析其 run() 方法中的 ctx.X = 写入，与 produces 声明对比
   # 若 produces 声明了但 run() 未写入 → 虚假声明（虚高 dependent 期望）
   # 若 run() 写入了但 produces 未声明 → 漏声明（可能导致顺序错误）
-  # TODO: 实现为 scripts/util/check_pass_metadata.py 并加入 CI
-  print('manual review required — see scripts/util/check_pass_metadata.py')
+  # TODO: 实现为 scripts_v2/util/check_pass_metadata.py 并加入 CI
+  print('manual review required — see scripts_v2/util/check_pass_metadata.py')
   "
   ```
 

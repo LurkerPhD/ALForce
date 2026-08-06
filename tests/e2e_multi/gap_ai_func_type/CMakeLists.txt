@@ -36,7 +36,7 @@ if(INT8)
 endif()
 add_test(NAME "gap_ai_func_type"
     COMMAND ${Python3_EXECUTABLE}
-        "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
         --name "gap_ai_func_type" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})

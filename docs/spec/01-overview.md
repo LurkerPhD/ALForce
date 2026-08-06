@@ -57,7 +57,7 @@ Layering rules:
 
 ## 5. Verification
 
-- `python3 scripts/run.py` — full regression (build Fortran + C++, compare stdout)
+- `python3 scripts_v2/test.py` — full regression (build Fortran + C++, compare stdout)
 - `python3 -m pytest tests/unit` — unit tests (672) for symbol table, diagnostics,
   CppIR nodes/emitter/validation, ABI, lexer, arch guards
 - `tests/e2e_single` (863 files) and `tests/e2e_multi` (multi-file) — end-to-end

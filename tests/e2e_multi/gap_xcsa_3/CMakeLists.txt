@@ -20,7 +20,7 @@ if(INT8)
   set(_int8_flag "--int8")
 endif()
 add_test(NAME "gap_xcsa_3"
-  COMMAND ${Python3_EXECUTABLE} "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
+  COMMAND ${Python3_EXECUTABLE} "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
   --name "gap_xcsa_3" --fc "${FC_COMPILER}" --build-dir "${CMAKE_BINARY_DIR}" ${_int8_flag})
 set_tests_properties("gap_xcsa_3" PROPERTIES
   ENVIRONMENT "CTEST_NAME=gap_xcsa_3;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}")

@@ -53,7 +53,7 @@ if(INT8)
 endif()
 add_test(NAME "include_common"
     COMMAND ${Python3_EXECUTABLE}
-        "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
         --name "include_common" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})

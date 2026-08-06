@@ -158,24 +158,24 @@ Exit code is 0 if all tests pass, 1 if any test fails.
 ### Diagnosing DIFFs — `find_bad_apples.py`
 
 When the mixed build shows benchmark DIFFs, a PASS-marked stem's `.cpp` may be
-the culprit. `scripts/find_bad_apples.py` BFS-bisects the PASS stems in
+the culprit. `scripts_v2/find_bad_apples.py` BFS-bisects the PASS stems in
 `f2c_state.json` to find exactly which ones produce DIFF when compiled as C++.
 
 ```bash
 # Bisect the current PASS stems
-python3 scripts/find_bad_apples.py
+python3 scripts_v2/find_bad_apples.py
 
 # Start from ALL stems as C++, then bisect on failure
-python3 scripts/find_bad_apples.py --all-cpp
+python3 scripts_v2/find_bad_apples.py --all-cpp
 
 # Finer batch granularity per level
-python3 scripts/find_bad_apples.py --batches 8
+python3 scripts_v2/find_bad_apples.py --batches 8
 
 # Resume an interrupted bisect from its log directory
-python3 scripts/find_bad_apples.py --resume build_nastran/bisect_logs/20260805_131917
+python3 scripts_v2/find_bad_apples.py --resume build_nastran/bisect_logs/20260805_131917
 
 # Custom build dir
-python3 scripts/find_bad_apples.py --build-dir build_nastran
+python3 scripts_v2/find_bad_apples.py --build-dir build_nastran
 ```
 
 How it works:

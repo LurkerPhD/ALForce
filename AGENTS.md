@@ -393,7 +393,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 ## 🛠 Script Reference — DO NOT REIMPLEMENT
 
 **Never write ad-hoc build/run scripts.** Use these existing tools; they handle edge cases, flag combinations, and error recovery correctly.
-**Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts/run.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
+**Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts_v2/test.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
 ### `run.py` — Regression test suite (CMake wrapper)
 
@@ -423,11 +423,11 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 | `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
 **Flow:** Read `todo.md` → call agent to fix → run `python3 run.py` (all 4 configs) → commit src/ on PASS → repeat until empty.
 
-### `scripts/util/agent_runner.py` — Unified agent interface
+### `scripts_v2/util/agent_runner.py` — Unified agent interface
 
 **Purpose:** Build and run the agent command from `config.json["agent"]` profiles. Each profile's `args` is the full command (first element = executable, `{prompt}` = prompt text, `{continue}` = `--continue` when resuming a session). Used internally by `tdd_loop.py`, `edd_loop.py`, and `run.py`.
 **Usage (as library):** `from agent_runner import run_agent; run_agent(prompt)` — profile from `config.json`; `run_agent(prompt, agent="opencode2")` selects a profile.
-**Also callable directly:** `python3 scripts/util/agent_runner.py "prompt" [--agent opencode1]`
+**Also callable directly:** `python3 scripts_v2/util/agent_runner.py "prompt" [--agent opencode1]`
 
 ### `src/pipeline.py` — deepf2c transpiler pipeline
 
@@ -445,10 +445,10 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 **Pipeline stages:** discover → survey → preproc → parse → fallback → analyze → transform → generate → package  
 **Generated C++ goes to:** `.f2c_output/` (or `--output-dir`).
 
-### `scripts/build_nastran_manual.sh` — Pure-Fortran NASTRAN build (bash)
+### `scripts_v2/build_nastran_manual.sh` — Pure-Fortran NASTRAN build (bash)
 
 **Purpose:** Build NASTRAN-95 from pure Fortran sources using explicit gfortran commands.  
-**Usage:** `./scripts/build_nastran_manual.sh [-r] [-c] [-b DIR]`
+**Usage:** `./scripts_v2/build_nastran_manual.sh [-r] [-c] [-b DIR]`
 | Flag | Effect |
 |------|--------|
 | `-r / --release` | `-O2` build |
@@ -492,9 +492,9 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 
 ### `edd_loop.py` — Production-Driven Incremental Replacement Engine
 
-**Path:** `scripts/edd_loop.py`
+**Path:** `scripts_v2/edd_loop.py`
 **Purpose:** A project-level automation tool driven by **real production codebases** (e.g. NASTRAN-95). Calls deepf2c externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `prod` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.
-**Usage:** `python3 scripts/edd_loop.py -c cfg.json [--resume] [--fix] [flags]`
+**Usage:** `python3 scripts_v2/edd_loop.py -c cfg.json [--resume] [--fix] [flags]`
 | Flag | Effect |
 |------|--------|
 | `--config / -c JSON` | Project config (required) |

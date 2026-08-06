@@ -15,7 +15,7 @@ Outputs `bin/nastran` — all Fortran, zero C++ contamination.
 ### Mixed Fortran/C++ (EDD Loop)
 
 ```bash
-pypy3 scripts/edd_loop.py -c f2c_nastran95.json -a edd
+pypy3 scripts_v2/edd_loop.py -c f2c_nastran95.json -a edd
 ```
 
 Incrementally replaces `.f` with `.cpp` files, one at a time.

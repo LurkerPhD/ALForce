@@ -1,7 +1,7 @@
 # Incremental Conversion (EDD Loop) Workflow
 
 > Parent: [`../architecture.md`](../architecture.md)
-> Script: `scripts/edd_loop.py`
+> Script: `scripts_v2/edd_loop.py`
 
 ## Overview
 

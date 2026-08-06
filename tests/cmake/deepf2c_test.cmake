@@ -96,7 +96,7 @@ macro(deepf2c_setup)
 
     # Pipeline Python scripts
     file(GLOB_RECURSE F2C_PIPELINE_DEPS
-        "${F2C_PROJ_ROOT}/scripts/run_pipeline.py"
+        "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py"
         "${F2C_PROJ_ROOT}/src/pipeline*.py"
         "${F2C_PROJ_ROOT}/src/ast_nodes.py"
         "${F2C_PROJ_ROOT}/src/steps/*.py"
@@ -111,7 +111,7 @@ macro(deepf2c_setup)
 endmacro()
 
 function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
-    set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/scripts/run_pipeline.py")
+    set(cmd "${F2C_PYTHON_EXECUTABLE}" "${F2C_PROJ_ROOT}/scripts_v2/run_pipeline.py")
     foreach(f ${source_files})
         list(APPEND cmd "${f}")
     endforeach()
@@ -181,7 +181,7 @@ function(deepf2c_add_single NAME FORT_SRC)
         add_dependencies(all_convert f2c_${NAME}_convert)
         add_test(NAME "${NAME}"
             COMMAND ${Python3_EXECUTABLE}
-                "${F2C_PROJ_ROOT}/scripts/util/f2c_check.py"
+                "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_check.py"
                 --name "${NAME}" --src "${FORT_SRC_ABS}"
                 --build-dir "${CMAKE_BINARY_DIR}")
         set_tests_properties("${NAME}" PROPERTIES
@@ -274,7 +274,7 @@ function(deepf2c_add_single NAME FORT_SRC)
     endif()
     add_test(NAME "${NAME}"
         COMMAND ${Python3_EXECUTABLE}
-            "${F2C_PROJ_ROOT}/scripts/util/f2c_diff.py"
+            "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
             --name "${NAME}" --fc "${FC_COMPILER}"
             --build-dir "${CMAKE_BINARY_DIR}"
             ${_int8_flag})

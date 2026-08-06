@@ -1,0 +1,6 @@
+# 三个文件一起批量转换(共享符号表), 复现生产 baseline 中
+# case.f + ifp1g.f 的跨文件符号冲突 (BUILD_FAIL)。
+# 若只转换 ifp1g.f 单文件则不会触发 — 必须与 case.f 同批转换。
+case.f
+ifp1g.f
+main.f

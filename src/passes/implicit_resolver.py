@@ -115,6 +115,15 @@ class ImplicitResolverPass(Pass):
                         if glob.cpp_type is None:
                             glob.cpp_type = cpp_type
                         continue
+                    # An EXTERNAL-declared name is a procedure (function
+                    # pointer) in this unit — never an implicit variable.
+                    # Implicit typing applies to variables only; minting a
+                    # unit-scope variable here would shadow the global
+                    # is_external procedure symbol and break call-argument
+                    # ABI classification (a procedure actual argument must
+                    # lower to a function pointer, not a scalar address).
+                    if glob is not None and getattr(glob, 'is_external', False):
+                        continue
                     sym = HirSymbol(
                         name=vname, cpp_name=safe_ident(vname),
                         cpp_type=cpp_type,

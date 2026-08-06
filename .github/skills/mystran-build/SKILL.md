@@ -1,3 +1,10 @@
+---
+name: mystran-build
+description: 'Build MYSTRAN from source — pure Fortran or mixed Fortran/C++ via f2c_state.json (cpp_candidates overlay for PASS/WIP stems). Trigger words: mystran build, 构建 MYSTRAN, build_mystran.'
+argument-hint: '[--f2c-state PATH] [--clean] — Build MYSTRAN (pure Fortran or mixed)'
+user-invocable: true
+---
+
 # MYSTRAN Build Skill
 
 Builds MYSTRAN from source — pure Fortran or mixed Fortran/C++.

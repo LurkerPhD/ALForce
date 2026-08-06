@@ -1,3 +1,10 @@
+---
+name: mystran-benchmark
+description: 'Run the MYSTRAN verification test suite (623 decks, 3189 cases) and report PASS/FAIL — individual-value and bulk .F06 comparison with tolerance, KNOWNFAIL inversion. Trigger words: mystran benchmark, 跑 MYSTRAN 验证, benchmark_mystran.'
+argument-hint: '-x <mystran_exe> [--deck-dir DIR] [-v] — Run MYSTRAN verification benchmark'
+user-invocable: true
+---
+
 # MYSTRAN Benchmark Skill
 
 Runs the MYSTRAN verification test suite and reports results.

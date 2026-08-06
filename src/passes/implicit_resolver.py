@@ -84,9 +84,12 @@ class ImplicitResolverPass(Pass):
         func_call_types: Dict[tuple, Dict[str, CppType]] = {}
         h_units = ctx.hir_units or []
 
+        # Per-unit EXTERNAL declarations — ``_resolve_hir_unit`` collects them
+        # alongside the implicit types (see the write-back loop below).
+        external_names_by_unit: Dict[tuple, Set[str]] = {}
         for hu in h_units:
             self._resolve_hir_unit(hu, implicit_types, func_call_types, flags,
-                                   cray_ptr_names)
+                                   cray_ptr_names, external_names_by_unit)
 
         ctx.implicit_types = implicit_types
 
@@ -94,6 +97,7 @@ class ImplicitResolverPass(Pass):
         gs = ctx.global_symbols
         for (file_id, uname), var_types in implicit_types.items():
             gs.set_current_unit(uname)
+            unit_external = external_names_by_unit.get((file_id, uname), set())
             for vname, cpp_type in var_types.items():
                 # Resolve against THIS unit's scope only.  A bare ``lookup()``
                 # would fall back to the global scope and let a same-named
@@ -116,13 +120,25 @@ class ImplicitResolverPass(Pass):
                             glob.cpp_type = cpp_type
                         continue
                     # An EXTERNAL-declared name is a procedure (function
-                    # pointer) in this unit — never an implicit variable.
-                    # Implicit typing applies to variables only; minting a
-                    # unit-scope variable here would shadow the global
-                    # is_external procedure symbol and break call-argument
-                    # ABI classification (a procedure actual argument must
-                    # lower to a function pointer, not a scalar address).
-                    if glob is not None and getattr(glob, 'is_external', False):
+                    # pointer) in the unit that declares it — never an
+                    # implicit variable there.  Implicit typing applies to
+                    # variables only; minting a unit-scope variable for it
+                    # would shadow the unit's EXTERNAL procedure symbol and
+                    # break call-argument ABI classification (a procedure
+                    # actual argument must lower to a function pointer, not
+                    # a scalar address).
+                    #
+                    # EXTERNAL is a per-unit declaration (flang R802
+                    # attr-spec): the global-scope is_external flag
+                    # aggregates every unit's declarations and is NOT the
+                    # authority for THIS unit.  A same-named EXTERNAL in a
+                    # sibling unit does not make the name a procedure here —
+                    # an implicit variable is private to its program unit
+                    # and must still get its own unit-scope symbol (e.g.
+                    # implicit INTEGER SWITCH in PROG vs EXTERNAL SWITCH in
+                    # a sibling SUBROUTINE).  The unit's own EXTERNAL
+                    # declaration is the semantic authority.
+                    if vname in unit_external:
                         continue
                     sym = HirSymbol(
                         name=vname, cpp_name=safe_ident(vname),
@@ -186,11 +202,14 @@ class ImplicitResolverPass(Pass):
                            result: Dict[tuple, Dict[str, CppType]],
                            func_result: Dict[tuple, Dict[str, CppType]],
                            flags: TypeMappingFlags,
-                           cray_ptr_names: set = None):
+                           cray_ptr_names: set = None,
+                           external_result: Dict[tuple, Set[str]] = None):
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
             cray_ptr_names = set()
+        if external_result is None:
+            external_result = {}
 
         # Step 1: Collect IMPLICIT rules from HIR declarations
         rules = dict(_DEFAULT_IMPLICIT)
@@ -210,13 +229,17 @@ class ImplicitResolverPass(Pass):
         if is_implicit_none:
             result[key] = {}
             func_result[key] = {}
+            external_result[key] = set()
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
-                                       cray_ptr_names)
+                                       cray_ptr_names, external_result)
             return
 
         # Step 2: Collect explicitly declared variable names from HIR
         declared: Set[str] = set()
+        # EXTERNAL names declared by THIS unit (per-unit procedure
+        # declarations — see the EXTERNAL branch below).
+        unit_external: Set[str] = set()
         for p in hu.params:
             if p.name and not p.is_alternate_return:
                 declared.add(p.name.lower())
@@ -226,6 +249,16 @@ class ImplicitResolverPass(Pass):
 
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
+                continue
+            # EXTERNAL is a per-unit declaration: record the names THIS unit
+            # declares as external procedures.  They are meta (not typed
+            # variables) and stay out of ``declared``; the write-back loop
+            # in ``run()`` consults this set instead of the global-scope
+            # is_external flag (which aggregates all units' declarations).
+            if stmt.var_type == "EXTERNAL":
+                for sym in stmt.variables:
+                    if sym.name:
+                        unit_external.add(sym.name.lower())
                 continue
             # Meta statements: COMMON members are still typed variables
             # (implicit typing applies to them), every other meta keyword
@@ -302,10 +335,11 @@ class ImplicitResolverPass(Pass):
 
         result[key] = unit_types
         func_result[key] = func_types
+        external_result[key] = unit_external
 
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
-                                   cray_ptr_names)
+                                   cray_ptr_names, external_result)
 
     @staticmethod
     def _record_loc(first_locs: Dict[str, SourceLocation], name: str,

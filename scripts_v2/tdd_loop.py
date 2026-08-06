@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""scripts_v2/tdd_loop.py — deterministic TDD fix loop (v2).
+"""scripts_v2/tdd_loop.py — deterministic TDD fix flow (v2, flow-composed).
 
-Reads todo_v2.md, fixes each open entry via the constrained agent workflow
-(fixed task book + report contract + script-side checks), commits src/
-itself, and never touches tests/ or todo_v2.md except to mark done/skip.
+Runs the TDD_FLOW: every open todo_v2.md entry goes through the fixed
+agent sequence (task book → report contract → git guard → regression →
+full-suite gate → commit → done), bounded per-entry attempts.
 
 Usage:
   python3 scripts_v2/tdd_loop.py [--agent PROFILE] [--max-iterations N]
                                  [--max-entry-attempts N] [-j N]
+                                 [--entry ID] [--commit ID] [--reopen ID]
 """
 from __future__ import annotations
 
@@ -19,9 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'util'))
 
-from edd.tdd import commit_entry, run_loop  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
+from edd.mod import FlowCtx, EXIT, ABORT, run_flow  # noqa: E402
+from edd.modules import tdd_mods  # noqa: E402 (registers modules)
+from edd.tdd import commit_entry  # noqa: E402
 
 
 def main() -> int:
@@ -41,6 +44,7 @@ def main() -> int:
     ap.add_argument('-j', '--jobs', type=int, default=16,
                     help='并行构建任务数(默认 16)')
     args = ap.parse_args()
+
     if args.commit:
         return commit_entry(args)
     if args.reopen:
@@ -51,7 +55,35 @@ def main() -> int:
         except todo_v2.TodoFormatError as e:
             print(f"ERROR: {e}")
             return 2
-    return run_loop(args)
+
+    ctx = FlowCtx(args=args, root=PROJECT_ROOT,
+                  todo_path=PROJECT_ROOT / 'todo_v2.md')
+    if getattr(args, 'entry', None):
+        # Focus mode: only the named entry, bounded attempt series.
+        flow = ['todo_parse', 'todo_focus_entry',
+                {'loop': 'attempt_loop',
+                 'cond': tdd_mods.entry_not_done,
+                 'max_iter': args.max_entry_attempts,
+                 'body': [
+                     'agent_tdd_task',
+                     'check_report_contract',
+                     'check_git_guard',
+                     {'branch': 'verify_kind',
+                      'selector': tdd_mods.entry_kind,
+                      'cases': {'unit': ['unit_pytest'],
+                                'default': ['verify_regression']}},
+                     'verify_full_regression',
+                     'commit_src',
+                     'todo_mark_done',
+                     'todo_bump_retries',
+                 ]},
+                'todo_mark_skip_if_exhausted']
+    else:
+        flow = tdd_mods.tdd_flow(args)
+    sig = run_flow(ctx, flow)
+    # NEXT = flow ran to completion, EXIT = normal early stop → success;
+    # ABORT is the only failure signal.
+    return 0 if sig != ABORT else 1
 
 
 if __name__ == '__main__':

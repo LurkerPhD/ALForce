@@ -38,12 +38,12 @@ class EddContext:
         self.fflags, self.cxxflags = self.builder._get_flags(args.mode)
 
         # Strategy
-        self.strategy = args.strategy
-        self.incr = args.strategy in ('overwrite', 'rotate')
-        self.use_latest = (args.strategy == 'rotate')
-        self.keep_going = args.keep_going
-        self.fix = args.fix
-        self.advance = args.advance
+        self.strategy = getattr(args, 'strategy', 'overwrite')
+        self.incr = self.strategy in ('overwrite', 'rotate')
+        self.use_latest = (self.strategy == 'rotate')
+        self.keep_going = getattr(args, 'keep_going', False)
+        self.fix = getattr(args, 'fix', False)
+        self.advance = getattr(args, 'advance', None)
 
         # Mutable run state
         self.stem_status: dict[str, str] = {}

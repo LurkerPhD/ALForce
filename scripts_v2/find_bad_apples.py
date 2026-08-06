@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""scripts_v2/find_bad_apples.py — BFS bisect to locate problem stems.
+
+After a large batch conversion, quickly find which stems' .cpp files break
+the build or benchmark: split the PASS set into batches, build+benchmark
+each batch, failing batches re-split until single stems are isolated.
+
+Usage:
+  python3 scripts_v2/find_bad_apples.py [-c f2c_nastran95.json]
+      [--batches N] [--suspect mis/a.f mis/b.f ...] [--resume]
+      [-j N] [-m debug|release]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'util'))
+
+from edd import config, log  # noqa: E402
+from edd.context import EddContext  # noqa: E402
+from edd.mod import ABORT, run_flow  # noqa: E402
+from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description='find_bad_apples — BFS bisect to locate problem stems')
+    ap.add_argument('--config', '-c', default='f2c_nastran95.json',
+                    help='Path to project JSON config')
+    ap.add_argument('--batches', type=int, default=4,
+                    help='Batches per level (default 4)')
+    ap.add_argument('--suspect', nargs='*', default=None,
+                    help='Suspect stem keys (default: all PASS stems)')
+    ap.add_argument('--resume', action='store_true',
+                    help='Resume from the last checkpoint')
+    ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())
+    ap.add_argument('--mode', '-m', choices=['debug', 'release'],
+                    default='debug')
+    args = ap.parse_args()
+
+    cfg = config.load_config(Path(args.config))
+    if 'jobs' in cfg:
+        args.jobs = cfg['jobs']
+    log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
+    log.reset_ts()
+    print(f"{log.ts()} Config: {Path(args.config).name}")
+
+    ctx = EddContext(cfg, args)
+    sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))
+    sys.exit(1 if sig == ABORT else 0)
+
+
+if __name__ == '__main__':
+    main()

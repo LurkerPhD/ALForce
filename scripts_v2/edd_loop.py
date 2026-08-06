@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """scripts_v2/edd_loop.py — EDD incremental replacement engine (v2).
 
-CLI-compatible with v1 scripts/edd_loop.py; the implementation is split
-into blocks (edd/ package) with a single clear main flow.
+The main flow (EDD_FLOW) is a composition of atomic modules: setup →
+baseline/stem iteration loop → summary.  CLI-compatible with v1.
 
 Usage:
   python3 scripts_v2/edd_loop.py -c f2c_nastran95.json [--reset|--resume|--retry]
@@ -23,11 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'uti
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import bench, config, f2c, log, state as st  # noqa: E402
-from edd import gitguard  # noqa: E402
-from edd.config import PROJECT_ROOT  # noqa: E402
+from edd import config, log  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.loop import run_edd  # noqa: E402
+from edd.mod import ABORT, run_flow  # noqa: E402
+from edd.modules import edd_mods  # noqa: E402 (registers all modules)
 
 
 def main() -> None:
@@ -83,63 +82,15 @@ def main() -> None:
     if args.retry:
         args.resume = True
 
-    # ── Context: config + state + environment (one-time) ──
+    # ── Context (config + state + environment) ──
     ctx = EddContext(cfg, args)
 
-    # ── ② git guard: critical paths must be clean ──
-    critical_dirty = gitguard.check_critical_clean(PROJECT_ROOT)
-    if critical_dirty:
-        print(f"{log.ts()} {log.C['red']}ERROR:{log.C['reset']} Uncommitted "
-              f"changes in critical paths:")
-        for f in critical_dirty[:20]:
-            print(f"      {f}")
-        if len(critical_dirty) > 20:
-            print(f"      ... and {len(critical_dirty) - 20} more")
+    # ── Run the composed EDD flow ──
+    sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+    if sig == ABORT:
+        print(f"{log.ts()} {log.C['red']}EDD loop aborted{C['reset']}")
         sys.exit(1)
-    gs = gitguard.git_status_all(PROJECT_ROOT)
-    non_critical = [f for f in gs['all'] if f not in critical_dirty]
-    if non_critical:
-        print(f"{log.ts()} {log.C['yellow']}NOTE:{log.C['reset']} Non-critical "
-              f"paths have uncommitted changes ({len(non_critical)} file(s)) — continuing")
-
-    # ── prepare: clean logs + stale build_test dirs ──
-    ctx.clean_log_dir()
-    ctx.purge_build_test_dirs()
-
-    # ── ③ cpp_candidates missing → auto-convert ──
-    if not ctx.cpp_candidates.exists() \
-            or not list(ctx.cpp_candidates.rglob('*.cpp')):
-        print(f"{log.ts()} cpp_candidates not found — auto-running f2c pipeline ...")
-        f2c.run(ctx, reset=(not args.resume), force=False, timeout=7200,
-                explicit=False)
-
-    # ── load state (reset/retry semantics) ──
-    ctx.stem_status = st.load_state(ctx.state_path)
-    if args.reset:
-        n = st.reset_all(ctx.stem_status)
-        print(f"{log.ts()} --reset: all {n} stems → TODO")
-    elif args.retry:
-        n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
-        print(f"{log.ts()} --retry: reset {n} stems → TODO")
-
-    import convert_project
-    all_sources = convert_project.scan_sources(cfg['source_dirs'])
-    stem_to_subdir = convert_project.build_stem_map(all_sources, cfg['source_dirs'])
-    for src in all_sources:
-        key = f"{stem_to_subdir[src.stem]}/{src.name}"
-        ctx.stem_status.setdefault(key, st.STATE_TODO)
-    ctx.save()
-
-    # ── ④ origin golden ──
-    if not bench.ensure_origin(ctx, mode=args.mode, timeout=1800):
-        sys.exit(1)
-
-    print(f"{log.ts()} EDD loop — {len(ctx.stem_status)} stems, strategy={args.strategy}")
-    print(f"{log.ts()} curr={ctx.build_curr}"
-          + (f", latest={ctx.build_latest}" if ctx.use_latest else ""))
-
-    # ── ⑤ main loop ──
-    run_edd(ctx)
+    sys.exit(0)
 
 
 if __name__ == '__main__':

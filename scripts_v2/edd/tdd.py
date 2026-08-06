@@ -7,17 +7,14 @@ agent.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from git_utils import git_config_user_name, git_head, git_commit
 
-from . import agent as agent_mod
 from . import report as report_mod
 from . import todo_v2
-from . import verify
 from .config import PROJECT_ROOT
-from .gitguard import git_status_all, verify as gverify
+from .gitguard import git_status_all
 from .log import C, ts
 
 # ── Task book template (fixed; the agent follows it step by step) ──
@@ -128,80 +125,6 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
     return False
 
 
-# ── Per-entry processing ──────────────────────────────────────
-def process_entry(entry: todo_v2.Entry, args, root: Path) -> str:
-    """One fixed attempt at *entry*. Returns 'done' or 'failed'."""
-    me = git_config_user_name(root)
-    agent_name = agent_mod.agent_name(args.agent)
-    head_before = git_head(root)
-
-    # ①+②+③+④ agent runs the fixed task book
-    prompt = build_task(entry, root)
-    rc = agent_mod.run(prompt, f'tdd fix {entry.id}',
-                       root, agent=args.agent,
-                       continue_session=(entry.retries > 0))
-    if rc != 0:
-        print(f"    [{C['red']}FAIL{C['reset']}] agent exited rc={rc}")
-        return 'failed'
-
-    # ② report contract
-    rpath = report_mod.report_path(root, entry.id)
-    report, errs = report_mod.validate_report_file(rpath, entry.id)
-    if errs:
-        for e in errs:
-            print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {e}")
-        return 'failed'
-    assert report is not None
-    if report['conclusion'] != 'fixed':
-        print(f"    [{C['yellow']}WARN{C['reset']}] conclusion={report['conclusion']} — not fixed")
-        return 'failed'
-
-    # ③ git guard
-    errs = git_guard_check(root, entry, head_before)
-    if errs:
-        for e in errs:
-            print(f"    [{C['red']}VERIFY FAIL{C['reset']}] {e}")
-        gs = git_status_all(root)
-        tests_dirty = (gs['by_type']['modified']['tests']['all']
-                       + gs['by_type']['untracked']['tests']['all'])
-        if tests_dirty:
-            print(f"    [{C['yellow']}rollback{C['reset']}] restoring tests/ ...")
-            from git_utils import git_checkout
-            git_checkout(root, ['tests/'])
-            from .gap import cleanup_invalid_tests
-            cleanup_invalid_tests(set(tests_dirty))
-        return 'failed'
-
-    # ④ regression gate (the test on ALL 4 configs)
-    if entry.kind in ('unit', 'unit_test'):
-        test_file = root / 'tests' / 'unit' / f'{entry.id}.py'
-        # verify_unit_test_fails returns True while the test still FAILs;
-        # after a real fix it must PASS, so success = not still failing.
-        still_fails = verify.verify_unit_test_fails(test_file)
-        ok = not still_fails
-        if ok:
-            print(f"    [{C['green']}VERIFY OK{C['reset']}] unit test {entry.id} now PASSES")
-    else:
-        ok = verify.verify_regression(entry, jobs=getattr(args, 'jobs', 16))
-    if not ok:
-        return 'failed'
-
-    # ⑤ full-suite gate: no fix is committed while the whole suite is red
-    ok = verify.run_full_regression(jobs=getattr(args, 'jobs', 16))
-    if not ok:
-        print(f"    [{C['yellow']}WARN{C['reset']}] full regression has failures — "
-              f"entry not committed; unrelated failures are reported honestly "
-              f"in the next attempt's report")
-        return 'failed'
-
-    # ⑥ commit src/ (script-side; agent never commits)
-    if not commit_src(root, entry, f"{me}/{agent_name}",
-                      files_changed=report.get('files_changed')):
-        print(f"    [{C['yellow']}WARN{C['reset']}] no src/ changes to commit")
-        return 'failed'
-    todo_v2.mark_done(root / 'todo_v2.md', entry.id)
-    print(f"    [{C['green']}DONE{C['reset']}] {entry.id} fixed and committed")
-    return 'done'
 
 
 # ── Manual backfill commit (tdd_loop --commit) ────────────────
@@ -241,53 +164,3 @@ def commit_entry(args) -> int:
     return 0
 
 
-# ── Main loop ─────────────────────────────────────────────────
-def run_loop(args) -> int:
-    root = PROJECT_ROOT
-    todo_path = root / 'todo_v2.md'
-    max_iter = args.max_iterations
-    only_entry: str | None = getattr(args, 'entry', None)
-
-    for iteration in range(1, max_iter + 1):
-        try:
-            entries = todo_v2.parse(todo_path)
-        except todo_v2.TodoFormatError as e:
-            print(f"[{ts()}] {C['red']}ERROR:{C['reset']} todo_v2.md format: {e}")
-            return 2
-        if only_entry:
-            entry = next((e for e in entries if e.id == only_entry), None)
-            if entry is None:
-                print(f"[{ts()}] {C['red']}条目不存在:{C['reset']} {only_entry}")
-                return 2
-            if entry.status != 'open':
-                print(f"[{ts()}] 条目 {only_entry} 状态 = {entry.status},无需处理")
-                return 0
-        else:
-            entry = todo_v2.next_open(entries)
-        if entry is None:
-            print(f"[{ts()}] {C['green']}🎉 todo_v2.md 已无 open 条目{C['reset']}")
-            return 0
-        if entry.kind == 'requirement':
-            print(f"[{ts()}] {C['yellow']}条目 {entry.id} 是 requirement,需人工确认后标记 done{C['reset']}")
-            return 0
-
-        print(f"\n{'=' * 60}")
-        print(f"[{ts()}] TDD iteration {iteration} — {entry.id} "
-              f"(attempt {entry.retries + 1})")
-        print(f"{'=' * 60}")
-
-        outcome = process_entry(entry, args, root)
-        if outcome == 'done':
-            if only_entry:
-                return 0
-            continue
-        todo_v2.bump_retries(todo_path, entry.id)
-        if entry.retries + 1 >= args.max_entry_attempts:
-            todo_v2.mark_skip(todo_path, entry.id)
-            print(f"[{ts()}] {C['red']}条目 {entry.id} 连续失败 "
-                  f"{args.max_entry_attempts} 次,标记 skip(人工介入){C['reset']}")
-        if only_entry:
-            return 1
-
-    print(f"[{ts()}] {C['red']}达到全局迭代上限 {max_iter},退出{C['reset']}")
-    return 1

@@ -9,10 +9,10 @@ BUILD_FAIL/NOT_FOUND → non-zero.
 """
 
 
+import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -183,10 +183,20 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
     """Run tests for one (fc, int8) configuration. Returns per-test results.
 
-    Results cached in results/*.json are reused when the fingerprint
-    (test source + src/ mtime) still matches — re-running unchanged tests
-    is instant.  This function is the build-system boundary: everything
-    CMake/Ninja/CTest specific lives inside it.
+    Three phases — the results cache only shortcuts the EXPENSIVE parts
+    (compile + run), never the conversion:
+
+      A. convert: ninja runs the ``f2c_<t>_convert`` targets; CMake's
+         DEPENDS graph decides whether deepf2c must re-run (any src/ .py,
+         runtime .h or test-source change).
+      B. results cache: after conversion, tests whose generated artifact
+         set is bit-identical to the cached one (content md5) are
+         redundant — an src/ change that did not alter a test's .cpp set
+         skips its compile+run.  Cached results are reused as-is.
+      C. compile + run (ninja cpp/fortran targets + ctest) for the rest.
+
+    This function is the build-system boundary: everything CMake/Ninja/
+    CTest specific lives inside it.
     """
     fc_short = compiler_short(fc)
     build_dir = _build_dir(fc, int8)
@@ -213,30 +223,11 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     if not active:
         return results
 
-    # ── fingerprint cache: reuse results/ when nothing changed ──
-    cached: list[RunResult] = []
-    to_build: list[str] = []
-    for t in active:
-        r = _load_cached(t, fc, int8)
-        if r is not None:
-            cached.append(r)
-        else:
-            to_build.append(t)
-    results += cached
-    if not to_build:
-        log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
-              f"fresh — reused results/")
-        return results
-    active = to_build
-
-    if build_dir.exists():
-        shutil.rmtree(build_dir, ignore_errors=True)
     build_env = intel_env()
-
     _bt = {'debug': 'Debug', 'release': 'Release',
            'd': 'Debug', 'r': 'Release'}[mode]
 
-    # ── CMake configure ──
+    # ── CMake configure (ninja is incremental — never wipe build_dir) ──
     cfg_cmd = ['cmake', '-G', 'Ninja', '-S', str(TEST_DIR), '-B', str(build_dir),
                f'-DCMAKE_BUILD_TYPE={_bt}',
                f'-DFC_COMPILER={fc_short}',
@@ -256,7 +247,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         return results
     elapsed = time.monotonic() - t0
 
-    # ── Build targets ──
+    # blacklist by target kind
     todo = [t for t in active
             if t not in set.union(*(blacklist.get(k, set())
                                     for k in ('convert', 'build', 'diff')))
@@ -265,22 +256,49 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     for t in skip_extra:
         results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
 
-    cached_tests = _fortran_cache(todo, fc_short, int8)
-    targets = ([f'f2c_{t}_{fc_short}' for t in todo if t not in cached_tests
-                and not is_convert_only(t)] +
-               [f'f2c_{t}_cpp' for t in todo if not is_convert_only(t)] +
-               [f'f2c_{t}_convert' for t in todo if is_convert_only(t)])
-    if not targets:
-        return results  # everything cached/skipped
-
-    build_log = build_dir / 'cmake_build.log'
+    # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
+    conv_targets = [f'f2c_{t}_convert' for t in todo]
+    conv_log = build_dir / 'cmake_convert.log'
     t1 = time.monotonic()
+    conv_cmd = ['ninja', '-k', '0']
+    if jobs > 1:
+        conv_cmd += ['-j', str(jobs)]
+    _cmake(conv_cmd + conv_targets, build_env, conv_log, cwd=build_dir)
+    converted = {t for t in todo
+                 if any((build_dir / 'gen' / t).glob('*.cpp'))}
+    convert_failed = [t for t in todo if t not in converted]
+    for t in convert_failed:
+        results.append(RunResult(t, fc, int8, BUILD_FAIL,
+                                 detail='convert failed'))
+
+    # ── Phase B: results cache on the re-converted artifact content ──
+    cached: list[RunResult] = []
+    to_build: list[str] = []
+    for t in converted:
+        r = _load_cached(t, fc, int8)
+        if r is not None:
+            cached.append(r)
+        else:
+            to_build.append(t)
+    results += cached
+    if not to_build:
+        log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
+              f"fresh — reused results/")
+        return results
+
+    # ── Phase C: compile + run for the non-redundant tests ──
+    cached_tests = _fortran_cache(to_build, fc_short, int8)
+    targets = ([f'f2c_{t}_{fc_short}' for t in to_build
+                if t not in cached_tests and not is_convert_only(t)] +
+               [f'f2c_{t}_cpp' for t in to_build if not is_convert_only(t)])
+    build_log = build_dir / 'cmake_build.log'
+    t2 = time.monotonic()
     ninja_cmd = ['ninja', '-k', '0']
     if jobs > 1:
         ninja_cmd += ['-j', str(jobs)]
     ninja_cmd += targets
     code, _ = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir)
-    build_elapsed = time.monotonic() - t1
+    build_elapsed = time.monotonic() - t2
 
     # Build success per target (artifact existence)
     ok_targets: set[str] = set()
@@ -301,10 +319,10 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
 
     # ── Run Fortran executables → cache outputs ──
-    _run_fortran_and_cache(built_tests, todo, fc_short, int8, build_dir)
+    _run_fortran_and_cache(built_tests, to_build, fc_short, int8, build_dir)
 
     # ── ctest (run-and-diff) ──
-    runnable = [t for t in todo if not is_convert_only(t)
+    runnable = [t for t in to_build if not is_convert_only(t)
                 and t not in build_failed_tests]
     passed: set[str] = set()
     diffed: set[str] = set()
@@ -330,7 +348,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                 passed.add(name)
 
     # ── Assemble results ──
-    for t in sorted(todo):
+    for t in sorted(to_build):
         if t in build_failed_tests:
             status, detail = BUILD_FAIL, 'build failed'
         elif t in timed_out:
@@ -481,27 +499,124 @@ def _load_cached_unit(name: str) -> RunResult | None:
         d = json.loads(p.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError):
         return None
-    src = UNIT_DIR / f'{name}.py'
-    m = src.stat().st_mtime if src.exists() else 0.0
-    m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
-    m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
-    if d.get('fingerprint') != f'{m:.6f}':
+    if d.get('fingerprint') != _unit_fingerprint(name):
         return None
     return RunResult.from_dict(d)
 
 
-def _fingerprint(test: str) -> str:
-    """Cache fingerprint: newest mtime of the test source, src/ .py and
-    runtime .h — any of them changing invalidates cached results."""
+# ── content fingerprints (results cache) ──────────────────────
+# The CMake convert target already re-runs deepf2c whenever any src/ .py,
+# runtime .h or the test source changes (DEPENDS in deepf2c_test.cmake), so
+# the *results* cache only needs to fingerprint the generated artifacts:
+# an src/ change that leaves a test's .cpp set bit-identical is redundant
+# for that test and the cached result stays valid.  Content md5 (not mtime)
+# also survives git checkouts that only touch timestamps.
+
+_COMPILER_ID: str | None = None
+_RUNTIME_FP: str | None = None
+
+
+def _md5_text(text: str) -> str:
+    return hashlib.md5(text.encode('utf-8', errors='replace')).hexdigest()
+
+
+def _md5_files(paths: list[Path]) -> str:
+    """md5 over the concatenated content of *paths* (sorted, path-tagged)."""
+    h = hashlib.md5()
+    for p in sorted(paths):
+        try:
+            data = p.read_bytes()
+        except OSError:
+            return ''  # missing artifact → empty marker, cache will miss
+        h.update(p.name.encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def compiler_id() -> str:
+    """Hash of the C++ compiler version — a compiler upgrade must invalidate
+    cached results even though no input file changed."""
+    global _COMPILER_ID
+    if _COMPILER_ID is None:
+        try:
+            out = subprocess.run(['g++', '--version'], capture_output=True,
+                                 text=True, timeout=10).stdout
+            _COMPILER_ID = _md5_text(out.splitlines()[0])
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            _COMPILER_ID = 'unknown'
+    return _COMPILER_ID
+
+
+def _runtime_fp() -> str:
+    """md5 over all runtime headers (content, not mtime)."""
+    global _RUNTIME_FP
+    if _RUNTIME_FP is None:
+        hdrs = sorted((PROJECT_ROOT / 'src' / 'runtime').glob('*.h'))
+        _RUNTIME_FP = _md5_files(hdrs) or 'no-runtime'
+    return _RUNTIME_FP
+
+
+def _gen_artifacts(build_dir: Path, name: str) -> list[Path]:
+    """Generated .cpp/.h set for a test under ``<build_dir>/gen/<name>/``."""
+    gd = build_dir / 'gen' / name
+    if not gd.is_dir():
+        return []
+    return sorted([p for p in gd.iterdir()
+                   if p.suffix in ('.cpp', '.h', '.hpp')])
+
+
+def _cpp_set_fingerprint(test: str, fc: str, int8: bool) -> str:
+    """Fingerprint for e2e tests: test source content + generated artifact
+    set + runtime headers + compiler.  A missing artifact set (never
+    converted) yields a marker that can never match a saved cache."""
+    build_dir = _build_dir(fc, int8)
     src = find_source(test)
-    m = src.stat().st_mtime if src else 0.0
+    parts = [
+        _md5_text(src.read_text(encoding='utf-8', errors='replace'))
+        if src is not None else '',
+        _md5_files(_gen_artifacts(build_dir, test)),
+        _runtime_fp(),
+        compiler_id(),
+    ]
+    if not _gen_artifacts(build_dir, test):
+        return 'MISSING-ARTIFACTS'  # never matches a saved fingerprint
+    return '|'.join(parts)
+
+
+def _src_dependent_fingerprint(src: Path | None) -> str:
+    """Conservative fingerprint for tests without runnable C++ artifacts
+    (unit, convert_only): the test source content plus the newest src/ mtime
+    (their outcome is decided directly by the transpiler code)."""
+    m = src.stat().st_mtime if src is not None else 0.0
     m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
     m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
-    return f'{m:.6f}'
+    return f'{_md5_text(src.read_text(errors="replace")) if src is not None else ""}|{m:.6f}'
+
+
+def _unit_fingerprint(name: str) -> str:
+    return _src_dependent_fingerprint(UNIT_DIR / f'{name}.py')
+
+
+def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
+    """Cache fingerprint for *test* under config (fc, int8).
+
+    e2e tests fingerprint the generated artifact set (content md5) — an
+    src/ change that does not alter a test's .cpp set makes re-running that
+    test redundant.  unit/convert_only tests have no runnable artifacts and
+    stay conservatively tied to src/ mtime.
+    """
+    kind = classify_test(test)
+    if kind in (KIND_UNIT, KIND_CONVERT_ONLY):
+        return _src_dependent_fingerprint(find_source(test))
+    return _cpp_set_fingerprint(test, fc, int8)
 
 
 def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
-    """Reuse results/<test>_<config>.json when the fingerprint matches."""
+    """Reuse results/<test>_<config>.json when the fingerprint matches.
+
+    A 'MISSING-ARTIFACTS' fingerprint never matches: a failed conversion
+    must not be cached, otherwise the cache hit would prevent ninja from
+    ever re-running deepf2c and the failure would be permanent."""
     p = RESULTS_DIR / f'{test}_{"i8" if int8 else "i4"}_{compiler_short(fc)}.json'
     if not p.exists():
         return None
@@ -509,7 +624,8 @@ def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
         d = json.loads(p.read_text(encoding='utf-8'))
     except (json.JSONDecodeError, OSError):
         return None
-    if d.get('fingerprint') != _fingerprint(test):
+    fp = _fingerprint(test, fc, int8)
+    if fp == 'MISSING-ARTIFACTS' or d.get('fingerprint') != fp:
         return None
     return RunResult.from_dict(d)
 
@@ -518,7 +634,7 @@ def save_results(results: list[RunResult], results_dir: Path) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     for r in results:
         d = r.to_dict()
-        d['fingerprint'] = _fingerprint(r.test)
+        d['fingerprint'] = _fingerprint(r.test, r.fc, r.int8)
         (results_dir / f'{r.test}_{r.config}.json').write_text(
             json.dumps(d, indent=2), encoding='utf-8')
 

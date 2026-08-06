@@ -145,7 +145,17 @@ scripts_v2/run.py report                   # 汇总 results/
 - 终端只出摘要表;详细日志仍进 `build_test*/`(复用 CMake 构建体系)。
 - **退出码:任一 FAIL/DIFF/TIMEOUT/BUILD_FAIL → 非 0**(修掉 v1 的
   "DIFF 时退出 0 + edd_loop 读 ctest_output.log 补救" hack)。
-- 缓存:结果 JSON 按 (test, fc, int, 源码 mtime 指纹) 复用,指纹变化才重跑。
+- **缓存(三阶段,内容指纹)**:`run_config` 分 A 转换 / B 结果缓存 / C 编译运行。
+  - 阶段 A 总是请求 `f2c_<t>_convert` targets —— CMake DEPENDS 图
+    (src/ .py + runtime .h + 测试源)决定 deepf2c 是否重转;结果缓存
+    **永不跳过转换**(否则 agent 修复后验证会命中旧缓存)。
+  - 阶段 B 用 **内容 md5 指纹** 判定冗余:`md5(测试源) ⊕ md5(生成的
+    .cpp/.h 集合) ⊕ md5(runtime 全部 .h) ⊕ md5(g++ 版本)`。
+    src/ 改动若未改变某测试的 .cpp 集合 → 该测试跳过编译+运行(冗余);
+    多文件测试按整个产物集合判定。`MISSING-ARTIFACTS`(转换失败)
+    永不命中 —— 失败的转换不被缓存,每次重试。
+  - unit / convert_only 无运行产物,保持保守指纹(测试源内容 +
+    src/ mtime)。
 
 ### 3.3 构建机制
 

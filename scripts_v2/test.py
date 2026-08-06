@@ -94,25 +94,22 @@ def cmd_update(args) -> int:
     runner.save_results(results, RESULTS_DIR)
     _report(results, args.verbose)
 
-    # Kind-dispatched aggregation: unit failures go through the
-    # unit_failures channel (kind=unit, no configs), everything else
-    # through the failures channel with its real kind.
-    unit_failures = [r.test for r in results
-                     if r.status != runner.PASS
-                     and runner.classify_test(r.test) == runner.KIND_UNIT]
-    failures = runner.aggregate_failures(
-        [r for r in results if runner.classify_test(r.test) != runner.KIND_UNIT])
-
+    # Reconcile the full status table: move every test entry between
+    # open/done/skip per the latest results; append newly discovered
+    # tests; drop entries for removed tests; keep human-managed entries
+    # (requirement, ...) untouched.
+    known = {t: runner.classify_test(t) for t in runner.discover_tests()}
+    bl_all = set().union(*runner.load_blacklist().values())
     try:
-        existing = todo_v2.parse(TODO_PATH)
+        entries = todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
         log.error(f"existing todo_v2.md invalid: {e}")
-        existing = []
-    entries = todo_v2.generate(failures, unit_failures, existing)
+        entries = []
+    entries = todo_v2.sync_with_results(entries, results, known, bl_all)
     todo_v2.write(TODO_PATH, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.info(f"{C['green']}todo_v2.md updated{C['reset']} — {n_open} open entries")
-    return 1 if (failures or unit_failures) else 0
+    return 1 if n_open else 0
 
 
 def cmd_report() -> int:

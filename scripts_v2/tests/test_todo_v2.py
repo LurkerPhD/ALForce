@@ -124,3 +124,56 @@ def test_done_entries_stay_done():
                                             'fail_type': 'DIFF'}}, [], existing)
     assert entries[0].status == 'done'
     assert entries[0].fail_type == 'DIFF'
+
+
+# ── sync_with_results (full status table) ─────────────────────
+def _mk(test, status, config='i4_gfortran'):
+    fc = config.split('_', 1)[1]
+    from edd import runner
+    return runner.RunResult(test, fc, config.startswith('i8'), status)
+
+
+def test_sync_moves_open_done_by_result():
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open'),
+               todo_v2.Entry(id='b', kind='e2e_single', status='done')]
+    results = [_mk('a', 'PASS'), _mk('b', 'DIFF', 'i8_ifort')]
+    out = todo_v2.sync_with_results(entries, results, {'a': 'e2e_single',
+                                                       'b': 'e2e_single'}, set())
+    by_id = {e.id: e for e in out}
+    assert by_id['a'].status == 'done'      # fixed
+    assert by_id['b'].status == 'open'      # regression re-opens
+    assert by_id['b'].fail_type == 'DIFF'
+    assert by_id['b'].configs == ['i8_ifort']
+
+
+def test_sync_appends_new_tests_and_drops_removed():
+    entries = [todo_v2.Entry(id='gone', kind='e2e_single', status='done')]
+    results = [_mk('fresh', 'PASS')]
+    out = todo_v2.sync_with_results(
+        entries, results,
+        {'fresh': 'e2e_single', 'skipped_new': 'custom'}, set())
+    ids = {e.id: e for e in out}
+    assert 'gone' not in ids                    # test removed from repo
+    assert ids['fresh'].status == 'done'        # newly discovered, passed
+    assert ids['skipped_new'].status == 'open'  # discovered, never ran
+
+
+def test_sync_blacklist_skip_and_requirement_untouched():
+    entries = [todo_v2.Entry(id='bl', kind='e2e_single', status='open'),
+               todo_v2.Entry(id='req1', kind='requirement', status='open',
+                             body='human task')]
+    out = todo_v2.sync_with_results(
+        entries, [], {'bl': 'e2e_single'}, {'bl'})
+    by_id = {e.id: e for e in out}
+    assert by_id['bl'].status == 'skip'
+    assert by_id['req1'].status == 'open'       # human-managed untouched
+    assert by_id['req1'].body == 'human task'
+
+
+def test_sync_skip_respects_real_result():
+    # blacklisted test that still has a real PASS (e.g. ifort run) → done
+    out = todo_v2.sync_with_results(
+        [todo_v2.Entry(id='m', kind='custom', status='skip')],
+        [_mk('m', 'PASS', 'i4_ifort')],
+        {'m': 'custom'}, {'m'})
+    assert out[0].status == 'done'

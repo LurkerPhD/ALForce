@@ -36,7 +36,7 @@ REQUIRED_FIELDS = ('id', 'status', 'kind')
 VALID_STATUS = ('open', 'done', 'skip')
 # Four test kinds (kind-dispatched verification in tdd/verify) plus
 # human-managed requirements; legacy test_case/unit_test still parse.
-VALID_KIND = ('e2e_single', 'e2e_multi', 'convert_only', 'unit',
+VALID_KIND = ('e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit',
               'requirement', 'test_case', 'unit_test')
 
 _HEADER_RE = re.compile(r'^###\s+(.+?)\s*$')
@@ -278,3 +278,73 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
             if e.id not in {x.id for x in result}:
                 result.append(e)
     return result
+
+
+# ── Full status table sync (update) ───────────────────────────
+MANAGED_KINDS = {'e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit'}
+
+
+def sync_with_results(entries: list[Entry], results: list,
+                      known_tests: dict[str, str],
+                      blacklist_tests: set[str]) -> list[Entry]:
+    """Reconcile the full test-status table with the latest run results.
+
+    todo_v2.md is the status table of ALL tests: every known test has an
+    entry and ``update`` only moves entries between open/done/skip.
+
+      - real failure in any config → open; all configs pass → done;
+      - blacklisted tests (no real result) → skip;
+      - newly discovered tests are appended with their result status;
+      - entries whose test no longer exists are removed;
+      - human-managed entries (kind outside MANAGED_KINDS, e.g.
+        requirement) are never touched.
+
+    *known_tests*: ``{test: kind}`` for every discovered test.
+    *results*: RunResult-like objects (``status`` / ``config`` attrs).
+    """
+    # Per-test outcome from real results (SKIP/NOT_FOUND are not real
+    # outcomes — blacklisting decides those).
+    by_test: dict[str, list] = {}
+    for r in results:
+        by_test.setdefault(r.test, []).append(r)
+    outcome: dict[str, str] = {}
+    for t, rs in by_test.items():
+        real = [r for r in rs
+                if getattr(r, 'status', '') not in ('SKIP', 'NOT_FOUND')]
+        if not real:
+            continue
+        outcome[t] = 'open' if any(r.status != 'PASS' for r in real) \
+            else 'done'
+
+    managed = [e for e in entries if e.kind in MANAGED_KINDS]
+    others = [e for e in entries if e.kind not in MANAGED_KINDS]
+
+    new_list: list[Entry] = []
+    seen: set[str] = set()
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    for e in managed:
+        t = e.test or e.id
+        if t in outcome:
+            e.status = outcome[t]
+            if outcome[t] == 'open':
+                fails = [r for r in by_test[t] if r.status != 'PASS']
+                if fails:
+                    e.fail_type = fails[0].status
+                    e.configs = sorted({r.config for r in fails})
+        elif t in blacklist_tests:
+            e.status = 'skip'
+        else:
+            continue  # test no longer exists — drop its entry
+        seen.add(t)
+        new_list.append(e)
+
+    for t, kind in sorted(known_tests.items()):
+        if t in seen:
+            continue
+        new_list.append(Entry(
+            id=t,
+            status='skip' if t in blacklist_tests else outcome.get(t, 'open'),
+            kind=kind, stem='', test=t, fail_type='OTHER', configs=[],
+            log_path='', created=now, retries=0, body=''))
+
+    return new_list + others

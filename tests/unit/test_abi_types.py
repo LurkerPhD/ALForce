@@ -78,10 +78,14 @@ class TestNamed:
     def test_named_type(self):
         assert type_to_string(CppNamedType(name="Point")) == "Point"
 
-    def test_unknown_falls_back(self):
+    def test_unknown_raises(self):
+        # Unknown CppType must be a fatal diagnostic, never f2c_integer
+        # (silently wrong C++ type → wrong ABI → silent numeric errors).
         class Unknown:
             pass
-        assert type_to_string(Unknown()) == "f2c_integer"
+        from src.pipeline_utils import PipelineError
+        with pytest.raises(PipelineError):
+            type_to_string(Unknown())
 
 
 class TestAlias:

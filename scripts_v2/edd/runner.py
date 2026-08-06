@@ -1,0 +1,458 @@
+"""run.py v2 core — structured test runner.
+
+The build backend (CMake/Ninja/CTest) is fully encapsulated behind
+``run_config()``: callers only see ``RunResult`` objects.  Swapping the
+build system later means changing the inside of ``run_config()`` only.
+
+Exit-code contract (v2, fixes v1's ambiguity): any FAIL/DIFF/TIMEOUT/
+BUILD_FAIL/NOT_FOUND → non-zero.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import PROJECT_ROOT
+from . import log
+from git_utils import newest_mtime
+
+FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
+TEST_DIR = PROJECT_ROOT / 'tests'
+SINGLE_DIR = TEST_DIR / 'e2e_single'
+CONVERT_DIR = TEST_DIR / 'e2e_convert_only'
+MULTI_DIR = TEST_DIR / 'e2e_multi'
+UNIT_DIR = TEST_DIR / 'unit'
+BLACKLIST_PATH = PROJECT_ROOT / 'run_blacklist.json'
+CACHE_DIR = TEST_DIR / 'cache'
+RESULTS_DIR = PROJECT_ROOT / 'results'
+
+# status values
+PASS = 'PASS'
+DIFF = 'DIFF'
+TIMEOUT = 'TIMEOUT'
+BUILD_FAIL = 'BUILD_FAIL'
+SKIP = 'SKIP'
+NOT_FOUND = 'NOT_FOUND'
+
+CONFIGS = [('gfortran', False), ('gfortran', True),
+           ('ifort', False), ('ifort', True)]
+
+
+@dataclass
+class RunResult:
+    test: str
+    fc: str
+    int8: bool
+    status: str
+    elapsed: float = 0.0
+    detail: str = ''  # short human note, e.g. "10 diffs" or build error tail
+
+    @property
+    def config(self) -> str:
+        return f"{'i8' if self.int8 else 'i4'}_{self.fc}"
+
+    def to_dict(self) -> dict:
+        return {'test': self.test, 'fc': self.fc, 'int8': self.int8,
+                'status': self.status, 'elapsed': round(self.elapsed, 2),
+                'detail': self.detail}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'RunResult':
+        return cls(test=d['test'], fc=d['fc'], int8=d['int8'],
+                   status=d['status'], elapsed=d.get('elapsed', 0.0),
+                   detail=d.get('detail', ''))
+
+
+# ── discovery ─────────────────────────────────────────────────
+def compiler_short(fc: str) -> str:
+    return Path(fc).stem
+
+
+def find_source(name: str) -> Path | None:
+    """Return the Fortran source path for a test across the category dirs."""
+    for ext in FORTRAN_EXTS:
+        for d in (SINGLE_DIR, CONVERT_DIR):
+            p = d / f'{name}{ext}'
+            if p.is_file():
+                return p
+    d = MULTI_DIR / name
+    if d.is_dir():
+        for ext in FORTRAN_EXTS:
+            for f in d.rglob(f'*{ext}'):
+                if f.is_file():
+                    return f
+    return None
+
+
+def discover_tests() -> list[str]:
+    tests: set[str] = set()
+    for d in (SINGLE_DIR, CONVERT_DIR):
+        if not d.is_dir():
+            continue
+        for entry in d.iterdir():
+            if entry.suffix.lower() in FORTRAN_EXTS:
+                tests.add(entry.stem)
+    if MULTI_DIR.is_dir():
+        for entry in MULTI_DIR.iterdir():
+            if entry.is_dir() and (entry / 'CMakeLists.txt').exists():
+                tests.add(entry.name)
+    return sorted(tests)
+
+
+def is_convert_only(name: str) -> bool:
+    """Convert-only tests are converted but not run; correctness is checked
+    by structural CHECK assertions (f2c_check) via the CMake convert target."""
+    src = find_source(name)
+    return bool(src) and 'CONVERT_ONLY' in src.read_text(errors='replace')
+
+
+def load_blacklist() -> dict[str, set[str]]:
+    if not BLACKLIST_PATH.exists():
+        return {}
+    with BLACKLIST_PATH.open() as f:
+        return {k: set(v) for k, v in json.load(f).items()}
+
+
+def intel_env() -> dict:
+    """Environment with Intel oneAPI loaded (ifort runtime), if available."""
+    env = {**os.environ}
+    ivar = '/opt/intel/oneapi/setvars.sh'
+    if os.path.isfile(ivar):
+        out = subprocess.run(f"bash -c 'source {ivar} 2>/dev/null && env'",
+                             shell=True, capture_output=True, text=True)
+        for line in out.stdout.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                env[k] = v
+    return env
+
+
+def txt_path(name: str, fc_short: str, int8: bool) -> Path:
+    return CACHE_DIR / f'{name}_{fc_short}_{"i8" if int8 else "i4"}.txt'
+
+
+# ── backend (CMake/Ninja/CTest) — the only place build details live ──
+def _build_dir(fc: str, int8: bool) -> Path:
+    # v2 prefix so v1's build_test_* dirs are never touched.
+    return PROJECT_ROOT / f'build_test_v2_{"i8" if int8 else "i4"}_{compiler_short(fc)}'
+
+
+def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
+               mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
+    """Run tests for one (fc, int8) configuration. Returns per-test results.
+
+    Results cached in results/*.json are reused when the fingerprint
+    (test source + src/ mtime) still matches — re-running unchanged tests
+    is instant.  This function is the build-system boundary: everything
+    CMake/Ninja/CTest specific lives inside it.
+    """
+    fc_short = compiler_short(fc)
+    build_dir = _build_dir(fc, int8)
+    blacklist = load_blacklist()
+    bl = blacklist.get(fc_short, set())
+
+    # missing tests
+    all_tests = discover_tests()
+    known = set(all_tests)
+    results: list[RunResult] = []
+    missing = [t for t in selected if t not in known]
+    active = [t for t in selected if t in known and t not in bl]
+    for t in missing:
+        results.append(RunResult(t, fc, int8, NOT_FOUND, detail='test not found'))
+    for t in sorted(set(selected) & bl):
+        results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
+
+    if not active:
+        return results
+
+    # ── fingerprint cache: reuse results/ when nothing changed ──
+    cached: list[RunResult] = []
+    to_build: list[str] = []
+    for t in active:
+        r = _load_cached(t, fc, int8)
+        if r is not None:
+            cached.append(r)
+        else:
+            to_build.append(t)
+    results += cached
+    if not to_build:
+        print(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
+              f"fresh — reused results/")
+        return results
+    active = to_build
+
+    if build_dir.exists():
+        shutil.rmtree(build_dir, ignore_errors=True)
+    build_env = intel_env()
+
+    _bt = {'debug': 'Debug', 'release': 'Release',
+           'd': 'Debug', 'r': 'Release'}[mode]
+
+    # ── CMake configure ──
+    cfg_cmd = ['cmake', '-G', 'Ninja', '-S', str(TEST_DIR), '-B', str(build_dir),
+               f'-DCMAKE_BUILD_TYPE={_bt}',
+               f'-DFC_COMPILER={fc_short}',
+               f'-DCMAKE_Fortran_COMPILER={fc}',
+               f'-DCMAKE_CXX_COMPILER={cc}',
+               f'-DINT8={"ON" if int8 else "OFF"}']
+    if int8:
+        cfg_cmd.append('-DREAL8=ON')
+    build_dir.mkdir(parents=True, exist_ok=True)
+    cfg_log = build_dir / 'cmake_config.log'
+    t0 = time.monotonic()
+    code, lines = _cmake(cfg_cmd, build_env, cfg_log)
+    if code != 0:
+        for r in _results_for(active, fc, int8, BUILD_FAIL,
+                              detail='cmake configure failed'):
+            results.append(r)
+        return results
+    elapsed = time.monotonic() - t0
+
+    # ── Build targets ──
+    todo = [t for t in active
+            if t not in set.union(*(blacklist.get(k, set())
+                                    for k in ('convert', 'build', 'diff')))
+            and t not in bl]
+    skip_extra = [t for t in active if t not in todo]
+    for t in skip_extra:
+        results.append(RunResult(t, fc, int8, SKIP, detail='blacklisted'))
+
+    cached_tests = _fortran_cache(todo, fc_short, int8)
+    targets = ([f'f2c_{t}_{fc_short}' for t in todo if t not in cached_tests
+                and not is_convert_only(t)] +
+               [f'f2c_{t}_cpp' for t in todo if not is_convert_only(t)] +
+               [f'f2c_{t}_convert' for t in todo if is_convert_only(t)])
+    if not targets:
+        return results  # everything cached/skipped
+
+    build_log = build_dir / 'cmake_build.log'
+    t1 = time.monotonic()
+    ninja_cmd = ['ninja', '-k', '0']
+    if jobs > 1:
+        ninja_cmd += ['-j', str(jobs)]
+    ninja_cmd += targets
+    code, _ = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir)
+    build_elapsed = time.monotonic() - t1
+
+    # Build success per target (artifact existence)
+    ok_targets: set[str] = set()
+    for t in targets:
+        lp, name = _target_label(t, fc_short)
+        if lp == 'f2c':
+            gd = build_dir / 'gen' / name
+            art = next(gd.glob('*.cpp'), None) if gd.is_dir() else None
+        elif lp == 'C++':
+            art = build_dir / 'gen' / name / f'f2c_{name}_cpp'
+        else:
+            art = build_dir / 'gen' / name / f'f2c_{name}_{fc_short}'
+        if art and art.exists():
+            ok_targets.add(t)
+
+    fail_targets = set(targets) - ok_targets
+    build_failed_tests = {_target_label(t, fc_short)[1] for t in fail_targets}
+    built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
+
+    # ── Run Fortran executables → cache outputs ──
+    _run_fortran_and_cache(built_tests, todo, fc_short, int8, build_dir)
+
+    # ── ctest (run-and-diff) ──
+    runnable = [t for t in todo if not is_convert_only(t)
+                and t not in build_failed_tests]
+    passed: set[str] = set()
+    diffed: set[str] = set()
+    timed_out: set[str] = set()
+    if runnable:
+        pattern = '|'.join(f'^{tn}$' for tn in runnable)
+        ctest_cmd = ['ctest', '--test-dir', str(build_dir)]
+        if jobs > 1:
+            ctest_cmd += ['-j', str(jobs)]
+        ctest_cmd += ['-R', pattern]
+        ctest_log = build_dir / 'ctest_output.log'
+        code, lines = _cmake(ctest_cmd, build_env, ctest_log)
+        for line in lines:
+            m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
+            if not m:
+                continue
+            name = m.group(1)
+            if '***Failed' in line:
+                diffed.add(name)
+            elif '***Timeout' in line:
+                timed_out.add(name)
+            elif ' Passed ' in line:
+                passed.add(name)
+
+    # ── Assemble results ──
+    for t in sorted(todo):
+        if t in build_failed_tests:
+            status, detail = BUILD_FAIL, 'build failed'
+        elif t in timed_out:
+            status, detail = TIMEOUT, 'ctest timeout'
+        elif t in diffed:
+            status, detail = DIFF, 'output diff'
+        elif t in passed or is_convert_only(t):
+            status, detail = PASS, ''
+        else:
+            status, detail = BUILD_FAIL, 'no artifact'
+        results.append(RunResult(t, fc, int8, status,
+                                 elapsed=build_elapsed, detail=detail))
+    return results
+
+
+def _results_for(tests: list[str], fc: str, int8: bool,
+                 status: str, detail: str) -> list[RunResult]:
+    return [RunResult(t, fc, int8, status, detail=detail) for t in tests]
+
+
+def _target_label(t: str, fc_short: str) -> tuple[str, str]:
+    if t.endswith('_convert'):
+        return 'f2c', t.removeprefix('f2c_').removesuffix('_convert')
+    if t.endswith('_cpp'):
+        return 'C++', t.removeprefix('f2c_').removesuffix('_cpp')
+    return 'Fortran', t.removeprefix('f2c_').removesuffix(f'_{fc_short}')
+
+
+def _cmake(cmd: list[str], env: dict, log_path: Path,
+           cwd: Path = PROJECT_ROOT) -> tuple[int, list[str]]:
+    """Run a subprocess, tee output to *log_path*, return (rc, lines)."""
+    lines: list[str] = []
+    with log_path.open('w', encoding='utf-8') as lf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True,
+                             bufsize=1, env=env, cwd=cwd)
+        assert p.stdout is not None
+        for raw in p.stdout:
+            line = raw.rstrip()
+            lines.append(line)
+            lf.write(line + '\n')
+            lf.flush()
+        rc = p.wait()
+    return rc, lines
+
+
+def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
+    """Return tests whose cached .txt is fresh (skip Fortran build)."""
+    cached: set[str] = set()
+    for t in todo:
+        if is_convert_only(t):
+            continue
+        txt = txt_path(t, fc_short, int8)
+        src = find_source(t)
+        if txt.is_file() and src is not None \
+                and txt.stat().st_mtime >= src.stat().st_mtime:
+            cached.add(t)
+    return cached
+
+
+def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
+                           fc_short: str, int8: bool, build_dir: Path) -> None:
+    """Run Fortran executables of freshly built tests, cache stdout .txt."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    for t in sorted(built_tests & set(todo)):
+        if is_convert_only(t):
+            continue
+        cache_path = txt_path(t, fc_short, int8)
+        if cache_path.exists():
+            continue
+        exe = build_dir / 'gen' / t / f'f2c_{t}_{fc_short}'
+        if not exe.is_file():
+            continue
+        try:
+            r = subprocess.run([str(exe)], capture_output=True, text=True,
+                               errors='replace', timeout=10,
+                               stdin=subprocess.DEVNULL, cwd=build_dir)
+            output = r.stdout
+            if r.stderr:
+                output += '\n' + r.stderr
+            cache_path.write_text(output, encoding='utf-8')
+        except subprocess.TimeoutExpired:
+            cache_path.write_text('', encoding='utf-8')
+
+
+# ── aggregate API (used by run.py CLI, tdd, edd) ──────────────
+def run_all(tests: list[str] | None = None, fc: str | None = None,
+            int8: int | None = None, jobs: int = 16,
+            mode: str = 'release', cc: str = 'g++') -> list[RunResult]:
+    """Run the requested tests across the requested configs.
+
+    ``tests=None`` → all discovered tests. ``fc`` / ``int8`` filter configs
+    (None = all).  Returns flat per-(test, config) results.
+    """
+    if tests is None:
+        tests = discover_tests()
+    elif isinstance(tests, str):
+        tests = [tests]
+    int8_modes = [False, True] if int8 is None else ([True] if int8 == 8 else [False])
+    fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
+    results: list[RunResult] = []
+    for i8 in int8_modes:
+        for f in fc_list:
+            results += run_config(f, i8, tests, jobs=jobs, mode=mode, cc=cc)
+    return results
+
+
+def _fingerprint(test: str) -> str:
+    """Cache fingerprint: newest mtime of the test source, src/ .py and
+    runtime .h — any of them changing invalidates cached results."""
+    src = find_source(test)
+    m = src.stat().st_mtime if src else 0.0
+    m = max(m, newest_mtime(PROJECT_ROOT, 'src/**/*.py'))
+    m = max(m, newest_mtime(PROJECT_ROOT, 'src/runtime/*.h'))
+    return f'{m:.6f}'
+
+
+def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
+    """Reuse results/<test>_<config>.json when the fingerprint matches."""
+    p = RESULTS_DIR / f'{test}_{"i8" if int8 else "i4"}_{compiler_short(fc)}.json'
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if d.get('fingerprint') != _fingerprint(test):
+        return None
+    return RunResult.from_dict(d)
+
+
+def save_results(results: list[RunResult], results_dir: Path) -> None:
+    results_dir.mkdir(parents=True, exist_ok=True)
+    for r in results:
+        d = r.to_dict()
+        d['fingerprint'] = _fingerprint(r.test)
+        (results_dir / f'{r.test}_{r.config}.json').write_text(
+            json.dumps(d, indent=2), encoding='utf-8')
+
+
+def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:
+    """Group failing results: ``{test: {"configs": [...], "fail_type": str}}``.
+
+    fail_type is the worst status across configs, mapped to the todo_v2
+    vocabulary (BUILD_FAIL / DIFF / TIMEOUT / ...).
+    """
+    FAIL_TYPE_RANK = {BUILD_FAIL: 3, DIFF: 2, TIMEOUT: 1}
+    out: dict[str, dict] = {}
+    for r in results:
+        if r.status not in (PASS, SKIP):
+            e = out.setdefault(r.test, {'configs': [], 'fail_type': 'OTHER'})
+            e['configs'].append(r.config)
+            rank = FAIL_TYPE_RANK.get(r.status, 0)
+            if FAIL_TYPE_RANK.get(e['fail_type'], 0) < rank:
+                e['fail_type'] = r.status
+    return out
+
+
+def summary(results: list[RunResult]) -> str:
+    from collections import Counter
+    c = Counter(r.status for r in results)
+    parts = [f"{log.color(f'{c.get(PASS, 0)}', 'green')} PASS",
+             f"{log.color(f'{c.get(DIFF, 0)}', 'yellow')} DIFF",
+             f"{log.color(f'{c.get(BUILD_FAIL, 0)}', 'red')} BUILD_FAIL",
+             f"{log.color(f'{c.get(TIMEOUT, 0)}', 'yellow')} TIMEOUT",
+             f"{c.get(SKIP, 0)} SKIP"]
+    return f"{len(results)} tests: " + ', '.join(parts)

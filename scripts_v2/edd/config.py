@@ -1,0 +1,147 @@
+"""Config loading, EDD tuning knobs, external script resolution.
+
+The config JSON schema is identical to v1 (``source_dirs`` / ``target_dir``
+/ ``build_script`` / ``benchmark_script`` / ``setup_script`` / ``fc`` /
+``pipeline_args`` / ``include_dirs`` / ``jobs``), plus the root
+``config.json`` ``edd`` section for retry/fix tuning.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .log import C, ts
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# ── EDD tuning (root config.json "edd" section) ───────────────
+RETRY_RESET_STATES_DEFAULT = ('WIP', 'BUILD_FAIL', 'CRASHED',
+                              'DIFF', 'SLOW', 'TIMEOUT')
+FIX_TRIGGER_STATES_DEFAULT = ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW', 'TIMEOUT')
+
+
+@dataclass
+class Tuning:
+    """Effective EDD tuning values; falls back to defaults per key."""
+    retry_reset_states: tuple[str, ...] = RETRY_RESET_STATES_DEFAULT
+    fix_trigger_states: tuple[str, ...] = FIX_TRIGGER_STATES_DEFAULT
+    max_fix_attempts: int = 2
+    max_verify_retries: int = 3
+
+    @classmethod
+    def load(cls) -> 'Tuning':
+        try:
+            root_cfg = json.loads((PROJECT_ROOT / 'config.json').read_text())
+        except (OSError, json.JSONDecodeError):
+            return cls()
+        t = cls()
+        edd = root_cfg.get('edd')
+        if not isinstance(edd, dict):
+            return t
+        if isinstance(edd.get('retry_reset_states'), (list, tuple)) \
+                and edd['retry_reset_states']:
+            t.retry_reset_states = tuple(edd['retry_reset_states'])
+        if isinstance(edd.get('fix_trigger_states'), (list, tuple)) \
+                and edd['fix_trigger_states']:
+            t.fix_trigger_states = tuple(edd['fix_trigger_states'])
+        for key, attr in (('max_fix_attempts', 'max_fix_attempts'),
+                          ('max_verify_retries', 'max_verify_retries')):
+            v = edd.get(key)
+            if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                setattr(t, attr, v)
+        return t
+
+
+# ── Config loading ────────────────────────────────────────────
+def load_config(config_path: Path) -> dict:
+    """Load project config JSON, resolve paths relative to its directory."""
+    if not config_path.exists():
+        print(f"{ts()} {C['red']}ERROR:{C['reset']} config not found: {config_path}",
+              file=sys.stderr)
+        sys.exit(1)
+    cfg = json.loads(config_path.read_text())
+    cfg['_config_dir'] = config_path.resolve().parent
+
+    if 'target_dir' in cfg:
+        cfg['target_dir'] = Path(cfg['target_dir']).resolve()
+    else:
+        cfg['target_dir'] = cfg['_config_dir']
+
+    resolve = lambda p: str(cfg['_config_dir'] / p) if not Path(p).is_absolute() else p
+    cfg['source_dirs'] = [resolve(d) for d in cfg.get('source_dirs', [])]
+    cfg['include_dirs'] = [resolve(d) for d in cfg.get('include_dirs', [])]
+    cfg.setdefault('fc', 'gfortran')
+    cfg.setdefault('pipeline_args', [])
+    return cfg
+
+
+def resolve_script(path_str: str, cfg: dict) -> Path:
+    """Resolve a script path from config (relative to config dir)."""
+    p = Path(path_str)
+    if p.is_absolute():
+        return p
+    return cfg.get('_config_dir', PROJECT_ROOT) / p
+
+
+# ── External scripts ──────────────────────────────────────────
+def import_builder(cfg: dict):
+    """Import the build script module from cfg['build_script'].
+
+    Contract (same as v1): the module must export ``BINARY_NAME`` and
+    ``_get_flags`` / ``_setup_build_dir`` / ``_build_fort`` / ``_build_mixed``
+    / ``_regenerate_makefiles``.
+    """
+    script = cfg.get('build_script')
+    if not script:
+        print(f"{ts()} {C['red']}ERROR:{C['reset']} config must specify 'build_script'",
+              file=sys.stderr)
+        sys.exit(1)
+    script_path = resolve_script(script, cfg)
+    sys.path.insert(0, str(script_path.parent))
+    mod = importlib.import_module(script_path.stem)
+    if not hasattr(mod, 'BINARY_NAME'):
+        mod.BINARY_NAME = 'nastran'
+    return mod
+
+
+def benchmark_script_path(cfg: dict) -> Path:
+    script = cfg.get('benchmark_script')
+    if not script:
+        print(f"{ts()} {C['red']}ERROR:{C['reset']} config must specify 'benchmark_script'",
+              file=sys.stderr)
+        sys.exit(1)
+    return resolve_script(script, cfg)
+
+
+def run_setup_if_needed(cfg: dict) -> None:
+    """Run setup_script if any source_dir is missing or empty."""
+    script = cfg.get('setup_script')
+    if not script:
+        return
+    for sd in cfg.get('source_dirs', []):
+        d = Path(sd)
+        if not d.exists() or not any(d.iterdir()):
+            break
+    else:
+        return  # all source dirs present
+
+    script_path = resolve_script(script, cfg)
+    if not script_path.exists():
+        print(f"{ts()} {C['yellow']}WARNING:{C['reset']} setup_script not found: {script_path}")
+        return
+    print(f"{ts()} 运行 setup_script: {script_path.name} ...")
+    result = subprocess.run([sys.executable, str(script_path)],
+                            cwd=PROJECT_ROOT, capture_output=True, text=True)
+    if result.stdout:
+        for line in result.stdout.splitlines():
+            print(f"  {line}")
+    if result.returncode != 0:
+        print(f"{ts()} {C['red']}ERROR:{C['reset']} setup_script 失败")
+        if result.stderr:
+            print(f"  {result.stderr[:500]}")
+        sys.exit(1)
+    print(f"{ts()} {C['green']}setup OK{C['reset']}")

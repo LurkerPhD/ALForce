@@ -4,11 +4,15 @@ Four formats, verified/committed separately (same rules as v1):
 
     format        location                        verification
     -----------   -----------------------------   ----------------
-    unit          tests/unit/test_gap_<stem>.py   pytest must FAIL
+    unit          tests/unit/test_gap_<cause>.py  pytest must FAIL
     convert_only  tests/e2e_convert_only/<name>.f test.py FAIL (no Fortran exe)
     e2e_single    tests/e2e_single/<name>.f       test.py FAIL + Fortran binary
     e2e_multi     tests/e2e_multi/<name>/…        test.py FAIL + Fortran binary
                                                   + CMakeLists/f2c_convert.txt
+
+The gap prefix is fixed at ``gap_`` (``test_gap_`` for unit tests); the
+part after the prefix is chosen by the extracting agent from the
+reproduced error cause, never the stem.
 """
 
 

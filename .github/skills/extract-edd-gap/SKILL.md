@@ -323,21 +323,28 @@ convert_only 或单元测试更便宜且同样有决定性。
 **对于单文件案例**（差距隔离在一个 `.f` 文件中）：
 
 ```fortran
-C gap_wh_<stem>.f — 来源: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
+C gap_<原因描述>.f — 来源: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
 C 生产周期: <stem>  失败: <BUILD_FAIL|DIFF>
 C Fortran:   通过 (编译并运行)
 C deepf2c:   失败 (<failure_mode>)
-      PROGRAM GAP_WH_<STEM>
+      PROGRAM GAP_<原因描述>
       <提取的声明和逻辑>
       PRINT *, <结果>
       END
 ```
 
-直接放在 `tests/gap_wh_<stem>.f` 中。
+**命名规则：** 文件名/目录名必须保留 `gap_` 前缀（单元测试为 `test_gap_` 前缀），
+前缀之后根据复现的错误原因取简短、有意义的描述性名字（如 `gap_common_member_order.f`、
+`gap_implicit_type_conflict.f`），**禁止用 stem 作名字**（`gap_<stem>` 不允许）。
+同一原因已有同名案例时依次递增 `_2`、`_3`。
+
+直接放在 `tests/e2e_single/gap_<原因描述>.f` 中（或按格式阶梯放入
+`tests/unit/test_gap_<原因描述>.py` / `tests/e2e_convert_only/gap_<原因描述>.f` /
+`tests/e2e_multi/gap_<原因描述>/`）。
 
 **对于多文件案例**（跨文件交互、COMMON 块副作用）：
 
-创建 `tests/gap_wh_<stem>/` 包含：
+创建 `tests/e2e_multi/gap_<原因描述>/` 包含：
 - `CMakeLists.txt`——**模仿** `tests/gap_cross_file_var/CMakeLists.txt`
 - `f2c_convert.txt`——列出要转换为 C++ 的 `.f` 文件
 - 多个 `.f` 文件——复现该差距的最小集合
@@ -355,16 +362,17 @@ include(../cmake/deepf2c_test.cmake)
 
 ```bash
 # 1. Fortran 编译与执行
-gfortran tests/gap_wh_<stem>.f -o /tmp/t && /tmp/t
+gfortran tests/e2e_single/gap_<原因描述>.f -o /tmp/t && /tmp/t
 
 # 2. deepf2c 流水线——必须 FAIL
-python3 run.py --filter gap_wh_<stem> 2>&1 | grep -E 'FAIL|DIFF'
+python3 run.py --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
-如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），**立即提交**：
+如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），交由脚本验证并提交
+（edd --fix 的 gap_verify_* / gap_commit 模块处理；agent 不做 git 操作）：
 
 ```bash
-git add tests/gap_wh_<stem>.*   # 或 tests/gap_wh_<stem>/
+git add tests/gap_<原因描述>.*   # 或 tests/e2e_multi/gap_<原因描述>/
 git commit -m "gap: <stem> — <简短失败描述>"
 ```
 
@@ -418,11 +426,9 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 1. **精简 Fortran 源文件** → 只保留触发 bug 的语法结构
 2. **如果精简后测试 PASS（不再触发 bug）**，说明删掉了关键部分 → 找回被删的部分，更谨慎地删
 3. **如果单文件无法触发，检查是否有跨文件依赖（COMMON、INCLUDE、USE 等）**
-   → 创建 `tests/gap_wh_<stem>/` 目录，包含所有相关文件 + CMakeLists.txt + f2c_convert.txt
+   → 创建 `tests/e2e_multi/gap_<原因描述>/` 目录，包含所有相关文件 + CMakeLists.txt + f2c_convert.txt
    → 参见 `tests/multi_*` 目录了解多文件测试案例的格式
-4. **如果以上均失败，直接将完整的原始 Fortran 源文件复制到 `tests/gap_wh_<stem>.f`**
-   → 不要做任何精简，保留完整的原文件内容
-   → 即使是完整文件，也是一个有效的测试案例
+4. **如果以上均失败，直接将完整的原始 Fortran 源文件复制到 `tests/e2e_single/gap_<原因描述>.f`**，去掉call等和其他文件关联的语句（用continue代替），写一个简单的 `PROGRAM` 包裹起来，看是否能复现 bug
 5. **如果完整原文件测试也 PASS（与 edd loop 结果矛盾）**，说明 bug 是跨 stem 交互造成的
    → 创建多文件测试案例，包含这个 stem 和所有依赖的其他 stem 源文件
 6. **如果多文件测试仍然 PASS**，说明需要完整的项目上下文（COMMON 块跨 10+ 文件的累积交互）。

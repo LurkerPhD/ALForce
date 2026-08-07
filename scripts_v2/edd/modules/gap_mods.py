@@ -26,7 +26,14 @@ def not_gap_done(ctx) -> bool:
 
 
 def gap_prefix(ctx) -> str:
-    return 'gap_' if ctx.baseline else f'gap_{ctx.stem}'
+    """Prefix for gap tests created by THIS extraction session.
+
+    The name after ``gap_`` is chosen by the agent from the reproduced
+    error (never the stem); the script only recognizes the fixed prefix,
+    so it can pick up the agent's files without knowing the name in
+    advance.  Existing (tracked) tests are off-limits — see gap_verify_a.
+    """
+    return 'gap_'
 
 
 # ── modules ───────────────────────────────────────────────────
@@ -80,15 +87,20 @@ def gap_agent_extract(ctx) -> str:
 
 @register
 def gap_verify_a(ctx) -> str:
-    """Agent must not touch protected paths; rollback + retry on violation."""
+    """Agent must not touch protected paths; rollback + retry on violation.
+
+    Tracked tests/ files are off-limits regardless of name: with the
+    agent-chosen gap names the script can no longer distinguish "this
+    stem's old gap test" from any other tracked test, so any
+    modification/deletion of an existing test is a violation.  New tests
+    are untracked files and are collected by gap_collect_tests.
+    """
     root = PROJECT_ROOT
     gs = git_status_all(root)
     t = gs['by_type']
-    pfx = gap_prefix(ctx)
     ok = True
-    old_test_mods = [f for f in t['modified']['tests']['all']
-                     + t['deleted']['tests']['all']
-                     if not gap_mod.is_gap_test_path(f, pfx)]
+    old_test_mods = (t['modified']['tests']['all']
+                     + t['deleted']['tests']['all'])
     ok &= gverify(not old_test_mods,
                   f'Agent modified existing test files: {old_test_mods}',
                   root, 'tests')
@@ -112,12 +124,15 @@ def gap_verify_a(ctx) -> str:
 
 @register
 def gap_collect_tests(ctx) -> str:
-    """Classify the changed tests/ files into the format ladder."""
+    """Classify the NEW tests/ files (untracked) into the format ladder.
+
+    Only untracked files count as this session's gap tests: the agent
+    creates them (name = gap_ + cause description), and any change to an
+    existing tracked test was already rejected by gap_verify_a.
+    """
     root = PROJECT_ROOT
     gs = git_status_all(root)
-    changed = set(gs['by_type']['modified']['tests']['all']
-                  + gs['by_type']['untracked']['tests']['all']
-                  + gs['by_type']['deleted']['tests']['all'])
+    changed = set(gs['by_type']['untracked']['tests']['all'])
     ctx.gap_tests = {}
     for t in sorted(changed):
         fmt, tname, cpath = gap_mod.classify_gap_test_path(t, gap_prefix(ctx))
@@ -194,12 +209,12 @@ def gap_commit(ctx) -> str:
     #
     # The entry id MUST match the actual test name — tdd dispatches by it
     # (unit tests → tests/unit/<id>.py via unit_pytest; e2e tests → the
-    # suite lookup in verify_regression).  A previous fix cycle for the
-    # same stem may already own the base id (gap_<stem> / gap_baseline,
-    # possibly a stale done entry from an unrelated earlier gap) —
-    # add_entry() only appends when the id is absent, so retry with an
-    # increasing numeric suffix (gap_<stem>_2, _3, ...) until registration
-    # succeeds.  A fixed base id silently fails registration, then
+    # suite lookup in verify_regression).  The id is the agent-chosen
+    # descriptive test name (gap_<cause>); a previous fix cycle may have
+    # left a stale entry with the same id (done or open) — add_entry()
+    # only appends when the id is absent, so retry with an increasing
+    # numeric suffix (<name>_2, _3, ...) until registration succeeds.
+    # A fixed base id silently fails registration, then
     # tdd_loop --entry short-circuits on the stale non-open entry
     # (todo_focus_entry EXITs) while gap_verify_tdd misreads the old
     # entry as "fixed" — src/ never gets repaired and the baseline keeps

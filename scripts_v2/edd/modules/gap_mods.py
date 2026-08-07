@@ -190,17 +190,35 @@ def gap_commit(ctx) -> str:
         log.ok(f"Committed gap test: {msg}")
     else:
         log.warn(f"git commit gap: {out[-200:]}")
-    # Register in todo_v2.yml (kind = gap format) for the tdd phase
+    # Register in todo_v2.yml (kind = gap format) for the tdd phase.
+    #
+    # The entry id MUST match the actual test name — tdd dispatches by it
+    # (unit tests → tests/unit/<id>.py via unit_pytest; e2e tests → the
+    # suite lookup in verify_regression).  A previous fix cycle for the
+    # same stem may already own the base id (gap_<stem> / gap_baseline,
+    # possibly a stale done entry from an unrelated earlier gap) —
+    # add_entry() only appends when the id is absent, so retry with an
+    # increasing numeric suffix (gap_<stem>_2, _3, ...) until registration
+    # succeeds.  A fixed base id silently fails registration, then
+    # tdd_loop --entry short-circuits on the stale non-open entry
+    # (todo_focus_entry EXITs) while gap_verify_tdd misreads the old
+    # entry as "fixed" — src/ never gets repaired and the baseline keeps
+    # failing (observed 2026-08-07: 16 consecutive gap commits with no
+    # tdd fix for mis/mpyl.f).
     first_fmt = sorted(ctx.gap_tests)[0]
-    gap_name = f'gap_{ctx.stem}' if not ctx.baseline else ctx.report_id
+    first_test = sorted(ctx.gap_tests[first_fmt])[0]
     import time
-    entry = todo_v2.Entry(
-        id=gap_name, status='open', kind=first_fmt, stem=ctx.stem,
-        test=gap_name, fail_type=ctx.fail_status, configs=[],
-        created=time.strftime('%Y-%m-%d %H:%M:%S'))
-    todo_v2.add_entry(root / 'todo_v2.yml', entry)
+    entry_id = first_test
+    suffix = 2
+    while not todo_v2.add_entry(root / 'todo_v2.yml', todo_v2.Entry(
+            id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
+            test=entry_id, fail_type=ctx.fail_status, configs=[],
+            created=time.strftime('%Y-%m-%d %H:%M:%S'))):
+        entry_id = f'{first_test}_{suffix}'
+        suffix += 1
+    log.info(f"registered todo entry {entry_id} ({first_fmt})")
     ctx.gap_done = True
-    ctx.gap_entry_id = gap_name
+    ctx.gap_entry_id = entry_id
     return NEXT
 
 

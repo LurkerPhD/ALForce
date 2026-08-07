@@ -2611,6 +2611,28 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
+// ── Character array format ──
+// Fortran:  CHARACTER*1 FMT(10);  DATA FMT/'(5I5)    '/;  WRITE(6, FMT) val
+// C++:      f2c::write(6, fmt), val;
+// A CHARACTER array may serve as the format specification: its elements
+// are concatenated (in array order, each at its declared length) into a
+// format string.  Trailing blanks in a format specification are ignored
+// by the Fortran format processor, so they are trimmed here.
+template<size_t M, int N>
+inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        const f2c::fstring<M>& el = fmt_arr[ai];
+        _fmt_buf.append(el.data(), M);
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_flush_fortran_unit(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
 // ── Unformatted WRITE helper ───────────────────────────────────
 // Usage: f2c::write(10).unformatted(), val;
 // The .unformatted() marks the builder; operator, writes binary.

@@ -692,6 +692,11 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         # declared inside the entry function too — the parent's local decl
         # is not visible here.  Seed entry_declared from the symbol table so
         # emit_equiv_aliases emits the aliases against declared bases.
+        # Members that will be buffer-redirected (pure-local-array components
+        # with no owning anchor) are re-declared by emit_equiv_aliases as
+        # `auto x = f2c::arr<...>(buffer ...)` views — pre-declaring them
+        # here would produce a conflicting duplicate declaration.
+        _redirected: set = set()
         _gs = ctx.global_symbols
         for _grp in equiv_groups:
             for _mem in _grp:
@@ -726,8 +731,26 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                             name=_cname, type=_msym.cpp_type, init="{0}"))
                         existing_var_names.add(_cname.lower())
         from src.lowering.equiv_hir import emit_equiv_aliases
-        emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
-                           symtab=ctx.global_symbols, int_width=ctx.int_width)
+        _redirected = emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
+                                         symtab=ctx.global_symbols, int_width=ctx.int_width)
+        # Remove the raw pre-declared CppVarDecls for buffer-redirected names
+        # — emit_equiv_aliases already re-declared them as buffer views, and
+        # both would collide.
+        if _redirected:
+            _red_low = {_r.lower() for _r in _redirected}
+            entry_body = [s for s in entry_body
+                          if not (isinstance(s, CppVarDecl)
+                                  and s.name.lower() in _red_low
+                                  and isinstance(s.type, CppArrayType))]
+        # The parent unit hoists EQUIVALENCE buffers to file scope when the
+        # unit has ENTRY points, so every entry shares one storage sequence.
+        # emit_equiv_aliases also emits a local buffer declaration here; drop
+        # it and keep the views bound to the file-scope buffer.
+        entry_body = [s for s in entry_body
+                      if not (isinstance(s, CppVarDecl)
+                              and s.name.startswith('_f2c_equiv_')
+                              and isinstance(s.type, CppArrayType)
+                              and s.type.is_c_array)]
 
     # ── COMMON refs ──
     from src.lowering.common_hir import build_common_bindings
@@ -822,5 +845,4 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         body=entry_body,
         is_bind_c=bool(hu.is_bind_c),
     )
-
 

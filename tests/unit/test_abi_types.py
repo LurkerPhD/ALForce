@@ -47,7 +47,7 @@ class TestArray:
     def test_view(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
                            extents=["4", "8"], is_view=True)
-        assert type_to_string(arr) == "f2c::arr_view<f2c_real, 2>"
+        assert type_to_string(arr) == "f2c::arr<f2c_real, 2>"
 
     def test_assumed_size_keeps_rank(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),

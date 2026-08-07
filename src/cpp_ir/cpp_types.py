@@ -51,7 +51,7 @@ class CppFundamentalType(CppType):
 
 @dataclass
 class CppArrayType(CppType):
-    """Column-major array type (``f2c::arr<T, N>`` or ``f2c::arr_view<T, N>``).
+    """Column-major array type (``f2c::arr<T, N>``).
 
     ``extents`` holds the dimension-size expressions as strings
     (e.g. ``["10", "n", "*"]``).  Empty extents means assumed-size.
@@ -63,7 +63,8 @@ class CppArrayType(CppType):
     element_type: CppType = field(default_factory=CppFundamentalType)
     extents: List[str] = field(default_factory=list)
     lower_bounds: List[str] = field(default_factory=list)
-    is_view: bool = False  # True → arr_view (non-owning), False → arr (owning)
+    is_view: bool = False  # semantic marker: constructed from raw pointer (non-owning view)
+    is_c_array: bool = False  # raw C array syntax `T name[N]` (byte buffers, no runtime wrapper)
     is_assumed_size: bool = False
     is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
 

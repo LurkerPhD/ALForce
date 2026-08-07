@@ -974,7 +974,7 @@ class LowerToCppIRPass(Pass):
             if vname in existing_fsv_names:
                 continue
             # Skip EQUIVALENCE'd variables — equivalence lowering handles
-            # them separately via arr_view/alias into shared buffers.
+            # them separately via arr/alias into shared buffers.
             if vname in equiv_var_names:
                 continue
             # Check if this is a SAVE'd variable via global_symbols
@@ -1060,8 +1060,9 @@ class LowerToCppIRPass(Pass):
             emit_equiv_aliases(body, equiv_groups, declared,
                                symtab=ctx.global_symbols, int_width=ctx.int_width)
             # Hoist equivalence BUFFER to file scope when any member is
-            # SAVE'd (e.g. DATA-initialized).  The buffer provides shared
-            # static storage; local arr_view aliases point into it.
+            # SAVE'd (e.g. DATA-initialized), or when the unit has ENTRY
+            # points.  In both cases the buffer provides shared static
+            # storage; local arr aliases point into it.
             # Individual SAVE'd members must NOT be hoisted separately
             # (equiv_var_names check in SAVE hoisting above prevents that).
             if equiv_var_names:
@@ -1070,7 +1071,7 @@ class LowerToCppIRPass(Pass):
                     getattr(ctx.global_symbols[vn], 'is_save', False)
                     for vn in equiv_var_names
                 )
-                if _any_equiv_save:
+                if _any_equiv_save or hu.entries:
                     _new_body = []
                     # Collect primaries of EQUIVALENCE groups whose storage
                     # must persist: when ANY member of a group is SAVE'd
@@ -1085,7 +1086,7 @@ class LowerToCppIRPass(Pass):
                     # COMMON member (directly or through a chain) shares the
                     # COMMON storage, which is inherently static — SAVE has
                     # no effect on it.  Hoisting such an alias to file scope
-                    # would emit 'static auto z = arr_view(...core.data()...)'
+                    # would emit 'static auto z = arr(...core.data()...)'
                     # while 'core' exists only inside the function body
                     # (F2C_COMMON binding) → compile error.  Collect the
                     # transitive closure of COMMON-anchored names.
@@ -1154,6 +1155,7 @@ class LowerToCppIRPass(Pass):
                             file_static_vars.append(CppGlobalVar(
                                 name=_s.name, type=_s.type,
                                 is_static=True, is_extern=False, init=_init_s,
+                                alignas=_s.alignas,
                             ))
                             continue
                         if (isinstance(_s, CppVarDecl)

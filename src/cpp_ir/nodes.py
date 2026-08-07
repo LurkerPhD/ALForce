@@ -141,6 +141,7 @@ class CppVarDecl(CppStatement):
     is_const: bool = False
     is_constexpr: bool = False
     is_extern: bool = False
+    alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     comment: str = ""                    # Fortran variable name for annotation
     lead_comment: str = ""               # standalone comment line emitted before the decl
 
@@ -273,6 +274,7 @@ class CppGlobalVar:
     is_extern: bool = True
     is_static: bool = False  # file-scope static (for entry shared locals)
     is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
+    alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     init: Optional[str] = None
 
 

@@ -152,9 +152,6 @@ class TestTypeNameHelpers:
     def test_arr_type_name(self):
         assert arr_type_name("f2c_real", 2) == "f2c::arr<f2c_real, 2>"
 
-    def test_arr_view_type_name(self):
-        assert arr_type_name("f2c_real", 1, is_view=True) == "f2c::arr_view<f2c_real, 1>"
-
     def test_arr_assumed_size(self):
         assert arr_type_name("f2c_real", 1, assumed_size=True) == "f2c::arr<f2c_real, 0>"
 
@@ -178,9 +175,8 @@ class TestTypeNameHelpers:
         assert not is_fstring_type_name("f2c::arr<f2c_real, 1>")
 
     def test_arr_template_constants(self):
-        from src.type_mapping import ARR_TEMPLATE, ARR_VIEW_TEMPLATE
+        from src.type_mapping import ARR_TEMPLATE
         assert ARR_TEMPLATE == "f2c::arr"
-        assert ARR_VIEW_TEMPLATE == "f2c::arr_view"
 
 
 

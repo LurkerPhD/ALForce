@@ -6,7 +6,6 @@
 //   _view_ptr!=nullptr  — non-owning view (raw pointer, _lb support)
 //
 // 1-based Fortran-style () indexing everywhere.
-// arr_view<T,N> is kept as a using alias for backward compatibility.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 
@@ -95,7 +94,6 @@ struct arr {
         }
         return *this;
     }
-    arr& operator=(arr&&) = default;
 
     // Owning: construct with dimensions, zero-initialized
     explicit arr(std::array<int, N> dims) : _dims(dims) {
@@ -825,16 +823,10 @@ inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>&
     return result;
 }
 
-// ── arr_view alias (kept for backward compatibility) ──
-template<typename T, int N = 1> using arr_view = arr<T, N>;
-
 // ── Convenience aliases ──
 template<typename T> using arr1d_v2 = arr<T, 1>;
 template<typename T> using arr2d_v2 = arr<T, 2>;
 template<typename T> using arr3d_v2 = arr<T, 3>;
-template<typename T> using arr_view1d = arr<T, 1>;
-template<typename T> using arr_view2d = arr<T, 2>;
-template<typename T> using arr_view3d = arr<T, 3>;
 
 // ── ASSOCIATED intrinsic for f2c::arr ──
 // Returns true if arr has allocated storage (capacity > 0)

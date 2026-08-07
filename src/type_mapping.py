@@ -174,8 +174,9 @@ def double_precision_size(flags: TypeMappingFlags = None) -> int:
 # ═══════════════════════════════════════════════════════════════
 
 # Template identifiers for runtime array wrappers (used without <args>).
+# f2c::arr is the single runtime array type: owning when constructed from
+# storage, non-owning view when constructed from a raw pointer.
 ARR_TEMPLATE = "f2c::arr"
-ARR_VIEW_TEMPLATE = "f2c::arr_view"
 
 
 def fstring_type_name(length: int) -> str:
@@ -198,14 +199,14 @@ def resolve_len_name() -> str:
     return "::f2c::resolve_len"
 
 
-def arr_type_name(elem_name: str, ndim: int, is_view: bool = False,
+def arr_type_name(elem_name: str, ndim: int,
                   assumed_size: bool = False, omit_rank: bool = False) -> str:
-    """C++ runtime array type name (f2c::arr / f2c::arr_view).
+    """C++ runtime array type name (f2c::arr).
 
     ``assumed_size`` emits a 0 rank (unknown extent); ``omit_rank`` emits
     the single-argument form ``f2c::arr<elem>`` (default rank template arg).
     """
-    prefix = ARR_VIEW_TEMPLATE if is_view else ARR_TEMPLATE
+    prefix = ARR_TEMPLATE
     if assumed_size:
         return f"{prefix}<{elem_name}, 0>"
     if omit_rank:
@@ -373,8 +374,8 @@ def _cpp_type_to_name(t: CppType) -> str:
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = _cpp_type_to_name(t.element_type)
-        # f2c::arr<elem, N>  or  f2c::arr_view<elem, N>
-        return arr_type_name(elem, len(t.extents), is_view=t.is_view,
+        # f2c::arr is the single array type (owning or view).
+        return arr_type_name(elem, len(t.extents),
                              assumed_size=t.is_assumed_size)
     if isinstance(t, CppPointerType):
         if t.is_function:

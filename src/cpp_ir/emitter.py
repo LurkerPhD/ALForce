@@ -62,12 +62,26 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
         prefix += "const "
     if stmt.is_extern:
         prefix += "extern "
+    if stmt.alignas:
+        prefix += f"alignas({stmt.alignas}) "
     cpp_type_str = emit_type(stmt.type)
     cpp_type = stmt.type
     comment = f"  // {stmt.comment}" if stmt.comment else ""
 
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         dim_args = ", ".join(cpp_type.extents)
+        if cpp_type.is_c_array:
+            # Raw C array syntax: `T name[N]` (byte buffers).  The alignas
+            # prefix (if any) sits before the type.  An init (e.g. "{}" for
+            # zero-filled byte storage) is appended as ` = {init}`.
+            elem_str = emit_type(cpp_type.element_type)
+            init_suffix = ""
+            if stmt.init_expr is not None:
+                init_suffix = f" = {stmt.init_expr.render(emit_type)}"
+            elif stmt.init is not None:
+                init_suffix = f" = {stmt.init}"
+            lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}]{init_suffix};{comment}")
+            return
         if stmt.init_expr is not None:
             init = f" = {stmt.init_expr.render(emit_type)}"
         else:
@@ -192,12 +206,19 @@ def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
         prefix = "static "
     elif stmt.is_extern:
         prefix = "extern "
+    if stmt.alignas:
+        prefix = f"alignas({stmt.alignas}) " + prefix
     type_str = emit_type(stmt.type)
     cpp_type = stmt.type
     # Handle array types with known extents: use (extent) constructor syntax
     # instead of = {0} (which fails because arr's initializer-list ctor is explicit).
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         dim_args = ", ".join(cpp_type.extents)
+        if cpp_type.is_c_array:
+            # Raw C array syntax for global byte buffers.
+            elem_str = emit_type(cpp_type.element_type)
+            lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}];")
+            return
         if stmt.init and stmt.init != "{0}":
             init = f" = {stmt.init}"
         else:
@@ -959,12 +980,19 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
         prefix = ""
         if gv.is_static:
             prefix = "static "
+        if gv.alignas:
+            prefix = f"alignas({gv.alignas}) " + prefix
         # Handle array types with known extents: use (extent) constructor syntax
         # instead of = {0} (arr's initializer-list ctor is explicit).
-        # For F90 init values: braced lists use `= {vals}`, scalar fills use `(dims, val)`.
+        # Raw C arrays (is_c_array) use `T name[N]` syntax — the name IS the
+        # storage, no runtime wrapper.
         gv_type = gv.type
         if isinstance(gv_type, CppArrayType) and gv_type.extents:
             dim_args = ", ".join(gv_type.extents)
+            if gv_type.is_c_array:
+                elem_str = emit_type(gv_type.element_type)
+                lines.append(f"{prefix}{elem_str} {gv.name}[{dim_args}];")
+                continue
             if gv.init and gv.init != "{0}":
                 if gv.init.startswith('{'):
                     init_str = f" = {gv.init}"

@@ -64,8 +64,9 @@
       "- 不要泛化或做超出范围的改动",
       "",
       "## 报告契约",
-      "结果必须写入 tdd_log/<报告ID>_report.json,内容为以下 JSON(schema_version=1):",
-      "{{\"schema_version\": 1, \"id\": \"<报告ID>\", \"conclusion\": \"created | not_created\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"tests/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}"
+      "结果必须写入 tdd_log/<测试名>_report.json（测试名即你创建的测试案例名，见上方命名规则；",
+      "禁止 gap_baseline 或 gap_<stem> 之类的脚本预设名）,内容为以下 JSON(schema_version=1):",
+      "{{\"schema_version\": 1, \"id\": \"<测试名>\", \"conclusion\": \"created | not_created\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"tests/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}"
     ],
     "commit_fix": [
       "调用 commit-fix skill 提交本次已通过回归测试的 TDD 修复。只做 git 操作，禁止改动任何文件。",

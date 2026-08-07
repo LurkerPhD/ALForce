@@ -24,8 +24,7 @@ def _load_prompt(key: str, root: Path) -> list[str]:
 
 
 def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
-                    src_file: str, build_log: str, baseline: bool,
-                    report_path: Path, report_id: str) -> str:
+                    src_file: str, build_log: str, baseline: bool) -> str:
     """Assemble the gap-extraction task: the user-owned error_to_gap
     template from config.json (contract included in the template), filled
     in, plus the baseline note for baseline failures."""
@@ -37,10 +36,6 @@ def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
                    '+benchmark),无预设归因 stem,请从日志定位真正出问题的 '
                    'stem。**')
     return prompt
-
-
-def _gap_report_id(key: str) -> str:
-    return f'gap_{Path(key).name}'
 
 
 def _find_src_file(cfg: dict, stem: str) -> str:

@@ -8,11 +8,10 @@ from git_utils import git_config_user_name
 
 from .. import f2c as f2c_mod
 from .. import gap as gap_mod
-from .. import report as report_mod
 from .. import todo_v2
 from .. import verify
 from ..config import PROJECT_ROOT
-from ..fix import (gap_task_prompt, _find_src_file, _gap_report_id,
+from ..fix import (gap_task_prompt, _find_src_file,
                    _run_tdd)
 from ..gitguard import git_status_all, verify as gverify
 from .. import log
@@ -55,8 +54,6 @@ def gap_ctx_prepare(ctx) -> str:
     ctx.fix_outcome = 'retry'
     ctx.fail_summary = ctx.fail_details if ctx.fail_details else ctx.fail_status
     ctx.src_file = _find_src_file(ctx.cfg, ctx.stem) if not ctx.baseline else ''
-    ctx.report_id = _gap_report_id(ctx.key)
-    ctx.rpath = report_mod.report_path(PROJECT_ROOT, ctx.report_id)
     log.info(f"{key} "
           f"({ctx.fail_status}) attempt {n_attempts + 1}")
     return NEXT
@@ -68,8 +65,7 @@ def gap_agent_extract(ctx) -> str:
     prompt = gap_task_prompt(
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],
         fail_summary=ctx.fail_summary[:200], src_file=ctx.src_file,
-        build_log=ctx.log_path, baseline=bool(ctx.baseline),
-        report_path=ctx.rpath, report_id=ctx.report_id)
+        build_log=ctx.log_path, baseline=bool(ctx.baseline))
     if ctx.verify_attempt > 1:
         prompt = (f"**注意:这是你第{ctx.verify_attempt}次尝试,前面的案例已被弃用,"
                   f"请换一种思路重新生成。**\n\n" + prompt)

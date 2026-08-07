@@ -685,6 +685,12 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     start_s = expr_to_str(stmt.start, ctx) if stmt.start else "1"
     end_s = expr_to_str(stmt.end, ctx) if stmt.end else "1"
     step_s = expr_to_str(stmt.step, ctx) if stmt.step else None
+    # Typed loop-bound expression: cond_obj is a structured CppExpression
+    # (architecture audit N-3), so a variable bound (DO i = 1, n) must be a
+    # CppVariableRef, not a rendered string stuffed into CppLiteral — the
+    # latter loses the variable-reference structure that downstream analyses
+    # (e.g. the ENTRY unused-declaration sweep) rely on.
+    end_expr = lower_expr(stmt.end, ctx) if stmt.end else None
 
     if start_s is None or end_s is None:
         return None
@@ -700,7 +706,6 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
             is_neg_step = step_s.strip().startswith("-")
 
     comp_op = " >= " if is_neg_step else " <= "
-    cond_s = f"{var} {comp_op} {end_s}"
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
 
     # Fortran semantics: DO loop variable retains its value after loop ends.
@@ -709,7 +714,9 @@ def _lower_hir_do(stmt, hu, ctx: LowerContext, declared: dict,
     # The CppVarDecl is deduplicated later against implicit/explicit decls.
     init = f"{var} = {start_s}"
     decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
-    loop_cond = CppBinaryOp(left=CppVariableRef(name=var), op=comp_op, right=CppLiteral(value=end_s))
+    loop_cond = CppBinaryOp(
+        left=CppVariableRef(name=var), op=comp_op,
+        right=end_expr if end_expr is not None else CppLiteral(value="1"))
     loop = CppFor(init=init, cond_obj=loop_cond, incr=incr, body=body)
     result = [decl, loop]
 

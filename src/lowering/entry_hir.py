@@ -11,6 +11,7 @@ these dependencies.
 """
 
 from __future__ import annotations
+import re
 from typing import Dict, List, Optional, Set, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
@@ -45,13 +46,24 @@ def _collect_var_refs(node, out: Set[str]) -> None:
     from src.cpp_ir.expressions import (
         CppVariableRef, CppArrayRef, CppFortranArrayRef, CppMemberAccess,
     )
-    from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt
+    from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt, CppFor
     import dataclasses
     if node is None:
         return
     if isinstance(node, (CppVariableRef, CppArrayRef, CppFortranArrayRef)):
         if node.name:
             out.add(node.name.lower())
+    if isinstance(node, CppFor):
+        # DO-loop bounds/step referencing variables (DO i = lo, hi, s) live
+        # in the raw init/incr fragment strings ("i = lo", "i += s") — the
+        # dataclass walk below skips str fields.  Extract bare identifiers
+        # so the declarations backing them survive the unused-declaration
+        # sweep (same class as the I/O string fields handled below).
+        for _f in ("init", "incr"):
+            _v = getattr(node, _f, None)
+            if _v:
+                for _m in re.finditer(r"[A-Za-z_]\w*", str(_v)):
+                    out.add(_m.group(0).lower())
     if isinstance(node, CppMemberAccess) and node.target is not None:
         _collect_var_refs(node.target, out)
     if isinstance(node, (CppWriteStmt, CppReadStmt)):

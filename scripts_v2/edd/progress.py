@@ -30,19 +30,28 @@ from . import runner
 
 # Statuses that take a permanent line (everything else just bumps the bar).
 FAIL_STATUSES = {runner.DIFF, runner.BUILD_FAIL, runner.TIMEOUT,
-                 runner.NOT_FOUND}
+                 runner.NOT_FOUND, runner.CONVERT_FAIL,
+                 runner.CPP_BUILD_FAIL, runner.FORTRAN_BUILD_FAIL}
 
 _STATUS_COLOR = {
     runner.PASS: 'green',
     runner.DIFF: 'yellow',
     runner.BUILD_FAIL: 'red',
+    runner.CONVERT_FAIL: 'red',
+    runner.CPP_BUILD_FAIL: 'red',
+    runner.FORTRAN_BUILD_FAIL: 'yellow',
     runner.TIMEOUT: 'yellow',
     runner.NOT_FOUND: 'red',
 }
 
 # Worst-first ordering used to fold a stem's status across configs.
+# Earlier in the convert → build → run chain ranks worse: a convert failure
+# is more fundamental than a run mismatch.
 _STATUS_RANK = {
-    runner.NOT_FOUND: 5,
+    runner.NOT_FOUND: 8,
+    runner.CONVERT_FAIL: 7,
+    runner.CPP_BUILD_FAIL: 6,
+    runner.FORTRAN_BUILD_FAIL: 5,
     runner.TIMEOUT: 4,
     runner.BUILD_FAIL: 3,
     runner.DIFF: 2,
@@ -112,12 +121,17 @@ class TestProgress:
         self._render_bar()
 
     def update(self, result) -> None:
-        """Fold *result* into the stem table; print a permanent FAIL line."""
+        """Fold *result* into the stem table; print a permanent FAIL line.
+
+        The FAIL line prints only in verbose mode (live during the run);
+        non-verbose prints the failure list once in :meth:`finish` — the
+        unconditional print here would otherwise duplicate every failure.
+        """
         cur = self.stems.get(result.test)
         if cur is None or _STATUS_RANK.get(result.status, 0) > \
                 _STATUS_RANK.get(cur, 0):
             self.stems[result.test] = result.status
-        if result.status in FAIL_STATUSES:
+        if result.status in FAIL_STATUSES and self.verbose:
             self._clear_bar()
             log.raw(self._fail_line(result))
             self._render_bar()
@@ -190,12 +204,22 @@ def runner_summary(results: list) -> str:
 
 def _runner_count_summary(results: list) -> str:
     c = Counter(r.status for r in results)
-    parts = [f"{log.color(str(c.get(runner.PASS, 0)), 'green')} PASS",
-             f"{log.color(str(c.get(runner.DIFF, 0)), 'yellow')} DIFF",
-             f"{log.color(str(c.get(runner.BUILD_FAIL, 0)), 'red')} "
-             f"BUILD_FAIL",
-             f"{log.color(str(c.get(runner.TIMEOUT, 0)), 'yellow')} TIMEOUT",
-             f"{c.get(runner.SKIP, 0)} SKIP"]
+    labels = [
+        (runner.PASS, 'PASS', 'green'),
+        (runner.DIFF, 'DIFF', 'yellow'),
+        (runner.CONVERT_FAIL, 'CONVERT_FAIL', 'red'),
+        (runner.CPP_BUILD_FAIL, 'CPP_BUILD_FAIL', 'red'),
+        (runner.FORTRAN_BUILD_FAIL, 'FORTRAN_BUILD_FAIL', 'yellow'),
+        (runner.BUILD_FAIL, 'BUILD_FAIL', 'red'),
+        (runner.TIMEOUT, 'TIMEOUT', 'yellow'),
+        (runner.NOT_FOUND, 'NOT_FOUND', 'red'),
+        (runner.SKIP, 'SKIP', ''),
+    ]
+    parts = []
+    for status, name, color_name in labels:
+        n = c.get(status, 0)
+        if n:
+            parts.append(f"{log.color(str(n), color_name)} {name}")
     return f"{len(results)} results: " + ', '.join(parts)
 
 
@@ -237,7 +261,10 @@ def summary_table(results: list) -> None:
         total = sum(c.values())
         npass = c.get(runner.PASS, 0)
         ndiff = c.get(runner.DIFF, 0)
-        nfail = (c.get(runner.BUILD_FAIL, 0) + c.get(runner.TIMEOUT, 0)
+        nfail = (c.get(runner.CONVERT_FAIL, 0)
+                 + c.get(runner.CPP_BUILD_FAIL, 0)
+                 + c.get(runner.FORTRAN_BUILD_FAIL, 0)
+                 + c.get(runner.BUILD_FAIL, 0) + c.get(runner.TIMEOUT, 0)
                  + c.get(runner.NOT_FOUND, 0))
         nskip = c.get(runner.SKIP, 0)
         return (f"{label:<8} {total:>8} {npass:>8} {ndiff:>8} "

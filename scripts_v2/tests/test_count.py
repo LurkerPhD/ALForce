@@ -82,3 +82,15 @@ def test_test_summary():
                               R('BUILD_FAIL'), R('TIMEOUT'), R('SKIP')])
     plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
     assert plain == '6 tests: 2 PASS, 1 DIFF, 1 BUILD_FAIL, 1 TIMEOUT, 1 SKIP'
+
+
+def test_test_summary_includes_stage_statuses():
+    import re
+    class R:
+        def __init__(self, status):
+            self.status = status
+    out = count.test_summary([R('PASS'), R('CONVERT_FAIL'),
+                              R('CPP_BUILD_FAIL'), R('FORTRAN_BUILD_FAIL')])
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+    assert '1 PASS' in plain and '1 CONVERT_FAIL' in plain
+    assert '1 CPP_BUILD_FAIL' in plain and '1 FORTRAN_BUILD_FAIL' in plain

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -39,11 +40,21 @@ RESULTS_DIR = CACHE_DIR / 'results'
 # PASS-only fingerprint cache for incremental skipping.
 RESULTS_ARCHIVE_DIR = CACHE_DIR / 'archive'
 
-# status values
+# status values.  Build-stage failures carry a distinct status per stage so
+# the chain can be broken exactly where it fails (convert → C++ build →
+# Fortran build → run/diff):
+#   CONVERT_FAIL      — deepf2c produced no artifacts for the test
+#   CPP_BUILD_FAIL    — the C++ executable failed to build
+#   FORTRAN_BUILD_FAIL— the Fortran reference executable failed to build
+#   BUILD_FAIL        — infrastructure-level failure (cmake configure, ...)
+#   DIFF / TIMEOUT    — the run-and-diff stage ran but did not match
 PASS = 'PASS'
 DIFF = 'DIFF'
 TIMEOUT = 'TIMEOUT'
 BUILD_FAIL = 'BUILD_FAIL'
+CONVERT_FAIL = 'CONVERT_FAIL'
+CPP_BUILD_FAIL = 'CPP_BUILD_FAIL'
+FORTRAN_BUILD_FAIL = 'FORTRAN_BUILD_FAIL'
 SKIP = 'SKIP'
 NOT_FOUND = 'NOT_FOUND'
 
@@ -298,6 +309,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             results.append(r)
         return results
     elapsed = time.monotonic() - t0
+    # CMake creates a gen/<test>/ dir for EVERY test at configure time
+    # (RUNTIME_OUTPUT_DIRECTORY / Fortran module-dir generation), so a
+    # single-stem run would otherwise leave hundreds of empty dirs behind.
+    # Prune to the current run's tests immediately — gen/ then only ever
+    # holds the stems actually built.
+    _prune_gen_dirs(build_dir, set(active))
 
     # blacklist by target kind
     todo = [t for t in active
@@ -386,13 +403,19 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         converted |= retried
         convert_failed = [t for t in convert_failed if t not in retried]
     for t in convert_failed:
-        r = RunResult(t, fc, int8, BUILD_FAIL,
+        r = RunResult(t, fc, int8, CONVERT_FAIL,
                       detail='convert failed'
                       + _convert_error(t, conv_log,
                                        build_dir / 'cmake_convert_retry.log'))
         results.append(r)
         if on_result: on_result(r)
-    no_artifact = [t for t in sorted(has_convert) if t not in converted]
+    # The Fortran reference binary is a TEST-QUALITY gate, independent of the
+    # transpiler chain: a convert-failed test still gets its reference built
+    # (and run, caching its output) so the edd error-to-test flow can prove
+    # the Fortran itself is valid.  Its C++ build and run/diff stay skipped.
+    fortran_ref = [t for t in convert_failed if not is_convert_only(t)
+                   and f'f2c_{t}_{fc_short}' in ninja_targets]
+    _drop_module_dirs(build_dir)
 
     # ── Phase B: results cache on the re-converted artifact content ──
     cached: list[RunResult] = []
@@ -404,7 +427,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             if on_result: on_result(r)
         else:
             to_build.append(t)
-    if not to_build and not no_artifact and not custom:
+    if not to_build and not fortran_ref and not custom:
         log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
               f"fresh — reused results/")
         # Cached results were streamed via on_result but must ALSO land in
@@ -419,17 +442,21 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     results.extend(cached)
 
     # ── Phase C: compile + run for the non-redundant tests ──
-    # no_artifact (convert no-op) and custom tests validate themselves via
-    # their own CTest — no compile of converted artifacts needed.
-    phase_c = to_build + no_artifact + custom
-    cached_tests = _fortran_cache(phase_c, fc_short, int8)
+    # convert-failed tests were reported above and short-circuit their C++
+    # build + run/diff (chain break); their Fortran reference is still built
+    # via fortran_ref (test-quality gate).  Custom tests validate themselves
+    # via their own CTest — no compile of converted artifacts needed.
+    phase_c = to_build + custom
+    cached_tests = _fortran_cache(phase_c + fortran_ref, fc_short, int8)
     targets = ([f'f2c_{t}_{fc_short}' for t in phase_c
                 if t not in cached_tests and not is_convert_only(t)
                 and f'f2c_{t}_{fc_short}' in ninja_targets] +
                [f'f2c_{t}_cpp' for t in phase_c if not is_convert_only(t)
-                and f'f2c_{t}_cpp' in ninja_targets])
+                and f'f2c_{t}_cpp' in ninja_targets] +
+               [f'f2c_{t}_{fc_short}' for t in fortran_ref
+                if t not in cached_tests])
     build_log = build_dir / 'cmake_build.log'
-    build_failed_live: set[str] = set()   # tests already reported BUILD_FAIL
+    build_failed_live: set[str] = set()   # tests already reported convert fail
     _build_done = getattr(getattr(on_result, '__self__', None),
                           'phase_done', None)
     if _prog_phase:
@@ -498,18 +525,27 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             ok_targets.add(t)
 
     fail_targets = set(targets) - ok_targets
-    build_failed_tests = {_target_label(t, fc_short)[1] for t in fail_targets}
+    # Build failures are split per stage: the C++ executable failing tells a
+    # transpiler story, the Fortran reference failing a test-quality one.
+    cpp_failed = {_target_label(t, fc_short)[1] for t in fail_targets
+                  if _target_label(t, fc_short)[0] == 'C++'}
+    fortran_failed = {_target_label(t, fc_short)[1] for t in fail_targets
+                      if _target_label(t, fc_short)[0] == 'Fortran'}
     built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
 
     # ── Run Fortran executables → cache outputs ──
-    _run_fortran_and_cache(built_tests, phase_c, fc_short, int8, build_dir)
+    _run_fortran_and_cache(built_tests, phase_c + fortran_ref, fc_short,
+                           int8, build_dir)
+    _drop_module_dirs(build_dir)
 
     # ── ctest (run-and-diff) ──
-    # Standard tests whose build failed are excluded; no_artifact/custom
-    # tests validate themselves via their own CTest regardless of the
-    # (intentionally sometimes broken) reference-build state.
+    # Chain-break: a test whose C++ OR Fortran build failed is excluded —
+    # diff needs BOTH binaries.  Custom tests validate themselves via their
+    # own CTest regardless of the (intentionally sometimes broken)
+    # reference-build state.
+    broken_build = cpp_failed | fortran_failed
     runnable = [t for t in phase_c if not is_convert_only(t)
-                and (t not in to_build or t not in build_failed_tests)]
+                and (t not in to_build or t not in broken_build)]
     passed: set[str] = set()
     diffed: set[str] = set()
     timed_out: set[str] = set()
@@ -575,8 +611,11 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     # on_result again (no duplicate progress lines).
     for t in sorted(phase_c):
         if t in build_failed_live:
-            r = RunResult(t, fc, int8, BUILD_FAIL, detail='build failed',
-                          elapsed=build_elapsed)
+            status, detail = CONVERT_FAIL, 'convert failed'
+        elif t in to_build and t in cpp_failed:
+            status, detail = CPP_BUILD_FAIL, 'c++ build failed'
+        elif t in to_build and t in fortran_failed:
+            status, detail = FORTRAN_BUILD_FAIL, 'fortran build failed'
         elif t in ctest_seen:
             if t in timed_out:
                 status, detail = TIMEOUT, 'ctest timeout'
@@ -584,18 +623,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                 status, detail = DIFF, 'output diff'
             else:
                 status, detail = PASS, ''
-            r = RunResult(t, fc, int8, status, detail=detail,
-                          elapsed=build_elapsed)
-        elif t in to_build and t in build_failed_tests:
-            status, detail = BUILD_FAIL, 'build failed'
         elif t in timed_out:
             status, detail = TIMEOUT, 'ctest timeout'
         elif t in diffed:
             status, detail = DIFF, 'output diff'
         elif t in passed or is_convert_only(t):
             status, detail = PASS, ''
-        elif t in no_artifact:
-            status, detail = BUILD_FAIL, 'convert failed'
         else:
             status, detail = BUILD_FAIL, 'no artifact'
         r = RunResult(t, fc, int8, status,
@@ -694,6 +727,33 @@ def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
                                                for s in srcs):
             cached.add(t)
     return cached
+
+
+def _drop_module_dirs(build_dir: Path) -> None:
+    """Remove per-test Fortran module directories from ``gen/``.
+
+    CMake creates an empty ``gen/<test>/modules`` at configure time, and the
+    Fortran compiler populates it during the build.  ``.mod`` files are
+    compile-time only (recreated on the next build), so dropping the
+    directory keeps gen/ down to build targets only.
+    """
+    for mod_dir in (build_dir / 'gen').glob('*/modules'):
+        if mod_dir.is_dir():
+            shutil.rmtree(mod_dir, ignore_errors=True)
+
+
+def _prune_gen_dirs(build_dir: Path, keep: set[str]) -> None:
+    """Drop gen/ dirs for tests NOT in the current run.
+
+    CMake creates a ``gen/<test>/`` directory for EVERY test at configure
+    time (Fortran module-dir generation), so a single-stem run would
+    otherwise leave hundreds of empty dirs behind.  After convert, only the
+    current run's tests keep their dirs (their artifacts build into them);
+    everything else is configured-but-unbuilt and safe to remove.
+    """
+    for t_dir in (build_dir / 'gen').glob('*'):
+        if t_dir.is_dir() and t_dir.name not in keep:
+            shutil.rmtree(t_dir, ignore_errors=True)
 
 
 def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
@@ -991,7 +1051,9 @@ def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:
     :func:`classify_test` (unit tests are excluded — callers pass them via
     the unit_failures channel of :func:`todo_v2.generate`).
     """
-    FAIL_TYPE_RANK = {BUILD_FAIL: 3, DIFF: 2, TIMEOUT: 1}
+    FAIL_TYPE_RANK = {CONVERT_FAIL: 6, CPP_BUILD_FAIL: 5,
+                      FORTRAN_BUILD_FAIL: 4, BUILD_FAIL: 3,
+                      DIFF: 2, TIMEOUT: 1}
     out: dict[str, dict] = {}
     for r in results:
         if r.status not in (PASS, SKIP):

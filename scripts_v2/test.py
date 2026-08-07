@@ -31,8 +31,9 @@ from edd.log import C  # noqa: E402
 RESULTS_DIR = runner.RESULTS_DIR  # tests/cache/results
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
 
-BAD_STATUSES = {runner.BUILD_FAIL, runner.DIFF, runner.TIMEOUT,
-                runner.NOT_FOUND}
+BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
+                runner.CPP_BUILD_FAIL, runner.FORTRAN_BUILD_FAIL,
+                runner.DIFF, runner.TIMEOUT, runner.NOT_FOUND}
 
 
 def purge_build_dirs() -> None:

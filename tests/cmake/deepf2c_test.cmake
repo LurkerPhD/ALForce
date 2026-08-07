@@ -186,6 +186,12 @@ function(deepf2c_add_single NAME FORT_SRC)
             COMMAND ${CMAKE_COMMAND} -E create_symlink
                 "${FORT_SRC_ABS}" "${GEN_DIR}/${FORT_SRC_NAME}"
             COMMAND ${PCMD}
+            # gen/ keeps only build targets: drop the pipeline's runtime
+            # bundle, the diagnostic reports, and the source symlink.
+            COMMAND ${CMAKE_COMMAND} -E remove_directory "${GEN_DIR}/runtime"
+            COMMAND ${CMAKE_COMMAND} -E remove -f
+                "${GEN_DIR}/${FORT_SRC_NAME}"
+                "${GEN_DIR}/f2c_report.json" "${GEN_DIR}/success_manifest.json"
             DEPENDS "${FORT_SRC_ABS}" ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
             COMMENT "[f2c] ${NAME} (convert-only)")
         add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})
@@ -251,6 +257,12 @@ function(deepf2c_add_single NAME FORT_SRC)
         COMMAND ${CMAKE_COMMAND} -E create_symlink
             "${FORT_SRC_ABS}" "${GEN_DIR}/${FORT_SRC_NAME}"
         COMMAND ${PCMD}
+        # gen/ keeps only build targets: drop the pipeline's runtime bundle,
+        # the diagnostic reports, and the source symlink.
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${GEN_DIR}/runtime"
+        COMMAND ${CMAKE_COMMAND} -E remove -f
+            "${GEN_DIR}/${FORT_SRC_NAME}"
+            "${GEN_DIR}/f2c_report.json" "${GEN_DIR}/success_manifest.json"
         DEPENDS "${FORT_SRC_ABS}" ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
         COMMENT "[f2c] ${NAME}")
     add_custom_target(f2c_${NAME}_convert DEPENDS ${F2C_CONVERT_OUTPUTS})
@@ -351,11 +363,21 @@ function(deepf2c_add_convert NAME)
             COMMAND ${CMAKE_COMMAND} -E create_symlink "${f}" "${GEN_DIR}/${f_name}")
     endforeach()
 
+    # gen/ keeps only build targets: drop the pipeline's runtime bundle, the
+    # diagnostic reports, and the source symlinks the convert command made.
+    set(CLEANUP_FILES "${GEN_DIR}/f2c_report.json" "${GEN_DIR}/success_manifest.json")
+    foreach(f ${CONVERT_INPUTS})
+        get_filename_component(f_name "${f}" NAME)
+        list(APPEND CLEANUP_FILES "${GEN_DIR}/${f_name}")
+    endforeach()
+
     add_custom_command(
         OUTPUT ${CONVERT_OUTPUTS}
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}" "${WORK_DIR}"
         ${SYMLINK_COMMANDS}
         COMMAND ${PCMD}
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${GEN_DIR}/runtime"
+        COMMAND ${CMAKE_COMMAND} -E remove -f ${CLEANUP_FILES}
         DEPENDS ${CONVERT_INPUTS} ${F2C_PIPELINE_DEPS} ${F2C_RUNTIME_HDRS}
         COMMENT "[f2c] ${NAME}")
     add_custom_target(f2c_${NAME}_convert DEPENDS ${CONVERT_OUTPUTS})

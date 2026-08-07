@@ -113,10 +113,21 @@ def test_summary(results) -> str:
     """One-line summary over test.py v2 RunResults, by status."""
     from collections import Counter
     c = Counter(r.status for r in results)
-    from .runner import PASS, DIFF, BUILD_FAIL, TIMEOUT, SKIP
-    parts = [f"{log.color(f'{c.get(PASS, 0)}', 'green')} PASS",
-             f"{log.color(f'{c.get(DIFF, 0)}', 'yellow')} DIFF",
-             f"{log.color(f'{c.get(BUILD_FAIL, 0)}', 'red')} BUILD_FAIL",
-             f"{log.color(f'{c.get(TIMEOUT, 0)}', 'yellow')} TIMEOUT",
-             f"{c.get(SKIP, 0)} SKIP"]
+    from .runner import (PASS, DIFF, CONVERT_FAIL, CPP_BUILD_FAIL,
+                         FORTRAN_BUILD_FAIL, BUILD_FAIL, TIMEOUT, SKIP)
+    labels = [
+        (PASS, 'PASS', 'green'),
+        (DIFF, 'DIFF', 'yellow'),
+        (CONVERT_FAIL, 'CONVERT_FAIL', 'red'),
+        (CPP_BUILD_FAIL, 'CPP_BUILD_FAIL', 'red'),
+        (FORTRAN_BUILD_FAIL, 'FORTRAN_BUILD_FAIL', 'yellow'),
+        (BUILD_FAIL, 'BUILD_FAIL', 'red'),
+        (TIMEOUT, 'TIMEOUT', 'yellow'),
+        (SKIP, 'SKIP', ''),
+    ]
+    parts = []
+    for status, name, color_name in labels:
+        n = c.get(status, 0)
+        if n:
+            parts.append(f"{log.color(f'{n}', color_name)} {name}")
     return f"{len(results)} tests: " + ', '.join(parts)

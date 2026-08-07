@@ -39,6 +39,21 @@ def test_aggregate_failures_groups_and_ranks():
     assert agg['c']['fail_type'] == runner.TIMEOUT
 
 
+def test_aggregate_failures_stage_rank():
+    """Stage failures rank worst-first along the convert → build → run
+    chain: CONVERT_FAIL > CPP_BUILD_FAIL > FORTRAN_BUILD_FAIL > DIFF."""
+    results = [
+        _r('a', runner.FORTRAN_BUILD_FAIL, 'i4_gfortran'),
+        _r('a', runner.CPP_BUILD_FAIL, 'i8_gfortran'),
+        _r('a', runner.CONVERT_FAIL, 'i4_ifort'),
+        _r('b', runner.DIFF, 'i4_gfortran'),
+        _r('b', runner.FORTRAN_BUILD_FAIL, 'i8_gfortran'),
+    ]
+    agg = runner.aggregate_failures(results)
+    assert agg['a']['fail_type'] == runner.CONVERT_FAIL
+    assert agg['b']['fail_type'] == runner.FORTRAN_BUILD_FAIL
+
+
 # ── content fingerprints ─────────────────────────────────────
 def _mk_e2e_env(tmp_path, monkeypatch):
     """Scratch project with a real e2e test source and generated .cpp set.
@@ -516,3 +531,124 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
     assert 'fresh_t' in names, f"fresh result missing: {results}"
     by = {r.test: r.status for r in results}
     assert by['cached_t'] == runner.PASS and by['fresh_t'] == runner.PASS, by
+
+
+# ── stage statuses + chain-break ─────────────────────────────
+def _mk_run_env(tmp_path, monkeypatch, tests):
+    """Scratch project env for run_config stage tests: one source + gen dir
+    per test, standard ninja targets, no caches."""
+    monkeypatch.setattr(runner, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(runner, 'TEST_DIR', tmp_path / 'tests')
+    monkeypatch.setattr(runner, 'SINGLE_DIR', runner.TEST_DIR / 'e2e_single')
+    monkeypatch.setattr(runner, 'CONVERT_DIR', runner.TEST_DIR / 'e2e_convert_only')
+    monkeypatch.setattr(runner, 'MULTI_DIR', runner.TEST_DIR / 'e2e_multi')
+    monkeypatch.setattr(runner, 'UNIT_DIR', runner.TEST_DIR / 'unit')
+    (tmp_path / 'src' / 'runtime').mkdir(parents=True)
+    (tmp_path / 'src' / 'runtime' / 'common.h').write_text('h')
+    runner.SINGLE_DIR.mkdir(parents=True)
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    for t in tests:
+        (runner.SINGLE_DIR / f'{t}.f').write_text(f'prog {t}\nend')
+        (bd / 'gen' / t).mkdir(parents=True)
+    monkeypatch.setattr(runner, '_ninja_targets',
+                        lambda bd_, env: {tg for t in tests
+                                          for tg in (f'f2c_{t}_convert',
+                                                     f'f2c_{t}_gfortran',
+                                                     f'f2c_{t}_cpp')})
+    monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
+    monkeypatch.setattr(runner, 'discover_tests', lambda: tests)
+    monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
+    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
+    monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
+    return bd
+
+
+def _fake_cmake_recording(cmds):
+    def fake_cmake(cmd, env, log_path, cwd=None, on_line=None):
+        cmds.append(list(cmd))
+        log_path.write_text('')
+        return 0, []
+    return fake_cmake
+
+
+def test_run_config_convert_fail_short_circuits(tmp_path, monkeypatch):
+    """A convert failure reports CONVERT_FAIL and breaks the product chain:
+    the C++ build and run/diff are skipped.  The Fortran reference is STILL
+    built (a test-quality gate — the edd flow needs it to prove the Fortran
+    is valid)."""
+    _mk_run_env(tmp_path, monkeypatch, ['t1'])
+    # no .cpp/.h pre-created → the convert target produces nothing
+    cmds = []
+    monkeypatch.setattr(runner, '_cmake', _fake_cmake_recording(cmds))
+    results = runner.run_config('gfortran', False, ['t1'], jobs=1)
+    assert [(r.test, r.status) for r in results] == \
+        [('t1', runner.CONVERT_FAIL)], results
+    flat = ' '.join(' '.join(c) for c in cmds)
+    assert 'ctest' not in flat          # run/diff broken
+    assert 'f2c_t1_cpp' not in flat     # C++ build broken
+    assert 'f2c_t1_gfortran' in flat    # Fortran reference still built
+
+
+def test_run_config_cpp_build_fail_short_circuits(tmp_path, monkeypatch):
+    """A C++ build failure reports CPP_BUILD_FAIL and skips the run/diff."""
+    bd = _mk_run_env(tmp_path, monkeypatch, ['t1'])
+    (bd / 'gen' / 't1' / 't1.cpp').write_text('a')          # converted
+    (bd / 'gen' / 't1' / 'f2c_t1_gfortran').write_text('exe')  # Fortran ok
+    # f2c_t1_cpp NOT created → C++ build fails
+    cmds = []
+    monkeypatch.setattr(runner, '_cmake', _fake_cmake_recording(cmds))
+    results = runner.run_config('gfortran', False, ['t1'], jobs=1)
+    assert [(r.test, r.status) for r in results] == \
+        [('t1', runner.CPP_BUILD_FAIL)], results
+    flat = ' '.join(' '.join(c) for c in cmds)
+    assert 'ctest' not in flat  # no run/diff without the C++ binary
+
+
+def test_run_config_fortran_build_fail_short_circuits(tmp_path, monkeypatch):
+    """A Fortran reference build failure reports FORTRAN_BUILD_FAIL and
+    skips the run/diff."""
+    bd = _mk_run_env(tmp_path, monkeypatch, ['t1'])
+    (bd / 'gen' / 't1' / 't1.cpp').write_text('a')           # converted
+    (bd / 'gen' / 't1' / 'f2c_t1_cpp').write_text('exe')     # C++ ok
+    # f2c_t1_gfortran NOT created → Fortran reference build fails
+    cmds = []
+    monkeypatch.setattr(runner, '_cmake', _fake_cmake_recording(cmds))
+    results = runner.run_config('gfortran', False, ['t1'], jobs=1)
+    assert [(r.test, r.status) for r in results] == \
+        [('t1', runner.FORTRAN_BUILD_FAIL)], results
+    flat = ' '.join(' '.join(c) for c in cmds)
+    assert 'ctest' not in flat  # no run/diff without the reference binary
+
+
+# ── gen/ cleanup ─────────────────────────────────────────────
+def test_drop_module_dirs(tmp_path):
+    """gen/<test>/modules (configure-created, .mod-populated) is dropped —
+    .mod files are compile-time only and recreated on the next build."""
+    gd = tmp_path / 'gen'
+    (gd / 'a' / 'modules').mkdir(parents=True)
+    (gd / 'a' / 'modules' / 'm.mod').write_text('mod')
+    (gd / 'a' / 'a.cpp').write_text('a')
+    (gd / 'b' / 'modules').mkdir(parents=True)   # empty (configure-created)
+    (gd / 'b' / 'b.h').write_text('b')
+    (gd / 'c').mkdir(parents=True)               # no modules dir — untouched
+    runner._drop_module_dirs(tmp_path)
+    assert not (gd / 'a' / 'modules').exists()
+    assert not (gd / 'b' / 'modules').exists()
+    assert (gd / 'a' / 'a.cpp').exists() and (gd / 'b' / 'b.h').exists()
+    assert (gd / 'c').is_dir()
+
+
+def test_prune_gen_dirs_keeps_only_run_tests(tmp_path):
+    """gen/ dirs for tests NOT in the current run (configure-created, not
+    built) are dropped — a single-stem run leaves only that stem's dir."""
+    gd = tmp_path / 'gen'
+    (gd / 't1').mkdir(parents=True)
+    (gd / 't1' / 't1.cpp').write_text('a')
+    (gd / 't2').mkdir(parents=True)          # configured but not selected
+    (gd / 't3' / 'modules').mkdir(parents=True)
+    (gd / 'other').mkdir(parents=True)
+    runner._prune_gen_dirs(tmp_path, {'t1', 't2'})
+    assert (gd / 't1').is_dir() and (gd / 't2').is_dir()
+    assert not (gd / 't3').exists()
+    assert not (gd / 'other').exists()

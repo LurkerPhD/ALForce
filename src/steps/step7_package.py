@@ -23,42 +23,11 @@ def main():
     setup_logging(args.work_dir, "step7_package")
 
     generate_result = read_json(args.work_dir, "generate.json")
-    parse_result = read_json(args.work_dir, "parse.json")
-    manifest = read_json(args.work_dir, "manifest.json")
 
-    # Build a path lookup: abs_path -> relative path from project root
-    project_root = os.getcwd()
-    path_map = {}
-    for entry in manifest.get("files", []):
-        ap = entry.get("abs_path", "") or entry.get("path", "")
-        rp = entry.get("path", "")
-        # Ensure rp is relative (manifest may store absolute paths)
-        if ap.startswith("/"):
-            try:
-                rp = os.path.relpath(ap, project_root)
-            except ValueError:
-                pass
-        if ap:
-            path_map[ap] = rp
-
-    # Collect successfully parsed file paths
-    success_paths = []
-    for entry in parse_result.get("files", []):
-        if entry.get("status") == "ok":
-            src = entry.get("source_path", "")
-            rel = path_map.get(src, src)
-            success_paths.append(rel)
-    success_paths.sort()
-
-    # Write success manifest to output dir
-    success_manifest = {"f": success_paths}
-    os.makedirs(args.output_dir, exist_ok=True)
-    success_path = os.path.join(args.output_dir, "success_manifest.json")
-    with open(success_path, "w") as f:
-        json.dump(success_manifest, f, indent=2)
-    print(f"Success manifest: {success_path} ({len(success_paths)} files)")
-
-    # Build report (warnings/common_blocks now tracked in Pass pipeline)
+    # Build report (warnings/common_blocks now tracked in Pass pipeline).
+    # The report is diagnostics, not a build input: it is written to the WORK
+    # dir only (step-completion tracking).  The output dir keeps only build
+    # targets — no report JSON pollutes gen/.
     report = {
         "version": "0.1.0",
         "timestamp": datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
@@ -76,14 +45,8 @@ def main():
         "common_blocks": [],
     }
 
-    # Write report to output dir
-    os.makedirs(args.output_dir, exist_ok=True)
-    report_path = os.path.join(args.output_dir, "f2c_report.json")
-    with open(report_path, "w") as f:
-        json.dump(report, f, indent=2)
-
     write_json(args.work_dir, "f2c_report.json", report)
-    print(f"Packaging complete. Report: {report_path}")
+    print(f"Packaging complete. Report: {args.work_dir}/f2c_report.json")
     print(f"Output directory: {args.output_dir}/")
 
 

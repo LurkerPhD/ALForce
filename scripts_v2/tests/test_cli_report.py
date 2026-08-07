@@ -87,6 +87,30 @@ def test_report_verbose_failure_line_not_duplicated(capsys):
     assert out.count('DIFF b [i8_ifort]') == 1
 
 
+def test_report_nonverbose_failure_not_duplicated(capsys):
+    """Non-verbose mode prints each failure ONCE (in the finish list), not
+    also during update() — regression for the doubled failure lines."""
+    results = [_mk(runner.DIFF, 'b', 'i8_ifort')]
+    prog = _prog(results, verbose=False)
+    v2test._report(results, prog)
+    out = _strip_ansi(capsys.readouterr().out)
+    assert out.count('DIFF b [i8_ifort]') == 1
+
+
+def test_report_counts_stage_statuses(capsys):
+    """The summary line shows each stage failure with its own identifier."""
+    results = [
+        _mk(runner.CONVERT_FAIL, 'a', 'i4_gfortran'),
+        _mk(runner.CPP_BUILD_FAIL, 'b', 'i4_gfortran'),
+        _mk(runner.FORTRAN_BUILD_FAIL, 'c', 'i4_gfortran'),
+    ]
+    prog = _prog(results, verbose=False)
+    v2test._report(results, prog)
+    out = _strip_ansi(capsys.readouterr().out)
+    assert 'CONVERT_FAIL' in out and 'CPP_BUILD_FAIL' in out
+    assert 'FORTRAN_BUILD_FAIL' in out
+
+
 def test_summary_table_folds_per_stem(capsys):
     """The grouped table counts STEMS (unique test names, worst status
     across configs), not (test × config) result rows."""

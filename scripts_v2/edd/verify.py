@@ -23,8 +23,9 @@ def verify_test_fails(test_name: str, fc: str | None = None,
     """
     log.info(f"run {test_name} ...")
     results = runner.run_all([test_name], fc=fc, int8=int8)
-    bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.DIFF,
-           runner.TIMEOUT}
+    bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.CONVERT_FAIL,
+           runner.CPP_BUILD_FAIL, runner.FORTRAN_BUILD_FAIL,
+           runner.DIFF, runner.TIMEOUT}
     failed = any(r.status in bad for r in results)
     if failed:
         log.ok(f"deepf2c FAILs on {test_name} (expected)")

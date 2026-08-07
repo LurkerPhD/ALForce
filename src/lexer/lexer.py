@@ -181,9 +181,18 @@ class FortranLexer:
                     count_str = line[digit_start:ci]
                     # Fixed-form Fortran treats blanks as insignificant between
                     # the digit count and the H descriptor, so "4 HRCOV" is the
-                    # same Hollerith constant as "4HRCOV".
-                    while ci < len(line) and line[ci] in ' \t':
-                        ci += 1
+                    # same Hollerith constant as "4HRCOV".  But do not treat
+                    # "CHARACTER*3 hols" as a Hollerith: the digit follows a
+                    # '*' (a kind/length suffix), so the token after it is a
+                    # variable name, not Hollerith content.
+                    if digit_start > 0 and line[digit_start - 1] == '*':
+                        # Not a Hollerith: keep ci past the digits (the '*' was
+                        # consumed as an operator; the digits are a length/kind
+                        # suffix).  No blank-skip, no H lookup.
+                        pass
+                    else:
+                        while ci < len(line) and line[ci] in ' \t':
+                            ci += 1
                     if ci < len(line) and line[ci].upper() == "H":
                         count = int(count_str) if count_str.isdigit() else 0
                         ci += 1  # skip 'H'
@@ -382,9 +391,15 @@ class FortranLexer:
                     j += 1
                 # Fixed-form Fortran treats blanks as insignificant between the
                 # digit count and the H descriptor ("4 HRCOV" == "4HRCOV").
-                k = j
-                while k < len(text) and text[k] in ' \t':
-                    k += 1
+                # But do not treat "CHARACTER*3 hols" as Hollerith: the digit
+                # follows a '*' (kind/length suffix), so what follows is a
+                # variable name, not Hollerith content.
+                if i > 0 and text[i - 1] == '*':
+                    k = j
+                else:
+                    k = j
+                    while k < len(text) and text[k] in ' \t':
+                        k += 1
                 if k < len(text) and text[k].upper() == "H":
                     count = int(text[i:j])
                     h_start = k + 1

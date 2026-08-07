@@ -2048,6 +2048,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         _primary_low = _primary.lower()
         if _primary_low not in aliased_names:
             continue
+        # Buffer-redirect primaries are re-declared as shared-buffer views
+        # in _redirect_decls (inserted into body_stmts before alias_stmts),
+        # so they must not get a second alias here — same exclusion the
+        # bridge pre-emit applies.  Emitting a scalar reference for an array
+        # primary would duplicate its declaration (and be wrong for array
+        # indexing).  This mirrors the anchor policy: the buffer view is the
+        # single authoritative re-declaration.
+        if _primary_low in _buffer_redirect_primaries:
+            continue
         if _cpp_decl_name(_primary_low, symtab) in _redeclared_names:
             continue
         # Primary's declaration was removed but not re-declared.

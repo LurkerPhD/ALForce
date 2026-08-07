@@ -602,6 +602,17 @@ _FORTRAN_OP_MAP = {
     "//": " + ", "/=": " != ",
 }
 
+# Comparison operators on CHARACTER substrings: the substring lowers to
+# std::string whose native operators do not space-pad the shorter operand
+# the way Fortran CHARACTER comparison requires.  Route these through the
+# runtime padded-comparison helpers instead.
+_SUBSTR_COMPARE_RUNTIME = {
+    ".EQ.": "STR_EQ", ".NE.": "STR_NE", ".LT.": "STR_LT", ".LE.": "STR_LE",
+    ".GT.": "STR_GT", ".GE.": "STR_GE",
+    "==": "STR_EQ", "!=": "STR_NE", "<": "STR_LT", "<=": "STR_LE",
+    ">": "STR_GT", ">=": "STR_GE", "/=": "STR_NE",
+}
+
 
 def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
@@ -631,6 +642,17 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
         if folded is not None:
             return folded
         return CppBinaryOp(left=left, op=" + ", right=right)
+
+    # CHARACTER comparison with a substring operand: use the runtime
+    # space-padded comparison (native std::string == would not pad).
+    if (op in _SUBSTR_COMPARE_RUNTIME and
+        (isinstance(left, CppSubstringRef) or isinstance(right, CppSubstringRef)) and
+        not (getattr(left, 'is_char_array', False) or getattr(right, 'is_char_array', False))):
+        return CppFunctionCall(
+            name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+            args=[left, right],
+            is_intrinsic=True,
+        )
 
     cpp_op = _FORTRAN_OP_MAP.get(op)
     if cpp_op is None:

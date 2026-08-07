@@ -2692,8 +2692,12 @@ struct sprintf_builder {
                 while (*s && *s != '%') { prefix += *s; s++; }
             }
         }
-        // If there's remaining trailing text, it's already handled
-        (void)prefix;
+        // Trailing literal text after the last specifier must be emitted
+        // after the final formatted value (e.g. ('A',I4,'B') → "A%d B").
+        // Attach it to the last spec so it is not silently dropped.
+        if (nspec > 0 && !prefix.empty()) {
+            specs[nspec - 1] += prefix;
+        }
     }
 
     // ── Format a single value (consumes one specifier) ──

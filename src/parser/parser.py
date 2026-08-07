@@ -4620,6 +4620,11 @@ class FortranParser(_ExprMixin):
                             io.unit = expr.name
                         elif isinstance(expr, Literal):
                             io.unit = expr.value
+                        elif hasattr(expr, 'name'):
+                            # Substring/array-element internal file: the unit
+                            # slot is occupied, so a following integer
+                            # specifier is the format label, not the unit.
+                            io.unit = expr.name
                         self.advance()  # skip ,
                     else:
                         internal_file = expr
@@ -4627,6 +4632,8 @@ class FortranParser(_ExprMixin):
                             io.unit = expr.name
                         elif isinstance(expr, Literal):
                             io.unit = expr.value
+                        elif hasattr(expr, 'name'):
+                            io.unit = expr.name
 
                 # Parse specifiers
                 while not self.match(TokenKind.DELIMITER, ")"):

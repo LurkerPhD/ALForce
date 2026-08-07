@@ -19,6 +19,20 @@
 
 namespace f2c {
 
+// ── Fortran space-padded CHARACTER comparison core ──
+// Compares two length-delimited buffers, padding the shorter operand
+// with spaces to the longer length (Fortran CHARACTER semantics).
+inline int fortran_str_compare(const char* a, size_t alen,
+                               const char* b, size_t blen) {
+    size_t maxlen = alen > blen ? alen : blen;
+    for (size_t i = 0; i < maxlen; i++) {
+        unsigned char ca = (i < alen) ? static_cast<unsigned char>(a[i]) : ' ';
+        unsigned char cb = (i < blen) ? static_cast<unsigned char>(b[i]) : ' ';
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+    return 0;
+}
+
 // ── Helper: resolve CHARACTER length (used by generated code) ──
 /// If ``hint`` is not -1, returns hint.  Otherwise computes the length
 /// of the null-terminated string at ``ptr`` via ``strlen``.
@@ -271,13 +285,7 @@ public:
     // (shorter string is treated as if padded with spaces to the longer length)
     static int fortran_compare(const char* a, size_t alen,
                                const char* b, size_t blen) {
-        size_t maxlen = alen > blen ? alen : blen;
-        for (size_t i = 0; i < maxlen; i++) {
-            unsigned char ca = (i < alen) ? static_cast<unsigned char>(a[i]) : ' ';
-            unsigned char cb = (i < blen) ? static_cast<unsigned char>(b[i]) : ' ';
-            if (ca != cb) return (ca < cb) ? -1 : 1;
-        }
-        return 0;
+        return fortran_str_compare(a, alen, b, blen);
     }
 
     // Same-type comparison (strncmp is correct: same length, already space-padded)
@@ -1071,6 +1079,54 @@ inline fstring_view trim(const fstring_view& s) {
 template<size_t N>
 inline std::string trim(const fstring<N>& s) {
     return std::string(s.data(), s.len_trim());
+}
+
+// ── Fortran space-padded comparison for substring operands ──
+// CHARACTER substring expressions lower to std::string.  The native
+// std::string comparison operators compare exact byte lengths and do NOT
+// pad the shorter operand with spaces the way Fortran CHARACTER
+// comparison does.  These helpers apply the same padding rule as
+// fstring::operator==(const char*), and accept any mix of std::string,
+// C string literal, and fstring<N> operands.
+struct str_buf {
+    const char* data;
+    size_t len;
+};
+inline str_buf as_str_buf(const std::string& s) { return {s.data(), s.size()}; }
+inline str_buf as_str_buf(const char* s) {
+    return s ? str_buf{s, std::strlen(s)} : str_buf{"", 0};
+}
+template<size_t N>
+inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }
+
+template<typename A, typename B>
+inline bool str_eq(const A& a, const B& b) {
+    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
+    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) == 0;
+}
+template<typename A, typename B>
+inline bool str_ne(const A& a, const B& b) {
+    return !str_eq(a, b);
+}
+template<typename A, typename B>
+inline bool str_lt(const A& a, const B& b) {
+    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
+    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) < 0;
+}
+template<typename A, typename B>
+inline bool str_le(const A& a, const B& b) {
+    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
+    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) <= 0;
+}
+template<typename A, typename B>
+inline bool str_gt(const A& a, const B& b) {
+    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
+    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) > 0;
+}
+template<typename A, typename B>
+inline bool str_ge(const A& a, const B& b) {
+    str_buf ab = as_str_buf(a), bb = as_str_buf(b);
+    return fortran_str_compare(ab.data, ab.len, bb.data, bb.len) >= 0;
 }
 
 } // namespace f2c

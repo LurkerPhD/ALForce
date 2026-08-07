@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Set, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
     CppStatement, CppFunction, CppParam, CppVarDecl,
-    CppCommonBlock, CppGlobalVar, CppLabel, CppReturn,
+    CppCommonBlock, CppGlobalVar, CppLabel, CppReturn, CppGoto,
 )
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppReferenceType,
@@ -89,12 +89,19 @@ def _collect_var_refs(node, out: Set[str]) -> None:
                 _collect_var_refs(v, out)
 
 
-def _hir_scan_goto_targets(hir_stmts: list, targets: set):
+def _hir_scan_goto_targets(hir_stmts: list, targets: set,
+                           assigned_targets: Optional[Dict[str, Set[int]]] = None):
     """Recursively collect GOTO/alt-return label targets from HIR statements.
 
     Descends into HirIf (then_body, else_if_blocks, else_body),
     HirDoLoop (body), HirSelectCase (cases), HirArithmeticIf,
     and HirCall alt-return labels.
+
+    An assigned GOTO without a label list (``GOTO var``) carries no explicit
+    targets — the possible labels are exactly those ever ASSIGNed to the
+    variable, collected by FlowAnalysisPass into ``assigned_targets``
+    (var → {label, ...}).  That flow-analysis result is the semantic
+    authority for the target set, so it is threaded through here.
     """
     from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall, HirEntry
     for s in hir_stmts:
@@ -103,6 +110,10 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set):
                 targets.add(s.target_label)
             if s.computed_labels:
                 targets.update(s.computed_labels)
+            if s.is_assigned and s.label_variable and assigned_targets:
+                var_targets = assigned_targets.get(s.label_variable.lower(), set())
+                if var_targets:
+                    targets.update(var_targets)
         elif isinstance(s, HirArithmeticIf):
             if s.neg_label:
                 targets.add(s.neg_label)
@@ -113,19 +124,19 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set):
         elif isinstance(s, HirCall) and s.alt_return_labels:
             targets.update(s.alt_return_labels)
         if hasattr(s, 'then_body') and isinstance(s.then_body, list):
-            _hir_scan_goto_targets(s.then_body, targets)
+            _hir_scan_goto_targets(s.then_body, targets, assigned_targets)
         if hasattr(s, 'else_body') and isinstance(s.else_body, list):
-            _hir_scan_goto_targets(s.else_body, targets)
+            _hir_scan_goto_targets(s.else_body, targets, assigned_targets)
         if hasattr(s, 'else_if_blocks') and isinstance(s.else_if_blocks, list):
             for eif in s.else_if_blocks:
                 if hasattr(eif, 'body') and isinstance(eif.body, list):
-                    _hir_scan_goto_targets(eif.body, targets)
+                    _hir_scan_goto_targets(eif.body, targets, assigned_targets)
         if hasattr(s, 'body') and isinstance(s.body, list):
-            _hir_scan_goto_targets(s.body, targets)
+            _hir_scan_goto_targets(s.body, targets, assigned_targets)
         if hasattr(s, 'cases') and isinstance(s.cases, list):
             for c in s.cases:
                 if hasattr(c, 'body') and isinstance(c.body, list):
-                    _hir_scan_goto_targets(c.body, targets)
+                    _hir_scan_goto_targets(c.body, targets, assigned_targets)
 
 
 def _fix_entry_array_extents(atype: CppArrayType,
@@ -322,32 +333,10 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 entry_body.extend(result)
             else:
                 entry_body.append(result)
-    # ── Shared tail for ENTRY functions ──
-    # Labels defined after end_idx that are GOTO targets from this entry body
-    # must also be included (they are shared code reachable via GOTO).
-    # Include from end_idx (the RETURN position) so the return stmt itself
-    # is included — needed when a label in the entry body falls through to
-    # the shared tail switch (preventing infinite loops).
-    _entry_goto_targets = set()
-    _hir_scan_goto_targets(hu.body[body_index:end_idx], _entry_goto_targets)
-    _first_tail = -1
-    for _i in range(end_idx, len(hu.body)):
-        if getattr(hu.body[_i], 'label', 0) in _entry_goto_targets:
-            _first_tail = _i
-            break
-    if _first_tail >= 0:
-        # Include from end_idx to capture the RETURN at end_idx that terminates
-        # the entry body's section and any shared tail code after it.
-        for _i in range(end_idx, len(hu.body)):
-            _s2 = hu.body[_i]
-            _r2 = pass_inst._lower_hir_stmt(_s2, hu, ctx, entry_declared)
-            if _r2:
-                if isinstance(_r2, list):
-                    entry_body.extend(_r2)
-                else:
-                    entry_body.append(_r2)
-    # Stash tail start for label scanning below
-    pass_inst._entry_first_tail = _first_tail
+    # Shared tail/label segments referenced from the entry body are copied
+    # below (unified pre-body + tail handling) — a pre-body segment may GOTO
+    # a tail error handler, so both ranges are expanded together until no new
+    # GOTO target appears.
     # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_name = saved_unit_name
@@ -489,90 +478,84 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         existing_var_names.add(pname)
 
     # ── Label definitions referenced from entry body ──
-    def _scan_goto_targets(stmts, targets):
-        for s in stmts:
-            if isinstance(s, HirGoto) and s.target_label:
-                targets.add(s.target_label)
-            if isinstance(s, HirGoto) and s.computed_labels:
-                targets.update(s.computed_labels)
-            if isinstance(s, HirArithmeticIf):
-                targets.add(s.neg_label)
-                targets.add(s.zero_label)
-                targets.add(s.pos_label)
-            # Alt-return labels are implicit GOTO targets
-            if hasattr(s, 'alt_return_labels') and s.alt_return_labels:
-                for lbl in s.alt_return_labels:
-                    targets.add(lbl)
-            if hasattr(s, 'body') and isinstance(s.body, list):
-                _scan_goto_targets(s.body, targets)
-            if hasattr(s, 'then_body') and isinstance(s.then_body, list):
-                _scan_goto_targets(s.then_body, targets)
-            if hasattr(s, 'else_body') and isinstance(s.else_body, list):
-                _scan_goto_targets(s.else_body, targets)
+    # The semantic authority for assigned-GOTO targets is the unit's flow
+    # analysis (ASSIGN label TO var statements collected by FlowAnalysisPass).
+    # ENTRY shares the parent unit's label space, so the parent's flow info
+    # is the authority here.
+    _unit_flow = getattr(pass_inst, '_unit_flow', None)
+    _assigned_targets = {}
+    if _unit_flow:
+        _assigned_targets = getattr(_unit_flow, 'assigned_targets', {}) or {}
 
-    entry_label_targets = set()
-    _scan_goto_targets(entry_body, entry_label_targets)
     entry_hir_targets = set()
-    from src.hir.nodes import HirCall as _HirCall
     # Scan primary entry body range (recursively into nested bodies)
-    _hir_scan_goto_targets(hu.body[body_index:end_idx], entry_hir_targets)
-    # Also scan shared tail section for goto targets
-    _tail_start = getattr(pass_inst, '_entry_first_tail', -1)
-    if _tail_start >= 0:
-        _hir_scan_goto_targets(hu.body[_tail_start:], entry_hir_targets)
+    _hir_scan_goto_targets(hu.body[body_index:end_idx], entry_hir_targets,
+                           _assigned_targets)
+
+    # ── Label/tail segments referenced from the entry body ──
+    # The entry function only contains [body_index, end_idx).  Every GOTO
+    # target outside that range must have its defining segment copied in:
+    #   - pre-body labels (pos < body_index): shared code before the ENTRY
+    #   - tail labels (pos >= end_idx): shared tail code after the entry's
+    #     RETURN.  A pre-body segment may itself GOTO a tail error handler
+    #     (e.g. gap_entry_shared_tail_label), so the tail labels are reached
+    #     INDIRECTLY and must be copied too — the old scan only followed
+    #     direct entry-body targets, leaving such tail labels undefined.
+    # Copying is iterative: a copied segment may introduce NEW goto targets
+    # (e.g. gap_fndpnt: ENTRY goto 40, the label-40 segment does goto 10), so
+    # keep expanding until no new target appears.
+    _label_positions: Dict[int, int] = {}
+    for _i, _s in enumerate(hu.body):
+        _lbl = getattr(_s, 'label', 0)
+        if _lbl:
+            _label_positions[_lbl] = _i
+    # All label positions before body_index bound each pre-body segment's
+    # range end — a segment must stop at the NEXT label even if that label
+    # was already copied, otherwise later labels get duplicated.
+    _pre_label_positions = sorted(
+        _i for _i, _s in enumerate(hu.body[:body_index])
+        if getattr(_s, 'label', 0))
+    # Labels defined inside the lowered entry body range already exist in the
+    # entry function — only labels outside it need their segments copied.
+    entry_body_labels: Set[int] = {
+        getattr(_s, 'label', 0) for _s in hu.body[body_index:end_idx]
+        if getattr(_s, 'label', 0)}
 
     label_stmts: List[CppStatement] = []
-    all_entry_targets = entry_label_targets | entry_hir_targets
-    # For each label referenced by the entry but defined before it,
-    # include the label AND all statements that follow it up to the
-    # entry point — they are shared code reachable via goto.
-    # Exclude labels already defined in the entry body to avoid duplication.
-    entry_body_labels: Set[int] = set()
-    for s in hu.body[body_index:]:
-        lbl = getattr(s, 'label', 0)
-        if lbl:
-            entry_body_labels.add(lbl)
-    # Recursive expansion: copying a pre-body label segment may introduce
-    # NEW goto targets that point to OTHER pre-body labels (e.g. gap_fndpnt:
-    # ENTRY goto 40, the label-40 segment itself does goto 10, so label 10
-    # must also be copied).  Iterate until no new pre-body target appears.
-    label_stmts = []
     copied_labels: Set[int] = set()
-    pending_targets: Set[int] = set(all_entry_targets)
+    pending_targets: Set[int] = set(entry_hir_targets)
     while True:
-        # Collect label positions before body_index for the pending targets
-        # that are not yet copied and not defined in the entry body.
-        pre_body_label_positions: List[tuple] = []
-        for i in range(0, body_index):
-            s = hu.body[i]
-            lbl = getattr(s, 'label', 0)
-            if (lbl and lbl in pending_targets
-                    and lbl not in entry_body_labels
-                    and lbl not in copied_labels):
-                pre_body_label_positions.append((i, lbl))
-        if not pre_body_label_positions:
+        # Next batch: pending labels whose defining segment lies outside the
+        # entry body range and has not been copied yet.
+        _todo = sorted(
+            (lbl for lbl in pending_targets
+             if lbl not in entry_body_labels
+             and lbl not in copied_labels
+             and lbl in _label_positions),
+            key=lambda lbl: _label_positions[lbl])
+        if not _todo:
             break
-        pre_body_label_positions.sort()
         # Save context for entry body - these labels go into the entry function
         _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
         pass_inst._current_has_alt_return = has_alt_return
         new_targets: Set[int] = set()
-        # All label positions before body_index (copied or not) bound each
-        # segment's range end — a segment must stop at the NEXT label even if
-        # that label was already copied, otherwise later labels get duplicated.
-        all_pre_positions = sorted(
-            i for i in range(0, body_index)
-            if getattr(hu.body[i], 'label', 0))
-        for idx, (pos, lbl_val) in enumerate(pre_body_label_positions):
-            copied_labels.add(lbl_val)
-            # Range end: next label position (any label), or body_index
-            _next_positions = [p for p in all_pre_positions if p > pos]
-            range_end = _next_positions[0] if _next_positions else body_index
-            for j in range(pos, range_end):
+        # ── Tail segments (pos >= end_idx) ──
+        # The whole remaining shared tail is pulled in from the FIRST pending
+        # tail label onward (fall-through between tail labels stays intact).
+        # Copying stops at the next already-copied tail label so segments are
+        # never duplicated when an earlier tail label is discovered later.
+        _tail_todo = [p for p in (_label_positions[l] for l in _todo) if p >= end_idx]
+        if _tail_todo:
+            _tail_start = min(_tail_todo)
+            _next_copied = sorted(
+                pos for lbl, pos in _label_positions.items()
+                if pos > _tail_start and lbl in copied_labels)
+            _tail_end = _next_copied[0] if _next_copied else len(hu.body)
+            copied_labels |= {lbl for lbl, pos in _label_positions.items()
+                              if _tail_start <= pos < _tail_end}
+            for j in range(_tail_start, _tail_end):
                 s = hu.body[j]
-                if isinstance(s, HirEntry):
-                    continue
-                if isinstance(s, HirDeclaration):
+                if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
                     continue
                 lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
                 if lowered:
@@ -582,13 +565,34 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                         label_stmts.append(lowered)
                 # Any goto in the copied segment may target yet-uncopied labels
                 _seg_targets: Set[int] = set()
-                _scan_goto_targets([s], _seg_targets)
+                _hir_scan_goto_targets([s], _seg_targets, _assigned_targets)
+                new_targets |= _seg_targets
+        # ── Pre-body segments (pos < body_index) ──
+        for lbl_val in _todo:
+            pos = _label_positions[lbl_val]
+            if pos >= body_index:
+                continue  # handled above (tail segment)
+            copied_labels.add(lbl_val)
+            # Range end: next pre-body label position, or the ENTRY statement
+            _nexts = [p for p in _pre_label_positions if p > pos]
+            range_end = _nexts[0] if _nexts else body_index
+            for j in range(pos, range_end):
+                s = hu.body[j]
+                if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
+                    continue
+                lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+                if lowered:
+                    if isinstance(lowered, list):
+                        label_stmts.extend(lowered)
+                    else:
+                        label_stmts.append(lowered)
+                # Any goto in the copied segment may target yet-uncopied labels
+                _seg_targets: Set[int] = set()
+                _hir_scan_goto_targets([s], _seg_targets, _assigned_targets)
                 new_targets |= _seg_targets
         # Restore context for parent body processing
         pass_inst._current_has_alt_return = _saved_label_har
         # Loop with the newly discovered targets
-        if not new_targets:
-            break
         pending_targets |= new_targets
 
     # Order declarations: scalars before arrays (arrays may use scalar dim vars).
@@ -602,6 +606,18 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                       if not (isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck))]
     _arr_decls = [d for d in _lead_decls
                   if isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck)]
+    # The entry body's own section ends at the Fortran RETURN at end_idx.
+    # When copied label/tail segments follow it, a non-terminating last
+    # statement of the entry section would fall through into the copied code
+    # instead of returning — terminate the section explicitly.
+    if label_stmts and entry_body \
+            and not isinstance(entry_body[-1], (CppReturn, CppGoto)):
+        if is_func:
+            entry_body.append(CppReturn(value=f"_ret_{ename}_"))
+        elif has_alt_return and not _found_alt_return:
+            entry_body.append(CppReturn(value="0"))
+        else:
+            entry_body.append(CppReturn())
     entry_body = _non_arr_decls + _arr_decls + entry_body + label_stmts
 
     # ── Deduplicate CppVarDecls in entry body ──

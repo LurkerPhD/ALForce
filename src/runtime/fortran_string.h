@@ -11,6 +11,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <algorithm>
 #include <cstdio>
@@ -926,6 +927,64 @@ inline void getenv(const char* name, f2c::fstring<N>& value) {
     } else {
         std::memset(value.data(), ' ', N);
     }
+}
+
+// ── GET_ENVIRONMENT_VARIABLE — Fortran 2003 intrinsic ───────────
+// Fills VALUE with the named environment variable's value, left-justified
+// and space-padded to VALUE's declared CHARACTER length; LENGTH receives the
+// value's full length (0 when the variable is not set); STATUS receives 0 on
+// success, -1 when the value is truncated to fit VALUE, or 1 when the
+// variable is not set.  Trailing blanks in NAME are ignored (TRIM_NAME
+// defaults to .TRUE.).  Semantics verified against gfortran 13.
+template<size_t N>
+inline void get_environment_variable(const char* name,
+                                     f2c::fstring<N>& value,
+                                     f2c_integer& length,
+                                     f2c_integer& status) {
+    // Ignore trailing blanks in NAME (TRIM_NAME default .TRUE.).
+    size_t nlen = std::strlen(name);
+    while (nlen > 0 && name[nlen - 1] == ' ') --nlen;
+    std::string key(name, nlen);
+    const char* env_val = std::getenv(key.c_str());
+    std::memset(value.data(), ' ', N);
+    if (env_val) {
+        const size_t l = std::strlen(env_val);
+        length = static_cast<f2c_integer>(l);
+        const size_t copy = l < N ? l : N;
+        std::memcpy(value.data(), env_val, copy);
+        status = (copy < l) ? -1 : 0;
+    } else {
+        length = 0;
+        status = 1;
+    }
+}
+
+// CHARACTER-variable NAME: pass the fixed buffer length so a space-padded
+// (non-null-terminated) fstring is not over-read by strlen.
+template<size_t NN, size_t N>
+inline void get_environment_variable(const f2c::fstring<NN>& name,
+                                     f2c::fstring<N>& value,
+                                     f2c_integer& length,
+                                     f2c_integer& status) {
+    std::string n(name.data(), NN);
+    get_environment_variable(n.c_str(), value, length, status);
+}
+
+// 3-argument forms (NAME, VALUE, LENGTH) — no STATUS argument.
+template<size_t N>
+inline void get_environment_variable(const char* name,
+                                     f2c::fstring<N>& value,
+                                     f2c_integer& length) {
+    f2c_integer status = 0;
+    get_environment_variable(name, value, length, status);
+}
+
+template<size_t NN, size_t N>
+inline void get_environment_variable(const f2c::fstring<NN>& name,
+                                     f2c::fstring<N>& value,
+                                     f2c_integer& length) {
+    f2c_integer status = 0;
+    get_environment_variable(name, value, length, status);
 }
 
 // ── GETARG — Fortran getarg intrinsic ──────────────────────────

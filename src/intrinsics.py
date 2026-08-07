@@ -180,6 +180,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "TIME":        "f2c::time",
     "CPU_TIME":    "f2c::cpu_time",
     "GETENV":      "f2c::getenv",
+    "GET_ENVIRONMENT_VARIABLE": "f2c::get_environment_variable",
     "RANDOM_NUMBER": "f2c::random_number",
     "DATE_AND_TIME": "f2c::date_and_time",
     "ITIME":       "f2c::itime",

@@ -260,6 +260,7 @@ _BUILTIN_STRATEGY = {
     "time":           "deref_string",
     "cpu_time":       "passthrough",
     "getenv":         "passthrough",
+    "get_environment_variable": "passthrough",
     "exit":           "passthrough_zero",
     "random_number":  "passthrough",
     "date_and_time":  "deref_array_or_char",

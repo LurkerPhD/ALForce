@@ -65,7 +65,7 @@ retries: 0
 ① 读 todo 条目元数据 + 相关上下文(fail log / 源文件 / 生成代码)
 ② 只修改 src/(含 src/runtime/)修复根因
 ③ 局部验证:只允许单个或子集测试(scripts_v2/test.py run <test> --filter)
-④ 写报告 tdd_log/<id>_report.json
+④ 写报告到 tdd_log/ 下,文件名须含 <id>_report.json(带时间戳前缀亦可,如 tdd_<ts>_<id>_report.json)
 ⑤ 结束(禁止:git 操作 / 改 tests/ / 跑全量回归 / 改配置文件)
 ```
 
@@ -89,7 +89,7 @@ retries: 0
 |------|------|
 | 存在且 JSON 合法 | 缺报告 = 契约违约,本轮失败 |
 | `schema_version == 1` | 防旧格式 |
-| `id` 匹配当前条目 | 防错写 |
+| `id` 归属当前条目 | 防错写;允许带前缀(如 `tdd_<ts>_<id>`),按 `_<id>` 后缀归属 |
 | `conclusion ∈ {fixed, not_fixed, need_help}` | `fixed` 才进入回归验证 |
 | `files_changed` 非空且全部 `src/` 前缀 | 越界 = 违约(回滚) |
 | `verification` 每项含 `command` + `result ∈ {pass, fail}` | 验证必须有据 |

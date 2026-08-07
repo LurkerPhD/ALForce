@@ -57,7 +57,7 @@ MY_FLOW = ['todo_parse',
 
 1. **todo_v2.md** — Markdown + YAML 元数据块,格式错误即报错。
 2. **固定流程 + 输出契约** — agent 执行固定任务书,必须产出
-   `tdd_log/<id>_report.json`;脚本逐项校验后再回归、再提交。
+   `tdd_log/<id>_report.json`(带时间戳前缀的文件名亦可,脚本按 `_<id>_report.json` 后缀自动匹配最新一份);脚本逐项校验后再回归、再提交。
 3. **test.py v2** — 子命令 CLI / 结构化 results/ JSON(内容指纹缓存)/
    任何失败 → 非 0 退出;五类测试(e2e_single/e2e_multi/custom/
    convert_only/unit)显式分类,测试方法与验证方法各自分流。

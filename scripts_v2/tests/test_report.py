@@ -28,6 +28,14 @@ def test_wrong_id():
     assert any('does not match' in e for e in errs)
 
 
+def test_prefixed_id_accepted():
+    # agent may stamp the report id with a timestamp prefix
+    # (tdd_<ts>_<entry_id>_report.json); ownership is by suffix match.
+    errs = report.validate_report(
+        {**_good(), 'id': 'tdd_20260807_110828_gap_aaa'}, 'gap_aaa')
+    assert errs == []
+
+
 def test_files_out_of_scope():
     errs = report.validate_report({**_good(), 'files_changed': ['tests/x.f']},
                                   'gap_aaa')
@@ -70,3 +78,39 @@ def test_load_invalid_json(tmp_path):
     p.write_text('{not json', encoding='utf-8')
     rep, errs = report.validate_report_file(p, 'gap_aaa')
     assert rep is None and any('valid JSON' in e for e in errs)
+
+
+def _touch(path, ts):
+    import os
+    os.utime(path, (ts, ts))
+
+
+def test_report_path_prefers_exact(tmp_path):
+    root = tmp_path
+    exact = root / 'tdd_log' / 'gap_aaa_report.json'
+    exact.parent.mkdir()
+    exact.write_text('{}')
+    prefixed = root / 'tdd_log' / 'tdd_100000_gap_aaa_report.json'
+    prefixed.write_text('{}')
+    _touch(prefixed, 1000.0)
+    assert report.report_path(root, 'gap_aaa') == exact
+
+
+def test_report_path_falls_back_to_newest_prefixed(tmp_path):
+    # no filename protocol: with no exact file, the newest prefixed
+    # report (retried agent attempt) is located.
+    root = tmp_path
+    d = root / 'tdd_log'
+    d.mkdir()
+    old = d / 'tdd_090000_gap_aaa_report.json'
+    old.write_text('{}')
+    _touch(old, 1000.0)
+    new = d / 'tdd_110000_gap_aaa_report.json'
+    new.write_text('{}')
+    _touch(new, 2000.0)
+    assert report.report_path(root, 'gap_aaa') == new
+
+
+def test_report_path_missing_returns_exact(tmp_path):
+    root = tmp_path
+    assert report.report_path(root, 'gap_aaa') == root / 'tdd_log' / 'gap_aaa_report.json'

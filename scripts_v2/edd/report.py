@@ -15,7 +15,22 @@ REPORT_DIR = 'tdd_log'  # relative to PROJECT_ROOT
 
 
 def report_path(root: Path, entry_id: str) -> Path:
-    return root / REPORT_DIR / f'{entry_id}_report.json'
+    """Locate the entry's report file.
+
+    No filename protocol: the exact ``<entry_id>_report.json`` is preferred,
+    but agent-written reports with a timestamp prefix (e.g.
+    ``tdd_<ts>_<entry_id>_report.json``) are accepted too — the newest
+    match wins, so a retried agent run supersedes earlier attempts.  If
+    nothing matches, the exact path is returned and ``load_report`` reports
+    it as missing.
+    """
+    exact = root / REPORT_DIR / f'{entry_id}_report.json'
+    if exact.exists():
+        return exact
+    prefixed = sorted(
+        (root / REPORT_DIR).glob(f'*_{entry_id}_report.json'),
+        key=lambda p: p.stat().st_mtime, reverse=True)
+    return prefixed[0] if prefixed else exact
 
 
 def load_report(path: Path) -> tuple[dict | None, list[str]]:
@@ -38,7 +53,9 @@ def validate_report(report: dict, entry_id: str) -> list[str]:
     if report.get('schema_version') != SCHEMA_VERSION:
         errors.append(f"schema_version must be {SCHEMA_VERSION}, "
                       f"got {report.get('schema_version')!r}")
-    if report.get('id') != entry_id:
+    if report.get('id') != entry_id and not (
+            isinstance(report.get('id'), str)
+            and report['id'].endswith('_' + entry_id)):
         errors.append(f"report id {report.get('id')!r} does not match entry '{entry_id}'")
 
     conclusion = report.get('conclusion')

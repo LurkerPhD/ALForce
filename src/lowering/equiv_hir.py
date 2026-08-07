@@ -277,6 +277,74 @@ def _byte_in_var(member, mtype, symtab=None, int_width=4):
     return off
 
 
+def _bridge_group_order(equiv_groups: List[list], bridge_primaries: set) -> List[int]:
+    """Return a group-index permutation satisfying bridge-primary declaration deps.
+
+    A bridge primary's CppVarDecl was removed (it becomes a reference alias);
+    only the "anchor" group — the one whose member was already aliased by an
+    earlier group and therefore knows the primary's storage base — re-declares
+    it.  Groups whose member aliases reference that primary must be emitted
+    AFTER the anchor group, or the generated C++ fails with "X was not
+    declared".  Solved as a DAG over group indices with Kahn's algorithm;
+    groups without dependencies keep their original order.
+
+    Returns the full permutation; identity when there are no bridge deps.
+    """
+    if not bridge_primaries:
+        return list(range(len(equiv_groups)))
+
+    # member → index of the first group (in current order) that aliases it.
+    # The anchor group is the bridge primary's group having a member whose
+    # alias was already emitted elsewhere (so its base feeds the offset math).
+    first_member_group: Dict[str, int] = {}
+    for gi, g in enumerate(equiv_groups):
+        for m in g[1:]:
+            mn = m.get("name", "") if isinstance(m, dict) else ""
+            if mn:
+                first_member_group.setdefault(mn.lower(), gi)
+    anchor_group: Dict[str, int] = {}  # bridge primary → anchor group index
+    for gi, g in enumerate(equiv_groups):
+        gp = g[0].get("name", "") if isinstance(g[0], dict) else ""
+        gpl = gp.lower() if gp else ""
+        if not gp or gpl not in bridge_primaries:
+            continue
+        for m in g[1:]:
+            mn = m.get("name", "") if isinstance(m, dict) else ""
+            if mn and first_member_group.get(mn.lower(), gi) != gi:
+                anchor_group[gpl] = gi
+                break
+
+    deps: Dict[int, set] = {i: set() for i in range(len(equiv_groups))}
+    for gi, g in enumerate(equiv_groups):
+        gp = g[0].get("name", "") if isinstance(g[0], dict) else ""
+        gpl = gp.lower() if gp else ""
+        if gpl in anchor_group and anchor_group[gpl] != gi:
+            # Member aliases in this group reference the bridge primary's
+            # re-declaration, which the anchor group emits.
+            deps[gi].add(anchor_group[gpl])
+        if anchor_group.get(gpl) == gi:
+            # The anchor group derives the primary's base from members
+            # already aliased by their first groups.
+            for m in g[1:]:
+                mn = m.get("name", "") if isinstance(m, dict) else ""
+                if mn:
+                    fg = first_member_group.get(mn.lower())
+                    if fg is not None and fg != gi:
+                        deps[gi].add(fg)
+
+    remaining = set(range(len(equiv_groups)))
+    order: List[int] = []
+    while remaining:
+        ready = sorted(i for i in remaining if not (deps[i] & remaining))
+        if not ready:
+            # Cyclic bridge chain: keep remaining groups in original order.
+            order.extend(sorted(remaining))
+            break
+        order.extend(ready)
+        remaining -= set(ready)
+    return order
+
+
 def emit_equiv_aliases(body_stmts: List[CppStatement],
                        equiv_groups: List[list],
                        declared: Dict[str, CppType],
@@ -376,7 +444,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
 
     # Topological sort: groups where a member's primary is also an alias
     # in another group must be emitted after that group.
-    all_primaries = {g[0].get("name", "").lower() if isinstance(g[0], dict) else "" for g in equiv_groups}
     equiv_groups.sort(key=lambda g: (
         1 if (g[0].get("name", "").lower() if isinstance(g[0], dict) else "") in aliased_names else 0,
     ))
@@ -391,6 +458,15 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     # Re-add bridge primaries (overwritten by recalculation above)
     for _p in bridge_primaries:
         aliased_names.add(_p)
+
+    # Bridge dependency sort: groups whose member aliases reference a bridge
+    # primary (whose CppVarDecl was removed) must be emitted after the
+    # "anchor" group that re-declares that primary — otherwise the generated
+    # C++ references a variable before its declaration.  Inert for groups
+    # without bridge dependencies (see _bridge_group_order).
+    _order = _bridge_group_order(equiv_groups, bridge_primaries)
+    if _order:
+        equiv_groups = [equiv_groups[i] for i in _order]
 
     # Pre-scan: detect equiv groups where an alias array is larger than
     # the primary, requiring a shared buffer.  The primary must also

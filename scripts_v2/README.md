@@ -1,6 +1,6 @@
 # scripts_v2 — EDD/TDD 流程 v2
 
-从零重构的 EDD/TDD 流程脚本。**不动 `scripts/`**,行为与 v1 兼容
+从零重构的 EDD/TDD 流程脚本。**不动 `_scripts.bak/`**,行为与 v1 兼容
 (CLI 参数、`config.json`、`f2c_state.json` 格式均不变)。
 
 ## 核心架构:模块表 + 流程=模块列表
@@ -32,12 +32,12 @@ edd/*.py              库层(非模块):config/state/log/gitguard/agent/
 
 | 流程 | 入口 | 组合 |
 |------|------|------|
-| **tdd**(修已有 tests) | `tdd_loop.py` | entry_loop → [focus/next_entry → attempt_loop → [agent_task → check_report → check_git_guard → verify_by_kind → verify_full → commit → mark_done → bump] → skip_if_exhausted] |
-| **edd**(外部取 gap → 调 tdd) | `edd_loop.py` | setup 5 模块 → main_loop → [baseline | stem] 分支 → fix 子流程(extract_loop → tdd → reconvert) |
+| **tdd**(修已有 tests) | `scripts_v2/tdd_loop.py` | entry_loop → [focus/next_entry → attempt_loop → [agent_task → check_report → check_git_guard → verify_by_kind → verify_full → commit → mark_done → bump] → skip_if_exhausted] |
+| **edd**(外部取 gap → 调 tdd) | `scripts_v2/edd_loop.py` | setup 5 模块 → main_loop → [baseline | stem] 分支 → fix 子流程(extract_loop → tdd → reconvert) |
 | **find_bad_apples**(二分定位) | `find_bad_apples.py` | prepare → bisect_loop → [split → batch_loop → [batch_build → batch_classify → checkpoint]] → report |
 
 共享:三个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
-tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `tdd_loop.py --entry`)。
+tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `scripts_v2/tdd_loop.py --entry`)。
 
 ### 新增一个流程
 
@@ -55,7 +55,7 @@ MY_FLOW = ['todo_parse',
 
 ### 设计目标(约束 agent 使其确定化)
 
-1. **todo_v2.md** — Markdown + YAML 元数据块,格式错误即报错。
+1. **todo_v2.yml** — Markdown + YAML 元数据块,格式错误即报错。
 2. **固定流程 + 输出契约** — agent 执行固定任务书,必须产出
    `tdd_log/<id>_report.json`(带时间戳前缀的文件名亦可,脚本按 `_<id>_report.json` 后缀自动匹配最新一份);脚本逐项校验后再回归、再提交。
 3. **test.py v2** — 子命令 CLI / 结构化 results/ JSON(内容指纹缓存)/
@@ -73,7 +73,7 @@ MY_FLOW = ['todo_parse',
 | 项 | v1 | v2 |
 |----|----|----|
 | 流程组织 | 硬编码编排(edd_loop.py 1775 行) | 模块表 + 流程=模块列表 |
-| todo 文件 | todo.md(checkbox 文本解析) | todo_v2.md(YAML 元数据块) |
+| todo 文件 | todo.md(checkbox 文本解析) | todo_v2.yml(YAML 元数据块) |
 | agent | 自由 agent + skill 提交(双轨) | 固定任务书 + report 契约 + 脚本提交 |
 | test.py | 单入口,DIFF 退出码歧义 | 子命令,任何失败 → 非 0;五类测试分流 |
 | 构建目录 | build_test_* | build_test_v2_*(不干扰 v1) |

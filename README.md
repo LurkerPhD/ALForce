@@ -14,7 +14,7 @@
 - **🧩 COMMON Block Sharing** — Fortran and C++ share COMMON block memory layout transparently
 - **🔧 ifort-Friendly** — Supports ifort-specific behaviors (argument mismatch, Cray Pointers, and other non-standard patterns)
 - **📐 Fixed & Free Format** — Supports both F77 fixed-format and F90 free-format source code
-- **🧪 Rich Test Suite** — 650+ minimal test cases covering common Fortran syntax features
+- **🧪 Rich Test Suite** — 1000+ minimal test cases covering common Fortran syntax features
 - **⚡ Incremental Pipeline** — 7-step conversion pipeline supports resume from any step and step control
 
 ---
@@ -45,54 +45,52 @@
 
 ```bash
 # Convert a single Fortran file
-pypy3 run_pipeline.py path/to/source.f
+pypy3 scripts_v2/run_pipeline.py path/to/source.f
 
 # Convert an entire directory
-pypy3 run_pipeline.py src/fortran/
+pypy3 scripts_v2/run_pipeline.py src/fortran/
 
 # Step control — parse only, don't generate
-pypy3 run_pipeline.py src/ --to-step parse
+pypy3 scripts_v2/run_pipeline.py src/ --to-step parse
 
 # Resume from a specific step
-pypy3 run_pipeline.py --from-step analyze
+pypy3 scripts_v2/run_pipeline.py --from-step analyze
 
 # Specify integer/real width for C++ generation
-pypy3 run_pipeline.py src/ --int8 --real8
+pypy3 scripts_v2/run_pipeline.py src/ --int8 --real8
 
 # Check pipeline status
-python run_pipeline.py --status
+python3 scripts_v2/run_pipeline.py --status
 ```
 
 ### Running Tests
 
 ```bash
-# Run all 650+ tests (diff mode: compare C++ output against cached Fortran)
-python run.py
+# Run all tests (default: gfortran + ifort × i4 + i8)
+python3 scripts_v2/test.py run
 
 # Run specific tests
-python run.py add_reals array_ops
+python3 scripts_v2/test.py run add_reals array_ops
 
 # Filter tests by name substring
-python run.py --filter common
+python3 scripts_v2/test.py run --filter common
 
 # Parallel build
-python run.py -j4
-
-# Build modes:
-python run.py --run fort add_reals   # Build & run Fortran, save output
-python run.py --run f2c  add_reals   # Convert Fortran → C++ only
-python run.py --run cpp  add_reals   # Convert → build → run C++
-python run.py --run diff add_reals   # Compare C++ vs saved Fortran (default)
+python3 scripts_v2/test.py run -j 16
 
 # Compiler selection:
-python run.py --fc ifort --cc g++            # Use ifort + g++
-python run.py --fc gfortran --cc g++         # Use gfortran + g++
+python3 scripts_v2/test.py run --fc ifort
+python3 scripts_v2/test.py run --fc gfortran
 
-# 8-byte integer/real flags:
-python run.py --int8 --real8
+# Integer-width selection:
+python3 scripts_v2/test.py run -i 8
 
-# Keep going on failure:
-python run.py -k
+# List tests / summarize saved results:
+python3 scripts_v2/test.py list
+python3 scripts_v2/test.py report
+
+# Run all configs and update todo_v2.yml
+python3 scripts_v2/test.py update
 ```
 
 ---
@@ -101,52 +99,37 @@ python run.py -k
 
 ```
 src/
-├── docs/spec/                  # 📖 Requirements & specification docs
-│   ├── 01-overview.md          #   Project overview
-│   ├── 02-functional.md        #   Functional requirements
-│   ├── 04-architecture.md      #   Technical architecture
-│   ├── 05-abi-spec.md          #   ABI equivalence specification
-│   ├── 08-syntax-matrix.md     #   Syntax coverage matrix
-│   └── ...
-├── src/                        # 🐍 Python toolchain source
-│   ├── lexer/                  #   Lexer (F77 fixed + F90 free format)
-│   ├── parser/                 #   Recursive-descent Fortran parser
-│   ├── semantic/               #   Semantic analysis (symbol table, type inference, COMMON merge)
-│   ├── transformer/            #   AST transform: Fortran AST → C++ AST
-│   ├── abi/                    #   ABI adaptation layer (calling conventions, name mangling)
-│   ├── codegen/                #   Code generator (.cpp/.h output)
-│   ├── runtime/                #   Runtime library (strings, intrinsics, arrays, COMMON)
-│   ├── steps/                  #   7 pipeline step scripts
-│   ├── pipeline.py             #   Pipeline scheduler
-│   └── pipeline_utils.py       #   Shared utilities
-├── test/                       # 🧪 Test suite (650+ cases)
-│   ├── cmake/                  #   CMake modules + diff scripts
-│   └── <multi_file>/           #   Multi-file test directories
-├── build_test/                 # Build artifacts
-│   ├── fort_exe/               #   Fortran executables
-│   ├── cpp_exe/                #   C++ executables
-│   ├── gen/                    #   Generated source files
-│   ├── modules/                #   Fortran .mod files
-│   ├── cmake_config.log        #   cmake -S output
-│   ├── cmake_build.log         #   cmake --build output
-│   ├── ctest_output.log        #   ctest results
-│   └── test_run.log            #   Summary log
-├── run.py                      # Test runner
+├── ast_nodes.py                # Typed AST nodes / NodeType enum
+├── hir/                        # Typed HIR nodes
+├── cpp_ir/                     # CppIR nodes, expressions, types, emitter
+├── passes/                     # Analysis/lowering pass pipeline
+├── lowering/                   # HIR → CppIR lowering
+├── abi/                        # ABI adaptation layer
+├── runtime/                    # Header-only C++ runtime
+├── steps/                      # Pipeline step scripts
+├── pipeline.py                 # Pipeline scheduler
+└── pipeline_utils.py           # Shared utilities
+tests/                          # 🧪 End-to-end test suite
+├── e2e_single/                 # Single-file tests
+├── e2e_multi/                  # Multi-file test directories
+├── unit/                       # Python unit tests
+├── cmake/                      # CMake modules + diff scripts
+└── blacklist.json              # Known failure classifications (user-controlled)
+scripts_v2/
 ├── run_pipeline.py             # Pipeline entry point
-└── run_blacklist.json          # Known failure classifications
+├── test.py                     # Test runner v2
+├── tdd_loop.py                 # TDD repair loop
+└── edd_loop.py                 # Production-driven incremental replacement
+build_test_v2_*                 # Generated build artifacts
 ```
 
-### 7-Step Conversion Pipeline
+### Pipeline Stages
 
-| Step | Module | Function |
-|:---:|------|----------|
-| S1 | `step1_discover.py` | Collect source files → `manifest.json` |
-| S2 | `step2_preproc.py` | INCLUDE expansion, comment handling, encoding detection |
-| S3 | `step3_parse.py` | Lexical + syntax analysis → AST JSON |
-| S4 | `step4_analyze.py` | Symbol table, type inference, call graph analysis |
-| S5 | `step5_transform.py` | Fortran AST → C++ AST + ABI mapping |
-| S6 | `step6_generate.py` | C++ source + header generation |
-| S7 | `step7_package.py` | Output packaging → `f2c_output/` + report |
+`discover → survey → preproc → parse → fallback → analyze → transform →
+generate → package`
+
+The transform stage runs the canonical pass pipeline defined in
+`src/passes/pipeline_def.py` (`Fortran AST → HIR → CppIR → C++ text`).
 
 ---
 
@@ -175,15 +158,17 @@ The test framework uses a **dual-compilation comparison** strategy to verify ABI
 2. **C++ side**: DeepF2C converts → g++ compiles → run → capture stdout
 3. **Comparison**: both outputs must match **character-for-character**
 
-Fortran output is cached in `test/{name}_{FC}.txt` files (git-managed). When a `.txt` exists, `run.py diff` skips the Fortran build. Use `python run.py --run fort <name>` to regenerate.
+Fortran output is cached under `tests/cache/` (git-managed). The v2 runner
+stores structured results in `tests/cache/results/` and can regenerate
+`todo_v2.yml` with `python3 scripts_v2/test.py update`.
 
 ### Test Naming
 
-Tests are single `.f`/`.f90` files in `test/`. Multi-file tests are subdirectories with their own `CMakeLists.txt` and `f2c_convert.txt`. Each test must produce stdout output (PRINT/WRITE).
+Tests are single `.f`/`.f90` files in `tests/e2e_single/`. Multi-file tests are subdirectories with their own `CMakeLists.txt` and `f2c_convert.txt`. Each test must produce stdout output (PRINT/WRITE).
 
 ### Blacklist System
 
-`run_blacklist.json` categorizes known failures by compiler:
+`tests/blacklist.json` categorizes known failures by compiler:
 - `gfortran` / `ifort` — Compiler cannot compile the source
 - `convert` — Pipeline conversion failure
 - `build` — C++ compilation failure

@@ -67,7 +67,7 @@ set_target_properties(f2c_multi_common_2_cpp PROPERTIES
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_multi_common_2_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_multi_common_2_cpp PRIVATE m stdc++)
 

@@ -182,7 +182,7 @@ would have caught it.
 
 ### Never Assume Generated Code Is Stale
 
-**Check timestamps before claiming code is outdated.** The pipeline (`run_pipeline.py`) and edd loop (`edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
+**Check timestamps before claiming code is outdated.** The pipeline (`scripts_v2/run_pipeline.py`) and edd loop (`scripts_v2/edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
 
 | Check | Command |
 |-------|---------|
@@ -245,7 +245,7 @@ Before modifying ANY file under `src/`:
    - ✅ The test can be a single `.f` file or a multi-file directory, as needed
 3. **Commit the failing test case alone** — `git add tests/<name>.* && git commit -m "gap: <description>"`
 4. **Only then modify `src/`** — changes must be limited to making the newly-added test PASS. Before committing the fix, run the semantic-authority check in §5: the fix must read from the structure that defines the behavior, not a proxy that merely agrees with the test. Never directly modify the external project files (NASTRAN-95, etc.) that triggered the discovery.
-5. **Full regression** — `python3 run.py -i 8` and `python3 run.py` must show 0 FAIL, 0 new DIFF.
+5. **Full regression** — `python3 scripts_v2/test.py run` must show 0 FAIL, 0 new DIFF.
 6. **Commit the fix separately** from the test case.
 
 **deepf2c development and external project engineering are decoupled.** The transpiler improves through isolated, reproducible test cases — not by patching generated code or tweaking external project sources.
@@ -382,7 +382,7 @@ Bypassing this sequence produces untested, non-general fixes.
 |-----|---------|---------|
 | `prompt.error_to_test` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `prompt.error_to_test_baseline` | `edd_loop.py --fix` (Phase 1, baseline) | Agent-only: triage mixed-build failure with no attributable stem → locate culprit → produce test case |
-| `prompt.tdd` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
+| `prompt.tdd` | `scripts_v2/tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
 | `agent` | `agent_runner.py` | Agent profile array: `[{"name": "...", "args": [...]}, ...]`. `args` is the full command (first element = executable, `{prompt}` placeholder) |
 
 The `error_to_test` template is used in the first phase of the `--fix` pipeline.
@@ -396,44 +396,49 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 **Never write ad-hoc build/run scripts.** Use these existing tools; they handle edge cases, flag combinations, and error recovery correctly.
 **Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts_v2/test.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
-### `run.py` — Regression test suite (CMake wrapper)
+### `scripts_v2/test.py` — Regression test suite
 
 **Purpose:** Build Fortran + run deepf2c pipeline + build C++ + compare outputs via CTest.  
-**Usage:** `python3 run.py [test_names...]`
-| Flag | Effect |
+**Usage:** `python3 scripts_v2/test.py list|run|update|report [options]`
+| Subcommand | Effect |
 |------|--------|
-| `--fc gfortran` | Filter by Fortran compiler (default: both ifort+gfortran) |
-| `-i 4` / `-i 8` | Filter by integer size (default: both i4+i8) |
-| `--filter STR` | Only tests whose name contains STR |
-| `-j N` | Parallel jobs (default: 16) |
-| `--update` | Run all configs then regenerate todo.md |
-| `--update-only` | Regenerate todo.md from existing logs, skip tests |
-| `--fix` | Run → update → auto-fix via tdd_loop.py |
-| `--agent` | Agent profile name forwarded to tdd_loop.py (default: first profile) |
-| `-k / --keep-going` | Continue building after a failure (ninja `-k 0`) |
-| `--dry-run` | Print target counts and exit |
-**Important:** `BLACKLIST` → do **NOT** touch. Output files cached as `tests/<name>_<fc>_<i4/i8>.txt`.
+| `list` | List discovered tests |
+| `run [names...]` | Run selected tests (default: all) and save results |
+| `update` | Run all configs and reconcile `todo_v2.yml` |
+| `report` | Summarize saved results |
+| `run --fc gfortran` | Filter by Fortran compiler (default: both ifort+gfortran) |
+| `run -i 4` / `run -i 8` | Filter by integer size (default: both i4+i8) |
+| `run --filter STR` | Only tests whose name contains STR |
+| `run -j N` | Parallel jobs (default: 16) |
+| `run --kind KIND` | Only run tests of one kind |
+| `run -v` | Verbose output |
+**Important:** `BLACKLIST` → do **NOT** touch. Results are saved in `tests/cache/results/`.
 
 
-### `tdd_loop.py` — Iterative test-driven repair loop
+### `scripts_v2/tdd_loop.py` — Iterative test-driven repair loop
 
-**Purpose:** Read `todo.md`, invoke the agent (profile from `config.json["agent"]` or `--agent`) to fix each item, run full regression via `run.py`, commit fix.
-**Usage:** `python3 tdd_loop.py [--agent PROFILE]`
+**Purpose:** Read `todo_v2.yml`, invoke the agent (profile from `config.json["agent"]` or `--agent`) to fix each item, run full regression via `scripts_v2/test.py run`, commit fix.
+**Usage:** `python3 scripts_v2/tdd_loop.py [--agent PROFILE] [--entry ID] [--max-iterations N] [-j N]`
 | Flag | Effect |
 |------|--------|
 | `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
-**Flow:** Read `todo.md` → call agent to fix → run `python3 run.py` (all 4 configs) → commit src/ on PASS → repeat until empty.
+| `--entry ID` | Focus on one open entry |
+| `--commit ID` | Manually record a verified commit |
+| `--reopen ID` | Reopen a skipped entry |
+| `--max-iterations N` | Global entry limit (default 100) |
+| `-j N` | Parallel build jobs (default 16) |
+**Flow:** Read `todo_v2.yml` → call agent to fix → run `python3 scripts_v2/test.py run` (all 4 configs) → commit src/ on PASS → repeat until empty.
 
 ### `scripts_v2/util/agent_runner.py` — Unified agent interface
 
-**Purpose:** Build and run the agent command from `config.json["agent"]` profiles. Each profile's `args` is the full command (first element = executable, `{prompt}` = prompt text, `{continue}` = `--continue` when resuming a session). Used internally by `tdd_loop.py`, `edd_loop.py`, and `run.py`.
+**Purpose:** Build and run the agent command from `config.json["agent"]` profiles. Each profile's `args` is the full command (first element = executable, `{prompt}` = prompt text, `{continue}` = `--continue` when resuming a session). Used internally by `scripts_v2/tdd_loop.py`, `scripts_v2/edd_loop.py`, and `scripts_v2/test.py`.
 **Usage (as library):** `from agent_runner import run_agent; run_agent(prompt)` — profile from `config.json`; `run_agent(prompt, agent="opencode2")` selects a profile.
 **Also callable directly:** `python3 scripts_v2/util/agent_runner.py "prompt" [--agent opencode1]`
 
 ### `src/pipeline.py` — deepf2c transpiler pipeline
 
 **Purpose:** Convert Fortran `.f` → C++ `.cpp`/`.h` through 9 pipeline stages.  
-**Usage:** `python3 run_pipeline.py <paths...> [options]`
+**Usage:** `python3 scripts_v2/run_pipeline.py <paths...> [options]`
 | Flag | Effect |
 |------|--------|
 | `--config JSON` | Project config with `source_dirs`, `target_dir` |
@@ -473,7 +478,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 
 **Path:** `.github/skills/nastran95-benchmark/scripts/benchmark.py`  
 **Purpose:** Run NASTRAN test cases, compare output vs baseline with fuzzy numerical matching.  
-**Usage:** `python3 benchmark.py -x NASTRAN_EXE [-t TEST] [--timeout N] [--max-test-time N]`
+**Usage:** `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x NASTRAN_EXE [-t TEST] [--timeout N] [--max-test-time N]`
 | Flag | Effect |
 |------|--------|
 | `-x / --nastran-exe PATH` | Path to the NASTRAN binary (required) |

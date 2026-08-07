@@ -32,7 +32,7 @@ set_target_properties(f2c_gap_common_local_collision_cpp PROPERTIES
     LINKER_LANGUAGE CXX
 )
 target_include_directories(f2c_gap_common_local_collision_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_gap_common_local_collision_cpp PRIVATE m stdc++)
 

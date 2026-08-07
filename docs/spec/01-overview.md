@@ -58,8 +58,9 @@ Layering rules:
 ## 5. Verification
 
 - `python3 scripts_v2/test.py` — full regression (build Fortran + C++, compare stdout)
-- `python3 -m pytest tests/unit` — unit tests (672) for symbol table, diagnostics,
+- `python3 -m pytest tests/unit` — unit tests (714) for symbol table, diagnostics,
   CppIR nodes/emitter/validation, ABI, lexer, arch guards
-- `tests/e2e_single` (863 files) and `tests/e2e_multi` (multi-file) — end-to-end
+- `tests/e2e_single` (916 files) and `tests/e2e_multi` (59 dirs) — end-to-end
   output-diff tests
-- `benchmark.py` — NASTRAN-95 verification benchmark (must show `PASS: 129, FAIL: 0`)
+- `.github/skills/nastran95-benchmark/scripts/benchmark.py` — NASTRAN-95
+  verification benchmark (must show `PASS: 129, FAIL: 0`)

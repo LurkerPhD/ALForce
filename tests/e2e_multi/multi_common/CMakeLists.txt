@@ -5,7 +5,7 @@
 #   f2c_multi_common_fortran   — compile all .f with gfortran
 #   f2c_multi_common_cpp       — mixed compilation (set.f → C++, rest stay Fortran)
 #
-# Conversion (Fortran → C++) is done by run.py directly.
+# Conversion (Fortran → C++) is done by the v2 pipeline.
 # f2c_convert.txt lists which files are converted; the rest remain as native Fortran.
 #
 # Mixed compilation flow:
@@ -79,7 +79,7 @@ set_target_properties(f2c_multi_common_cpp PROPERTIES
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_multi_common_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_multi_common_cpp PRIVATE m stdc++)
 

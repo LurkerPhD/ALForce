@@ -15,7 +15,7 @@ set_target_properties(f2c_multi_fallback_${FC_COMPILER} PROPERTIES
 )
 add_dependencies(all_fortran f2c_multi_fallback_${FC_COMPILER})
 
-# ── 2) C++ placeholder for run.py compatibility ─────────────────────────
+# ── 2) C++ placeholder for v2 runner compatibility ────────────────────────
 add_custom_command(
     OUTPUT "${GEN_DIR}/f2c_multi_fallback_cpp"
     COMMAND ${CMAKE_COMMAND} -E touch "${GEN_DIR}/f2c_multi_fallback_cpp"
@@ -30,4 +30,3 @@ add_test(NAME "multi_fallback"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_fallback.py")
 set_tests_properties("multi_fallback" PROPERTIES
     TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
-

@@ -7,7 +7,7 @@
 ### Pure Fortran (Manual)
 
 ```bash
-./scripts/build_nastran_fort.sh -r -b /path/to/build
+./scripts_v2/build_nastran_manual.sh -r -b /path/to/build
 ```
 
 Outputs `bin/nastran` — all Fortran, zero C++ contamination.
@@ -54,5 +54,5 @@ pypy3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_binary
 
 ## Pollution Verification
 
-Use `scripts/build_nastran_fort.sh` for zero-contamination builds.
+Use `scripts_v2/build_nastran_manual.sh` for zero-contamination builds.
 Never write ad-hoc g++ commands or manually swap `.o` files.

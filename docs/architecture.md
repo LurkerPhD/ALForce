@@ -28,7 +28,7 @@ C++ source files + runtime headers
 
 ```
 parse.json (dict AST)
-    → [Phase 1: 7 passes] → typed HIR (src/hir/)
+    → [Phase 1: 8 passes] → typed HIR (src/hir/)
     → [Phase 2: 14 passes] → cross-unit analysis
     → [Phase 3: 6 passes] → flow & ABI
     → [Phase 4: 6 passes] → CppIR lowering (src/lowering/)
@@ -105,21 +105,19 @@ parse.json (dict AST)
 - **Auto-discovery**: `tests/CMakeLists.txt` globs `.f`/`.f90`
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
 - **Diff via CTest**: `scripts_v2/util/f2c_diff.py` compares stdout
-- **Fortran cache**: `tests/{name}_{FC}_i{mode}.txt`
+- **Fortran cache**: `tests/cache/{name}_{FC}_i{mode}.txt`
 - **Unit tests**: `tests/unit/` — Pass-level unit tests (EmitPass, planned: lowering, HIR)
 - **Gap tests**: `gap_*.f` — known unsupported patterns (do NOT fix)
-- **Blacklist**: `run_blacklist.json` — never modify
+- **Blacklist**: `tests/blacklist.json` — never modify
 
 ### Build Artifacts
 
 ```
-build_test/
-├── fort_exe/<name>       Fortran executables
-├── cpp_exe/<name>        C++ executables
+build_test_v2_<fc>_<int>/
 ├── gen/<name>/           Generated .cpp/.h
-├── cmake_build.log       VERBOSE=1 build log
-├── ctest_output.log      CTest results
-└── test_run.log          Summary
+├── work/<name>/          Pipeline intermediates
+├── cmake_build.log       Build log
+└── ctest_output.log      CTest results
 ```
 
 ## 5. Bilingual Convention

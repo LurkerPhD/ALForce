@@ -61,7 +61,7 @@ set_target_properties(f2c_gap_msgwrt_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
 )
 target_include_directories(f2c_gap_msgwrt_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/src"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_gap_msgwrt_cpp PRIVATE m)
 

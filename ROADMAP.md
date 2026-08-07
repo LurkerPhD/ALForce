@@ -72,9 +72,9 @@ Hollerith            消除       SAVE
 4. 新建 `src/steps/stepO1a_feasibility.py` — 骨架
 5. 新建 `src/steps/stepO1b_transform.py` — 调度 PAUSE/Hollerith/命名三通行证
 6. 新建 `src/steps/stepO1c_generate.py` — 拷贝 `src/codegen/generator.py`，修改 PAUSE 生成
-7. 修改 `src/pipeline.py`、`src/pipeline_utils.py`、`run.py` — 增加 O1 路由和 `--O1` 标志
+7. 修改 `src/pipeline.py`、`src/pipeline_utils.py`、`scripts_v2/run_pipeline.py` — 增加 O1 路由和 `--O1` 标志
 
-**验证**: `pypy3 run.py --O1 data_33` 功能等价于 `-O0`
+**验证**: `pypy3 scripts_v2/test.py run data_33` 功能等价于 `-O0`
 
 ### Phase 2: O1a 可行性分析 + COMMON 升级
 
@@ -133,15 +133,15 @@ src/steps/stepO1c_generate.py
 ```
 src/pipeline.py        # +O1 步骤路由
 src/pipeline_utils.py  # +STEP_OUTPUT_FILES
-run.py                 # +--O1 标志
+scripts_v2/run_pipeline.py  # +--O1 标志
 ```
 
 ## 验证总表
 
 | 阶段 | 命令 | 预期 |
 |------|------|------|
-| 各 Phase | `pypy3 run.py --O1 <test> --int8` | 功能等价于 `-O0` |
-| 全部完成 | `pypy3 run.py --O1 --int8` 全量回归 | 0 FAIL |
+| 各 Phase | `pypy3 scripts_v2/test.py run <test> -i 8` | 功能等价于 `-O0` |
+| 全部完成 | `pypy3 scripts_v2/test.py run -i 8` 全量回归 | 0 FAIL |
 
 ---
 
@@ -165,7 +165,7 @@ run.py                 # +--O1 标志
 1. **只做当前 Phase 要求的事** — 不提前实现后续 feature
 2. **每 Phase 结束**: 运行验证 → 确认通过 → 改 `[ ]` 为 `[x]` → git commit
 3. **不要修改** `src/codegen/generator.py` — O1c 是独立拷贝
-4. **不要修改** `run_blacklist.json`
+4. **不要修改** `tests/blacklist.json`
 5. **不要构造 CFG** — O1 不做控制流分析
 6. **不确定时**：先看 `AGENTS.md` 架构说明，再看 `src/` 下现有代码
 7. **PyPy3 = Python 3.9** — 不用 `str | None`，不用嵌套 f-string 引号
@@ -177,4 +177,4 @@ run.py                 # +--O1 标志
 - [ ] **Phase 3**: MODULE → namespace + 死代码消除
 - [ ] **Phase 4**: PARAMETER→constexpr + IMPLICIT→显式 + SAVE→static
 - [ ] **Phase 5**: 算术 IF 结构化 + DO GOTO→continue
-- [ ] **全量回归**: `pypy3 run.py --O1 --int8` → 0 FAIL
+- [ ] **全量回归**: `pypy3 scripts_v2/test.py run -i 8` → 0 FAIL

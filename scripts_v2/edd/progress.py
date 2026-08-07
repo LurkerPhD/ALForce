@@ -240,7 +240,7 @@ def summary_table(results: list) -> None:
     columns).  Total counts STEMS (unique test names, worst status across
     configs) — the ONLY place counts are shown.
 
-    Mirrors scripts.bak/run.py's final Results table, where each row
+    Mirrors the v1 final Results table, where each row
     counts one test name.
     """
 

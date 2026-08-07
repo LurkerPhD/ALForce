@@ -6,25 +6,26 @@ Builds Fortran reference binaries + runs deepf2c + builds C++ + compares
 stdout via CTest.
 
 ```
-python3 scripts_v2/test.py [test_names...] [options]
+python3 scripts_v2/test.py list
+python3 scripts_v2/test.py run [test_names...] [options]
+python3 scripts_v2/test.py update [options]
+python3 scripts_v2/test.py report
 ```
 
-| Flag | Effect |
+| `run` option | Effect |
 |------|--------|
 | `names` | Test names to run (default: all) |
 | `-j / --jobs N` | Parallel build jobs (default 16) |
 | `--filter STR` | Run tests whose name contains STR |
 | `-i 4` / `-i 8` | Filter by integer size (default: both) |
-| `--fc / --fortran-compiler` | Filter by compiler (default: both ifort+gfortran) |
-| `--cc / --cpp-compiler` | C++ compiler (default g++) |
-| `-m debug\|release` | Build mode |
+| `--fc FC` | Filter by compiler (`gfortran` / `ifort`, default: both) |
+| `--cc CC` | C++ compiler (default `g++`) |
+| `--kind KIND` | Filter by test kind |
+| `-m debug\|release` | Build mode (default release) |
 | `-v / --verbose` | Verbose output |
-| `--dry-run` | Print target counts and exit |
-| `--update-only` | Regenerate `todo.md` from existing logs |
-| `--fix` | Run → update → auto-fix via `tdd_loop.py` |
-| `--agent PROFILE` | Agent profile forwarded to tdd_loop (default: first in `config.json`) |
 
-Do NOT pass `-j` for full regression.  `BLACKLIST` / `run_blacklist.json` is
+`update` runs all configs and reconciles `todo_v2.yml`; `report` summarizes
+`tests/cache/results/`.  `BLACKLIST` / `tests/blacklist.json` is
 user-controlled — never touch.
 
 ## 2. Transpiler Pipeline: `python3 scripts_v2/run_pipeline.py`
@@ -57,12 +58,17 @@ transform → generate → package`.
 
 ## 3. Agent / TDD Loop: `python3 scripts_v2/tdd_loop.py`
 
-Reads `todo.md`, invokes the configured agent per failing item, runs full
+Reads `todo_v2.yml`, invokes the configured agent per open entry, runs full
 regression, commits `src/` fixes on PASS.
 
 | Flag | Effect |
 |------|--------|
 | `--agent PROFILE` | Agent profile from `config.json["agent"]` |
+| `--entry ID` | Focus on one open entry |
+| `--commit ID` | Manually record a verified commit |
+| `--reopen ID` | Reopen a skipped entry |
+| `--max-iterations N` | Global entry limit (default 100) |
+| `-j / --jobs N` | Parallel build jobs (default 16) |
 
 ## 4. Agent Runner: `python3 scripts_v2/util/agent_runner.py`
 

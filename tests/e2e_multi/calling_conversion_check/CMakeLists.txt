@@ -5,7 +5,7 @@
 #   f2c_calling_conversion_check_fortran  — compile all .f with gfortran
 #   f2c_calling_conversion_check_cpp      — compile generated .cpp with g++
 #
-# Conversion (Fortran → C++) is done by run.py directly.
+# Conversion (Fortran → C++) is done by the v2 pipeline.
 
 # ── Source files ──────────────────────────────────────────────
 set(FORT_SRCS main.f func.f)

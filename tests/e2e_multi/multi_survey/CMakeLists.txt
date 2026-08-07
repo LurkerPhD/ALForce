@@ -15,7 +15,7 @@ set_target_properties(f2c_multi_survey_${FC_COMPILER} PROPERTIES
 add_dependencies(all_fortran f2c_multi_survey_${FC_COMPILER})
 
 # ── 2) C++ executable (dummy — C++ conversion skipped for survey-only test) ──
-# Creates an empty marker so run.py can track that this target was built.
+# Creates an empty marker so the v2 runner can track that this target was built.
 # The real test is the survey validation, not C++ output diff.
 set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/multi_survey")
 add_custom_command(

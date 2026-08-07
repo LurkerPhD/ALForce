@@ -12,47 +12,44 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | Task | Command |
 |------|---------|
-| Full regression test | `python3 run.py` (ifort+i4, ifort+i8, gfortran+i4, gfortran+i8) |
-| 4-byte only | `python3 run.py -i 4` (runs only i4 — gfortran + ifort) |
-| 8-byte only | `python3 run.py -i 8` (runs only i8 — gfortran + ifort) |
-| Run + generate todo | `python3 run.py --update` |
-| Generate todo from logs | `python3 run.py --update-only` |
-| Run + auto-fix | `python3 run.py --fix` |
-| Single test | `python3 run.py <test_name>` |
-| Filter tests by name | `python3 run.py --filter <substring>` |
-| Continue on build failure | `python3 run.py -k` |
+| Full regression test | `python3 scripts_v2/test.py run` |
+| 4-byte only | `python3 scripts_v2/test.py run -i 4` |
+| 8-byte only | `python3 scripts_v2/test.py run -i 8` |
+| Run + generate todo_v2.yml | `python3 scripts_v2/test.py update` |
+| Summarize saved results | `python3 scripts_v2/test.py report` |
+| Single test | `python3 scripts_v2/test.py run <test_name>` |
+| Filter tests by name | `python3 scripts_v2/test.py run --filter <substring>` |
+| Parallel build | `python3 scripts_v2/test.py run -j 16` |
 
 > **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
-| Convert Fortran→C++ | `pypy3 run_pipeline.py <path>` |
+| Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
 | Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py -c <config>.json -a edd --resume` |
-| Benchmark NASTRAN | `python3 benchmark.py -x <nastran_exe>` |
-| Auto-TDD loop | `python3 tdd_loop.py` (agent backend from `config.json["agent"]`) |
+| Benchmark NASTRAN | `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_exe>` |
+| Auto-TDD loop | `python3 scripts_v2/tdd_loop.py` (agent backend from `config.json["agent"]`) |
 
 ### Compiler & Build Flags
 
 - Default: all 4 configs (ifort+gfortran × i4+i8); filter via `--fc` / `-i`
 - Default C++ compiler: **g++**
 - Pass `-j4` for parallel build
-- Cached Fortran outputs: `tests/<name>_ifort_i4.txt`, `tests/<name>_gfortran_i8.txt`, etc.
+- Cached Fortran outputs: `tests/cache/<name>_ifort_i4.txt`, `tests/cache/<name>_gfortran_i8.txt`, etc.
 
 ---
 
 ## Architecture
 
-### 7-Step Pipeline
+### Pipeline
 
 ```
-S1 discover  → manifest.json    (collect source files)
-S2 survey    → survey.json      (file-level scan)
-S3 preproc   → .i files         (INCLUDE expansion, encoding)
-S4 parse     → parse.json       (lex → tokens → dict AST)
-S5 fallback  → regex fallback   (unparseable files)
-S6 transpile → .cpp / .h        (28-pass pipeline: dict AST→HIR→CppIR→text)
-S7 package   → f2c_output/      (copy + runtime headers)
+discover → survey → preproc → parse → fallback → analyze → transform →
+generate → package
 ```
 
-Pipeline intermediates use `__type__` discriminator JSON with `NodeType` integer enum. JSON intermediates are incremental — resume from any step.
+The transform stage runs the canonical 38-pass pipeline
+(`src/passes/pipeline_def.py`). Pipeline intermediates use `__type__`
+discriminator JSON with `NodeType` integer enum. JSON intermediates are
+incremental — resume from any step.
 
 ### Source Tree
 
@@ -82,18 +79,19 @@ src/
 ├── runtime/            Header-only C++ runtime (20 headers, incl. Eigen3)
 └── steps/              S1–S7 pipeline step scripts
 
-scripts/
-├── edd_loop.py        EDD loop engine (1-by-1 incremental replacement, production-driven)
-├── build_nastran_manual.sh  Pure-Fortran NASTRAN build
-├── auto_bisect.py      Bisect git history to find when a test broke
-├── bisect_revert.py    Bisect + revert until a test passes
-├── find_bad_pass.py    Find stems incorrectly marked PASS
-└── find_clean_pass.py  Find stems that pass but aren't marked PASS
+scripts_v2/
+├── run_pipeline.py     Pipeline entry point
+├── test.py             Test runner v2
+├── tdd_loop.py         TDD repair loop
+├── edd_loop.py         EDD loop engine (1-by-1 incremental replacement)
+└── build_nastran_manual.sh  Pure-Fortran NASTRAN build
 
-tests/                  650+ test cases (.f/.f90 files + multi-file dirs)
-├── CMakeLists.txt      Auto-discovers tests (globs *.f *.f90)
+tests/                  900+ test cases (.f/.f90 files + multi-file dirs)
+├── e2e_single/         Single-file tests
+├── e2e_multi/          Multi-file tests
+├── unit/               Python unit tests
 ├── cmake/              CMake modules + diff scripts
-└── gap_*.f             Known unsupported patterns (do NOT fix — they're active gaps)
+└── blacklist.json      Known unsupported patterns (do NOT fix — user-controlled)
 ```
 
 ### Runtime Library (header-only)
@@ -114,10 +112,10 @@ tests/                  650+ test cases (.f/.f90 files + multi-file dirs)
 - **CMake-based**: `tests/CMakeLists.txt` auto-globs `.f`/`.f90`
 - **3 targets per test**: Fortran exe, f2c convert, C++ exe
 - **Diff via CTest**: `scripts_v2/util/f2c_diff.py` compares stdout character-for-character
-- **Fortran output cache**: `tests/<name>_{FC}_{mode}.txt` (git-managed)
+- **Fortran output cache**: `tests/cache/<name>_{FC}_{mode}.txt` (git-managed)
 - **Multi-file tests**: subdirectories with own `CMakeLists.txt` + `f2c_convert.txt`
 - **Gap tests**: `gap_*.f` are known-unsupported patterns — do not fix them
-- **Blacklist**: `run_blacklist.json` — never modify (user-controlled)
+- **Blacklist**: `tests/blacklist.json` — never modify (user-controlled)
 
 ### NASTRAN-95 Integration
 
@@ -144,7 +142,7 @@ Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD F
 
 1. **`edd-loop` (Error Production)** (`edd_loop.py`) — Production-driven incremental replacement: replaces Fortran with C++ one file at a time on a real project (e.g. NASTRAN-95), verifying each stem via build + benchmark. Never modifies `src/`.
 2. **`f2c-error-to-test` (Gap Extraction)** — When edd loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
-3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — Picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
+3. **`deepf2c-tdd` (TDD Fix)** (`scripts_v2/tdd_loop.py`) — Picks the first failing entry from `todo_v2.yml`, calls an agent to fix `src/`, runs full regression (`scripts_v2/test.py run`), commits. Only modifies `src/`.
 
 **Each layer has its own skill definition in `.github/skills/`.** Skill files contain the authoritative workflow descriptions.
 
@@ -153,13 +151,13 @@ Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD F
 ## Critical Rules
 
 - **Never manually edit `f2c_state.json`** — only `edd_loop.py` may update it. If corrupted, delete and regenerate with `--reset`.
-- **Never touch `run_blacklist.json`** — user-controlled exclusively.
+- **Never touch `tests/blacklist.json`** — user-controlled exclusively.
 - **Never fix generated `.cpp`** — the fix goes in `src/` (lexer, parser, passes, lowering, or runtime headers). Generated code is ephemeral.
 - **No change without a failing test case** — every `src/` modification must be driven by a committed test in `tests/`. Commit the test first, then fix `src/`, then commit the fix separately.
 - **No hardcoded special cases** — generic logic only. Never branch on specific variable names, file paths, or Fortran identifiers.
 - **No speculative compiler flag changes** — flags are design constraints. Changing them requires full benchmark verification.
 - **Evidence-based** — every claim must be backed by a test run. "I think" is not acceptable.
-- **Full regression after every fix** — `python3 run.py` and `python3 run.py -i8` must show 0 FAIL, 0 DIFF.
+- **Full regression after every fix** — `python3 scripts_v2/test.py run` must show 0 FAIL, 0 DIFF.
 
 ### NASTRAN Benchmark Criterion
 

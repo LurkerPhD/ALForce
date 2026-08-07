@@ -2,7 +2,7 @@
 
 目标:**约束 agent 使其确定化**。核心手段:
 
-1. **todo_v2.md**:Markdown + YAML 元数据块 —— 机器字段与人类可读正文分离,
+1. **todo_v2.yml**:Markdown + YAML 元数据块 —— 机器字段与人类可读正文分离,
    解析不依赖正文文本(修掉 v1 的字符串匹配脆弱性)。
 2. **tdd 固定流程 + 输出契约**:agent 不是自由 agent,而是执行固定步骤的
    "工人",必须产出 `<id>_report.json`,脚本逐项校验契约。
@@ -10,7 +10,7 @@
 
 ---
 
-## 1. todo_v2.md 格式规范
+## 1. todo_v2.yml 格式规范
 
 ```markdown
 # DeepF2C 待办列表 (v2)
@@ -131,7 +131,7 @@ for attempt in 1..max_iterations:          # 默认 100,CLI 可配
 scripts_v2/test.py list                     # 列出测试
 scripts_v2/test.py run [tests...]           # 跑测试(默认全部)
     --filter STR  --fc gfortran|ifort  -i 4|8  -j N  --timeout S
-scripts_v2/test.py update                   # 全量跑 + 生成 todo_v2.md
+scripts_v2/test.py update                   # 全量跑 + 生成 todo_v2.yml
 scripts_v2/test.py report                   # 汇总 tests/cache/results/
 ```
 
@@ -164,7 +164,7 @@ scripts_v2/test.py report                   # 汇总 tests/cache/results/
 
 复用现有 `tests/CMakeLists.txt` + CTest(v1 已打通的编译/运行/比较体系,
 重写它属于另一个工程);重新设计的是 **CLI / 结果记录 / 退出码 / 缓存 / 报告**。
-生成 todo_v2.md 的逻辑(按 fail_type/configs 聚合)在 v2 内新写。
+生成 todo_v2.yml 的逻辑(按 fail_type/configs 聚合)在 v2 内新写。
 
 ---
 
@@ -187,7 +187,7 @@ scripts_v2/
     ├── decision.py     select/classify/advance            [已写]
     ├── f2c.py          转换块                             [已写]
     ├── reconcile.py    cpp_candidates 一致性              [已写]
-    ├── todo_v2.py      todo_v2.md 解析/校验/打勾          [新增]
+    ├── todo_v2.py      todo_v2.yml 解析/校验/打勾          [新增]
     ├── report.py       agent 输出契约 schema 校验         [新增]
     ├── gap.py          gap 测试路径分类/清理              [新增]
     ├── verify.py       测试失败/通过验证、回归             [新增]

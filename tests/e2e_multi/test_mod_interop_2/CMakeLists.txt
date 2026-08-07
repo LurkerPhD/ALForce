@@ -79,7 +79,7 @@ set_target_properties(f2c_test_mod_interop_2_cpp PROPERTIES
     LINKER_LANGUAGE Fortran
 )
 target_include_directories(f2c_test_mod_interop_2_cpp PRIVATE
-    "${GEN_DIR}" "${PROJ_ROOT}/src" "${MODULE_DIR}"
+    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src" "${MODULE_DIR}"
 )
 target_link_libraries(f2c_test_mod_interop_2_cpp PRIVATE m stdc++)
 add_dependencies(f2c_test_mod_interop_2_cpp f2c_math_mod2_mod)

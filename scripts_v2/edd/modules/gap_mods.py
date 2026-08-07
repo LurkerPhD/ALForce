@@ -230,6 +230,10 @@ def gap_commit(ctx) -> str:
     log.info(f"registered todo entry {entry_id} ({first_fmt})")
     ctx.gap_done = True
     ctx.gap_entry_id = entry_id
+    # The extract-gap agent's own report (conclusion=created/not_created)
+    # must not shadow the tdd contract's exact-name lookup in tdd_log/ —
+    # archive it before the tdd phase runs (see gap.archive_extract_reports).
+    gap_mod.archive_extract_reports(root, entry_id)
     return NEXT
 
 

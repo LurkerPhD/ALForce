@@ -62,9 +62,11 @@
       "## 约束",
       "- 只允许在 tests/ 下新增案例，其他文件夹一律不允许修改、新增或删除文件",
       "- 不要泛化或做超出范围的改动",
+      "- 禁止在 tdd_log/ 下写入任何文件（该目录是 tdd 修复阶段的报告契约命名空间，",
+      "  extract-gap 报告必须写 gap_log/，两个阶段的报告必须物理隔离）",
       "",
       "## 报告契约",
-      "结果必须写入 tdd_log/<测试名>_report.json（测试名即你创建的测试案例名，见上方命名规则；",
+      "结果必须写入 gap_log/<测试名>_report.json（测试名即你创建的测试案例名，见上方命名规则；",
       "禁止 gap_baseline 或 gap_<stem> 之类的脚本预设名）,内容为以下 JSON(schema_version=1):",
       "{{\"schema_version\": 1, \"id\": \"<测试名>\", \"conclusion\": \"created | not_created\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"tests/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}"
     ],

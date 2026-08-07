@@ -83,6 +83,7 @@ audit_result.md
 AUDIT_REPORT.md
 UNIT_TEST_COVERAGE.md
 tdd_log/
+gap_log/
 
 .debug*
 reasonix*

@@ -1,4 +1,5 @@
 """Tests for gap test path classification (edd/gap.py)."""
+import json
 import sys
 from pathlib import Path
 
@@ -83,3 +84,58 @@ def test_cleanup_invalid_tests(tmp_path, monkeypatch):
     bad.write_text('x')
     gap.cleanup_invalid_tests({'tests/gap_bad.f'})
     assert not bad.exists()
+
+
+# ── archive_extract_reports ───────────────────────────────────
+def _report(conclusion, files, entry_id='gap_abc'):
+    return {'schema_version': 1, 'id': entry_id, 'conclusion': conclusion,
+            'root_cause': 'r', 'files_changed': files, 'verification': []}
+
+
+def test_archive_extract_report_exact_name(tmp_path):
+    """Extract-gap report at the exact tdd-lookup name must be archived."""
+    tdd = tmp_path / 'tdd_log'
+    tdd.mkdir()
+    (tdd / 'gap_abc_report.json').write_text(
+        json.dumps(_report('created', ['tests/e2e_single/gap_abc.f'])))
+    archived = gap.archive_extract_reports(tmp_path, 'gap_abc')
+    assert not (tdd / 'gap_abc_report.json').exists()
+    assert (tdd / 'gap_extract' / 'gap_abc_report.json').exists()
+    assert archived == ['tdd_log/gap_extract/gap_abc_report.json']
+
+
+def test_archive_extract_report_prefixed_variant(tmp_path):
+    """Timestamp-prefixed extract reports are archived too."""
+    tdd = tmp_path / 'tdd_log'
+    tdd.mkdir()
+    (tdd / 'tdd_100_gap_abc_report.json').write_text(
+        json.dumps(_report('not_created', ['tests/unit/test_gap_abc.py'])))
+    gap.archive_extract_reports(tmp_path, 'gap_abc')
+    assert not (tdd / 'tdd_100_gap_abc_report.json').exists()
+    assert (tdd / 'gap_extract' / 'tdd_100_gap_abc_report.json').exists()
+
+
+def test_archive_leaves_tdd_report_untouched(tmp_path):
+    """A valid tdd-phase report (fixed) at the same name is left alone."""
+    tdd = tmp_path / 'tdd_log'
+    tdd.mkdir()
+    fixed = tdd / 'gap_abc_report.json'
+    fixed.write_text(json.dumps(_report('fixed', ['src/lowering/a.py'])))
+    assert gap.archive_extract_reports(tmp_path, 'gap_abc') == []
+    assert fixed.exists()
+    assert not (tdd / 'gap_extract').exists()
+
+
+def test_archive_ignores_other_entries(tmp_path):
+    """Reports of other entries are never touched."""
+    tdd = tmp_path / 'tdd_log'
+    tdd.mkdir()
+    other = tdd / 'gap_other_report.json'
+    other.write_text(json.dumps(_report('created', ['tests/e2e_single/gap_other.f'],
+                                        entry_id='gap_other')))
+    assert gap.archive_extract_reports(tmp_path, 'gap_abc') == []
+    assert other.exists()
+
+
+def test_archive_missing_tdd_log(tmp_path):
+    assert gap.archive_extract_reports(tmp_path, 'gap_abc') == []

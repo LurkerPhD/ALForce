@@ -16,6 +16,7 @@ reproduced error cause, never the stem.
 """
 
 
+import json
 import shutil
 from pathlib import Path
 
@@ -92,3 +93,43 @@ def cleanup_invalid_tests(new_tests: set[str]) -> None:
                 log.raw(f"    cleaned: {rel}")
         except OSError as e:
             log.warn(f"Could not remove {rel}: {e}")
+
+
+def archive_extract_reports(root: Path, entry_id: str) -> list[str]:
+    """Move this entry's extract-gap reports out of tdd_log/.
+
+    The extract-gap agent writes its own report (conclusion
+    ``created|not_created``, files under tests/) — historically into
+    ``tdd_log/<test>_report.json``, the exact filename the tdd phase
+    looks up with the *tdd* contract (conclusion ``fixed|not_fixed|
+    need_help``, files under src/).  Because report_path() prefers the
+    exact name over timestamp-prefixed variants, the extract report
+    permanently shadows the tdd contract lookup and every tdd attempt
+    fails with "conclusion must be one of ... got 'created'".  The two
+    report namespaces must stay apart: archive any report for this
+    entry whose conclusion marks it as an extract-gap report, so the
+    tdd phase starts with a clean lookup.
+
+    Returns the list of archived paths (relative to *root*).
+    """
+    rdir = root / 'tdd_log'
+    if not rdir.is_dir():
+        return []
+    archive = rdir / 'gap_extract'
+    candidates = [rdir / f'{entry_id}_report.json']
+    candidates += sorted(rdir.glob(f'*_{entry_id}_report.json'))
+    archived = []
+    for p in dict.fromkeys(candidates):
+        try:
+            rep = json.loads(p.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if rep.get('conclusion') not in ('created', 'not_created'):
+            continue  # tdd-phase report (fixed/not_fixed/need_help) — leave it
+        archive.mkdir(parents=True, exist_ok=True)
+        dest = archive / p.name
+        p.replace(dest)
+        rel = f"tdd_log/gap_extract/{p.name}"
+        archived.append(rel)
+        log.raw(f"    archived extract-gap report: {rel}")
+    return archived

@@ -1,0 +1,4 @@
+# Both files must be converted: the bug only appears when the call's unit
+# (file A) is not the last unit of the conversion (file B is).
+gap_unknown_callee_char_len_a.f
+gap_unknown_callee_char_len_b.f

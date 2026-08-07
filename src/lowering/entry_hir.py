@@ -509,21 +509,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
         _lbl = getattr(_s, 'label', 0)
         if _lbl:
             _label_positions[_lbl] = _i
-    # All label positions before body_index bound each pre-body segment's
-    # range end — a segment must stop at the NEXT label even if that label
-    # was already copied, otherwise later labels get duplicated.
-    _pre_label_positions = sorted(
-        _i for _i, _s in enumerate(hu.body[:body_index])
-        if getattr(_s, 'label', 0))
-    # Labels defined inside the lowered entry body range already exist in the
-    # entry function — only labels outside it need their segments copied.
-    entry_body_labels: Set[int] = {
-        getattr(_s, 'label', 0) for _s in hu.body[body_index:end_idx]
-        if getattr(_s, 'label', 0)}
-
-    label_stmts: List[CppStatement] = []
-    copied_labels: Set[int] = set()
-    pending_targets: Set[int] = set(entry_hir_targets)
     # The copied label/tail segments live INSIDE the ENTRY function, so they
     # must lower with the same context as the entry body: RETURN resolves to
     # _ret_<entry>_ (the result variable of the entry actually called), while
@@ -537,71 +522,71 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     pass_inst._current_unit_name = ename
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._invalidate_lctx()
+
+    # Phase A — reachable-label closure (pure analysis, no copying).
+    # The entry body may GOTO pre-body and tail labels; a copied segment may
+    # itself GOTO further labels (a pre-body segment may reach a tail error
+    # handler and vice versa).  Fall-through between adjacent label segments
+    # means a reached segment also executes every later segment in its
+    # section, so each reached label's scan covers the WHOLE remaining
+    # section (pre-body up to the ENTRY, tail to the end of the unit) — the
+    # old incremental copy appended a later-discovered earlier tail label at
+    # the END of the copied block, breaking fall-through chains
+    # (e.g. label_1810 → label_1820 in ofp-style code).
+    def _segment_goto_targets(pos: int, seg_end: int) -> Set[int]:
+        t: Set[int] = set()
+        for j in range(pos, seg_end):
+            _hir_scan_goto_targets([hu.body[j]], t, _assigned_targets)
+        return t
+
+    reachable: Set[int] = set(entry_hir_targets)
     while True:
-        # Next batch: pending labels whose defining segment lies outside the
-        # entry body range and has not been copied yet.
-        _todo = sorted(
-            (lbl for lbl in pending_targets
-             if lbl not in entry_body_labels
-             and lbl not in copied_labels
-             and lbl in _label_positions),
-            key=lambda lbl: _label_positions[lbl])
-        if not _todo:
+        grown = False
+        for lbl in list(reachable):
+            pos = _label_positions.get(lbl)
+            if pos is None or body_index <= pos < end_idx:
+                continue  # segment already inside the entry body
+            seg_end = body_index if pos < body_index else len(hu.body)
+            for tgt in _segment_goto_targets(pos, seg_end):
+                if tgt not in reachable:
+                    reachable.add(tgt)
+                    grown = True
+        if not grown:
             break
-        new_targets: Set[int] = set()
-        # ── Tail segments (pos >= end_idx) ──
-        # The whole remaining shared tail is pulled in from the FIRST pending
-        # tail label onward (fall-through between tail labels stays intact).
-        # Copying stops at the next already-copied tail label so segments are
-        # never duplicated when an earlier tail label is discovered later.
-        _tail_todo = [p for p in (_label_positions[l] for l in _todo) if p >= end_idx]
-        if _tail_todo:
-            _tail_start = min(_tail_todo)
-            _next_copied = sorted(
-                pos for lbl, pos in _label_positions.items()
-                if pos > _tail_start and lbl in copied_labels)
-            _tail_end = _next_copied[0] if _next_copied else len(hu.body)
-            copied_labels |= {lbl for lbl, pos in _label_positions.items()
-                              if _tail_start <= pos < _tail_end}
-            for j in range(_tail_start, _tail_end):
-                s = hu.body[j]
-                if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
-                    continue
-                lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-                if lowered:
-                    if isinstance(lowered, list):
-                        label_stmts.extend(lowered)
-                    else:
-                        label_stmts.append(lowered)
-                # Any goto in the copied segment may target yet-uncopied labels
-                _seg_targets: Set[int] = set()
-                _hir_scan_goto_targets([s], _seg_targets, _assigned_targets)
-                new_targets |= _seg_targets
-        # ── Pre-body segments (pos < body_index) ──
-        for lbl_val in _todo:
-            pos = _label_positions[lbl_val]
-            if pos >= body_index:
-                continue  # handled above (tail segment)
-            copied_labels.add(lbl_val)
-            # Range end: next pre-body label position, or the ENTRY statement
-            _nexts = [p for p in _pre_label_positions if p > pos]
-            range_end = _nexts[0] if _nexts else body_index
-            for j in range(pos, range_end):
-                s = hu.body[j]
-                if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
-                    continue
-                lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-                if lowered:
-                    if isinstance(lowered, list):
-                        label_stmts.extend(lowered)
-                    else:
-                        label_stmts.append(lowered)
-                # Any goto in the copied segment may target yet-uncopied labels
-                _seg_targets: Set[int] = set()
-                _hir_scan_goto_targets([s], _seg_targets, _assigned_targets)
-                new_targets |= _seg_targets
-        # Loop with the newly discovered targets
-        pending_targets |= new_targets
+
+    # Phase B — copy all reachable sections once, in source order: the whole
+    # pre-body section from the earliest reachable pre-body label to the
+    # ENTRY, then the whole tail from the earliest reachable tail label to
+    # the end of the unit.  Continuous copying keeps fall-through between
+    # adjacent label segments intact.
+    label_stmts: List[CppStatement] = []
+    _reach_pre = sorted(pos for lbl, pos in _label_positions.items()
+                        if lbl in reachable and pos < body_index)
+    _reach_tail = [pos for lbl, pos in _label_positions.items()
+                   if lbl in reachable and pos >= end_idx]
+    if _reach_pre:
+        for j in range(_reach_pre[0], body_index):
+            s = hu.body[j]
+            if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
+                continue
+            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+            if lowered:
+                if isinstance(lowered, list):
+                    label_stmts.extend(lowered)
+                else:
+                    label_stmts.append(lowered)
+    if _reach_tail:
+        _tail_start = min(_reach_tail)
+        for j in range(_tail_start, len(hu.body)):
+            s = hu.body[j]
+            if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
+                continue
+            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+            if lowered:
+                if isinstance(lowered, list):
+                    label_stmts.extend(lowered)
+                else:
+                    label_stmts.append(lowered)
     # Restore context for parent body processing
     pass_inst._current_has_alt_return = _saved_label_har
     pass_inst._current_unit_name = _saved_label_unit

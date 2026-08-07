@@ -1899,10 +1899,12 @@ class FortranParser(_ExprMixin):
         if after_keyword and after_keyword.kind == TokenKind.DELIMITER and after_keyword.value == "(":
             if value == "MODULE":
                 return self.parse_assignment_or_call()
-            if value == "TYPE":
-                # TYPE(1) = expr is an array assignment when TYPE is a user
-                # variable (F77 code); TYPE(foo) :: var is a derived-type
-                # declaration.  Only the former has `=` after the closing paren.
+            if value in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
+                         "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE"):
+                # TYPE(1) = expr / REAL(1) = expr are array assignments when the
+                # type keyword is used as a user variable name (F77 code with
+                # implicit typing); TYPE(foo) :: var / REAL(kind=4) :: var are
+                # declarations.  Only the former has `=` after the closing paren.
                 depth = 1
                 scan = self.pos + 2
                 while depth > 0 and scan < len(self.tokens):

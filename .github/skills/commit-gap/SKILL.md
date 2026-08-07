@@ -1,13 +1,13 @@
 ---
 name: commit-gap
-description: 'Commit a verified gap test case to tests/ after extract-edd-gap verification passes. Stages only the new test paths and commits with an English `gap: <stem>` message. Trigger words: commit gap, commit test case, gap commit, 提交案例, 提交 gap, 提交测试案例.'
+description: 'Commit a verified gap test case to tests/ after edd-error-to-test verification passes. Stages only the new test paths and commits with an English `gap: <stem>` message. Trigger words: commit gap, commit test case, gap commit, 提交案例, 提交 gap, 提交测试案例.'
 argument-hint: 'stem + paths [+ description] [+ author] — stage and commit the verified gap test case (English message)'
 user-invocable: true
 ---
 
 # commit-gap — Commit a Gap Test Case
 
-> Commits a gap test case (produced by `extract-edd-gap` / `extract-f2c-gap`)
+> Commits a gap test case (produced by `edd-error-to-test` / `f2c-error-to-test`)
 > into `tests/`. **Gate: only test cases that actually FAIL on the current
 > `src/` are committed** — a test that already PASSes is dead weight and is
 > discarded instead. Exceptions require explicit user instruction to

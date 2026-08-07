@@ -193,7 +193,7 @@ scripts_v2/
     ├── verify.py       测试失败/通过验证、回归             [新增]
     ├── runner.py       test.py v2 实现(CMake 编排+结果)    [新增]
     ├── tdd.py          tdd 固定流程编排                   [新增]
-    └── fix.py          edd fix 流程(extract-gap→tdd)     [新增]
+    └── fix.py          edd fix 流程(error-to-test→tdd)   [新增]
 ```
 
 **API 简洁原则**:模块只导出少数几个函数;参数显式;无模块级可变状态
@@ -205,4 +205,4 @@ scripts_v2/
 
 1. test.py v2 复用 CMake/CTest 构建体系(推荐)还是彻底自建构建?
 2. `requirements` 类条目(无 test 字段)的验证方式:人工确认后手动标 done?
-3. gap 测试提取(extract-gap)是否也套同一份 report 契约(输出文件清单)?
+3. gap 测试提取(error-to-test)是否也套同一份 report 契约(输出文件清单)?

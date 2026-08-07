@@ -18,7 +18,7 @@ user-invocable: true
 
 - deepf2c has failing tests in `tests/` (DIFF, BUILD_FAIL, or F2C_FAIL)
 - You need to fix a deepf2c bug identified by a minimal test case
-- After extracting a gap via `extract-f2c-gap`, you need to make it pass
+- After extracting a gap via `f2c-error-to-test`, you need to make it pass
 
 ## Workflow
 
@@ -75,13 +75,13 @@ agent on each iteration. Currently:
 This skill is the **third** step in a three-skill pipeline:
 
 ```
-edd-loop  →  extract-edd-gap  →  deepf2c-tdd  →  edd-loop (verify)
+edd-loop  →  edd-error-to-test  →  deepf2c-tdd  →  edd-loop (verify)
 encounters     isolates test      fixes src/       rebuilds + benchmarks
    FAIL          commits it        regresses        promotes on PASS
 ```
 
 **Entry criteria:** a failing test case must already be committed under `tests/`
-before this skill engages. The test was produced by `extract-f2c-gap` from an
+before this skill engages. The test was produced by `f2c-error-to-test` from an
 outer-loop failure. Do not accept problems directly from edd loop.
 
 **Exit criteria:** full regression (`run.py` + `run.py -i8`) shows 0 FAIL 0 DIFF,
@@ -94,6 +94,6 @@ those must be committed separately from the src/ fix.
 
 | Skill | Purpose |
 |-------|---------|
-| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce outer-loop failures to minimal test cases |
+| [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Bridge: reduce outer-loop failures to minimal test cases |
 | [`edd-loop`](../edd-loop/SKILL.md) | Outer loop: 1-by-1 incremental replacement for real projects |
 | [`convert`](../convert/SKILL.md) | Bulk f2c conversion pipeline |

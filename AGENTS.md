@@ -322,7 +322,7 @@ files exist at any moment; everything else is committed.
 └────────────────────────┬───────────────────────────────────────┘
                          ▼
 ┌────────────────────────────────────────────────────────────────┐
-│  ③ extract-gap: agent creates test case(s) in tests/         │
+│  ③ error-to-test: agent creates test case(s) in tests/     │
 │     (uncommitted, only this stem's gap_* files)               │
 └────────────────────────┬───────────────────────────────────────┘
                          ▼
@@ -357,7 +357,7 @@ files exist at any moment; everything else is committed.
 | Point | Invariant | Enforcement |
 |-------|-----------|-------------|
 | Loop start | No uncommitted changes in `tests/`, `src/`, or elsewhere | `_git_status_all()` check, abort if dirty |
-| After extract-gap | Agent must not modify `src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
+| After error-to-test | Agent must not modify `src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
 | Invalid test cleanup | All `gap_{stem}*` files removed on verify fail | Glob cleanup in retry loop + after exhaustion |
 | Gap commit | Only `tests/gap_{stem}*` files are committed | `git add` scoped to gap paths |
 | After tdd | `tests/` must be unchanged (tdd only touches `src/`) | `_git_status_all()` check, rollback if dirty |
@@ -380,12 +380,12 @@ Bypassing this sequence produces untested, non-general fixes.
 
 | Key | Used by | Purpose |
 |-----|---------|---------|
-| `prompt.error_to_gap` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
+| `prompt.error_to_test` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
 | `prompt.tdd` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
 | `agent` | `agent_runner.py` | Agent profile array: `[{"name": "...", "args": [...]}, ...]`. `args` is the full command (first element = executable, `{prompt}` placeholder) |
 
-The `error_to_gap` template is used in the first phase of the `--fix` pipeline.
-It is narrowly scoped to gap extraction only — no `src/` changes, no TDD.
+The `error_to_test` template is used in the first phase of the `--fix` pipeline.
+It is narrowly scoped to error-to-test extraction only — no `src/` changes, no TDD.
 The `nastran` key has been removed (previously used by the old monolithic prompt).
 
 Agent selection is configured once in `config.json["agent"]` — a list of named profiles (`opencode1`, `opencode2`, ...), each with a full command line in `args` (`{prompt}` is substituted by `agent_runner.py`). Scripts take an optional `--agent <profile>` flag; when omitted, the first profile is used.

@@ -135,7 +135,7 @@ target_dir/
 ## 🔁 EDD (Error-Driven Development) Pipeline
 
 ```
-Error Production (edd-loop)  →  Gap Extraction (extract-f2c-gap)  →  TDD Fix (deepf2c-tdd)
+Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD Fix (deepf2c-tdd)
 (outer loop: 1-by-1             (bridge: isolate minimal test       (inner loop: fix src/ via TDD,
  replacement on real project,    case, produces tests/gap_*.f)        full regression)
  verified by build+benchmark,
@@ -143,7 +143,7 @@ Error Production (edd-loop)  →  Gap Extraction (extract-f2c-gap)  →  TDD Fix
 ```
 
 1. **`edd-loop` (Error Production)** (`edd_loop.py`) — Production-driven incremental replacement: replaces Fortran with C++ one file at a time on a real project (e.g. NASTRAN-95), verifying each stem via build + benchmark. Never modifies `src/`.
-2. **`extract-f2c-gap` (Gap Extraction)** — When edd loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
+2. **`f2c-error-to-test` (Gap Extraction)** — When edd loop encounters a FAIL, isolates the failing pattern into a minimal `tests/gap_*.f` that deepf2c cannot handle. Commits the test case. Never modifies `src/`.
 3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — Picks the first failing test from `todo.md`, calls an agent to fix `src/`, runs full regression (`run.py` + `run.py -i8`), commits. Only modifies `src/`.
 
 **Each layer has its own skill definition in `.github/skills/`.** Skill files contain the authoritative workflow descriptions.
@@ -190,4 +190,4 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 | [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
 | [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
-| [`.github/skills/`](.github/skills/) | Skill definitions: EDD layers (`edd-loop`, `extract-f2c-gap`, `deepf2c-tdd`), `code-review`, `convert`, `nastran95-build`, `nastran95-benchmark` |
+| [`.github/skills/`](.github/skills/) | Skill definitions: EDD layers (`edd-loop`, `f2c-error-to-test`, `deepf2c-tdd`), `code-review`, `convert`, `nastran95-build`, `nastran95-benchmark` |

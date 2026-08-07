@@ -95,7 +95,7 @@ three-skill pipeline:
 edd-loop                    # encounters FAIL/DIFF
   │
   ▼
-extract-f2c-gap              # 1. isolate minimal test case under tests/
+f2c-error-to-test            # 1. isolate minimal test case under tests/
   │                          # 2. commit it (no src/ changes) via commit-gap
   ▼
 deepf2c-tdd                  # 3. fix src/ driven by the new test case
@@ -109,7 +109,7 @@ The `config.json` `nastran` template encodes this handoff. When `--fix` is
 active and a stem fails, the agent is prompted to:
 
 1. Investigate (no `src/` changes)
-2. Call `extract-f2c-gap` to produce a minimal test case
+2. Call `f2c-error-to-test` to produce a minimal test case
 3. Commit the test case immediately once it passes the legal criteria (via the
    [`commit-gap`](../commit-gap/SKILL.md) skill, English `gap:` message)
 4. Switch context to `deepf2c-tdd` to fix `src/`
@@ -129,6 +129,6 @@ active and a stem fails, the agent is prompted to:
 |-------|---------|
 | [`convert`](../convert/SKILL.md) | Initial bulk f2c conversion (prerequisite) |
 | [`deepf2c-tdd`](../deepf2c-tdd/SKILL.md) | Inner loop: fix deepf2c via TDD |
-| [`extract-f2c-gap`](../extract-f2c-gap/SKILL.md) | Bridge: reduce failures to minimal test cases |
+| [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) | Bridge: reduce failures to minimal test cases |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN from f2c_state.json |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Benchmark verification |

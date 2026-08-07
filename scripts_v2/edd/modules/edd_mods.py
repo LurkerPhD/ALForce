@@ -204,7 +204,7 @@ def bl_apply(ctx) -> str:
 
 def _run_fix(ctx) -> str:
     """Execute the fix sub-flow for the failing stem; sets ctx.fix_outcome."""
-    from ..modules.gap_mods import fix_flow
+    from ..modules.error_to_test_mods import fix_flow
     from ..mod import run_flow
     ctx.fix_outcome = 'retry'
     sig = run_flow(ctx, fix_flow(ctx))

@@ -9,7 +9,7 @@ profile，包含 name 和 args。args 完整描述要执行的命令：第一个
 
 config.json 结构:
   {
-    "prompt": { "tdd": [...], "error_to_gap": [...] },
+    "prompt": { "tdd": [...], "error_to_test": [...] },
     "agent": [
       {"name": "opencode1", "args": ["opencode", "run", "{prompt}", "--model", "...", "--auto", "{continue}"]},
       {"name": "codex",     "args": ["codex", "exec", "{prompt}", "--sandbox", "workspace-write"]}

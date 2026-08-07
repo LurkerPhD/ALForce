@@ -63,5 +63,5 @@ pypy3 scripts_v2/edd_loop.py --fix -k --release
 ## 与其他 skill 的关系
 
 - **nastran95-build** — 底层构建脚本（本方法第 2 步的载体）
-- **extract-edd-gap / deepf2c-tdd** — 第 3 步提炼测试案例与修复的正规流程
+- **edd-error-to-test / deepf2c-tdd** — 第 3 步提炼测试案例与修复的正规流程
 - **edd-loop** — 正常逐个替换流程；本方法是其"快速全量预检"变体

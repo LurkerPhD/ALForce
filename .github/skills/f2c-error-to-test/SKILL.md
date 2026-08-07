@@ -1,11 +1,11 @@
 ---
-name: extract-f2c-gap
+name: f2c-error-to-test
 description: 'Given a Fortran .f file that deepf2c fails to convert, isolate the unsupported syntax and produce a minimal test case under tests/ in the cheapest adequate format (unit test, convert_only, or e2e). Use when: deepf2c pipeline errors on a file, g++ rejects generated C++, or C++ output differs from Fortran output. Trigger words: gap, minimal, reduction, failing test, f2c failure.'
 argument-hint: '<path/to/file.f> [more files...] — Extract minimal failing test cases from NASTRAN (or other) Fortran source files'
 user-invocable: true
 ---
 
-# Extract F2C Gap — Minimal Test Case Reducer
+# F2C Error → Test — Minimal Test Case Reducer
 
 > Extract failing Fortran → C++ conversion patterns into standalone minimal test cases,
 > then commit them immediately. Any case deepf2c cannot handle is high priority

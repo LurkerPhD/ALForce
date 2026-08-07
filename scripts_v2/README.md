@@ -17,7 +17,7 @@ edd/modules/          原子模块集(49 个,按域分文件)
   │                   agent_task/check_report_contract/check_git_guard/
   │                   unit_pytest/verify_regression/verify_full_regression/
   │                   commit_src/mark_done/bump_retries/mark_skip
-  ├── gap_mods.py     gap 提取:ctx_prepare/agent_extract/verify_a/
+  ├── error_to_test_mods.py error-to-test 提取:ctx_prepare/agent/verify_a/
   │                   collect_tests/verify_structure/verify_fails/commit/
   │                   check_extracted/tdd/verify_tdd/reconvert/keep_wip
   ├── edd_mods.py     edd 流程:git_critical/prepare/ensure_candidates/
@@ -37,7 +37,7 @@ edd/*.py              库层(非模块):config/state/log/gitguard/agent/
 | **find_bad_apples**(二分定位) | `find_bad_apples.py` | prepare → bisect_loop → [split → batch_loop → [batch_build → batch_classify → checkpoint]] → report |
 
 共享:三个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
-tdd 流程被 edd 的 fix 子流程复用(gap_tdd 模块调 `tdd_loop.py --entry`)。
+tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `tdd_loop.py --entry`)。
 
 ### 新增一个流程
 

@@ -1,7 +1,8 @@
-"""Fix flow (edd --fix): extract-gap → verify → commit gap → tdd → reconvert.
+"""Fix flow (edd --fix): error-to-test → verify → commit gap → tdd → reconvert.
 
-Same phase structure as v1, but deterministic: the extract-gap agent follows
-a fixed task book and must write a gap report (files under tests/ only);
+Same phase structure as v1, but deterministic: the error-to-test agent follows
+a fixed task book and must write an error-to-test report (files under tests/
+only);
 git commits and todo_v2.md mutations are done by the script, never the agent.
 """
 
@@ -23,12 +24,12 @@ def _load_prompt(key: str, root: Path) -> list[str]:
     return lines if isinstance(lines, list) else [lines]
 
 
-def gap_task_prompt(stem: str, subdir: str, fail_summary: str,
-                    src_file: str, build_log: str, baseline: bool) -> str:
-    """Assemble the gap-extraction task: the user-owned error_to_gap
+def et_task_prompt(stem: str, subdir: str, fail_summary: str,
+                   src_file: str, build_log: str, baseline: bool) -> str:
+    """Assemble the error-to-test task: the user-owned error_to_test
     template from config.json (contract included in the template), filled
     in, plus the baseline note for baseline failures."""
-    prompt = '\n'.join(_load_prompt('error_to_gap', PROJECT_ROOT)).format(
+    prompt = '\n'.join(_load_prompt('error_to_test', PROJECT_ROOT)).format(
         stem=stem, subdir=subdir, fail_summary=fail_summary,
         src_file=src_file, build_log=build_log)
     if baseline:

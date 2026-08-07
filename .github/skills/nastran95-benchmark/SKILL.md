@@ -201,4 +201,4 @@ Prerequisites:
 
 - `nastran95-build-fort` — Build NASTRAN-95 executables from source (prerequisite)
 - `nastran95-debug` — Debug Fortran 77 compilation errors
-- `extract-f2c-gap` — Extract minimal failing test cases from NASTRAN source
+- `f2c-error-to-test` — Extract minimal failing test cases from NASTRAN source

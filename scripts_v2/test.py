@@ -9,6 +9,8 @@ Subcommands:
                             todo_v2.yml from the failures
   report                    summarize saved results/
 
+With no subcommand, `update` is the default (full run + todo_v2.yml sync).
+
 Exit code: any FAIL/DIFF/TIMEOUT/BUILD_FAIL/NOT_FOUND → 1 (never 0 on
 failure — this is the v2 contract that replaces v1's ambiguous behavior).
 """
@@ -155,7 +157,7 @@ def cmd_report(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description='DeepF2C Test Runner (v2)')
-    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub = ap.add_subparsers(dest='cmd')
 
     p_list = sub.add_parser('list', help='list discovered tests')
     p_list.set_defaults(func=cmd_list)
@@ -191,6 +193,14 @@ def main() -> int:
     p_rep.set_defaults(func=cmd_report)
 
     args = ap.parse_args()
+    if args.cmd is None:
+        # Bare `test.py` defaults to `update`: full run + todo_v2.yml sync.
+        args.func = cmd_update
+        args.fc = None
+        args.i = None
+        args.jobs = 16
+        args.mode = 'release'
+        args.verbose = False
     return args.func(args)
 
 

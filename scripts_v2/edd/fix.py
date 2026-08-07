@@ -26,17 +26,19 @@ def _load_prompt(key: str, root: Path) -> list[str]:
 
 def et_task_prompt(stem: str, subdir: str, fail_summary: str,
                    src_file: str, build_log: str, baseline: bool) -> str:
-    """Assemble the error-to-test task: the user-owned error_to_test
-    template from config.json (contract included in the template), filled
-    in, plus the baseline note for baseline failures."""
-    prompt = '\n'.join(_load_prompt('error_to_test', PROJECT_ROOT)).format(
-        stem=stem, subdir=subdir, fail_summary=fail_summary,
-        src_file=src_file, build_log=build_log)
-    if baseline:
-        prompt += ('\n\n**注意:这是 baseline 失败(整个 PASS 集合的混合构建'
-                   '+benchmark),无预设归因 stem,请从日志定位真正出问题的 '
-                   'stem。**')
-    return prompt
+    """Assemble the error-to-test task from config.json.
+
+    Two distinct templates: the per-stem incremental fix uses
+    ``error_to_test`` (fills {stem}/{subdir}/{src_file}), while a
+    baseline failure — a mixed build of the whole PASS set with no
+    attributable stem — uses ``error_to_test_baseline`` ({fail_summary}/
+    {build_log} only) whose job is fast build-error triage first, test
+    extraction second.
+    """
+    key = 'error_to_test_baseline' if baseline else 'error_to_test'
+    kwargs = dict(stem=stem, subdir=subdir, fail_summary=fail_summary,
+                  src_file=src_file, build_log=build_log)
+    return '\n'.join(_load_prompt(key, PROJECT_ROOT)).format(**kwargs)
 
 
 def _find_src_file(cfg: dict, stem: str) -> str:

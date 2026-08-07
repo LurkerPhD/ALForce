@@ -381,6 +381,7 @@ Bypassing this sequence produces untested, non-general fixes.
 | Key | Used by | Purpose |
 |-----|---------|---------|
 | `prompt.error_to_test` | `edd_loop.py --fix` (Phase 1) | Agent-only: investigate prod failure, produce minimal test case, commit |
+| `prompt.error_to_test_baseline` | `edd_loop.py --fix` (Phase 1, baseline) | Agent-only: triage mixed-build failure with no attributable stem → locate culprit → produce test case |
 | `prompt.tdd` | `tdd_loop.py` / `deepf2c-tdd` | Inner loop TDD: run regression, fix src/, commit |
 | `agent` | `agent_runner.py` | Agent profile array: `[{"name": "...", "args": [...]}, ...]`. `args` is the full command (first element = executable, `{prompt}` placeholder) |
 

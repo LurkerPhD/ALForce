@@ -76,9 +76,13 @@ def _strip_inline_comment(line: str) -> str:
             digit_start = ci
             while ci < len(line) and line[ci].isdigit():
                 ci += 1
+            count_str = line[digit_start:ci]
+            # Fixed-form Fortran treats blanks as insignificant between the
+            # digit count and the H descriptor ("4 HRCOV" == "4HRCOV").
+            while ci < len(line) and line[ci] in ' \t':
+                ci += 1
             if ci < len(line) and line[ci] in 'Hh':
                 # It's a valid Hollerith constant marker
-                count_str = line[digit_start:ci]
                 try:
                     count = int(count_str)
                 except ValueError:
@@ -123,16 +127,20 @@ def _is_inside_string(text: str) -> bool:
         elif ch.isdigit():
             # Hollerith constant: <digits>H<chars>.  The n characters
             # following the H are data — any quotes inside them are not
-            # string delimiters.
+            # string delimiters.  Fixed-form blanks between the digit count
+            # and the H descriptor are insignificant ("4 HRCOV" == "4HRCOV").
             j = i
             while j < n and text[j].isdigit():
                 j += 1
-            if j < n and text[j] in 'Hh':
+            k = j
+            while k < n and text[k] in ' \t':
+                k += 1
+            if k < n and text[k] in 'Hh':
                 try:
                     count = int(text[i:j])
                 except ValueError:
                     count = 0
-                i = j + 1 + count
+                i = k + 1 + count
                 continue
         i += 1
     return in_string
@@ -177,7 +185,9 @@ def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
             i += 1
             continue
         if ch.isdigit():
-            m = re.search(r'(\d+)[Hh]', text[i:effective_len])
+            # Fixed-form blanks between the digit count and the H descriptor
+            # are insignificant ("4 HRCOV" == "4HRCOV").
+            m = re.search(r'(\d+)[ \t]*[Hh]', text[i:effective_len])
             if not m:
                 return False
             h_pos = i + m.end() - 1

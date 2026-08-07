@@ -178,8 +178,13 @@ class FortranLexer:
                     digit_start = ci
                     while ci < len(line) and line[ci].isdigit():
                         ci += 1
+                    count_str = line[digit_start:ci]
+                    # Fixed-form Fortran treats blanks as insignificant between
+                    # the digit count and the H descriptor, so "4 HRCOV" is the
+                    # same Hollerith constant as "4HRCOV".
+                    while ci < len(line) and line[ci] in ' \t':
+                        ci += 1
                     if ci < len(line) and line[ci].upper() == "H":
-                        count_str = line[digit_start:ci]
                         count = int(count_str) if count_str.isdigit() else 0
                         ci += 1  # skip 'H'
                         # Skip the Hollerith content without looking for !
@@ -375,19 +380,27 @@ class FortranLexer:
                 j = i
                 while j < len(text) and text[j].isdigit():
                     j += 1
-                if j < len(text) and text[j].upper() == "H":
+                # Fixed-form Fortran treats blanks as insignificant between the
+                # digit count and the H descriptor ("4 HRCOV" == "4HRCOV").
+                k = j
+                while k < len(text) and text[k] in ' \t':
+                    k += 1
+                if k < len(text) and text[k].upper() == "H":
                     count = int(text[i:j])
-                    h_start = j + 1
+                    h_start = k + 1
                     h_end = h_start + count
                     if h_end <= len(text):
-                        h_val = text[i:h_end]
+                        content = text[h_start:h_end]
                     else:
                         # Hollerith runs past end-of-line: fewer than <count>
                         # characters remain on the line.  gfortran/ifort accept
                         # this and pad the missing characters with spaces
                         # (e.g. "IDAT(1) = 4HRUN" at EOL → "4HRUN ").
-                        content = text[h_start:]
-                        h_val = text[i:h_start] + content + " " * (count - len(content))
+                        content = text[h_start:] + " " * (count - len(text[h_start:]))
+                    # Token value is the canonical "nH..." form — the blanks
+                    # between the count and H are insignificant and are dropped
+                    # so downstream hollerith_chars("nH...") parsing stays valid.
+                    h_val = text[i:j] + "H" + content
                     self.tokens.append(Token(TokenKind.HOLLERITH, h_val, line, col, self.source_file))
                     i = h_end
                     continue

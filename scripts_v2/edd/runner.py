@@ -1013,14 +1013,32 @@ def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
     return RunResult(test, fc, int8, PASS)
 
 
+# Single-file fingerprint cache for _load_fingerprint: (path, mtime_ns,
+# size, parsed-data).  See the docstring below for why the whole yaml is
+# parsed at most once per process.
+_FINGERPRINT_CACHE: tuple = ()
+
+
 def _load_fingerprint(test: str, cfg: str) -> str | None:
-    """Return the cached fingerprint for (test, cfg) or None."""
-    if not RESULTS_YAML.exists():
-        return None
+    """Return the cached fingerprint for (test, cfg) or None.
+
+    RESULTS_YAML is parsed once per process and re-parsed only when the
+    file changes (path/mtime/size) — parsing the full yaml on every call
+    was the dominant cost of a full-suite run (~0.18s × ~900 tests)."""
+    global _FINGERPRINT_CACHE
     try:
-        data = yaml.safe_load(RESULTS_YAML.read_text(encoding='utf-8'))
-    except (OSError, yaml.YAMLError):
+        st = RESULTS_YAML.stat()
+        key = (str(RESULTS_YAML), st.st_mtime_ns, st.st_size)
+    except OSError:
         return None
+    if _FINGERPRINT_CACHE and _FINGERPRINT_CACHE[:3] == key:
+        data = _FINGERPRINT_CACHE[3]
+    else:
+        try:
+            data = yaml.safe_load(RESULTS_YAML.read_text(encoding='utf-8'))
+        except (OSError, yaml.YAMLError):
+            return None
+        _FINGERPRINT_CACHE = (*key, data or {})
     return (data or {}).get(test, {}).get(cfg)
 
 

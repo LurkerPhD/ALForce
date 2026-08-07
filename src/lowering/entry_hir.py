@@ -301,6 +301,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     pass_inst._current_entry_return_name = ename
     # Set unit context to entry name so HirReturn resolves to _ret_{ename}_
     saved_unit_name = getattr(pass_inst, '_current_unit_name', '')
+    saved_parent_unit_name = getattr(pass_inst, '_current_parent_unit_name', '')
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._current_unit_name = ename
     # An ENTRY shares the parent unit's symbol scope: keep the scoped table on
@@ -350,6 +351,7 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_name = saved_unit_name
+    pass_inst._current_parent_unit_name = saved_parent_unit_name
     ctx.global_symbols.set_current_unit(saved_unit_name)
     pass_inst._invalidate_lctx()  # parent context restored
 

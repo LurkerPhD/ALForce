@@ -79,6 +79,7 @@ class TestProgress:
 
     def __init__(self, verbose: bool = True):
         self.verbose = verbose
+        self._cfg = ''            # current config label, e.g. 'i4_gfortran'
         # current phase progress (reset on every phase())
         self.phase_name = ''
         self._phase_total = 0
@@ -90,6 +91,10 @@ class TestProgress:
         # stem-level results (unique test name → worst status across cfgs)
         self.stems: dict = {}
         self._bar_dirty = False
+
+    def set_config(self, cfg: str) -> None:
+        """Record the config (e.g. 'i4_gfortran') for phase markers."""
+        self._cfg = cfg
 
     # ── runner hooks ─────────────────────────────────────────────
 
@@ -103,6 +108,12 @@ class TestProgress:
         self._phase_open = True
         self._cur_stem = ''
         self._cur_op = ''
+        # Phase markers print in every mode (not just verbose): they are
+        # permanent stage boundaries, not the live progress bar.  They go
+        # through log.info so they share the unified timestamped format
+        # ([HH:MM:SS +step(total)] [INFO] ...).
+        self._clear_bar()
+        log.info(f"── BEGIN {name} [{self._cfg}] ──")
         self._render_bar()
 
     def phase_done(self, n: int = 1) -> None:
@@ -145,14 +156,11 @@ class TestProgress:
 
     def _end_phase(self) -> None:
         """If a phase bar is live, print its final counter permanently."""
-        if self._phase_open and self.verbose:
+        if self._phase_open:
             self._clear_bar()
-            log.raw(self._phase_line())
+            log.info(f"── END {self.phase_name} [{self._cfg}] "
+                     f"({self._phase_done}/{self._phase_total}) ──")
             self._phase_open = False
-
-    def _phase_line(self) -> str:
-        return (f"[{self._phase_done:>4}/{self._phase_total}]"
-                f" {self.phase_name} done")
 
     def _render_bar(self) -> None:
         """Refresh the single progress line in place.

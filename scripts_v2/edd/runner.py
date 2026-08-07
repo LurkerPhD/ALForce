@@ -365,6 +365,10 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                         'end_phase', None)
     _prog_op = getattr(getattr(on_result, '__self__', None),
                        'operating', None)
+    _prog_setcfg = getattr(getattr(on_result, '__self__', None),
+                           'set_config', None)
+    if _prog_setcfg:
+        _prog_setcfg(f'{"i8" if int8 else "i4"}_{fc_short}')
     # ── Phase A: convert (ninja decides per test whether deepf2c re-runs) ──
     if _prog_phase:
         _prog_phase('convert', len(conv_targets))
@@ -438,8 +442,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         else:
             to_build.append(t)
     if not to_build and not fortran_ref and not custom:
-        log.raw(f"    [{log.C['cyan']}cache{log.C['reset']}] all {len(cached)} tests "
-              f"fresh — reused results/")
+        log.info(f"cache: all {len(cached)} tests fresh — reused results/")
         # Cached results were streamed via on_result but must ALSO land in
         # the returned list (summary table / save_results / todo sync).
         results.extend(cached)

@@ -524,6 +524,19 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     label_stmts: List[CppStatement] = []
     copied_labels: Set[int] = set()
     pending_targets: Set[int] = set(entry_hir_targets)
+    # The copied label/tail segments live INSIDE the ENTRY function, so they
+    # must lower with the same context as the entry body: RETURN resolves to
+    # _ret_<entry>_ (the result variable of the entry actually called), while
+    # parent-function references resolve via parent_unit_name.  Lowering them
+    # with the parent's context makes an entry-body GOTO branch emit
+    # `return _ret_<parent>_;` — an undeclared name in the entry function.
+    _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
+    _saved_label_unit = getattr(pass_inst, '_current_unit_name', '')
+    _saved_label_parent = getattr(pass_inst, '_current_parent_unit_name', '')
+    pass_inst._current_has_alt_return = has_alt_return
+    pass_inst._current_unit_name = ename
+    pass_inst._current_parent_unit_name = saved_unit_name
+    pass_inst._invalidate_lctx()
     while True:
         # Next batch: pending labels whose defining segment lies outside the
         # entry body range and has not been copied yet.
@@ -535,9 +548,6 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             key=lambda lbl: _label_positions[lbl])
         if not _todo:
             break
-        # Save context for entry body - these labels go into the entry function
-        _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
-        pass_inst._current_has_alt_return = has_alt_return
         new_targets: Set[int] = set()
         # ── Tail segments (pos >= end_idx) ──
         # The whole remaining shared tail is pulled in from the FIRST pending
@@ -590,10 +600,13 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 _seg_targets: Set[int] = set()
                 _hir_scan_goto_targets([s], _seg_targets, _assigned_targets)
                 new_targets |= _seg_targets
-        # Restore context for parent body processing
-        pass_inst._current_has_alt_return = _saved_label_har
         # Loop with the newly discovered targets
         pending_targets |= new_targets
+    # Restore context for parent body processing
+    pass_inst._current_has_alt_return = _saved_label_har
+    pass_inst._current_unit_name = _saved_label_unit
+    pass_inst._current_parent_unit_name = _saved_label_parent
+    pass_inst._invalidate_lctx()
 
     # Order declarations: scalars before arrays (arrays may use scalar dim vars).
     # Apply to the WHOLE leading block (implicit locals + inherited parent decls):

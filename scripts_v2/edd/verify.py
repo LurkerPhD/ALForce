@@ -112,7 +112,7 @@ def run_full_regression(jobs: int = 16, todo_path: Path | None = None) -> None:
     """
     log.info(f"full suite (all tests × 4 configs) ...")
     results = runner.run_all(None, jobs=jobs)
-    runner.save_results(results, runner.RESULTS_DIR)
+    runner.save_results(results)
     sync_todo_v2_from_results(results, todo_path=todo_path)
     log.raw(f"    {count.test_summary(results)}")
 
@@ -140,3 +140,27 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
     log.info(f"todo_v2.yml synced — {n_open} open entries")
+
+
+def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
+    """Merge a partial run's results into todo_v2.yml (per-config progress).
+
+    Called after every ``test.py run`` (single config or partial set).  A
+    PASS removes that config from the entry's remaining ``configs``; when
+    ``configs`` empties the entry moves to ``done``.  Entries not touched
+    by this run are left as-is, so running the four configs one at a time
+    advances each test until the last config PASS flips it to done.
+    """
+    from . import todo_v2
+    todo_path = todo_path or (PROJECT_ROOT / 'todo_v2.yml')
+    try:
+        entries = todo_v2.parse(todo_path)
+    except todo_v2.TodoFormatError:
+        log.warn("todo_v2.yml unparseable — skipping incremental sync")
+        return
+    known = {t: runner.classify_test(t) for t in runner.discover_tests()}
+    bl_all = set().union(*runner.load_blacklist().values())
+    entries = todo_v2.apply_incremental_results(entries, results, known, bl_all)
+    todo_v2.write(todo_path, entries)
+    n_open = sum(1 for e in entries if e.status == 'open')
+    log.info(f"todo_v2.yml incremental sync — {n_open} open entries")

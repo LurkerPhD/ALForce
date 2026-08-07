@@ -20,6 +20,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from .config import PROJECT_ROOT
 from . import log
 from git_utils import newest_mtime
@@ -35,9 +37,13 @@ CACHE_DIR = TEST_DIR / 'cache'
 # Results cache lives with the Fortran output cache under
 # tests/cache/ (both are gitignored run caches).
 RESULTS_DIR = CACHE_DIR / 'results'
-# Full per-run result archive (every status, one json per (test, config))
-# consumed by `test.py report`.  Distinct from RESULTS_DIR, which is the
-# PASS-only fingerprint cache for incremental skipping.
+# PASS-only fingerprint cache, one file: {test: {config: fingerprint}}.
+# A single yaml replaces the old results/*.json per-(test,config) files so
+# updates are atomic and a missing fingerprint (failed run / purged build
+# dir) simply has no entry — it can never poison the cache.
+# Name sorts first in the cache dir (leading digit < letters) so the
+# fingerprints file is easy to spot/use.
+RESULTS_YAML = CACHE_DIR / '0_fingerprints.yaml'
 RESULTS_ARCHIVE_DIR = CACHE_DIR / 'archive'
 
 # status values.  Build-stage failures carry a distinct status per stage so
@@ -880,19 +886,11 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
 
 
 def _load_cached_unit(name: str) -> RunResult | None:
-    """Reuse results/<name>_i4_pytest.json when the unit test file and src/
-    fingerprints still match (unit results are saved with fc='pytest')."""
-    p = RESULTS_DIR / f'{name}_i4_pytest.json'
-    if not p.exists():
+    """Reuse the cached unit PASS when the unit file/src fingerprints match."""
+    cfg = 'i4_pytest'
+    if _load_fingerprint(name, cfg) != _unit_fingerprint(name):
         return None
-    try:
-        d = json.loads(p.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError):
-        return None
-    if d.get('fingerprint') != _unit_fingerprint(name) \
-            or d.get('status') != PASS:
-        return None
-    return RunResult.from_dict(d)
+    return RunResult(name, 'pytest', False, PASS)
 
 
 # ── content fingerprints (results cache) ──────────────────────
@@ -1003,43 +1001,92 @@ def _fingerprint(test: str, fc: str = 'gfortran', int8: bool = False) -> str:
 
 
 def _load_cached(test: str, fc: str, int8: bool) -> RunResult | None:
-    """Reuse results/<test>_<config>.json when the fingerprint matches.
+    """Reuse the cached PASS for (test, config) when the fingerprint matches.
 
     A 'MISSING-ARTIFACTS' fingerprint never matches: a failed conversion
     must not be cached, otherwise the cache hit would prevent ninja from
     ever re-running deepf2c and the failure would be permanent."""
-    p = RESULTS_DIR / f'{test}_{"i8" if int8 else "i4"}_{compiler_short(fc)}.json'
-    if not p.exists():
+    cfg = f'{"i8" if int8 else "i4"}_{compiler_short(fc)}'
+    fp = _fingerprint(test, fc, int8)
+    if fp == 'MISSING-ARTIFACTS' or _load_fingerprint(test, cfg) != fp:
+        return None
+    return RunResult(test, fc, int8, PASS)
+
+
+def _load_fingerprint(test: str, cfg: str) -> str | None:
+    """Return the cached fingerprint for (test, cfg) or None."""
+    if not RESULTS_YAML.exists():
         return None
     try:
-        d = json.loads(p.read_text(encoding='utf-8'))
-    except (json.JSONDecodeError, OSError):
+        data = yaml.safe_load(RESULTS_YAML.read_text(encoding='utf-8'))
+    except (OSError, yaml.YAMLError):
         return None
-    fp = _fingerprint(test, fc, int8)
-    if fp == 'MISSING-ARTIFACTS' or d.get('fingerprint') != fp \
-            or d.get('status') != PASS:
-        return None
-    return RunResult.from_dict(d)
+    return (data or {}).get(test, {}).get(cfg)
 
 
-def save_results(results: list[RunResult], results_dir: Path) -> None:
-    """Persist only PASS results as reusable cache entries.
+def cached_results() -> list[RunResult]:
+    """All cached PASS results (one per test+config) from the yaml."""
+    if not RESULTS_YAML.exists():
+        return []
+    try:
+        data = yaml.safe_load(RESULTS_YAML.read_text(encoding='utf-8')) or {}
+    except (OSError, yaml.YAMLError):
+        return []
+    out: list[RunResult] = []
+    for test, cfgs in sorted(data.items()):
+        for cfg in sorted(cfgs):
+            i8, fc = _split_config(cfg)
+            out.append(RunResult(test, fc, i8, PASS))
+    return out
+
+
+def _split_config(cfg: str) -> tuple[bool, str]:
+    """'i4_gfortran' → (False, 'gfortran'); 'i8_ifort' → (True, 'ifort')."""
+    i8s, fc = cfg.split('_', 1)
+    return i8s == 'i8', fc
+
+
+def save_results(results: list[RunResult], results_dir: Path | None = None) -> None:
+    """Persist only PASS results as reusable fingerprint entries.
+
+    Stored in a single yaml: ``{test: {config: fingerprint}}``.
 
     A FAIL/DIFF/TIMEOUT/BUILD_FAIL result never produces a fingerprint:
     the cache holds only the LAST PASS, so any failed test re-runs on
-    every invocation until it passes (a stale PASS cache entry is
-    naturally bypassed once the artifacts change).  Existing cache files
-    for non-PASS results are removed to keep the directory honest.
+    every invocation until it passes.  A PASS whose generated artifacts
+    are missing (fingerprint ``MISSING-ARTIFACTS``) is NOT cached either:
+    writing it would poison the cache with a fingerprint that never
+    matches, forcing every later run to re-convert even though a valid
+    PASS was recorded.
+
+    *results_dir* is accepted for backward compatibility (callers pass
+    ``RESULTS_DIR``); the yaml is always written to ``RESULTS_YAML``.
     """
-    results_dir.mkdir(parents=True, exist_ok=True)
+    del results_dir  # legacy param kept for call-site compatibility
+    data: dict = {}
+    if RESULTS_YAML.exists():
+        try:
+            data = yaml.safe_load(RESULTS_YAML.read_text(encoding='utf-8')) or {}
+        except (OSError, yaml.YAMLError):
+            data = {}
+    RESULTS_YAML.parent.mkdir(parents=True, exist_ok=True)
     for r in results:
-        p = results_dir / f'{r.test}_{r.config}.json'
+        cfg = r.config
         if r.status != PASS:
-            p.unlink(missing_ok=True)
+            data.get(r.test, {}).pop(cfg, None)
+            if not data.get(r.test):
+                data.pop(r.test, None)
             continue
-        d = r.to_dict()
-        d['fingerprint'] = _fingerprint(r.test, r.fc, r.int8)
-        p.write_text(json.dumps(d, indent=2), encoding='utf-8')
+        fp = _fingerprint(r.test, r.fc, r.int8)
+        if fp == 'MISSING-ARTIFACTS':
+            data.get(r.test, {}).pop(cfg, None)
+            if not data.get(r.test):
+                data.pop(r.test, None)
+            continue
+        data.setdefault(r.test, {})[cfg] = fp
+    RESULTS_YAML.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=True),
+        encoding='utf-8')
 
 
 def aggregate_failures(results: list[RunResult]) -> dict[str, dict]:

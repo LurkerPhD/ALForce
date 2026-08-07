@@ -451,3 +451,74 @@ def sync_with_results(entries: list[Entry], results: list,
             log_path='', created=now, retries=0, body=''))
 
     return new_list + others
+
+
+def apply_incremental_results(entries: list[Entry], results: list,
+                              known_tests: dict[str, str],
+                              blacklist_tests: set[str]) -> list[Entry]:
+    """Merge a partial run's results into the table (per-config progress).
+
+    Unlike :func:`sync_with_results` (full-table rebuild used by
+    ``update``), this is called after every single-config / partial
+    ``run`` so a pass on one config advances the entry without waiting
+    for the full matrix:
+
+      - PASS on ``config`` removes that config from the entry's
+        remaining-failure ``configs``; when ``configs`` becomes empty the
+        entry moves to ``done`` and ``fail_type`` is cleared.
+      - non-PASS on ``config`` re-opens the entry (or keeps it open),
+        records the config and the failing status.
+      - entries with no result in this run are left untouched (partial
+        runs must never clobber other tests' progress).
+      - blacklisted tests with no real result become ``skip``; newly
+        discovered tests are appended (blacklisted -> skip, else open).
+    """
+    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    managed = [e for e in entries if e.kind in MANAGED_KINDS]
+    others = [e for e in entries if e.kind not in MANAGED_KINDS]
+    by_id = {e.id: e for e in managed}
+    touched: set[str] = set()
+
+    for r in results:
+        if getattr(r, 'status', '') in ('SKIP', 'NOT_FOUND'):
+            continue
+        t = r.test
+        e = by_id.get(t)
+        if e is None:
+            e = Entry(
+                id=t, status='open',
+                kind=known_tests.get(t, 'test_case'),
+                stem='', test=t, fail_type='OTHER', configs=[],
+                log_path='', created=now, retries=0, body='')
+            by_id[t] = e
+        touched.add(t)
+        cfg = r.config
+        if r.status == 'PASS':
+            if cfg in e.configs:
+                e.configs.remove(cfg)
+            if not e.configs:
+                e.status = 'done'
+                e.fail_type = 'OTHER'
+        else:
+            if cfg not in e.configs:
+                e.configs.append(cfg)
+            e.status = 'open'
+            e.fail_type = r.status
+
+    # Blacklisted tests with no real result in this run → skip.
+    for e in by_id.values():
+        if e.id in blacklist_tests and e.id not in touched:
+            e.status = 'skip'
+
+    # Append newly discovered tests not yet in the table.
+    existing = set(by_id)
+    for t, kind in sorted(known_tests.items()):
+        if t in existing:
+            continue
+        by_id[t] = Entry(
+            id=t,
+            status='skip' if t in blacklist_tests else 'open',
+            kind=kind, stem='', test=t, fail_type='OTHER', configs=[],
+            log_path='', created=now, retries=0, body='')
+
+    return list(by_id.values()) + others

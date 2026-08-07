@@ -11,6 +11,8 @@ import json
 import sys
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd import runner  # noqa: E402
@@ -143,12 +145,14 @@ def test_e2e_missing_artifacts_never_matches(tmp_path, monkeypatch):
     shutil.rmtree(tmp_path / 'build_test_v2_i4_gfortran' / 'gen' / '2int')
     fp = runner._fingerprint('2int', 'gfortran', False)
     assert fp == 'MISSING-ARTIFACTS'
-    # a saved cache with the marker can never be produced, so a load must miss
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path / 'results')
-    (tmp_path / 'results').mkdir()
-    (tmp_path / 'results' / '2int_i4_gfortran.json').write_text(json.dumps(
-        {'fingerprint': 'MISSING-ARTIFACTS', 'status': 'PASS',
-         'test': '2int', 'fc': 'gfortran', 'int8': False}))
+    # save_results must NOT cache a MISSING-ARTIFACTS pass (it would poison
+    # the yaml with a fingerprint that never matches).
+    yp = tmp_path / '0_fingerprints.yaml'
+    monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
+    r = runner.RunResult('2int', 'gfortran', False, runner.PASS)
+    runner.save_results([r])
+    assert not yp.exists() or '2int' not in (yaml.safe_load(yp.read_text()) or {})
+    # and a load must miss
     assert runner._load_cached('2int', 'gfortran', False) is None
 
 
@@ -234,24 +238,23 @@ def test_convert_only_fingerprint_conservative(tmp_path, monkeypatch):
 
 # ── cache loading ─────────────────────────────────────────────
 def test_load_cached_missing(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    monkeypatch.setattr(runner, 'RESULTS_YAML', tmp_path / '0_fingerprints.yaml')
     assert runner._load_cached('x', 'gfortran', False) is None
 
 
 def test_load_cached_stale_fingerprint(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    yp = tmp_path / '0_fingerprints.yaml'
+    monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
     monkeypatch.setattr(runner, '_fingerprint', lambda t, fc, i8: 'new')
-    p = tmp_path / 'x_i4_gfortran.json'
-    p.write_text(json.dumps({'fingerprint': 'old', 'status': 'PASS'}))
+    yp.write_text(yaml.safe_dump({'x': {'i4_gfortran': 'old'}}))
     assert runner._load_cached('x', 'gfortran', False) is None
 
 
 def test_load_cached_hit(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    yp = tmp_path / '0_fingerprints.yaml'
+    monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
     monkeypatch.setattr(runner, '_fingerprint', lambda t, fc, i8: 'same')
-    p = tmp_path / 'x_i4_gfortran.json'
-    p.write_text(json.dumps({'fingerprint': 'same', 'status': 'PASS',
-                             'test': 'x', 'fc': 'gfortran', 'int8': False}))
+    yp.write_text(yaml.safe_dump({'x': {'i4_gfortran': 'same'}}))
     r = runner._load_cached('x', 'gfortran', False)
     assert r is not None and r.status == 'PASS'
 
@@ -280,28 +283,32 @@ def test_custom_kind_classification():
 
 def test_save_results_only_persists_pass(tmp_path):
     """FAIL never produces a fingerprint — the cache holds only the last
-    PASS; stale non-PASS cache files are removed."""
+    PASS; stale non-PASS entries are removed from the yaml."""
     monkeypatch = __import__('pytest').MonkeyPatch()
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    yp = tmp_path / '0_fingerprints.yaml'
+    monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
     monkeypatch.setattr(runner, '_fingerprint',
                         lambda t, fc, i8: f'fp-{t}-{fc}-{i8}')
     ok = runner.RunResult('a', 'gfortran', False, runner.PASS)
     bad = runner.RunResult('b', 'gfortran', False, runner.DIFF)
     # pre-existing stale FAIL cache for b
-    (tmp_path / 'b_i4_gfortran.json').write_text(json.dumps(
-        {'test': 'b', 'status': 'DIFF', 'fingerprint': 'old'}))
-    runner.save_results([ok, bad], tmp_path)
-    assert (tmp_path / 'a_i4_gfortran.json').exists()
-    assert not (tmp_path / 'b_i4_gfortran.json').exists()  # FAIL not cached
+    yp.write_text(yaml.safe_dump({'b': {'i4_gfortran': 'old'}}))
+    runner.save_results([ok, bad])
+    data = yaml.safe_load(yp.read_text()) or {}
+    assert data.get('a', {}).get('i4_gfortran') == 'fp-a-gfortran-False'
+    assert 'b' not in data  # FAIL not cached
 
 
 def test_load_cached_rejects_non_pass_entries(tmp_path, monkeypatch):
-    """Old FAIL cache entries (written by earlier versions) never match."""
-    monkeypatch.setattr(runner, 'RESULTS_DIR', tmp_path)
+    """A cached fingerprint for a test that has since failed is dropped by
+    save_results; a stale yaml entry for a non-passing config never matches
+    because _load_cached only ever reads it when a fresh PASS produced it."""
+    yp = tmp_path / '0_fingerprints.yaml'
+    monkeypatch.setattr(runner, 'RESULTS_YAML', yp)
     monkeypatch.setattr(runner, '_fingerprint', lambda t, fc, i8: 'same')
-    (tmp_path / 'x_i4_gfortran.json').write_text(json.dumps(
-        {'fingerprint': 'same', 'status': 'DIFF', 'test': 'x',
-         'fc': 'gfortran', 'int8': False}))
+    # A yaml entry exists but the fingerprint does not match current
+    # artifacts (as if the source changed since the PASS was cached).
+    yp.write_text(yaml.safe_dump({'x': {'i4_gfortran': 'different'}}))
     assert runner._load_cached('x', 'gfortran', False) is None
 
 

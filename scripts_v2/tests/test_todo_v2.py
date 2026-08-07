@@ -203,3 +203,66 @@ def test_parse_sections_with_missing_section(tmp_path):
     p = tmp_path / 't.yml'
     p.write_text("open:\n  - id: a\n    status: open\n    kind: e2e_single\n")
     assert [e.id for e in todo_v2.parse(p)] == ['a']
+
+
+# ── apply_incremental_results (per-config progress) ───────────
+def test_incremental_pass_shrinks_configs_and_done_on_empty():
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open',
+                             fail_type='DIFF',
+                             configs=['i4_gfortran', 'i4_ifort'])]
+    # First config passes → one remaining, still open.
+    out = todo_v2.apply_incremental_results(
+        entries, [_mk('a', 'PASS', 'i4_gfortran')],
+        {'a': 'e2e_single'}, set())
+    assert out[0].status == 'open'
+    assert out[0].configs == ['i4_ifort']
+    # Last config passes → done, fail_type cleared.
+    out = todo_v2.apply_incremental_results(
+        out, [_mk('a', 'PASS', 'i4_ifort')],
+        {'a': 'e2e_single'}, set())
+    assert out[0].status == 'done'
+    assert out[0].configs == []
+    assert out[0].fail_type == 'OTHER'
+
+
+def test_incremental_fail_keeps_config_and_reopens():
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
+    out = todo_v2.apply_incremental_results(
+        entries, [_mk('a', 'DIFF', 'i8_ifort')],
+        {'a': 'e2e_single'}, set())
+    assert out[0].status == 'open'
+    assert out[0].fail_type == 'DIFF'
+    assert out[0].configs == ['i8_ifort']
+
+
+def test_incremental_untouched_entries_preserved():
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open',
+                             configs=['i4_ifort']),
+               todo_v2.Entry(id='b', kind='e2e_single', status='open',
+                             configs=['i4_gfortran', 'i8_gfortran'])]
+    out = todo_v2.apply_incremental_results(
+        entries, [_mk('a', 'PASS', 'i4_ifort')],
+        {'a': 'e2e_single', 'b': 'e2e_single'}, set())
+    by_id = {e.id: e for e in out}
+    assert by_id['a'].status == 'done'      # only a touched
+    assert by_id['b'].configs == ['i4_gfortran', 'i8_gfortran']  # untouched
+    assert by_id['b'].status == 'open'
+
+
+def test_incremental_blacklist_and_new_tests():
+    entries = [todo_v2.Entry(id='bl', kind='e2e_single', status='open')]
+    out = todo_v2.apply_incremental_results(
+        entries, [], {'bl': 'e2e_single', 'fresh': 'custom'},
+        {'bl'})
+    by_id = {e.id: e for e in out}
+    assert by_id['bl'].status == 'skip'     # blacklisted, no result
+    assert by_id['fresh'].status == 'open'  # discovered, never ran
+
+
+def test_incremental_blacklist_real_result_wins():
+    # blacklisted but a real PASS arrives → done (not skip).
+    out = todo_v2.apply_incremental_results(
+        [todo_v2.Entry(id='m', kind='custom', status='skip')],
+        [_mk('m', 'PASS', 'i4_ifort')],
+        {'m': 'custom'}, {'m'})
+    assert out[0].status == 'done'

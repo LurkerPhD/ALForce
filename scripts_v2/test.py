@@ -3,11 +3,11 @@
 
 Subcommands:
   list                      list discovered tests
-  run [tests...]            run tests (default: all) and save results/
+  run [tests...]            run tests (default: all) and save fingerprints
       --filter STR  --fc FC  -i 4|8  -j N  --mode debug|release  --cc CC
   update                    run all configs + pytest unit tests, write
                             todo_v2.yml from the failures
-  report                    summarize saved results/
+  report                    summarize saved fingerprints
 
 With no subcommand, `update` is the default (full run + todo_v2.yml sync).
 
@@ -25,12 +25,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
 from edd import runner, todo_v2  # noqa: E402
+from edd import verify  # noqa: E402
 from edd import progress  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd import log
 from edd.log import C  # noqa: E402
 
-RESULTS_DIR = runner.RESULTS_DIR  # tests/cache/results
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
 
 BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
@@ -111,7 +111,11 @@ def cmd_run(args) -> int:
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode, cc=args.cc,
                              on_result=prog.update)
-    runner.save_results(results, RESULTS_DIR)
+    runner.save_results(results)
+    # Per-config progress: merge this run's results into todo_v2.yml so a
+    # PASS on one config advances the entry (configs shrink; empty → done)
+    # without waiting for the full matrix (which `update` does).
+    verify.sync_todo_v2_incremental(results)
     return 1 if _report(results, prog) else 0
 
 
@@ -131,7 +135,7 @@ def cmd_update(args) -> int:
     results = runner.run_all(None, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode,
                              on_result=prog.update)
-    runner.save_results(results, RESULTS_DIR)
+    runner.save_results(results)
     _report(results, prog)
 
     # Reconcile the full status table: move every test entry between
@@ -145,13 +149,10 @@ def cmd_update(args) -> int:
 
 
 def cmd_report(args) -> int:
-    if not RESULTS_DIR.exists():
-        log.info(f"no results/ directory — run `run` first")
+    if not runner.RESULTS_YAML.exists():
+        log.info(f"no fingerprints file — run `run` first")
         return 1
-    results: list[runner.RunResult] = []
-    for f in sorted(RESULTS_DIR.glob('*.json')):
-        results.append(runner.RunResult.from_dict(
-            __import__('json').loads(f.read_text())))
+    results = runner.cached_results()
     return 1 if _report(results) else 0
 
 
@@ -162,7 +163,7 @@ def main() -> int:
     p_list = sub.add_parser('list', help='list discovered tests')
     p_list.set_defaults(func=cmd_list)
 
-    p_run = sub.add_parser('run', help='run tests and save results/')
+    p_run = sub.add_parser('run', help='run tests and save fingerprints')
     p_run.add_argument('names', nargs='*')
     p_run.add_argument('--filter', default='', help='filter by name substring')
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
@@ -189,7 +190,7 @@ def main() -> int:
                        help='one progress line per test, config-tagged')
     p_upd.set_defaults(func=cmd_update)
 
-    p_rep = sub.add_parser('report', help='summarize results/')
+    p_rep = sub.add_parser('report', help='summarize saved fingerprints')
     p_rep.set_defaults(func=cmd_report)
 
     args = ap.parse_args()

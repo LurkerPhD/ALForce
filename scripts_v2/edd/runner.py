@@ -302,7 +302,11 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                f'-DFC_COMPILER={fc_short}',
                f'-DCMAKE_Fortran_COMPILER={fc}',
                f'-DCMAKE_CXX_COMPILER={cc}',
-               f'-DINT8={"ON" if int8 else "OFF"}']
+               f'-DINT8={"ON" if int8 else "OFF"}',
+               # ninja must never regenerate build.ninja: run_config always
+               # re-runs cmake configure explicitly, so the self-regeneration
+               # rule would only ever rewrite the 36MB build.ninja for nothing.
+               '-DCMAKE_SUPPRESS_REGENERATION=ON']
     if int8:
         cfg_cmd.append('-DREAL8=ON')
     build_dir.mkdir(parents=True, exist_ok=True)

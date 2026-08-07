@@ -40,3 +40,8 @@ C   对象本身取地址 (不是数据指针)。
       END IF
       RETURN
       END
+C NEEDS_FNO_AUTOMATIC
+C 注: 本测试源自 rand2.f, 生产构建用 -fno-automatic (见 build_nastran_manual.sh),
+C     局部变量 (ITB/ITB1/ITB2) 跨调用保留。测试参考必须用相同标志编译,
+C     否则 gfortran 在 -O2/-O3 下对未 SAVE 局部变量跨调用读取是未定义行为
+C     (实测 -O0 保留 / -O1 垃圾 / -O2/-O3 清零), 参考会漂移到 0 FAIL 导致误 DIFF。

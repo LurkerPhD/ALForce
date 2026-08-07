@@ -403,35 +403,49 @@ class ForwardDeclPass(Pass):
 
     @staticmethod
     def _count_call_args(hu, result: dict, gs: dict = None):
-        """Count max call args per function name, including hidden CHARACTER lengths."""
+        """Count max call args per function name, including hidden CHARACTER lengths.
+
+        CHARACTER actual arguments resolve against the scanned unit's OWN
+        scope: set the current unit for the duration of the scan so a leftover
+        ``_current_unit`` from an earlier pass (e.g. CallABIClassifierPass,
+        which leaves it at the last unit processed) cannot leak another unit's
+        scope into the lookup and drop the hidden CHARACTER length slot from
+        the fallback declaration.
+        """
         from src.hir.nodes import HirCall, HirFunctionCall
         from src.cpp_ir.cpp_types import CppStringType
-        def _scan(n):
-            if isinstance(n, (HirCall, HirFunctionCall)):
-                nm = n.name.lower()
-                cnt = len(n.args)
-                # Each CHARACTER argument adds a hidden length parameter
-                if gs:
+        if gs is not None and hasattr(gs, 'set_current_unit'):
+            gs.set_current_unit(hu.name.lower() if hu.name else None)
+        try:
+            def _scan(n):
+                if isinstance(n, (HirCall, HirFunctionCall)):
+                    nm = n.name.lower()
+                    cnt = len(n.args)
+                    # Each CHARACTER argument adds a hidden length parameter
+                    if gs:
+                        for a in n.args:
+                            ea = a.expr if hasattr(a, 'expr') else a
+                            if hasattr(ea, 'name'):
+                                a_sym = gs.get(ea.name.lower())
+                                if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                                    cnt += 1
+                    if nm not in result or cnt > result[nm]:
+                        result[nm] = cnt
+                if hasattr(n, 'args'):
                     for a in n.args:
-                        ea = a.expr if hasattr(a, 'expr') else a
-                        if hasattr(ea, 'name'):
-                            a_sym = gs.get(ea.name.lower())
-                            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
-                                cnt += 1
-                if nm not in result or cnt > result[nm]:
-                    result[nm] = cnt
-            if hasattr(n, 'args'):
-                for a in n.args:
-                    _scan(a.expr if hasattr(a, 'expr') else a)
-            if hasattr(n, 'body') and isinstance(n.body, list):
-                for s in n.body: _scan(s)
-            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
-                for s in n.then_body: _scan(s)
-            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
-                for s in n.else_body: _scan(s)
-            if hasattr(n, 'target'): _scan(n.target)
-            if hasattr(n, 'value'): _scan(n.value)
-            if hasattr(n, 'start'): _scan(n.start)
-            if hasattr(n, 'end'): _scan(n.end)
-        for s in hu.body:
-            _scan(s)
+                        _scan(a.expr if hasattr(a, 'expr') else a)
+                if hasattr(n, 'body') and isinstance(n.body, list):
+                    for s in n.body: _scan(s)
+                if hasattr(n, 'then_body') and isinstance(n.then_body, list):
+                    for s in n.then_body: _scan(s)
+                if hasattr(n, 'else_body') and isinstance(n.else_body, list):
+                    for s in n.else_body: _scan(s)
+                if hasattr(n, 'target'): _scan(n.target)
+                if hasattr(n, 'value'): _scan(n.value)
+                if hasattr(n, 'start'): _scan(n.start)
+                if hasattr(n, 'end'): _scan(n.end)
+            for s in hu.body:
+                _scan(s)
+        finally:
+            if gs is not None and hasattr(gs, 'set_current_unit'):
+                gs.set_current_unit(None)

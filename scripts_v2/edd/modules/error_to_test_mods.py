@@ -35,6 +35,19 @@ def gap_prefix(ctx) -> str:
     return 'gap_'
 
 
+def gap_commit_message(test_name: str) -> str:
+    """Git message for a gap-test commit, derived from the agent-chosen
+    descriptive test name (gap_<cause> / test_gap_<cause>) — never the
+    script preset stem, so e.g. a baseline failure does not commit as
+    "gap: baseline — BUILD_FAIL".
+    """
+    cause = (test_name[len('test_gap_'):]
+             if test_name.startswith('test_gap_')
+             else test_name[len('gap_'):] if test_name.startswith('gap_')
+             else test_name)
+    return f"gap: {cause.replace('_', ' ')}"
+
+
 # ── modules ───────────────────────────────────────────────────
 @register
 def et_ctx_prepare(ctx) -> str:
@@ -194,7 +207,9 @@ def et_commit(ctx) -> str:
     from git_utils import git_commit
     me = git_config_user_name(root)
     from .. import agent as agent_mod
-    msg = f"gap: {ctx.stem} — {ctx.fail_summary[:60]}"
+    first_fmt = sorted(ctx.et_tests)[0]
+    first_test = sorted(ctx.et_tests[first_fmt])[0]
+    msg = gap_commit_message(first_test)
     rc, out = git_commit(root, commit_paths, msg,
                          author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
     if rc == 0:
@@ -216,8 +231,6 @@ def et_commit(ctx) -> str:
     # entry as "fixed" — src/ never gets repaired and the baseline keeps
     # failing (observed 2026-08-07: 16 consecutive gap commits with no
     # tdd fix for mis/mpyl.f).
-    first_fmt = sorted(ctx.et_tests)[0]
-    first_test = sorted(ctx.et_tests[first_fmt])[0]
     import time
     entry_id = first_test
     suffix = 2

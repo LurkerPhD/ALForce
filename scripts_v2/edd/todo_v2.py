@@ -450,6 +450,13 @@ def apply_incremental_results(entries: list[Entry], results: list,
         if e.id in blacklist_tests and e.id not in touched:
             e.status = 'skip'
 
+    # Drop managed entries whose test no longer exists on disk: a deleted
+    # test can never be touched by a run again, so its entry (open, done
+    # or skip) would linger forever and a stale open entry would block the
+    # loop.  Same semantics as sync_with_results, which rebuilds managed
+    # entries from known_tests — the id must be a real suite name.
+    by_id = {t: e for t, e in by_id.items() if t in known_tests}
+
     # Append newly discovered tests not yet in the table.
     existing = set(by_id)
     for t, kind in sorted(known_tests.items()):

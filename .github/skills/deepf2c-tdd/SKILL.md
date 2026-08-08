@@ -90,6 +90,39 @@ and the fix is committed. Then return control to `edd-loop` for verification.
 **Scope:** if a fix requires changes outside `src/` (e.g., documentation),
 those must be committed separately from the src/ fix.
 
+## 新权威资料必须更新到知识库
+
+修复过程中获得的**新权威资料**（经实证/官方文档确认的 ABI 布局、符号表、
+编译器行为、转译方案，而非临时调试结论）必须回写知识库（RAG `刀盾`）：
+
+- **判断标准**：可在未来其他算例/修复中复用的确定性事实（如 libgfortran
+  `_gfortran_st_inquire` ABI 偏移、unit→fd 顺序分配规律、weak 符号桥模式、
+  ifort 平台能力边界）。
+- **写入位置**：`/home/lurker/rag/kb/刀盾/<分类>/` 下新增 `.md`（分类参考
+  `fortran-standard/`、`gfortran-manual/`、`ifort-manual/`、`deepf2c-spec/`）。
+  知识库文件系统只读，通过 RAG 服务上传 API 写入：
+  ```bash
+  curl -s -X POST http://127.0.0.1:8000/api/upload \
+    -F "kb=刀盾" -F "files=@<doc>.md;filename=<分类>/<doc>.md"
+  ```
+- **同时写入 skill**：若该资料与生产算例（NASTRAN 混合构建）或问题处理流程
+  强相关，同步更新 `nastran95-build`（生产算例）与本 skill 的知识小节。
+- 完成标准：`search_kb("刀盾", "<资料关键词>")` 能检索到新文档。
+- 反例（不要写入）：仅本次生效的临时 hack、未实证的猜测、与既有知识重复的内容。
+
+## 混合构建跨语言 unit I/O（知识速查）
+
+NASTRAN 混合构建中，Fortran main `OPEN(UNIT=5, FILE=...)` 打开的文件，
+C++ 侧 `UnitManager`（预连接 unit 5=stdin）不可见。修复要点：
+
+- **gfortran 正道**：`_gfortran_st_inquire`（weak 符号桥，同
+  `_gfortran_flush_i4` 模式）查询 OPENED+NAME 后 `open_unit` 接管；挂在
+  `get_fp()` 的 `unit==5 && fp==stdin` 分支（对称 unit 6）。
+- **已证伪**：fd 编号法（unit→fd 顺序分配，无固定规律）、`/proc/self/fd`
+  扫描（不通用）、ifort `for_inquire` 逆向（私有 keytable，ad hoc 禁止）。
+- **ifort 边界**：libifcore 无 unit 状态查询导出，无正道解法。
+- 详见知识库 `fortran-standard/04-混合构建跨语言unit-IO同步.md`。
+
 ## Related Skills
 
 | Skill | Purpose |

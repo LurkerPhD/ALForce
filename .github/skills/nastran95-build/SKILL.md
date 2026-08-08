@@ -95,6 +95,43 @@ build_dir/
 - **TODO** / **BUILD_FAIL** / any other: file is built from original `.f`
 - Status values are case-sensitive
 
+## 混合构建跨语言 unit I/O（生产算例注意）
+
+NASTRAN 混合构建的**真实 I/O 结构**（`nastran.f90` L211-219）：
+
+```
+open(3, file=lognm)      → gfortran runtime
+open(5, file=inpnm)      → 输入文件（.inp），main 用 Fortran 打开
+open(6, file=outnm)      → 输出文件，C++ stdout 同步接管
+```
+
+- **unit→fd 是顺序分配**（`OPEN(3)→fd3, OPEN(5)→fd4, OPEN(6)→fd5`），
+  不是按 unit 编号映射 —— 任何"检查 fd N"的猜测法都不可靠（即使 unit 6 的
+  fd6 检查在 NASTRAN 上"恰好"成立）。
+- 被转换的 C++ 子程序 `READ(5,...)` 经 `UnitManager`（预连接 unit 5=stdin），
+  必须由 runtime 的 `_sync_fortran_stdin()` 从 gfortran runtime 查询
+  （`_gfortran_st_inquire`，weak 符号桥）并接管文件。
+- **ifort 混合构建无 unit 5 同步正道**（libifcore 无查询导出）——生产混合
+  构建固定用 gfortran（`build_nastran_manual.sh`）。
+- 判定混合构建 DIFF 前先确认测试 cache 未损坏（`runner.py` 用错误 cwd 生成的
+  "Cannot open file" cache 会造成假 DIFF）。
+- 详见知识库 `fortran-standard/04-混合构建跨语言unit-IO同步.md`。
+
+## 新权威资料必须更新到知识库
+
+构建/修复 NASTRAN 过程中获得的**新权威资料**（经实证/官方文档确认的 ABI、
+编译器行为、构建规律）必须回写知识库（RAG `刀盾`），通过上传 API 写入
+（知识库文件系统只读）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/upload \
+  -F "kb=刀盾" -F "files=@<doc>.md;filename=<分类>/<doc>.md"
+```
+
+判断标准：可在未来算例中复用的确定性事实（如 unit→fd 分配规律、weak 符号
+桥模式、ifort 平台边界）。临时 hack、未实证猜测不写入。写入后验证
+`search_kb("刀盾", "<关键词>")` 可检索。
+
 ## Related Skills
 
 | Skill | Purpose |

@@ -43,6 +43,61 @@ Rules:
 - Convert-only tests are single-file (infra limit); cross-file cases still need
   e2e_multi.
 
+## Build-Flag Markers — Align the Case With Test-Suite Flags
+
+Some Fortran constructs only fail (or only pass) under specific compiler
+flags. The test suite (`tests/cmake/deepf2c_test.cmake`) applies **per-test
+markers** declared as header comments in the `.f` file. **Decide marker needs
+at extraction time** — a DIFF caused by a missing flag is NOT a deepf2c bug
+and cannot be fixed in `src/` later.
+
+### Supported markers (deepf2c_test.cmake:144-152, 215-239)
+
+| Marker comment | Effect |
+|----------------|--------|
+| `C NEEDS_FNO_AUTOMATIC` | Fortran compile adds `-fno-automatic` (gfortran) / `-save` (ifort); deepf2c pipeline adds `--fno-automatic` |
+| `C NEEDS_NO_PREPROCESS` | `Fortran_PREPROCESS OFF` (Hollerith constants spanning continuations) |
+| `C NEEDS_FIXED_FORMAT` | `-ffixed-form` / `-fixed` (.f90 files using fixed-format features) |
+| `C NEEDS_NO_IMPLICIT_SAVE` | `-fautomatic` override (PURE + `-fno-automatic` incompatible) |
+
+### The `-fno-automatic` trap (most common cause of false DIFFs)
+
+The extraction helper `scripts_v2/util/verify_gap.sh` compiles the Fortran
+reference with a **global** `-fno-automatic` (FFLAGS line 14), but the test
+suite's `FORT_BASE` does **not** include it (removed in commit 71fbdc21;
+now per-test via markers). `-fno-automatic` makes local storage static and
+**zero-initialized**; without it, uninitialized locals / EQUIVALENCE groups
+are stack garbage (UB).
+
+So a case whose Fortran reference **reads uninitialized storage** behaves
+differently between verify_gap.sh and the suite:
+
+- verify_gap.sh: reference outputs deterministic zeros → looks PASS
+- suite (no marker): reference outputs random garbage → permanent DIFF
+  that no `src/` fix can remove (see gap_equiv_scalar_array_overlay)
+
+**Must add `C NEEDS_FNO_AUTOMATIC` when the case depends on zero-initialized
+storage:** uninitialized local variables/arrays being read, EQUIVALENCE group
+storage read before any write, or implicit SAVE accumulation across calls.
+
+**Detection:** compile the reduced Fortran twice (with and without
+`-fno-automatic`) and run both. If outputs differ → the case depends on the
+flag → add the marker. Verify the suite's actual flags by reading
+`tests/cmake/deepf2c_test.cmake` before finalizing the case.
+
+### Verification must use the suite, not verify_gap.sh
+
+`verify_gap.sh` is a diagnostic only — its flags differ from the suite. The
+final FAIL check for a new case must run through the same entry the suite
+uses:
+
+```bash
+python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+```
+
+If the suite shows PASS (or an irreproducible DIFF), re-check the markers
+before concluding the case is invalid.
+
 ## What Is a Legal Minimal Test Case
 
 Validity criteria are **format-specific**. Pick the format per the ladder above,
@@ -54,7 +109,7 @@ then satisfy that format's criteria.
 |---|-----------|-------|
 | 1 | Fortran compiles and runs | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` exits 0 |
 | 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print a pass/fail indicator (e.g. `"OK"`/`"FAIL"`) or the actual value alongside the reference. A human reading the output must immediately know whether the feature works. |
-| 3 | deepf2c fails somewhere | `python3 run.py --filter <name>` shows FAIL or DIFF |
+| 3 | deepf2c fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
 | 5 | Committed | `git add tests/<name>.* && git commit -m "gap: <feature>"` |
 
@@ -64,7 +119,7 @@ then satisfy that format's criteria.
 |---|-----------|-------|
 | 1 | Declares `C CONVERT_ONLY` | marker comment in the `.f` header |
 | 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates (pattern = what correct output must contain; `f2c_check.py` greps the generated `.cpp`/`.h`) |
-| 3 | deepf2c fails the check now | `python3 run.py --filter <name>` shows FAIL (fails now, passes after the fix) |
+| 3 | deepf2c fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL (fails now, passes after the fix) |
 | 4 | Provenance + root-cause comment | header traces back to the real source file |
 | 5 | Committed | `git add tests/convert_only/<name>.f && git commit -m "gap: ..."` |
 
@@ -151,6 +206,7 @@ Construct a Fortran program that:
 
 ```fortran
 C gap_<feature>_<name>.f — Source: <original_file>
+C <build-flag markers here if needed, e.g. NEEDS_FNO_AUTOMATIC — see Build-Flag Markers section>
 C ifort:     OK (compile & run)
 C deepf2c:   FAIL (<failure_mode>)
       PROGRAM GAP_<NAME>
@@ -164,6 +220,10 @@ C deepf2c:   FAIL (<failure_mode>)
 - `PROGRAM` with a name
 - At least one `PRINT *` or `WRITE(*,*)` statement showing the behavior
 - All necessary type declarations
+- **Build-flag markers when the case depends on non-default flags** —
+  see [Build-Flag Markers](#build-flag-markers--align-the-case-with-test-suite-flags):
+  at minimum run the `-fno-automatic` detection check and add
+  `C NEEDS_FNO_AUTOMATIC` if the reference reads uninitialized storage
 - **Provenance comment** at the top identifying the real source file:
   ```fortran
 C Extracted from: benchmarks/NASTRAN-95/source/mis/<original>.f
@@ -184,8 +244,8 @@ The only verification needed is the format's criteria above:
 # e2e formats — Fortran compilation & execution
 gfortran tests/<name>.f -o /tmp/t_<name> && /tmp/t_<name>
 
-# any format — deepf2c pipeline must FAIL now
-python3 run.py --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
+# any format — deepf2c pipeline must FAIL now (suite entry, not verify_gap.sh)
+python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 
 # unit tests
 pytest tests/unit/test_<name>.py -q

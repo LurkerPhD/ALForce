@@ -308,6 +308,41 @@ for line in (result.stdout + result.stderr).split(chr(10)):
 
 ### 步骤 4 — 构建最小测试案例
 
+**第 0 步（必须最先做）：构建参数标记对齐。**
+
+部分 Fortran 构造只在特定编译参数下才会失败/通过。测试套件
+（`tests/cmake/deepf2c_test.cmake`）通过 `.f` 文件头注释声明 **per-test 标记**。
+**必须在提取案例时就决定是否需要标记**——由缺失参数导致的 DIFF 不是 deepf2c 的
+缺陷，`src/` 无法在事后修复。
+
+| 标记注释 | 作用 |
+|---------|------|
+| `C NEEDS_FNO_AUTOMATIC` | Fortran 编译加 `-fno-automatic`（gfortran）/ `-save`（ifort）；deepf2c pipeline 加 `--fno-automatic` |
+| `C NEEDS_NO_PREPROCESS` | `Fortran_PREPROCESS OFF`（Hollerith 常量跨续行） |
+| `C NEEDS_FIXED_FORMAT` | `-ffixed-form` / `-fixed`（.f90 使用定长格式特性） |
+| `C NEEDS_NO_IMPLICIT_SAVE` | `-fautomatic` 覆盖（PURE 与 `-fno-automatic` 冲突） |
+
+⚠️ **`-fno-automatic` 陷阱（假 DIFF 最常见原因）：** 提取工具
+`scripts_v2/util/verify_gap.sh` 的 FFLAGS **全局含** `-fno-automatic`（第 14 行），
+而测试套件 `FORT_BASE` **不含**（提交 71fbdc21 移除全局 flag，改为 per-test
+标记机制）。`-fno-automatic` 使局部存储成为 static 并被零初始化；缺它时未初始化
+局部变量 / EQUIVALENCE 组是栈垃圾（UB）。因此"读取未初始化存储"的案例在两者间
+行为不同：verify_gap.sh 下参考输出确定为零（看似 PASS），测试套件下参考输出随机
+垃圾 → 永久 DIFF（实例：gap_equiv_scalar_array_overlay）。
+
+**判定：** 用带与不带 `-fno-automatic` 分别编译精简后的 Fortran 并运行，
+若输出不同 → 案例依赖该参数 → **必须加 `C NEEDS_FNO_AUTOMATIC`**。
+需要加的情形：读取未初始化局部变量/数组、EQUIVALENCE 组存储未写先读、
+跨调用隐式 SAVE 累积。提交前对照 `tests/cmake/deepf2c_test.cmake` 确认套件实际 flags。
+
+**验证必须走测试套件入口，不能用 verify_gap.sh 作最终判定**（flags 与套件不一致）：
+
+```bash
+python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
+```
+
+若套件显示 PASS（或无法归因的 DIFF），先复查标记，再判定案例无效。
+
 **选择最便宜的测试格式。** 并非所有差距都需要完整的 e2e 测试（构建 + 运行 + diff）。
 按 [`f2c-error-to-test`](../f2c-error-to-test/SKILL.md) 中的**格式阶梯**从最便宜的格式开始：
 
@@ -324,6 +359,7 @@ convert_only 或单元测试更便宜且同样有决定性。
 
 ```fortran
 C gap_<原因描述>.f — 来源: benchmarks/NASTRAN-95/source/<dir>/<stem>.f
+C <此处按需加构建参数标记，如 NEEDS_FNO_AUTOMATIC — 见步骤 4 第 0 步>
 C 生产周期: <stem>  失败: <BUILD_FAIL|DIFF>
 C Fortran:   通过 (编译并运行)
 C deepf2c:   失败 (<failure_mode>)
@@ -364,8 +400,8 @@ include(../cmake/deepf2c_test.cmake)
 # 1. Fortran 编译与执行
 gfortran tests/e2e_single/gap_<原因描述>.f -o /tmp/t && /tmp/t
 
-# 2. deepf2c 流水线——必须 FAIL
-python3 run.py --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
+# 2. deepf2c 流水线——必须 FAIL（测试套件入口，非 verify_gap.sh）
+python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
 ```
 
 如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），交由脚本验证并提交
@@ -391,7 +427,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 |---|------|---------|
 | 1 | Fortran 编译并运行 | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` 退出码为 0 |
 | 2 | 输出包含自检 | stdout 包含通过/失败指示或参考值 |
-| 3 | deepf2c 在某处失败 | `python3 run.py --filter <name>` 显示 FAIL 或 DIFF |
+| 3 | deepf2c 在某处失败 | `python3 scripts_v2/test.py run --filter <name>` 显示 FAIL 或 DIFF |
 | 4 | 独立或连贯的多文件 | 单个带 `PROGRAM` 的 `.f`，或带 CMakeLists.txt 的目录 |
 | 5 | 溯源注释 | 头部标识原始的 NASTRAN 源文件和失败模式 |
 | 6 | 已提交 | `git add ... && git commit -m "gap: ..."` |

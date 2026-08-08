@@ -32,17 +32,19 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 |------|------|
 | `--all-pass` | 把所有 stem 设为 PASS（原状态备份到 `<target>/f2c_state.sweep_backup.json`） |
 | `--build-dir DIR` | 独立构建目录（默认 `<target>/curr`）；推荐独立目录避免污染正常构建 |
+| `--benchmark` | 构建成功后也跑 benchmark；非 PASS（DIFF/TIMEOUT/CRASHED）同样进入 fix 流程（默认只修编译错误） |
 | `--max-iterations N` | 构建→修复最大轮数（默认 50） |
 | `--agent P` | agent profile（默认 config.json 第一个） |
 | `-j N` / `-m debug|release` | 并行任务数 / 构建模式 |
 
 循环语义：
 1. 全 cpp 构建（PASS+WIP → .cpp，全 PASS 即全部走 .cpp）
-2. 构建成功 → 退出 0（只要求编译通过，DIFF/TIMEOUT 不管）
-3. 构建失败 → 把构建日志交给 error-to-test baseline agent：
-   提取最小 gap 测试 → 脚本提交 → `tdd_loop.py` 全量清空 todo_v2.yml
-   → src/ 修复后自动 reconvert → 重新构建
-4. 直到构建通过或轮数耗尽（giveup/预算耗尽退出 1）
+2. 构建成功 → 无 `--benchmark` 时退出 0；有 `--benchmark` 则继续跑
+   benchmark，clean（无 DIFF/TIMEOUT/CRASHED）才退出 0
+3. 构建失败（或 benchmark 非 PASS）→ 把日志交给 error-to-test
+   baseline agent：提取最小 gap 测试 → 脚本提交 → `tdd_loop.py`
+   全量清空 todo_v2.yml → src/ 修复后自动 reconvert → 重新构建
+4. 直到通过或轮数耗尽（giveup/预算耗尽退出 1）
 
 > ⚠️ `--all-pass` 会**永久覆盖** f2c_state.json 的真实状态（改前自动
 > 备份到 `f2c_state.sweep_backup.json`）。排查完应恢复备份，或删除

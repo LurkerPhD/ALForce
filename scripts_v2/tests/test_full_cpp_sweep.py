@@ -143,7 +143,8 @@ def test_run_baseline_fix_abort_maps_to_giveup(tmp_path, monkeypatch):
         def save(self):
             pass
 
-    outcome = sweep._run_baseline_fix(Ctx(), 'error: nope\n')
+    outcome = sweep._run_baseline_fix(Ctx(), 'error: nope\n',
+                                      st.STATE_BUILD)
     assert outcome == 'giveup'
 
 
@@ -178,10 +179,13 @@ def test_main_success_first_build(tmp_path, monkeypatch):
         calls['build'] += 1
         return True, 'ok'
 
-    monkeypatch.setattr(sweep, '_build_all_cpp', fake_build)
+    monkeypatch.setattr(sweep, '_build_and_maybe_benchmark',
+                        lambda ctx, ss: (calls.__setitem__('build',
+                                                           calls['build'] + 1)
+                                         or (True, 'ok', '')))
     monkeypatch.setattr(sweep, '_run_baseline_fix',
-                        lambda ctx, out: calls.__setitem__('fix',
-                                                           calls['fix'] + 1))
+                        lambda ctx, out, fail_status: calls.__setitem__(
+                            'fix', calls['fix'] + 1))
     monkeypatch.setattr(sweep, '_load_or_init_state',
                         lambda ctx: {'a': 'PASS'})
 
@@ -204,6 +208,7 @@ def test_main_fix_loop_until_build_passes(tmp_path, monkeypatch):
         config = 'c.json'
         all_pass = False
         build_dir = None
+        benchmark = False
         max_iterations = 10
         agent = 'a'
         jobs = 2
@@ -235,19 +240,190 @@ def test_main_fix_loop_until_build_passes(tmp_path, monkeypatch):
 
     build_n = {'n': 0}
 
-    def fake_build(ctx, ss):
+    def fake_build_bench(ctx, ss):
         build_n['n'] += 1
-        return (False, 'err') if build_n['n'] < 3 else (True, 'ok')
+        if build_n['n'] < 3:
+            return False, 'err', st.STATE_BUILD
+        return True, 'ok', ''
 
-    sweep._build_all_cpp = fake_build
-    sweep._run_baseline_fix = lambda ctx, out: 'done'
-    sweep._load_or_init_state = lambda ctx: {'a': 'PASS'}
+    monkeypatch.setattr(sweep, '_build_and_maybe_benchmark', fake_build_bench)
+    monkeypatch.setattr(sweep, '_run_baseline_fix',
+                        lambda ctx, out, fail_status: 'done')
+    monkeypatch.setattr(sweep, '_load_or_init_state',
+                        lambda ctx: {'a': 'PASS'})
 
-    # patch main's ctx creation
-    orig_edd = sweep.EddContext
-    sweep.EddContext = lambda cfg, args: FakeCtx()
-    try:
-        rc = sweep.main()
-    finally:
-        sweep.EddContext = orig_edd
+    monkeypatch.setattr(sweep, 'EddContext', lambda cfg, args: FakeCtx())
+    rc = sweep.main()
     assert rc == 0
+
+
+# ── _build_and_maybe_benchmark (--benchmark option) ───────────
+def test_build_ok_without_benchmark_no_fix(tmp_path):
+    """Default: build success ends the sweep — no benchmark, ok=True."""
+    class Args:
+        benchmark = False
+        jobs = 2
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            return True, 'built'
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        args = Args()
+        cfg = {}
+        incr = True
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+    ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
+    assert ok and status == ''
+
+
+def test_benchmark_pass_is_success(tmp_path, monkeypatch):
+    """--benchmark: build ok + suite clean → ok=True."""
+    class Args:
+        benchmark = True
+        jobs = 2
+
+    class Builder:
+        BINARY_NAME = 'nastran'
+
+        def _build_mixed(self, *a, **k):
+            return True, 'built'
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        args = Args()
+        cfg = {}
+        origin_dir = tmp_path / 'origin'
+        incr = True
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+    monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
+                        lambda *a, **k: ('PASS: 129', True))
+    ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
+    assert ok and status == ''
+
+
+def test_benchmark_diff_triggers_fix(tmp_path, monkeypatch):
+    """--benchmark: suite has DIFF → ok=False, status=DIFF, fix flow."""
+    class Args:
+        benchmark = True
+        jobs = 2
+
+    class Builder:
+        BINARY_NAME = 'nastran'
+
+        def _build_mixed(self, *a, **k):
+            return True, 'built'
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        args = Args()
+        cfg = {}
+        origin_dir = tmp_path / 'origin'
+        incr = True
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+    monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
+                        lambda *a, **k: ('PASS: 120\nFAIL some_test\n', False))
+    ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
+    assert not ok
+    assert status == st.STATE_DIFF
+
+
+def test_benchmark_crash_triggers_fix(tmp_path, monkeypatch):
+    class Args:
+        benchmark = True
+        jobs = 2
+
+    class Builder:
+        BINARY_NAME = 'nastran'
+
+        def _build_mixed(self, *a, **k):
+            return True, 'built'
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        args = Args()
+        cfg = {}
+        origin_dir = tmp_path / 'origin'
+        incr = True
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+    monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
+                        lambda *a, **k: ('CRASHED(3)\n', False))
+    ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
+    assert not ok
+    assert status == st.STATE_CRASHED
+
+
+def test_build_fail_with_benchmark_is_build_fail(tmp_path, monkeypatch):
+    """Compile failure takes precedence — no benchmark run, status=BUILD."""
+    class Args:
+        benchmark = True
+        jobs = 2
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            return False, 'x.cpp:1: error: boom'
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        args = Args()
+        cfg = {}
+        incr = True
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+    ran = {'n': 0}
+    monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
+                        lambda *a, **k: ran.__setitem__('n', 1) or ('', True))
+    ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
+    assert not ok
+    assert status == st.STATE_BUILD
+    assert ran['n'] == 0  # benchmark never ran
+
+
+def test_run_baseline_fix_benchmark_fail_status_propagates(tmp_path,
+                                                          monkeypatch):
+    """--benchmark fail passes DIFF as fail_status to the fix flow."""
+    seen = {}
+
+    def fake_run_flow(ctx, flow):
+        seen['fail_status'] = ctx.fail_status
+        ctx.fix_outcome = 'done'
+        return 'next'
+
+    monkeypatch.setattr(sweep, 'run_flow', fake_run_flow)
+    monkeypatch.setattr(sweep.error_to_test_mods, 'fix_flow',
+                        lambda ctx: [])
+
+    class Ctx:
+        def __init__(self):
+            self.target_dir = tmp_path
+            self.log_dir = tmp_path / 'f2c_log'
+            self.state_path = tmp_path / 'f2c_state.json'
+            self.stem_status = {}
+            self.fix_attempts = {}
+
+        def save(self):
+            pass
+
+    outcome = sweep._run_baseline_fix(Ctx(), 'FAIL t\n', st.STATE_DIFF)
+    assert outcome == 'done'
+    assert seen['fail_status'] == st.STATE_DIFF

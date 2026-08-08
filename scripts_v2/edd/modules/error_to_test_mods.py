@@ -248,8 +248,12 @@ def et_commit(ctx) -> str:
     entry_id = first_test
     suffix = 2
     while not todo_v2.add_entry(root / 'todo_v2.yml', todo_v2.Entry(
+            # `test` is only set when the id got a suffix (id != the real
+            # test name); otherwise test == id and the field is omitted —
+            # consumers read ``test or id``.
             id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
-            test=first_test, fail_type=ctx.fail_status, configs=[],
+            test=first_test if entry_id != first_test else '',
+            fail_type=ctx.fail_status, configs=[],
             created=time.strftime('%Y-%m-%d %H:%M:%S'))):
         entry_id = f'{first_test}_{suffix}'
         suffix += 1

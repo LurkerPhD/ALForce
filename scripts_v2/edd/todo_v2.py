@@ -1,26 +1,27 @@
 """todo_v2.yml: the full test-status table, pure YAML.
 
-Every test has one entry; ``update`` only moves entries between
+Every test has one entry; ``test.py run`` only moves entries between
 open/done/skip; human-managed entries (kind=requirement, ...) are never
 touched.  The machine truth is the whole file — no prose sections.
 
-Layout::
+Layout (three editor-collapsible sections; the section is the status
+authority — no per-entry ``status`` field)::
 
-    updated: 2026-08-06 14:47:24
-    generator: scripts_v2/test.py update
-    entries:
+    - open:
       - id: gap_fndpnt
-        status: open
         kind: e2e_single
         test: gap_fndpnt
         fail_type: BUILD_FAIL
         configs: [i4_gfortran]
         created: '2026-08-06 10:57:24'
       - id: req_manual_audit      # human-managed, untouched by update
-        status: open
         kind: requirement
         body: |
           - [ ] 人工审计 COMMON 布局
+    - done:
+      - id: add_reals
+        kind: e2e_single
+        created: '2026-08-06 10:57:24'
 
 Format errors are fatal (never silently ignored), so a corrupted file
 stops the loop instead of derailing it.
@@ -28,23 +29,18 @@ stops the loop instead of derailing it.
 
 
 
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-REQUIRED_FIELDS = ('id', 'status', 'kind')
+REQUIRED_FIELDS = ('id', 'kind')
 VALID_STATUS = ('open', 'done', 'skip')
 # Four test kinds (kind-dispatched verification in tdd/verify) plus
-# human-managed requirements; legacy test_case/unit_test still parse.
+# human-managed requirements.
 VALID_KIND = ('e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit',
-              'requirement', 'test_case', 'unit_test')
-
-_HEADER_RE = re.compile(r'^###\s+(.+?)\s*$')
-_FENCE = '```yaml'
-_FENCE_CLOSE = '```'
+              'requirement')
 
 
 class TodoFormatError(Exception):
@@ -55,7 +51,7 @@ class TodoFormatError(Exception):
 class Entry:
     id: str
     status: str = 'open'
-    kind: str = 'test_case'
+    kind: str = 'e2e_single'
     stem: str = ''
     test: str = ''
     fail_type: str = 'OTHER'
@@ -67,16 +63,29 @@ class Entry:
 
 
 def _to_dict(e: Entry) -> dict:
-    """Serialize an entry, omitting default/empty fields (compact file)."""
-    d = {'id': e.id, 'status': e.status, 'kind': e.kind}
+    """Serialize an entry, omitting default/empty/redundant fields.
+
+    - ``status`` is NOT written: the file's section (``- open:`` / ``- done:``
+      / ``- skip:``) is the status authority, and parse() infers status from
+      the section.
+    - ``test`` is omitted when it equals ``id`` (the normal case; it only
+      differs for suffixed error-to-test ids like ``gap_x_2``).  Consumers
+      read ``test or id``, so a missing test falls back to the id.
+    - ``fail_type``/``configs`` are failure-state fields: they are written
+      only for open entries.  A done entry carries no failure record —
+      writing one would be stale history (see legacy done entries that
+      kept CONVERT_FAIL after moving to done).
+    """
+    d = {'id': e.id, 'kind': e.kind}
     if e.stem:
         d['stem'] = e.stem
-    if e.test:
+    if e.test and e.test != e.id:
         d['test'] = e.test
-    if e.fail_type and e.fail_type != 'OTHER':
-        d['fail_type'] = e.fail_type
-    if e.configs:
-        d['configs'] = e.configs
+    if e.status != 'done':
+        if e.fail_type and e.fail_type != 'OTHER':
+            d['fail_type'] = e.fail_type
+        if e.configs:
+            d['configs'] = e.configs
     if e.log_path:
         d['log_path'] = e.log_path
     if e.created:
@@ -88,11 +97,14 @@ def _to_dict(e: Entry) -> dict:
     return d
 
 
-def _from_dict(d: dict) -> Entry:
+def _from_dict(d: dict, section: str) -> Entry:
+    """Build an Entry from a raw YAML mapping; status comes from the
+    *section* the entry lives in (the only status authority — the file
+    never carries per-entry ``status`` fields)."""
     return Entry(
         id=d['id'],
-        status=d.get('status', 'open'),
-        kind=d.get('kind', 'test_case'),
+        status=section,
+        kind=d.get('kind', 'e2e_single'),
         stem=d.get('stem', ''),
         test=d.get('test', ''),
         fail_type=d.get('fail_type', 'OTHER'),
@@ -105,12 +117,11 @@ def _from_dict(d: dict) -> Entry:
 
 
 def parse(path: Path) -> list[Entry]:
-    """Parse the pure-YAML table.  Any structural problem is fatal.
+    """Parse the sectioned YAML table.  Any structural problem is fatal.
 
-    Accepts three layouts:
-      - sectioned list (``- open: [...]`` — editor-collapsible, current);
-      - sectioned dict (``open: [...]`` / ``done:`` / ``skip:``);
-      - legacy single ``entries:`` list.
+    Two layouts are accepted — sectioned list (``- open: [...]``, the
+    writer's output) and sectioned dict (``open: [...]``).  The section
+    name IS the status; an entry must NOT carry its own ``status`` field.
     """
     if not path.exists():
         return []
@@ -120,7 +131,7 @@ def parse(path: Path) -> list[Entry]:
         raise TodoFormatError(f"{path.name} yaml parse error: {e}")
     if isinstance(data, list):
         # - open: [...]  - done: [...]  - skip: [...]
-        raw_all: list = []
+        raw_all: list[tuple] = []
         for i, item in enumerate(data):
             if not isinstance(item, dict) or len(item) != 1:
                 raise TodoFormatError(
@@ -129,30 +140,27 @@ def parse(path: Path) -> list[Entry]:
             if not isinstance(section_raw, list):
                 raise TodoFormatError(
                     f"{path.name}: '{section}' must be a list")
-            raw_all += section_raw
-        entries_raw: list = raw_all
+            raw_all += [(section, raw) for raw in section_raw]
+        entries_raw: list[tuple] = raw_all
     elif isinstance(data, dict):
-        if 'entries' in data:
-            entries_raw = data['entries']
-        else:
-            sections = [(k, data.get(k)) for k in ('open', 'done', 'skip')]
-            if not any(v for _, v in sections):
-                raise TodoFormatError(f"{path.name}: missing 'entries' or "
-                                      f"'open'/'done'/'skip' lists")
-            entries_raw = []
-            for section, section_raw in sections:
-                if section_raw is None:
-                    continue
-                if not isinstance(section_raw, list):
-                    raise TodoFormatError(
-                        f"{path.name}: '{section}' must be a list")
-                entries_raw += section_raw
+        sections = [(k, data.get(k)) for k in ('open', 'done', 'skip')]
+        if not any(v for _, v in sections):
+            raise TodoFormatError(f"{path.name}: missing "
+                                  f"'open'/'done'/'skip' lists")
+        entries_raw = []
+        for section, section_raw in sections:
+            if section_raw is None:
+                continue
+            if not isinstance(section_raw, list):
+                raise TodoFormatError(
+                    f"{path.name}: '{section}' must be a list")
+            entries_raw += [(section, raw) for raw in section_raw]
     else:
         raise TodoFormatError(f"{path.name}: top level must be a list "
                               f"or a mapping")
     seen: set[str] = set()
     entries: list[Entry] = []
-    for i, raw in enumerate(entries_raw):
+    for i, (section, raw) in enumerate(entries_raw):
         if not isinstance(raw, dict):
             raise TodoFormatError(
                 f"{path.name}: entry #{i} must be a mapping")
@@ -160,10 +168,14 @@ def parse(path: Path) -> list[Entry]:
             if f not in raw:
                 raise TodoFormatError(
                     f"{path.name}: entry #{i} missing required field '{f}'")
-        if raw['status'] not in VALID_STATUS:
+        if section not in VALID_STATUS:
             raise TodoFormatError(
-                f"{path.name}: entry '{raw['id']}' bad status: "
-                f"{raw['status']}")
+                f"{path.name}: entry '{raw['id']}' bad section: "
+                f"{section}")
+        if 'status' in raw:
+            raise TodoFormatError(
+                f"{path.name}: entry '{raw['id']}' carries a redundant "
+                f"'status' field — the section is the status")
         if raw['kind'] not in VALID_KIND:
             raise TodoFormatError(
                 f"{path.name}: entry '{raw['id']}' bad kind: "
@@ -172,7 +184,7 @@ def parse(path: Path) -> list[Entry]:
             raise TodoFormatError(
                 f"{path.name}: duplicate entry id: {raw['id']}")
         seen.add(raw['id'])
-        entries.append(_from_dict(raw))
+        entries.append(_from_dict(raw, section))
     return entries
 
 
@@ -197,92 +209,11 @@ def write(path: Path, entries: list[Entry]) -> None:
     header = (f"# DeepF2C 待办列表 (v2) — open: {n_open}  "
               f"done: {n_done}  skip: {n_skip}\n"
               f"# updated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-              f"# generator: scripts_v2/test.py update\n")
+              f"# generator: scripts_v2/test.py run\n")
     path.write_text(header + yaml.safe_dump(sections, allow_unicode=True,
                                             sort_keys=False,
                                             default_flow_style=False),
                     encoding='utf-8')
-
-
-def _parse_markdown(path: Path) -> list[Entry]:
-    """Legacy parser for the old todo_v2.md layout — used only by
-    :func:`migrate_legacy`."""
-    if not path.exists():
-        return []
-    lines = path.read_text(encoding='utf-8').splitlines()
-    n = len(lines)
-    entries: list[Entry] = []
-    entry_id = None
-    yaml_lines: list[str] = []
-    body_lines: list[str] = []
-    k = 0
-    while k < n:
-        line = lines[k]
-        m = _HEADER_RE.match(line.rstrip())
-        if m:
-            if entry_id is not None:
-                entries.append(_finish_legacy_entry(
-                    entry_id, yaml_lines, body_lines))
-            entry_id = m.group(1)
-            yaml_lines, body_lines = [], []
-        elif entry_id is not None and line.strip() == _FENCE:
-            k += 1
-            while k < n and lines[k].strip() != _FENCE_CLOSE:
-                yaml_lines.append(lines[k])
-                k += 1
-            if k >= n:
-                raise TodoFormatError(
-                    f"entry '{entry_id}' yaml block is not closed")
-        elif entry_id is not None and not line.strip().startswith(('###', '##')):
-            body_lines.append(line)
-        k += 1
-    if entry_id is not None:
-        entries.append(_finish_legacy_entry(entry_id, yaml_lines, body_lines))
-    return entries
-
-
-def _finish_legacy_entry(entry_id: str, yaml_lines: list[str],
-                         body_lines: list[str]) -> Entry:
-    try:
-        meta = yaml.safe_load('\n'.join(yaml_lines)) or {}
-    except yaml.YAMLError as e:
-        raise TodoFormatError(f"entry '{entry_id}' yaml parse error: {e}")
-    if not isinstance(meta, dict):
-        raise TodoFormatError(f"entry '{entry_id}' yaml block must be a mapping")
-    for f in REQUIRED_FIELDS:
-        if f not in meta:
-            raise TodoFormatError(
-                f"entry '{entry_id}' missing required field '{f}'")
-    if meta['status'] not in VALID_STATUS:
-        raise TodoFormatError(f"entry '{entry_id}' bad status: {meta['status']}")
-    if meta['kind'] not in VALID_KIND:
-        raise TodoFormatError(f"entry '{entry_id}' bad kind: {meta['kind']}")
-    e = Entry(
-        id=meta['id'],
-        status=meta['status'],
-        kind=meta['kind'],
-        stem=meta.get('stem', ''),
-        test=meta.get('test', ''),
-        fail_type=meta.get('fail_type', 'OTHER'),
-        configs=list(meta.get('configs', [])),
-        log_path=meta.get('log_path', ''),
-        created=meta.get('created', ''),
-        retries=meta.get('retries', 0),
-        body=meta.get('body', ''),
-    )
-    if body_lines and not e.body:
-        e.body = '\n'.join(body_lines).strip('\n')
-    return e
-
-
-def migrate_legacy(md_path: Path, yml_path: Path) -> bool:
-    """One-time migration of the old todo_v2.md layout to pure YAML."""
-    if yml_path.exists() or not md_path.exists():
-        return False
-    entries = _parse_markdown(md_path)
-    write(yml_path, entries)
-    md_path.unlink()
-    return True
 
 
 def next_open(entries: list[Entry]) -> Entry | None:
@@ -347,14 +278,17 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
     result: list[Entry] = []
     for test, info in sorted(failures.items()):
         old = by_id.get(test)
+        is_done = bool(old and old.status == 'done')
         result.append(Entry(
             id=test,
-            status=old.status if old and old.status == 'done' else 'open',
-            kind=info.get('kind', 'test_case'),
+            status='done' if is_done else 'open',
+            kind=info.get('kind', 'e2e_single'),
             stem=old.stem if old else '',
-            test=test,
-            fail_type=info.get('fail_type', 'OTHER'),
-            configs=sorted(info.get('configs', [])),
+            # test == id here; a separate test field would be redundant
+            test='',
+            # failure state belongs to open entries only
+            fail_type='OTHER' if is_done else info.get('fail_type', 'OTHER'),
+            configs=[] if is_done else sorted(info.get('configs', [])),
             log_path=old.log_path if old else '',
             created=old.created if old else now,
             retries=old.retries if old else 0,
@@ -362,13 +296,15 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
         ))
     for uid in sorted(unit_failures):
         old = by_id.get(uid)
+        is_done = bool(old and old.status == 'done')
         result.append(Entry(
             id=uid,
-            status=old.status if old and old.status == 'done' else 'open',
+            status='done' if is_done else 'open',
             kind='unit',
             stem=old.stem if old else '',
-            test=old.test if old else '',
-            fail_type='UNIT',
+            # id == test name here too; keep test only when it differs
+            test=old.test if old and old.test and old.test != uid else '',
+            fail_type='OTHER' if is_done else 'UNIT',
             configs=[],
             log_path=old.log_path if old else '',
             created=old.created if old else now,
@@ -393,7 +329,7 @@ def sync_with_results(entries: list[Entry], results: list,
     """Reconcile the full test-status table with the latest run results.
 
     todo_v2.md is the status table of ALL tests: every known test has an
-    entry and ``update`` only moves entries between open/done/skip.
+    entry and ``run`` only moves entries between open/done/skip.
 
       - real failure in any config → open; all configs pass → done;
       - blacklisted tests (no real result) → skip;
@@ -429,7 +365,11 @@ def sync_with_results(entries: list[Entry], results: list,
         t = e.test or e.id
         if t in outcome:
             e.status = outcome[t]
-            if outcome[t] == 'open':
+            if outcome[t] == 'done':
+                # done entries carry no failure state
+                e.fail_type = 'OTHER'
+                e.configs = []
+            else:
                 fails = [r for r in by_test[t] if r.status != 'PASS']
                 if fails:
                     e.fail_type = fails[0].status
@@ -447,7 +387,7 @@ def sync_with_results(entries: list[Entry], results: list,
         new_list.append(Entry(
             id=t,
             status='skip' if t in blacklist_tests else outcome.get(t, 'open'),
-            kind=kind, stem='', test=t, fail_type='OTHER', configs=[],
+            kind=kind, stem='', test='', fail_type='OTHER', configs=[],
             log_path='', created=now, retries=0, body=''))
 
     return new_list + others
@@ -459,7 +399,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
     """Merge a partial run's results into the table (per-config progress).
 
     Unlike :func:`sync_with_results` (full-table rebuild used by
-    ``update``), this is called after every single-config / partial
+    ``run``), this is called after every single-config / partial
     ``run`` so a pass on one config advances the entry without waiting
     for the full matrix:
 
@@ -487,8 +427,8 @@ def apply_incremental_results(entries: list[Entry], results: list,
         if e is None:
             e = Entry(
                 id=t, status='open',
-                kind=known_tests.get(t, 'test_case'),
-                stem='', test=t, fail_type='OTHER', configs=[],
+                kind=known_tests.get(t, 'e2e_single'),
+                stem='', test='', fail_type='OTHER', configs=[],
                 log_path='', created=now, retries=0, body='')
             by_id[t] = e
         touched.add(t)
@@ -518,7 +458,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
         by_id[t] = Entry(
             id=t,
             status='skip' if t in blacklist_tests else 'open',
-            kind=kind, stem='', test=t, fail_type='OTHER', configs=[],
+            kind=kind, stem='', test='', fail_type='OTHER', configs=[],
             log_path='', created=now, retries=0, body='')
 
     return list(by_id.values()) + others

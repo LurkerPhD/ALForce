@@ -52,8 +52,6 @@ def main() -> int:
         return commit_entry(args)
     if args.reopen:
         try:
-            todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md',
-                                    PROJECT_ROOT / 'todo_v2.yml')
             todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.yml', args.reopen)
             log.ok(f"条目 {args.reopen} 已重新打开为 open", indent=0)
             return 0

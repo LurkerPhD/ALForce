@@ -54,7 +54,7 @@ def test_bump_retries_and_skip(todo_path):
 
 
 def test_prose_body_roundtrip(todo_path):
-    entries = [todo_v2.Entry(id='gap_x', status='open', kind='test_case',
+    entries = [todo_v2.Entry(id='gap_x', status='open', kind='e2e_single',
                              test='gap_x',
                              body='- [ ] 这是人工写的描述\n- 多行正文')]
     todo_v2.write(todo_path, entries)
@@ -104,11 +104,14 @@ def test_requirement_entries_preserved():
 
 
 def test_done_entries_stay_done():
-    existing = [todo_v2.Entry(id='gap_aaa', status='done', kind='test_case')]
+    existing = [todo_v2.Entry(id='gap_aaa', status='done', kind='e2e_single')]
     entries = todo_v2.generate({'gap_aaa': {'configs': ['i8_gfortran'],
                                             'fail_type': 'DIFF'}}, [], existing)
     assert entries[0].status == 'done'
-    assert entries[0].fail_type == 'DIFF'
+    # done entries carry no failure state — fail_type/configs are not
+    # generated for them (a done entry keeps no stale DIFF history).
+    assert entries[0].fail_type == 'OTHER'
+    assert entries[0].configs == []
 
 
 # ── sync_with_results (full status table) ─────────────────────
@@ -185,24 +188,45 @@ def test_write_sections_collapsible_and_stats_header(tmp_path):
     assert [e.id for e in todo_v2.parse(p)] == ['a', 'b', 'c']
 
 
-def test_parse_legacy_entries_layout(tmp_path):
-    """The old single-entries layout still parses (migrated on write)."""
-    p = tmp_path / 't.yml'
-    p.write_text("entries:\n"
-                 "  - id: a\n"
-                 "    status: open\n"
-                 "    kind: e2e_single\n")
-    assert [e.id for e in todo_v2.parse(p)] == ['a']
-    # next write converts it to the sectioned list layout
-    todo_v2.write(p, todo_v2.parse(p))
-    data = __import__('yaml').safe_load(p.read_text())
-    assert isinstance(data, list) and data[0]['open'][0]['id'] == 'a'
-
-
 def test_parse_sections_with_missing_section(tmp_path):
+    # dict layout, no per-entry status — the section is the status
+    p = tmp_path / 't.yml'
+    p.write_text("open:\n  - id: a\n    kind: e2e_single\n")
+    assert [e.id for e in todo_v2.parse(p)] == ['a']
+
+
+def test_parse_rejects_redundant_status_field(tmp_path):
+    """The section is the status; a per-entry ``status`` field is a
+    format error (old files must be regenerated, not migrated)."""
     p = tmp_path / 't.yml'
     p.write_text("open:\n  - id: a\n    status: open\n    kind: e2e_single\n")
-    assert [e.id for e in todo_v2.parse(p)] == ['a']
+    with pytest.raises(todo_v2.TodoFormatError):
+        todo_v2.parse(p)
+
+
+def test_parse_rejects_legacy_entries_layout(tmp_path):
+    """The old single ``entries:`` list is no longer accepted — the file
+    is always written in sectioned form, so no migration is needed."""
+    p = tmp_path / 't.yml'
+    p.write_text("entries:\n  - id: a\n    status: open\n    kind: e2e_single\n")
+    with pytest.raises(todo_v2.TodoFormatError):
+        todo_v2.parse(p)
+
+
+def test_status_from_section_authority(tmp_path):
+    """The section is the status authority: entries carry no per-entry
+    ``status`` field, and parse infers it from the section (open/done/skip)."""
+    p = tmp_path / 't.yml'
+    todo_v2.write(p, [
+        todo_v2.Entry(id='a', kind='e2e_single', status='open'),
+        todo_v2.Entry(id='b', kind='e2e_single', status='done'),
+        todo_v2.Entry(id='c', kind='e2e_single', status='skip'),
+    ])
+    # serialized file has no per-entry status lines
+    assert 'status:' not in p.read_text()
+    parsed = {e.id: e for e in todo_v2.parse(p)}
+    assert (parsed['a'].status, parsed['b'].status, parsed['c'].status) \
+        == ('open', 'done', 'skip')
 
 
 # ── apply_incremental_results (per-config progress) ───────────
@@ -266,3 +290,5 @@ def test_incremental_blacklist_real_result_wins():
         [_mk('m', 'PASS', 'i4_ifort')],
         {'m': 'custom'}, {'m'})
     assert out[0].status == 'done'
+
+

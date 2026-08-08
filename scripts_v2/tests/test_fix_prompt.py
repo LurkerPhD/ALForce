@@ -24,12 +24,13 @@ def test_stem_prompt_has_stem_attribution():
 def test_baseline_prompt_is_a_distinct_template():
     bl = et_task_prompt('baseline', '', 'FAIL: 3 diffs', '',
                         '/l/baseline.log', baseline=True)
-    # baseline 模板是独立模板：无 stem 归因、无 stem 占位
-    assert '无预设归因 stem' in bl
+    # baseline 模板是独立模板：无 stem 归因、无 stem 占位，
+    # 定位职责基于 build_log 调查而非预设归因某个 stem
+    assert '调查 /l/baseline.log' in bl
     assert 'stem: baseline' not in bl
     assert '仅从当前失败的循环 stem' not in bl
     # 核心定位职责明确
-    assert '快速定位' in bl
+    assert '定位到根因 stem' in bl
     # 报告契约等公共部分仍在
     assert 'edd_log/<测试名>_report.json' in bl
 

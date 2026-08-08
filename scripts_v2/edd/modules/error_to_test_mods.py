@@ -79,7 +79,13 @@ def et_agent(ctx) -> str:
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],
         fail_summary=ctx.fail_summary[:200], src_file=ctx.src_file,
         build_log=ctx.log_path, baseline=bool(ctx.baseline))
-    if ctx.verify_attempt > 1:
+    # The "previous cases deprecated, regenerate" note is meaningful only in
+    # the per-stem flow, where a failed tdd phase discards the agent's test
+    # and the next attempt must retry with a fresh approach.  In the baseline
+    # flow each attempt may be a *different* root cause (the loop fixes one
+    # bug, the next baseline build fails on another), so the note would
+    # wrongly discredit valid prior cases — skip it there.
+    if ctx.verify_attempt > 1 and not ctx.baseline:
         prompt = (f"**注意:这是你第{ctx.verify_attempt}次尝试,前面的案例已被弃用,"
                   f"请换一种思路重新生成。**\n\n" + prompt)
     from .. import agent as agent_mod
@@ -224,7 +230,14 @@ def et_commit(ctx) -> str:
     # descriptive test name (gap_<cause>); a previous fix cycle may have
     # left a stale entry with the same id (done or open) — add_entry()
     # only appends when the id is absent, so retry with an increasing
-    # numeric suffix (<name>_2, _3, ...) until registration succeeds.
+    # numeric suffix (<name>_2, _3, ...) on the id until registration
+    # succeeds.  The `test` field, however, is the REAL suite-discovered
+    # test name and must stay `first_test` regardless of the id suffix:
+    # tdd dispatches by `test` (verify_regression / run_all), so a
+    # suffixed `test` runs a nonexistent test → NOT_FOUND → the entry
+    # never turns done → the tdd fix is never committed (observed
+    # 2026-08-08: gap_proc_name_if_only_2_2 / gap_read_int_array_format_2
+    # both committed tests but produced no fix).
     # A fixed base id silently fails registration, then
     # tdd_loop --entry short-circuits on the stale non-open entry
     # (todo_focus_entry EXITs) while et_verify_tdd misreads the old
@@ -236,7 +249,7 @@ def et_commit(ctx) -> str:
     suffix = 2
     while not todo_v2.add_entry(root / 'todo_v2.yml', todo_v2.Entry(
             id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
-            test=entry_id, fail_type=ctx.fail_status, configs=[],
+            test=first_test, fail_type=ctx.fail_status, configs=[],
             created=time.strftime('%Y-%m-%d %H:%M:%S'))):
         entry_id = f'{first_test}_{suffix}'
         suffix += 1

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
+#include <cstddef>
 #include <unordered_map>
 #include <string>
 #ifdef _WIN32
@@ -20,6 +22,79 @@
 #endif
 
 namespace f2c {
+
+// ── libgfortran INQUIRE bridge (weak symbol, gfortran-only) ──
+// In mixed Fortran/C++ builds the Fortran main program may open units
+// through the gfortran runtime (NASTRAN: main opens unit 5 on the .inp
+// file); the C++ UnitManager does not know about those connections.
+// libgfortran exports _gfortran_st_inquire, which answers the real
+// connection state — the same weak-symbol pattern write.h uses for
+// _gfortran_flush_i4.  When linked with ifort the symbol resolves to
+// NULL and the sync is skipped.  The struct layout follows the
+// gfortran runtime ABI (GFORTRAN_8); key offsets are static_asserted.
+struct F2cGfcStParameterCommon {
+    int32_t flags;
+    int32_t unit;
+    const char* filename;
+    int32_t line;
+    size_t iomsg_len;
+    char* iomsg;
+    int32_t* iostat;
+};
+
+#define F2C_GFC_CHARACTER1(name) char* name; size_t name##_len
+#define F2C_GFC_CHARACTER2(name) size_t name##_len; char* name
+
+struct F2cGfcStParameterInquire {
+    F2cGfcStParameterCommon common;
+    int32_t *exist, *opened, *number, *named;
+    int64_t *nextrec, *recl_out, *strm_pos_out;
+    F2C_GFC_CHARACTER1(file);
+    F2C_GFC_CHARACTER2(access);
+    F2C_GFC_CHARACTER1(form);
+    F2C_GFC_CHARACTER2(blank);
+    F2C_GFC_CHARACTER1(position);
+    F2C_GFC_CHARACTER2(action);
+    F2C_GFC_CHARACTER1(delim);
+    F2C_GFC_CHARACTER2(pad);
+    F2C_GFC_CHARACTER1(name);
+    F2C_GFC_CHARACTER2(sequential);
+    F2C_GFC_CHARACTER1(direct);
+    F2C_GFC_CHARACTER2(formatted);
+    F2C_GFC_CHARACTER1(unformatted);
+    F2C_GFC_CHARACTER2(read);
+    F2C_GFC_CHARACTER1(write);
+    F2C_GFC_CHARACTER2(readwrite);
+    F2C_GFC_CHARACTER1(convert);
+    int32_t flags2;
+    F2C_GFC_CHARACTER1(asynchronous);
+    F2C_GFC_CHARACTER2(decimal);
+    F2C_GFC_CHARACTER1(encoding);
+    F2C_GFC_CHARACTER2(round);
+    F2C_GFC_CHARACTER1(sign);
+    int32_t* pending;
+    int64_t* size;
+    int32_t* id;
+    F2C_GFC_CHARACTER1(iqstream);
+    F2C_GFC_CHARACTER2(share);
+    F2C_GFC_CHARACTER1(cc);
+};
+
+#undef F2C_GFC_CHARACTER1
+#undef F2C_GFC_CHARACTER2
+
+// IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
+#define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
+#define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
+
+extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
+
+static_assert(sizeof(F2cGfcStParameterCommon) == 48,
+              "gfortran st_parameter_common layout mismatch");
+static_assert(offsetof(F2cGfcStParameterInquire, opened) == 56,
+              "gfortran inquire.opened offset mismatch");
+static_assert(offsetof(F2cGfcStParameterInquire, name) == 232,
+              "gfortran inquire.name offset mismatch");
 
 struct UnitInfo {
     FILE* fp = nullptr;
@@ -222,6 +297,13 @@ public:
         if (it != units_.end() && it->second.is_open) {
             // Special handling: Fortran may have redirected standard units
             // via OPEN(UNIT=N, FILE=...). Check periodically.
+            if (unit == 5 && it->second.fp == stdin) {
+                _sync_fortran_stdin();
+                // Re-check after sync
+                it = units_.find(unit);
+                if (it != units_.end() && it->second.is_open)
+                    return it->second.fp;
+            }
             if (unit == 6 && it->second.fp == stdout) {
                 _sync_fortran_stdout();
                 // Re-check after sync
@@ -232,6 +314,42 @@ public:
             return it->second.fp;
         }
         return nullptr;
+    }
+
+    // ── Sync unit 5 with the Fortran runtime ──
+    // NASTRAN mixed build: the Fortran main opens unit 5 on the .inp
+    // file, converted subroutines execute READ(5,...).  The C++ side
+    // pre-wires unit 5 to stdin; when the gfortran runtime has
+    // redirected it to a real file, adopt that file so C++ READ(5)
+    // reads the same data the Fortran main opened.
+    void _sync_fortran_stdin() {
+        if (!_gfortran_st_inquire) return;  // not linked with gfortran
+        char name_buf[512];
+        memset(name_buf, ' ', sizeof(name_buf));
+        int32_t opened = 0;
+        F2cGfcStParameterInquire iq;
+        memset(&iq, 0, sizeof(iq));
+        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED | F2C_IOPARM_INQUIRE_HAS_NAME;
+        iq.common.unit = 5;
+        iq.opened = &opened;
+        iq.name = name_buf;
+        iq.name_len = sizeof(name_buf);
+        _gfortran_st_inquire(&iq);
+        if (!opened) return;
+        // Trim Fortran blank padding.
+        size_t len = iq.name_len;
+        while (len > 0 && name_buf[len - 1] == ' ') --len;
+        std::string nm(name_buf, len);
+        // Preconnected unit 5 still points at stdin → nothing to adopt.
+        if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+        // Verify the file is openable before adopting it — open_unit()
+        // closes the current connection first, so a failed fopen would
+        // leave unit 5 disconnected.  Keep stdin as the fallback.
+        FILE* test_fp = fopen(nm.c_str(), "r");
+        if (!test_fp) return;
+        fclose(test_fp);
+        // Fortran redirected unit 5 to a real file → adopt it.
+        open_unit(5, nm.c_str(), "SEQUENTIAL", "FORMATTED", "UNKNOWN");
     }
 
     // ── Sync C stdout with Fortran's unit 6 ──

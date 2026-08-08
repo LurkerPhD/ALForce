@@ -67,7 +67,8 @@
         "sbut11",
         "pause",
         "pause_demo",
-        "wall_time"
+        "wall_time",
+        "gap_unit5_cpp_stdin"
     ],
     "convert": [],
     "build": [],

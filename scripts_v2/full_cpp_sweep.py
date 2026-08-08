@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import bench, config, count, log, state as st  # noqa: E402
+from edd import bench, config, count, log, reconcile, state as st  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow modules)
@@ -69,6 +69,10 @@ def _set_all_pass(ctx) -> dict[str, str]:
 
 def _build_all_cpp(ctx, stem_status: dict[str, str]) -> tuple[bool, str]:
     """Build every stem from its .cpp (PASS+WIP == the whole tree)."""
+    # Same staleness guard as edd_loop's bl_setup / stem_reconcile_setup:
+    # if src/ .py or runtime .h is newer than cpp_candidates, purge and
+    # reconvert before building, so the build never consumes stale output.
+    reconcile.check_and_reconcile(ctx)
     state = {'stem_status': stem_status}
     ok, output = ctx.builder._build_mixed(
         ctx.build_curr, state, ctx.args.jobs, ctx.fflags, ctx.cxxflags,

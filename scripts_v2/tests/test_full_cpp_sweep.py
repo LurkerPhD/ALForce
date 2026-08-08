@@ -80,6 +80,39 @@ def test_build_all_cpp_delegates_mixed_build(tmp_path):
     assert calls['state'] == {'stem_status': {'a': 'PASS'}}
 
 
+def test_build_all_cpp_reconciles_before_build(tmp_path, monkeypatch):
+    """Every build attempt reconciles cpp_candidates staleness first,
+    so a stale .cpp (src/ newer than cpp_candidates) is purged and
+    reconverted before the build consumes it."""
+    calls = []
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return True, 'ok'
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        incr = True
+        args = Args()
+        fflags = ['-O0']
+        cxxflags = ['-std=c++17']
+
+    def fake_reconcile(ctx):
+        calls.append('reconcile')
+        return False
+
+    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile', fake_reconcile)
+    ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
+    assert ok and out == 'ok'
+    assert calls == ['reconcile', 'build']
+
+
 # ── _run_baseline_fix ─────────────────────────────────────────
 def test_run_baseline_fix_sets_baseline_ctx_and_runs_flow(
         tmp_path, monkeypatch):

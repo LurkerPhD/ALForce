@@ -1,4 +1,5 @@
-"""CLI dispatch tests: bare ``test.py`` defaults to ``update``."""
+"""CLI dispatch tests: bare ``test.py`` defaults to ``run`` (the former
+``update`` behavior — every run syncs todo_v2.yml)."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -12,15 +13,15 @@ spec = importlib.util.spec_from_file_location('v2test_cli_dispatch', V2_TEST)
 v2test = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v2test)
 
-_UPDATE_DEFAULTS = dict(fc=None, i=None, jobs=16, mode='release',
-                        verbose=False)
+_RUN_DEFAULTS = dict(names=[], filter='', kind=None, fc=None, i=None,
+                     jobs=16, mode='release', cc='g++', verbose=False)
 
 
 def _install_fakes(monkeypatch):
-    """Replace the four cmd_* entry points with recorders."""
+    """Replace the three cmd_* entry points with recorders."""
     called = {}
-    for name in ('cmd_update', 'cmd_run', 'cmd_list', 'cmd_report'):
-        cmd = name[4:]  # update / run / list / report
+    for name in ('cmd_run', 'cmd_list', 'cmd_report'):
+        cmd = name[4:]  # run / list / report
 
         def make(cmd=cmd):
             def fake(args):
@@ -33,8 +34,7 @@ def _install_fakes(monkeypatch):
 
 
 @pytest.mark.parametrize('argv,expected', [
-    (['test.py'], 'update'),
-    (['test.py', 'update'], 'update'),
+    (['test.py'], 'run'),
     (['test.py', 'run'], 'run'),
     (['test.py', 'list'], 'list'),
     (['test.py', 'report'], 'report'),
@@ -46,20 +46,20 @@ def test_dispatch(monkeypatch, argv, expected):
     assert set(called) == {expected}
 
 
-def test_bare_defaults_to_update_with_update_defaults(monkeypatch):
+def test_bare_defaults_to_run_with_run_defaults(monkeypatch):
     called = _install_fakes(monkeypatch)
     monkeypatch.setattr(sys, 'argv', ['test.py'])
     assert v2test.main() == 0
-    args = called['update']
-    assert {k: getattr(args, k) for k in _UPDATE_DEFAULTS} == _UPDATE_DEFAULTS
+    args = called['run']
+    assert {k: getattr(args, k) for k in _RUN_DEFAULTS} == _RUN_DEFAULTS
 
 
-def test_update_flags_reach_cmd_update(monkeypatch):
+def test_run_flags_reach_cmd_run(monkeypatch):
     called = _install_fakes(monkeypatch)
     monkeypatch.setattr(sys, 'argv',
-                        ['test.py', 'update', '--fc', 'gfortran', '-i', '8',
+                        ['test.py', 'run', '--fc', 'gfortran', '-i', '8',
                          '-j', '4', '--mode', 'debug', '-v'])
     assert v2test.main() == 0
-    args = called['update']
+    args = called['run']
     assert (args.fc, args.i, args.jobs, args.mode, args.verbose) == \
         ('gfortran', 8, 4, 'debug', True)

@@ -5,11 +5,11 @@ Subcommands:
   list                      list discovered tests
   run [tests...]            run tests (default: all) and save fingerprints
       --filter STR  --fc FC  -i 4|8  -j N  --mode debug|release  --cc CC
-  update                    run all configs + pytest unit tests, write
-                            todo_v2.yml from the failures
   report                    summarize saved fingerprints
 
-With no subcommand, `update` is the default (full run + todo_v2.yml sync).
+Every run syncs todo_v2.yml (the old `update` subcommand is gone — its
+full-suite reconcile is now the default behavior).  With no subcommand,
+`run` is the default (full suite, all configs).
 
 Exit code: any FAIL/DIFF/TIMEOUT/BUILD_FAIL/NOT_FOUND → 1 (never 0 on
 failure — this is the v2 contract that replaces v1's ambiguous behavior).
@@ -94,6 +94,16 @@ def _report(results: list, prog=None) -> list:
 
 
 def cmd_run(args) -> int:
+    # todo_v2.yml is synced after EVERY run (full or partial) — the old
+    # `update` subcommand is gone, its behavior is unconditional now.
+    # The table is the pure sectioned YAML (no legacy .md migration); a
+    # corrupted file must stop the run before it gets overwritten (never
+    # rebuilt from an empty table, which would lose human-managed entries).
+    try:
+        todo_v2.parse(TODO_PATH)
+    except todo_v2.TodoFormatError as e:
+        log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
+        return 1
     tests = args.names or None
     if args.filter:
         all_t = runner.discover_tests()
@@ -112,40 +122,15 @@ def cmd_run(args) -> int:
                              jobs=args.jobs, mode=args.mode, cc=args.cc,
                              on_result=prog.update)
     runner.save_results(results)
-    # Per-config progress: merge this run's results into todo_v2.yml so a
-    # PASS on one config advances the entry (configs shrink; empty → done)
-    # without waiting for the full matrix (which `update` does).
+    # Every run updates todo_v2.yml, unconditionally (full or partial):
+    # incremental status sync for the tests THIS run touched — a PASS
+    # removes that config from the entry (empty configs → done), a failure
+    # records the config; tests new to the suite are appended.  No
+    # post-run cleanup exists: entries are only ever created for tests
+    # that actually exist (the sync appends from discover_tests()), so
+    # stale open entries cannot be generated in the first place.
     verify.sync_todo_v2_incremental(results)
     return 1 if _report(results, prog) else 0
-
-
-def cmd_update(args) -> int:
-    from edd import verify
-    todo_v2.migrate_legacy(PROJECT_ROOT / 'todo_v2.md', TODO_PATH)
-    # Validate the existing table FIRST — a corrupted file must stop the
-    # update before the full run (and never be rebuilt from an empty
-    # table, which would lose human-managed entries).
-    try:
-        todo_v2.parse(TODO_PATH)
-    except todo_v2.TodoFormatError as e:
-        log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
-        return 1
-    purge_build_dirs()
-    prog = _make_progress(None, args)
-    results = runner.run_all(None, fc=args.fc, int8=args.i,
-                             jobs=args.jobs, mode=args.mode,
-                             on_result=prog.update)
-    runner.save_results(results)
-    _report(results, prog)
-
-    # Reconcile the full status table: move every test entry between
-    # open/done/skip per the latest results; append newly discovered
-    # tests; drop entries for removed tests; keep human-managed entries
-    # (requirement, ...) untouched.  Same helper the TDD full-regression
-    # gate uses — one source of truth for result→todo sync.
-    verify.sync_todo_v2_from_results(results)
-    return 1 if sum(1 for e in todo_v2.parse(TODO_PATH)
-                    if e.status == 'open') else 0
 
 
 def cmd_report(args) -> int:
@@ -180,27 +165,23 @@ def main() -> int:
                        help='one progress line per test, config-tagged')
     p_run.set_defaults(func=cmd_run)
 
-    p_upd = sub.add_parser('update', help='run all + write todo_v2.yml')
-    p_upd.add_argument('--fc', default=None)
-    p_upd.add_argument('-i', type=int, choices=[4, 8], default=None)
-    p_upd.add_argument('-j', '--jobs', type=int, default=16)
-    p_upd.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
-                       default='release')
-    p_upd.add_argument('-v', '--verbose', action='store_true',
-                       help='one progress line per test, config-tagged')
-    p_upd.set_defaults(func=cmd_update)
-
     p_rep = sub.add_parser('report', help='summarize saved fingerprints')
     p_rep.set_defaults(func=cmd_report)
 
     args = ap.parse_args()
     if args.cmd is None:
-        # Bare `test.py` defaults to `update`: full run + todo_v2.yml sync.
-        args.func = cmd_update
+        # Bare `test.py` defaults to `run` (full suite, all configs) —
+        # the old `update` behavior (full run + todo_v2.yml sync) is now
+        # the default, so there is no separate subcommand.
+        args.func = cmd_run
+        args.names = []
+        args.filter = ''
+        args.kind = None
         args.fc = None
         args.i = None
         args.jobs = 16
         args.mode = 'release'
+        args.cc = 'g++'
         args.verbose = False
     return args.func(args)
 

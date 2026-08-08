@@ -124,8 +124,9 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     failing config stay open; blacklisted tests are marked skip.  Called
     after every full regression so an entry that just turned green is
     reflected in todo_v2 immediately — the next loop never re-dispatches
-    a fixed stem.  Shared by ``scripts_v2/test.py update`` and the TDD
-    full-regression gate (single source of truth for result→todo sync).
+    a fixed stem.  Used by the TDD full-regression gate
+    (:func:`run_full_regression`) — a full-suite rebuild of the table;
+    ``test.py run`` uses the incremental sync instead.
     """
     from . import todo_v2
     todo_path = todo_path or (PROJECT_ROOT / 'todo_v2.yml')

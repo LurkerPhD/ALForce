@@ -16,7 +16,7 @@
 # DeepF2C 待办列表 (v2)
 
 > 更新: 2026-08-06 12:00:00
-> 生成: scripts_v2/test.py update
+> 生成: scripts_v2/test.py run
 > 来源配置: i4_gfortran, i4_ifort, i8_gfortran, i8_ifort
 
 ## open
@@ -129,9 +129,8 @@ for attempt in 1..max_iterations:          # 默认 100,CLI 可配
 
 ```
 scripts_v2/test.py list                     # 列出测试
-scripts_v2/test.py run [tests...]           # 跑测试(默认全部)
+scripts_v2/test.py run [tests...]           # 跑测试(默认全部);每次跑完都同步 todo_v2.yml
     --filter STR  --fc gfortran|ifort  -i 4|8  -j N  --timeout S
-scripts_v2/test.py update                   # 全量跑 + 生成 todo_v2.yml
 scripts_v2/test.py report                   # 汇总 tests/cache/results/
 ```
 

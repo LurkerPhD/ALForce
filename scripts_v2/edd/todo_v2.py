@@ -261,6 +261,29 @@ def add_entry(path: Path, entry: Entry) -> bool:
     return True
 
 
+def upsert_entry(path: Path, entry: Entry) -> None:
+    """Register *entry* by id: overwrite the existing entry with the same
+    id, or append if absent.
+
+    A test file is globally unique (``tests/e2e_single/gap_foo.f`` can
+    exist at most once), so a same-id todo entry necessarily refers to
+    the same file — the new extraction's state (open + fresh failure)
+    replaces the old one.  Creating a second, suffixed record (``gap_foo_2``)
+    instead is broken: the suffixed id is not a real suite name, so
+    incremental sync (apply_incremental_results filters by id) drops it
+    and et_verify_tdd (which looks up ctx.et_entry_id) finds nothing.
+    """
+    entries = parse(path)
+    for e in entries:
+        if e.id == entry.id:
+            for f in entry.__dataclass_fields__:
+                setattr(e, f, getattr(entry, f))
+            break
+    else:
+        entries.append(entry)
+    write(path, entries)
+
+
 # ── Generation from run results ───────────────────────────────
 def generate(failures: dict[str, dict], unit_failures: list[str],
              existing: list[Entry] | None = None) -> list[Entry]:

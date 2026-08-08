@@ -278,39 +278,23 @@ def et_commit(ctx) -> str:
         log.warn(f"git commit gap: {out[-200:]}")
     # Register in todo_v2.yml (kind = gap format) for the tdd phase.
     #
-    # The entry id MUST match the actual test name — tdd dispatches by it
+    # The entry id MUST equal the real test name — tdd dispatches by it
     # (unit tests → tests/unit/<id>.py via unit_pytest; e2e tests → the
-    # suite lookup in verify_regression).  The id is the agent-chosen
-    # descriptive test name (gap_<cause>); a previous fix cycle may have
-    # left a stale entry with the same id (done or open) — add_entry()
-    # only appends when the id is absent, so retry with an increasing
-    # numeric suffix (<name>_2, _3, ...) on the id until registration
-    # succeeds.  The `test` field, however, is the REAL suite-discovered
-    # test name and must stay `first_test` regardless of the id suffix:
-    # tdd dispatches by `test` (verify_regression / run_all), so a
-    # suffixed `test` runs a nonexistent test → NOT_FOUND → the entry
-    # never turns done → the tdd fix is never committed (observed
-    # 2026-08-08: gap_proc_name_if_only_2_2 / gap_read_int_array_format_2
-    # both committed tests but produced no fix).
-    # A fixed base id silently fails registration, then
-    # tdd_loop --entry short-circuits on the stale non-open entry
-    # (todo_focus_entry EXITs) while et_verify_tdd misreads the old
-    # entry as "fixed" — src/ never gets repaired and the baseline keeps
-    # failing (observed 2026-08-07: 16 consecutive gap commits with no
-    # tdd fix for mis/mpyl.f).
+    # suite lookup in verify_regression).  A test file is globally unique,
+    # so a same-id entry already in the table (done from an earlier fix
+    # cycle, or open from an agent-ran test.py run) refers to the same
+    # file: upsert overwrites it with this extraction's fresh state.
+    # Historically this suffixed the id (gap_foo_2) on collision; that
+    # was broken — the suffixed id is not a real suite name, incremental
+    # sync drops it by id and et_verify_tdd (which looks up the id)
+    # finds nothing, so the fix never lands (observed 2026-08-08:
+    # gap_blockdata_multi_common_2 "not marked done after tdd").
     import time
     entry_id = first_test
-    suffix = 2
-    while not todo_v2.add_entry(root / 'todo_v2.yml', todo_v2.Entry(
-            # `test` is only set when the id got a suffix (id != the real
-            # test name); otherwise test == id and the field is omitted —
-            # consumers read ``test or id``.
-            id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
-            test=first_test if entry_id != first_test else '',
-            fail_type=ctx.fail_status, configs=[],
-            created=time.strftime('%Y-%m-%d %H:%M:%S'))):
-        entry_id = f'{first_test}_{suffix}'
-        suffix += 1
+    todo_v2.upsert_entry(root / 'todo_v2.yml', todo_v2.Entry(
+        id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
+        test='', fail_type=ctx.fail_status, configs=[],
+        created=time.strftime('%Y-%m-%d %H:%M:%S')))
     log.info(f"registered todo entry {entry_id} ({first_fmt})")
     ctx.et_done = True
     ctx.et_entry_id = entry_id

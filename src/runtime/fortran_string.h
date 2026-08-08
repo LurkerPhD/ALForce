@@ -798,6 +798,16 @@ inline f2c_integer ichar(char c) {
     return static_cast<f2c_integer>(static_cast<unsigned char>(c));
 }
 
+// Overload: std::string (substring result, e.g. s(i:i), TRIM, ...)
+inline f2c_integer ichar(const std::string& s) {
+    return static_cast<f2c_integer>(static_cast<unsigned char>(s[0]));
+}
+
+// Overload: fstring_view (CHARACTER*(*) argument)
+inline f2c_integer ichar(const fstring_view& s) {
+    return static_cast<f2c_integer>(static_cast<unsigned char>(s.data()[0]));
+}
+
 inline fstring<1> fchar(f2c_integer i) {
     fstring<1> result;
     result(1) = static_cast<char>(i);

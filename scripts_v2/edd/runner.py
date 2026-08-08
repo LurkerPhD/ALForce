@@ -58,6 +58,20 @@ PASS = 'PASS'
 DIFF = 'DIFF'
 TIMEOUT = 'TIMEOUT'
 BUILD_FAIL = 'BUILD_FAIL'
+
+# Error-signature markers in a Fortran-output cache .txt that prove it is
+# NOT a valid reference (e.g. the reference ran in a cwd without its input
+# files: "Cannot open file 'cards.txt'" / "forrtl: severe (29)").  Kept in
+# sync with scripts_v2/util/f2c_diff.py — a poisoned cache must never be
+# compared against, and is pruned before the diff phase.
+_BAD_CACHE_PATTERNS = (
+    'Cannot open file',
+    'Fortran runtime error',
+    'forrtl:',
+    'severe (',
+    'Error termination',
+    'file not found',
+)
 CONVERT_FAIL = 'CONVERT_FAIL'
 CPP_BUILD_FAIL = 'CPP_BUILD_FAIL'
 FORTRAN_BUILD_FAIL = 'FORTRAN_BUILD_FAIL'
@@ -546,9 +560,12 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                       if _target_label(t, fc_short)[0] == 'Fortran'}
     built_tests = {_target_label(t, fc_short)[1] for t in ok_targets}
 
-    # ── Run Fortran executables → cache outputs ──
-    _run_fortran_and_cache(built_tests, phase_c + fortran_ref, fc_short,
-                           int8, build_dir)
+    # ── Prune stale/bad Fortran-output caches before diff ──
+    # Caching itself happens in f2c_diff.py after a diff PASS; here we only
+    # remove entries that would make the diff compare against an outdated or
+    # poisoned reference (wrong-cwd error output from the pre-PASS era).
+    _prune_stale_fortran_cache(built_tests, phase_c + fortran_ref, fc_short,
+                               int8, build_dir)
     _drop_module_dirs(build_dir)
 
     # ── ctest (run-and-diff) ──
@@ -728,17 +745,30 @@ def _ninja_targets(build_dir: Path, build_env: dict) -> set[str]:
 
 
 def _fortran_cache(todo: list[str], fc_short: str, int8: bool) -> set[str]:
-    """Return tests whose cached .txt is fresh (skip Fortran build)."""
+    """Return tests whose cached .txt is fresh (skip Fortran build).
+
+    A cache only counts as fresh when it is newer than every source AND its
+    content is not a poisoned runtime-failure text — a bad entry must not
+    skip the Fortran build, or the diff runner would have no executable to
+    regenerate the reference from.
+    """
     cached: set[str] = set()
     for t in todo:
         if is_convert_only(t):
             continue
         txt = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
-        if txt.is_file() and srcs \
+        if not (txt.is_file() and srcs
                 and txt.stat().st_mtime >= max(s.stat().st_mtime
-                                               for s in srcs):
-            cached.add(t)
+                                               for s in srcs)):
+            continue
+        try:
+            content = txt.read_text(errors='replace')
+        except OSError:
+            content = ''
+        if any(p in content for p in _BAD_CACHE_PATTERNS):
+            continue
+        cached.add(t)
     return cached
 
 
@@ -769,38 +799,37 @@ def _prune_gen_dirs(build_dir: Path, keep: set[str]) -> None:
             shutil.rmtree(t_dir, ignore_errors=True)
 
 
-def _run_fortran_and_cache(built_tests: set[str], todo: list[str],
-                           fc_short: str, int8: bool, build_dir: Path) -> None:
-    """Run Fortran executables of freshly built tests, cache stdout .txt."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+def _prune_stale_fortran_cache(built_tests: set[str], todo: list[str],
+                               fc_short: str, int8: bool,
+                               build_dir: Path) -> None:
+    """Delete stale/bad Fortran-output caches BEFORE the diff phase.
+
+    Caching itself happens in f2c_diff.py *after* a diff PASS, so a cache
+    file always holds a verified reference.  This pre-diff prune removes:
+      - stale entries (older than ANY test source — a changed source means
+        the cached reference is outdated and must be regenerated), and
+      - poisoned entries whose content is a runtime failure text (the
+        pre-PASS-cache era could write error output under a wrong cwd).
+    Deleting them here makes the diff runner re-run the freshly built
+    Fortran executable instead of comparing against an invalid reference.
+    """
     for t in sorted(built_tests & set(todo)):
         if is_convert_only(t):
             continue
         cache_path = txt_path(t, fc_short, int8)
         srcs = find_sources(t)
-        # Re-run when the cache is missing OR stale (older than ANY test
-        # source).  A leftover .txt from a previous version of the test
-        # would otherwise be used as the Fortran reference forever,
-        # silently comparing against the wrong output (audit 7.2.2).  All
-        # sources matter: a multi-file reference compiles every .f, even
-        # ones outside f2c_convert.txt.
-        if cache_path.exists() and srcs \
-                and cache_path.stat().st_mtime >= max(s.stat().st_mtime
-                                                      for s in srcs):
-            continue
-        exe = build_dir / 'gen' / t / f'f2c_{t}_{fc_short}'
-        if not exe.is_file():
-            continue
-        try:
-            r = subprocess.run([str(exe)], capture_output=True, text=True,
-                               errors='replace', timeout=10,
-                               stdin=subprocess.DEVNULL, cwd=build_dir)
-            output = r.stdout
-            if r.stderr:
-                output += '\n' + r.stderr
-            cache_path.write_text(output, encoding='utf-8')
-        except subprocess.TimeoutExpired:
-            cache_path.write_text('', encoding='utf-8')
+        stale = (cache_path.exists() and srcs
+                 and cache_path.stat().st_mtime
+                     < max(s.stat().st_mtime for s in srcs))
+        bad = False
+        if not stale and cache_path.exists():
+            try:
+                txt = cache_path.read_text(errors='replace')
+            except OSError:
+                txt = ''
+            bad = any(p in txt for p in _BAD_CACHE_PATTERNS)
+        if stale or bad:
+            cache_path.unlink(missing_ok=True)
 
 
 # ── aggregate API (used by test.py CLI, tdd, edd) ──────────────

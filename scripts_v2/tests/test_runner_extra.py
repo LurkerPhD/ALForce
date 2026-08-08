@@ -382,7 +382,7 @@ def test_run_config_results_include_streamed_tests(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
     monkeypatch.setattr(runner, 'discover_tests', lambda: ['t1', 't2'])
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
-    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     # make phase_c require build+ctest, not convert-only/cached
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
     monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
@@ -466,7 +466,7 @@ def test_run_config_target_progress_spans_all_phases(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
     monkeypatch.setattr(runner, 'discover_tests', lambda: ['t1', 't2', 't3'])
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
-    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
     monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
 
@@ -521,7 +521,7 @@ def test_partial_cache_hit_results_include_cached(tmp_path, monkeypatch):
                                                     f'f2c_{t}_cpp')})
     monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
     monkeypatch.setattr(runner, 'discover_tests', lambda: ['cached_t', 'fresh_t'])
-    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
     monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
     # cached_t hits the results cache; fresh_t does not.
@@ -565,7 +565,7 @@ def _mk_run_env(tmp_path, monkeypatch, tests):
     monkeypatch.setattr(runner, 'load_blacklist', lambda: {})
     monkeypatch.setattr(runner, 'discover_tests', lambda: tests)
     monkeypatch.setattr(runner, '_load_cached', lambda t, fc, i8: None)
-    monkeypatch.setattr(runner, '_run_fortran_and_cache', lambda *a, **k: None)
+    monkeypatch.setattr(runner, '_prune_stale_fortran_cache', lambda *a, **k: None)
     monkeypatch.setattr(runner, 'classify_test', lambda t: 'e2e_single')
     monkeypatch.setattr(runner, 'is_convert_only', lambda t: False)
     return bd

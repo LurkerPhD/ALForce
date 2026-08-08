@@ -187,9 +187,31 @@ def _test_dir() -> str:
     return os.path.normpath(os.path.join(script_dir, "..", ".."))
 
 def _cache_txt_path(name: str, fc: str, int8_suffix: str) -> str:
-    """Cached Fortran output .txt — centralized in tests/cache/."""
+    """Cached Fortran output .txt — centralized in tests/cache/.
+
+    A cache file is written ONLY after a diff PASS (see main()), so it is
+    always a *verified* reference output.  Entries that look like a runtime
+    failure (stale garbage from the pre-PASS-cache era, e.g. generated under
+    a wrong cwd) are treated as absent so the Fortran executable is re-run.
+    """
     return os.path.join(_test_dir(), "tests", "cache",
                         f"{name}_{fc}{int8_suffix}.txt")
+
+# Error-signature markers in a cache .txt that prove it is NOT a valid
+# Fortran reference (e.g. the executable ran in a cwd without its input
+# files: "Cannot open file 'cards.txt'" / "forrtl: severe (29)").
+_BAD_CACHE_PATTERNS = (
+    'Cannot open file',
+    'Fortran runtime error',
+    'forrtl:',
+    'severe (',
+    'Error termination',
+    'file not found',
+)
+
+def _cache_looks_bad(text: str) -> bool:
+    """True when cached Fortran output is actually a runtime failure text."""
+    return any(p in text for p in _BAD_CACHE_PATTERNS)
 
 def main():
     p = argparse.ArgumentParser(description="DeepF2C diff runner")
@@ -206,27 +228,27 @@ def main():
     cpp_exe  = resolve_cpp_exe(args.name)
     int8_suffix = "_i8" if args.int8 else "_i4"
 
-    # Get Fortran output: from executable (if built) or cached .txt
+    # Get Fortran output: from cached .txt (a verified PASS reference) or
+    # by running the Fortran executable.  A cache that looks like a runtime
+    # failure is ignored so the executable is re-run — the reference must
+    # never be a poisoned error message.
     cache_path = _cache_txt_path(args.name, args.fc, int8_suffix)
+    out_f = None
     if os.path.isfile(cache_path):
-        # Prefer cached output (avoids SIGILL issues with ifort executables
-        # that crash on this CPU before producing output).
-        # Use errors='replace' for cached files that may contain non-UTF-8
-        # bytes (e.g. from binary CHARACTER writes with A format).
         with open(cache_path, errors='replace') as f:
             out_f = f.read()
-    elif os.path.isfile(fort_exe):
-        ok_f, out_f = run_exe(fort_exe)
-        if not ok_f:
-            print(f"FAIL: Fortran runtime error: {out_f[:120]}", file=sys.stderr)
+        if _cache_looks_bad(out_f):
+            out_f = None
+    if out_f is None:
+        if os.path.isfile(fort_exe):
+            ok_f, out_f = run_exe(fort_exe)
+            if not ok_f:
+                print(f"FAIL: Fortran runtime error: {out_f[:120]}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            print(f"FAIL: Fortran exe not found and no valid cached {cache_path}",
+                  file=sys.stderr)
             sys.exit(1)
-        # Cache Fortran output for future runs
-        with open(cache_path, "w") as f:
-            f.write(out_f)
-    else:
-        print(f"FAIL: Fortran exe not found and no cached {cache_path}",
-              file=sys.stderr)
-        sys.exit(1)
 
     if not os.path.isfile(cpp_exe):
         print(f"FAIL: C++ executable not found: {cpp_exe}", file=sys.stderr)
@@ -239,6 +261,11 @@ def main():
 
     matched, diffs = compare_outputs(out_c, out_f)
     if matched:
+        # PASS: persist the verified Fortran reference.  Writing only here
+        # guarantees a cache file always holds output that matched the C++
+        # translation — a poisoned/erroneous reference can never be cached.
+        with open(cache_path, "w") as f:
+            f.write(out_f)
         print(f"PASS: {args.name}")
         sys.exit(0)
     else:

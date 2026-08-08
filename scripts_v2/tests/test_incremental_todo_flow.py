@@ -65,6 +65,54 @@ def test_reopened_done_entry_stays_done_until_fail():
     assert out[0].status == 'done'  # passing config on done entry: no-op
 
 
+def test_stale_entry_removed_when_test_deleted():
+    """A test removed from tests/ must not linger in the table: its entry
+    is gone from known_tests and no result can ever touch it again, so a
+    stale open entry would block the loop forever.  The incremental sync
+    must drop it, like the full rebuild (sync_with_results) does."""
+    entries = [todo_v2.Entry(id='gap_deleted', kind='e2e_single',
+                             status='open', fail_type='DIFF',
+                             configs=['i4_gfortran'])]
+    out = todo_v2.apply_incremental_results(
+        entries, [], {'gap_other': 'e2e_single'}, set())
+    assert [e.id for e in out] == ['gap_other']
+
+
+def test_stale_entry_removed_while_real_failures_kept():
+    """A run that touches a real failing test must keep that entry and
+    still purge the stale one."""
+    entries = [
+        todo_v2.Entry(id='gap_stale', kind='e2e_single', status='open',
+                      fail_type='DIFF', configs=['i4_gfortran']),
+        todo_v2.Entry(id='gap_real', kind='e2e_single', status='open',
+                      fail_type='DIFF', configs=['i4_gfortran']),
+    ]
+    r = runner.RunResult('gap_real', 'gfortran', False, 'DIFF')
+    out = todo_v2.apply_incremental_results(
+        entries, [r], {'gap_real': 'e2e_single'}, set())
+    ids = [e.id for e in out]
+    assert 'gap_real' in ids
+    assert 'gap_stale' not in ids
+
+
+def test_suffixed_baseline_entry_removed_when_test_deleted():
+    """A suffixed baseline entry (id=<name>_2, test=<real name>) is judged
+    by its id — only real suite names may stay in the table.  When the
+    underlying test is deleted, both the plain and the suffixed entry must
+    go (the real-suite id alone decides existence, matching
+    sync_with_results which rebuilds managed entries from known_tests)."""
+    entries = [
+        todo_v2.Entry(id='gap_blockdata_multiple_init', kind='e2e_multi',
+                      status='open', fail_type='FORTRAN_BUILD_FAIL',
+                      configs=['i4_gfortran', 'i8_gfortran']),
+        todo_v2.Entry(id='gap_blockdata_multiple_init_2', kind='e2e_multi',
+                      stem='baseline', test='gap_blockdata_multiple_init',
+                      status='open', fail_type='BUILD_FAIL', configs=[]),
+    ]
+    out = todo_v2.apply_incremental_results(entries, [], {}, set())
+    assert out == []
+
+
 def test_roundtrip_via_write_parse(tmp_path):
     """The incremental result survives a write/parse round-trip."""
     p = tmp_path / 'todo.yml'

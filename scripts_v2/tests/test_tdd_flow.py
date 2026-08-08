@@ -36,7 +36,11 @@ def flow_env(tmp_project, fake_args, monkeypatch):
         for fc, i8 in (('gfortran', False), ('gfortran', True),
                        ('ifort', False), ('ifort', True))])
     monkeypatch.setattr(runner_mod, 'save_results', lambda *a, **k: None)
-    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: [])
+    # The mocked suite must agree with the mocked run_all results: the
+    # entry selector checks discover_tests() and skips entries whose test
+    # does not exist (stale entries can never be fixed by src/).  run_all
+    # reporting gap_demo results implies gap_demo IS a discovered test.
+    monkeypatch.setattr(runner_mod, 'discover_tests', lambda: ['gap_demo'])
     monkeypatch.setattr(runner_mod, 'load_blacklist', lambda: {})
     monkeypatch.setattr(verify, 'PROJECT_ROOT', tmp_project)
 

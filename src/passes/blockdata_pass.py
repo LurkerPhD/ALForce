@@ -83,6 +83,7 @@ class BlockDataPass(Pass):
             if data_inits and common_name:
                 blockdata_inits.append({
                     "common_name": common_name,
+                    "unit_name": hu.name or "",
                     "vars": common_vars,
                     "inits": data_inits,
                     "source_file": hu.source_file or "",

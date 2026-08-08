@@ -125,6 +125,20 @@ class BlockDataGenPass(Pass):
             return CppStringLiteral(value=BlockDataGenPass._fortran_char_to_cpp(raw))
         return CppLiteral(value=str(raw))
 
+    @staticmethod
+    def _constructor_name(bd: dict, index: int) -> str:
+        """Unique per-unit constructor name.
+
+        BLOCK DATA units are distinct Fortran program units, so each converted
+        constructor must carry a distinct C++ symbol.  The unit's own name is
+        the semantic authority (``HirUnit.name``); unnamed units fall back to
+        their COMMON block name, then to a per-file ordinal.
+        """
+        for candidate in (bd.get("unit_name", ""), bd.get("common_name", "")):
+            if re.match(r'^[a-zA-Z_]\w*$', candidate):
+                return f"_f2c_blockdata_init_{candidate}"
+        return f"_f2c_blockdata_init_{index}"
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         inits = ctx.blockdata_inits or []
         layouts = ctx.common_layouts or {}
@@ -234,15 +248,16 @@ class BlockDataGenPass(Pass):
                     op=" = ",
                     right=CppLiteral(value="true"))))
 
-                constructors_by_file.setdefault(bd.get("source_file", "") or "_unknown_", []).append(
-                    CppFunction(
-                        name="_f2c_blockdata_init",
-                        return_type=CppFundamentalType("void", 0),
-                        params=[],
-                        body=body,
-                        comment="BLOCK DATA initialization",
-                        is_constructor=True,
-                    ))
+                file_key = bd.get("source_file", "") or "_unknown_"
+                bd_constructors = constructors_by_file.setdefault(file_key, [])
+                bd_constructors.append(CppFunction(
+                    name=self._constructor_name(bd, len(bd_constructors)),
+                    return_type=CppFundamentalType("void", 0),
+                    params=[],
+                    body=body,
+                    comment="BLOCK DATA initialization",
+                    is_constructor=True,
+                ))
 
         ctx.blockdata_constructors = constructors_by_file
         return PassResult.success(input_data)

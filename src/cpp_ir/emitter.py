@@ -720,7 +720,12 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     if func.comment:
         lines.append("    " * indent + f"// {func.comment}")
     if func.is_constructor:
-        lines.append("    " * indent + "__attribute__((constructor)) void _f2c_blockdata_init() {")
+        # BLOCK DATA initializers: per-unit unique name, static (internal
+        # linkage) so multiple converted BLOCK DATA units never collide at
+        # link time.  `static` inside `extern "C"` keeps internal linkage —
+        # the name is not part of the Fortran ABI surface.
+        lines.append("    " * indent +
+                     f"__attribute__((constructor)) static void {func.name}() {{")
         for s in func.body:
             _emit_statement(s, lines, indent + 1)
         lines.append("    " * indent + "}")

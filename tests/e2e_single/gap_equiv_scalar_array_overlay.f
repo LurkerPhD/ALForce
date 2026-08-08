@@ -1,4 +1,5 @@
 C gap_equiv_scalar_array_overlay.f — Source: benchmarks/NASTRAN-95/source/mis/ffread.f
+C NEEDS_FNO_AUTOMATIC
 C Siege cycle: baseline mixed build (all stems C++)  Failure: CRASHED
 C (D01-00-0A: SIGSEGV in ffread_ at ffread.cpp:309, before any banner)
 C Fortran:   OK (gfortran compiles & runs, exit 0, prints PASS)
@@ -11,10 +12,14 @@ C (8 bytes) on the stack and points a 94-element arr view at &a1.
 C A(2)..A(94) then alias unrelated stack memory instead of the
 C equivalence group's own storage.
 C
-C The Fortran reference compiles with -finit-local-zero, so A(2)..A(94)
-C are zero-initialized and the sum is 0 → PASS.  The generated C++ has
-C only the 8-byte a1 slot; A(2)..A(10) read uninitialized stack bytes,
-C so the sum is garbage → FAIL (DIFF).
+C NEEDS_FNO_AUTOMATIC: gfortran's -finit-local-zero does NOT initialize
+C EQUIVALENCE group storage (only automatic variables), so the reference
+C would read uninitialized memory (UB, output varies run to run).
+C -fno-automatic makes the group static storage (zero-initialized), so
+C A(2)..A(10) are deterministically 0 → SUM=0 PASS.  deepf2c matches
+C with --fno-automatic (its generated C++ binds the group to a shared
+C zero-initialized buffer; before the fix the 94-element view pointed at
+C the 8-byte scalar slot and read garbage → DIFF).
       PROGRAM GAP_EQUIV_SCALAR_ARRAY_OVERLAY
       INTEGER A1, A(94)
       INTEGER I, SUM

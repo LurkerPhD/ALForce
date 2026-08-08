@@ -15,6 +15,30 @@ from .config import PROJECT_ROOT
 from . import log
 
 
+def _fortran_build_failure_diagnosis() -> None:
+    """Print the compiler error from the active build logs so the extractor
+    sees WHY the Fortran reference cannot build (e.g. a ``/*`` in a
+    fixed-form comment tripping ``gfortran -cpp`` — "unterminated
+    comment").  Without this, a FORTRAN_BUILD_FAIL rejection is a dead end
+    and the case gets blindly re-extracted with the same defect."""
+    found = False
+    for build_dir in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
+        logf = build_dir / 'cmake_build.log'
+        if not logf.is_file():
+            continue
+        found = True
+        errs = [ln.rstrip() for ln in logf.read_text(errors='replace')
+                .splitlines()
+                if ('error' in ln.lower() or 'FAILED' in ln.upper()
+                    or 'unterminated' in ln.lower())]
+        if errs:
+            log.fail(f"Fortran build log ({build_dir.name}):")
+            for ln in errs[-8:]:
+                log.raw(f"    | {ln}")
+    if not found:
+        log.fail("no active build log found under build_test_v2_*/")
+
+
 def verify_test_fails(test_name: str, fc: str | None = None,
                       int8: int | None = None) -> bool:
     """True if deepf2c FAILs on *test_name* (the gap test reproduces the bug).
@@ -30,6 +54,7 @@ def verify_test_fails(test_name: str, fc: str | None = None,
     if any(getattr(r, 'status', '') == runner.FORTRAN_BUILD_FAIL
            for r in results):
         log.fail(f"{test_name} FORTRAN build failed — invalid test case")
+        _fortran_build_failure_diagnosis()
         return False
     bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.CONVERT_FAIL,
            runner.CPP_BUILD_FAIL, runner.DIFF, runner.TIMEOUT}

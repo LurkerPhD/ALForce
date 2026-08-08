@@ -8,6 +8,7 @@ from git_utils import git_config_user_name, git_head
 
 from .. import agent as agent_mod
 from .. import report as report_mod
+from .. import runner
 from .. import todo_v2
 from .. import verify
 
@@ -18,12 +19,29 @@ from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 
 # ── conditions / selectors (for Loop / Branch nodes) ──────────
+def _dispatchable_open(entries) -> todo_v2.Entry | None:
+    """First open entry the TDD loop may dispatch.
+
+    FORTRAN_BUILD_FAIL entries are invalid gap cases — the Fortran
+    reference cannot build, so no src/ change can ever turn them green
+    (the failure lives outside deepf2c).  Extraction rejects them
+    (edd/verify.py::verify_test_fails), and the TDD loop skips them the
+    same way: they must never reach the agent.
+    """
+    for e in entries:
+        if e.status == 'open' \
+                and e.fail_type != runner.FORTRAN_BUILD_FAIL:
+            return e
+    return None
+
+
 def has_open_entry(ctx) -> bool:
     """Loop condition: re-read todo_v2.yml each time (no snapshot) and
-    continue while any entry is open.  This is the ONLY end condition of
-    the TDD loop — it runs until the table has no open entries left."""
+    continue while any DISPATCHABLE entry is open.  This is the ONLY end
+    condition of the TDD loop — it runs until the table has no open
+    entries left."""
     try:
-        return todo_v2.next_open(todo_v2.parse(ctx.todo_path)) is not None
+        return _dispatchable_open(todo_v2.parse(ctx.todo_path)) is not None
     except todo_v2.TodoFormatError:
         return False
 
@@ -59,7 +77,7 @@ def todo_parse(ctx) -> str:
 @register
 def todo_next_entry(ctx) -> str:
     entries = todo_v2.parse(ctx.todo_path)  # fresh — no state snapshot
-    entry = todo_v2.next_open(entries)
+    entry = _dispatchable_open(entries)
     if entry is None:
         log.ok(f"todo_v2.md 已无 open 条目{C['reset']}")
         return EXIT

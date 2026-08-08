@@ -38,6 +38,24 @@ def test_verify_fails_rejects_if_any_config_fortran_fails(monkeypatch):
     assert verify.verify_test_fails('t') is False
 
 
+def test_verify_fails_rejects_fortran_fail_with_log_diagnosis(
+        monkeypatch, capsys, tmp_path):
+    """Rejection must surface WHY the Fortran reference cannot build (e.g.
+    a ``/*`` in a fixed-form comment tripping ``gfortran -cpp``), so the
+    extractor can fix the case instead of blindly re-extracting it."""
+    monkeypatch.setattr(verify.runner, 'run_all',
+                        lambda *a, **k: [_mk(runner.FORTRAN_BUILD_FAIL)])
+    bd = tmp_path / 'build_test_v2_i4_gfortran'
+    bd.mkdir()
+    (bd / 'cmake_build.log').write_text(
+        'FAILED: .../bd1.f-pp.f\n'
+        'Error: unterminated comment\n')
+    monkeypatch.setattr(verify, 'PROJECT_ROOT', tmp_path)
+    assert verify.verify_test_fails('t') is False
+    out = capsys.readouterr().out
+    assert 'unterminated comment' in out
+
+
 def test_verify_fails_accepts_cpp_build_fail(monkeypatch):
     """C++ build failure on a working Fortran baseline is a legal gap."""
     monkeypatch.setattr(verify.runner, 'run_all',

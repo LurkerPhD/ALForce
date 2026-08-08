@@ -48,6 +48,37 @@ def gap_commit_message(test_name: str) -> str:
     return f"gap: {cause.replace('_', ' ')}"
 
 
+# ── Hard guard: the Fortran reference must be buildable ───────
+# The CMake/ninja build preprocesses every .f with `gfortran -cpp`, which
+# treats `/*` as a C comment opener even inside fixed-form comment lines —
+# a `/*` with no matching `*/` fails the whole Fortran build with
+# "unterminated comment" (gap_blockdata_multiple_init: a provenance
+# comment citing `dir/*.f`).  Legal Fortran never contains `/*` as a token
+# sequence (`/` division followed by `*` is not a valid expression), so
+# its presence is always a static defect.  A bare `*/` is harmless (gcc
+# cpp tolerates it) and IS legal Fortran (e.g. a Hollerith DATA value
+# `4H****`), so it is deliberately NOT scanned.
+_FORTRAN_CPP_UNSAFE = (b'/*',)
+_FORTRAN_EXTS = ('.f', '.f90')
+
+
+def _gap_test_fortran_files(fmt: str, cpath: str) -> list:
+    """All .f/.f90 sources of one extracted gap test.
+
+    e2e_multi is a directory (scan recursively); e2e_single / convert_only
+    are single files.  unit tests have no Fortran sources.
+    """
+    root = PROJECT_ROOT
+    if fmt == 'e2e_multi':
+        d = root / cpath.rstrip('/')
+        return sorted(p for p in d.rglob('*')
+                      if p.suffix.lower() in _FORTRAN_EXTS)
+    p = root / cpath
+    if not p.exists():
+        return []
+    return [p] if p.suffix.lower() in _FORTRAN_EXTS else []
+
+
 # ── modules ───────────────────────────────────────────────────
 @register
 def et_ctx_prepare(ctx) -> str:
@@ -175,6 +206,29 @@ def et_verify_structure(ctx) -> str:
                     log.fail(f"{cp} "
                           f"missing: {', '.join(missing)}")
                     ok = False
+    return NEXT if ok else RETRY
+
+
+@register
+def et_verify_fortran_safe(ctx) -> str:
+    """Hard, agent-independent guard: the extracted gap test's Fortran
+    sources must not contain byte sequences that break the ``gfortran
+    -cpp`` preprocessing the CMake/ninja build runs on every .f.  Presence
+    of ``/*``/``*/`` is a static defect — the case can never build as
+    Fortran, so it is rejected before any test.py run.  This is code
+    enforcement, not a prompt instruction: the agent cannot "verify" a
+    case that statically cannot build."""
+    ok = True
+    for fmt in sorted(ctx.et_tests):
+        for tn, cp in sorted(ctx.et_tests[fmt].items()):
+            for f in _gap_test_fortran_files(fmt, cp):
+                data = f.read_bytes()
+                for bad in _FORTRAN_CPP_UNSAFE:
+                    if bad in data:
+                        log.fail(f"{f}: contains {bad.decode()} — "
+                                 f"breaks gfortran -cpp preprocessing "
+                                 f"(Fortran reference cannot build)")
+                        ok = False
     return NEXT if ok else RETRY
 
 
@@ -377,6 +431,7 @@ def fix_flow(ctx) -> list:
              'et_verify_a',
              'et_collect_tests',
              'et_verify_structure',
+             'et_verify_fortran_safe',
              'et_verify_fails',
              'et_commit',
          ]},

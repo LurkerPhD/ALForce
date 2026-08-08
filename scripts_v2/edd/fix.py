@@ -50,10 +50,12 @@ def _find_src_file(cfg: dict, stem: str) -> str:
     return ''
 
 
-def _run_tdd(ctx, entry_id: str) -> int:
-    """Run the v2 tdd loop focused on one entry. Returns its exit code."""
-    loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py'),
-                '--entry', entry_id]
+def _run_tdd(ctx) -> int:
+    """Run the v2 tdd loop over every open todo_v2.yml entry — the tdd
+    flow's job is to clear the whole table, and the gap entry just
+    extracted by error-to-test is one of them (no entry name is passed:
+    the fix must not be scoped to the new case alone). Returns exit code."""
+    loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
     if ctx.args.agent:
         loop_cmd += ['--agent', ctx.args.agent]
     try:

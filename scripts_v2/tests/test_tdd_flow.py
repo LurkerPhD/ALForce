@@ -321,7 +321,7 @@ def test_full_regression_unrelated_open_failure_does_not_retry(
     class Args:
         agent = None
         max_iterations = 100
-        entry = 'gap_demo'   # edd 实际以 --entry focus 模式调用 tdd_loop
+        entry = 'gap_demo'   # --entry 聚焦模式(独立调试用,edd fix 已不用)
         jobs = 4
     ctx = FlowCtx(args=Args(), root=tmp_project, todo_path=tp)
 

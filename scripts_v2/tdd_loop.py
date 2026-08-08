@@ -38,7 +38,8 @@ def main() -> int:
                     help='全局循环上限(防死循环, 默认 100; 只限制处理的条目数,'
                          '不限制单条目尝试次数)')
     ap.add_argument('--entry', default=None,
-                    help='只处理指定条目 id(供 edd fix 流程聚焦调用)')
+                    help='只处理指定条目 id(独立调试用;edd fix 流程已改为'
+                         '全量清空 todo_v2.md,不再传 --entry)')
     ap.add_argument('--commit', metavar='ENTRY_ID', default=None,
                     help='人工补录提交:校验报告契约+条目 done 后提交 src/')
     ap.add_argument('--reopen', metavar='ENTRY_ID', default=None,

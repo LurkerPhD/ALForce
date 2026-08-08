@@ -37,7 +37,8 @@ edd/*.py              库层(非模块):config/state/log/gitguard/agent/
 | **find_bad_apples**(二分定位) | `find_bad_apples.py` | prepare → bisect_loop → [split → batch_loop → [batch_build → batch_classify → checkpoint]] → report |
 
 共享:三个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
-tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `scripts_v2/tdd_loop.py --entry`)。
+tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `scripts_v2/tdd_loop.py`,
+不传案例名 —— tdd 全量清空 todo_v2.md 的所有 open 条目)。
 
 ### 新增一个流程
 

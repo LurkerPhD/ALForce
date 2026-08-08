@@ -284,8 +284,10 @@ def et_check_extracted(ctx) -> str:
 
 @register
 def et_tdd(ctx) -> str:
-    """Run the tdd flow focused on the new gap entry."""
-    rc = _run_tdd(ctx, ctx.et_entry_id)
+    """Run the tdd flow over the whole todo_v2.yml (clears every open
+    entry, including the one just extracted — never scoped to a single
+    entry name)."""
+    rc = _run_tdd(ctx)
     if rc != 0:
         log.fail(f"tdd_loop.py exited {rc}")
         ctx.fix_outcome = 'retry'

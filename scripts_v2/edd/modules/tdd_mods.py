@@ -22,15 +22,27 @@ from ..tdd import build_task, commit_src as _commit_src, git_guard_check
 def _dispatchable_open(entries) -> todo_v2.Entry | None:
     """First open entry the TDD loop may dispatch.
 
-    FORTRAN_BUILD_FAIL entries are invalid gap cases — the Fortran
-    reference cannot build, so no src/ change can ever turn them green
-    (the failure lives outside deepf2c).  Extraction rejects them
-    (edd/verify.py::verify_test_fails), and the TDD loop skips them the
-    same way: they must never reach the agent.
+    Two entry classes can never be fixed by a src/ change and must never
+    reach the agent — dispatching them would retry forever:
+
+    - FORTRAN_BUILD_FAIL: the Fortran reference cannot build, so there is
+      no baseline to compare against (the failure lives outside deepf2c).
+      Extraction rejects them (edd/verify.py::verify_test_fails) and the
+      TDD loop skips them the same way.
+    - stale entries whose test no longer exists: the suite answers
+      NOT_FOUND no matter what src/ does.  They are left behind when an
+      invalid gap test is removed from tests/ (e.g. the
+      gap_blockdata_multiple_init_2 baseline entry still pointed at a
+      deleted test) — same class as FORTRAN_BUILD_FAIL, same skip.
+      Human-managed kinds (requirement) are never checked against the
+      suite; their test field is not a discoverable test name.
     """
+    known = set(runner.discover_tests())
     for e in entries:
         if e.status == 'open' \
-                and e.fail_type != runner.FORTRAN_BUILD_FAIL:
+                and e.fail_type != runner.FORTRAN_BUILD_FAIL \
+                and (e.kind not in todo_v2.MANAGED_KINDS
+                     or (e.test or e.id) in known):
             return e
     return None
 

@@ -114,6 +114,10 @@ class TestProgress:
         # ([HH:MM:SS +step(total)] [INFO] ...).
         self._clear_bar()
         log.info(f"── BEGIN {name} [{self._cfg}] ──")
+        # Reset the step clock after the BEGIN marker so the END marker's
+        # ``+step`` shows this phase's own elapsed time (delta from BEGIN),
+        # not the process-total.
+        log.reset_step_ts()
         self._render_bar()
 
     def phase_done(self, n: int = 1) -> None:

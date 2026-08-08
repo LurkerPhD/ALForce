@@ -1,0 +1,3 @@
+# Only the subroutine is converted; main.f stays Fortran (mirrors NASTRAN
+# mixed build where the main program nastran.f90 is always Fortran).
+readcard.f

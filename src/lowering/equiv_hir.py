@@ -476,6 +476,12 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     # Pre-scan: detect equiv groups where an alias array is larger than
     # the primary, requiring a shared buffer.  The primary must also
     # point into the buffer so DATA initialization writes to shared memory.
+    # The primary may be an array (indexed or not) OR a scalar: a scalar
+    # local owns only its own bytes, so a larger array alias (e.g.
+    # EQUIVALENCE (A1, A(94))) must NOT bind its view to &a1 — the group
+    # needs a shared buffer (anchor-storage overflow).  CHARACTER
+    # primaries are excluded: different-length CHARACTER groups have their
+    # own dedicated buffer path (char_equiv_groups / char_buf_info).
     _buffer_redirect_primaries: set = set()
     for group in equiv_groups:
         if len(group) < 2:
@@ -484,15 +490,19 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         pname = primary.get("name", "")
         pidx = primary.get("indices", [])
         plow = pname.lower()
-        if not pname or not pidx:
+        if not pname:
             continue
         psym = symtab.lookup(plow) if symtab else None
-        if not (psym and psym.is_array):
+        if psym is None:
             continue
         if getattr(psym, 'is_common', False):
             continue
         ptype = declared.get(plow)
         if isinstance(ptype, CppTemplateType) and ptype.kind == KIND_COMMON_REF:
+            continue
+        if isinstance(ptype, CppStringType):
+            # Different-length CHARACTER groups are handled by the char
+            # buffer path below; never double-bind them into _chain_buffers.
             continue
         prim_extent = 1
         if isinstance(ptype, CppArrayType) and ptype.extents:
@@ -502,6 +512,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                     prim_extent = 0
                     break
                 prim_extent *= ev
+        elif isinstance(ptype, CppArrayType):
+            prim_extent = 0
         if prim_extent == 0:
             continue
         prim_elem_size = _elem_byte_size(ptype)
@@ -729,6 +741,19 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         # share storage through group memberships.  A variable that is a member
         # of one group and a primary of another links the two chains.
         _uf_parent = {_p: _p for _p in _buffer_redirect_primaries}
+        # Also register every group member so components that connect
+        # through a NON-redirect member (a shared array that is never a
+        # primary) merge into one buffer.  Example: EQUIVALENCE
+        # (CRANK1,IHEAD(3)), (CRANK2,IHEAD(4)) — CRANK1 and CRANK2 must
+        # share ONE component buffer with IHEAD, not separate buffers that
+        # each alias a different IHEAD slice.
+        for _g in equiv_groups:
+            if len(_g) < 2:
+                continue
+            for _gm in _g[1:]:
+                _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
+                if _mn:
+                    _uf_parent.setdefault(_mn, _mn)
         def _uf_find(x):
             while _uf_parent[x] != x:
                 _uf_parent[x] = _uf_parent[_uf_parent[x]]
@@ -746,7 +771,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 continue
             for _gm in _g[1:]:
                 _mn = _gm.get("name", "").lower() if isinstance(_gm, dict) else ""
-                if _mn and _mn in _uf_parent and _mn != _gp:
+                if _mn and _mn != _gp:
                     _uf_union(_gp, _mn)
 
         # Precompute a byte layout (variable → buffer offset) per component.
@@ -1057,6 +1082,17 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                     template_args=["int", str(_rrank)],
                                     ctor_args=[CppLiteral(value=d) for d in _rdims])
                             ])))
+            else:
+                # Scalar root (e.g. EQUIVALENCE (A1, A(94))): bind it as a
+                # reference into the shared buffer at its resolved offset.
+                _root_off = _equiv_var_offsets.get(_root)
+                _root_base = _buf_data_expr
+                if _root_off:
+                    _root_base = f"({_buf_data_expr}) + {_root_off}"
+                _redirect_decls.append(_make_ref_decl(
+                    _cpp_type_name(declared.get(_root)) or "f2c_integer",
+                    _cpp_decl_name(_root, symtab),
+                    CppVariableRef(name=_root_base)))
             # Every OTHER redirect primary in the component also needs a view
             # into the shared buffer — it is a primary of some group (its
             # declaration was removed by the redirect) but is not the root.
@@ -1071,10 +1107,20 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                 if _rp == _root or _rp not in _prim_names:
                     continue
                 _rp_sym = symtab.lookup(_rp) if symtab else None
-                if not (_rp_sym and _rp_sym.is_array and _rp_sym.dimensions):
-                    continue
                 _rp_off = _equiv_var_offsets.get(_rp)
                 if _rp_off is None:
+                    continue
+                if not (_rp_sym and _rp_sym.is_array and _rp_sym.dimensions):
+                    # Scalar non-root primary (e.g. EQUIVALENCE
+                    # (CRANK2,IHEAD(4)) alongside (CRANK1,IHEAD(3))): bind
+                    # it as a reference into the shared component buffer.
+                    _rp_base = _buf_data_expr
+                    if _rp_off:
+                        _rp_base = f"({_buf_data_expr}) + {_rp_off}"
+                    _redirect_decls.append(_make_ref_decl(
+                        _cpp_type_name(declared.get(_rp)) or "f2c_integer",
+                        _cpp_decl_name(_rp, symtab),
+                        CppVariableRef(name=_rp_base)))
                     continue
                 _rpdims = [_dim_to_str(d) for d in _rp_sym.dimensions]
                 _rprank = len(_rpdims)
@@ -1745,7 +1791,22 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                                             if hasattr(_et, 'length') else int_width)
                             _buf_off = 0
                             _use_group_buf = False
-                            if primary_low in char_buf_info:
+                            if primary_low in _chain_buffers:
+                                # Component-level shared buffer (anchor-storage
+                                # overflow): the primary was re-declared as a
+                                # buffer view by the redirect pre-scan, so this
+                                # member binds into the SAME buffer at its
+                                # resolved byte offset — never allocate a second
+                                # per-pair buffer (that would split one
+                                # EQUIVALENCE component across two storages).
+                                _sb_name, _sb_cpp_name, _sb_extent, _sb_low = \
+                                    _chain_buffers[primary_low]
+                                _buf_name = _sb_name
+                                _mpos = _equiv_var_offsets.get(mlow)
+                                if _mpos is not None:
+                                    _buf_off = _mpos
+                                _use_group_buf = True
+                            elif primary_low in char_buf_info:
                                 # The group buffer already carries the primary
                                 # (allocated by the pre-scan, or inherited via a
                                 # bridge: this primary was a member of an earlier

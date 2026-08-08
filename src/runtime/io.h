@@ -109,6 +109,20 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
 // ═══════════════════════════════════════════════════════════════
 // OPEN builder
 // ═══════════════════════════════════════════════════════════════
+
+// Fortran ignores leading/trailing blanks in OPEN/INQUIRE FILE= names
+// (space-padded CHARACTER variables).  Shared by open_builder and
+// inquire_file_builder so both statements agree on the effective path.
+// NUL bytes (e.g. from an uninitialized zero-filled fstring<N>) terminate
+// the effective name, mirroring the c_str() semantics of the C runtime.
+inline void trim_filename(std::string& name) {
+    name.assign(name.c_str());  // truncate at first NUL
+    size_t start = name.find_first_not_of(' ');
+    if (start == std::string::npos) { name.clear(); return; }
+    size_t end = name.find_last_not_of(' ');
+    name = name.substr(start, end - start + 1);
+}
+
 struct open_builder {
     int unit;
     std::string filename_;
@@ -150,7 +164,7 @@ struct open_builder {
     open_builder& file(const char* f) {
         if (f) {
             filename_ = f;
-            trim_filename();
+            trim_filename(filename_);
         }
         return *this;
     }
@@ -159,18 +173,10 @@ struct open_builder {
     template<size_t N>
     open_builder& file(const fstring<N>& s) {
         filename_.assign(s.data(), s.capacity());
-        trim_filename();
+        trim_filename(filename_);
         return *this;
     }
 
-private:
-    void trim_filename() {
-        size_t start = filename_.find_first_not_of(' ');
-        if (start == std::string::npos) { filename_.clear(); return; }
-        size_t end = filename_.find_last_not_of(' ');
-        filename_ = filename_.substr(start, end - start + 1);
-    }
-public:
     open_builder& status(const char* s) { status_ = s;   return *this; }
     open_builder& access(const char* a) { access_ = a;   return *this; }
     open_builder& form(const char* f)   { form_ = f;     return *this; }
@@ -1564,7 +1570,11 @@ inline inquire_unit_builder inquire(int unit) {
 }
 
 struct inquire_file_builder {
-    const char* filename;
+    // Owned, trimmed copy of the queried file name.  Fortran ignores
+    // trailing blanks in INQUIRE/OPEN file names (same rule as
+    // open_builder::file); the raw source may be a non-NUL-terminated
+    // space-padded fstring<N>, so we must copy by length, not by c_str().
+    std::string filename_;
     f2c_logical* exist_     = nullptr;
     f2c_logical* opened_    = nullptr;
     f2c_logical* named_     = nullptr;
@@ -1589,8 +1599,11 @@ struct inquire_file_builder {
     bool _executed = false;
     bool _ok = true;
 
-    inquire_file_builder(const char* f) : filename(f) {}
-    inquire_file_builder(const fstring_view& f) : filename(f.data()) {}
+    inquire_file_builder(const char* f) : filename_(f ? f : "") { trim_filename(filename_); }
+    inquire_file_builder(const fstring_view& f) {
+        if (f.data()) filename_.assign(f.data(), f.len());
+        trim_filename(filename_);
+    }
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
@@ -1647,7 +1660,7 @@ struct inquire_file_builder {
         _executed = true;
         bool found = false;
         int unit_num = -1;
-        std::string query_path = _norm_path(filename ? filename : "");
+        std::string query_path = _norm_path(filename_);
         // Scan all open units to find the one with matching filename
         for (auto& up : units().all_units()) {
             if (up.second.is_open && !up.second.filename.empty()) {
@@ -1661,16 +1674,16 @@ struct inquire_file_builder {
         }
         if (!found) {
             // File may exist but not be open
-            FILE* f = fopen(filename, "r");
+            FILE* f = fopen(filename_.c_str(), "r");
             if (f) { found = true; fclose(f); }
         }
         _ok = found;
         if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
         if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
-        if (named_)  *named_  = f2c_logical(filename && *filename ? -1 : 0);
+        if (named_)  *named_  = f2c_logical(!filename_.empty() ? -1 : 0);
         if (number_) *number_ = unit_num;
         if (name_buf && name_len > 0) {
-            std::string nm = filename ? filename : "";
+            std::string nm = filename_;
             size_t copy = std::min((size_t)name_len, nm.size());
             std::memcpy(name_buf, nm.c_str(), copy);
             if ((int)copy < name_len)
@@ -1720,6 +1733,14 @@ inline inquire_file_builder inquire_file(const char* filename) {
 
 inline inquire_file_builder inquire_file(const fstring_view& filename) {
     return inquire_file_builder(filename);
+}
+
+// fstring<N> (space-padded, non-NUL-terminated) must take the length-aware
+// path — the const char* overload would lose the length via operator
+// const char* and read past the buffer.
+template<size_t N>
+inline inquire_file_builder inquire_file(const fstring<N>& s) {
+    return inquire_file_builder(fstring_view(s.data(), s.capacity()));
 }
 
 } // namespace f2c

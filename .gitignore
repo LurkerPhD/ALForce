@@ -86,7 +86,7 @@ tdd_log/
 edd_log/
 
 .debug*
-reasonix*
+*reasonix*
 .codex
 
 # scripts_v2 test fixtures (generated/borrowed data)

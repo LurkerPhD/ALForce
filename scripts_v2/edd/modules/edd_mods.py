@@ -158,32 +158,13 @@ def bl_classify(ctx) -> str:
 
 @register
 def bl_apply(ctx) -> str:
+    """Baseline is a status confirmation only: build + benchmark the
+    current PASS set and report.  A non-PASS baseline aborts — it is NOT
+    auto-fixed here (the full-C++ build sweep is a separate flow,
+    scripts_v2/full_cpp_sweep.py; single-stem fixes still go through
+    stem_apply_fail)."""
     status = ctx.bl_status
     if status != st.STATE_PASS:
-        if ctx.fix and ctx.bl_n_pass > 0 \
-                and status in ctx.tuning.fix_trigger_states:
-            fail_lines = [l.strip() for l in ctx.bl_output.splitlines()
-                          if l.strip().startswith(
-                              (st.STATE_CRASHED, st.STATE_TIMEOUT,
-                               st.STATE_SLOW, 'FAIL '))]
-            ctx.fail_details = '; '.join(fail_lines) if fail_lines else status
-            ctx.fail_status = status
-            ctx.key = st.BASELINE_KEY
-            ctx.stem = 'baseline'
-            ctx.log_path = ctx.log_dir / 'baseline.log'
-            ctx.baseline = True
-            log.info(f"baseline {st.color_status(status)} — "
-                  f"auto-fixing via build/benchmark log analysis")
-            sig = _run_fix(ctx)
-            if ctx.fix_outcome == 'giveup':
-                log.info(f"{C['red']}Baseline "
-                      f"{st.color_status(status)} — auto-fix gave up — "
-                      f"aborting{C['reset']}")
-                return ABORT
-            ctx.stem_status.pop(st.BASELINE_KEY, None)
-            ctx.save()
-            log.info(f"fix flow {ctx.fix_outcome} — re-running baseline")
-            return NEXT  # loop re-runs the baseline iteration
         log.info(f"{C['red']}Baseline {st.color_status(status)} — "
               f"aborting{C['reset']}")
         return ABORT

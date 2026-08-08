@@ -19,13 +19,20 @@ def verify_test_fails(test_name: str, fc: str | None = None,
                       int8: int | None = None) -> bool:
     """True if deepf2c FAILs on *test_name* (the gap test reproduces the bug).
 
-    A passing test is invalid — the TDD fix must make it green.
+    A passing test is invalid — the TDD fix must make it green.  A test
+    whose FORTRAN reference fails to build is invalid too: the gap must be
+    reproducible on a WORKING Fortran baseline (FORTRAN_BUILD_FAIL means
+    the case itself is broken — deepf2c never got a reference to compare
+    against, so "deepf2c failed" would be a false positive).
     """
     log.info(f"run {test_name} ...")
     results = runner.run_all([test_name], fc=fc, int8=int8)
+    if any(getattr(r, 'status', '') == runner.FORTRAN_BUILD_FAIL
+           for r in results):
+        log.fail(f"{test_name} FORTRAN build failed — invalid test case")
+        return False
     bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.CONVERT_FAIL,
-           runner.CPP_BUILD_FAIL, runner.FORTRAN_BUILD_FAIL,
-           runner.DIFF, runner.TIMEOUT}
+           runner.CPP_BUILD_FAIL, runner.DIFF, runner.TIMEOUT}
     failed = any(r.status in bad for r in results)
     if failed:
         log.ok(f"deepf2c FAILs on {test_name} (expected)")

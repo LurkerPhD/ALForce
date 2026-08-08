@@ -45,7 +45,9 @@ def main() -> None:
     ap.add_argument('-k', '--keep-going', action='store_true',
                     help='Continue after failures')
     ap.add_argument('--fix', action='store_true',
-                    help='Auto-fix failures on FAIL/DIFF/TIMEOUT')
+                    help='Auto-fix single-stem failures on FAIL/DIFF/TIMEOUT '
+                         '(baseline is status-confirmation only; full-C++ '
+                         'build repair runs via full_cpp_sweep.py)')
     agent_choices = list_agent_names()
     ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                     help='Agent profile name (default: config.json first profile)')

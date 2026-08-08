@@ -33,12 +33,15 @@ edd/*.py              库层(非模块):config/state/log/gitguard/agent/
 | 流程 | 入口 | 组合 |
 |------|------|------|
 | **tdd**(修已有 tests) | `scripts_v2/tdd_loop.py` | entry_loop → [focus/next_entry → attempt_loop → [agent_task → check_report → check_git_guard → verify_by_kind → verify_full → commit → mark_done → bump] → skip_if_exhausted] |
-| **edd**(外部取 gap → 调 tdd) | `scripts_v2/edd_loop.py` | setup 5 模块 → main_loop → [baseline | stem] 分支 → fix 子流程(extract_loop → tdd → reconvert) |
+| **edd**(外部取 gap → 调 tdd) | `scripts_v2/edd_loop.py` | setup 5 模块 → main_loop → [baseline | stem] 分支 → stem fix 子流程(extract_loop → tdd → reconvert) |
+| **full-cpp sweep**(全 cpp 构建排查) | `scripts_v2/full_cpp_sweep.py` | 全 PASS → 全 cpp 构建 → baseline fix 子流程(extract_loop → tdd → reconvert) → 重构建循环 |
 | **find_bad_apples**(二分定位) | `find_bad_apples.py` | prepare → bisect_loop → [split → batch_loop → [batch_build → batch_classify → checkpoint]] → report |
 
-共享:三个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
-tdd 流程被 edd 的 fix 子流程复用(et_tdd 模块调 `scripts_v2/tdd_loop.py`,
-不传案例名 —— tdd 全量清空 todo_v2.md 的所有 open 条目)。
+共享:四个流程复用 runner/verify/build/bench/gap/report/todo_v2 等全部库层;
+tdd 流程被 edd 与 full-cpp sweep 的 fix 子流程复用(et_tdd 模块调
+`scripts_v2/tdd_loop.py`,不传案例名 —— tdd 全量清空 todo_v2.md 的所有
+open 条目)。edd 的 baseline 只做现状确认(构建+benchmark 报告),不自动
+修复 —— 全 cpp 构建的修复走 `full_cpp_sweep.py`。
 
 ### 新增一个流程
 

@@ -52,8 +52,17 @@ def test_load_or_init_state_missing(tmp_path):
 
 
 # ── _build_all_cpp ────────────────────────────────────────────
+def _ready_candidates(tmp_path):
+    """Make a fake ctx's cpp_candidates exist with pipeline output."""
+    d = tmp_path / 'cpp_candidates'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / '_pipeline_done').touch()
+    return d
+
+
 def test_build_all_cpp_delegates_mixed_build(tmp_path):
     calls = {}
+    _ready_candidates(tmp_path)
 
     class Builder:
         def _build_mixed(self, build_dir, state, jobs, fflags, cxxflags,
@@ -85,6 +94,7 @@ def test_build_all_cpp_reconciles_before_build(tmp_path, monkeypatch):
     so a stale .cpp (src/ newer than cpp_candidates) is purged and
     reconverted before the build consumes it."""
     calls = []
+    _ready_candidates(tmp_path)
 
     class Builder:
         def _build_mixed(self, *a, **k):
@@ -111,6 +121,105 @@ def test_build_all_cpp_reconciles_before_build(tmp_path, monkeypatch):
     ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
     assert ok and out == 'ok'
     assert calls == ['reconcile', 'build']
+
+
+def test_build_all_cpp_converts_when_candidates_missing(tmp_path, monkeypatch):
+    """cpp_candidates missing → f2c conversion runs before the build
+    (mirrors edd's f2c action; reconcile only handles stale output, so
+    a fresh target would otherwise build every stem as Fortran)."""
+    calls = []
+    assert not (tmp_path / 'cpp_candidates').exists()
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return True, 'ok'
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        incr = True
+        args = Args()
+        fflags = ['-O0']
+        cxxflags = ['-std=c++17']
+
+    def fake_f2c_run(ctx, **kw):
+        calls.append('f2c')
+
+    monkeypatch.setattr(sweep.f2c, 'run', fake_f2c_run)
+    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
+                        lambda ctx: False)
+    ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
+    assert ok and out == 'ok'
+    assert calls == ['f2c', 'build']
+
+
+def test_build_all_cpp_converts_when_candidates_empty(tmp_path, monkeypatch):
+    """cpp_candidates exists but has no output (no .cpp, no sentinel —
+    e.g. an interrupted reconvert) → f2c conversion runs before build."""
+    calls = []
+    (tmp_path / 'cpp_candidates').mkdir()
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return True, 'ok'
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        incr = True
+        args = Args()
+        fflags = ['-O0']
+        cxxflags = ['-std=c++17']
+
+    monkeypatch.setattr(sweep.f2c, 'run', lambda ctx, **kw: calls.append('f2c'))
+    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
+                        lambda ctx: False)
+    ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
+    assert ok and out == 'ok'
+    assert calls == ['f2c', 'build']
+
+
+def test_build_all_cpp_skips_convert_when_candidates_ready(tmp_path,
+                                                          monkeypatch):
+    """cpp_candidates with pipeline output (sentinel present) → no f2c
+    conversion, straight to reconcile + build."""
+    calls = []
+    _ready_candidates(tmp_path)
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return True, 'ok'
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        builder = Builder()
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        incr = True
+        args = Args()
+        fflags = ['-O0']
+        cxxflags = ['-std=c++17']
+
+    monkeypatch.setattr(sweep.f2c, 'run',
+                        lambda ctx, **kw: calls.append('f2c'))
+    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
+                        lambda ctx: False)
+    ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
+    assert ok and out == 'ok'
+    assert calls == ['build']
 
 
 # ── _run_baseline_fix ─────────────────────────────────────────
@@ -311,6 +420,7 @@ def test_build_ok_without_benchmark_no_fix(tmp_path):
         fflags = []
         cxxflags = []
 
+    _ready_candidates(tmp_path)
     ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
     assert ok and status == ''
 
@@ -340,6 +450,7 @@ def test_benchmark_pass_is_success(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
                         lambda *a, **k: ('PASS: 129', True))
+    _ready_candidates(tmp_path)
     ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
     assert ok and status == ''
 
@@ -369,6 +480,7 @@ def test_benchmark_diff_triggers_fix(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
                         lambda *a, **k: ('PASS: 120\nFAIL some_test\n', False))
+    _ready_candidates(tmp_path)
     ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
     assert not ok
     assert status == st.STATE_DIFF
@@ -398,6 +510,7 @@ def test_benchmark_crash_triggers_fix(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
                         lambda *a, **k: ('CRASHED(3)\n', False))
+    _ready_candidates(tmp_path)
     ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
     assert not ok
     assert status == st.STATE_CRASHED
@@ -426,6 +539,7 @@ def test_build_fail_with_benchmark_is_build_fail(tmp_path, monkeypatch):
     ran = {'n': 0}
     monkeypatch.setattr(sweep.bench, 'run_benchmark_suite',
                         lambda *a, **k: ran.__setitem__('n', 1) or ('', True))
+    _ready_candidates(tmp_path)
     ok, out, status = sweep._build_and_maybe_benchmark(Ctx(), {'a': 'PASS'})
     assert not ok
     assert status == st.STATE_BUILD

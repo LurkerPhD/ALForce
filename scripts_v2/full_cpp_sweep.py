@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 
 from agent_runner import list_agent_names  # noqa: E402
 
-from edd import bench, config, count, log, reconcile, state as st  # noqa: E402
+from edd import bench, config, count, f2c, log, reconcile, state as st  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow modules)
@@ -67,8 +67,30 @@ def _set_all_pass(ctx) -> dict[str, str]:
     return stem_status
 
 
+def _ensure_cpp_candidates(ctx) -> None:
+    """Run the f2c conversion when cpp_candidates is missing or empty.
+
+    reconcile.check_and_reconcile only handles *stale* output; a missing
+    or empty cpp_candidates (fresh target, or a purged/interrupted
+    reconvert) makes it return early without reconverting, so the build
+    would silently consume nothing (every stem falls back to Fortran).
+    Mirror edd's f2c action: convert first, then let reconcile handle
+    staleness.
+    """
+    cpp = ctx.cpp_candidates
+    if cpp.exists() and (any(cpp.rglob('*.cpp'))
+                         or (cpp / '_pipeline_done').exists()):
+        return
+    log.info("cpp_candidates missing/empty — running f2c conversion ...")
+    f2c.run(ctx, reset=False, force=False, timeout=7200, explicit=False)
+
+
 def _build_all_cpp(ctx, stem_status: dict[str, str]) -> tuple[bool, str]:
     """Build every stem from its .cpp (PASS+WIP == the whole tree)."""
+    # Mirror edd's f2c action: convert first when cpp_candidates is
+    # missing/empty, then reconcile staleness, so every build attempt
+    # consumes fresh output.
+    _ensure_cpp_candidates(ctx)
     # Same staleness guard as edd_loop's bl_setup / stem_reconcile_setup:
     # if src/ .py or runtime .h is newer than cpp_candidates, purge and
     # reconvert before building, so the build never consumes stale output.

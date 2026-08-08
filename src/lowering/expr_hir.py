@@ -1138,12 +1138,17 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
         # whose declaration could be crossed by a preceding GOTO.
         return CppFunctionCall(name=_rn("ido_ref"), args=ido_args, is_intrinsic=True)
 
-    # Build lambda body: single expr → return it; multiple → std::make_tuple
+    # Build lambda body: single expr → return it; multiple → tuple.
+    # READ must write results back into the original variables, so it uses
+    # std::forward_as_tuple (reference-preserving); WRITE/PRINT only reads
+    # values, so it uses std::make_tuple (value copy, safe with
+    # value-capture lambda).
     if len(body_exprs) == 1:
         body_inner = body_exprs[0]
     else:
         args = ", ".join(b.render() for b in body_exprs)
-        body_inner = CppLiteral(value=f"std::make_tuple({args})")
+        tuple_fn = "std::forward_as_tuple" if ctx.is_read_context else "std::make_tuple"
+        body_inner = CppLiteral(value=f"{tuple_fn}({args})")
 
     # Lambda: [&](int i){ return body; } for READ (need to write into captured
     # references), [=](int i){ return body; } for WRITE/PRINT (value capture

@@ -51,6 +51,9 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
     const char* p = fmt;
     if (*p == '(') p++;
     while (*p && *p != ')') {
+        // Fortran format processor ignores blanks between edit descriptors
+        while (*p == ' ') p++;
+        if (!*p || *p == ')') break;
         if (*p == ',') { p++; continue; }
         if (*p == '/') { p++; continue; }
         if (*p == ':') { p++; continue; }
@@ -61,13 +64,15 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
         if (!c || c == ')' || c == ',') break;
         switch (c) {
             case 'I': case 'i':
-                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                { int w = 0; p++; while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (w == 0) w = 12;
                   for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + int_fmt.substr(1);
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
-                { int w = 0, d = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                { int w = 0, d = 0; p++; while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                   if (w == 0) w = 12;
                   // Use %wlf for scanf. The decimal count is stored separately
@@ -76,7 +81,8 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 }
                 break;
             case 'A': case 'a':
-                { int w = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                { int w = 0; p++; while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   for (int r = 0; r < repeat; r++) {
                     if (w == 0) result += "%c";  // no width: read to end of record
                     else result += "%" + std::to_string(w) + "c";
@@ -88,7 +94,8 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 break;
             case 'X': case 'x': p++; break;
             case 'G': case 'g':
-                { int w = 0, d = 0; p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                { int w = 0, d = 0; p++; while (*p == ' ') p++;
+                  while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                   for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "lg";
                 }
@@ -380,11 +387,11 @@ struct read_builder {
     std::string r_specs[32];             // individual scanf specifiers like "%3d"
     bool specs_parsed = false;
     bool _spec_record_break[32] = {false}; // true = read a new record before this spec
+    int _spec_x_skip[32] = {0};            // X-editing width to skip before this spec
 
     // ── Record-based read state ──
     char _record_buf[1024];
     int _record_offset = 0;
-    int _x_skip = 0;                 // cumulative X-skip (pre-computed from format)
 
     // ── BN/BZ blank mode and P-scale factor ──
     int _blank_mode = 0;             // 0=default, 1=BN (blanks nullified), 2=BZ (blanks as zeros)
@@ -402,7 +409,7 @@ struct read_builder {
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _x_skip = 0; _blank_mode = 0; _scale_factor = 0; }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _blank_mode = 0; _scale_factor = 0; }
 
     // ── List-directed constructor ──
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; }
@@ -415,8 +422,7 @@ struct read_builder {
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
-          _record_offset(other._record_offset), _x_skip(other._x_skip),
-          _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
+          _record_offset(other._record_offset), _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
@@ -441,7 +447,6 @@ struct read_builder {
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
-            _x_skip = other._x_skip;
             _blank_mode = other._blank_mode;
             _scale_factor = other._scale_factor;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
@@ -462,11 +467,15 @@ struct read_builder {
         if (!fmt) return;
         const char* p = fmt;
         int spec_count = 0;
+        int pending_x = 0;   // X-editing width accumulated before the next data spec
         while (*p && *p != ')') {
             if (*p == '(' || *p == ',' || *p == ' ') { p++; continue; }
             if (*p == '/') {
-                // '/' means a record break before the NEXT data item
+                // '/' means a record break before the NEXT data item.
+                // A new record starts at offset 0, so the X accumulation
+                // resets as well.
                 _spec_record_break[spec_count] = true;
+                pending_x = 0;
                 p++;
                 continue;
             }
@@ -483,27 +492,39 @@ struct read_builder {
             if (!*p || *p == ')') break;
             char c = (char)toupper((unsigned char)*p);
             if (c == 'I' || c == 'F' || c == 'E' || c == 'D' || c == 'A' ||
-                c == 'L' || c == 'G' || c == 'B' || c == 'O' || c == 'Z') {
-                // Data edit descriptor → consumes spec_count items
+                c == 'L' || c == 'G') {
+                // Data edit descriptor → consumes spec_count items.
+                // Kept in sync with the descriptors that
+                // fortran_format_to_scanf actually emits (the scanf
+                // translation is the consumer authority).
                 p++;
+                while (*p == ' ') p++;  // blanks are ignored by the format processor
                 while (*p >= '0' && *p <= '9') p++; // width
                 if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
+                for (int r = 0; r < repeat; r++)
+                    _spec_x_skip[spec_count + r] = pending_x;
                 spec_count += repeat;
+                pending_x = 0;
             } else if (c == 'X') {
                 p++;
-                // X skip: no spec counted
+                // X skip: accumulate width for the next data spec
+                pending_x += repeat;
             } else if (c == 'P') {
                 p++;
                 // scale factor: no spec counted
             } else if (c == 'H') {
                 p++;
-                // Hollerith: skip repeat chars
+                // Hollerith: skip repeat chars (also skipped in the record)
                 int hc = repeat;
                 while (*p && hc > 0) { p++; hc--; }
+                pending_x += repeat;
             } else if (c == '\'' || c == '"') {
-                // String literal
+                // String literal: its characters occupy input width and are
+                // skipped in the record, like X editing.
                 char q = c; p++;
+                const char* lit_start = p;
                 while (*p && *p != q) p++;
+                pending_x += (int)(p - lit_start);
                 if (*p) p++;
             } else if (c == ':' || c == '$') {
                 p++;
@@ -747,15 +768,14 @@ struct read_builder {
             // (one fgets line = one Fortran formatted record)
             if (!specs_parsed) {
                 specs_parsed = true;
-                // Pre-compute cumulative X-skip count from format string
-                _x_skip = 0;
+                // Pre-compute BN/BZ blank mode and P-scale factor from format string
                 _blank_mode = 0;
                 _scale_factor = 0;
                 {
                     const char* fp = fmt;
                     while (*fp) {
                         if (*fp == '(' || *fp == ')' || *fp == ',' || *fp == ' ') { fp++; continue; }
-                        if (*fp == '/') { fp++; _x_skip = 9999; break; } // would need new record
+                        if (*fp == '/') { fp++; break; } // would need new record
                         // Handle signed scale factor: +kP or -kP
                         int sign = 1;
                         if (*fp == '+' || *fp == '-') {
@@ -768,7 +788,6 @@ struct read_builder {
                         if (!*fp) break;
                         char c = *fp;
                         if (c == 'x' || c == 'X') {
-                            _x_skip += repeat;
                             fp++;
                         } else if (c == 'b' || c == 'B') {
                             fp++;
@@ -849,7 +868,7 @@ struct read_builder {
                         _record_buf[len-1] = '\0';
                 }
                 // Apply pre-computed X-skip offset
-                _record_offset = _x_skip;
+                _record_offset = 0;
             }
             // Format reversion: if all format specs consumed but more items
             // remain, read next record and reset to start of format
@@ -858,7 +877,7 @@ struct read_builder {
                 _record_offset = 0;
                 bool _next = _read_next_record();
                 if (_next) {
-                    _record_offset = _x_skip;
+                    _record_offset = 0;
                 } else {
 #if defined(F2C_COMPILER_GFORTRAN)
                     // gfortran internal files: no more records → re-read from
@@ -881,6 +900,8 @@ struct read_builder {
             }
             // Read the next value
             if (item_index < n_specs) {
+                // Apply X-editing skip accumulated before this spec (1X, 3X, ...)
+                _record_offset += _spec_x_skip[item_index];
                 if constexpr (is_fstring<T>::value) {
                     // A format: Fortran reads w characters from the record.
                     // If the record has fewer than w characters (and PAD='YES',
@@ -1293,6 +1314,77 @@ inline read_builder read(int unit) {
             r.is_unformatted = true;
     } catch (...) {}
     return r;
+}
+
+// ── Hollerith format from integer array ──
+// Fortran:  INTEGER FRMT(10);  READ(U, FRMT, ERR=...) BUF
+// C++:      f2c::read(7, frmt), buf;
+// The format characters are packed into the integer array words by
+// f2c::hollerith<f2c_integer>; decode the bytes back into a format
+// string.  Mirrors the WRITE-side overloads in write.h.
+template<int N>
+inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+    static thread_local char _fmt_buf[65];  // enough for reasonable format (8 int64 = 64 chars + NUL)
+    int pos = 0;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)) && pos < 64; ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf[pos++] = c;
+        }
+    }
+    // Trim trailing spaces
+    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
+    _fmt_buf[pos] = '\0';
+    return read_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
+// ── Hollerith format from REAL array ──
+// NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
+// characters are packed into the REAL bit pattern by f2c::hollerith
+// <f2c_real>).  Decode the bytes back into a format string.
+template<int N>
+inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+    static thread_local char _fmt_buf[65];  // enough for reasonable format
+    int pos = 0;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+        f2c_real fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_real)];
+        std::memcpy(bytes, &fval, sizeof(f2c_real));
+        for (size_t bi = 0; bi < sizeof(f2c_real) && pos < 64; ++bi) {
+            char c = bytes[bi];
+            if (c == '\0') break;
+            _fmt_buf[pos++] = c;
+        }
+    }
+    // Trim trailing spaces
+    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
+    _fmt_buf[pos] = '\0';
+    return read_builder(units().get_fp(unit), _fmt_buf, unit);
+}
+
+// ── Character array format ──
+// Fortran:  CHARACTER*1 FMT(10);  READ(U, FMT) val
+// C++:      f2c::read(7, fmt), val;
+// A CHARACTER array may serve as the format specification: its elements
+// are concatenated (in array order, each at its declared length) into a
+// format string.  Trailing blanks in a format specification are ignored
+// by the Fortran format processor, so they are trimmed here.
+template<size_t M, int N>
+inline read_builder read(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        const f2c::fstring<M>& el = fmt_arr[ai];
+        _fmt_buf.append(el.data(), M);
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // Read from internal file (CHARACTER variable)

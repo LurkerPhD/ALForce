@@ -25,7 +25,9 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                                 HirSubstringRef, HirAssignment, HirCall,
                                 HirCallArg, HirFunctionCall, HirIoStmt,
-                                HirDoLoop)
+                                HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
+                                HirGoto, HirSelectCase, HirWhere, HirElsewhere,
+                                HirForall, HirPointerAssignment, HirAllocate)
 
     names: Set[str] = set()
 
@@ -51,29 +53,76 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
             _visit_expr(stmt.target)
             _visit_expr(stmt.value)
 
-        # HirIoStmt — io_list contains variable names
+        # HirIoStmt — io_list contains variable names; fmt/rec/file
+        # specifier expressions are variable uses too
         if isinstance(stmt, HirIoStmt):
             for item in getattr(stmt, 'io_list', []):
                 if isinstance(item, str):
                     names.add(item.lower())
                 elif hasattr(item, 'name') and item.name:
                     names.add(item.name.lower())
+            _visit_expr(stmt.fmt_expr)
+            _visit_expr(stmt.rec)
+            _visit_expr(stmt.file_expr)
 
         # HirDoLoop — the loop variable is a variable reference (e.g.
         # DO 100 IF = 1, N → 'if' must be collected so it gets the same
         # cpp_name (safe_ident) as the references inside the body); the
         # start/end/step expressions may reference PARAMETERs (e.g.
         # DO 100 I = 1, MAXFCB → 'maxfcb' must be collected so a consumer
-        # unit emits its extern declaration)
+        # unit emits its extern declaration).  A DO WHILE condition is a
+        # variable use just like any other expression.
         if isinstance(stmt, HirDoLoop):
             if stmt.var_name:
                 names.add(stmt.var_name.lower())
             for _e in (stmt.start, stmt.end, stmt.step):
                 _visit_expr(_e)
+            _visit_expr(stmt.while_condition)
 
-        # Recursion into sub-blocks
-        for attr in ('body', 'then_body', 'else_body', 'elseif_bodies',
-                     'elsewhere_body', 'where_body'):
+        # Condition / selector expressions — a variable referenced ONLY in a
+        # condition (IF / ELSE IF / arithmetic IF / DO WHILE / SELECT CASE /
+        # WHERE mask / computed GOTO / FORALL mask / pointer target) is still
+        # a variable use: its declaration must survive even when the name
+        # collides with a project-wide procedure name (used_as_variable
+        # annotation drives the lowering declaration guard).
+        if isinstance(stmt, HirIf):
+            _visit_expr(stmt.condition)
+        elif isinstance(stmt, HirElseIf):
+            _visit_expr(stmt.condition)
+        elif isinstance(stmt, HirArithmeticIf):
+            _visit_expr(stmt.condition)
+        elif isinstance(stmt, HirGoto):
+            _visit_expr(stmt.computed_expr)
+        elif isinstance(stmt, HirSelectCase):
+            _visit_expr(stmt.expression)
+            for _c in getattr(stmt, 'cases', []) or []:
+                for _sel in getattr(_c, 'selectors', []) or []:
+                    _visit_expr(_sel.low)
+                    _visit_expr(_sel.high)
+        elif isinstance(stmt, HirWhere):
+            _visit_expr(stmt.mask)
+        elif isinstance(stmt, HirElsewhere):
+            _visit_expr(stmt.mask)
+        elif isinstance(stmt, HirForall):
+            for _idx in getattr(stmt, 'indices', []) or []:
+                _visit_expr(_idx.start)
+                _visit_expr(_idx.end)
+                _visit_expr(_idx.step)
+            _visit_expr(stmt.mask)
+        elif isinstance(stmt, HirPointerAssignment):
+            _visit_expr(stmt.target)
+            for _b in getattr(stmt, 'array_bounds', []) or []:
+                _visit_expr(_b)
+        elif isinstance(stmt, HirAllocate):
+            for _al in getattr(stmt, 'allocations', []) or []:
+                for _sh in getattr(_al, 'shape', []) or []:
+                    _visit_expr(_sh)
+
+        # Recursion into sub-blocks (including ELSE IF chains, CASE bodies,
+        # WHERE/ELSEWHERE bodies and SELECT CASE default blocks)
+        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
+                     'cases', 'default_body', 'elsewhere',
+                     'elseif_bodies', 'elsewhere_body', 'where_body'):
             block = getattr(stmt, attr, None)
             if isinstance(block, list):
                 for s in block:

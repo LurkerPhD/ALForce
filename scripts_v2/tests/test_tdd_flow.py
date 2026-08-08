@@ -15,7 +15,7 @@ from edd import agent as agent_mod  # noqa: E402
 from edd import report as report_mod  # noqa: E402
 from edd import todo_v2  # noqa: E402
 from edd import verify  # noqa: E402
-from edd.mod import ABORT, EXIT, FlowCtx, run_flow  # noqa: E402
+from edd.mod import ABORT, EXIT, NEXT, RETRY, FlowCtx, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402
 
 
@@ -236,6 +236,30 @@ def test_unit_kind_dispatch(flow_env):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+
+
+def test_unit_pytest_dispatches_by_test_not_id(flow_env, monkeypatch):
+    """unit_pytest must run the REAL unit test file, not the (possibly
+    suffixed) todo id.  et_commit suffixes the id on a todo collision
+    (gap_xxx_2) while `test` stays the real name; dispatching by id would
+    pytest a nonexistent tests/unit/<id>.py and never pass."""
+    ctx, root = flow_env
+    entries = todo_v2.parse(root / 'todo_v2.md')
+    entries[0].id = 'test_gap_abc_2'     # collision-suffixed id
+    entries[0].test = 'test_gap_abc'     # real unit test file name
+    entries[0].kind = 'unit'
+    todo_v2.write(root / 'todo_v2.md', entries)
+    # only the real unit test file exists on disk
+    (root / 'tests' / 'unit').mkdir(parents=True, exist_ok=True)
+    real = root / 'tests' / 'unit' / 'test_gap_abc.py'
+    real.write_text('assert False')
+    seen = []
+    monkeypatch.setattr(verify, 'verify_unit_test_fails',
+                        lambda path: (seen.append(path), False)[1])
+    ctx.entry = entries[0]
+    sig = tdd_mods.unit_pytest(ctx)
+    assert sig == NEXT            # verified against the real file → passes
+    assert seen == [real]         # never touched the nonexistent _2 file
 
 
 def test_full_regression_syncs_todo(tmp_project, monkeypatch):

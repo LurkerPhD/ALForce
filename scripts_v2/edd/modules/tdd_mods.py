@@ -138,7 +138,12 @@ def check_git_guard(ctx) -> str:
 
 @register
 def unit_pytest(ctx) -> str:
-    test_file = ctx.root / 'tests' / 'unit' / f'{ctx.entry.id}.py'
+    # Dispatch by `test` (the real unit test file name), not `id` — in the
+    # error-to-test flow et_commit may suffix the id on a todo collision
+    # (gap_xxx_2) while `test` stays the real name; dispatching by id would
+    # run pytest on a nonexistent tests/unit/<id>.py and never pass (same
+    # class of bug as verify_regression, fixed for e2e).
+    test_file = ctx.root / 'tests' / 'unit' / f'{ctx.entry.test or ctx.entry.id}.py'
     still_fails = verify.verify_unit_test_fails(test_file)
     if still_fails:
         return RETRY

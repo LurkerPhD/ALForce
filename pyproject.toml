@@ -1,0 +1,35 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+    "build_*",
+    ".f2c_output",
+    "benchmarks",
+]
+
+# Conservative rule set: focus on real bugs (undefined names, unused
+# imports/variables, syntax-level issues) rather than style churn across the
+# large generated-code-adjacent modules.  E/F are pyflakes/pycodestyle core;
+# I (isort) and UP (pyupgrade) are intentionally NOT enabled — the codebase
+# predates them and enabling them would produce thousands of mechanical
+# edits unrelated to correctness.
+select = [
+    "E4", "E7", "E9",   # pycodestyle: line length / statement-level
+    "F",                # pyflakes: undefined names, unused imports, etc.
+]
+ignore = [
+    "E501",             # line length — the transpiler emits wide generated text
+    "F401",             # unused imports — lazy imports are intentional in this
+                        # codebase (breaking import cycles / avoiding startup cost)
+]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+follow_imports = "skip"
+check_untyped_defs = false
+disallow_untyped_defs = true
+exclude = [
+    "build_*",
+    "build_test_v2_*",
+]

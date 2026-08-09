@@ -128,6 +128,30 @@ class TestDictProtocol:
         assert "x" in names and "g" in names
         assert len(st) == len(names)
 
+    def test_bool_does_not_rebuild_merged_view(self, monkeypatch):
+        """Truthiness must not rebuild the O(n) merged view.
+
+        Guards the hot pattern ``sym = gs.lookup(n) if gs else None`` used at
+        every CALL/function-reference site in lowering and cross-file passes.
+        If truthiness routes through ``__len__`` -> ``_merged()``, a large
+        project (thousands of units) degrades to quadratic time (regression
+        from commit 39fff565 removing ``__bool__``: 30 files 0.19s in
+        ``_merged`` -> 300 files 69s).
+        """
+        st = ScopedSymbolTable()
+        for i in range(100):
+            st.enter_scope(f"u{i}")
+            st.declare_current(f"v{i}", _sym(f"v{i}"))
+
+        def _boom():
+            raise AssertionError(
+                "_merged() must not run for a truthiness check")
+
+        monkeypatch.setattr(st, "_merged", _boom)
+        assert bool(st) is True
+        assert st                        # plain truthiness in a condition
+        assert (st or "fallback") is st  # ``gs or {}``-style consumer guard
+
     def test_setitem_writes_current_scope(self):
         st = ScopedSymbolTable()
         st.enter_scope("sub")

@@ -7,7 +7,7 @@ the C++ source text, given a type-to-string emitter function.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, Callable, List, Union, TYPE_CHECKING
+from typing import Optional, Callable, List, Union, Any, TYPE_CHECKING
 
 from src.abi.names import (
     F2C_ARG_WRAPPER,
@@ -30,6 +30,7 @@ class CppExpression:
     
     from semantic analysis, for use in type-aware code generation.
     """
+    source_loc: Any = None  # SourceLocation of the originating Fortran expr
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         """Render this expression to C++ source text."""

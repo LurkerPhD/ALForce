@@ -10,7 +10,7 @@ Previously this logic lived outside the pipeline in step6 (now step6_transpile.p
 from __future__ import annotations
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.emitter import emit_translation_unit, emit_header
+from src.cpp_ir.emitter import emit_translation_unit, emit_header, extract_line_map
 
 
 class EmitPass(Pass):
@@ -37,14 +37,16 @@ class EmitPass(Pass):
 
         for tu in cpp_units:
             sp = tu.source_path
+            cpp_src = emit_translation_unit(
+                tu,
+                compiler=ctx.fortran_compiler,
+                int_width=ctx.int_width,
+                real_width=ctx.real_width,
+            )
             emitted[sp] = {
-                "cpp": emit_translation_unit(
-                    tu,
-                    compiler=ctx.fortran_compiler,
-                    int_width=ctx.int_width,
-                    real_width=ctx.real_width,
-                ),
+                "cpp": cpp_src,
                 "h": emit_header(tu),
+                "map": extract_line_map(cpp_src),
             }
 
         ctx._emitted = emitted

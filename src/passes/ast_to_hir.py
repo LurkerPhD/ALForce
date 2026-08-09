@@ -1512,6 +1512,18 @@ class FortranASTToHIRPass(Pass):
     # ═══════════════════════════════════════════════════════════════
 
     def _convert_expr(self, node) -> Optional[HirExpr]:
+        """Convert a dict-AST expression node to HIR, preserving its source
+        position for diagnostics and the source-mapping table (audit A1)."""
+        result = self._convert_expr_inner(node)
+        if result is not None and isinstance(node, dict):
+            result.source_loc = SourceLocation(
+                file=node.get("source_file", "") or "",
+                line=node.get("line", 0) or 0,
+                col=node.get("col", 0) or 0,
+            )
+        return result
+
+    def _convert_expr_inner(self, node) -> Optional[HirExpr]:
         if node is None:
             return None
         if not isinstance(node, dict):

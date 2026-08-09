@@ -582,6 +582,7 @@ class HirExpr:
     """Base class for HIR expressions.  Every expression has a
     fully-resolved ``cpp_type``."""
     cpp_type: Optional[CppType] = None
+    source_loc: Any = None  # SourceLocation for diagnostics / source mapping
 
 
 @dataclass
@@ -659,4 +660,3 @@ class HirImpliedDo(HirExpr):
 class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
     elements: List[HirExpr] = field(default_factory=list)
-

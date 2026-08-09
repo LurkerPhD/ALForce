@@ -100,6 +100,7 @@ class CppStatement:
     Provides ``to_dict()`` / ``from_dict()`` for uniform serialization
     across the entire CppIR node hierarchy (see architecture audit M-4).
     """
+    source_loc: Any = None  # SourceLocation of the originating Fortran stmt
 
     def to_dict(self) -> dict:
         """Recursively serialize this node and its children to a plain dict.

@@ -7,6 +7,7 @@ No shared mutable state between calls.
 
 from __future__ import annotations
 import os
+import re
 from typing import List, Optional, Set
 
 from src.cpp_ir.cpp_types import (
@@ -41,6 +42,70 @@ def emit_type(t) -> str:
     """Lazy wrapper around ``src.abi.types.type_to_string``."""
     from src.abi.types import type_to_string
     return type_to_string(t)
+
+
+class _LineBuffer(list):
+    """A list of emitted source lines carrying per-emission state.
+
+    ``last_loc`` tracks the most recent ``#line`` source position so the
+    stateless emitter can dedupe consecutive directives without any
+    module-level mutable state (each emit call owns its own buffer).
+    """
+
+    last_loc: Optional[tuple] = None
+
+
+_LINE_DIRECTIVE_RE = re.compile(
+    r'^#line\s+(\d+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*$', re.MULTILINE)
+
+
+def extract_line_map(cpp_text: str) -> List[dict]:
+    """Extract the Fortran source mapping from emitted ``#line`` directives.
+
+    Returns a list of ``{"out_line", "in_file", "in_line"}`` entries, one per
+    ``#line`` directive in the generated ``.cpp``.  ``out_line`` is the 1-based
+    line in the generated file where the directive appears; ``in_line`` is the
+    1-based line in the Fortran source (``in_file``).
+    """
+    out = []
+    for m in _LINE_DIRECTIVE_RE.finditer(cpp_text):
+        in_line = int(m.group(1))
+        in_file = (m.group(2) or "").replace('\\\\', '\\').replace('\\"', '"')
+        out_line = cpp_text.count("\n", 0, m.start()) + 1
+        out.append({"out_line": out_line, "in_file": in_file,
+                    "in_line": in_line})
+    return out
+
+
+def _emit_source_line_directive(stmt, lines: List[str]) -> None:
+    """Emit a ``#line`` directive when the statement's Fortran source
+    position advances (audit A1 — source mapping for debugging).
+
+    ``#line`` is a standard C/C++ preprocessor directive: it changes the
+    reported ``__FILE__``/``__LINE__`` for the remainder of the TU without
+    affecting the generated program's behavior, giving debuggers and error
+    messages the originating Fortran position.
+    """
+    loc = getattr(stmt, 'source_loc', None)
+    if loc is None:
+        return
+    file = getattr(loc, 'file', '') or ''
+    line = getattr(loc, 'line', 0) or 0
+    if not line:
+        return
+    last = getattr(lines, 'last_loc', None)
+    cur = (file, line)
+    if last == cur:
+        return
+    if file:
+        esc = file.replace('\\', '\\\\').replace('"', '\\"')
+        lines.append(f'#line {line} "{esc}"')
+    else:
+        lines.append(f'#line {line}')
+    try:
+        lines.last_loc = cur
+    except AttributeError:
+        pass  # plain list buffer (no mapping tracking) — directive still emitted
 
 
 # ── Statement / body emission helpers ───────────────────────────
@@ -662,6 +727,7 @@ def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int) -> None:
 
 def _emit_statement(stmt: CppStatement, lines: List[str], indent: int) -> None:
     """Dispatch to the right emitter based on type."""
+    _emit_source_line_directive(stmt, lines)
     # Type → emitter registry (H10): replaces the 23-branch isinstance chain.
     handler = _EMIT_STMT_DISPATCH.get(type(stmt))
     if handler is not None:
@@ -1150,7 +1216,7 @@ def _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen: Set[str]) -> List[str]:
 def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
                           int_width: int = 4, real_width: int = 4) -> str:
     """Emit the full ``.cpp`` file."""
-    lines: List[str] = []
+    lines: List[str] = _LineBuffer()
     _emit_translation_header(tu, compiler, int_width, real_width, lines)
 
     # Global vars: definitions in .cpp (extern+init or static)

@@ -3,7 +3,7 @@ Step 6: TRANSPILE — Run the full 38-pass pipeline: parse.json → HIR → CppI
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os
+import sys, os, json
 
 import argparse
 from typing import List
@@ -123,6 +123,12 @@ def _write_output_files(emitted, inplace, src_dir_map, output_dir,
 
         with open(p_cpp, "w") as f: f.write(cpp_src); outputs.append(p_cpp)
         with open(p_h, "w") as f: f.write(hdr_src); outputs.append(p_h)
+        line_map = src.get("map")
+        if line_map:
+            p_map = os.path.join(os.path.dirname(p_cpp), f"{base}.map.json")
+            with open(p_map, "w") as f:
+                json.dump(line_map, f, indent=1)
+            outputs.append(p_map)
 
         result_files.append({
             "file": f"{base}.cpp", "header": f"{base}.h",

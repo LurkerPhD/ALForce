@@ -122,6 +122,14 @@ def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
     This is the single entry point replacing ``_hir_expr_str``.
     Returns a typed CppExpression node — never a raw string.
     """
+    result = _lower_expr_impl(expr, ctx)
+    if result is not None and getattr(result, 'source_loc', None) is None:
+        result.source_loc = getattr(expr, 'source_loc', None)
+    return result
+
+
+def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
+    """Lower a HIR expression without source-location propagation."""
     if expr is None:
         return None
 

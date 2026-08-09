@@ -76,6 +76,18 @@ def lower_stmt(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
     Returns:
         List of CppStatement, or None if no-op (CONTINUE, FORMAT).
     """
+    stmts = _lower_stmt_impl(stmt, hu, ctx, declared, call_lowerer, flow_info)
+    if stmts:
+        src_loc = getattr(stmt, 'source_loc', None)
+        for s in stmts:
+            if s is not None and getattr(s, 'source_loc', None) is None:
+                s.source_loc = src_loc
+    return stmts
+
+
+def _lower_stmt_impl(stmt, hu, ctx: LowerContext, declared: Dict[str, Any],
+                     call_lowerer=None, flow_info=None) -> Optional[List[CppStatement]]:
+    """Lower a single HIR statement without source-location propagation."""
     from src.hir.nodes import HirFormat
 
     # ── Label handling ──

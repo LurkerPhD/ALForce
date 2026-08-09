@@ -169,7 +169,9 @@ def _write_module_stubs(module_stubs, output_dir, outputs):
         with open(stub_path, "w") as f: f.write(stub); outputs.append(stub_path)
 
 def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
-                             int8, real8, fc, fno_automatic):
+                             int8, real8, fc, fno_automatic,
+                             stop_after=None, pass_filter=None,
+                             bisect_limit=None, debug_pipeline=False):
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
@@ -182,6 +184,12 @@ def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
     pipeline = create_full_pipeline()
+    pipeline.stop_after = stop_after
+    pipeline.pass_filter = pass_filter
+    pipeline.bisect_limit = bisect_limit
+    if debug_pipeline:
+        pipeline.debug = True
+        pipeline.debug_dir = os.path.join(output_dir, "pass_dumps")
     try:
         # fail_fast=False: a per-file lowering/validation failure must not
         # abort the whole batch — EmitPass still runs and emits every file
@@ -239,7 +247,8 @@ def run_transpile(work_dir, output_dir,
                  parse_result=None,
                  int8=False, real8=False,
                  fno_automatic=False, fc="gfortran",
-                 inplace=False) -> dict:
+                 inplace=False, stop_after=None, pass_filter=None,
+                 bisect_limit=None, debug_pipeline=False) -> dict:
     if not hasattr(run_transpile, "_log_setup"):
         setup_logging(work_dir, "step6_transpile")
         run_transpile._log_setup = True
@@ -253,7 +262,8 @@ def run_transpile(work_dir, output_dir,
 
     ctx, dc = _run_pipeline_and_report(
         work_dir, output_dir, parse_result, source_paths, int8, real8, fc,
-        fno_automatic)
+        fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
+        bisect_limit=bisect_limit, debug_pipeline=debug_pipeline)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(

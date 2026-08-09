@@ -296,6 +296,10 @@ class PassPipeline:
     passes: List[Pass] = field(default_factory=list)
     debug: bool = False
     debug_dir: str = "."
+    # ── Pass-level execution control (audit C2 / LLVM opt bisect) ──
+    stop_after: Optional[str] = None    # run this named pass, then stop
+    pass_filter: Optional[str] = None   # substring; only run matching passes
+    bisect_limit: Optional[int] = None  # stop after this many executed passes
 
     # ── AST lifecycle ──
     # After Phase 1 (AST→HIR) completes, the raw AST dict must be destroyed.
@@ -339,7 +343,10 @@ class PassPipeline:
         self._produced = {"parse_result"}  # initial input is always available
         data = initial_input
         agg_dc = DiagnosticCollector()
+        ran = 0
         for i, p in enumerate(self.passes):
+            if self.pass_filter and self.pass_filter not in p.name:
+                continue
             try:
                 if not self._dependency_gate(p):
                     continue
@@ -357,6 +364,11 @@ class PassPipeline:
             self._completed.add(p.name)
             self._produced.update(p.produces)
             data = self._maybe_purge_ast(i, ctx, result.output)
+            ran += 1
+            if self.stop_after and p.name == self.stop_after:
+                break
+            if self.bisect_limit is not None and ran >= self.bisect_limit:
+                break
         return PassResult.success(data, diagnostics=agg_dc)
 
     def _dependency_gate(self, p: Pass) -> bool:
@@ -374,6 +386,14 @@ class PassPipeline:
             print(f"[SKIP] {p.name} (unmet deps: {', '.join(sorted(unmet))})",
                   file=sys.stderr)
             return False
+        if self.pass_filter:
+            # Debug mode (audit C2): the user explicitly filtered the pass
+            # list, so a missing producer from a filtered-out pass is
+            # expected.  Warn and continue (LLVM `opt`-style) instead of
+            # failing — the hard gate remains the production contract.
+            print(f"[WARN] {p.name} running with unmet deps (pass-filter "
+                  f"active): {', '.join(sorted(unmet))}", file=sys.stderr)
+            return True
         raise PassDependencyError(
             f"{p.name} requires ctx fields not produced by any earlier pass: "
             f"{', '.join(sorted(unmet))}")
@@ -454,6 +474,8 @@ class PassPipeline:
             "pass": pass_name,
             "index": idx,
             "ctx": ctx_summary,
+            "hir": [repr(u) for u in (ctx.hir_units or [])],
+            "cpp_ir": [repr(u) for u in (ctx._cpp_units or [])],
         }
         try:
             with open(fpath, 'w') as f:

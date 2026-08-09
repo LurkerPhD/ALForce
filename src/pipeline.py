@@ -73,7 +73,10 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
-             quiet: bool = False, inplace: bool = False) -> Optional[dict]:
+             quiet: bool = False, inplace: bool = False,
+             stop_after: str = None, pass_filter: str = None,
+             bisect_limit: int = None,
+             debug_pipeline: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -87,6 +90,10 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             kwargs["fno_automatic"] = fno_automatic
             kwargs["fc"] = fc
             kwargs["inplace"] = inplace
+            kwargs["stop_after"] = stop_after
+            kwargs["pass_filter"] = pass_filter
+            kwargs["bisect_limit"] = bisect_limit
+            kwargs["debug_pipeline"] = debug_pipeline
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
         result = step_fn(**kwargs)
@@ -227,6 +234,14 @@ Examples:
                         help="Generate .cpp/.h next to original .f source files")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
+    parser.add_argument("--stop-after", default=None,
+                        help="Transpile: run the pipeline up to and including this pass name, then stop")
+    parser.add_argument("--pass-filter", default=None,
+                        help="Transpile: only run passes whose name contains this substring")
+    parser.add_argument("--bisect-limit", type=int, default=None,
+                        help="Transpile: stop after this many executed passes (opt-bisect style)")
+    parser.add_argument("--debug-pipeline", action="store_true",
+                        help="Transpile: write a per-pass JSON snapshot (HIR/CppIR repr) into <output-dir>/pass_dumps/")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Suppress all stdout output")
     return parser
@@ -319,7 +334,11 @@ def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
                 fc=args.fc,
                 include_dirs=args.include_dir,
                 quiet=args.quiet,
-                inplace=args.inplace)
+                inplace=args.inplace,
+                stop_after=args.stop_after,
+                pass_filter=args.pass_filter,
+                bisect_limit=args.bisect_limit,
+                debug_pipeline=args.debug_pipeline)
 
     if not args.quiet:
         print()

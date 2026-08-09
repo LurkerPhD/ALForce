@@ -6,7 +6,7 @@ Eliminates duplicate pipeline definitions.
 
 Pipeline::
 
-    Fortran AST (dict) → [38 passes] → C++ source text (ctx._emitted)
+    Fortran AST (dict) → [39 passes] → C++ source text (ctx._emitted)
 
     Adding a new pass?  Add it ONCE here and all consumers pick it up.
 """
@@ -58,15 +58,15 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 38-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 39-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-7   = AST→HIR  (8 analysis passes)
       2: passes 8-21  = cross-unit analysis (14 passes)
-      3: passes 22-27 = flow & ABI (6 passes)
-      4: passes 28-33 = storage & lowering (6 passes)
-      5: passes 34-36 = post-lowering fixups (3 passes)
-      6: pass  37     = emission (1 pass)
+      3: passes 22-28 = flow & ABI + pre-lowering HIR gate (7 passes)
+      4: passes 29-34 = storage & lowering (6 passes)
+      5: passes 35-37 = post-lowering fixups (3 passes)
+      6: pass  38     = emission (1 pass)
 
     After all Phase 2+ passes are migrated from raw AST to HIR,
     the AST is automatically purged after Phase 1 (pass index 7)
@@ -123,28 +123,29 @@ _PHASE3_PASSES = [
     GenericInterfaceResolvePass(), # 25 resolve generic interface calls
     ForwardDeclPass(),             # 26 cross-file forward declarations
     CrossFileIncludePass(),        # 27 cross-file #include directives
+    HIRValidationPass(),           # 28 pre-lowering HIR structural gate (audit C4)
 ]
 
 # ── Phase 4: Storage & lowering (6 passes) ──
 _PHASE4_PASSES = [
-    SaveParamPass(),               # 28 SAVE/PARAMETER symtab registration
-    ParamCollectPass(),            # 29 PARAMETER constant collection
-    BlockDataGenPass(),            # 30 BlockData constructor generation
-    CharToHollerithPass(),         # 31 CHARACTER→INTEGER → Hollerith
-    HollerithResolvePass(),        # 32 HOLLERITH→CHARACTER for CHARACTER targets
-    LowerToCppIRPass(),            # 33 Fortran → CppIR lowering
+    SaveParamPass(),               # 29 SAVE/PARAMETER symtab registration
+    ParamCollectPass(),            # 30 PARAMETER constant collection
+    BlockDataGenPass(),            # 31 BlockData constructor generation
+    CharToHollerithPass(),         # 32 CHARACTER→INTEGER → Hollerith
+    HollerithResolvePass(),        # 33 HOLLERITH→CHARACTER for CHARACTER targets
+    LowerToCppIRPass(),            # 34 Fortran → CppIR lowering
 ]
 
 # ── Phase 5: Post-lowering fixups (3 passes) ──
 _PHASE5_PASSES = [
-    CrayPointerFixupPass(),        # 34 Cray pointer fixup (post-lowering)
-    CommonDataInitPass(),          # 35 COMMON data initialization
-    WriteFuncHoistPass(),          # 36 hoist func calls from single-item WRITE
+    CrayPointerFixupPass(),        # 35 Cray pointer fixup (post-lowering)
+    CommonDataInitPass(),          # 36 COMMON data initialization
+    WriteFuncHoistPass(),          # 37 hoist func calls from single-item WRITE
 ]
 
 # ── Phase 6: Emission (1 pass) ──
 _PHASE6_PASSES = [
-    EmitPass(),                    # 37 CppIR → .cpp/.h source text
+    EmitPass(),                    # 38 CppIR → .cpp/.h source text
 ]
 
 _PIPELINE_PASSES = (_PHASE1_PASSES + _PHASE2_PASSES + _PHASE3_PASSES

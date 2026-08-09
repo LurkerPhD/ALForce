@@ -23,19 +23,19 @@ DeepF2C is a transpiler that converts **Fortran 77 / Fortran 90** source code
 
 ```
 Fortran .f → Lex → Parse → parse.json (dict AST)
-    → [38 passes] → C++ .cpp/.h
+    → [39 passes] → C++ .cpp/.h
 ```
 
-The 38 passes are grouped into 6 phases (see `src/passes/pipeline_def.py`):
+The 39 passes are grouped into 6 phases (see `src/passes/pipeline_def.py`):
 
 | Phase | Purpose | Pass range |
 |-------|---------|-----------|
 | 1 | AST → typed HIR | 0–7 (8 passes) |
 | 2 | Cross-unit analysis | 8–21 (14 passes) |
-| 3 | Flow & ABI analysis | 22–27 (6 passes) |
-| 4 | Storage & lowering → CppIR | 28–33 (6 passes) |
-| 5 | Post-lowering fixups | 34–36 (3 passes) |
-| 6 | CppIR → C++ source text | 37 (1 pass) |
+| 3 | Flow & ABI analysis + HIR gate | 22–28 (7 passes) |
+| 4 | Storage & lowering → CppIR | 29–34 (6 passes) |
+| 5 | Post-lowering fixups | 35–37 (3 passes) |
+| 6 | CppIR → C++ source text | 38 (1 pass) |
 
 After Phase 1 the raw dict AST is **purged**; every later pass operates on
 typed HIR nodes or derived `ctx.*` fields only.

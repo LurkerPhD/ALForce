@@ -15,7 +15,12 @@ from __future__ import annotations
 from typing import Dict, List, Set, Any
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirUnitKind, HirParam
+from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.hir.nodes import HirUnitKind, HirParam, HirCall, HirStmt
+
+
+# Fields on HirStmt subclasses that contain nested body lists to recurse into.
+_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'cases')
 
 
 class CalleeSignaturePass(Pass):
@@ -31,6 +36,7 @@ class CalleeSignaturePass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         callee_signatures: Dict[str, dict] = {}
         entry_names: Set[str] = set()
+        dc = DiagnosticCollector()
 
         for hu in ctx.hir_units:
             # Register the unit itself as a callable
@@ -76,9 +82,55 @@ class CalleeSignaturePass(Pass):
             # Recurse into CONTAINS for ENTRY/contained in modules
             self._scan_contains(hu, callee_signatures, entry_names)
 
+            # Audit C1: report call-site arity mismatches against the
+            # registered signatures (mixed-build ABI hazards).
+            self._check_unit_calls(hu, callee_signatures, dc)
+            for child in getattr(hu, 'contains', []):
+                self._check_unit_calls(child, callee_signatures, dc)
+
         ctx.callee_signatures = callee_signatures
         ctx.entry_names = entry_names
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=dc)
+
+    def _check_unit_calls(self, hu, callee_signatures: dict,
+                          dc: DiagnosticCollector) -> None:
+        """Walk HIR statements, warning on call arity mismatches."""
+        self._scan_calls(getattr(hu, 'body', []), callee_signatures, dc)
+
+    def _scan_calls(self, body: list, callee_signatures: dict,
+                    dc: DiagnosticCollector) -> None:
+        """Recursively scan statements for CALL arity mismatches."""
+        for stmt in body:
+            if not isinstance(stmt, HirStmt):
+                continue
+            if isinstance(stmt, HirCall):
+                callee = stmt.name.lower()
+                info = callee_signatures.get(callee)
+                if info:
+                    declared = len(info["params"])
+                    nargs = len(stmt.args)
+                    if nargs > declared:
+                        dc.warning(
+                            "C001",
+                            f"call to '{callee}' passes {nargs} argument(s) "
+                            f"but its declaration has {declared} — the "
+                            f"definition will be padded, which is an ABI "
+                            f"hazard in mixed Fortran/C++ builds",
+                            location=getattr(stmt, 'source_loc', None))
+                    required = sum(
+                        1 for p in info["params"]
+                        if not p.is_optional and not p.is_alternate_return)
+                    if nargs < required:
+                        dc.warning(
+                            "C002",
+                            f"call to '{callee}' passes {nargs} argument(s) "
+                            f"but {required} non-optional parameter(s) are "
+                            f"declared",
+                            location=getattr(stmt, 'source_loc', None))
+            for attr in _STMT_BODY_ATTRS:
+                nested = getattr(stmt, attr, None)
+                if isinstance(nested, list):
+                    self._scan_calls(nested, callee_signatures, dc)
 
     def _scan_contains(self, hu, callee_signatures: dict, entry_names: Set[str]) -> None:
         """Recurse into contained units to register their callables."""

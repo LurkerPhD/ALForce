@@ -35,7 +35,7 @@ that reads `input_data` gets `None` and must fail.  Only `src/passes/ast_to_hir.
 may touch the raw AST.  This is enforced by
 `test_only_ast_to_hir_reads_input_data()` in `tests/unit/test_pass_diagnostics.py`.
 
-## 2. The 38-Pass Pipeline
+## 2. The 39-Pass Pipeline
 
 ```
 Phase 1  AST → HIR (passes 0-7)
@@ -64,29 +64,30 @@ Phase 2  Cross-unit analysis (passes 8-21)
  20  CallArgCountPass         max args per callee
  21  CalleeSignaturePass      callee parameter types
 
-Phase 3  Flow & ABI (passes 22-27)
+Phase 3  Flow & ABI + HIR gate (passes 22-28)
  22  OperatorOverloadResolvePass
  23  FlowAnalysisPass           DO loop / label flow analysis
  24  CallABIClassifierPass      call arg ABI → HirCallArg
  25  GenericInterfaceResolvePass
  26  ForwardDeclPass
  27  CrossFileIncludePass
+ 28  HIRValidationPass          pre-lowering HIR structural gate (audit C4)
 
-Phase 4  Storage & lowering (passes 28-33)
- 28  SaveParamPass
- 29  ParamCollectPass
- 30  BlockDataGenPass
- 31  CharToHollerithPass
- 32  HollerithResolvePass
- 33  LowerToCppIRPass           Fortran → CppIR lowering
+Phase 4  Storage & lowering (passes 29-34)
+ 29  SaveParamPass
+ 30  ParamCollectPass
+ 31  BlockDataGenPass
+ 32  CharToHollerithPass
+ 33  HollerithResolvePass
+ 34  LowerToCppIRPass           Fortran → CppIR lowering
 
-Phase 5  Post-lowering fixups (passes 34-36)
- 34  CrayPointerFixupPass
- 35  CommonDataInitPass
- 36  WriteFuncHoistPass
+Phase 5  Post-lowering fixups (passes 35-37)
+ 35  CrayPointerFixupPass
+ 36  CommonDataInitPass
+ 37  WriteFuncHoistPass
 
-Phase 6  Emission (pass 37)
- 37  EmitPass                   CppIR → .cpp/.h source text
+Phase 6  Emission (pass 38)
+ 38  EmitPass                   CppIR → .cpp/.h source text
 ```
 
 ## 3. IR Layer Separation
@@ -113,7 +114,7 @@ imports) and `tests/unit/test_layer_imports.py`.
 | `src/parser/` | Recursive-descent + Pratt expression parser → dict AST |
 | `src/ast_nodes.py` | `@dataclass` AST node spec |
 | `src/hir/` | Typed HIR nodes + serialization |
-| `src/passes/` | 38 single-responsibility passes (1 file each) |
+| `src/passes/` | 39 single-responsibility passes (1 file each) |
 | `src/lowering/` | HIR→CppIR translation by domain (expr/stmt/call/io/entry/equiv/common) |
 | `src/cpp_ir/` | CppIR nodes, types, expressions, emitter, validation |
 | `src/abi/` | Calling conventions, name mangling, type adaptation |

@@ -110,3 +110,37 @@ class TestCrayPointerResolverEndToEnd:
         assert sym.is_cray_pointee is True
         assert sym.cray_pointer_name == "ptr"
         assert "ptr" in ctx.cray_pointer_names
+
+    def test_precomputes_pointee_structures(self):
+        """The resolver pre-computes the project-wide pointee structures
+        decl_hir reads — guards the per-unit merged-view re-scan removal
+        (O(total symbols) per file, quadratic over a large project)."""
+        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
+        pointee = _sym("a", is_array=True)
+        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
+        CrayPointerResolverPass().run(ctx, {})
+        assert ctx.cray_pointer_names == {"ptr"}
+        assert ctx.cray_pointee_names == {"a"}
+        assert ctx.cray_ptr_to_pointees == {"ptr": {"a"}}
+
+    def test_implicit_decls_use_precomputed_pointee_sets(self):
+        """build_implicit_decls reads the precomputed sets and still emits
+        the pointee declaration (behavior preserved without re-scanning)."""
+        from src.lowering.decl_hir import build_implicit_decls
+        from src.lowering.expr_hir import LowerContext
+        from src.cpp_ir.nodes import CppVarDecl
+        ptr = _sym("ptr", cpp_type=CppFundamentalType("f2c_i8", 8))
+        pointee = _sym("a", is_array=True,
+                       cpp_type=CppFundamentalType("f2c_real", 8))
+        ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
+        CrayPointerResolverPass().run(ctx, {})
+        lctx = LowerContext(
+            unit_name="p",
+            global_symbols=ctx.global_symbols,
+            cray_pointer_names=ctx.cray_pointer_names,
+            cray_pointee_names=ctx.cray_pointee_names,
+            cray_ptr_to_pointees=ctx.cray_ptr_to_pointees,
+        )
+        decls = build_implicit_decls({"a"}, [], lctx)
+        names = {d.name for d in decls if isinstance(d, CppVarDecl)}
+        assert "a" in names

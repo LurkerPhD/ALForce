@@ -15,21 +15,35 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 """
 
 from __future__ import annotations
+import itertools
 from typing import Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
 )
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
-                               CppFor, CppWhile, CppIf, CppCompound)
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppReferenceType
+                               CppFor, CppWhile, CppIf, CppCompound,
+                               CppFunction, CppWriteStmt, CppSwitch,
+                               CppForallStmt, CppGoto, CppLabel)
+from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
+                                   CppReferenceType, CppTemplateType,
+                                   CppNamedType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppDataRef,
     CppReinterpretCast, CppArrayRef, CppFortranArrayRef,
     CppUnaryOp, CppStaticCast, CppDeref, CppAddrOf,
     CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
+    CppVariableRef, CppLiteral, CppF2CCommonBind, CppLambdaExpr,
+    CppF2CAbiCall,
 )
 from src.intrinsics import runtime_name as _runtime_name
+from src.abi.mangle import safe_ident as _safe_ident
+from src.abi.types import type_to_string
+from src.cpp_ir.emitter import emit_abi_func_name
+from src.type_mapping import (
+    common_ref_type_name, TypeMappingFlags, hollerith_chars,
+    hollerith_type_name, fstring_type_name, double_precision_size,
+)
 
 
 def constant_fold_string_concat(
@@ -362,3 +376,677 @@ def insert_assign_tracking_var(
         init="{0}",
     ))
     return body
+
+
+# ═══════════════════════════════════════════════════════════════════
+# COMMON DATA initialization
+# (extracted from CommonDataInitPass — audit B2: passes must not construct
+# CppIR nodes inline; pure CppIR transforms live here)
+# ═══════════════════════════════════════════════════════════════════
+
+
+def inject_common_data_into_main(func: CppFunction,
+                                 common_data: dict,
+                                 common_blocks_ir: list,
+                                 fortran_compiler: str = "gfortran",
+                                 int_width: int = 4) -> None:
+    """Inject COMMON DATA declarations and init into a main() body.
+
+    When multiple subprograms declare DATA for the same COMMON variable,
+    the effective value is compiler-dependent:
+      gfortran → first DATA wins when every statement initializes only
+                 COMMON variables (BLOCK DATA style); otherwise the last
+                 DATA statement wins
+      ifort    → last DATA wins
+    """
+    body = func.body
+    prelude, common_data_names = build_common_data_prelude(
+        common_data, fortran_compiler)
+    if not common_data_names:
+        return
+
+    # Find which COMMON blocks reference these variables.  Check BOTH body
+    # and early_decls for existing declarations/bindings (lowering may have
+    # moved COMMON bindings to early_decls).
+    _all_stmts = list(body) + list(func.early_decls)
+    existing_names = {
+        s.name.lower() for s in _all_stmts if isinstance(s, CppVarDecl)
+    }
+    data_common_body = emit_common_data_decls(
+        common_blocks_ir, common_data_names, existing_names,
+        _all_stmts, int_width)
+    inject_common_prelude(body, data_common_body, prelude)
+
+
+def build_common_data_prelude(common_data: dict,
+                              fortran_compiler: str) -> tuple:
+    """Build the DATA-init prelude and the set of COMMON data names."""
+    prelude: List[CppStatement] = []
+    common_data_names: set = set()
+    for vname, val_list in common_data.items():
+        if not val_list:
+            continue
+        # Each entry is a (value, mixed) tuple; "mixed" marks DATA
+        # statements that also initialized local (non-COMMON) variables.
+        if fortran_compiler == "gfortran":
+            pick_idx = 0 if all(not m for _, m in val_list) else -1
+        else:
+            pick_idx = -1
+        val_str = val_list[pick_idx][0] \
+            if pick_idx < len(val_list) else val_list[-1][0]
+        prelude.append(CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=vname),
+            op=" = ",
+            right=CppLiteral(value=val_str))))
+        common_data_names.add(vname.lower())
+    return prelude, common_data_names
+
+
+def emit_common_data_decls(common_blocks_ir: list,
+                           common_data_names: set,
+                           existing_names: set,
+                           all_stmts: list,
+                           int_width: int) -> list:
+    """Emit declarations/bindings for COMMON members referenced by DATA."""
+    data_common_body: List[CppStatement] = []
+    for cb in common_blocks_ir:
+        if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
+            continue
+        cb_names = {m.name.lower() for m in cb.members
+                    if hasattr(m, 'name') and m.name}
+        if not (cb_names & common_data_names):
+            continue
+        data_common_body.extend(common_member_decls(
+            cb, common_data_names, existing_names, int_width))
+        data_common_body.extend(common_binding_stmt(
+            cb, common_data_names, all_stmts))
+    return data_common_body
+
+
+def common_member_decls(cb, common_data_names: set,
+                        existing_names: set, int_width: int) -> list:
+    """Declarations for COMMON members referenced by DATA (missing ones)."""
+    decls = []
+    for m in cb.members:
+        mn = _safe_ident(m.name.lower())
+        if mn not in common_data_names or mn in existing_names:
+            continue
+        if m.is_array and m.array_extents:
+            elem = m.type or CppFundamentalType("f2c_integer", int_width)
+            decls.append(CppVarDecl(
+                name=mn,
+                type=CppArrayType(element_type=elem,
+                                 extents=list(m.array_extents))))
+        else:
+            # Structural: only fundamental / template / named types have
+            # a renderable scalar name.
+            mt_name = (type_to_string(m.type)
+                       if isinstance(
+                           m.type,
+                           (CppFundamentalType, CppTemplateType,
+                            CppNamedType))
+                       else "f2c_integer")
+            decls.append(CppVarDecl(
+                name=mn,
+                type=CppTemplateType(kind=KIND_COMMON_REF,
+                                     name=common_ref_type_name(mt_name)),
+                init="{}"))
+    return decls
+
+
+def common_binding_stmt(cb, common_data_names: set, all_stmts: list) -> list:
+    """Emit a single F2C_COMMON binding when one does not already exist.
+
+    Iterate cb.members list (NOT the set) to preserve declaration order
+    from the original Fortran COMMON.
+    """
+    bind_names = [m.name.lower() for m in cb.members
+                  if hasattr(m, 'name') and m.name
+                  and m.name.lower() in common_data_names]
+    if not bind_names:
+        return []
+    existing_binding = any(
+        isinstance(s, CppExprStmt)
+        and isinstance(s.expr_obj, CppF2CCommonBind)
+        and s.expr_obj.block_name.rstrip('_') == cb.cpp_name.rstrip('_')
+        for s in all_stmts)
+    if existing_binding:
+        return []
+    return [CppExprStmt(expr_obj=CppF2CCommonBind(
+        block_name=cb.cpp_name, members=list(bind_names)))]
+
+
+def inject_common_prelude(body: List[CppStatement],
+                          data_common_body: list,
+                          prelude: list) -> None:
+    """Prepend COMMON decls, then inject the DATA init after bindings."""
+    if data_common_body:
+        body[:] = data_common_body + body
+    # Inject DATA init right after the F2C_COMMON bindings.
+    split_idx = 0
+    for i, s in enumerate(body):
+        if isinstance(s, CppExprStmt) \
+                and isinstance(s.expr_obj, CppF2CCommonBind):
+            split_idx = i + 1
+    if split_idx > 0:
+        body[split_idx:split_idx] = prelude
+    else:
+        body[:0] = prelude
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Cray pointer fixups
+# (extracted from CrayPointerFixupPass — audit B2: CppIR body transforms
+# live here; the pass only schedules them.  ``gs`` is the scoped symbol
+# table, threaded explicitly so these stay pure.)
+# ═══════════════════════════════════════════════════════════════════
+
+
+def fixup_cray_pointers(cpp_units: list, gs, cray_entries: list) -> None:
+    """Apply Cray pointer fixups to every function body in the TUs."""
+    for tu in cpp_units:
+        for block in tu.extern_c_blocks:
+            for func in block.functions:
+                fixup_function_body(gs, func.body, cray_entries)
+
+
+def fixup_function_body(gs, body: List[CppStatement],
+                        cray_entries: list) -> None:
+    """Apply Cray pointer fixups to a single function body."""
+    if not body:
+        return
+
+    # Phase 1: collect loc_targets (ptr_name → target_name)
+    loc_targets: dict = {}
+    for s in body:
+        if isinstance(s, CppExprStmt):
+            m = match_loc_assignment(s.expr_obj)
+            if m:
+                loc_targets[m[0]] = m[1]
+
+    ptr_to_pointee = {pn: n for n, pn in cray_entries}
+
+    # Phase 1a: handle primary pointer fixups
+    for pointee_name, ptr_name in cray_entries:
+        safe_ptr = _safe_ident(ptr_name)
+        safe_pointee = _safe_ident(pointee_name)
+
+        if ptr_name.lower() in loc_targets:
+            fixup_loc_pointer(gs, body, safe_ptr, safe_pointee, ptr_name)
+        else:
+            fixup_malloc_pointer(gs, body, safe_ptr, safe_pointee)
+
+    # Phase 1b: for array pointees with LOC, also insert set_ptr after
+    # the malloc statement (if any) BEFORE the first LOC.
+    for pointee_name, ptr_name in cray_entries:
+        if not is_scalar_pointee(gs, pointee_name) \
+                and ptr_name.lower() in loc_targets:
+            safe_ptr = _safe_ident(ptr_name)
+            safe_pointee = _safe_ident(pointee_name)
+            fixup_malloc_pointer(gs, body, safe_ptr, safe_pointee)
+
+    # Phase 2: add set_ptr calls after every cray pointer assignment.
+    add_set_ptr_after_assignments(gs, body, ptr_to_pointee)
+
+
+def add_set_ptr_after_assignments(gs, body, ptr_to_pointee) -> None:
+    """Add set_ptr after every Cray pointer assignment (reverse scan)."""
+    for i in range(len(body) - 1, -1, -1):
+        s = body[i]
+        if not isinstance(s, CppExprStmt):
+            continue
+        m = match_any_assignment(s.expr_obj, set(ptr_to_pointee.keys()))
+        if not m:
+            continue
+        pn = m[0]
+        if pn not in ptr_to_pointee:
+            continue
+        ptee_name = ptr_to_pointee[pn]
+        if is_scalar_pointee(gs, ptee_name):
+            continue
+        # Skip if the next statement is already a set_ptr for this pointee.
+        if (i + 1 < len(body)) and isinstance(body[i + 1], CppExprStmt):
+            next_expr = body[i + 1].expr_obj
+            if (isinstance(next_expr, CppFunctionCall)
+                    and _safe_ident(ptee_name) in next_expr.name
+                    and "set_ptr" in next_expr.name):
+                continue
+        set_ptr_stmt = build_pointee_set_ptr(gs, ptee_name, _safe_ident(pn))
+        if set_ptr_stmt:
+            body.insert(i + 1, set_ptr_stmt)
+
+
+def is_scalar_pointee(gs, pointee_name: str) -> bool:
+    """Check if a Cray pointee is a scalar (no real array dimensions)."""
+    sym = gs.lookup_flat(pointee_name.lower())
+    if not sym:
+        return True  # Unknown → treat as scalar for safety
+    if isinstance(getattr(sym, 'cpp_type', None), CppArrayType):
+        return False
+    if not getattr(sym, 'dimensions', None):
+        return True
+    for d in sym.dimensions:
+        if d.upper is not None and d.upper > 0:
+            return False
+    return True  # Only placeholder dimensions → scalar
+
+
+def is_target_array(gs, target_name: str) -> bool:
+    """Check if a LOC target is an array type (has .data())."""
+    sym = gs.lookup_flat(target_name.lower())
+    if not sym:
+        return False
+    if getattr(sym, 'cpp_type', None) and isinstance(sym.cpp_type, CppArrayType):
+        return True
+    if getattr(sym, 'is_array', False) and getattr(sym, 'dimensions', None):
+        for d in sym.dimensions:
+            if d.upper is not None and d.upper > 0:
+                return True
+    return False
+
+
+def build_scalar_deref_expr(safe_ptr: str,
+                            pointee_type: Optional[str] = None) -> CppExpression:
+    """Build *reinterpret_cast<T*>(static_cast<f2c_ptr_int>(p))."""
+    elem_name = pointee_type or "f2c_integer"
+    return CppDeref(
+        inner=CppReinterpretCast(
+            target_type=f"{elem_name}*",
+            inner=CppStaticCast(
+                target_type="f2c_ptr_int",
+                inner=CppVariableRef(name=safe_ptr))))
+
+
+def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
+    """Get the C++ element type name for a pointee variable."""
+    from src.cpp_ir.cpp_types import CppStringType
+    sym = gs.lookup_flat(pointee_name.lower())
+    if not sym or not sym.cpp_type:
+        return None
+    ct = sym.cpp_type
+    if isinstance(ct, CppArrayType):
+        ct = ct.element_type
+    if isinstance(ct, CppStringType):
+        return "char"
+    if hasattr(ct, 'name') and ct.name:
+        return ct.name
+    return "f2c_integer"
+
+
+def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
+    """Resolve a symbolic dimension expression to its numeric value."""
+    if not dim_expr:
+        return None
+    sym = gs.lookup_flat(dim_expr.lower())
+    if sym and sym.is_parameter and sym.init_value is not None:
+        iv = sym.init_value
+        if isinstance(iv, (int, str)):
+            return str(iv)
+    return None
+
+
+def build_pointee_set_ptr(gs, pointee_name: str,
+                          safe_ptr: str) -> Optional[CppExprStmt]:
+    """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
+    sym = gs.lookup_flat(pointee_name.lower())
+    if not sym:
+        return None
+    if is_scalar_pointee(gs, pointee_name):
+        return None  # Scalar pointees use dereference, not set_ptr
+
+    elem_name = pointee_elem_type_name(sym)
+    pointee_type = getattr(sym, 'cpp_type', None)
+    if isinstance(pointee_type, CppArrayType) and pointee_type.extents:
+        raw_extents = pointee_type.extents
+    else:
+        raw_extents = ["0"]
+    extents = pointee_extents(gs, sym, raw_extents)
+
+    ptr_expr = CppReinterpretCast(
+        target_type=f"{elem_name}*",
+        inner=CppStaticCast(
+            target_type="std::intptr_t",
+            inner=CppVariableRef(name=safe_ptr)))
+
+    dim_expr = CppTemplateInstantiation(
+        template_name="std::array",
+        template_args=["int", str(len(extents))],
+        ctor_args=[CppLiteral(value=e) for e in extents],
+        is_aggregate=True)
+
+    safe_pointee = _safe_ident(pointee_name)
+    return CppExprStmt(expr_obj=CppFunctionCall(
+        name=f"{safe_pointee}.set_ptr",
+        args=[ptr_expr, dim_expr]))
+
+
+def pointee_elem_type_name(sym) -> str:
+    """Resolve the array element type name for a pointee's set_ptr cast."""
+    from src.abi.types import type_to_string as _type_to_str
+    pointee_type = getattr(sym, 'cpp_type', None)
+    if isinstance(pointee_type, CppArrayType):
+        elem_type = pointee_type.element_type
+    else:
+        elem_type = pointee_type
+    if elem_type is not None:
+        return _type_to_str(elem_type)
+    return "f2c_integer"
+
+
+def pointee_extents(gs, sym, raw_extents) -> list:
+    """Resolve symbolic pointee extents using ``HirDim.dim_expr``."""
+    hdims = getattr(sym, 'dimensions', None)
+    extents = []
+    for i, e in enumerate(raw_extents):
+        if e == "0" and hdims and i < len(hdims):
+            de = getattr(hdims[i], 'dim_expr', '')
+            if de:
+                resolved = resolve_symbolic_dim(gs, de)
+                if resolved:
+                    extents.append(resolved)
+                    continue
+        extents.append(e)
+    return extents
+
+
+def replace_pointee_refs_in_body(gs, body: list,
+                                 pointee_name: str, safe_ptr: str) -> None:
+    """Replace all CppVariableRef for the pointee with a dereference expr."""
+    safe_pointee = _safe_ident(pointee_name)
+    pointee_lower = pointee_name.lower() if pointee_name else ""
+    pointee_type = get_pointee_type_name(gs, pointee_name)
+    for i, s in enumerate(body):
+        if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
+            continue
+        if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
+            s.expr_obj = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
+                                         pointee_type)
+        elif isinstance(s, CppWriteStmt):
+            new_items = []
+            for item in s.items:
+                new_items.append(
+                    replace_var_ref(item, pointee_lower, safe_ptr, pointee_type))
+            s.items = new_items
+        elif isinstance(s, CppVarDecl):
+            if hasattr(s, 'init_expr') and s.init_expr:
+                s.init_expr = replace_var_ref(s.init_expr, pointee_lower,
+                                              safe_ptr, pointee_type)
+
+
+def replace_var_ref(expr: CppExpression,
+                    pointee_lower: str, safe_ptr: str,
+                    pointee_type: Optional[str] = None) -> CppExpression:
+    """Recursively replace CppVariableRef for pointee with dereference."""
+    if expr is None:
+        return None
+
+    if isinstance(expr, CppVariableRef):
+        if expr.name.lower() == pointee_lower:
+            return build_scalar_deref_expr(safe_ptr, pointee_type)
+        return expr
+
+    if isinstance(expr, CppBinaryOp):
+        expr.left = replace_var_ref(expr.left, pointee_lower, safe_ptr, pointee_type)
+        expr.right = replace_var_ref(expr.right, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppReinterpretCast):
+        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppStaticCast):
+        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppDataRef):
+        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppDeref):
+        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppAddrOf):
+        expr.inner = replace_var_ref(expr.inner, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppUnaryOp):
+        expr.operand = replace_var_ref(expr.operand, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppFunctionCall):
+        expr.args = [
+            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.args]
+    elif isinstance(expr, CppArrayRef):
+        expr.indices = [
+            replace_var_ref(i, pointee_lower, safe_ptr, pointee_type) for i in expr.indices]
+    elif isinstance(expr, CppTemplateInstantiation):
+        expr.ctor_args = [
+            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.ctor_args]
+    elif isinstance(expr, CppMemberAccess):
+        expr.target = replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
+    elif isinstance(expr, CppLambdaExpr):
+        if expr.body is not None:
+            expr.body = replace_var_ref(expr.body, pointee_lower,
+                                        safe_ptr, pointee_type)
+
+    return expr
+
+
+def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
+                      ptr_name: str) -> None:
+    """Fixup a Cray pointer assigned via f2c::loc()."""
+    is_scalar = is_scalar_pointee(gs, safe_pointee)
+
+    loc_indices: list = []
+    for i, s in enumerate(body):
+        if isinstance(s, CppExprStmt):
+            m = match_loc_assignment(s.expr_obj)
+            if m and m[0] == ptr_name.lower():
+                loc_indices.append((i, m[1]))
+
+    if is_scalar:
+        for idx, loc_target in loc_indices:
+            rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target)
+        replace_pointee_refs_in_body(gs, body, safe_pointee, safe_ptr)
+        return
+
+    for idx, loc_target in reversed(loc_indices):
+        rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target)
+        set_ptr_stmt = build_pointee_set_ptr(gs, safe_pointee, safe_ptr)
+        if set_ptr_stmt:
+            body.insert(idx + 1, set_ptr_stmt)
+
+
+def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
+    """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast."""
+    safe_target = _safe_ident(loc_target)
+    target_is_array = is_target_array(gs, loc_target)
+    inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
+                  if target_is_array
+                  else CppAddrOf(inner=CppVariableRef(name=safe_target)))
+    s.expr_obj = CppBinaryOp(
+        left=CppVariableRef(name=safe_ptr),
+        op=" = ",
+        right=CppReinterpretCast(target_type="f2c_i8",
+                                 inner=inner_expr))
+
+
+def fixup_malloc_pointer(gs, body: list, safe_ptr: str,
+                         safe_pointee: str) -> None:
+    """Fixup a Cray pointer assigned via malloc/alloc."""
+    pointee_decl = next((s for s in body
+        if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
+    if not pointee_decl:
+        return
+
+    if is_scalar_pointee(gs, safe_pointee):
+        replace_pointee_refs_in_body(gs, body, safe_pointee, safe_ptr)
+        return
+
+    set_ptr_stmt = build_pointee_set_ptr(gs, safe_pointee, safe_ptr)
+    if not set_ptr_stmt:
+        return
+
+    insert_pos, pointee_pos = malloc_insert_pos(body, safe_ptr, safe_pointee)
+    equiv_alias_idx, equiv_primary_name = equiv_pointer_pos(body, safe_ptr)
+    target_pos = set_ptr_target_pos(
+        body, safe_pointee, insert_pos, pointee_pos,
+        equiv_alias_idx, equiv_primary_name)
+    if target_pos is not None:
+        body.insert(target_pos, set_ptr_stmt)
+
+
+def malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
+    """Find the malloc-call and pointee-decl positions in *body*."""
+    insert_pos = None
+    pointee_pos = None
+    for i in range(len(body) - 1, -1, -1):
+        s = body[i]
+        if isinstance(s, CppVarDecl) \
+                and s.name.lower() == safe_pointee.lower():
+            pointee_pos = i + 1  # insert right after the pointee decl
+        if isinstance(s, CppExprStmt) \
+                and match_malloc_call(s.expr_obj, safe_ptr):
+            insert_pos = i + 1
+            break
+    return insert_pos, pointee_pos
+
+
+def equiv_pointer_pos(body, safe_ptr) -> tuple:
+    """Equivalence-backed pointer info: (alias_idx, primary_name)."""
+    ptr_lower = safe_ptr.lower()
+    for j, s in enumerate(body):
+        if isinstance(s, CppVarDecl) and s.name.lower() == ptr_lower:
+            if isinstance(s.type, CppReferenceType):
+                _pname = match_reinterpret_to_data(s.init_expr) \
+                    if s.init_expr is not None else None
+                return j, _pname
+            break
+    return None, None
+
+
+def set_ptr_target_pos(body, safe_pointee, insert_pos,
+                       pointee_pos, equiv_alias_idx,
+                       equiv_primary_name) -> Optional[int]:
+    """Compute where the set_ptr statement should be inserted."""
+    if insert_pos is not None:
+        return insert_pos  # right after the malloc/alloc statement
+    if equiv_alias_idx is not None:
+        target_pos = equiv_alias_idx + 1
+        if equiv_primary_name:
+            _last_assign = target_pos
+            for _j in range(target_pos, len(body)):
+                _s = body[_j]
+                if isinstance(_s, CppExprStmt) \
+                        and match_equiv_assignment(
+                            _s.expr_obj, equiv_primary_name):
+                    _last_assign = _j + 1
+            return max(target_pos, _last_assign)
+        return target_pos
+    return pointee_pos
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WRITE function-call hoisting
+# (extracted from WriteFuncHoistPass — audit B2: CppIR body transforms
+# live here; the pass only schedules them)
+# ═══════════════════════════════════════════════════════════════════
+
+
+def hoist_write_func_calls(cpp_units: list) -> None:
+    """Hoist non-intrinsic user function calls out of single-item WRITE I/O
+    lists into temporaries, so the runtime's nested-I/O depth counter does
+    not suppress the function's internal I/O (ifort behavior)."""
+    tmp_counter = itertools.count()
+    for tu in cpp_units:
+        for block in tu.extern_c_blocks:
+            for func in block.functions:
+                func.body = _process_write_hoist_body(func.body, tmp_counter)
+
+
+def _is_user_func_call(expr: CppExpression) -> bool:
+    """True if expr is a non-intrinsic user function call."""
+    if isinstance(expr, CppF2CAbiCall):
+        return True
+    if isinstance(expr, CppFunctionCall) and not expr.is_intrinsic:
+        return True
+    return False
+
+
+def _should_hoist(stmt: CppWriteStmt) -> bool:
+    """True if this write should be hoisted: single item, user func call."""
+    if stmt.internal_file:
+        return False
+    if len(stmt.items) != 1:
+        return False
+    item = stmt.items[0]
+    return _is_user_func_call(item)
+
+
+def _hoist_write(stmt: CppWriteStmt, tmp_counter) -> List[CppStatement]:
+    """Replace write with temp var decl + write using temp var."""
+    tmp_name = f"_f2c_wtmp_{next(tmp_counter)}"
+    temp_decl = CppVarDecl(
+        name=tmp_name,
+        type=CppFundamentalType("auto", 0),
+        init_expr=stmt.items[0],
+    )
+    stmt.items[0] = CppVariableRef(name=tmp_name)
+    return [temp_decl, stmt]
+
+
+def _has_goto_or_label(stmts: List[CppStatement]) -> bool:
+    """True if the statement list (recursively) contains any goto/label."""
+    for s in stmts:
+        if isinstance(s, (CppGoto, CppLabel)):
+            return True
+        if isinstance(s, CppCompound):
+            if _has_goto_or_label(s.stmts):
+                return True
+        elif isinstance(s, CppWhile):
+            if s.body and _has_goto_or_label(s.body):
+                return True
+        elif isinstance(s, CppFor):
+            if s.body and _has_goto_or_label(s.body):
+                return True
+        elif isinstance(s, CppIf):
+            if s.then_body and _has_goto_or_label(s.then_body):
+                return True
+            if s.else_body and _has_goto_or_label(s.else_body):
+                return True
+        elif isinstance(s, CppSwitch):
+            for case in s.cases:
+                if _has_goto_or_label(case.body):
+                    return True
+        elif isinstance(s, CppForallStmt):
+            if s.body and _has_goto_or_label(s.body):
+                return True
+    return False
+
+
+def _process_write_hoist_body(body: List[CppStatement],
+                              tmp_counter) -> List[CppStatement]:
+    """Recursively process statements, hoisting as needed."""
+    guard_hoists = _has_goto_or_label(body)
+    result: List[CppStatement] = []
+    for s in body:
+        _walk_write_hoist_children(s, tmp_counter)
+        if isinstance(s, CppWriteStmt) and _should_hoist(s):
+            hoisted = _hoist_write(s, tmp_counter)
+            if guard_hoists:
+                result.append(CppCompound(stmts=hoisted))
+            else:
+                result.extend(hoisted)
+        else:
+            result.append(s)
+    return result
+
+
+def _walk_write_hoist_children(stmt: CppStatement, tmp_counter) -> None:
+    """Recurse into compound statements and process their bodies."""
+    if isinstance(stmt, CppCompound):
+        stmt.stmts = _process_write_hoist_body(stmt.stmts, tmp_counter)
+    elif isinstance(stmt, CppWhile):
+        if stmt.body:
+            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
+    elif isinstance(stmt, CppFor):
+        if stmt.body:
+            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
+    elif isinstance(stmt, CppIf):
+        if stmt.then_body:
+            stmt.then_body = _process_write_hoist_body(stmt.then_body, tmp_counter)
+        if stmt.else_body:
+            stmt.else_body = _process_write_hoist_body(stmt.else_body, tmp_counter)
+    elif isinstance(stmt, CppSwitch):
+        for case in stmt.cases:
+            case.body = _process_write_hoist_body(case.body, tmp_counter)
+    elif isinstance(stmt, CppForallStmt):
+        if stmt.body:
+            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)

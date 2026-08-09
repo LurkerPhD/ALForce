@@ -26,6 +26,8 @@ from src.cpp_ir.cpp_types import (
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
+from src.lowering.stmt_hir import _lower_hir_decl
+from src.lowering.unit_hir import finalize_params
 
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
@@ -407,11 +409,11 @@ def _entry_body_start(hu, body_index) -> int:
     return body_index
 
 
-def _finalize_entry_params(pass_inst, entry_params, ename, ctx) -> list:
+def _finalize_entry_params(entry_params, ename, ctx) -> list:
     """Move hidden ``_f2c_len_`` params last, then pad to max call args."""
     entry_params = ([p for p in entry_params if not p.name.startswith("_f2c_len_")]
                     + [p for p in entry_params if p.name.startswith("_f2c_len_")])
-    pass_inst._finalize_params(entry_params, ename, ctx)
+    finalize_params(entry_params, ename, ctx)
     return entry_params
 
 
@@ -462,7 +464,6 @@ def _build_entry_signature(b: _EntryBuild) -> None:
     """Resolve the ENTRY's C++ signature: return type and parameters."""
     b.ret_type = _entry_return_type(b.hu, b.entry, b.ctx)
     b.entry_params = _finalize_entry_params(
-        b.pass_inst,
         _build_entry_params(b.entry, b.hu, b.ctx,
                             _entry_assumed_char_params(b.hu, b.entry)),
         b.ename, b.ctx)
@@ -942,7 +943,8 @@ def _entry_inherited_decls(pass_inst, hu, ctx, body_index, existing_var_names,
         stmt = hu.body[i]
         if isinstance(stmt, HirDeclaration):
             pass_inst._invalidate_lctx()
-            r = pass_inst._lower_hir_decl(stmt, ctx, inherited_declared)
+            r = _lower_hir_decl(stmt, pass_inst._build_lower_ctx(),
+                                inherited_declared)
             pass_inst._invalidate_lctx()
             if r:
                 for d in r:

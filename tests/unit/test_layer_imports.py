@@ -190,6 +190,55 @@ def test_cppir_node_construction_in_transform_py():
         f"Violations: {violations}"
     )
 
+    # ── Audit B2: passes must not import CppIR expression construction ──
+    # Expression node construction lives in src/cpp_ir/transform.py (or
+    # lowering/).  lower_to_cppir is the orchestration pass, exempted.
+    expr_violations = []
+    for fpath in sorted(passes_dir.glob("*.py")):
+        if fpath.name == "lower_to_cppir.py":
+            continue
+        text = fpath.read_text()
+        if "from src.cpp_ir.expressions import" in text:
+            expr_violations.append(fpath.name)
+    assert not expr_violations, (
+        f"Passes must not import CppIR expression construction.  Delegate "
+        f"to src/cpp_ir/transform.py.  Violations: {expr_violations}"
+    )
+
+    # ── Audit B2: passes must not import CppIR statement construction ──
+    # Statement-node construction belongs in transform.py / lowering/.
+    # Exemptions: lower_to_cppir (orchestrator) and the two analysis passes
+    # whose outputs are structural CppIR nodes (COMMON blocks, struct defs).
+    STATEMENT_NODES = {
+        "CppVarDecl", "CppExprStmt", "CppStatement", "CppWriteStmt",
+        "CppReadStmt", "CppIf", "CppFor", "CppWhile", "CppCompound",
+        "CppGoto", "CppLabel", "CppSwitch", "CppReturn", "CppLambda",
+        "CppOpenStmt", "CppCloseStmt", "CppInquireStmt", "CppRewindStmt",
+        "CppBackspaceStmt", "CppEndfileStmt", "CppWhereStmt",
+        "CppForallStmt", "CppGlobalVar", "CppBreak", "CppContinue",
+    }
+    STMT_EXEMPT = {"lower_to_cppir.py", "common_lowering.py",
+                   "type_decl_pass.py"}
+    stmt_violations = []
+    for fpath in sorted(passes_dir.glob("*.py")):
+        if fpath.name in STMT_EXEMPT:
+            continue
+        for line in fpath.read_text().splitlines():
+            if not line.startswith("from src.cpp_ir.nodes import"):
+                continue
+            imported = set()
+            for name in STATEMENT_NODES:
+                if name in line:
+                    imported.add(name)
+            if imported:
+                stmt_violations.append(
+                    f"{fpath.name}: {sorted(imported)}")
+    assert not stmt_violations, (
+        f"Passes must not import CppIR statement construction.  Delegate "
+        f"to src/cpp_ir/transform.py.  Violations:\n"
+        + "\n".join(stmt_violations)
+    )
+
 
 def test_cpp_translation_unit_no_fortran_fields():
     """CppTranslationUnit must not carry Fortran-specific fields.

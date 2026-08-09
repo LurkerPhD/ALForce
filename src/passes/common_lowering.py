@@ -8,6 +8,12 @@ to produce ``CppCommonBlock`` IR nodes ready for code emission.
 After this pass, ``ctx.common_blocks_ir`` contains the full CppIR
 representation of all COMMON blocks.  The transformer no longer
 needs to scan bodies or compute layouts — it just emits.
+
+NOTE (audit B2): this is an ANALYSIS pass whose output happens to be
+expressed as CppIR ``CppCommonBlock`` nodes (a per-file COMMON view).  It
+performs no statement/expression construction — the guard test
+``test_cppir_node_construction_in_transform_py`` exempts it for exactly
+this reason.
 """
 
 from __future__ import annotations

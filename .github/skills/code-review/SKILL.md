@@ -144,17 +144,21 @@ user-invocable: true
 - **检测命令：**
   ```bash
   # 枚举所有 Fortran 内建类型 KIND 组合，验证映射表无空洞
+  # 注意：真实解析入口是 fortran_to_cpp_type（SKILL 曾写 map_fortran_type_to_cpp，
+  # 该函数不存在——2026-08-09 审计已校正）。
   python3 -c "
-  from src.type_mapping import map_fortran_type_to_cpp
+  from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+  from src.ast_nodes import ScalarType
   # 对 INTEGER/REAL/LOGICAL/COMPLEX/CHARACTER 所有常见 KIND 枚举映射表
-  for ft in ['INTEGER', 'REAL', 'LOGICAL', 'COMPLEX', 'CHARACTER']:
+  for base in ['INTEGER', 'REAL', 'LOGICAL', 'COMPLEX', 'CHARACTER']:
       for kind in [1,2,4,8,16]:
-          for flags in [(False,False,False), (True,False,False), (False,True,False), (True,True,False)]:
+          for flags in [TypeMappingFlags(4,4), TypeMappingFlags(8,4),
+                        TypeMappingFlags(4,8), TypeMappingFlags(8,8)]:
               try:
-                  r = map_fortran_type_to_cpp(ft, kind, *flags)
-                  assert r is not None, f'empty mapping: {ft} KIND={kind} flags={flags}'
+                  r = fortran_to_cpp_type(ScalarType(base=base, kind=kind), flags)
+                  assert r is not None, f'empty mapping: {base} KIND={kind} flags={flags}'
               except Exception as e:
-                  print(f'GAP: {ft} KIND={kind} flags={flags} -> {e}')
+                  print(f'GAP: {base} KIND={kind} flags={flags} -> {e}')
   print('done')
   "
   ```
@@ -253,9 +257,18 @@ user-invocable: true
 
 ### 🟠 建议 15 — 所有 public 函数必须有返回类型注解
 - **检测模式：** `def xxx(...):` 无 `-> ReturnType`，导致 mypy 无法做类型推断，隐藏类型不匹配 Bug。涵盖 `diagnostics.py`、`lower_to_cppir.py` 等核心模块。
+  注：2026-08-09 审计起使用 AST 检测（旧的 `grep "def " | grep -v "->"` 把多行签名里注解在续行的函数误报为缺失——注解在 `)` 行是合法且常见的写法）。
 - **检测命令：**
   ```bash
-  grep -rn "def " src/ --include="*.py" | grep -v "__init__" | grep -v "->" | grep -v "^.*:#" | head -30
+  # AST 精确检测：打印所有无返回注解的函数（含多行签名续行注解）
+  python3 -c "
+  import ast, pathlib
+  for f in sorted(pathlib.Path('src').rglob('*.py')):
+      tree = ast.parse(f.read_text())
+      for n in ast.walk(tree):
+          if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.returns is None:
+              print(f'{f}:{n.lineno} {n.name}')
+  "
   ```
 
 ### 🟠 建议 16 — CI pipeline（lint + typecheck + test）必须存在且通过

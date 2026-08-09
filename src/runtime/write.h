@@ -976,6 +976,8 @@ inline void write_default_fp(FILE* fp, T val) {
     }
     else if constexpr (std::is_same_v<T, f2c_logical>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
+    } else if constexpr (std::is_same_v<T, f2c_l8>) {
+        fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>) {
         fprintf(fp, " %s", val);
     } else if constexpr (std::is_same_v<T, char>) {
@@ -1668,6 +1670,8 @@ struct write_builder {
             if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 'c') {
                 if constexpr (std::is_same_v<T, f2c_logical>)
                     fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
+                else if constexpr (std::is_same_v<T, f2c_l8>)
+                    fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
                 else if constexpr (std::is_integral_v<T> || std::is_same_v<T, bool>)
                     fprintf(fp, fmt_spec.c_str(), val ? 'T' : 'F');
                 else
@@ -1892,6 +1896,8 @@ struct write_builder {
             int est = 21;  // default: f2c_integer with -i8
             if constexpr (std::is_same<est_type, f2c_logical>::value) {
                 est = 2;
+            } else if constexpr (std::is_same<est_type, f2c_l8>::value) {
+                est = 2;
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
                 est = 21;  // " %20ld" = 21 chars total
             } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
@@ -2019,7 +2025,8 @@ struct write_builder {
 #else
             col_pos += 12;  // " %11d" = 12 chars total
 #endif
-        } else if constexpr (std::is_same<col_type, f2c_logical>::value)
+        } else if constexpr (std::is_same<col_type, f2c_logical>::value ||
+                             std::is_same<col_type, f2c_l8>::value)
             col_pos += 2;
         else if constexpr (std::is_same<col_type, f2c_i2>::value)
             col_pos += 7;

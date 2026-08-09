@@ -9,14 +9,11 @@ the C++ source text, given a type-to-string emitter function.
 from dataclasses import dataclass, field
 from typing import Optional, Callable, List, Union, TYPE_CHECKING
 
-# ABI argument wrapper (audit finding 18): the f2c_arg / f2c_integer /
-# f2c_real names come from the runtime ABI contract.  They cannot live in
-# type_mapping here — type_mapping imports cpp_ir.cpp_types, so importing
-# it from cpp_ir would cycle.  Kept as named module constants (single
-# source within cpp_ir) instead of inline string literals.
-F2C_ARG_WRAPPER = "f2c_arg"
-F2C_INTEGER_CTOR = "f2c_integer"
-F2C_REAL_CTOR = "f2c_real"
+from src.abi.names import (
+    F2C_ARG_WRAPPER,
+    F2C_INTEGER_CTOR,
+    F2C_REAL_CTOR,
+)
 
 
 if TYPE_CHECKING:
@@ -60,7 +57,7 @@ class CppVariableRef(CppExpression):
     name: str = ""
     safe_name: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -277,7 +274,7 @@ class CppSubstringRef(CppExpression):
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -328,7 +325,7 @@ class CppSubstringWrite(CppExpression):
     value: CppExpression = None
     indices: List[CppExpression] = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -352,7 +349,7 @@ class CppSliceRef(CppExpression):
     safe_name: str = ""                  # precomputed in __post_init__
     slices: List[str] = field(default_factory=list)  # Pre-formatted "{lo, hi}" strings
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -372,7 +369,7 @@ class CppRowRef(CppExpression):
     safe_name: str = ""                  # precomputed in __post_init__
     row_index: Optional[CppExpression] = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -393,7 +390,7 @@ class CppColRef(CppExpression):
     safe_name: str = ""                  # precomputed in __post_init__
     col_index: Optional[CppExpression] = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -484,7 +481,7 @@ class CppFortranArrayRef(CppExpression):
     safe_name: str = ""                  # precomputed in __post_init__
     indices: List[CppExpression] = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_name:
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
@@ -503,7 +500,7 @@ class CppF2CCommonBind(CppExpression):
     comment_name: str = ""               # raw Fortran block name (for the comment)
     members: List[str] = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.safe_block:
             # Strip exactly ONE trailing underscore (the ABI suffix),
             # so F2C_COMMON(x) → common_binder(x_) matches the symbol.
@@ -601,11 +598,13 @@ class CppTemplateInstantiation(CppExpression):
     template_name: str = ""     # e.g. the runtime arr template or std::array
     template_args: List[str] = field(default_factory=list)  # e.g. ["f2c_integer", "1"]
     ctor_args: List[CppExpression] = field(default_factory=list)
+    is_aggregate: bool = False  # aggregate template (std::array): brace-init
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         tpl = ", ".join(self.template_args)
         cargs = ", ".join(a.render(emit_type) for a in self.ctor_args)
-        # std::array is an aggregate — must use brace initialization, not parens
-        if self.template_name == "std::array":
+        # Aggregates (e.g. std::array) must use brace initialization, not
+        # parens — decided structurally via is_aggregate, never by name.
+        if self.is_aggregate:
             return f"{self.template_name}<{tpl}>{{{cargs}}}"
         return f"{self.template_name}<{tpl}>({cargs})"

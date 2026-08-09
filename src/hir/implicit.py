@@ -1,0 +1,64 @@
+"""Fortran default implicit typing — single source of truth.
+
+Fortran's implicit typing rule (F77): a name whose first letter is in the
+range I-N defaults to INTEGER, all other letters default to REAL, unless a
+per-unit IMPLICIT statement or ``IMPLICIT NONE`` overrides it.
+
+This module is the ONE definition of that rule.  It lives in the HIR layer
+so both ``passes/`` (implicit_resolver, symbol_collector, ...) and
+``lowering/`` (entry_hir, ...) can consume it without crossing the
+passes ↔ lowering layer boundary.
+
+The C++ runtime type names produced here are delegated to
+``src.type_mapping`` (itself the single source for Fortran → C++ types).
+"""
+
+from __future__ import annotations
+from typing import Dict
+
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.ast_nodes import FortranType
+from src.cpp_ir.cpp_types import CppFundamentalType
+
+
+_DEFAULT_IMPLICIT: Dict[str, str] = {}
+for _c in range(ord('a'), ord('z') + 1):
+    _letter = chr(_c)
+    if _letter in 'ijklmn':
+        _DEFAULT_IMPLICIT[_letter] = "INTEGER"
+    else:
+        _DEFAULT_IMPLICIT[_letter] = "REAL"
+
+
+def default_implicit_rules() -> Dict[str, str]:
+    """Copy of the F77 default implicit-type table (first letter → type)."""
+    return dict(_DEFAULT_IMPLICIT)
+
+
+def default_implicit_base(name: str) -> str:
+    """F77 default implicit type (base string) for a variable name.
+
+    I-N → INTEGER, every other letter → REAL.  An empty name defaults to
+    INTEGER (the historical per-site fallback).  Lowercases so the rule is
+    case-insensitive, matching Fortran semantics.
+    """
+    first = name[0].lower() if name else 'i'
+    return _DEFAULT_IMPLICIT.get(first, "REAL")
+
+
+def default_implicit_cpp_type(name: str, int_width: int = 4,
+                              real_width: int = 4) -> CppFundamentalType:
+    """C++ fundamental type for a name's default implicit Fortran type.
+
+    Widths come from the caller's compiler flags (``ctx.int_width`` /
+    ``ctx.real_width``); the runtime type name is delegated to
+    ``type_mapping`` so the name stays single-sourced.
+    """
+    base = default_implicit_base(name)
+    flags = TypeMappingFlags(int_width=int_width, real_width=real_width)
+    return fortran_to_cpp_type(FortranType(base=base), flags)
+
+
+def default_implicit_type_name(name: str) -> str:
+    """C++ runtime type name for a name's default implicit Fortran type."""
+    return default_implicit_cpp_type(name).name

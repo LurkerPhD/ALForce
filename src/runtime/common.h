@@ -61,6 +61,7 @@ using f2c_i1      = int8_t;      // INTEGER*1 / BYTE (always 1 byte)
 using f2c_i2      = int16_t;     // INTEGER*2
 using f2c_i4      = int32_t;     // INTEGER*4 (always 4 bytes)
 using f2c_i8      = int64_t;     // INTEGER*8
+using f2c_i16     = __int128;    // INTEGER*16 (GNU extension; gfortran-only)
 
 #ifdef F2C_REAL_IS_DOUBLE
 using f2c_real    = double;      // REAL (default kind) → double (-r8)
@@ -145,6 +146,32 @@ struct f2c_logical {
 
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
+
+// LOGICAL*8: distinct type (like f2c_logical) so list-directed output
+// prints T/F.  gfortran and ifort both support LOGICAL*8 (8-byte logical).
+struct f2c_l8 {
+    int64_t val;
+    constexpr f2c_l8() : val(0) {}
+    constexpr f2c_l8(int64_t v) : val(v) {}
+    constexpr operator int64_t() const { return val; }
+    explicit constexpr operator bool() const { return val != 0; }
+    f2c_l8& operator=(int64_t v) { val = v; return *this; }
+    f2c_l8 operator!() const { return f2c_l8(val ? 0 : -1); }
+    friend f2c_l8 operator&&(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val && b.val ? -1 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val || b.val ? -1 : 0); }
+    friend f2c_l8 operator&&(bool a, f2c_l8 b) { return f2c_l8(a && b.val ? -1 : 0); }
+    friend f2c_l8 operator||(bool a, f2c_l8 b) { return f2c_l8(a || b.val ? -1 : 0); }
+    friend f2c_l8 operator&&(f2c_l8 a, bool b) { return f2c_l8(a.val && b ? -1 : 0); }
+    friend f2c_l8 operator||(f2c_l8 a, bool b) { return f2c_l8(a.val || b ? -1 : 0); }
+    friend f2c_l8 operator==(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val == b.val ? -1 : 0); }
+    friend f2c_l8 operator!=(f2c_l8 a, f2c_l8 b) { return f2c_l8(a.val != b.val ? -1 : 0); }
+    friend f2c_l8 operator==(f2c_l8 a, bool b) { return f2c_l8(a.val == static_cast<int64_t>(b) ? -1 : 0); }
+    friend f2c_l8 operator!=(f2c_l8 a, bool b) { return f2c_l8(a.val != static_cast<int64_t>(b) ? -1 : 0); }
+    friend f2c_l8 operator==(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) == b.val ? -1 : 0); }
+    friend f2c_l8 operator!=(bool a, f2c_l8 b) { return f2c_l8(static_cast<int64_t>(a) != b.val ? -1 : 0); }
+};
+
+using f2c_l16     = __int128;    // LOGICAL*16 (GNU extension; gfortran-only)
 
 struct f2c_c32;
 

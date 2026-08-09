@@ -17,7 +17,6 @@ from src.type_mapping import (
     ptr_array_type_name,
     scalar_ptr_type_name,
     hollerith_type_name,
-    is_fstring_type_name,
     double_precision_size,
     _BASE_MAP,
     _SIZE_MAP,
@@ -102,12 +101,15 @@ class TestKinds:
         ("INTEGER", 2, "f2c_i2", 2),
         ("INTEGER", 4, "f2c_i4", 4),
         ("INTEGER", 8, "f2c_i8", 8),
+        ("INTEGER", 16, "f2c_i16", 16),
         ("REAL", 4, "f2c_r4", 4),
         ("REAL", 8, "f2c_r8", 8),
         ("REAL", 16, "f2c_r16", 16),
         ("LOGICAL", 1, "f2c_l1", 1),
         ("LOGICAL", 2, "f2c_l2", 2),
         ("LOGICAL", 4, "f2c_logical", 4),
+        ("LOGICAL", 8, "f2c_l8", 8),
+        ("LOGICAL", 16, "f2c_l16", 16),
         ("COMPLEX", 4, "f2c_complex", 8),
         ("COMPLEX", 8, "f2c_dcomplex", 16),
     ])
@@ -169,10 +171,6 @@ class TestTypeNameHelpers:
 
     def test_hollerith_type_name(self):
         assert hollerith_type_name("f2c_real") == "f2c::hollerith<f2c_real>"
-
-    def test_is_fstring_type_name(self):
-        assert is_fstring_type_name("f2c::fstring<10>")
-        assert not is_fstring_type_name("f2c::arr<f2c_real, 1>")
 
     def test_arr_template_constants(self):
         from src.type_mapping import ARR_TEMPLATE
@@ -303,7 +301,32 @@ class TestNoSilentFallback:
             fortran_to_cpp_type(FortranType(base="WEIRD"))
 
     def test_unsupported_kind_raises(self):
-        # INTEGER*16 (kind=16) has no runtime type; must not silently
-        # degrade to f2c_integer via the width-default path.
-        with pytest.raises(PipelineError):
-            fortran_to_cpp_type(FortranType(base="INTEGER", kind=16))
+        # REAL*1 / REAL*2 / COMPLEX*2 / COMPLEX*4 are rejected by BOTH
+        # gfortran and ifort (no valid Fortran source can contain them), so
+        # the mapping must keep failing loudly — never silently degrade.
+        for base, kind in [("REAL", 1), ("REAL", 2),
+                           ("COMPLEX", 1), ("COMPLEX", 2)]:
+            with pytest.raises(PipelineError):
+                fortran_to_cpp_type(FortranType(base=base, kind=kind))
+
+    def test_enumeration_all_kinds_map_or_raise(self):
+        """Iron Rule 12: every base×kind combination either maps to a C++
+        runtime type or raises a documented error — never returns None or
+        silently falls back to a different width."""
+        supported = {
+            ("INTEGER", (1, 2, 4, 8, 16)),
+            ("REAL", (4, 8, 16)),
+            ("LOGICAL", (1, 2, 4, 8, 16)),
+            ("COMPLEX", (4, 8, 16)),
+        }
+        unsupported_by_both = {
+            ("REAL", 1), ("REAL", 2),
+            ("COMPLEX", 1), ("COMPLEX", 2),
+        }
+        for base, kinds in supported:
+            for kind in kinds:
+                cpp = fortran_to_cpp_type(FortranType(base=base, kind=kind))
+                assert cpp is not None, f"{base}*{kind} mapped to None"
+        for base, kind in unsupported_by_both:
+            with pytest.raises(PipelineError):
+                fortran_to_cpp_type(FortranType(base=base, kind=kind))

@@ -78,10 +78,11 @@ def test_no_bare_except_pass():
     )
 
 
-# ── Guard 4: No ``print()`` in passes/ (except debug utilities) ──
+# ── Guard 4: No ``print()`` in passes/ / lowering/ / cpp_ir/ ──
 
 def test_no_print_in_passes():
-    """Passes must route messages through DiagnosticCollector, not print().
+    """passes/lowering/cpp_ir must route messages through the diagnostic
+    system, not print().
 
     This ensures all diagnostics are captured, counted, and reported
     through the structured diagnostic system.  Exceptions:
@@ -89,14 +90,15 @@ def test_no_print_in_passes():
     """
     EXEMPT = {"infrastructure.py"}
     violations = []
-    for pyfile in _get_py_files("passes"):
-        if pyfile.name in EXEMPT:
-            continue
-        text = pyfile.read_text()
-        for lineno, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("print("):
-                violations.append(f"{pyfile.name}:{lineno}: {stripped}")
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            if pyfile.name in EXEMPT:
+                continue
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if stripped.startswith("print("):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
     assert not violations, (
         f"Passes must use DiagnosticCollector.note()/warning()/error() "
         f"instead of print().  Violations:\n" + "\n".join(violations)

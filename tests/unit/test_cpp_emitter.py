@@ -13,7 +13,7 @@ from src.cpp_ir.nodes import (
     CppVarDecl, CppExprStmt, CppReturn, CppCompound, CppIf, CppFor,
     CppWhile, CppGoto, CppLabel, CppSwitch, CppCase, CppBreak,
     CppContinue, CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt, CppDataInit,
+    CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
 )
 from src.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall,

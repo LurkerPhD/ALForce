@@ -16,7 +16,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppWhile, CppFor, CppIf, CppGoto, CppContinue, CppBreak, CppLabel,
     CppSwitch, CppCase, CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppLambda, CppDataInit, CppWriteStmt, CppReadStmt, CppOpenStmt,
+    CppLambda, CppWriteStmt, CppReadStmt, CppOpenStmt,
     CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
     CppEndfileStmt, CppWhereStmt, CppElsewhere, CppForallStmt,
     CppForallIndex, CppStructDef, CppStructMember, CppTranslationUnit,
@@ -193,11 +193,6 @@ class TestSerialization:
         assert isinstance(n, CppForallStmt)
         assert isinstance(n.indices[0], CppForallIndex)
         assert n.indices[0].end == "10"
-
-    def test_data_init(self):
-        n = _roundtrip(CppDataInit(target="x", value="0", count=3))
-        assert isinstance(n, CppDataInit)
-        assert n.count == 3
 
     def test_unknown_type_falls_back_to_dict(self):
         data = {"__type__": "DoesNotExist", "x": 1}

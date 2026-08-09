@@ -5,7 +5,7 @@
 c!fem logical*1 vlogical1
 c!fem logical*2 vlogical2
 c!fem logical*4 vlogical4
-c!fem logical*8 vlogical8
+      logical*8 vlogical8
       integer vinteger
       integer*1 vinteger1
       integer*2 vinteger2
@@ -46,10 +46,10 @@ c!fem vlogical4 = .false.
 c!fem write(6, *) vlogical4
 c!fem vlogical4 = .true.
 c!fem write(6, *) vlogical4
-c!fem vlogical8 = .false.
-c!fem write(6, *) vlogical8
-c!fem vlogical8 = .true.
-c!fem write(6, *) vlogical8
+      vlogical8 = .false.
+      write(6, *) vlogical8
+      vlogical8 = .true.
+      write(6, *) vlogical8
 c
       vinteger = x'FFFFFFFF'
       write(6, *) vinteger

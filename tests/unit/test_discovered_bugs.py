@@ -86,14 +86,13 @@ class TestSerializationRoundtrip:
 
     def test_var_decl_array_type_rebuilt(self):
         arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
-                           extents=["10"], is_view=True)
+                           extents=["10"])
         n = CppVarDecl(name="a", type=arr)
         n2 = self._rt(n)
         assert isinstance(n2.type, CppArrayType)
         assert isinstance(n2.type.element_type, CppFundamentalType)
         assert n2.type.element_type.name == "f2c_real"
         assert n2.type.extents == ["10"]
-        assert n2.type.is_view
 
     def test_var_decl_string_type_rebuilt(self):
         n = CppVarDecl(name="s", type=CppStringType(length=10))

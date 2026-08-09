@@ -36,16 +36,11 @@ class TestArrayType:
         t = CppArrayType()
         assert t.extents == []
         assert t.lower_bounds == []
-        assert not t.is_view
 
     def test_extents(self):
         t = CppArrayType(element_type=CppFundamentalType("f2c_real"),
                          extents=["10", "n"])
         assert t.extents == ["10", "n"]
-
-    def test_view_flag(self):
-        t = CppArrayType(is_view=True)
-        assert t.is_view
 
     def test_element_type(self):
         t = CppArrayType(element_type=CppFundamentalType(name="f2c_real", size=4))
@@ -98,13 +93,12 @@ class TestSerialization:
 
     def test_array_roundtrip_with_element(self):
         t = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
-                         extents=["10"], is_view=True)
+                         extents=["10"])
         t2 = cpp_type_from_dict(cpp_type_to_dict(t))
         assert isinstance(t2, CppArrayType)
         assert isinstance(t2.element_type, CppFundamentalType)
         assert t2.element_type.name == "f2c_real"
         assert t2.extents == ["10"]
-        assert t2.is_view
 
     def test_string_roundtrip(self):
         t = CppStringType(length=10)
@@ -139,5 +133,4 @@ class TestSerialization:
         t2 = cpp_type_from_dict(cpp_type_to_dict(t))
         assert isinstance(t2.pointee_type, CppArrayType)
         assert t2.pointee_type.element_type.name == "f2c_real"
-
 

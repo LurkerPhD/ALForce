@@ -355,7 +355,8 @@ class TestFunctionPtrCall:
 class TestTemplateInstantiation:
     def test_std_array_braces(self):
         e = CppTemplateInstantiation(template_name="std::array", template_args=["int", "2"],
-                                     ctor_args=[CppLiteral(value="1"), CppLiteral(value="2")])
+                                     ctor_args=[CppLiteral(value="1"), CppLiteral(value="2")],
+                                     is_aggregate=True)
         assert e.render() == "std::array<int, 2>{1, 2}"
 
     def test_generic_parens(self):

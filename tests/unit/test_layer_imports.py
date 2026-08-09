@@ -241,7 +241,7 @@ def test_abi_no_fortran_names_in_node_fields():
     # Legacy Fortran-named fields (to be renamed in future refactoring)
     LEGACY_IO_FIELDS = frozenset({
         "nml_group", "internal_file", "iostat_var", "err_label",
-        "end_label", "advance", "rec", "namelist_vars", "is_print",
+        "end_label", "advance", "rec", "namelist_vars",
         "unformatted", "internal_file_lo", "internal_file_hi",
         "nml_group", "namelist_vars",
         "iostat_var", "err_label", "end_label",

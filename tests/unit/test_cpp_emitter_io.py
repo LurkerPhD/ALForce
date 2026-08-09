@@ -18,7 +18,7 @@ from src.cpp_ir.nodes import (
     CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt, CppWhereStmt,
     CppElsewhere, CppForallStmt, CppForallIndex, CppStructDef,
-    CppStructMember, CppDataInit,
+    CppStructMember,
 )
 from src.cpp_ir.expressions import (
     CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall,
@@ -137,8 +137,7 @@ class TestWriteVariants:
         assert '.add("a", a)' in cpp
 
     def test_write_print(self):
-        w = CppWriteStmt(unit="6", fmt="*", is_print=True,
-                         items=[CppVariableRef(name="x")])
+        w = CppWriteStmt(unit="6", fmt="*", items=[CppVariableRef(name="x")])
         cpp = _emit_func(_func(body=[w]))
         assert "x" in cpp
 

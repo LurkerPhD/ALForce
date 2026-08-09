@@ -35,6 +35,17 @@ def _find(name, node):
             yield n
 
 
+def _is_getattr_name_call(node) -> bool:
+    """True if *node* is ``getattr(x, 'name', ...)``."""
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if not (isinstance(fn, ast.Name) and fn.id == "getattr"):
+        return False
+    return bool(node.args and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "name")
+
+
 def test_no_type_name_substring_judgment():
     """No ``'<text>' in <expr>.type.name`` comparisons anywhere in src/.
 
@@ -138,12 +149,14 @@ def test_no_cpp_syntax_in_type_constructor_names():
 
 
 def test_no_getattr_name_judgment():
-    """No ``'<text>' in getattr(x, 'name', '')`` comparisons in src/.
+    """No getattr(x, 'name', ...) membership judgments in src/.
 
     The audit found this variant of the type-name substring anti-pattern
-    (e.g. ``'arr' not in getattr(_cpp_t, 'name', '')``): like ``.type.name``,
-    judging a type by its name text is a proxy that breaks when the text
-    shape changes.  Use isinstance() on the node instead.
+    (e.g. ``'arr' not in getattr(_cpp_t, 'name', '')`` and
+    ``getattr(_cpp_t, 'name', '') not in ('', 'void')``): like
+    ``.type.name``, judging a type by its name text is a proxy that breaks
+    when the text shape changes.  Catches both ``in`` and ``not in``, on
+    either side of the comparison.
     """
     violations = []
     for pyfile in _py_files():
@@ -151,20 +164,54 @@ def test_no_getattr_name_judgment():
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
-            for op, right in zip(node.ops, node.comparators):
-                if not isinstance(op, ast.In):
+            for op in node.ops:
+                if not isinstance(op, (ast.In, ast.NotIn)):
                     continue
-                if not isinstance(right, ast.Call):
-                    continue
-                fn = right.func
-                if not (isinstance(fn, ast.Name) and fn.id == "getattr"):
-                    continue
-                if right.args and isinstance(right.args[1], ast.Constant) \
-                        and right.args[1].value == "name":
+                if _is_getattr_name_call(node.left) or \
+                        any(_is_getattr_name_call(c) for c in node.comparators):
                     violations.append(f"{pyfile}:{node.lineno}")
     assert not violations, (
         "CppIR type semantics must not be judged via getattr(x, 'name') "
         "substring matching — use isinstance() on the type node. "
+        f"Violations: {violations}"
+    )
+
+
+def test_no_type_name_equality_judgment():
+    """No ``<...>.cpp_type.name == '...'`` / ``.type.name == '...'`` in
+    passes/ or lowering/.
+
+    Equality against a rendered C++ type name is the same proxy as
+    substring matching.  Type identity belongs in the type layer as a
+    structural predicate (e.g. ``is_char_cpp_type`` / ``is_i8_cpp_type``);
+    passes and lowering must call those, not compare name text.
+    """
+    violations = []
+    for pyfile in _py_files():
+        if not (pyfile.parts[-2] in ("passes", "lowering")):
+            continue
+        tree = ast.parse(pyfile.read_text())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            if not any(isinstance(op, ast.Eq) for op in node.ops):
+                continue
+            left = node.left
+            if not isinstance(left, ast.Attribute) or left.attr != "name":
+                continue
+            # attribute chain must pass through .type / .cpp_type
+            chain = []
+            cur = left
+            while isinstance(cur, ast.Attribute):
+                chain.append(cur.attr)
+                cur = cur.value
+            if "type" not in chain and "cpp_type" not in chain:
+                continue
+            violations.append(f"{pyfile}:{node.lineno} ({ast.unparse(left)})")
+    assert not violations, (
+        "Type identity must not be judged by comparing rendered type-name "
+        "text — use the type layer's structural predicates "
+        "(is_char_cpp_type / is_i8_cpp_type / isinstance). "
         f"Violations: {violations}"
     )
 

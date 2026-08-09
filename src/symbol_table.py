@@ -187,6 +187,15 @@ class ScopedSymbolTable:
     def __iter__(self) -> Iterator[str]:
         return iter(self._merged())
 
+    def __bool__(self) -> bool:
+        # A scoped table is never "empty-like": consumer guards such as
+        # ``gs = ctx.global_symbols or {}`` must keep the table (not swap in a
+        # plain dict) even when no symbols are registered yet.  Truthiness
+        # must stay O(1) — routing it through __len__/_merged() rebuilds the
+        # flat view at every hot guard site (quadratic over thousands of
+        # units; regression from commit 39fff565 removing __bool__).
+        return True
+
     def __len__(self) -> int:
         return len(self._merged())
 

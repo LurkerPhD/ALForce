@@ -1316,10 +1316,20 @@ class LowerToCppIRPass(Pass):
         skip_names = param_names_set | common_names_set
         stmt_func_names_safe = getattr(self, '_stmt_func_names', set())
         gs = ctx.global_symbols
-        for vname, gs_sym in gs.items():
-            if not gs_sym:
-                continue
+        # Iterate THIS unit's declared names — the semantic authority for
+        # "what is declared in this unit" — instead of the project-wide
+        # merged view.  ``gs.items()`` rebuilds the flat view of every unit's
+        # scope on every call: O(total symbols) per file, quadratic over a
+        # large project (regression from commit 39fff565).  The merged scan
+        # could only ever match names in ``declared`` anyway, so iterating
+        # ``declared`` directly is equivalent and per-unit-scoped.
+        for vname in declared:
+            if vname != vname.lower():
+                continue  # table keys are lowercase; matches old `vname in declared`
             if vname in skip_names:
+                continue
+            gs_sym = gs.lookup(vname)  # unit scope, then global non-COMMON
+            if gs_sym is None:
                 continue
             if getattr(gs_sym, 'is_external', False):
                 continue  # EXTERNAL functions — not local variables
@@ -1330,16 +1340,17 @@ class LowerToCppIRPass(Pass):
             # Skip if the variable (or its safe version) is a known procedure
             # in this unit (not referenced as a variable here).
             if (gs.is_procedure(vname) or gs.is_procedure(safe_name)):
-                _cur = gs.lookup_current(vname) if gs else None
+                _cur = gs.lookup_current(vname)
                 if not (_cur is not None and _cur.used_as_variable):
                     continue
-            if safe_name != vname and vname in declared:
-                already_in_body = any(isinstance(s, CppVarDecl)
-                                      and s.name.lower() == decl_name.lower()
-                                      for s in body)
-                if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
-                    body.insert(0, CppVarDecl(
-                        name=decl_name, type=gs_sym.cpp_type, init="{0}"))
+            if safe_name == vname:
+                continue
+            already_in_body = any(isinstance(s, CppVarDecl)
+                                  and s.name.lower() == decl_name.lower()
+                                  for s in body)
+            if not already_in_body and not is_void_cpp_type(gs_sym.cpp_type):
+                body.insert(0, CppVarDecl(
+                    name=decl_name, type=gs_sym.cpp_type, init="{0}"))
         return body
 
     def _finalize_unit_body(self, hu, ctx, declared, body, f2c_assign_vars,

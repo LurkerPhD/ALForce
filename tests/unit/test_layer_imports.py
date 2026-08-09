@@ -150,13 +150,15 @@ def test_no_all_hir_units_traversal_in_lowering():
     """Lowering must not traverse ``all_hir_units``.
 
     Use pre-computed ``ctx.callee_signatures``, ``ctx.entry_names``,
-    and ``ctx.param_assumed_size`` instead.
+    and ``ctx.param_assumed_size`` instead.  The ``all_hir_units``
+    ``LowerContext`` field was removed in the P1-2 cleanup — any occurrence
+    now is a regression.
     """
     lowering_dir = SRC / "lowering"
     violations = []
     for fpath in sorted(lowering_dir.glob("*.py")):
         text = fpath.read_text()
-        if "all_hir_units" in text and "all_hir_units: List" not in text:
+        if "all_hir_units" in text:
             violations.append(fpath.name)
     assert not violations, (
         f"Lowering must use ctx.callee_signatures etc. instead "

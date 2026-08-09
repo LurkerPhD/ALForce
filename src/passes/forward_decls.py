@@ -39,7 +39,8 @@ class ForwardDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "implicit_types",
                           "interface_map", "struct_defs",
-                          "module_rename_map", "func_def_file"}
+                          "module_rename_map", "func_def_file",
+                          "array_result_functions"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path, file_id_map, file_call_targets,

@@ -88,6 +88,15 @@ class PassResult:
         return cls(ok=False, output=partial_output, diagnostics=diagnostics)
 
 
+class PassDependencyError(Exception):
+    """Raised when a non-optional pass's ``requires`` are not yet produced.
+
+    Mirrors LLVM's ``getAnalysis`` contract: a pass must declare every ctx
+    field it reads in ``requires``, and the pipeline must have produced it
+    before the pass runs.  Unmet dependencies are fatal — never warn-and-run.
+    """
+
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Pass context
@@ -115,13 +124,9 @@ class PassContext:
     work_dir: str = ".f2c_work"
     output_dir: str = ".f2c_output"
 
-    # ── Optional features ──
-    enable_o1: bool = False  # O1 optimization pipeline
-
     # ── Cross-file data (populated by passes) ──
     global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
     common_blocks: Dict[str, Any] = field(default_factory=dict)
-    call_graph: List[Dict[str, str]] = field(default_factory=list)
 
     # ── Phase 1: AST → HIR ──
     hir_units: List[Any] = field(default_factory=list)  # List[HirUnit]
@@ -325,17 +330,23 @@ class PassPipeline:
         # ── Validate dependencies before running ──
         dep_errors = self._validate_deps()
         if dep_errors:
-            print("[WARN] PassPipeline dependency issues:", file=sys.stderr)
+            dc = DiagnosticCollector()
             for e in dep_errors:
-                print(f"  • {e}", file=sys.stderr)
+                dc.error("E060", f"PassPipeline dependency issue: {e}")
+            return PassResult.failure(dc, partial_output=initial_input)
 
         self._completed = set()
         self._produced = {"parse_result"}  # initial input is always available
         data = initial_input
         agg_dc = DiagnosticCollector()
         for i, p in enumerate(self.passes):
-            if not self._dependency_gate(p):
-                continue
+            try:
+                if not self._dependency_gate(p):
+                    continue
+            except PassDependencyError as e:
+                dc = DiagnosticCollector()
+                dc.error("E060", str(e))
+                return PassResult.failure(dc, partial_output=data)
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data)
             result = p.run(ctx, data)
@@ -349,7 +360,12 @@ class PassPipeline:
         return PassResult.success(data, diagnostics=agg_dc)
 
     def _dependency_gate(self, p: Pass) -> bool:
-        """Emit skip/warn for unmet deps; returns True when the pass runs."""
+        """Gate a pass on its ``requires``; True when the pass may run.
+
+        Unmet deps on a non-optional pass are fatal (``PassDependencyError``,
+        LLVM-style hard assertion).  Optional passes are skipped with a
+        stderr note.
+        """
         import sys
         unmet = self._unmet_deps(p)
         if not unmet:
@@ -358,9 +374,9 @@ class PassPipeline:
             print(f"[SKIP] {p.name} (unmet deps: {', '.join(sorted(unmet))})",
                   file=sys.stderr)
             return False
-        print(f"[WARN] {p.name} running with unmet deps: "
-              f"{', '.join(sorted(unmet))}", file=sys.stderr)
-        return True
+        raise PassDependencyError(
+            f"{p.name} requires ctx fields not produced by any earlier pass: "
+            f"{', '.join(sorted(unmet))}")
 
     def _maybe_purge_ast(self, i: int, ctx: PassContext, data):
         """Destroy the raw AST after the HIR bridge pass (Phase 2+ uses ctx)."""

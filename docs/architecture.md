@@ -47,7 +47,6 @@ parse.json (dict AST)
 | `src/parser/parser.py` | Recursive-descent + Pratt expression parser (~4600 lines) |
 | `src/parser/_expr_mixin.py` | Expression parsing mixin (extracted from parser) |
 | `src/hir/nodes.py` | Typed HIR nodes (`HirUnit`, `HirStmt`, `HirExpr`, `HirSymbol`) |
-| `src/hir/serialize.py` | HIR serialization |
 | `src/cpp_ir/nodes.py` | CppIR statement/decl nodes (`CppFunction`, `CppFor`, etc.) |
 | `src/cpp_ir/expressions.py` | CppIR expression nodes (`CppBinaryOp`, `CppFunctionCall`, etc.) |
 | `src/cpp_ir/cpp_types.py` | C++ type system (`CppFundamentalType`, `CppArrayType`, etc.) |

@@ -1,0 +1,112 @@
+"""
+Pass dependency metadata guard tests.
+
+Enforces the LLVM-style contract that every ctx field a pass reads is
+declared in ``requires`` (or ``produces`` for self-produced fields), and
+that the pipeline hard-fails on unmet dependencies instead of running with
+silent warnings.
+"""
+
+import ast
+import pathlib
+
+from src.passes.infrastructure import (
+    Pass, PassContext, PassPipeline, PassResult, PassDependencyError,
+)
+
+
+SRC = pathlib.Path(__file__).resolve().parents[2] / "src" / "passes"
+
+# Config/flag fields that are intentionally not declared per-pass.
+WHITELIST = {
+    "int_width", "real_width", "fortran_compiler", "name_suffix",
+    "fno_automatic", "work_dir", "output_dir", "_purged",
+}
+
+
+def _literal_set(node) -> set:
+    """Extract a frozenset of string literals from ``{...}``."""
+    if isinstance(node, ast.Set):
+        return {elt.value for elt in node.elts if isinstance(elt, ast.Constant)}
+    return set()
+
+
+def _pass_metadata(cls: ast.ClassDef):
+    """Return (requires, produces) declared on a Pass subclass."""
+    requires, produces = set(), set()
+    for stmt in cls.body:
+        if isinstance(stmt, (ast.AnnAssign, ast.Assign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id == "requires":
+                    requires |= _literal_set(stmt.value)
+                if isinstance(t, ast.Name) and t.id == "produces":
+                    produces |= _literal_set(stmt.value)
+    return requires, produces
+
+
+def _ctx_reads(cls: ast.ClassDef) -> dict:
+    """Count ``ctx.<attr>`` / ``ctx_pass.<attr>`` reads inside a Pass body."""
+    reads = {}
+    for node in ast.walk(cls):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id in ("ctx", "ctx_pass"):
+            if not node.attr.startswith("_"):
+                reads[node.attr] = reads.get(node.attr, 0) + 1
+    return reads
+
+
+def test_requires_covers_ctx_reads():
+    """Every ctx field a pass reads is declared in requires/produces."""
+    violations = []
+    for pyfile in sorted(SRC.glob("*.py")):
+        tree = ast.parse(pyfile.read_text())
+        for cls in [n for n in tree.body if isinstance(n, ast.ClassDef)]:
+            if cls.name in ("PassPipeline", "Pass", "PassContext", "PassResult"):
+                continue
+            requires, produces = _pass_metadata(cls)
+            reads = _ctx_reads(cls)
+            uncovered = {a for a in reads
+                         if a not in requires and a not in produces
+                         and a not in WHITELIST}
+            if uncovered:
+                violations.append(
+                    f"{pyfile.name} ({cls.name}): reads ctx fields not in "
+                    f"requires/produces: {sorted(uncovered)}")
+    assert not violations, (
+        "Passes must declare every ctx field they read in requires (LLVM "
+        "getAnalysis contract).  Violations:\n" + "\n".join(violations)
+    )
+
+
+def _make_requiring_pass(name: str, requires) -> Pass:
+    class _P(Pass):
+        def run(self, ctx, input_data):
+            return PassResult.success(input_data)
+
+    _P.name = name
+    _P.requires = requires
+    _P.produces = set()
+    return _P()
+
+
+def test_pipeline_hard_fails_on_unmet_dependency():
+    """A non-optional pass with an unproduced requires fails the pipeline."""
+    pipeline = PassPipeline([_make_requiring_pass("needy", {"never_produced"})])
+    result = pipeline.run(PassContext(), {"parse_result": {}})
+    assert not result.ok
+    assert result.diagnostics is not None
+    assert result.diagnostics.has_errors
+    rendered = str(result.diagnostics.report())
+    assert "needy" in rendered and "never_produced" in rendered
+
+
+def test_pipeline_hard_fails_on_invalid_pipeline_definition():
+    """A requires field with no producer anywhere is a fatal definition error."""
+    pipeline = PassPipeline([
+        _make_requiring_pass("consumer", {"no_producer_at_all"}),
+    ])
+    result = pipeline.run(PassContext(), {"parse_result": {}})
+    assert not result.ok
+    assert result.diagnostics.has_errors
+    assert "no_producer_at_all" in str(result.diagnostics.report())

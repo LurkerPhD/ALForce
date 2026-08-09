@@ -95,6 +95,7 @@ class TestImplicitDiagLocation:
         """
         from src.passes.infrastructure import PassContext, PassPipeline
         from src.passes.ast_to_hir import FortranASTToHIRPass
+        from src.passes.symbol_collector import SymbolCollectorPass
         from src.passes.implicit_resolver import ImplicitResolverPass
         from src.steps.step3_parse import parse_file
 
@@ -113,6 +114,7 @@ class TestImplicitDiagLocation:
         ctx = PassContext()
         PassPipeline([
             FortranASTToHIRPass(),
+            SymbolCollectorPass(),
             ImplicitResolverPass(),
         ]).run(ctx, parse_result)
         # implicit_resolver's diagnostics collector is internal; capture it

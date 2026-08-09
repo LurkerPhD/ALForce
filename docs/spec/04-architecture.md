@@ -30,7 +30,7 @@ earlier pass; a field first produced by a *later* pass is a topological error.
 ### AST lifecycle
 
 Once Phase 1 completes, `PassContext._purge_ast_after_hir_conversion()`
-destroys the raw dict AST (`purge_ast_after_n_passes = 7`).  Any Phase 2+ pass
+destroys the raw dict AST (`purge_ast_after_n_passes = 8`).  Any Phase 2+ pass
 that reads `input_data` gets `None` and must fail.  Only `src/passes/ast_to_hir.py`
 may touch the raw AST.  This is enforced by
 `test_only_ast_to_hir_reads_input_data()` in `tests/unit/test_pass_diagnostics.py`.

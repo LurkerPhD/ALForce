@@ -1,4 +1,10 @@
-# DeepF2C 重构状态 — 2026-07-27
+# DeepF2C 重构状态
+
+> **2026-08-10 复核**（对照 `AUDIT_REPORT.md`）：本文原为 2026-07-27 快照，以下行已按当前代码状态修订：
+> - P0-3：`_local_data_inits` **并未删除**，仍被 `lower_to_cppir`/`entry_hir` 使用（修正原「死字段已删」表述）。
+> - P1-5：**判定撤回**——CppIR 只懂 C++；`CppWriteStmt`/`CppReadStmt` 是对 `f2c::write`/`f2c::read` 的 C++ 调用节点，「模仿 Fortran」实现在 `src/runtime/`（write.h/io.h/namelist.h）。`_c_fmt` 已移出 emitter（E4 ✅）、BLOCK-DATA 弱符号已在 emitter 实现（E3 ✅）。
+> - P2-4：**部分完成**——语句级降低已委托 lowering/ 七模块；残留 3 个转发死壳与约 140 行可外移签名装配（见 `AUDIT_REPORT.md` B4）。
+> - 阶段 E：E1 **撤回**（基于对 CppIR 语义的误读，非架构缺陷），E5 ✅（`CppLiteral.lit_type` 默认已为空串）。
 
 ## 已完成
 
@@ -8,7 +14,7 @@
 |----|------|------|
 | P0-1 错误通道 | ✅ | `PassResult.success(diagnostics=)` + 管线聚合 + `dc.report()` + success-on-hard-fail 修复 |
 | P0-2 validation 异常 | ✅ | 返回 `List[Diagnostic]` 替代 raise |
-| P0-3 隐藏依赖 | ✅ | snapshot 逃生舱删除、`_local_data_inits` 死字段已删、`purge_ast` 机制 |
+| P0-3 隐藏依赖 | ✅ | snapshot 逃生舱删除、AST purge 机制（`purge_ast_after_n_passes=8`）。注：`_local_data_inits` 仍在使用（`lower_to_cppir` 写 / `entry_hir` 读），非死字段 |
 | P0-4 文档28→33 | ✅ | `pipeline_def.py` 文档 + 断言 |
 
 ### 类别 P1 — 高优先级（2/6 完成）
@@ -19,7 +25,7 @@
 | P1-2 lowering 做跨单元分析 | ❌ | expr_hir/equiv_hir/entry_hir 仍有遍历 `all_hir_units` |
 | P1-3 lowering 类型推断 | ❌ | I-N 规则、`"f2c_real"` 兜底散落 stmt_hir/entry_hir/equiv_hir |
 | P1-4 lowering CppIR 优化 | ❌ | 常量折叠 + alias dedup 在 expr_hir/equiv_hir |
-| P1-5 CppIR Fortran 语义 | ❌ | CppWriteStmt/ReadStmt/CommonBlock + emitter `_c_fmt` + BLOCK-DATA 弱符号 |
+| P1-5 CppIR Fortran 语义 | ✅ | **判定撤回（2026-08-10）**：CppIR 只懂 C++——I/O 节点是对 f2c runtime 的 C++ 调用；「模仿 Fortran」在 `src/runtime/`。`_c_fmt` 已移出 emitter；BLOCK-DATA 弱符号已在 emitter 实现 |
 | **P1-6** AST→HIR 迁移 | **✅** | **13 个 Phase 2+ pass 全部迁移 + `del parse_result` + purge 激活验证** |
 
 ### 类别 P2 — 中优先级（1/5 完成）
@@ -29,7 +35,7 @@
 | P2-1 手工 mangling | ❌ | 14 处 `name + "_"` 绕过 `AbiTarget.mangle()` |
 | P2-2 inline f2c::xxx | ❌ | lowering/emitter 中 52 处硬编码运行时字符串 |
 | P2-3 flush 特判 | ❌ | `"flush"`/`"fortran_flush"` 3 处 ad-hoc 分发 |
-| P2-4 lower_to_cppir 1283行 | ❌ | 上帝类内联构建 CppIR 节点，未委托 lowering/ |
+| P2-4 lower_to_cppir | ⚠️ | 部分：语句级降低已委托 lowering/（stmt/call/decl/common/entry/equiv/expr）；残留 3 个转发死壳 + ~140 行可外移签名装配（见 AUDIT B4） |
 | P2-5 _dump_debug_snapshot | ✅ | cherry-pick 已修复反转的过滤条件 |
 
 ### 类别 P3 — 低优先级（3/5 完成）
@@ -49,13 +55,13 @@
 ### 阶段 B — Pass 元数据修复 + 死代码清理（~1-2 天）
 
 ```
-□ B1: 决定 produces 语义（assign-only vs assign+mutate），写入 AGENTS.md
-□ B2: 13 个 mutate-only pass 补 produces 声明
-□ B3: DeclResolutionPass 读 param_globals 的隐藏依赖修复（移后或内联死块）
-□ B4: 已删除 _local_data_inits → lower_to_cppir 中 2 处 if 死分支已清
-□ B5: lower_to_cppir requires 修整（删 module_proc_map/entry_info，加 blockdata_inits/...）
-□ B6: PassPipeline._validate_deps 增加拓扑序检查
-□ B7: 2 个死 DiagnosticCollector（common_layout/cray_pointer_resolver）
+✅ B1: 决定 produces 语义（assign-only vs assign+mutate），写入 AGENTS.md
+✅ B2: 13 个 mutate-only pass 补 produces 声明
+✅ B3: DeclResolutionPass 读 param_globals 的隐藏依赖修复（已核实不再读取）
+✗ B4: 前提已不成立——_local_data_inits 未删除，仍在用
+✅ B5: lower_to_cppir requires 修整（2026-08-10 补 array_result_functions/file_id_to_header/func_def_file/param_def_source）
+✅ B6: PassPipeline._validate_deps 拓扑序检查 + 未满足依赖硬失败（PassDependencyError）
+✅ B7: common_layout/cray_pointer_resolver 的 DiagnosticCollector 均在使用中，非死对象
 ```
 
 ### 阶段 C — Lowering 瘦身 + 分析 pass 创建（~7-10 天）
@@ -94,11 +100,11 @@
 ### 阶段 E — CppIR 去 Fortran 化（~5-7 天，需 spike）
 
 ```
-□ E1: CppWriteStmt/CppReadStmt Fortran 说明符 → 组合 CppIR 节点
-□ E2: compiler/int_width/real_width → AbiTarget
-□ E3: BLOCK-DATA 弱符号 → AbiTarget.should_be_weak()
-□ E4: _c_fmt Fortran 格式语法 → C++ 运行时解析
-□ E5: CppLiteral.lit_type 默认 "INTEGER" → "int" 或删除
+✗ E1: 撤回（2026-08-10）——CppIR 只懂 C++，I/O 节点是对 f2c runtime 的 C++ 调用，非 Fortran 语义残留
+□ E2: compiler/int_width/real_width → AbiTarget（仍未完成）
+✅ E3: BLOCK-DATA 弱符号已在 emitter 实现（F2C_ATTR_WEAK）
+✅ E4: _c_fmt 已移出 emitter（FORMAT 转换在 lowering io_hir.fortran_fmt_to_cpp + runtime 解析）
+✅ E5: CppLiteral.lit_type 默认已为空串
 ```
 
 ---

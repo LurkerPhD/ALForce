@@ -53,7 +53,7 @@ class CrossFileIncludePass(Pass):
     output_type = dict
     requires: Set[str] = {"func_def_file", "file_id_to_header",
                           "interface_map", "struct_defs",
-                          "global_symbols", "entry_info"}
+                          "global_symbols", "entry_info", "hir_units"}
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:

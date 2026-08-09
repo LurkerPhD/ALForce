@@ -126,6 +126,8 @@ class LowerToCppIRPass(Pass):
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
+        "array_result_functions", "file_id_to_header", "func_def_file",
+        "param_def_source", "assumed_char_returns", "cray_pointer_names",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
 
@@ -203,7 +205,6 @@ class LowerToCppIRPass(Pass):
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
             unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
-            all_hir_units=getattr(self, '_all_hir_units', []),
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             cray_pointer_names=ctx_pass.cray_pointer_names,
@@ -236,8 +237,6 @@ class LowerToCppIRPass(Pass):
         / ``used_as_variable`` per unit scope) — nothing here re-derives them
         from the HIR.
         """
-        self._all_hir_units = h_units
-
         # ── Resolve shadowed-variable collisions with ABI function names ──
         # When a variable that shadows a procedure name has a safe_ident
         # (e.g. "case" → "case_" because "case" is a C++ keyword) colliding

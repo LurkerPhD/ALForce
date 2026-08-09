@@ -27,6 +27,15 @@ class SilentPass(Pass):
         return PassResult.success(input_data)
 
 
+class SilentProducerPass(Pass):
+    name = "silent-producer-pass"
+    requires = {"parse_result"}
+    produces = {"hir_units"}
+    def run(self, ctx, input_data):
+        ctx.hir_units = ["dummy"]
+        return PassResult.success(input_data)
+
+
 def test_pass_result_accepts_diagnostics():
     dc = DiagnosticCollector()
     dc.note("N001", "test note")
@@ -49,7 +58,8 @@ def test_pipeline_aggregates_multiple():
 
 def test_pipeline_success_no_diagnostics():
     ctx = PassContext()
-    r = PassPipeline([SilentPass(), SilentPass()]).run(ctx, {"files": []})
+    r = PassPipeline([SilentProducerPass(), SilentPass(), SilentPass()]).run(
+        ctx, {"files": []})
     assert _count(r.diagnostics, DiagnosticSeverity.NOTE) == 0
     assert _count(r.diagnostics, DiagnosticSeverity.ERROR) == 0
 

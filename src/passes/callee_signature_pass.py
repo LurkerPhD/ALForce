@@ -1,9 +1,9 @@
 """
 CalleeSignaturePass — pre-compute callable target metadata for lowering.
 
-Lowering currently traverses ``ctx.all_hir_units`` to find callee parameter
-types and ENTRY point info.  This pass pre-computes those into context
-fields so lowering can do simple dict lookups.
+Lowering used to traverse all HIR units to find callee parameter types and
+ENTRY point info.  This pass pre-computes those into context fields so
+lowering can do simple dict lookups.
 
 Populates::
     ctx.callee_signatures  — {name_lower: {"params": [...], "is_entry": bool,

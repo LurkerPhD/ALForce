@@ -69,7 +69,7 @@ it writes — whether by assignment (`ctx.X = ...`) OR by in-place mutation
 (`ctx.X[key] = val`, `ctx.X.attr = val`).  In-place mutation IS writing.
 
 **Phase 1 invariant:** After the AST→HIR bridge (`FortranASTToHIRPass`), the raw dict AST
-is destroyed via `PassPipeline.purge_ast_after_n_passes=7`.  Any Phase 2+ pass that reads
+is destroyed via `PassPipeline.purge_ast_after_n_passes=8`.  Any Phase 2+ pass that reads
 `input_data` gets `None` and must fail.  The only pass permitted to access the raw AST
 is `ast_to_hir.py`.  Enforcement: `test_only_ast_to_hir_reads_input_data()` in
 `tests/unit/test_pass_diagnostics.py`.

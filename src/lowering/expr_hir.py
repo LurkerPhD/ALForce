@@ -50,7 +50,6 @@ class LowerContext:
 
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)
-    all_hir_units: List[Any] = field(default_factory=list)
     stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee

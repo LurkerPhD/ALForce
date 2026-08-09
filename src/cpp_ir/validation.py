@@ -15,7 +15,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
     CppGlobalVar, CppCommonBlock,
-    CppDataInit, CppLambda, CppStructDef,
+    CppLambda, CppStructDef,
 )
 from src.cpp_ir.cpp_types import CppType
 from src.diagnostics import Diagnostic
@@ -46,7 +46,7 @@ def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
     goto_targets = set()
     label_targets = set()
 
-    def _collect(stmts):
+    def _collect(stmts) -> None:
         for s in stmts:
             if isinstance(s, CppGoto):
                 goto_targets.add(s.label)

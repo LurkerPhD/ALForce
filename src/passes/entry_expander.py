@@ -38,7 +38,7 @@ class EntryExpanderPass(Pass):
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"entry_info"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -56,7 +56,7 @@ class EntryExpanderPass(Pass):
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]):
+    def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]) -> None:
         """Scan a HIR unit for ENTRY points."""
         if hu.kind != HirUnitKind.SUBROUTINE:
             # Recurse into modules and other containers

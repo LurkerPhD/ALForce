@@ -62,7 +62,7 @@ class SourceMap:
     ``None`` from ``get_line`` so rendering degrades gracefully.
     """
 
-    def __init__(self, root_dirs: Optional[List[str]] = None):
+    def __init__(self, root_dirs: Optional[List[str]] = None) -> None:
         self._lines: Dict[str, List[str]] = {}
         self._root_dirs = root_dirs or []
 
@@ -190,22 +190,22 @@ class DiagnosticCollector:
     """
     diagnostics: List[Diagnostic] = field(default_factory=list)
 
-    def emit(self, diag: Diagnostic):
+    def emit(self, diag: Diagnostic) -> None:
         """Record a diagnostic."""
         self.diagnostics.append(diag)
 
     def error(self, code: str, message: str, location: SourceLocation = None,
-              hint: str = ""):
+              hint: str = "") -> None:
         """Shorthand for emitting an ERROR diagnostic."""
         self.emit(Diagnostic.error(code, message, location, hint))
 
     def warning(self, code: str, message: str, location: SourceLocation = None,
-                hint: str = ""):
+                hint: str = "") -> None:
         """Shorthand for emitting a WARNING diagnostic."""
         self.emit(Diagnostic.warning(code, message, location, hint))
 
     def note(self, code: str, message: str, location: SourceLocation = None,
-             hint: str = ""):
+             hint: str = "") -> None:
         """Shorthand for emitting a NOTE diagnostic."""
         self.emit(Diagnostic.note(code, message, location, hint))
 

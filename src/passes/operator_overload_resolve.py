@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppType
+from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import (
     HirUnit, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
@@ -75,7 +76,7 @@ class OperatorOverloadResolvePass(Pass):
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache):
+    def _walk_body(self, body: list, interface_map, contained_index, type_cache) -> None:
         i = 0
         while i < len(body):
             stmt = body[i]
@@ -84,7 +85,7 @@ class OperatorOverloadResolvePass(Pass):
                 body[i] = replaced
             i += 1
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache):
+    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache) -> Optional[HirCall]:
         if isinstance(stmt, HirAssignment):
             result = self._resolve_assignment(stmt, interface_map, contained_index, type_cache)
             if result is not None:
@@ -112,7 +113,7 @@ class OperatorOverloadResolvePass(Pass):
 
         return None
 
-    def _resolve_assignment(self, stmt, interface_map, contained_index, type_cache):
+    def _resolve_assignment(self, stmt, interface_map, contained_index, type_cache) -> Optional[HirCall]:
         key = "assignment(=)"
         specific_procs = interface_map.get(key)
         if not specific_procs:
@@ -136,7 +137,7 @@ class OperatorOverloadResolvePass(Pass):
             ],
         )
 
-    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache):
+    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache) -> Optional[HirFunctionCall]:
         op_iface = _OP_TO_INTERFACE.get(expr.op)
         if not op_iface:
             return None
@@ -164,7 +165,7 @@ class OperatorOverloadResolvePass(Pass):
             is_intrinsic=False,
         )
 
-    def _resolve_func_call(self, call, interface_map, contained_index, type_cache):
+    def _resolve_func_call(self, call, interface_map, contained_index, type_cache) -> None:
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
@@ -185,8 +186,7 @@ class OperatorOverloadResolvePass(Pass):
             atype = type_cache.get(vname)
             if atype:
                 return atype
-            first = vname[0] if vname else 'i'
-            return "f2c_integer" if first in 'ijklmn' else "f2c_real"
+            return default_implicit_type_name(vname)
         if isinstance(expr, HirLiteral):
             lit_type = expr.lit_type
             if lit_type == 'INTEGER':
@@ -215,8 +215,7 @@ class OperatorOverloadResolvePass(Pass):
                 if atype:
                     arg_types.append(atype)
                 else:
-                    first = vname[0] if vname else 'i'
-                    arg_types.append("f2c_integer" if first in 'ijklmn' else "f2c_real")
+                    arg_types.append(default_implicit_type_name(vname))
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
                 if lit_type == 'INTEGER':

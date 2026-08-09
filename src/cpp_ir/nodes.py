@@ -145,7 +145,7 @@ class CppVarDecl(CppStatement):
     comment: str = ""                    # Fortran variable name for annotation
     lead_comment: str = ""               # standalone comment line emitted before the decl
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Auto-convert legacy string init to CppLiteral init_expr
         if self.init is not None and self.init_expr is None:
             from src.cpp_ir.expressions import CppLiteral
@@ -161,7 +161,7 @@ class CppExprStmt(CppStatement):
     """
     expr_obj: 'CppExpression' = None  # type: ignore[assignment]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         from src.cpp_ir.expressions import CppLiteral
         if self.expr_obj is None:
             self.expr_obj = CppLiteral(value="")
@@ -181,7 +181,7 @@ class CppReturn(CppStatement):
     value: str = ""                              # raw string (auto-converted)
     value_expr: Optional['CppExpression'] = None  # canonical typed expression
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Auto-convert legacy string value to CppLiteral value_expr.
         # Empty string = bare "return;" (no value).
         if self.value and self.value_expr is None:
@@ -326,18 +326,6 @@ class CppLambda(CppStatement):
     comment: str = ""
 
 
-@dataclass
-class CppDataInit(CppStatement):
-    """A DATA-statement-like static initializer.
-
-    Emitted as a sequence of static-variable assignments or
-    ``memcpy`` for array DATA blocks.
-    """
-    target: str = ""                     # variable name or address expression
-    value: str = ""                      # initializer value expression
-    count: int = 1                       # repeat count
-
-
 # ═══════════════════════════════════════════════════════════════════
 # I/O statements (typed CppIR nodes, architecture audit)
 # ═══════════════════════════════════════════════════════════════════
@@ -358,7 +346,6 @@ class CppWriteStmt(CppStatement):
         nml_group: NAMELIST group name.
         namelist_vars: Variable names for NAMELIST output.
         unformatted: True for unformatted I/O.
-        is_print: True for PRINT (forces unit=6, different semantics).
         end_label: Optional END label (rare for WRITE, included for symmetry).
     """
     unit: str = "6"
@@ -376,7 +363,6 @@ class CppWriteStmt(CppStatement):
     nml_group: str = ""
     namelist_vars: List[str] = field(default_factory=list)
     unformatted: bool = False
-    is_print: bool = False
 
 
 @dataclass
@@ -594,7 +580,7 @@ _EXPR_REGISTRY: dict = {}
 _AUX_REGISTRY: dict = {}
 
 
-def _register_stmt_subclasses():
+def _register_stmt_subclasses() -> None:
     """Populate _STMT_REGISTRY with all CppStatement subclasses."""
     import sys
     mod = sys.modules[__name__]
@@ -604,7 +590,7 @@ def _register_stmt_subclasses():
             _STMT_REGISTRY[cls.__name__] = cls
 
 
-def _register_expr_subclasses():
+def _register_expr_subclasses() -> None:
     """Populate _EXPR_REGISTRY with all CppExpression subclasses."""
     from src.cpp_ir import expressions as _e
     for name in dir(_e):
@@ -614,7 +600,7 @@ def _register_expr_subclasses():
             _EXPR_REGISTRY[cls.__name__] = cls
 
 
-def _register_aux_subclasses():
+def _register_aux_subclasses() -> None:
     """Populate _AUX_REGISTRY with CppIR dataclasses that are neither
     CppStatement nor CppExpression subclasses (CppCase, CppElsewhere,
     CppForallIndex).  These are constructed from dicts during from_dict.
@@ -630,7 +616,7 @@ def _register_aux_subclasses():
             _AUX_REGISTRY[cls.__name__] = cls
 
 
-def _ensure_registries():
+def _ensure_registries() -> None:
     if not _STMT_REGISTRY:
         _register_stmt_subclasses()
     if not _EXPR_REGISTRY:
@@ -639,7 +625,7 @@ def _ensure_registries():
         _register_aux_subclasses()
 
 
-def _dataclass_from_dict(data: dict):
+def _dataclass_from_dict(data: dict) -> Any:
     """Reconstruct a dataclass instance from a dict.
 
     Uses ``__type__`` for dispatch.  Handles four kinds of nodes:

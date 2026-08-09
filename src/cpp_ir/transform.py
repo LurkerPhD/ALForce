@@ -15,7 +15,7 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 """
 
 from __future__ import annotations
-from typing import List, Optional, Set, Tuple
+from typing import Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
@@ -128,7 +128,7 @@ _LOC_RUNTIME_NAMES = (_runtime_name("LOC"),)
 _MALLOC_RUNTIME_NAMES = (_runtime_name("MALLOC"),)
 
 
-def match_loc_assignment(expr: CppExpression):
+def match_loc_assignment(expr: CppExpression) -> Optional[Tuple[str, str]]:
     """Match ``name = f2c::loc(var)`` in a structured CppIR expression.
 
     Returns ``(lhs_name, rhs_name)`` or ``None``.
@@ -156,7 +156,7 @@ def match_malloc_call(expr: CppExpression, ptr_name: str) -> bool:
             and rhs.name in _MALLOC_RUNTIME_NAMES)
 
 
-def match_any_assignment(expr: CppExpression, target_names: set):
+def match_any_assignment(expr: CppExpression, target_names: set) -> Optional[Tuple[str, CppExpression]]:
     """Match ``name = <expr>`` where ``name`` is in ``target_names``.
 
     Returns ``(matched_name, rhs_expr)`` or ``None``.
@@ -168,7 +168,7 @@ def match_any_assignment(expr: CppExpression, target_names: set):
     return None
 
 
-def _iter_subexprs(expr: CppExpression):
+def _iter_subexprs(expr: CppExpression) -> Iterator[CppExpression]:
     """Yield *expr* and every descendant ``CppExpression`` node (pre-order)."""
     if expr is None:
         return
@@ -177,7 +177,7 @@ def _iter_subexprs(expr: CppExpression):
         yield from _iter_subexprs(child)
 
 
-def _expr_children(expr: CppExpression) -> list:
+def _expr_children(expr: CppExpression) -> List[CppExpression]:
     """Return the immediate child ``CppExpression`` nodes of *expr*."""
     if isinstance(expr, CppBinaryOp):
         return [expr.left, expr.right]
@@ -199,7 +199,7 @@ def _expr_children(expr: CppExpression) -> list:
     return []
 
 
-def match_reinterpret_to_data(expr: CppExpression):
+def match_reinterpret_to_data(expr: CppExpression) -> Optional[str]:
     """Match ``reinterpret_cast<char*>(var.data())`` anywhere in *expr*.
 
     The target cast may be nested inside a dereference or a larger
@@ -293,59 +293,59 @@ def apply_data_inits(
     new_body: List[CppStatement] = []
     for s in body:
         if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
-            vn = s.name.lower()
-            dv = local_data_inits[vn]
-            if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
-                new_body.append(s)
-                # For array types with function-call DATA inits (e.g. f2c::hollerith),
-                # don't create a new assignment here — the original _lower_hir_data
-                # assignment will be kept (see elif branch below).  For CppLiteral
-                # inits (e.g. numeric literals), create a new assignment.
-                if '(' in dv.lstrip():
-                    pass  # keep original body assignment
-                else:
-                    new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
-                        left=CppVariableRef(name=s.name),
-                        op=" = ",
-                        right=CppLiteral(value=dv))))
-            elif isinstance(s.type, CppReferenceType):
-                # EQUIVALENCE alias (reference) — the declaration binds the
-                # alias to shared storage; DATA initialization must write
-                # through the alias into that storage.  Replacing the alias
-                # init would bind a reference to an rvalue (ill-formed).
-                new_body.append(s)
-                if '(' in dv.lstrip():
-                    pass  # keep original body assignment (function-call DATA init)
-                else:
-                    new_body.append(CppExprStmt(expr_obj=CppBinaryOp(
-                        left=CppVariableRef(name=s.name),
-                        op=_ASSIGN_OP,
-                        right=CppLiteral(value=dv))))
-            else:
-                s.is_static = True
-                s.init_expr = CppLiteral(value=dv)
-                new_body.append(s)
+            new_body.extend(_apply_data_init_to_decl(
+                s, local_data_inits[s.name.lower()], is_commontype_fn))
         elif isinstance(s, CppExprStmt):
-            # Dedup ``name = literal;`` statements already covered by DATA init.
-            eo = s.expr_obj
-            if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
-                    and isinstance(eo.left, CppVariableRef)
-                    and eo.left.name.lower() in local_data_inits
-                    and isinstance(eo.right, CppLiteral)):
-                vn = eo.left.name.lower()
-                dv = local_data_inits[vn]
-                if eo.right.value.strip() == dv:
-                    # For function-call DATA inits (e.g. f2c::hollerith), keep the
-                    # body assignment.  The declaration may have been hoisted to
-                    # file scope, making the init unavailable as a static initializer.
-                    if '(' in dv.lstrip():
-                        pass  # keep body assignment
-                    else:
-                        continue  # skip — already covered by DATA init
-            new_body.append(s)
+            deduped = _dedup_data_init_stmt(s, local_data_inits)
+            if deduped is not None:
+                new_body.append(deduped)
         else:
             new_body.append(s)
     return new_body
+
+
+def _apply_data_init_to_decl(s, dv, is_commontype_fn) -> list:
+    """Apply one DATA init value to a declaration (decl + optional assign)."""
+    if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
+        # For array types with function-call DATA inits (f2c::hollerith),
+        # don't create a new assignment here — the original _lower_hir_data
+        # assignment is kept.  For CppLiteral inits, create a new assignment.
+        if '(' in dv.lstrip():
+            return [s]
+        return [s, CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=s.name), op=" = ",
+            right=CppLiteral(value=dv)))]
+    if isinstance(s.type, CppReferenceType):
+        # EQUIVALENCE alias (reference): the declaration binds the alias to
+        # shared storage; DATA initialization must write through the alias
+        # into that storage.  Replacing the alias init would bind a reference
+        # to an rvalue (ill-formed).
+        if '(' in dv.lstrip():
+            return [s]  # keep original body assignment (function-call init)
+        return [s, CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=s.name), op=_ASSIGN_OP,
+            right=CppLiteral(value=dv)))]
+    s.is_static = True
+    s.init_expr = CppLiteral(value=dv)
+    return [s]
+
+
+def _dedup_data_init_stmt(s, local_data_inits) -> Optional[CppStatement]:
+    """Dedup a ``name = literal;`` statement already covered by DATA init."""
+    eo = s.expr_obj
+    if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
+            and isinstance(eo.left, CppVariableRef)
+            and eo.left.name.lower() in local_data_inits
+            and isinstance(eo.right, CppLiteral)):
+        vn = eo.left.name.lower()
+        dv = local_data_inits[vn]
+        if eo.right.value.strip() == dv:
+            # For function-call DATA inits (f2c::hollerith), keep the body
+            # assignment — the declaration may have been hoisted to file
+            # scope, making the init unavailable as a static initializer.
+            if '(' not in dv.lstrip():
+                return None  # skip — already covered by DATA init
+    return s
 
 
 def insert_assign_tracking_var(

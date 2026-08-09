@@ -82,7 +82,7 @@ class CallABIClassifierPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index):
+    def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index) -> None:
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
         # (flat-table pollution, see scope_nested).
@@ -106,39 +106,12 @@ class CallABIClassifierPass(Pass):
                                 ac_index, char_index)
 
     def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
-                        all_params, ac_index, char_index, entry_names: set = None,
-                        local_var_refs: set = frozenset()):
-        if isinstance(node, HirCall):
-            callee_char_dict = char_index.get(node.name.lower(), {})
-            ac_set = ac_index.get(node.name.lower(), set())
-            for i, a in enumerate(node.args):
-                if not isinstance(a, HirCallArg):
-                    continue
-                declared_char_len = callee_char_dict.get(i, 0)
-                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
-                                                unit_names, current_params, all_params,
-                                                declared_char_len=declared_char_len,
-                                                current_name=current_name,
-                                                entry_names=entry_names,
-                                                local_var_refs=local_var_refs)
-                if a.arg_abi == "char_star":
-                    a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
-
-        if isinstance(node, HirFunctionCall):
-            ac_set = ac_index.get(node.name.lower(), set())
-            callee_char_dict = char_index.get(node.name.lower(), {})
-            for i, a in enumerate(node.args):
-                if not isinstance(a, HirCallArg):
-                    continue
-                declared_char_len = callee_char_dict.get(i, 0)
-                a.arg_abi = self._classify_arg(a.expr, i, ac_set, gs,
-                                                unit_names, current_params, all_params,
-                                                declared_char_len=declared_char_len,
-                                                current_name=current_name,
-                                                entry_names=entry_names,
-                                                local_var_refs=local_var_refs)
-                if a.arg_abi == "char_star":
-                    a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
+                          all_params, ac_index, char_index, entry_names: set = None,
+                          local_var_refs: set = frozenset()) -> None:
+        if isinstance(node, (HirCall, HirFunctionCall)):
+            self._classify_call_args(node, gs, unit_names, current_params,
+                                     current_name, all_params, ac_index,
+                                     char_index, entry_names, local_var_refs)
 
         # Recurse into children
         for attr in ('body', 'then_body', 'else_body'):
@@ -163,6 +136,25 @@ class CallABIClassifierPass(Pass):
                                 ac_index, char_index, entry_names,
                                 local_var_refs)
 
+    def _classify_call_args(self, node, gs, unit_names, current_params,
+                            current_name, all_params, ac_index, char_index,
+                            entry_names, local_var_refs) -> None:
+        """Classify one call's argument ABIs (CALL and function calls)."""
+        callee_char_dict = char_index.get(node.name.lower(), {})
+        ac_set = ac_index.get(node.name.lower(), set())
+        for i, a in enumerate(node.args):
+            if not isinstance(a, HirCallArg):
+                continue
+            declared_char_len = callee_char_dict.get(i, 0)
+            a.arg_abi = self._classify_arg(
+                a.expr, i, ac_set, gs, unit_names, current_params, all_params,
+                declared_char_len=declared_char_len,
+                current_name=current_name,
+                entry_names=entry_names,
+                local_var_refs=local_var_refs)
+            if a.arg_abi == "char_star":
+                a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
+
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
                        declared_char_len: int = 0,
@@ -173,32 +165,10 @@ class CallABIClassifierPass(Pass):
         if expr is None:
             return "scalar"
 
-        # CHARACTER*(*) param → char_star (assumed-length: need hidden len)
-        if idx in ac_set:
-            # A non-character scalar passed to a CHARACTER*(*) dummy (the
-            # NASTRAN "pass 0 for empty string" trick) is ABI-passed as a
-            # null data pointer plus a zero hidden length — not as a string
-            # temporary (see wrap_call_arg "char_star_null").
-            if self._is_non_character_arg(expr, gs):
-                return "char_star_null"
-            return "char_star"
-
-        # Non-assumed CHARACTER param with non-trivial expression
-        # (e.g. substring) → char_star (need fstring<N> temporary)
-        is_character_param = declared_char_len > 0
-        if is_character_param and not isinstance(expr, HirVariable):
-            return "char_star"
-        # A CHARACTER variable passed to an unknown/undefinable callee (e.g.
-        # an external library routine with no definition in the conversion)
-        # still needs its hidden length parameter — the ABI demands it.  The
-        # argument's own declared type is the authority here.
-        if isinstance(expr, HirVariable) and declared_char_len <= 0:
-            _vname = expr.name.lower()
-            _vsym = gs.lookup(_vname) if gs is not None else None
-            if _vsym is not None and _vsym.cpp_type is not None:
-                from src.cpp_ir.cpp_types import CppStringType as _CppStrT
-                if isinstance(_vsym.cpp_type, _CppStrT):
-                    return "char_star"
+        char_abi = self._classify_char_arg(
+            expr, idx, ac_set, gs, declared_char_len)
+        if char_abi is not None:
+            return char_abi
 
         # Literal or expression → literal
         if isinstance(expr, HirLiteral) or not isinstance(expr, HirVariable):
@@ -232,6 +202,34 @@ class CallABIClassifierPass(Pass):
 
         # Default: scalar (pass by pointer)
         return "scalar"
+
+    def _classify_char_arg(self, expr, idx, ac_set, gs,
+                           declared_char_len) -> Optional[str]:
+        """Classify a CHARACTER call argument; None when not a char case."""
+        # CHARACTER*(*) param → char_star (assumed-length: need hidden len).
+        if idx in ac_set:
+            # A non-character scalar passed to a CHARACTER*(*) dummy (the
+            # NASTRAN "pass 0 for empty string" trick) is ABI-passed as a
+            # null data pointer plus a zero hidden length — not a string
+            # temporary (see wrap_call_arg "char_star_null").
+            if self._is_non_character_arg(expr, gs):
+                return "char_star_null"
+            return "char_star"
+        # Non-assumed CHARACTER param with non-trivial expression
+        # (e.g. substring) → char_star (need fstring<N> temporary).
+        if declared_char_len > 0 and not isinstance(expr, HirVariable):
+            return "char_star"
+        # A CHARACTER variable passed to an unknown/undefinable callee still
+        # needs its hidden length parameter — the ABI demands it.  The
+        # argument's own declared type is the authority here.
+        if isinstance(expr, HirVariable) and declared_char_len <= 0:
+            _vname = expr.name.lower()
+            _vsym = gs.lookup(_vname) if gs is not None else None
+            if _vsym is not None and _vsym.cpp_type is not None:
+                from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+                if isinstance(_vsym.cpp_type, _CppStrT):
+                    return "char_star"
+        return None
 
     @staticmethod
     def _is_non_character_arg(expr, gs) -> bool:

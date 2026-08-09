@@ -66,8 +66,6 @@ class HirUnit:
     entries: List[HirEntry] = field(default_factory=list)
     # ── Local symbol table (variables declared in this unit) ──
     local_symbols: Dict[str, HirSymbol] = field(default_factory=dict)
-    # ── Label table (labels used in this unit) ──
-    labels: Dict[int, int] = field(default_factory=dict)  # label → stmt index
 
     @property
     def is_function(self) -> bool:
@@ -597,7 +595,6 @@ class HirLiteral(HirExpr):
 class HirVariable(HirExpr):
     """Reference to a named variable."""
     name: str = ""
-    symbol: Optional[HirSymbol] = None  # resolved symbol reference
 
 
 @dataclass
@@ -605,7 +602,6 @@ class HirArrayRef(HirExpr):
     """Array element reference: A(i, j)."""
     name: str = ""
     indices: List[HirExpr] = field(default_factory=list)
-    symbol: Optional[HirSymbol] = None
 
 
 @dataclass
@@ -615,7 +611,6 @@ class HirSubstringRef(HirExpr):
     start: Optional[HirExpr] = None
     end: Optional[HirExpr] = None
     step: Optional[HirExpr] = None   # stride for array section slices
-    symbol: Optional[HirSymbol] = None
     indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
 
 
@@ -665,46 +660,3 @@ class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
     elements: List[HirExpr] = field(default_factory=list)
 
-
-# ═══════════════════════════════════════════════════════════════════
-# COMMON block (resolved layout)
-# ═══════════════════════════════════════════════════════════════════
-
-@dataclass
-class HirCommonBlock:
-    """A fully resolved COMMON block.
-
-    All member offsets are computed.  Multiple file declarations
-    have been merged (largest size wins).
-    """
-    name: str = ""             # Fortran name (lowercase, "" = blank COMMON)
-    cpp_name: str = ""         # C++ name (e.g. "foo_", "__BLNK__")
-    size: int = 0              # total bytes
-    members: List[HirCommonMember] = field(default_factory=list)
-    referenced_files: List[str] = field(default_factory=list)
-
-
-@dataclass
-class HirCommonMember:
-    """A single variable within a COMMON block."""
-    name: str = ""             # lowercased Fortran name
-    cpp_type: Optional[CppType] = None
-    offset: int = 0            # byte offset from start of block
-    is_array: bool = False
-    dimensions: List[HirDim] = field(default_factory=list)
-    init_value: Optional[HirExpr] = None
-
-
-# ═══════════════════════════════════════════════════════════════════
-# EQUIVALENCE group (resolved)
-# ═══════════════════════════════════════════════════════════════════
-
-@dataclass
-class HirEquivalenceGroup:
-    """A resolved EQUIVALENCE group.
-
-    All variables in the group share storage starting at the
-    byte offset of the anchor (the variable with the smallest
-    offset from its storage base).
-    """
-    members: List = field(default_factory=list)

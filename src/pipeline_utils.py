@@ -34,7 +34,7 @@ class PipelineError(Exception):
     catches PipelineError at the top level, logs it, and exits with
     a non-zero code.
     """
-    def __init__(self, message: str, step: str = "", code: int = 1):
+    def __init__(self, message: str, step: str = "", code: int = 1) -> None:
         super().__init__(message)
         self.message = message
         self.step = step
@@ -64,7 +64,7 @@ def read_json(work_dir: str, filename: str) -> dict:
         return json.load(f)
 
 
-def write_json(work_dir: str, filename: str, data: dict):
+def write_json(work_dir: str, filename: str, data: dict) -> None:
     """Write an intermediate JSON file to the work directory.
 
     Compact (no indentation): the checkpoint files can be large (parse.json
@@ -91,7 +91,7 @@ def file_sha256(filepath: str) -> str:
 
 # ── Logging ────────────────────────────────────────────────────────
 
-def setup_logging(work_dir: str, step_name: str):
+def setup_logging(work_dir: str, step_name: str) -> None:
     """Configure logging for a pipeline step (stderr only)."""
     logging.basicConfig(
         level=logging.WARNING,

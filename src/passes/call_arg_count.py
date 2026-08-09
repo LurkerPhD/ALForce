@@ -40,7 +40,7 @@ class CallArgCountPass(Pass):
         ctx.call_arg_counts = counts
         return PassResult.success(input_data)
 
-    def _scan_hir_body(self, body: list, result: Dict[str, int]):
+    def _scan_hir_body(self, body: list, result: Dict[str, int]) -> None:
         """Walk HIR statements, counting CALL args per callee."""
         for stmt in body:
             if not isinstance(stmt, HirStmt):

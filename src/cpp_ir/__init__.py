@@ -35,7 +35,6 @@ from src.cpp_ir.nodes import (
     CppGlobalVar,
     CppCommonBlock,
     CppCommonMember,
-    CppDataInit,
     CppLambda,
     CppStructDef,
     CppStructMember,

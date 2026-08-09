@@ -5,7 +5,7 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
@@ -40,7 +40,7 @@ _REAL_KIND_8_MAX_PREC = 15
 
 
 class ParseError(Exception):
-    def __init__(self, msg: str, token: Optional[Token] = None):
+    def __init__(self, msg: str, token: Optional[Token] = None) -> None:
         if token:
             msg = f"{msg} at line {token.line}, col {token.col}: '{token.value}'"
         super().__init__(msg)
@@ -54,7 +54,7 @@ class FortranParser(_ExprMixin):
     """
 
     def __init__(self, tokens: List[Token], source_file: str = "",
-                 diagnostics: 'DiagnosticCollector' = None):
+                 diagnostics: 'DiagnosticCollector' = None) -> None:
         self.tokens = tokens
         self.pos = 0
         self.source_file = source_file
@@ -89,51 +89,62 @@ class FortranParser(_ExprMixin):
                 return -operand
             return None
         if isinstance(expr, BinaryOp):
-            left = self._eval_param_expr(expr.left)
-            right = self._eval_param_expr(expr.right)
-            if left is not None and right is not None:
-                if expr.op == "+": return left + right
-                if expr.op == "-": return left - right
-                if expr.op == "*": return left * right
-                if expr.op == "/":
-                    # Fortran integer division truncates toward zero, same as Python //
-                    if right != 0:
-                        return left // right
-            return None
+            return self._eval_param_binary(expr)
         if isinstance(expr, FunctionCall):
-            name = expr.name.upper()
-            args = expr.args
-            if name == "KIND":
-                # kind(1.0) → 4, kind(1.0d0) → 8, kind(1) → 4, kind('a') → 1
-                if args:
-                    a0 = args[0]
-                    if isinstance(a0, Literal):
-                        lt = a0.lit_type.upper()
-                        if lt == "DOUBLE":
-                            return _KIND_DOUBLE
-                        elif lt == "REAL":
-                            return _KIND_SINGLE_REAL
-                        elif lt == "INTEGER":
-                            return _KIND_DEFAULT_INT
-                        elif lt == "CHARACTER":
-                            return _KIND_CHARACTER
-                    elif isinstance(a0, Identifier):
-                        pass
-                return None
-            elif name == "SELECTED_INT_KIND":
-                if args:
-                    return self._eval_selected_kind(
-                        args[0],
-                        kind4=_KIND_DEFAULT_INT, kind8=_KIND_DOUBLE,
-                        range4=_INT_KIND_4_MAX_RANGE, range8=_INT_KIND_8_MAX_RANGE)
-                return None
-            elif name == "SELECTED_REAL_KIND":
-                if args:
-                    return self._eval_selected_kind(
-                        args[0],
-                        kind4=_KIND_SINGLE_REAL, kind8=_KIND_DOUBLE,
-                        range4=_REAL_KIND_4_MAX_PREC, range8=_REAL_KIND_8_MAX_PREC)
-                return None
+            return self._eval_param_call(expr)
+        return None
+
+    def _eval_param_binary(self, expr) -> Optional[int]:
+        """Evaluate a PARAMETER BinaryOp to an integer."""
+        left = self._eval_param_expr(expr.left)
+        right = self._eval_param_expr(expr.right)
+        if left is None or right is None:
+            return None
+        if expr.op == "+":
+            return left + right
+        if expr.op == "-":
+            return left - right
+        if expr.op == "*":
+            return left * right
+        if expr.op == "/":
+            # Fortran integer division truncates toward zero (Python //).
+            if right != 0:
+                return left // right
+        return None
+
+    def _eval_param_call(self, expr) -> Optional[int]:
+        """Evaluate a select intrinsic call in a PARAMETER expression."""
+        name = expr.name.upper()
+        args = expr.args
+        if name == "KIND":
+            # kind(1.0) → 4, kind(1.0d0) → 8, kind(1) → 4, kind('a') → 1.
+            if args:
+                a0 = args[0]
+                if isinstance(a0, Literal):
+                    lt = a0.lit_type.upper()
+                    if lt == "DOUBLE":
+                        return _KIND_DOUBLE
+                    if lt == "REAL":
+                        return _KIND_SINGLE_REAL
+                    if lt == "INTEGER":
+                        return _KIND_DEFAULT_INT
+                    if lt == "CHARACTER":
+                        return _KIND_CHARACTER
+            return None
+        if name == "SELECTED_INT_KIND":
+            if args:
+                return self._eval_selected_kind(
+                    args[0], kind4=_KIND_DEFAULT_INT, kind8=_KIND_DOUBLE,
+                    range4=_INT_KIND_4_MAX_RANGE,
+                    range8=_INT_KIND_8_MAX_RANGE)
+            return None
+        if name == "SELECTED_REAL_KIND":
+            if args:
+                return self._eval_selected_kind(
+                    args[0], kind4=_KIND_SINGLE_REAL, kind8=_KIND_DOUBLE,
+                    range4=_REAL_KIND_4_MAX_PREC,
+                    range8=_REAL_KIND_8_MAX_PREC)
+            return None
         return None
 
     def _eval_selected_kind(self, a0, kind4: int, kind8: int,
@@ -187,7 +198,7 @@ class FortranParser(_ExprMixin):
             col=token.col,
         )
 
-    def _emit_parse_error(self, message: str, token: Token):
+    def _emit_parse_error(self, message: str, token: Token) -> None:
         """Emit a parse error to the DiagnosticCollector."""
         from src.diagnostics import Diagnostic
         loc = self._token_location(token)
@@ -213,13 +224,13 @@ class FortranParser(_ExprMixin):
             return self.tokens[self.pos + 1].value
         return None
 
-    def skip_eol(self):
+    def skip_eol(self) -> None:
         """Skip EOL tokens and semicolons (statement separators)."""
         while self.peek().kind == TokenKind.EOL or \
               (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ";"):
             self.advance()
 
-    def skip_to_eol(self):
+    def skip_to_eol(self) -> None:
         """Skip tokens until EOL or EOF."""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             self.advance()
@@ -239,6 +250,229 @@ class FortranParser(_ExprMixin):
 
     # ── Top-level parsing ──────────────────────────────────────
 
+    def _append_implied_program(self, stmt, units):
+        """Wrap *stmt* in an implied program and parse the remaining statements.
+
+        The implied-program idiom appears for every top-level statement that
+        is not a named program unit (assignment, declaration, CALL, ...):
+        the statement and everything that follows become one synthetic
+        ``PROGRAM`` body.
+        """
+        prog = Program(name="implied_program", source_file=self.source_file)
+        prog.body.append(stmt)
+        self._parse_remaining_into_body(prog.body)
+        units.append(prog)
+
+    def _reset_unit_state(self) -> None:
+        """Reset per-unit PARAMETER/NAMELIST/pending-decl state.
+
+        PARAMETER values, NAMELIST group names and any residual COMMON
+        declarations are unit-scoped in Fortran.  Reset at every top-level
+        unit boundary so unit A's PARAMETER (N=5) cannot leak into unit
+        B's CHARACTER*(N).
+        """
+        self._param_values = {}
+        self._namelist_groups = set()
+        if hasattr(self, '_pending_decls'):
+            self._pending_decls = []
+
+    def _parse_top_level_label(self) -> int:
+        """Parse a top-level statement label (fixed-format LABEL or free INTEGER_LIT)."""
+        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            return int(self.advance().value)
+        return 0
+
+    def _parse_prefix_unit(self, units) -> None:
+        """Handle ELEMENTAL/PURE/RECURSIVE prefixes on a top-level unit.
+
+        Parses the prefixed function/subroutine and appends it; skips to
+        end of line when the prefix is not followed by a unit header.
+        """
+        is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+        if self.peek().kind != TokenKind.KEYWORD:
+            return
+        keyword = self.peek().value.upper()
+        if keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+            save_pos = self.pos
+            self.advance()
+            if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                self.advance()
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    self.advance()
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                self.pos = save_pos
+                func = self._try_parse_unit(self._parse_typed_function)
+                if func:
+                    func.is_elemental = is_elemental
+                    func.is_recursive = func.is_recursive or is_recursive
+                    func.is_pure = func.is_pure or is_pure
+                    units.append(func)
+                    return
+                self.skip_to_eol()
+                return
+            self.pos = save_pos
+        elif keyword == "FUNCTION":
+            func = self._try_parse_unit(self.parse_function)
+            if func:
+                func.is_elemental = is_elemental
+                func.is_recursive = func.is_recursive or is_recursive
+                func.is_pure = func.is_pure or is_pure
+                units.append(func)
+                return
+            self.skip_to_eol()
+            return
+        elif keyword == "SUBROUTINE":
+            sub = self._try_parse_unit(self.parse_subroutine)
+            if sub:
+                sub.is_elemental = is_elemental
+                sub.is_recursive = sub.is_recursive or is_recursive
+                sub.is_pure = sub.is_pure or is_pure
+                units.append(sub)
+                return
+            self.skip_to_eol()
+            return
+
+    def _parse_typed_function_header(self, keyword, units) -> bool:
+        """Check for a type-prefixed FUNCTION header (e.g. CHARACTER*4 FUNCTION).
+
+        Scans ahead for the FUNCTION keyword; when found, parses the typed
+        function and returns True.  Otherwise restores the position and
+        returns False so the caller falls through to statement dispatch.
+        """
+        if keyword not in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
+                           "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
+            return False
+        # Look ahead: scan forward to find FUNCTION keyword, skipping
+        # type suffix like *N, *(N), *(*), (LEN=N), etc.
+        save_pos = self.pos
+        self.advance()  # skip type keyword
+        found_function = False
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
+                found_function = True
+                break
+            self.advance()
+        if found_function:
+            # It's a type-prefixed FUNCTION — restore and parse type info
+            self.pos = save_pos
+            unit = self._try_parse_unit(self._parse_typed_function)
+            if unit:
+                units.append(unit)
+            return True
+        self.pos = save_pos  # restore, not a function; fall through
+        return False
+
+    def _parse_simple_unit_keyword(self, keyword, units) -> None:
+        """Parse a simple program-unit header keyword (PROGRAM/SUBROUTINE/FUNCTION/MODULE)."""
+        if keyword == "PROGRAM":
+            unit = self._try_parse_unit(self.parse_program)
+        elif keyword == "SUBROUTINE":
+            unit = self._try_parse_unit(self.parse_subroutine)
+        elif keyword == "FUNCTION":
+            unit = self._try_parse_unit(self.parse_function)
+        else:
+            unit = self._try_parse_unit(self.parse_module)
+        if unit:
+            units.append(unit)
+
+    def _parse_implied_stmt_keyword(self, units) -> None:
+        """Parse a statement keyword in implied-program context (declarations/CALL)."""
+        stmt = self.parse_statement()
+        self._append_implied_program(stmt, units)
+
+    def _parse_block_keyword(self, units) -> None:
+        """Parse a BLOCK keyword: BLOCK DATA unit, BLOCK construct, or BLOCK identifier."""
+        _next_kind = self.tokens[self.pos + 1].kind if self.pos + 1 < len(self.tokens) else TokenKind.EOF
+        _next_val = self.tokens[self.pos + 1].value.upper() if _next_kind == TokenKind.KEYWORD else ""
+        if _next_val == "DATA":
+            self.advance()  # consume BLOCK
+            self.advance()  # consume DATA
+            unit = self._try_parse_unit(self.parse_block_data)
+            if unit:
+                units.append(unit)
+        else:
+            # BLOCK used as identifier — parse as statement in implied program
+            stmt = self.parse_assignment_or_call()
+            self._append_implied_program(stmt, units)
+
+    def _parse_type_keyword(self, units) -> None:
+        """Parse a TYPE keyword: TYPE :: name ... END TYPE vs TYPE(name) :: v."""
+        save = self.pos
+        self.advance()  # skip TYPE
+        has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
+        self.pos = save
+        if has_dcolon:
+            unit = self._try_parse_unit(self.parse_type_block)
+            if unit:
+                units.append(unit)
+        else:
+            # TYPE(name) :: var — fall through to parse_statement
+            stmt = self.parse_statement()
+            self._append_implied_program(stmt, units)
+
+    def _parse_end_keyword(self, units, stmt_label) -> bool:
+        """Parse a top-level END keyword.
+
+        Returns True when the caller should continue (END used as an
+        assignment in an implied program), False when it should break
+        (a bare top-level END terminates the implied program).
+        """
+        # Check if END is used as a variable name (assignment: END = expr)
+        saved_pos = self.pos
+        self.advance()  # consume END
+        # Skip EOLs between END and =
+        look = self.pos
+        while look < len(self.tokens) and self.tokens[look].kind == TokenKind.EOL:
+            look += 1
+        is_assignment = (look < len(self.tokens)
+                         and self.tokens[look].kind == TokenKind.OPERATOR
+                         and self.tokens[look].value == "=")
+        self.pos = saved_pos
+        if is_assignment:
+            # Parse assignment as an implied-program statement
+            stmt = self.parse_statement()
+            if stmt is not None:
+                if stmt_label:
+                    stmt.label = stmt_label
+                self._append_implied_program(stmt, units)
+            else:
+                self.advance()
+            return True
+        self.advance()  # skip END at top level (implied program end)
+        return False
+
+    def _parse_dispatch_keyword(self, keyword, units, stmt_label) -> bool:
+        """Dispatch a top-level keyword to its unit/statement parser.
+
+        Returns True when the caller should continue the unit loop, and
+        False when it should break (a top-level END without assignment
+        terminates the implied program).
+        """
+        if keyword in ("PROGRAM", "SUBROUTINE", "FUNCTION", "MODULE"):
+            self._parse_simple_unit_keyword(keyword, units)
+        elif keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
+                       "CHARACTER", "BYTE",
+                       "DIMENSION", "COMMON", "PARAMETER",
+                       "IMPLICIT", "SAVE", "EXTERNAL", "INTRINSIC", "DATA",
+                       "EQUIVALENCE", "POINTER"):
+            # Statement in implied program context
+            self._parse_implied_stmt_keyword(units)
+        elif keyword == "BLOCK":
+            self._parse_block_keyword(units)
+        elif keyword == "TYPE":
+            self._parse_type_keyword(units)
+        elif keyword == "END":
+            return self._parse_end_keyword(units, stmt_label)
+        elif keyword == "CALL":
+            self._parse_implied_stmt_keyword(units)
+        else:
+            stmt = self.parse_statement()
+            if stmt is not None:
+                self._append_implied_program(stmt, units)
+            else:
+                self.advance()
+        return True
+
     def parse(self) -> List[ASTNode]:
         """Parse the token stream into a list of top-level program units."""
         units = []
@@ -247,20 +481,9 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.EOF:
                 break
 
-            # Per-unit state reset (audit finding 5 — cross-unit pollution):
-            # PARAMETER values, NAMELIST group names and any residual COMMON
-            # declarations are unit-scoped in Fortran.  Reset at every
-            # top-level unit boundary so unit A's PARAMETER (N=5) cannot
-            # leak into unit B's CHARACTER*(N).
-            self._param_values = {}
-            self._namelist_groups = set()
-            if hasattr(self, '_pending_decls'):
-                self._pending_decls = []
-
-            # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
-            stmt_label = 0
-            if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                stmt_label = int(self.advance().value)
+            # Per-unit state reset (audit finding 5 — cross-unit pollution)
+            self._reset_unit_state()
+            stmt_label = self._parse_top_level_label()
 
             tok = self.peek()
             if tok.kind != TokenKind.KEYWORD:
@@ -270,11 +493,7 @@ class FortranParser(_ExprMixin):
                     if stmt_label:
                         stmt.label = stmt_label
                     # Wrap in implied program
-                    prog = Program(name="implied_program", source_file=self.source_file)
-                    prog.body.append(stmt)
-                    # Parse remaining statements into this program
-                    self._parse_remaining_into_body(prog.body)
-                    units.append(prog)
+                    self._append_implied_program(stmt, units)
                 else:
                     self.advance()  # skip
                 continue
@@ -283,182 +502,18 @@ class FortranParser(_ExprMixin):
 
             # Handle ELEMENTAL/PURE/RECURSIVE prefixes at top level
             if keyword in ("ELEMENTAL", "PURE", "RECURSIVE"):
-                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                if self.peek().kind != TokenKind.KEYWORD:
-                    continue
-                keyword = self.peek().value.upper()
-                # Handle the function/subroutine after the prefix
-                if keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
-                    save_pos = self.pos
-                    self.advance()
-                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                        self.advance()
-                        if self.peek().kind == TokenKind.INTEGER_LIT:
-                            self.advance()
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        self.pos = save_pos
-                        func = self._try_parse_unit(self._parse_typed_function)
-                        if func:
-                            func.is_elemental = is_elemental
-                            func.is_recursive = func.is_recursive or is_recursive
-                            func.is_pure = func.is_pure or is_pure
-                            units.append(func)
-                            continue
-                        self.skip_to_eol()
-                        continue
-                    self.pos = save_pos
-                elif keyword == "FUNCTION":
-                    func = self._try_parse_unit(self.parse_function)
-                    if func:
-                        func.is_elemental = is_elemental
-                        func.is_recursive = func.is_recursive or is_recursive
-                        func.is_pure = func.is_pure or is_pure
-                        units.append(func)
-                        continue
-                    self.skip_to_eol()
-                    continue
-                elif keyword == "SUBROUTINE":
-                    sub = self._try_parse_unit(self.parse_subroutine)
-                    if sub:
-                        sub.is_elemental = is_elemental
-                        sub.is_recursive = sub.is_recursive or is_recursive
-                        sub.is_pure = sub.is_pure or is_pure
-                        units.append(sub)
-                        continue
-                    self.skip_to_eol()
-                    continue
-                else:
-                    continue
-
-            # Check for type-prefixed FUNCTION (e.g., CHARACTER*4 FUNCTION, REAL FUNCTION, etc.)
-            if keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
-                # Look ahead: scan forward to find FUNCTION keyword, skipping
-                # type suffix like *N, *(N), *(*), (LEN=N), etc.
-                save_pos = self.pos
-                self.advance()  # skip type keyword
-                found_function = False
-                while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        found_function = True
-                        break
-                    self.advance()
-                if found_function:
-                    # It's a type-prefixed FUNCTION — restore and parse type info
-                    self.pos = save_pos
-                    unit = self._try_parse_unit(self._parse_typed_function)
-                    if unit:
-                        units.append(unit)
-                    continue
-                self.pos = save_pos  # restore, not a function; fall through
-
-            if keyword == "PROGRAM":
-                unit = self._try_parse_unit(self.parse_program)
-                if unit:
-                    units.append(unit)
-            elif keyword == "SUBROUTINE":
-                unit = self._try_parse_unit(self.parse_subroutine)
-                if unit:
-                    units.append(unit)
-            elif keyword in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
-                           "CHARACTER", "BYTE",
-                           "DIMENSION", "COMMON", "PARAMETER",
-                           "IMPLICIT", "SAVE", "EXTERNAL", "INTRINSIC", "DATA",
-                           "EQUIVALENCE", "POINTER"):
-                # Statement in implied program context
-                stmt = self.parse_statement()
-                prog = Program(name="implied_program", source_file=self.source_file)
-                prog.body.append(stmt)
-                self._parse_remaining_into_body(prog.body)
-                units.append(prog)
-            elif keyword == "FUNCTION":
-                unit = self._try_parse_unit(self.parse_function)
-                if unit:
-                    units.append(unit)
-            elif keyword == "BLOCK":
-                # Could be BLOCK DATA program unit, BLOCK construct, or BLOCK as identifier
-                # Check next token to decide.
-                _next_kind = self.tokens[self.pos + 1].kind if self.pos + 1 < len(self.tokens) else TokenKind.EOF
-                _next_val = self.tokens[self.pos + 1].value.upper() if _next_kind == TokenKind.KEYWORD else ""
-                if _next_val == "DATA":
-                    self.advance()  # consume BLOCK
-                    self.advance()  # consume DATA
-                    unit = self._try_parse_unit(self.parse_block_data)
-                    if unit:
-                        units.append(unit)
-                else:
-                    # BLOCK used as identifier — parse as statement in implied program
-                    stmt = self.parse_assignment_or_call()
-                    prog = Program(name="implied_program", source_file=self.source_file)
-                    prog.body.append(stmt)
-                    self._parse_remaining_into_body(prog.body)
-                    units.append(prog)
-            elif keyword == "MODULE":
-                unit = self._try_parse_unit(self.parse_module)
-                if unit:
-                    units.append(unit)
-            elif keyword == "TYPE":
-                # TYPE :: name ... END TYPE  vs  TYPE(name) :: v (type declaration)
-                save = self.pos
-                self.advance()  # skip TYPE
-                has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
-                self.pos = save
-                if has_dcolon:
-                    unit = self._try_parse_unit(self.parse_type_block)
-                    if unit:
-                        units.append(unit)
-                else:
-                    # TYPE(name) :: var — fall through to parse_statement
-                    stmt = self.parse_statement()
-                    prog = Program(name="implied_program", source_file=self.source_file)
-                    prog.body.append(stmt)
-                    self._parse_remaining_into_body(prog.body)
-                    units.append(prog)
-            elif keyword == "END":
-                # Check if END is used as a variable name (assignment: END = expr)
-                saved_pos = self.pos
-                self.advance()  # consume END
-                # Skip EOLs between END and =
-                look = self.pos
-                while look < len(self.tokens) and self.tokens[look].kind == TokenKind.EOL:
-                    look += 1
-                is_assignment = (look < len(self.tokens)
-                                 and self.tokens[look].kind == TokenKind.OPERATOR
-                                 and self.tokens[look].value == "=")
-                self.pos = saved_pos
-                if is_assignment:
-                    # Parse assignment as an implied-program statement
-                    stmt = self.parse_statement()
-                    if stmt is not None:
-                        if stmt_label:
-                            stmt.label = stmt_label
-                        prog = Program(name="implied_program", source_file=self.source_file)
-                        prog.body.append(stmt)
-                        self._parse_remaining_into_body(prog.body)
-                        units.append(prog)
-                    else:
-                        self.advance()
-                else:
-                    self.advance()  # skip END at top level (implied program end)
-                    break
+                self._parse_prefix_unit(units)
                 continue
-            elif keyword == "CALL":
-                stmt = self.parse_statement()
-                prog = Program(name="implied_program", source_file=self.source_file)
-                prog.body.append(stmt)
-                self._parse_remaining_into_body(prog.body)
-                units.append(prog)
-            else:
-                stmt = self.parse_statement()
-                if stmt is not None:
-                    prog = Program(name="implied_program", source_file=self.source_file)
-                    prog.body.append(stmt)
-                    self._parse_remaining_into_body(prog.body)
-                    units.append(prog)
-                else:
-                    self.advance()
+
+            # Type-prefixed FUNCTION header (e.g. CHARACTER*4 FUNCTION)
+            if self._parse_typed_function_header(keyword, units):
+                continue
+
+            if not self._parse_dispatch_keyword(keyword, units, stmt_label):
+                break
         return units
 
-    def _try_parse_unit(self, parse_method):
+    def _try_parse_unit(self, parse_method) -> Optional[ASTNode]:
         """Try parsing a unit; on error, record and skip to EOL."""
         try:
             return parse_method()
@@ -470,95 +525,19 @@ class FortranParser(_ExprMixin):
             self.skip_to_eol()
             return None
 
-    def _parse_remaining_into_body(self, body: list):
+    def _parse_remaining_into_body(self, body: list) -> None:
         """Parse remaining statements into a body list."""
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
 
-            # Check for END
-            if self.match(TokenKind.KEYWORD, "END"):
-                # Peek ahead: if END is followed by =, it's a variable assignment
-                # (e.g., "END = 3") not an END statement. Fortran allows keywords
-                # as variable names.
-                saved_pos = self.pos
-                self.advance()  # consume END
-                # Skip EOLs that might be between END and =
-                while self.peek().kind == TokenKind.EOL:
-                    self.advance()
-                is_assignment = (self.peek().kind == TokenKind.OPERATOR
-                                 and self.peek().value == "=")
-                self.pos = saved_pos  # restore
-
-                if is_assignment:
-                    # END = ... is an assignment — fall through to parse_statement below
-                    pass
-                else:
-                    self.advance()  # consume END
-                    # Skip END PROGRAM / END SUBROUTINE etc.
-                    if self.peek().kind == TokenKind.KEYWORD:
-                        self.advance()
-                    # Skip optional program name
-                    if self.peek().kind == TokenKind.IDENTIFIER:
-                        self.advance()
-                    self.skip_to_eol()
-                    # After END, skip any stray identifier/whitespace at unit boundary
-                    while self.peek().kind == TokenKind.IDENTIFIER:
-                        self.advance()
-                    # Drain any COMMON declarations that were stored as pending
-                    # (e.g. the second block of a multi-block COMMON statement
-                    # that was the unit's last statement).  Without this the
-                    # pending list leaks into the next unit's body (audit
-                    # finding 5 — cross-unit state pollution).
-                    if hasattr(self, '_pending_decls') and self._pending_decls:
-                        body.extend(self._pending_decls)
-                        self._pending_decls = []
-                    break
-
-            # Check for CONTAINS — stop body parsing; subroutine/function parser handles it
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
+            if self._parse_unit_end(body):
                 break
-
-            # New program unit keywords terminate the current implied program body
-            # so they can be properly handled by the main parse() loop.
-            # BLOCK only terminates when followed by DATA (BLOCK DATA program unit).
-            # EXCEPTION: MODULE immediately followed by `(` is an array subscription,
-            # not a MODULE statement (e.g. MODULE(3) = JBEGN uses MODULE as variable).
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in (
-                "SUBROUTINE", "FUNCTION", "PROGRAM",
-            ):
+            if self._is_unit_boundary():
                 break
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "MODULE":
-                # Check if MODULE is followed by `(` or an identifier name
-                saved_p = self.pos
-                self.advance()
-                after_mod = self.peek() if self.pos < len(self.tokens) else None
-                self.pos = saved_p
-                if after_mod and after_mod.kind == TokenKind.IDENTIFIER:
-                    break  # MODULE name → module statement
-                # MODULE(expr) → array variable, fall through to parse_statement
-            if (self.peek().kind == TokenKind.KEYWORD and
-                self.peek().value.upper() == "BLOCK"):
-                # Only break for BLOCK DATA, not for BLOCK used as variable name
-                if (self.pos + 1 < len(self.tokens) and
-                    self.tokens[self.pos + 1].kind == TokenKind.KEYWORD and
-                    self.tokens[self.pos + 1].value.upper() == "DATA"):
-                    break
-
-            # Check for TYPE :: name ... END TYPE block inside body
-            if (self.peek().kind == TokenKind.KEYWORD and
-                self.peek().value.upper() == "TYPE"):
-                saved_pos = self.pos
-                self.advance()  # consume TYPE
-                if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
-                    # TYPE :: name — it's a type block
-                    self.pos = saved_pos
-                    tdecl = self.parse_type_block()
-                    body.append(tdecl)
-                    continue
-                # Not TYPE ::, restore and fall through to parse_statement
-                self.pos = saved_pos
+            if self._parse_type_block_if_decl(body):
+                continue
 
             # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             label = 0
@@ -570,23 +549,7 @@ class FortranParser(_ExprMixin):
 
             stmt = self.parse_statement()
             if stmt is not None:
-                if label:
-                    if isinstance(stmt, DoLoop) and stmt.label:
-                        # Distinct statement label before a DO -- insert a
-                        # labeled CONTINUE so GOTOs have a target before
-                        # the loop, and don't overwrite the DO's label.
-                        # (e.g. "55 DO 56 I = 1, N": 55 is a statement label,
-                        #  56 is the DO's termination label).
-                        if stmt.label != label:
-                            cont = ASTNode(NodeType.CONTINUE)
-                            cont.label = label
-                            body.append(cont)
-                    else:
-                        stmt.label = label
-                if construct_name:
-                    # Set construct_name on the parsed construct (DoLoop, etc.)
-                    if isinstance(stmt, DoLoop):
-                        stmt.construct_name = construct_name
+                self._attach_label_and_name(stmt, label, construct_name, body)
                 body.append(stmt)
             else:
                 if label:
@@ -599,25 +562,96 @@ class FortranParser(_ExprMixin):
                     body.append(cont)
                 self.skip_to_eol()
 
-    def _parse_do_body(self, body: list, end_label: int = 0):
+    def _parse_unit_end(self, body) -> bool:
+        """Handle an END statement; True when the unit ended (consumed)."""
+        if not self.match(TokenKind.KEYWORD, "END"):
+            return False
+        # Peek: END followed by `=` is a variable assignment ("END = 3"),
+        # not an END statement — Fortran allows keywords as variable names.
+        saved_pos = self.pos
+        self.advance()  # consume END
+        while self.peek().kind == TokenKind.EOL:
+            self.advance()
+        is_assignment = (self.peek().kind == TokenKind.OPERATOR
+                         and self.peek().value == "=")
+        self.pos = saved_pos
+        if is_assignment:
+            return False  # fall through to parse_statement
+        self.advance()  # consume END
+        if self.peek().kind == TokenKind.KEYWORD:
+            self.advance()  # END PROGRAM / END SUBROUTINE ...
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            self.advance()  # optional program name
+        self.skip_to_eol()
+        while self.peek().kind == TokenKind.IDENTIFIER:
+            self.advance()  # stray identifier at unit boundary
+        # Drain pending COMMON declarations (cross-unit pollution guard).
+        if hasattr(self, '_pending_decls') and self._pending_decls:
+            body.extend(self._pending_decls)
+            self._pending_decls = []
+        return True
+
+    def _is_unit_boundary(self) -> bool:
+        """True when the current token starts CONTAINS or a new program unit."""
+        if self.peek().kind != TokenKind.KEYWORD:
+            return False
+        kw = self.peek().value.upper()
+        if kw == "CONTAINS":
+            return True
+        if kw in ("SUBROUTINE", "FUNCTION", "PROGRAM"):
+            return True
+        if kw == "MODULE":
+            # MODULE name → module statement; MODULE(expr) → array variable.
+            saved_p = self.pos
+            self.advance()
+            after_mod = self.peek() if self.pos < len(self.tokens) else None
+            self.pos = saved_p
+            return bool(after_mod and after_mod.kind == TokenKind.IDENTIFIER)
+        if kw == "BLOCK":
+            # Only BLOCK DATA terminates; BLOCK as variable name does not.
+            return (self.pos + 1 < len(self.tokens)
+                    and self.tokens[self.pos + 1].kind == TokenKind.KEYWORD
+                    and self.tokens[self.pos + 1].value.upper() == "DATA")
+        return False
+
+    def _parse_type_block_if_decl(self, body) -> bool:
+        """Parse a ``TYPE :: name ... END TYPE`` block; True when consumed."""
+        if not (self.peek().kind == TokenKind.KEYWORD
+                and self.peek().value.upper() == "TYPE"):
+            return False
+        saved_pos = self.pos
+        self.advance()  # consume TYPE
+        if self.peek().kind == TokenKind.DELIMITER \
+                and self.peek().value == ":":
+            self.pos = saved_pos
+            body.append(self.parse_type_block())
+            return True
+        self.pos = saved_pos
+        return False
+
+    def _attach_label_and_name(self, stmt, label, construct_name, body) -> None:
+        """Attach a statement label and F90 construct name to *stmt*."""
+        if label:
+            if isinstance(stmt, DoLoop) and stmt.label:
+                # Distinct label before a DO: insert a labeled CONTINUE so
+                # GOTOs have a target before the loop ("55 DO 56 I = 1, N").
+                if stmt.label != label:
+                    cont = ASTNode(NodeType.CONTINUE)
+                    cont.label = label
+                    body.append(cont)
+            else:
+                stmt.label = label
+        if construct_name and isinstance(stmt, DoLoop):
+            stmt.construct_name = construct_name
+
+    def _parse_do_body(self, body: list, end_label: int = 0) -> None:
         """Parse a DO body until ENDDO/END DO or a labeled terminal statement."""
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
 
-            if self.match(TokenKind.KEYWORD, "ENDDO"):
-                self.advance()
-                self.skip_to_eol()
-                break
-            if self.match(TokenKind.KEYWORD, "END"):
-                next_val = (self._peek_next_value() or "").upper()
-                if next_val == "DO":
-                    self.advance()
-                    self.advance()
-                    self.skip_to_eol()
-                    break
-                # This is the enclosing program unit END; leave it for caller.
+            if self._parse_do_end_marker():
                 break
 
             label = 0
@@ -629,22 +663,7 @@ class FortranParser(_ExprMixin):
 
             stmt = self.parse_statement()
             if stmt is not None:
-                if label:
-                    if isinstance(stmt, DoLoop) and stmt.label:
-                        # Distinct statement label before a DO -- insert a
-                        # labeled CONTINUE so GOTOs have a target before
-                        # the loop, and don't overwrite the DO's label.
-                        # (e.g. "55 DO 56 I = 1, N": 55 is a statement label,
-                        #  56 is the DO's termination label).
-                        if stmt.label != label:
-                            cont = ASTNode(NodeType.CONTINUE)
-                            cont.label = label
-                            body.append(cont)
-                    else:
-                        stmt.label = label
-                if construct_name:
-                    if isinstance(stmt, DoLoop):
-                        stmt.construct_name = construct_name
+                self._attach_label_and_name(stmt, label, construct_name, body)
                 body.append(stmt)
                 # Terminate when we hit the end label, either as a standalone
                 # LABEL token or as a nested DO loop's label (e.g. shared-label
@@ -656,9 +675,25 @@ class FortranParser(_ExprMixin):
             else:
                 self.skip_to_eol()
 
+    def _parse_do_end_marker(self) -> bool:
+        """Consume ENDDO / END DO; True when the DO body ended."""
+        if self.match(TokenKind.KEYWORD, "ENDDO"):
+            self.advance()
+            self.skip_to_eol()
+            return True
+        if self.match(TokenKind.KEYWORD, "END"):
+            next_val = (self._peek_next_value() or "").upper()
+            if next_val == "DO":
+                self.advance()
+                self.advance()
+                self.skip_to_eol()
+            # Else: this is the enclosing program unit END — leave it.
+            return True
+        return False
+
     # ── Program units ──────────────────────────────────────────
 
-    def _skip_func_prefixes(self):
+    def _skip_func_prefixes(self) -> Tuple[bool, bool, bool]:
         """Consume ELEMENTAL, PURE, RECURSIVE prefixes before FUNCTION/SUBROUTINE.
         Returns (is_elemental, is_recursive, is_pure).
         """
@@ -704,6 +739,7 @@ class FortranParser(_ExprMixin):
         return is_c
 
     def parse_program(self) -> Program:
+        """Parse PROGRAM name ... END PROGRAM (with optional CONTAINS)."""
         self.advance()  # PROGRAM
         name = ""
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -712,68 +748,7 @@ class FortranParser(_ExprMixin):
 
         prog = Program(name=name, source_file=self.source_file)
         self._parse_remaining_into_body(prog.body)
-        # Handle CONTAINS section (F90 nested subprograms)
-        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
-            self.advance()
-            self.skip_to_eol()
-            self.skip_eol()
-            while self.peek().kind not in (TokenKind.EOF,):
-                if self.match(TokenKind.KEYWORD, "END"):
-                    break
-                if self.peek().kind != TokenKind.KEYWORD:
-                    self.skip_to_eol()
-                    self.skip_eol()
-                    continue
-                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                if self.peek().kind != TokenKind.KEYWORD:
-                    continue
-                kw = self.peek().value.upper()
-                if kw == "SUBROUTINE":
-                    child = self.parse_subroutine()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    prog.contains.append(child)
-                    self.skip_eol()
-                elif kw == "FUNCTION":
-                    child = self.parse_function()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    prog.contains.append(child)
-                    self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
-                    save = self.pos
-                    self.advance()
-                    is_func = False
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        is_func = True
-                    self.pos = save
-                    if is_func:
-                        child = self._parse_typed_function()
-                        child.is_elemental = is_elemental
-                        child.is_recursive = child.is_recursive or is_recursive
-                        child.is_pure = child.is_pure or is_pure
-                        prog.contains.append(child)
-                        self.skip_eol()
-                    else:
-                        self.advance()
-                        self.skip_to_eol()
-                        self.skip_eol()
-                else:
-                    self.advance()
-                    self.skip_to_eol()
-                    self.skip_eol()
-            # Consume the END PROGRAM [name]
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                if self.peek().kind == TokenKind.KEYWORD:
-                    self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
+        self._parse_contains_section(prog)
         return prog
 
     def _read_spaced_name(self) -> str:
@@ -795,32 +770,12 @@ class FortranParser(_ExprMixin):
         return "".join(parts).upper() if parts else ""
 
     def parse_subroutine(self) -> Subroutine:
+        """Parse SUBROUTINE name(params) ... with CONTAINS subprograms."""
         self.advance()  # SUBROUTINE
         name = self._read_spaced_name()
         if not name:
             raise ParseError("Expected subroutine name", self.peek())
-
-        # Parse parameters
-        params = []
-        alt_returns = 0
-        if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.match(TokenKind.OPERATOR, "*"):
-                    self.advance()
-                    alt_returns += 1
-                    params.append({"type": "alt_return", "index": alt_returns})
-                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    params.append({"type": "variable", "name": self.advance().value})
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
-                else:
-                    break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
+        params, alt_returns = self._parse_subroutine_params()
 
         is_bind_c = self._parse_bind_c_suffix()
 
@@ -829,77 +784,37 @@ class FortranParser(_ExprMixin):
         sub = Subroutine(name=name, params=params, alternate_returns=alt_returns,
                         source_file=self.source_file, is_bind_c=is_bind_c)
         self._parse_remaining_into_body(sub.body)
-        # Handle CONTAINS section (F90 nested subprograms)
-        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
-            self.advance()
-            self.skip_to_eol()
-            self.skip_eol()
-            while self.peek().kind not in (TokenKind.EOF,):
-                if self.match(TokenKind.KEYWORD, "END"):
-                    # CONTAINS section ends here — parent END is consumed below
-                    break
-                if self.peek().kind != TokenKind.KEYWORD:
-                    self.skip_to_eol()
-                    self.skip_eol()
-                    continue
-                # Skip ELEMENTAL/PURE/RECURSIVE prefixes
-                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                if self.peek().kind != TokenKind.KEYWORD:
-                    continue
-                kw = self.peek().value.upper()
-                if kw == "SUBROUTINE":
-                    child = self.parse_subroutine()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    sub.contains.append(child)
-                    self.skip_eol()
-                elif kw == "FUNCTION":
-                    child = self.parse_function()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    sub.contains.append(child)
-                    self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
-                    # Type-prefixed function: INTEGER FUNCTION foo(...)
-                    # Peek past the type to check for FUNCTION
-                    save = self.pos
-                    self.advance()
-                    is_func = False
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        is_func = True
-                    self.pos = save
-                    if is_func:
-                        # Parse as a type-prefixed function
-                        child = self._parse_typed_function()
-                        child.is_elemental = is_elemental
-                        child.is_recursive = child.is_recursive or is_recursive
-                        child.is_pure = child.is_pure or is_pure
-                        sub.contains.append(child)
-                        self.skip_eol()
-                    else:
-                        self.advance()
-                        self.skip_to_eol()
-                        self.skip_eol()
-                else:
-                    self.advance()
-                    self.skip_to_eol()
-                    self.skip_eol()
-            # Consume the END [SUBROUTINE/FUNCTION] [name]
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                if self.peek().kind == TokenKind.KEYWORD:
-                    self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
+        self._parse_contains_section(sub)
         self._extract_entries(sub)
         return sub
 
-    def _extract_entries(self, unit):
+    def _parse_subroutine_params(self) -> tuple:
+        """Parse a SUBROUTINE parameter list (with alternate returns)."""
+        params = []
+        alt_returns = 0
+        if not self.match(TokenKind.DELIMITER, "("):
+            return params, alt_returns
+        self.advance()
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.match(TokenKind.OPERATOR, "*"):
+                self.advance()
+                alt_returns += 1
+                params.append({"type": "alt_return", "index": alt_returns})
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                params.append({"type": "variable",
+                               "name": self.advance().value})
+            elif self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            else:
+                break
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return params, alt_returns
+
+    def _extract_entries(self, unit) -> None:
         """Post-process body to extract ENTRY nodes into the entries list.
         
         ENTRY statements are parsed as Subroutine nodes in the body.
@@ -918,35 +833,16 @@ class FortranParser(_ExprMixin):
         i = 0
         while i < len(body):
             stmt = body[i]
-            if isinstance(stmt, Subroutine) and stmt.name and stmt.source_file == "":
-                has_params = bool(stmt.params and 
-                    any(p.get("type") != "alt_return" for p in stmt.params))
-                if has_params:
-                    # Entry WITH params: extract body statements.
-                    # The extracted statements remain in the parent body so
+            if isinstance(stmt, Subroutine) and stmt.name and stmt.is_entry:
+                stmt.body_pos = i
+                if self._entry_has_params(stmt):
+                    # Entry WITH params: extract trailing body statements into
+                    # the entry body, but keep them in the parent too so
                     # fall-through from the main entry point works correctly.
-                    # FORMAT and FORMAT-labeled statements are included in the
-                    # entry body (they are I/O format specs, not branch targets).
-                    # body_pos records the original body index (before Subroutine
-                    # node removal) for codegen's shared-body computation.
-                    stmt.body_pos = i
-                    entry_body = []
-                    i += 1
-                    while i < len(body):
-                        next_stmt = body[i]
-                        if isinstance(next_stmt, Subroutine) and next_stmt.name and next_stmt.source_file == "":
-                            break
-                        if hasattr(next_stmt, 'label') and next_stmt.label and not isinstance(next_stmt, Format):
-                            break
-                        entry_body.append(next_stmt)
-                        i += 1
+                    entry_body, i = self._collect_entry_body(body, i)
                     stmt.body = entry_body
-                    # Add extracted statements back to parent body for fall-through
                     new_body.extend(entry_body)
                 else:
-                    # Store body position (before Subroutine node removal) so codegen
-                    # can determine which parent body statements follow this entry.
-                    stmt.body_pos = i
                     i += 1
                 entries.append(stmt)
             else:
@@ -955,7 +851,29 @@ class FortranParser(_ExprMixin):
         unit.body = new_body
         unit.entries = entries
 
+    def _entry_has_params(self, stmt) -> bool:
+        """True if an ENTRY statement declares real (non-alt-return) params."""
+        return bool(stmt.params and any(
+            p.get("type") != "alt_return" for p in stmt.params))
+
+    def _collect_entry_body(self, body, i) -> tuple:
+        """Collect an ENTRY's trailing statements (until next entry/label)."""
+        entry_body = []
+        i += 1
+        while i < len(body):
+            next_stmt = body[i]
+            if isinstance(next_stmt, Subroutine) and next_stmt.name \
+                    and next_stmt.is_entry:
+                break
+            if hasattr(next_stmt, 'label') and next_stmt.label \
+                    and not isinstance(next_stmt, Format):
+                break
+            entry_body.append(next_stmt)
+            i += 1
+        return entry_body, i
+
     def parse_function(self) -> Function:
+        """Parse FUNCTION [type-prefix] name(params) [RESULT(name)]."""
         self.advance()  # FUNCTION
 
         # Handle type prefix: INTEGER FUNCTION, REAL FUNCTION, etc.
@@ -964,36 +882,7 @@ class FortranParser(_ExprMixin):
                                           "COMPLEX", "LOGICAL", "CHARACTER", "BYTE"):
             return_type = self._normalize_double_type(self.advance().value.upper())
 
-        name = ""
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name = self.advance().value
-
-        # Parse parameters
-        params = []
-        if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    params.append({"type": "variable", "name": self.advance().value})
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                else:
-                    break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
-
-        # Parse RESULT(name) clause
-        result_name = ""
-        if self.match(TokenKind.KEYWORD, "RESULT"):
-            self.advance()
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    result_name = self.advance().value
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
+        name, params, result_name = self._parse_function_name_params()
 
         is_bind_c = self._parse_bind_c_suffix()
 
@@ -1004,71 +893,7 @@ class FortranParser(_ExprMixin):
                        is_bind_c=is_bind_c)
         self._parse_remaining_into_body(func.body)
         self._extract_entries(func)
-        # Handle CONTAINS section (F90 nested subprograms)
-        has_contains = False
-        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
-            has_contains = True
-            self.advance()
-            self.skip_to_eol()
-            self.skip_eol()
-            while self.peek().kind not in (TokenKind.EOF,):
-                if self.match(TokenKind.KEYWORD, "END"):
-                    break
-                if self.peek().kind != TokenKind.KEYWORD:
-                    self.skip_to_eol()
-                    self.skip_eol()
-                    continue
-                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                if self.peek().kind != TokenKind.KEYWORD:
-                    continue
-                kw = self.peek().value.upper()
-                if kw == "SUBROUTINE":
-                    child = self.parse_subroutine()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    func.contains.append(child)
-                    self.skip_eol()
-                elif kw == "FUNCTION":
-                    child = self.parse_function()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    func.contains.append(child)
-                    self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
-                    save = self.pos
-                    self.advance()
-                    is_func = False
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        is_func = True
-                    self.pos = save
-                    if is_func:
-                        child = self._parse_typed_function()
-                        child.is_elemental = is_elemental
-                        child.is_recursive = child.is_recursive or is_recursive
-                        child.is_pure = child.is_pure or is_pure
-                        func.contains.append(child)
-                        self.skip_eol()
-                    else:
-                        self.advance()
-                        self.skip_to_eol()
-                        self.skip_eol()
-                else:
-                    self.advance()
-                    self.skip_to_eol()
-                    self.skip_eol()
-            # Consume the END [FUNCTION] [name]
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                if self.peek().kind == TokenKind.KEYWORD:
-                    self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-        if has_contains:
+        if self._parse_contains_section(func):
             self._extract_entries(func)
         return func
 
@@ -1076,73 +901,9 @@ class FortranParser(_ExprMixin):
         """Parse a FUNCTION with a type prefix, e.g., CHARACTER*4 FUNCTION name(args)."""
         # Cursor is at the type keyword (CHARACTER, INTEGER, REAL, etc.)
         return_type = self.advance().value.upper()  # e.g., "CHARACTER"
-        # Fold whitespace-free DOUBLE spellings (DOUBLEPRECISION) and the
-        # two-token DOUBLE PRECISION / DOUBLE COMPLEX forms into canonical names.
         return_type = self._normalize_double_type(return_type)
-        return_kind = 0
-        return_length = 0
-
-        # Handle *n suffix (e.g., CHARACTER*4, CHARACTER*(*), CHARACTER*(N))
-        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-            self.advance()  # skip *
-            if self.peek().kind == TokenKind.INTEGER_LIT:
-                val = int(self.advance().value)
-                if return_type == "CHARACTER":
-                    return_length = val
-                else:
-                    return_kind = val
-            elif self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # skip (
-                if self.match(TokenKind.OPERATOR, "*"):
-                    self.advance()  # skip * → assumed length
-                    if return_type == "CHARACTER":
-                        return_length = -1  # -1 means assumed length
-                elif self.peek().kind == TokenKind.INTEGER_LIT:
-                    val = int(self.advance().value)
-                    if return_type == "CHARACTER":
-                        return_length = val
-                    else:
-                        return_kind = val
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()  # skip )
-
-        # Now expect FUNCTION keyword
-        if not (self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION"):
-            raise ParseError("Expected FUNCTION after type prefix", self.peek())
-        self.advance()  # skip FUNCTION
-
-        name = ""
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name = self.advance().value
-
-        # Parse parameters
-        params = []
-        if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    params.append({"type": "variable", "name": self.advance().value})
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                else:
-                    break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
-
-        # Parse RESULT(name) clause
-        result_name = ""
-        if self.match(TokenKind.KEYWORD, "RESULT"):
-            self.advance()
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    result_name = self.advance().value
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-
-        self.skip_eol()
+        return_kind, return_length = self._parse_return_type_suffix(return_type)
+        name, params, result_name = self._parse_function_header()
 
         func = Function(name=name, params=params, return_type=return_type,
                        return_kind=return_kind, source_file=self.source_file,
@@ -1153,69 +914,153 @@ class FortranParser(_ExprMixin):
         elif return_length == -1:
             func.return_type = "CHARACTER*(*)"
         self._parse_remaining_into_body(func.body)
-        # Handle CONTAINS section (F90 nested subprograms)
-        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
-            self.advance()
-            self.skip_to_eol()
-            self.skip_eol()
-            while self.peek().kind not in (TokenKind.EOF,):
-                if self.match(TokenKind.KEYWORD, "END"):
-                    break
-                if self.peek().kind != TokenKind.KEYWORD:
-                    self.skip_to_eol()
-                    self.skip_eol()
-                    continue
-                is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                if self.peek().kind != TokenKind.KEYWORD:
-                    continue
-                kw = self.peek().value.upper()
-                if kw == "SUBROUTINE":
-                    child = self.parse_subroutine()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    func.contains.append(child)
-                    self.skip_eol()
-                elif kw == "FUNCTION":
-                    child = self.parse_function()
-                    child.is_elemental = is_elemental
-                    child.is_recursive = child.is_recursive or is_recursive
-                    child.is_pure = child.is_pure or is_pure
-                    func.contains.append(child)
-                    self.skip_eol()
-                elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
-                    save = self.pos
-                    self.advance()
-                    is_func = False
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                        is_func = True
-                    self.pos = save
-                    if is_func:
-                        child = self._parse_typed_function()
-                        child.is_elemental = is_elemental
-                        child.is_recursive = child.is_recursive or is_recursive
-                        child.is_pure = child.is_pure or is_pure
-                        func.contains.append(child)
-                        self.skip_eol()
-                    else:
-                        self.advance()
-                        self.skip_to_eol()
-                        self.skip_eol()
-                else:
-                    self.advance()
-                    self.skip_to_eol()
-                    self.skip_eol()
-            # Consume the END [FUNCTION] [name]
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                if self.peek().kind == TokenKind.KEYWORD:
-                    self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
+        self._parse_contains_section(func)
         return func
+
+    def _parse_return_type_suffix(self, return_type: str) -> tuple:
+        """Parse ``*n`` / ``*(*)`` / ``*(N)`` return-type suffixes."""
+        return_kind = 0
+        return_length = 0
+        if not (self.peek().kind == TokenKind.OPERATOR
+                and self.peek().value == "*"):
+            return return_kind, return_length
+        self.advance()  # skip *
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            val = int(self.advance().value)
+            if return_type == "CHARACTER":
+                return_length = val
+            else:
+                return_kind = val
+        elif self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            if self.match(TokenKind.OPERATOR, "*"):
+                self.advance()  # assumed length
+                if return_type == "CHARACTER":
+                    return_length = -1
+            elif self.peek().kind == TokenKind.INTEGER_LIT:
+                val = int(self.advance().value)
+                if return_type == "CHARACTER":
+                    return_length = val
+                else:
+                    return_kind = val
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+        return return_kind, return_length
+
+    def _parse_function_header(self) -> tuple:
+        """Parse ``FUNCTION name(params) [RESULT(name)]`` after a type prefix."""
+        if not (self.peek().kind == TokenKind.KEYWORD
+                and self.peek().value.upper() == "FUNCTION"):
+            raise ParseError("Expected FUNCTION after type prefix", self.peek())
+        self.advance()  # skip FUNCTION
+        name, params, result_name = self._parse_function_name_params()
+        self.skip_eol()
+        return name, params, result_name
+
+    def _parse_function_name_params(self) -> tuple:
+        """Parse ``name(params) [RESULT(name)]`` after the FUNCTION keyword."""
+        name = ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            name = self.advance().value
+        params = []
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    params.append({"type": "variable",
+                                   "name": self.advance().value})
+                elif self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                else:
+                    break
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+        result_name = ""
+        if self.match(TokenKind.KEYWORD, "RESULT"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    result_name = self.advance().value
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+        return name, params, result_name
+
+    def _apply_prefix_flags(self, child, is_elemental: bool,
+                            is_recursive: bool, is_pure: bool) -> None:
+        """Apply ELEMENTAL/PURE/RECURSIVE prefix flags to a parsed unit."""
+        child.is_elemental = is_elemental
+        child.is_recursive = child.is_recursive or is_recursive
+        child.is_pure = child.is_pure or is_pure
+
+    def _parse_contains_section(self, func) -> bool:
+        """Parse an F90 CONTAINS section; returns True when one was present."""
+        if not (self.peek().kind == TokenKind.KEYWORD
+                and self.peek().value.upper() == "CONTAINS"):
+            return False
+        self.advance()
+        self.skip_to_eol()
+        self.skip_eol()
+        while self.peek().kind not in (TokenKind.EOF,):
+            if self.match(TokenKind.KEYWORD, "END"):
+                break
+            if self.peek().kind != TokenKind.KEYWORD:
+                self.skip_to_eol()
+                self.skip_eol()
+                continue
+            self._parse_one_contained(func)
+        # Consume the END [FUNCTION] [name]
+        if self.match(TokenKind.KEYWORD, "END"):
+            self.advance()
+            if self.peek().kind == TokenKind.KEYWORD:
+                self.advance()
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                self.advance()
+            self.skip_to_eol()
+            while self.peek().kind == TokenKind.IDENTIFIER:
+                self.advance()
+        return True
+
+    def _parse_one_contained(self, func) -> None:
+        """Parse one CONTAINS subprogram (or skip its line) into *func*."""
+        is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+        if self.peek().kind != TokenKind.KEYWORD:
+            return  # stray token after prefixes — loop re-checks
+        kw = self.peek().value.upper()
+        if kw == "SUBROUTINE":
+            child = self.parse_subroutine()
+            self._apply_prefix_flags(child, is_elemental, is_recursive, is_pure)
+            func.contains.append(child)
+            self.skip_eol()
+            return
+        if kw == "FUNCTION":
+            child = self.parse_function()
+            self._apply_prefix_flags(child, is_elemental, is_recursive, is_pure)
+            func.contains.append(child)
+            self.skip_eol()
+            return
+        if kw in _CONTAINS_TYPE_KEYWORDS:
+            save = self.pos
+            self.advance()
+            is_func = (self.peek().kind == TokenKind.KEYWORD
+                       and self.peek().value.upper() == "FUNCTION")
+            self.pos = save
+            if is_func:
+                child = self._parse_typed_function()
+                self._apply_prefix_flags(child, is_elemental,
+                                         is_recursive, is_pure)
+                func.contains.append(child)
+                self.skip_eol()
+            else:
+                self.advance()
+                self.skip_to_eol()
+                self.skip_eol()
+            return
+        self.advance()
+        self.skip_to_eol()
+        self.skip_eol()
 
     def parse_block_data(self) -> BlockData:
         name = ""
@@ -1227,6 +1072,131 @@ class FortranParser(_ExprMixin):
         self._parse_remaining_into_body(bd.body)
         return bd
 
+    def _parse_module_end(self) -> bool:
+        """Parse a module-level END; True when the module terminates.
+
+        Handles ``END`` vs ``END INTERFACE/TYPE/IF/...`` — block-end
+        keywords do NOT terminate the module.
+        """
+        if not self.match(TokenKind.KEYWORD, "END"):
+            return False
+        self.advance()
+        # END INTERFACE / END TYPE / END IF / ... — not the module end.
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in \
+           ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK",
+            "FUNCTION", "SUBROUTINE"):
+            self.advance()
+            self.skip_to_eol()
+            return False
+        if self.peek().kind == TokenKind.KEYWORD:
+            self.advance()
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            self.advance()
+        self.skip_to_eol()
+        while self.peek().kind == TokenKind.IDENTIFIER:
+            self.advance()
+        return True
+
+    def _parse_module_contains(self, contains) -> None:
+        """Parse the CONTAINS section: contained subprograms appended to *contains*."""
+        self.advance()  # consume CONTAINS
+        self.skip_to_eol()
+        self.skip_eol()
+        while self.peek().kind not in (TokenKind.EOF,):
+            if self.match(TokenKind.KEYWORD, "END"):
+                break
+            if self.peek().kind != TokenKind.KEYWORD:
+                self.skip_to_eol()
+                self.skip_eol()
+                continue
+            # Skip ELEMENTAL/PURE/RECURSIVE prefixes
+            is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+            if self.peek().kind != TokenKind.KEYWORD:
+                continue
+            kw = self.peek().value.upper()
+            if kw == "SUBROUTINE":
+                sub = self.parse_subroutine()
+                self._append_contained(contains, sub, is_elemental, is_recursive, is_pure)
+            elif kw == "FUNCTION":
+                func = self.parse_function()
+                self._append_contained(contains, func, is_elemental, is_recursive, is_pure)
+            elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
+                        "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
+                # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
+                save = self.pos
+                self.advance()
+                is_func = (self.peek().kind == TokenKind.KEYWORD
+                           and self.peek().value.upper() == "FUNCTION")
+                self.pos = save
+                if is_func:
+                    func = self._parse_typed_function()
+                    self._append_contained(contains, func, is_elemental, is_recursive, is_pure)
+                else:
+                    self.advance()
+                    self.skip_to_eol()
+                    self.skip_eol()
+            else:
+                self.advance()
+                self.skip_to_eol()
+                self.skip_eol()
+
+    def _append_contained(self, contains, unit, is_elemental, is_recursive, is_pure) -> None:
+        """Append a contained subprogram with its prefix flags."""
+        unit.is_elemental = is_elemental
+        unit.is_recursive = unit.is_recursive or is_recursive
+        unit.is_pure = unit.is_pure or is_pure
+        contains.append(unit)
+        self.skip_eol()
+
+    def _parse_module_type(self, body) -> bool:
+        """Parse a ``TYPE :: name ... END TYPE`` block; True when consumed."""
+        if (self.peek().kind == TokenKind.KEYWORD and
+            self.peek().value.upper() == "TYPE"):
+            saved_pos = self.pos
+            self.advance()  # consume TYPE
+            if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
+                self.pos = saved_pos
+                tdecl = self.parse_type_block()
+                body.append(tdecl)
+                return True
+            self.pos = saved_pos
+        return False
+
+    def _parse_module_visibility(self, mod) -> bool:
+        """Parse a PRIVATE/PUBLIC visibility statement; True when consumed.
+
+        Handles ``private`` (default), ``private :: a, b``, and the same for
+        public.
+        """
+        if self.peek().kind != TokenKind.KEYWORD or \
+           self.peek().value.upper() not in ("PRIVATE", "PUBLIC"):
+            return False
+        vis_kw = self.advance().value.upper()
+        vis_names = []
+        # optional `::`
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            vis_names.append(self.advance().value.lower())
+            if not self.match(TokenKind.DELIMITER, ","):
+                break
+            self.advance()
+        self.skip_to_eol()
+        if vis_names:
+            if vis_kw == "PRIVATE":
+                mod.private_names.extend(vis_names)
+            else:
+                mod.public_names.extend(vis_names)
+        else:
+            # bare `private` / `public` (no list) sets the default
+            if vis_kw == "PRIVATE":
+                mod.private_default = True
+            else:
+                mod.private_default = False
+        return True
+
     def parse_module(self) -> Module:
         self.advance()  # MODULE
         name = ""
@@ -1237,142 +1207,25 @@ class FortranParser(_ExprMixin):
         mod = Module(name=name, source_file=self.source_file)
 
         # Parse module body, handling F90 CONTAINS section manually.
-        # This is similar to _parse_remaining_into_body but also extracts
-        # contained subprograms after CONTAINS.
         body = mod.body
         contains = []
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-
-            # Check for END MODULE (not END INTERFACE, END TYPE, etc.)
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                # If followed by INTERFACE, TYPE, IF, SELECT, DO, WHERE, FORALL, BLOCK,
-                # or other block-end keywords, this is NOT the module's END
-                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in \
-                   ("INTERFACE", "TYPE", "IF", "SELECT", "DO", "WHERE", "FORALL", "BLOCK",
-                    "FUNCTION", "SUBROUTINE"):
-                    # This is END INTERFACE, END TYPE, etc. — not the module end.
-                    # Skip the keyword and continue module body parsing.
-                    self.advance()
-                    self.skip_to_eol()
-                    continue
-                if self.peek().kind == TokenKind.KEYWORD:
-                    self.advance()
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
-                while self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
+            if self._parse_module_end():
                 break
-
-            # Check for CONTAINS
             if self.match(TokenKind.KEYWORD, "CONTAINS"):
-                self.advance()
-                self.skip_to_eol()
-                self.skip_eol()
-                while self.peek().kind not in (TokenKind.EOF,):
-                    if self.match(TokenKind.KEYWORD, "END"):
-                        break
-                    if self.peek().kind != TokenKind.KEYWORD:
-                        self.skip_to_eol()
-                        self.skip_eol()
-                        continue
-                    # Skip ELEMENTAL/PURE/RECURSIVE prefixes
-                    is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
-                    if self.peek().kind != TokenKind.KEYWORD:
-                        continue
-                    kw = self.peek().value.upper()
-                    if kw == "SUBROUTINE":
-                        sub = self.parse_subroutine()
-                        sub.is_elemental = is_elemental
-                        sub.is_recursive = sub.is_recursive or is_recursive
-                        sub.is_pure = sub.is_pure or is_pure
-                        contains.append(sub)
-                        self.skip_eol()
-                    elif kw == "FUNCTION":
-                        func = self.parse_function()
-                        func.is_elemental = is_elemental
-                        func.is_recursive = func.is_recursive or is_recursive
-                        func.is_pure = func.is_pure or is_pure
-                        contains.append(func)
-                        self.skip_eol()
-                    elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
-                        # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
-                        save = self.pos
-                        self.advance()
-                        is_func = False
-                        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "FUNCTION":
-                            is_func = True
-                        self.pos = save
-                        if is_func:
-                            func = self._parse_typed_function()
-                            func.is_elemental = is_elemental
-                            func.is_recursive = func.is_recursive or is_recursive
-                            func.is_pure = func.is_pure or is_pure
-                            contains.append(func)
-                            self.skip_eol()
-                        else:
-                            self.advance()
-                            self.skip_to_eol()
-                            self.skip_eol()
-                    else:
-                        self.advance()
-                        self.skip_to_eol()
-                        self.skip_eol()
+                self._parse_module_contains(contains)
                 continue
-
-            # Check for TYPE :: name ... END TYPE block inside module
-            if (self.peek().kind == TokenKind.KEYWORD and
-                self.peek().value.upper() == "TYPE"):
-                saved_pos = self.pos
-                self.advance()  # consume TYPE
-                if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
-                    self.pos = saved_pos
-                    tdecl = self.parse_type_block()
-                    body.append(tdecl)
-                    continue
-                self.pos = saved_pos
-
+            if self._parse_module_type(body):
+                continue
             # Check for LABEL (fixed-format LABEL or free-format INTEGER_LIT)
             label = 0
             if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
                 label = int(self.advance().value)
-
-            # PRIVATE / PUBLIC visibility statements (F90 modules):
-            #   private                 → default visibility is private
-            #   private :: a, b         → a, b are private
-            #   public  :: a, b         → a, b are explicitly public
-            if self.peek().kind == TokenKind.KEYWORD and \
-               self.peek().value.upper() in ("PRIVATE", "PUBLIC"):
-                vis_kw = self.advance().value.upper()
-                vis_names = []
-                # optional `::`
-                if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    vis_names.append(self.advance().value.lower())
-                    if not self.match(TokenKind.DELIMITER, ","):
-                        break
-                    self.advance()
-                self.skip_to_eol()
-                if vis_names:
-                    if vis_kw == "PRIVATE":
-                        mod.private_names.extend(vis_names)
-                    else:
-                        mod.public_names.extend(vis_names)
-                else:
-                    # bare `private` / `public` (no list) sets the default
-                    if vis_kw == "PRIVATE":
-                        mod.private_default = True
-                    else:
-                        mod.private_default = False
+            if self._parse_module_visibility(mod):
                 continue
-
             stmt = self.parse_statement()
             if stmt is not None:
                 if label:
@@ -1384,83 +1237,94 @@ class FortranParser(_ExprMixin):
         mod.contains = contains
         return mod
 
+
     def parse_type_block(self) -> ASTNode:
         """Parse TYPE :: name ... END TYPE block."""
         self.advance()  # consume TYPE
-        # Skip :: 
-        if self.match(TokenKind.DELIMITER, ":"):
-            self.advance()
-            if self.match(TokenKind.DELIMITER, ":"):
-                self.advance()
-        # Read type name
+        self._skip_type_colons()
         name = ""
         if self.peek().kind == TokenKind.IDENTIFIER:
             name = self.advance().value
         self.skip_to_eol()
 
         tdecl = TypeDeclaration(name=name, source_file=self.source_file)
-        is_sequence = False
 
-        # Parse members until END TYPE
+        # Parse members until END TYPE.
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-            # Check for END TYPE
-            if self.match(TokenKind.KEYWORD, "END"):
-                self.advance()
-                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "TYPE":
-                    self.advance()
-                # Skip optional type name
-                if self.peek().kind == TokenKind.IDENTIFIER:
-                    self.advance()
-                self.skip_to_eol()
+            if not self._parse_type_block_line(tdecl):
                 break
-            # Check for SEQUENCE
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "SEQUENCE":
-                self.advance()
-                is_sequence = True
-                self.skip_to_eol()
-                continue
-            # PRIVATE / PUBLIC members (F90)
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("PRIVATE", "PUBLIC"):
-                self.advance()
-                self.skip_to_eol()
-                continue
-            # CONTAINS (type-bound procedures)
-            if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "CONTAINS":
-                # Skip the remaining type body
-                while self.peek().kind != TokenKind.EOF:
-                    if self.match(TokenKind.KEYWORD, "END"):
-                        break
-                    self.skip_to_eol()
-                    self.skip_eol()
-                break
-            # Parse member declaration (INTEGER, REAL, etc.)
-            tok = self.peek()
-            if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
-                "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
-                "DOUBLECOMPLEX", "TYPE"
-            ):
-                mem_decl = self.parse_declaration()
-                if mem_decl is not None:
-                    is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
-                    for vi in getattr(mem_decl, "variables", []):
-                        member = TypeMember(
-                            name=vi.name,
-                            var_type=mem_decl.var_type,
-                            kind=mem_decl.kind,
-                            char_len=vi.char_len or mem_decl.length,
-                            dimension=list(vi.dimension) if vi.dimension else [],
-                            initial_value=vi.initial_value,
-                            is_pointer=is_pointer,
-                        )
-                        tdecl.members.append(member)
-            else:
-                self.skip_to_eol()
-
-        tdecl.is_sequence = is_sequence
         return tdecl
+
+    def _skip_type_colons(self) -> None:
+        """Skip the ``::`` separator after TYPE."""
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+
+    def _parse_type_block_line(self, tdecl) -> bool:
+        """Parse one TYPE-block line; False when END TYPE was consumed."""
+        if self.match(TokenKind.KEYWORD, "END"):
+            self.advance()
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "TYPE":
+                self.advance()
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                self.advance()  # optional type name
+            self.skip_to_eol()
+            return False
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "SEQUENCE":
+            self.advance()
+            tdecl.is_sequence = True
+            self.skip_to_eol()
+            return True
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() in ("PRIVATE", "PUBLIC"):
+            self.advance()
+            self.skip_to_eol()
+            return True
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "CONTAINS":
+            # Skip the remaining type body (type-bound procedures).
+            while self.peek().kind != TokenKind.EOF:
+                if self.match(TokenKind.KEYWORD, "END"):
+                    break
+                self.skip_to_eol()
+                self.skip_eol()
+            return False
+        # Parse member declaration (INTEGER, REAL, ...).
+        tok = self.peek()
+        if tok.kind == TokenKind.KEYWORD and tok.value.upper() in (
+                "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
+                "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE"):
+            mem_decl = self.parse_declaration()
+            if mem_decl is not None:
+                is_pointer = "POINTER" in getattr(mem_decl, "attributes", [])
+                _append_type_members(tdecl, mem_decl, is_pointer)
+        else:
+            self.skip_to_eol()
+        return True
+
+    def _parse_structure_record_member(self, sdecl) -> None:
+        """Parse a nested RECORD member into a STRUCTURE declaration."""
+        self.advance()  # consume RECORD
+        rec_name = ""
+        if self.match(TokenKind.OPERATOR, "/") \
+                or self.match(TokenKind.DELIMITER, "/"):
+            self.advance()  # consume /
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                rec_name = self.advance().value
+            if self.match(TokenKind.OPERATOR, "/") \
+                    or self.match(TokenKind.DELIMITER, "/"):
+                self.advance()  # consume /
+        for rv in self._parse_identifier_list():
+            sdecl.members.append(TypeMember(
+                name=rv, var_type=f"TYPE({rec_name})", kind=0, char_len=0,
+                dimension=[], initial_value=None, is_pointer=False))
 
     def parse_structure_block(self) -> ASTNode:
         """Parse DEC STRUCTURE /name/ ... END STRUCTURE block."""
@@ -1491,27 +1355,7 @@ class FortranParser(_ExprMixin):
                 break
             # Check for nested RECORD (e.g., record /point_st/ top_left)
             if self.match(TokenKind.KEYWORD, "RECORD"):
-                self.advance()
-                rec_name = ""
-                if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
-                    self.advance()  # consume /
-                    if self.peek().kind == TokenKind.IDENTIFIER:
-                        rec_name = self.advance().value
-                    if self.match(TokenKind.OPERATOR, "/") or self.match(TokenKind.DELIMITER, "/"):
-                        self.advance()  # consume /
-                # Read variable names
-                rec_vars = self._parse_identifier_list()
-                for rv in rec_vars:
-                    member = TypeMember(
-                        name=rv,
-                        var_type=f"TYPE({rec_name})",
-                        kind=0,
-                        char_len=0,
-                        dimension=[],
-                        initial_value=None,
-                        is_pointer=False,
-                    )
-                    sdecl.members.append(member)
+                self._parse_structure_record_member(sdecl)
                 continue
             # Parse member declaration (INTEGER, REAL, etc.)
             tok = self.peek()
@@ -1521,17 +1365,7 @@ class FortranParser(_ExprMixin):
             ):
                 mem_decl = self.parse_declaration()
                 if mem_decl is not None:
-                    for vi in getattr(mem_decl, "variables", []):
-                        member = TypeMember(
-                            name=vi.name,
-                            var_type=mem_decl.var_type,
-                            kind=mem_decl.kind,
-                            char_len=vi.char_len or mem_decl.length,
-                            dimension=list(vi.dimension) if vi.dimension else [],
-                            initial_value=vi.initial_value,
-                            is_pointer=False,
-                        )
-                        sdecl.members.append(member)
+                    _append_type_members(sdecl, mem_decl, False)
             else:
                 self.skip_to_eol()
 
@@ -1602,23 +1436,7 @@ class FortranParser(_ExprMixin):
     def parse_interface(self) -> ASTNode:
         """Parse INTERFACE [name] ... END INTERFACE block."""
         self.advance()  # consume INTERFACE
-        name = ""
-        # Check for named interface (INTERFACE name)
-        if self.peek().kind == TokenKind.IDENTIFIER:
-            name = self.advance().value
-        elif (self.peek().kind == TokenKind.KEYWORD and
-              self.peek().value.upper() in ("OPERATOR", "ASSIGNMENT")):
-            # interface operator(+) or interface assignment(=)
-            kind = self.advance().value.upper()  # OPERATOR or ASSIGNMENT
-            name = kind.lower()
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # consume (
-                op_tok = self.peek()
-                if op_tok.kind == TokenKind.OPERATOR:
-                    self.advance()
-                    name = f"{kind.lower()}({op_tok.value})"
-                self.expect(TokenKind.DELIMITER, ")")
-        self.skip_to_eol()
+        name = self._parse_interface_header()
 
         from src.ast_nodes import InterfaceBlock
         iface = InterfaceBlock(name=name, source_file=self.source_file)
@@ -1629,16 +1447,12 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.EOF:
                 break
             # Check for END [INTERFACE]
-            if self.match(TokenKind.KEYWORD, "END"):
+            if self._skip_interface_end():
+                break
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "END":
+                # END of a contained subroutine/function — skip and continue
                 self.advance()
-                if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "INTERFACE":
-                    self.advance()
-                    if self.peek().kind == TokenKind.IDENTIFIER:
-                        self.advance()
-                    self.skip_to_eol()
-                    break
-                # Otherwise this is END of a contained subroutine/function —
-                # skip END [SUBROUTINE/FUNCTION] [name] and continue
                 if self.peek().kind == TokenKind.KEYWORD:
                     self.advance()
                 if self.peek().kind == TokenKind.IDENTIFIER:
@@ -1659,6 +1473,42 @@ class FortranParser(_ExprMixin):
             else:
                 self.skip_to_eol()
         return iface
+
+    def _parse_interface_header(self) -> str:
+        """Parse ``INTERFACE [name]`` / ``INTERFACE OPERATOR(+)``; returns name."""
+        name = ""
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            name = self.advance().value
+        elif (self.peek().kind == TokenKind.KEYWORD and
+              self.peek().value.upper() in ("OPERATOR", "ASSIGNMENT")):
+            kind = self.advance().value.upper()  # OPERATOR or ASSIGNMENT
+            name = kind.lower()
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()  # consume (
+                op_tok = self.peek()
+                if op_tok.kind == TokenKind.OPERATOR:
+                    self.advance()
+                    name = f"{kind.lower()}({op_tok.value})"
+                self.expect(TokenKind.DELIMITER, ")")
+        self.skip_to_eol()
+        return name
+
+    def _skip_interface_end(self) -> bool:
+        """Consume an ``END INTERFACE [name]`` line; True if the interface ended."""
+        if not self.match(TokenKind.KEYWORD, "END"):
+            return False
+        # Peek past END without consuming unless this is END INTERFACE.
+        nxt = self.tokens[self.pos + 1] \
+            if self.pos + 1 < len(self.tokens) else None
+        if nxt is None or not (nxt.kind == TokenKind.KEYWORD
+                               and nxt.value.upper() == "INTERFACE"):
+            return False
+        self.advance()  # END
+        self.advance()  # INTERFACE
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            self.advance()
+        self.skip_to_eol()
+        return True
 
     # ── USE statement ─────────────────────────────────────────
 
@@ -1686,50 +1536,7 @@ class FortranParser(_ExprMixin):
         
         # Check for comma-separated clauses
         if self.match(TokenKind.DELIMITER, ","):
-            self.advance()  # consume ','
-            self.skip_eol()
-            
-            # Check for ONLY:
-            if self.match(TokenKind.KEYWORD, "ONLY"):
-                self.advance()  # consume ONLY
-                if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()  # consume ':'
-                only_flag = True
-            
-            self.skip_eol()
-            
-            # Parse rename/only list
-            while True:
-                if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
-                    break
-                # Check for end of statement
-                if self.match(TokenKind.KEYWORD, "END"):
-                    break
-                    
-                # Parse next item: name or local_name => original_name
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    name1 = self.advance().value
-                    
-                    # Check for => (rename)
-                    if (self.match(TokenKind.OPERATOR, "=") and 
-                        self._peek_next_kind() == TokenKind.OPERATOR and 
-                        self._peek_next_value() == ">"):
-                        self.advance()  # consume '='
-                        self.advance()  # consume '>'
-                        original_name = ""
-                        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                            original_name = self.advance().value
-                        rename_pairs.append((name1, original_name))
-                    else:
-                        # Simple name, no rename
-                        rename_pairs.append((name1, name1))
-                
-                # Check for comma separator (consume and continue)
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()  # consume ','
-                    continue
-                else:
-                    break
+            only_flag, rename_pairs = self._parse_use_rename_list()
         
         self.skip_to_eol()
         
@@ -1739,6 +1546,46 @@ class FortranParser(_ExprMixin):
             rename_pairs=rename_pairs
         )
         return node
+
+    def _parse_use_rename_list(self) -> tuple:
+        """Parse a USE comma-clause (rename/ONLY list); returns (only, pairs)."""
+        only_flag = False
+        rename_pairs = []
+        self.advance()  # consume ','
+        self.skip_eol()
+        # Check for ONLY:
+        if self.match(TokenKind.KEYWORD, "ONLY"):
+            self.advance()  # consume ONLY
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()  # consume ':'
+            only_flag = True
+        self.skip_eol()
+        # Parse rename/only list.
+        while True:
+            if self.peek().kind in (TokenKind.EOL, TokenKind.EOF):
+                break
+            if self.match(TokenKind.KEYWORD, "END"):
+                break  # end of statement
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name1 = self.advance().value
+                # Check for => (rename).
+                if (self.match(TokenKind.OPERATOR, "=")
+                        and self._peek_next_kind() == TokenKind.OPERATOR
+                        and self._peek_next_value() == ">"):
+                    self.advance()  # consume '='
+                    self.advance()  # consume '>'
+                    original_name = ""
+                    if self.peek().kind in (TokenKind.IDENTIFIER,
+                                            TokenKind.KEYWORD):
+                        original_name = self.advance().value
+                    rename_pairs.append((name1, original_name))
+                else:
+                    rename_pairs.append((name1, name1))  # simple name
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()  # consume ','
+                continue
+            break
+        return only_flag, rename_pairs
 
     # ── Statements ─────────────────────────────────────────────
 
@@ -1831,6 +1678,93 @@ class FortranParser(_ExprMixin):
                 # Same best-effort semantics as above.
                 pass
 
+    def _parse_keyword_statement(self, value, label):
+        """Dispatch a keyword-prefixed statement to its parser."""
+        if value in _TYPE_KEYWORDS:
+            return self.parse_declaration()
+        if value in _IO_KEYWORDS:
+            return self.parse_io()
+        if value == "SAVE":
+            # SAVE a, b, c → SAVE statement; SAVE(1, I) = expr → assignment.
+            if self._looks_like_assignment_after_paren(self.pos):
+                return self.parse_assignment_or_call()
+            return self.parse_save()
+        if value == "DATA":
+            # DATA (vars, i=1,N) /vals/ → implied-DO; data(i,j) = expr → assignment.
+            if self._data_after_paren_is_data():
+                return self.parse_data()
+            return self.parse_assignment_or_call()
+        if value in ("CONTINUE", "CYCLE", "EXIT"):
+            return self._parse_continue_like(value, label)
+        handler = _KEYWORD_DISPATCH.get(value)
+        if handler is not None:
+            return getattr(self, handler)()
+        # Unknown statement, skip
+        self.advance()
+        self.skip_to_eol()
+        return None
+
+    def _looks_like_assignment_after_paren(self, pos: int) -> bool:
+        """True when ``( ... ) =`` follows at *pos* (SAVE/DATA lookahead)."""
+        toks = self.tokens
+        if not (pos + 2 < len(toks)
+                and toks[pos + 1].kind == TokenKind.DELIMITER
+                and toks[pos + 1].value == "("):
+            return False
+        depth = 1
+        scan = pos + 2
+        while depth > 0 and scan < len(toks):
+            t = toks[scan]
+            if t.kind == TokenKind.DELIMITER:
+                if t.value == "(":
+                    depth += 1
+                elif t.value == ")":
+                    depth -= 1
+            scan += 1
+        return (depth == 0 and scan < len(toks)
+                and toks[scan].kind == TokenKind.OPERATOR
+                and toks[scan].value == "=")
+
+    def _data_after_paren_is_data(self) -> bool:
+        """True when the token after DATA's first ``(...)`` is not ``=``."""
+        toks = self.tokens
+        if self.pos + 1 >= len(toks) \
+                or toks[self.pos + 1].kind != TokenKind.DELIMITER \
+                or toks[self.pos + 1].value != "(":
+            return True
+        depth = 1
+        look_pos = self.pos + 2
+        while depth > 0 and look_pos < len(toks):
+            t = toks[look_pos]
+            if t.kind == TokenKind.DELIMITER:
+                if t.value == "(":
+                    depth += 1
+                elif t.value == ")":
+                    depth -= 1
+            look_pos += 1
+        if depth == 0 and look_pos < len(toks):
+            after = toks[look_pos]
+            # )/ → DATA implied-DO; )= → array assignment data(i,j)=...
+            if after.kind == TokenKind.OPERATOR and after.value == "=":
+                return False
+        return True
+
+    def _parse_continue_like(self, value: str, label) -> ASTNode:
+        """Parse CONTINUE / CYCLE / EXIT (optionally named)."""
+        self.advance()
+        if value == "CONTINUE":
+            stmt = ASTNode(NodeType.CONTINUE)
+        elif value == "CYCLE":
+            stmt = ASTNode(NodeType.CYCLE)
+        else:
+            stmt = ASTNode(NodeType.EXIT)
+        if label:
+            stmt.label = label
+        # Optional construct name: "CYCLE outer" / "EXIT outer"
+        if value != "CONTINUE" and self.peek().kind == TokenKind.IDENTIFIER:
+            stmt.loop_name = self.advance().value
+        return stmt
+
     def _parse_statement_inner(self) -> Optional[ASTNode]:
         """Parse a single statement."""
         # Drain any pending declarations from multi-block COMMON
@@ -1870,201 +1804,56 @@ class FortranParser(_ExprMixin):
         if value == "INTERFACE":
             return self.parse_interface()
 
-        if tok.kind == TokenKind.KEYWORD and value not in (
-            "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
-            "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT", "SAVE",
-            "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
-            "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
-            "CONTINUE", "CYCLE", "EXIT", "END", "PROGRAM", "SUBROUTINE",
-            "FUNCTION", "MODULE", "READ", "WRITE", "PRINT",
-            "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
-            "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
-            "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
-            "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
-            "DOUBLECOMPLEX", "STRUCTURE", "RECORD",
-        ):
+        if tok.kind == TokenKind.KEYWORD and value not in _ASSIGNMENT_KEYWORDS:
             return self.parse_assignment_or_call()
 
-        # Fortran allows keywords as variable names (e.g., `if = expr` with implicit typing).
-        # If a keyword is immediately followed by `=`, treat it as an assignment.
-        saved = self.pos
-        self.advance()  # peek past the keyword to check what follows
-        after_keyword = self.peek() if self.pos < len(self.tokens) else None
-        self.pos = saved
-        if after_keyword and after_keyword.kind == TokenKind.OPERATOR and after_keyword.value == "=":
+        # Fortran allows keywords as variable names (e.g. `if = expr`).
+        if self._keyword_is_assignment(value):
             return self.parse_assignment_or_call()
-        # Also check for `(` after certain keywords that can be used as variable names.
-        # E.g. MODULE(3) = expr is an array assignment (MODULE is a variable), not a
-        # MODULE statement.  MODULE never takes `(` syntactically as a keyword statement.
-        if after_keyword and after_keyword.kind == TokenKind.DELIMITER and after_keyword.value == "(":
-            if value == "MODULE":
-                return self.parse_assignment_or_call()
-            if value in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
-                         "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE"):
-                # TYPE(1) = expr / REAL(1) = expr are array assignments when the
-                # type keyword is used as a user variable name (F77 code with
-                # implicit typing); TYPE(foo) :: var / REAL(kind=4) :: var are
-                # declarations.  Only the former has `=` after the closing paren.
-                depth = 1
-                scan = self.pos + 2
-                while depth > 0 and scan < len(self.tokens):
-                    t = self.tokens[scan]
-                    if t.kind == TokenKind.DELIMITER:
-                        if t.value == "(": depth += 1
-                        elif t.value == ")": depth -= 1
-                    scan += 1
-                if (scan < len(self.tokens) and
-                    self.tokens[scan].kind == TokenKind.OPERATOR and
-                    self.tokens[scan].value == "="):
-                    return self.parse_assignment_or_call()
 
         # Keyword statements
-        if value == "STRUCTURE":
-            return self.parse_structure_block()
-        elif value == "RECORD":
-            return self.parse_record_declaration()
-        elif value in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX"):
-            return self.parse_declaration()
-        elif value == "DIMENSION":
-            return self.parse_dimension()
-        elif value == "COMMON":
-            return self.parse_common()  # returns list; callers must handle
-        elif value == "ENTRY":
-            return self.parse_entry()
-        elif value == "NAMELIST":
-            return self.parse_namelist()
-        elif value == "PARAMETER":
-            return self.parse_parameter()
-        elif value == "IMPLICIT":
-            return self.parse_implicit()
-        elif value == "SAVE":
-            # Look ahead to distinguish:
-            #   SAVE a, b, c        → SAVE statement (attribute)
-            #   SAVE(1, I) = expr   → array assignment (user variable named SAVE)
-            toks = self.tokens
-            if (self.pos + 2 < len(toks) and
-                toks[self.pos + 1].kind == TokenKind.DELIMITER and
-                toks[self.pos + 1].value == "("):
-                depth = 1
-                scan = self.pos + 2
-                while depth > 0 and scan < len(toks):
-                    t = toks[scan]
-                    if t.kind == TokenKind.DELIMITER:
-                        if t.value == "(": depth += 1
-                        elif t.value == ")": depth -= 1
-                    scan += 1
-                # After ), look for =
-                if depth == 0 and scan < len(toks) and toks[scan].kind == TokenKind.OPERATOR and toks[scan].value == "=":
-                    return self.parse_assignment_or_call()
-            return self.parse_save()
-        elif value == "EXTERNAL":
-            return self.parse_external()
-        elif value == "INTRINSIC":
-            return self.parse_intrinsic()
-        elif value == "DATA":
-            # Look ahead to distinguish:
-            #   DATA (vars, i=1,N) /vals/  → implied-DO (DATA statement)
-            #   data(i,j) = expr           → array assignment
-            saved = self.pos
-            self.advance()  # consume DATA
-            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
-                # Scan forward to find matching ')' and check what follows
-                depth = 1
-                look_pos = self.pos + 1
-                while depth > 0 and look_pos < len(self.tokens):
-                    t = self.tokens[look_pos]
-                    if t.kind == TokenKind.DELIMITER:
-                        if t.value == "(":
-                            depth += 1
-                        elif t.value == ")":
-                            depth -= 1
-                    look_pos += 1
-                if depth == 0 and look_pos < len(self.tokens):
-                    after = self.tokens[look_pos]
-                    # )/ → DATA implied-DO; )= → array assignment data(i,j)=...
-                    if after.kind in (TokenKind.DELIMITER, TokenKind.OPERATOR) and after.value == "/":
-                        self.pos = saved
-                        return self.parse_data()
-                    if after.kind == TokenKind.OPERATOR and after.value == "=":
-                        self.pos = saved
-                        return self.parse_assignment_or_call()
-            self.pos = saved
-            return self.parse_data()
-        elif value == "EQUIVALENCE":
-            return self.parse_equivalence()
-        elif value == "POINTER":
-            return self.parse_pointer()
-        elif value == "IF":
-            return self.parse_if()
-        elif value == "DO":
-            return self.parse_do()
-        elif value == "GOTO" or value == "GO":
-            return self.parse_goto()
-        elif value == "CALL":
-            return self.parse_call()
-        elif value == "RETURN":
-            return self.parse_return()
-        elif value == "STOP":
-            return self.parse_stop()
-        elif value == "PAUSE":
-            return self.parse_pause()
-        elif value == "ALLOCATE":
-            return self.parse_allocate()
-        elif value == "DEALLOCATE":
-            return self.parse_deallocate()
-        elif value == "NULLIFY":
-            return self.parse_nullify()
-        elif value == "CONTINUE":
-            self.advance()
-            stmt = ASTNode(NodeType.CONTINUE)
-            if label:
-                stmt.label = label
-            return stmt
-        elif value == "CYCLE":
-            self.advance()
-            stmt = ASTNode(NodeType.CYCLE)
-            if label:
-                stmt.label = label
-            # Optional construct name: "CYCLE outer"
-            if self.peek().kind == TokenKind.IDENTIFIER:
-                stmt.loop_name = self.advance().value
-            return stmt
-        elif value == "EXIT":
-            self.advance()
-            stmt = ASTNode(NodeType.EXIT)
-            if label:
-                stmt.label = label
-            # Optional construct name: "EXIT outer"
-            if self.peek().kind == TokenKind.IDENTIFIER:
-                name = self.advance().value
-                stmt.loop_name = name
-            return stmt
-        elif value in ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
-                      "BACKSPACE", "ENDFILE", "INQUIRE"):
-            return self.parse_io()
-        elif value == "FORMAT":
-            return self.parse_format()
-        elif value == "ENTRY":
-            return self.parse_entry()
-        elif value == "ASSIGN":
-            return self.parse_assign()
-        elif value == "USE":
-            return self.parse_use()
-        elif value == "WHERE":
-            return self.parse_where()
-        elif value == "FORALL":
-            return self.parse_forall()
-        elif value == "SELECT":
-            return self._parse_select()
-        elif value == "WRITE":
-            return self.parse_io()
-        elif value == "READ":
-            return self.parse_io()
-        else:
-            # Unknown statement, skip
-            self.advance()
-            self.skip_to_eol()
-            return None
+        return self._parse_keyword_statement(value, label)
+
+    def _keyword_is_assignment(self, value: str) -> bool:
+        """True when a keyword is used as a variable name in an assignment.
+
+        Fortran allows keywords as variable names (e.g. ``if = expr``,
+        ``MODULE(3) = expr``, ``REAL(1) = expr`` with implicit typing).  Peek
+        past the keyword to distinguish the keyword statement from an
+        assignment that uses the keyword as an identifier.
+        """
+        saved = self.pos
+        self.advance()  # peek past the keyword
+        after_keyword = self.peek() if self.pos < len(self.tokens) else None
+        self.pos = saved
+        if after_keyword is None:
+            return False
+        if after_keyword.kind == TokenKind.OPERATOR \
+                and after_keyword.value == "=":
+            return True
+        if after_keyword.kind != TokenKind.DELIMITER \
+                or after_keyword.value != "(":
+            return False
+        if value == "MODULE":
+            return True  # MODULE(3) = expr is an array assignment
+        if value in _TYPE_ASSIGNMENT_KEYWORDS:
+            # TYPE(1) = expr / REAL(1) = expr are array assignments; TYPE(foo)
+            # :: var / REAL(kind=4) :: var are declarations.  Only the former
+            # has `=` after the closing paren.
+            depth = 1
+            scan = self.pos + 2
+            while depth > 0 and scan < len(self.tokens):
+                t = self.tokens[scan]
+                if t.kind == TokenKind.DELIMITER:
+                    if t.value == "(":
+                        depth += 1
+                    elif t.value == ")":
+                        depth -= 1
+                scan += 1
+            return (scan < len(self.tokens)
+                    and self.tokens[scan].kind == TokenKind.OPERATOR
+                    and self.tokens[scan].value == "=")
+        return False
 
     # ── Declarations ───────────────────────────────────────────
 
@@ -2092,118 +1881,97 @@ class FortranParser(_ExprMixin):
             return "DOUBLE COMPLEX"
         return var_type
 
-    def parse_declaration(self) -> Declaration:
-        """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, TYPE(name), etc."""
-        type_token = self.advance()
-        var_type = type_token.value.upper()
+    def _parse_character_length(self, var_type: str) -> int:
+        """Parse a CHARACTER length suffix (*N / (LEN=...) / (*)); returns length."""
+        star_len = self._parse_star_length()
+        if star_len is not None:
+            return star_len
+        paren_len = self._parse_paren_length()
+        return paren_len if paren_len is not None else 0
 
-        # Handle DOUBLE PRECISION / DOUBLE COMPLEX — both the two-token
-        # spelling and the whitespace-free single-token spelling
-        # (DOUBLEPRECISION / DOUBLECOMPLEX), which Fortran treats as
-        # identical.  Canonicalize to the spaced form used downstream.
-        var_type = self._normalize_double_type(var_type)
-
-        # Handle TYPE(name) — parse the type name and reset var_type
-        if var_type == "TYPE" and self.match(TokenKind.DELIMITER, "("):
-            self.advance()  # consume (
-            type_name = ""
+    def _parse_star_length(self) -> Optional[int]:
+        """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix; None when absent."""
+        if not self.match(TokenKind.OPERATOR, "*"):
+            return None
+        self.advance()
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            return int(self.advance().value)
+        if self.peek().kind != TokenKind.DELIMITER \
+                or self.peek().value != "(":
+            return 0
+        self.advance()  # (
+        if self.peek().value.upper() == "LEN":
+            self.advance()  # LEN
+            if self.match(TokenKind.DELIMITER, "="):
+                self.advance()
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            length = int(self.advance().value)
+        elif self.peek().kind == TokenKind.OPERATOR \
+                and self.peek().value == "*":
+            self.advance()
+            length = -1  # assumed length (with or without a variable name)
             if self.peek().kind == TokenKind.IDENTIFIER:
-                type_name = self.advance().value
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
-            var_type = f"TYPE({type_name})"
+                self.advance()  # (*) with variable name
+        elif self.peek().kind == TokenKind.IDENTIFIER:
+            ident = self.advance().value
+            # Try to resolve from PARAMETER values.
+            length = self._param_values[ident.lower()] \
+                if ident.lower() in self._param_values else -1
+        else:
+            length = 0
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return length
 
-        # Handle CHARACTER*n or CHARACTER(LEN=N, KIND=N, ...)
-        length = 0
-        if var_type == "CHARACTER":
-            if self.match(TokenKind.OPERATOR, "*"):
-                self.advance()
+    def _parse_paren_length(self) -> Optional[int]:
+        """Parse a ``(LEN=..., KIND=...)`` suffix; None when absent."""
+        if not self.match(TokenKind.DELIMITER, "("):
+            return None
+        self.advance()  # consume (
+        char_len = None
+        # Parse kind/len specifiers in any order, separated by commas.
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
+                break
+            if self.peek().value.upper() in ("KIND", "LEN"):
+                spec_name = self.advance().value.upper()
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()  # consume =
                 if self.peek().kind == TokenKind.INTEGER_LIT:
-                    length = int(self.advance().value)
-                elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
-                    self.advance()  # (
-                    if self.peek().value.upper() == "LEN":
-                        self.advance()  # LEN
-                        if self.match(TokenKind.DELIMITER, "="):
-                            self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        length = int(self.advance().value)
-                    elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                        self.advance()
-                        if self.peek().kind == TokenKind.IDENTIFIER:
-                            self.advance()  # (*) with variable name
-                            length = -1
-                        elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")":
-                            # CHARACTER*(*) without variable name — assumed length
-                            length = -1
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        ident = self.advance().value
-                        # Try to resolve from PARAMETER values
-                        if ident.lower() in self._param_values:
-                            length = self._param_values[ident.lower()]
-                        else:
-                            length = -1  # variable length
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
-            elif self.match(TokenKind.DELIMITER, "("):
-                # Handle character(len=N, kind=M) or character(kind=M, len=N) without *
-                self.advance()  # consume (
-                char_kind = None
-                char_len = None
-                # Parse kind/len specifiers in any order, separated by commas
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
-                        break
-                    if self.peek().value.upper() in ("KIND", "LEN"):
-                        spec_name = self.advance().value.upper()
-                        if self.match(TokenKind.OPERATOR, "="):
-                            self.advance()  # consume =
-                        if self.peek().kind == TokenKind.INTEGER_LIT:
-                            val = int(self.advance().value)
-                        elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
-                            self.advance()  # consume *
-                            val = -1  # assumed length: LEN=*
-                        elif self.peek().kind == TokenKind.IDENTIFIER:
-                            ident = self.advance().value
-                            if ident.lower() in self._param_values:
-                                val = self._param_values[ident.lower()]
-                            else:
-                                val = ident  # Keep as string for later resolution
-                        else:
-                            val = 0
-                        if spec_name == "KIND":
-                            char_kind = val
-                        else:
-                            char_len = val
-                    elif self.peek().kind == TokenKind.INTEGER_LIT:
-                        # CHARACTER(N) shorthand without LEN= or KIND=
-                        char_len = int(self.advance().value)
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        ident = self.advance().value
-                        if ident.lower() in self._param_values:
-                            char_len = self._param_values[ident.lower()]
-                        else:
-                            char_len = -1  # variable length
-                    else:
-                        self.advance()  # skip unexpected token
-                    # Consume comma separator (but not closing paren)
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                    # Check for closing paren after comma
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        break
-                # Consume the ')'
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                if char_kind is not None:
-                    if isinstance(char_kind, int):
-                        kind = char_kind
-                if char_len is not None:
-                    if isinstance(char_len, int):
-                        length = char_len
-                    else:
-                        length = -1  # variable/unresolved length
+                    val = int(self.advance().value)
+                elif self.peek().kind == TokenKind.OPERATOR \
+                        and self.peek().value == '*':
+                    self.advance()  # consume *
+                    val = -1  # assumed length: LEN=*
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    ident = self.advance().value
+                    val = self._param_values[ident.lower()] \
+                        if ident.lower() in self._param_values \
+                        else ident  # keep as string for later resolution
+                else:
+                    val = 0
+                if spec_name != "KIND":
+                    char_len = val
+            elif self.peek().kind == TokenKind.INTEGER_LIT:
+                char_len = int(self.advance().value)  # CHARACTER(N) shorthand
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                ident = self.advance().value
+                char_len = self._param_values[ident.lower()] \
+                    if ident.lower() in self._param_values else -1
+            else:
+                self.advance()  # skip unexpected token
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+            if self.match(TokenKind.DELIMITER, ")"):
+                break
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        if char_len is not None:
+            return char_len if isinstance(char_len, int) else -1
+        return 0
 
+    def _parse_type_kind(self, var_type) -> int:
+        """Parse a ``*kind`` or ``type(kind=N)`` suffix; returns the kind."""
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
         # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc.
@@ -2236,9 +2004,66 @@ class FortranParser(_ExprMixin):
                 # (e.g., COMPLEX*8 = 8 total bytes = 2 × 4-byte components → kind=4)
                 if var_type == "COMPLEX":
                     kind = kind // 2
+        return kind
 
-        decl = Declaration(var_type=var_type, kind=kind, length=length)
+    def _capture_intent_attribute(self) -> str:
+        """Capture an INTENT(IN/OUT/INOUT) qualifier string."""
+        intent_arg = ""
+        # INTENT(IN) / INTENT(OUT) / INTENT(INOUT) — capture qualifier
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                intent_arg = self.advance().value
+            while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
+                    and not self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            self.expect(TokenKind.DELIMITER, ")")
+        return f"INTENT({intent_arg.upper()})" if intent_arg else "INTENT"
 
+    def _capture_attribute_args(self, attr_upper, decl) -> None:
+        """Parse attribute parenthesized args; DIMENSION bounds go to decl."""
+        # Capture DIMENSION attribute: dimension(d1, d2, ...)
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            if attr_upper == "DIMENSION":
+                # Parse dimension bounds
+                dims = []
+                while not self.match(TokenKind.DELIMITER, ")"):
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                        continue
+                    if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                        self.advance()
+                        dims.append([":"])
+                    else:
+                        bound = self._read_dim_expr()
+                        if bound is not None:
+                            if self.match(TokenKind.DELIMITER, ":"):
+                                self.advance()
+                                upper = self._read_dim_expr()
+                                dims.append([bound, upper if upper is not None else ":"])
+                            else:
+                                dims.append([bound])
+                        else:
+                            break
+                    if self.match(TokenKind.DELIMITER, ","):
+                        self.advance()
+                self.expect(TokenKind.DELIMITER, ")")
+                if dims:
+                    decl.dimension = dims
+            else:
+                # Skip attribute args for non-dimension attributes
+                depth = 1
+                while depth > 0 and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+                    t = self.peek()
+                    if t.kind == TokenKind.DELIMITER and t.value == "(":
+                        depth += 1
+                    elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                        depth -= 1
+                    self.advance()
+
+    def _capture_declaration_attributes(self, decl) -> list:
+        """Capture F90 declaration attributes (INTENT/DIMENSION/ALLOCATABLE/...)."""
         # Handle F90 attributes before :: 
         captured_attrs = []
         while self.match(TokenKind.DELIMITER, ","):
@@ -2247,7 +2072,6 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.IDENTIFIER or self.peek().kind == TokenKind.KEYWORD:
                 attr_name = self.advance().value
                 attr_upper = attr_name.upper()
-                # Capture ALLOCATABLE attribute
                 if attr_upper == "ALLOCATABLE":
                     captured_attrs.append(attr_upper)
                 elif attr_upper == "OPTIONAL":
@@ -2267,70 +2091,13 @@ class FortranParser(_ExprMixin):
                 elif attr_upper == "VALUE":
                     captured_attrs.append(attr_upper)
                 elif attr_upper in ("INTENT", "INTENTIN", "INTENTOUT", "INTENTINOUT"):
-                    intent_arg = ""
-                    # INTENT(IN) / INTENT(OUT) / INTENT(INOUT) — capture qualifier
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()
-                        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                            intent_arg = self.advance().value
-                        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL) \
-                                and not self.match(TokenKind.DELIMITER, ")"):
-                            self.advance()
-                        self.expect(TokenKind.DELIMITER, ")")
-                    captured_attrs.append(f"INTENT({intent_arg.upper()})" if intent_arg else "INTENT")
+                    captured_attrs.append(self._capture_intent_attribute())
                     continue
-                # Capture DIMENSION attribute: dimension(d1, d2, ...)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    if attr_upper == "DIMENSION":
-                        # Parse dimension bounds
-                        dims = []
-                        while not self.match(TokenKind.DELIMITER, ")"):
-                            if self.match(TokenKind.DELIMITER, ","):
-                                self.advance()
-                                continue
-                            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                                self.advance()
-                                dims.append([":"])
-                            else:
-                                bound = self._read_dim_expr()
-                                if bound is not None:
-                                    if self.match(TokenKind.DELIMITER, ":"):
-                                        self.advance()
-                                        upper = self._read_dim_expr()
-                                        dims.append([bound, upper if upper is not None else ":"])
-                                    else:
-                                        dims.append([bound])
-                                else:
-                                    break
-                            if self.match(TokenKind.DELIMITER, ","):
-                                self.advance()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        if dims:
-                            decl.dimension = dims
-                    else:
-                        # Skip attribute args for non-dimension attributes
-                        depth = 1
-                        while depth > 0 and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-                            t = self.peek()
-                            if t.kind == TokenKind.DELIMITER and t.value == "(":
-                                depth += 1
-                            elif t.kind == TokenKind.DELIMITER and t.value == ")":
-                                depth -= 1
-                            self.advance()
-        if captured_attrs:
-            decl.attributes = captured_attrs
+                self._capture_attribute_args(attr_upper, decl)
+        return captured_attrs
 
-        # Handle :: syntax (F90)
-        # Colon is tokenized as DELIMITER, not OPERATOR
-        if self.match(TokenKind.DELIMITER, ":"):
-            self.advance()
-            if self.match(TokenKind.DELIMITER, ":"):
-                self.advance()  # second ':'
-
-        # Parse variable list
-        self._parse_variable_list(decl)
-
+    def _propagate_decl_dimension(self, decl) -> None:
+        """Propagate declaration-level DIMENSION to per-variable dimensions."""
         # Propagate declaration-level DIMENSION to per-variable dimensions
         # (e.g., integer, dimension(3) :: num → each variable gets dims)
         if decl.dimension:
@@ -2338,6 +2105,8 @@ class FortranParser(_ExprMixin):
                 if not vi.dimension:
                     vi.dimension = list(decl.dimension)
 
+    def _store_parameter_values(self, decl, captured_attrs) -> None:
+        """Store PARAMETER values for later KIND resolution."""
         # Store PARAMETER values for later KIND resolution
         if "PARAMETER" in captured_attrs:
             for _vi in decl.variables:
@@ -2346,6 +2115,8 @@ class FortranParser(_ExprMixin):
                     if _resolved is not None:
                         self._param_values[_vi.name.lower()] = _resolved
 
+    def _populate_fortran_types(self, decl, var_type, kind, length) -> None:
+        """Populate structured type info for real type declarations."""
         # Populate structured type info for real type declarations
         _meta_types = {"COMMON", "NAMELIST", "PARAMETER", "IMPLICIT", "EXTERNAL", ""}
         if var_type not in _meta_types:
@@ -2361,9 +2132,58 @@ class FortranParser(_ExprMixin):
                     decl_base, decl_kind, _vi.char_len or decl_len, _vi.dimension,
                 )
 
+    def parse_declaration(self) -> Declaration:
+        """Parse type declaration: INTEGER, REAL, DOUBLE PRECISION, TYPE(name), etc."""
+        type_token = self.advance()
+        var_type = type_token.value.upper()
+
+        # Handle DOUBLE PRECISION / DOUBLE COMPLEX — both the two-token
+        # spelling and the whitespace-free single-token spelling
+        # (DOUBLEPRECISION / DOUBLECOMPLEX), which Fortran treats as
+        # identical.  Canonicalize to the spaced form used downstream.
+        var_type = self._normalize_double_type(var_type)
+
+        # Handle TYPE(name) — parse the type name and reset var_type
+        if var_type == "TYPE" and self.match(TokenKind.DELIMITER, "("):
+            self.advance()  # consume (
+            type_name = ""
+            if self.peek().kind == TokenKind.IDENTIFIER:
+                type_name = self.advance().value
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+            var_type = f"TYPE({type_name})"
+
+        # Handle CHARACTER*n or CHARACTER(LEN=N, KIND=N, ...)
+        length = 0
+        if var_type == "CHARACTER":
+            length = self._parse_character_length(var_type)
+
+        kind = self._parse_type_kind(var_type)
+
+        decl = Declaration(var_type=var_type, kind=kind, length=length)
+
+        # Handle F90 attributes before ::
+        captured_attrs = self._capture_declaration_attributes(decl)
+        if captured_attrs:
+            decl.attributes = captured_attrs
+
+        # Handle :: syntax (F90)
+        # Colon is tokenized as DELIMITER, not OPERATOR
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()  # second ':'
+
+        # Parse variable list
+        self._parse_variable_list(decl)
+
+        self._propagate_decl_dimension(decl)
+        self._store_parameter_values(decl, captured_attrs)
+        self._populate_fortran_types(decl, var_type, kind, length)
+
         return decl
 
-    def _read_dim_expr(self):
+    def _read_dim_expr(self) -> Optional[Any]:
         """Read dimension expression tokens until delimiter. Returns int or str."""
         parts = []
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
@@ -2379,7 +2199,7 @@ class FortranParser(_ExprMixin):
         except ValueError:
             return combined
 
-    def _parse_variable_list(self, decl: Declaration):
+    def _parse_variable_list(self, decl: Declaration) -> None:
         """Parse comma-separated variable list with optional dimensions."""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.match(TokenKind.KEYWORD, "CALL"):
@@ -2409,127 +2229,221 @@ class FortranParser(_ExprMixin):
                     _next = self.advance()
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
-                dims = []
-                # Helper to read a dimension bound expression until a delimiter
-                def _read_dim_expr():
-                    """Read tokens of a dimension bound expression until a delimiter
-                    (',' ')' ':') is encountered. Returns int for integer values,
-                    str for compound expressions like 'sz-2'."""
-                    parts = []
-                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                        tok = self.peek()
-                        if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
-                            break
-                        parts.append(self.advance().value)
-                    if not parts:
-                        return None
-                    combined = "".join(parts)
-                    try:
-                        return int(combined)
-                    except ValueError:
-                        return combined
-                # Check for array dimensions: name(dim1, dim2, ...)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            # assumed-shape dimension (no explicit lower bound)
-                            self.advance()
-                            dims.append([":"])
-                        else:
-                            bound = _read_dim_expr()
-                            if bound is None:
-                                break
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                upper = _read_dim_expr()
-                                dims.append([bound, upper if upper is not None else ":"])
-                            else:
-                                dims.append([bound])
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
-
-                # Check for *length on individual variable: var*len
-                var_len = decl.length
-                if self.match(TokenKind.OPERATOR, "*"):
-                    self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        var_len = int(self.advance().value)
-                    elif (self.peek().kind == TokenKind.DELIMITER and
-                          self.peek().value == "("):
-                        # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
-                        # e.g., character str2*(*), character strings*(size)(dim)
-                        self.advance()  # consume (
-                        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                            self.advance()  # consume * — assumed-length
-                            var_len = -1  # sentinel for assumed-length
-                        elif self.peek().kind == TokenKind.IDENTIFIER:
-                            ident = self.advance().value  # consume the variable name
-                            # Try to resolve from PARAMETER values
-                            if ident.lower() in self._param_values:
-                                var_len = self._param_values[ident.lower()]
-                            else:
-                                var_len = -1  # assumed-length
-                        if self.match(TokenKind.DELIMITER, ")"):
-                            self.advance()  # consume )
-
-                # Check for array dimensions after *len: name*len(dim1, dim2, ...)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            self.advance()
-                            dims.append([":"])
-                        else:
-                            bound = _read_dim_expr()
-                            if bound is None:
-                                break
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                upper = _read_dim_expr()
-                                dims.append([bound, upper if upper is not None else ":"])
-                            else:
-                                dims.append([bound])
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
+                dims = self._parse_var_dims()
+                var_len = self._parse_var_length(decl)
+                dims.extend(self._parse_var_dims())  # dims after *len
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                # Check for inline DATA initializer: name / value /
-                if (self.match(TokenKind.DELIMITER, "/") or
-                    self.match(TokenKind.OPERATOR, "/")):
-                    self.advance()
-                    # Parse the initializer value
-                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                             TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
-                        val_node = self.parse_literal()
-                        vi.initial_value = val_node
-                    elif self.peek().kind == TokenKind.HOLLERITH:
-                        h_val = self.advance().value
-                        vi.initial_value = Literal(value=h_val, lit_type="HOLLERITH")
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        name_val = self.advance().value
-                        vi.initial_value = name_val
-                    # Expect closing /
-                    if (self.match(TokenKind.DELIMITER, "/") or
-                        self.match(TokenKind.OPERATOR, "/")):
-                        self.advance()
-                # Check for F90 inline initializer: name = value
-                # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # consume =
-                    val_node = self.parse_expression()
-                    if val_node is not None:
-                        vi.initial_value = val_node
+                self._parse_var_initializer(vi)
                 decl.variables.append(vi)
             else:
                 break
 
-    def _parse_common_variable_list(self, decl: Declaration):
+    def _read_dim_expr(self) -> Optional[Any]:
+        """Read a dimension bound expression until a delimiter (',' ')' ':')."""
+        parts = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            tok = self.peek()
+            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
+                break
+            parts.append(self.advance().value)
+        if not parts:
+            return None
+        combined = "".join(parts)
+        try:
+            return int(combined)
+        except ValueError:
+            return combined
+
+    def _parse_var_dims(self) -> list:
+        """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""
+        dims = []
+        if not self.match(TokenKind.DELIMITER, "("):
+            return dims
+        self.advance()
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                # assumed-shape dimension (no explicit lower bound)
+                self.advance()
+                dims.append([":"])
+            else:
+                bound = self._read_dim_expr()
+                if bound is None:
+                    break
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    upper = self._read_dim_expr()
+                    dims.append([bound, upper if upper is not None else ":"])
+                else:
+                    dims.append([bound])
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return dims
+
+    def _parse_var_length(self, decl) -> int:
+        """Parse an optional ``*len`` suffix on a variable; returns length."""
+        var_len = decl.length
+        if not self.match(TokenKind.OPERATOR, "*"):
+            return var_len
+        self.advance()
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            var_len = int(self.advance().value)
+        elif (self.peek().kind == TokenKind.DELIMITER and
+              self.peek().value == "("):
+            # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
+            # e.g., character str2*(*), character strings*(size)(dim)
+            self.advance()  # consume (
+            if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                self.advance()  # assumed-length
+                var_len = -1
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                ident = self.advance().value
+                if ident.lower() in self._param_values:
+                    var_len = self._param_values[ident.lower()]
+                else:
+                    var_len = -1
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+        return var_len
+
+    def _parse_var_initializer(self, vi) -> None:
+        """Parse ``/ value /`` or ``= expr`` inline initializers into *vi*."""
+        if (self.match(TokenKind.DELIMITER, "/") or
+                self.match(TokenKind.OPERATOR, "/")):
+            self.advance()
+            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                     TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                vi.initial_value = self.parse_literal()
+            elif self.peek().kind == TokenKind.HOLLERITH:
+                vi.initial_value = Literal(value=self.advance().value,
+                                           lit_type="HOLLERITH")
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                vi.initial_value = self.advance().value
+            if (self.match(TokenKind.DELIMITER, "/") or
+                    self.match(TokenKind.OPERATOR, "/")):
+                self.advance()
+        elif self.match(TokenKind.OPERATOR, "="):
+            # F90 inline initializer: name = value (TYPE(config) :: cfg = ...)
+            self.advance()
+            val_node = self.parse_expression()
+            if val_node is not None:
+                vi.initial_value = val_node
+
+    def _is_blockname_at(self, pos) -> bool:
+        """Check if tokens at pos start a /name/ COMMON block delimiter."""
+        return (pos + 2 < len(self.tokens)
+                and self.tokens[pos].kind == TokenKind.OPERATOR and self.tokens[pos].value == "/"
+                and self.tokens[pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self.tokens[pos + 2].kind == TokenKind.OPERATOR and self.tokens[pos + 2].value == "/")
+
+    def _parse_common_var_dims(self, dims) -> None:
+        """Parse array dimension bounds after a variable name or *len suffix."""
+        # Check for array dimensions: name(dim1, dim2, ...)
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
+                    # assumed-shape dimension (no explicit lower bound)
+                    self.advance()
+                    dims.append([":"])
+                else:
+                    bound = self._read_dim_expr()
+                    if bound is None:
+                        break
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
+                        upper = self._read_dim_expr()
+                        dims.append([bound, upper if upper is not None else ":"])
+                    else:
+                        dims.append([bound])
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+
+    def _parse_common_var_char_len(self, decl) -> int:
+        """Parse a per-variable ``*len`` suffix; returns the char length."""
+        # Check for *length on individual variable: var*len
+        var_len = decl.length
+        if self.match(TokenKind.OPERATOR, "*"):
+            self.advance()
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                var_len = int(self.advance().value)
+            elif (self.peek().kind == TokenKind.DELIMITER and
+                  self.peek().value == "("):
+                # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
+                # e.g., character str2*(*), character strings*(size)(dim)
+                self.advance()  # consume (
+                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                    self.advance()  # consume * — assumed-length
+                    var_len = -1  # sentinel for assumed-length
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    ident = self.advance().value  # consume the variable name
+                    # Try to resolve from PARAMETER values
+                    if ident.lower() in self._param_values:
+                        var_len = self._param_values[ident.lower()]
+                    else:
+                        var_len = -1  # assumed-length
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()  # consume )
+        return var_len
+
+    def _parse_common_var_initializer(self, vi, decl) -> bool:
+        """Parse a COMMON variable inline initializer; True when a /blockname/ delimiter was hit."""
+        # Before treating '/' as inline DATA init, check if it's a
+        # COMMON block delimiter like /SYSTEM/.
+        if self._is_blockname_at(self.pos):
+            decl.variables.append(vi)
+            return True  # let parse_common() start the next block
+        # Check for inline DATA initializer: name / value /
+        if (self.match(TokenKind.DELIMITER, "/") or
+            self.match(TokenKind.OPERATOR, "/")):
+            self.advance()
+            # ... but also re-check for /blockname/ that the initial
+            # '/' match may have consumed.  This happens when a
+            # COMMON like /BLANK/ a,b has the blockname /BLANK/
+            # parsed as a variable name followed by inline DATA init.
+            # After consuming the / after a variable, peek ahead to
+            # see if it's a /blockname/ pattern.
+            if self._is_blockname_at(self.pos):
+                # Oops — this wasn't inline DATA, it was a block delimiter.
+                # Discard the initial_value and return.
+                vi.initial_value = None
+                decl.variables.append(vi)
+                return True
+            # Parse the initializer value
+            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                     TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+                val_node = self.parse_literal()
+                vi.initial_value = val_node
+            elif self.peek().kind == TokenKind.HOLLERITH:
+                h_val = self.advance().value
+                vi.initial_value = Literal(value=h_val, lit_type="HOLLERITH")
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                name_val = self.advance().value
+                vi.initial_value = name_val
+            # Expect closing /
+            if (self.match(TokenKind.DELIMITER, "/") or
+                self.match(TokenKind.OPERATOR, "/")):
+                self.advance()
+            else:
+                # No closing '/'. This means the '/' was NOT inline DATA.
+                # Restore initial_value — the value we consumed was the
+                # start of a variable name in the next block.
+                vi.initial_value = None
+        # Check for F90 inline initializer: name = value
+        # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
+        if self.match(TokenKind.OPERATOR, "="):
+            self.advance()  # consume =
+            val_node = self.parse_expression()
+            if val_node is not None:
+                vi.initial_value = val_node
+        return False
+
+    def _parse_common_variable_list(self, decl: Declaration) -> None:
         """Parse COMMON variable list, stopping at /blockname/ delimiters.
 
         Like _parse_variable_list, but before consuming a '/' as an inline
@@ -2537,13 +2451,6 @@ class FortranParser(_ExprMixin):
         (keyword or identifier followed by '/').  If so, returns immediately
         so the caller (parse_common) can start the next COMMON block.
         """
-        def _is_blockname_at(pos):
-            """Check if tokens at pos start a /name/ COMMON block delimiter."""
-            return (pos + 2 < len(self.tokens)
-                    and self.tokens[pos].kind == TokenKind.OPERATOR and self.tokens[pos].value == "/"
-                    and self.tokens[pos + 1].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-                    and self.tokens[pos + 2].kind == TokenKind.OPERATOR and self.tokens[pos + 2].value == "/")
-
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.match(TokenKind.KEYWORD, "CALL"):
                 break
@@ -2573,143 +2480,13 @@ class FortranParser(_ExprMixin):
                     _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
                     name += _part
                 dims = []
-                # Helper to read a dimension bound expression until a delimiter
-                def _read_dim_expr():
-                    """Read tokens of a dimension bound expression until a delimiter
-                    (',' ')' ':') is encountered. Returns int for integer values,
-                    str for compound expressions like 'sz-2'."""
-                    parts = []
-                    while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                        tok = self.peek()
-                        if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
-                            break
-                        parts.append(self.advance().value)
-                    if not parts:
-                        return None
-                    combined = "".join(parts)
-                    try:
-                        return int(combined)
-                    except ValueError:
-                        return combined
-                # Check for array dimensions: name(dim1, dim2, ...)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            # assumed-shape dimension (no explicit lower bound)
-                            self.advance()
-                            dims.append([":"])
-                        else:
-                            bound = _read_dim_expr()
-                            if bound is None:
-                                break
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                upper = _read_dim_expr()
-                                dims.append([bound, upper if upper is not None else ":"])
-                            else:
-                                dims.append([bound])
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
-
-                # Check for *length on individual variable: var*len
-                var_len = decl.length
-                if self.match(TokenKind.OPERATOR, "*"):
-                    self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        var_len = int(self.advance().value)
-                    elif (self.peek().kind == TokenKind.DELIMITER and
-                          self.peek().value == "("):
-                        # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
-                        # e.g., character str2*(*), character strings*(size)(dim)
-                        self.advance()  # consume (
-                        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                            self.advance()  # consume * — assumed-length
-                            var_len = -1  # sentinel for assumed-length
-                        elif self.peek().kind == TokenKind.IDENTIFIER:
-                            ident = self.advance().value  # consume the variable name
-                            # Try to resolve from PARAMETER values
-                            if ident.lower() in self._param_values:
-                                var_len = self._param_values[ident.lower()]
-                            else:
-                                var_len = -1  # assumed-length
-                        if self.match(TokenKind.DELIMITER, ")"):
-                            self.advance()  # consume )
-
+                self._parse_common_var_dims(dims)
+                var_len = self._parse_common_var_char_len(decl)
                 # Check for array dimensions after *len: name*len(dim1, dim2, ...)
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                            self.advance()
-                            dims.append([":"])
-                        else:
-                            bound = _read_dim_expr()
-                            if bound is None:
-                                break
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                upper = _read_dim_expr()
-                                dims.append([bound, upper if upper is not None else ":"])
-                            else:
-                                dims.append([bound])
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
+                self._parse_common_var_dims(dims)
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                # Before treating '/' as inline DATA init, check if it's a
-                # COMMON block delimiter like /SYSTEM/.
-                if _is_blockname_at(self.pos):
-                    decl.variables.append(vi)
+                if self._parse_common_var_initializer(vi, decl):
                     return  # let parse_common() start the next block
-                # Check for inline DATA initializer: name / value /
-                if (self.match(TokenKind.DELIMITER, "/") or
-                    self.match(TokenKind.OPERATOR, "/")):
-                    self.advance()
-                    # ... but also re-check for /blockname/ that the initial
-                    # '/' match may have consumed.  This happens when a
-                    # COMMON like /BLANK/ a,b has the blockname /BLANK/
-                    # parsed as a variable name followed by inline DATA init.
-                    # After consuming the / after a variable, peek ahead to
-                    # see if it's a /blockname/ pattern.
-                    if _is_blockname_at(self.pos):
-                        # Oops — this wasn't inline DATA, it was a block delimiter.
-                        # Discard the initial_value and return.
-                        vi.initial_value = None
-                        decl.variables.append(vi)
-                        return
-                    # Parse the initializer value
-                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                             TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
-                        val_node = self.parse_literal()
-                        vi.initial_value = val_node
-                    elif self.peek().kind == TokenKind.HOLLERITH:
-                        h_val = self.advance().value
-                        vi.initial_value = Literal(value=h_val, lit_type="HOLLERITH")
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        name_val = self.advance().value
-                        vi.initial_value = name_val
-                    # Expect closing /
-                    if (self.match(TokenKind.DELIMITER, "/") or
-                        self.match(TokenKind.OPERATOR, "/")):
-                        self.advance()
-                    else:
-                        # No closing '/'. This means the '/' was NOT inline DATA.
-                        # Restore initial_value — the value we consumed was the
-                        # start of a variable name in the next block.
-                        vi.initial_value = None
-                # Check for F90 inline initializer: name = value
-                # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # consume =
-                    val_node = self.parse_expression()
-                    if val_node is not None:
-                        vi.initial_value = val_node
                 decl.variables.append(vi)
             else:
                 break
@@ -2858,24 +2635,7 @@ class FortranParser(_ExprMixin):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     kind = int(self.advance().value)
 
-            # Parse letter range(s) in parens: (A-Z) or (A-H, O-Z)
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        continue
-                    tok = self.advance()
-                    letter1 = tok.value.lower()
-                    if self.match(TokenKind.OPERATOR, "-"):
-                        self.advance()
-                        letter2 = self.advance().value.lower()
-                    else:
-                        letter2 = letter1
-                    for c in range(ord(letter1), ord(letter2) + 1):
-                        rules[chr(c)] = var_type
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
+            self._parse_implicit_letter_ranges(rules, var_type)
 
             # Next rule or end
             if not self.match(TokenKind.DELIMITER, ","):
@@ -2883,6 +2643,27 @@ class FortranParser(_ExprMixin):
             self.advance()  # consume ','
 
         return Declaration(var_type="IMPLICIT", implicit_rules=rules)
+
+    def _parse_implicit_letter_ranges(self, rules: dict, var_type: str) -> None:
+        """Parse ``(A-Z)`` / ``(A-H, O-Z)`` letter ranges into *rules*."""
+        if not self.match(TokenKind.DELIMITER, "("):
+            return
+        self.advance()
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            tok = self.advance()
+            letter1 = tok.value.lower()
+            if self.match(TokenKind.OPERATOR, "-"):
+                self.advance()
+                letter2 = self.advance().value.lower()
+            else:
+                letter2 = letter1
+            for c in range(ord(letter1), ord(letter2) + 1):
+                rules[chr(c)] = var_type
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
 
     def parse_save(self) -> ASTNode:
         """Parse SAVE statement.
@@ -2967,123 +2748,10 @@ class FortranParser(_ExprMixin):
                 if self.match(TokenKind.DELIMITER, ","):
                     self.advance()
                     continue
-                # Parse a variable name (could be IDENTIFIER or KEYWORD like OUT)
-                tok = self.peek()
-                if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    self.advance()
-                    vname = tok.value
-                    indices = []
-                    substr_start = None
-                    substr_end = None
-                    # Check for array indices: name(idx1, idx2, ...)
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()  # consume '('
-                        # Parse index expressions
-                        depth = 1
-                        idx_tokens = []
-                        while depth > 0 and not self.match(TokenKind.EOF):
-                            t = self.peek()
-                            if t.kind == TokenKind.DELIMITER and t.value == "(":
-                                depth += 1
-                                idx_tokens.append(t)
-                                self.advance()
-                            elif t.kind == TokenKind.DELIMITER and t.value == ")":
-                                depth -= 1
-                                if depth > 0:
-                                    idx_tokens.append(t)
-                                self.advance()
-                            elif t.kind == TokenKind.EOL:
-                                break
-                            else:
-                                idx_tokens.append(t)
-                                self.advance()
-                        # Check if the content inside parentheses is a character
-                        # substring reference (contains ':') rather than array indices.
-                        has_colon = any(t.kind == TokenKind.DELIMITER and t.value == ":" for t in idx_tokens)
-                        substr_start = None
-                        substr_end = None
-                        if has_colon:
-                            # Character substring: name(start:end) or name(start:)
-                            # Extract start and end from idx_tokens
-                            start_val = None
-                            end_val = None
-                            for i, t in enumerate(idx_tokens):
-                                if t.kind == TokenKind.DELIMITER and t.value == ":":
-                                    # Token before ':' is start
-                                    if i > 0:
-                                        st = idx_tokens[i - 1]
-                                        if st.kind == TokenKind.INTEGER_LIT:
-                                            start_val = {"__type__": "Literal", "value": st.value, "lit_type": "INTEGER"}
-                                        else:
-                                            start_val = {"__type__": "Identifier", "name": st.value}
-                                    # Token after ':' is end
-                                    if i + 1 < len(idx_tokens):
-                                        et = idx_tokens[i + 1]
-                                        if et.kind == TokenKind.INTEGER_LIT:
-                                            end_val = {"__type__": "Literal", "value": et.value, "lit_type": "INTEGER"}
-                                        else:
-                                            end_val = {"__type__": "Identifier", "name": et.value}
-                                    break
-                            if start_val is not None:
-                                substr_start = start_val
-                                substr_end = end_val if end_val is not None else start_val
-                            indices = []  # No array indices, it's a substring reference
-                        else:
-                            # For now, parse simple integer indices from the tokens
-                            # and leave complex expressions as raw values
-                            current = ""
-                            for t in idx_tokens:
-                                if t.kind == TokenKind.DELIMITER and t.value == ",":
-                                    try:
-                                        indices.append(int(current.strip()))
-                                    except ValueError:
-                                        indices.append(current.strip())
-                                    current = ""
-                                else:
-                                    current += t.value
-                            if current.strip():
-                                try:
-                                    indices.append(int(current.strip()))
-                                except ValueError:
-                                    indices.append(current.strip())
-                            # After parsing array indices like s1(1), check for
-                            # a following substring reference like (1:1) or (start:end)
-                            if self.match(TokenKind.DELIMITER, "("):
-                                self.advance()  # consume '('
-                                sub_tokens = []
-                                while not self.match(TokenKind.DELIMITER, ")") and not self.match(TokenKind.EOF) and not self.match(TokenKind.EOL):
-                                    sub_tokens.append(self.advance())
-                                self.expect(TokenKind.DELIMITER, ")")
-                                # Parse substring start:end from sub_tokens
-                                has_colon2 = any(t.kind == TokenKind.DELIMITER and t.value == ":" for t in sub_tokens)
-                                if has_colon2:
-                                    start_val = None
-                                    end_val = None
-                                    for i, t in enumerate(sub_tokens):
-                                        if t.kind == TokenKind.DELIMITER and t.value == ":":
-                                            if i > 0:
-                                                st = sub_tokens[i - 1]
-                                                if st.kind == TokenKind.INTEGER_LIT:
-                                                    start_val = {"__type__": "Literal", "value": st.value, "lit_type": "INTEGER"}
-                                                else:
-                                                    start_val = {"__type__": "Identifier", "name": st.value}
-                                            if i + 1 < len(sub_tokens):
-                                                et = sub_tokens[i + 1]
-                                                if et.kind == TokenKind.INTEGER_LIT:
-                                                    end_val = {"__type__": "Literal", "value": et.value, "lit_type": "INTEGER"}
-                                                else:
-                                                    end_val = {"__type__": "Identifier", "name": et.value}
-                                            break
-                                    if start_val is not None:
-                                        substr_start = start_val
-                                        substr_end = end_val if end_val is not None else start_val
-                    entry = {"name": vname, "indices": indices}
-                    if substr_start is not None:
-                        entry["substr_start"] = substr_start
-                        entry["substr_end"] = substr_end
-                    group_vars.append(entry)
-                else:
+                entry = self._parse_equiv_var()
+                if entry is None:
                     break
+                group_vars.append(entry)
             self.expect(TokenKind.DELIMITER, ")")
             if group_vars:
                 groups.append(group_vars)
@@ -3097,6 +2765,73 @@ class FortranParser(_ExprMixin):
             "line": self.peek().line,
             "col": self.peek().col,
         }
+
+    def _parse_equiv_var(self) -> Optional[dict]:
+        """Parse one EQUIVALENCE variable; returns entry dict or None."""
+        tok = self.peek()
+        if tok.kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return None
+        self.advance()
+        vname = tok.value
+        indices = []
+        substr_start = None
+        substr_end = None
+        # Check for array indices: name(idx1, idx2, ...) or substring name(lo:hi)
+        if self.match(TokenKind.DELIMITER, "("):
+            idx_tokens = self._parse_balanced_tokens()
+            has_colon = any(
+                t.kind == TokenKind.DELIMITER and t.value == ":"
+                for t in idx_tokens)
+            if has_colon:
+                substr_start, substr_end = _resolve_substring_bounds(idx_tokens)
+            else:
+                indices = _indices_from_tokens(idx_tokens)
+                # After array indices like s1(1), a following substring (1:1).
+                if self.match(TokenKind.DELIMITER, "("):
+                    sub_tokens = self._parse_simple_paren_tokens()
+                    if any(t.kind == TokenKind.DELIMITER and t.value == ":"
+                           for t in sub_tokens):
+                        substr_start, substr_end = \
+                            _resolve_substring_bounds(sub_tokens)
+        entry = {"name": vname, "indices": indices}
+        if substr_start is not None:
+            entry["substr_start"] = substr_start
+            entry["substr_end"] = substr_end
+        return entry
+
+    def _parse_balanced_tokens(self) -> list:
+        """Consume ``(...)`` content as a balanced token list."""
+        self.advance()  # consume '('
+        depth = 1
+        tokens = []
+        while depth > 0 and not self.match(TokenKind.EOF):
+            t = self.peek()
+            if t.kind == TokenKind.DELIMITER and t.value == "(":
+                depth += 1
+                tokens.append(t)
+                self.advance()
+            elif t.kind == TokenKind.DELIMITER and t.value == ")":
+                depth -= 1
+                if depth > 0:
+                    tokens.append(t)
+                self.advance()
+            elif t.kind == TokenKind.EOL:
+                break
+            else:
+                tokens.append(t)
+                self.advance()
+        return tokens
+
+    def _parse_simple_paren_tokens(self) -> list:
+        """Consume tokens until the first ``)`` (non-balanced)."""
+        self.advance()  # consume '('
+        tokens = []
+        while not self.match(TokenKind.DELIMITER, ")") \
+                and not self.match(TokenKind.EOF) \
+                and not self.match(TokenKind.EOL):
+            tokens.append(self.advance())
+        self.expect(TokenKind.DELIMITER, ")")
+        return tokens
 
     def parse_pointer(self) -> dict:
         """Parse POINTER statement: POINTER (ptr, pointee(dims)) [, (ptr, pointee(dims)) ...]."""
@@ -3115,40 +2850,7 @@ class FortranParser(_ExprMixin):
             pointee_name = self.advance().value
             dims = []
             if self.match(TokenKind.DELIMITER, "("):
-                self.advance()  # consume (
-                # Parse dimension list
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        continue
-                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                        self.advance()
-                        dims.append(["*"])
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        lower = self.advance().value
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            if self.match(TokenKind.DELIMITER, ",") or self.match(TokenKind.DELIMITER, ")"):
-                                dims.append([lower, ":"])
-                            else:
-                                upper = self.advance().value
-                                dims.append([lower, upper])
-                        else:
-                            dims.append([lower])
-                    elif self.peek().kind == TokenKind.INTEGER_LIT:
-                        lower = int(self.advance().value)
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            upper = self.advance().value if self.peek().kind == TokenKind.INTEGER_LIT else None
-                            dims.append([lower, upper])
-                        else:
-                            dims.append([lower])
-                    elif self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                        self.advance()
-                        dims.append([":"])
-                    else:
-                        break
-                self.expect(TokenKind.DELIMITER, ")")  # consumes inner )
+                dims = self._parse_pointer_dims()
             self.expect(TokenKind.DELIMITER, ")")  # consumes outer )
             pairs.append({
                 "pointer": ptr_name,
@@ -3157,6 +2859,48 @@ class FortranParser(_ExprMixin):
             })
         self.skip_to_eol()
         return {"__type__": "PointerStmt", "pairs": pairs}
+
+    def _parse_pointer_dims(self) -> list:
+        """Parse a pointee's ``(dim1, dim2, ...)`` dimension list."""
+        dims = []
+        self.advance()  # consume (
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.peek().kind == TokenKind.OPERATOR \
+                    and self.peek().value == "*":
+                self.advance()
+                dims.append(["*"])
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                lower = self.advance().value
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    if self.match(TokenKind.DELIMITER, ",") \
+                            or self.match(TokenKind.DELIMITER, ")"):
+                        dims.append([lower, ":"])
+                    else:
+                        upper = self.advance().value
+                        dims.append([lower, upper])
+                else:
+                    dims.append([lower])
+            elif self.peek().kind == TokenKind.INTEGER_LIT:
+                lower = int(self.advance().value)
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    upper = self.advance().value \
+                        if self.peek().kind == TokenKind.INTEGER_LIT else None
+                    dims.append([lower, upper])
+                else:
+                    dims.append([lower])
+            elif self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value == ":":
+                self.advance()
+                dims.append([":"])
+            else:
+                break
+        self.expect(TokenKind.DELIMITER, ")")  # consumes inner )
+        return dims
 
     def parse_entry(self) -> ASTNode:
         """Parse ENTRY statement with optional parameters and alternate returns."""
@@ -3176,10 +2920,11 @@ class FortranParser(_ExprMixin):
             name=name,
             params=params,
             alternate_returns=alt_returns,
+            is_entry=True,
         )
         return entry
 
-    def _parse_entry_params(self, closing_delim):
+    def _parse_entry_params(self, closing_delim) -> Tuple[list, int]:
         """Parse parameter list with alternate return * markers.
         Returns (params_list, alt_return_count)."""
         params = []
@@ -3199,6 +2944,194 @@ class FortranParser(_ExprMixin):
 
     # ── DATA ───────────────────────────────────────────────────
 
+    def _append_data_value(self, ds, val, repeat_count, repeat_count_param) -> None:
+        """Append a DATA value, expanding a repeat count or recording a PARAMETER count."""
+        if repeat_count_param:
+            ds.values.append({"__type__": "DataRepeatCount",
+                              "count_name": repeat_count_param, "value": val})
+        else:
+            for _ in range(repeat_count):
+                ds.values.append(val)
+
+    def _parse_data_repeat_count(self):
+        """Parse a DATA repeat-count prefix ``n*`` or ``param*``.
+
+        Returns ``(repeat_count, repeat_count_param)``: the integer count
+        (1 when absent) and the PARAMETER name when the count is a
+        PARAMETER reference.
+        """
+        # Handle repeat count: n*val
+        repeat_count = 1
+        repeat_count_param = None  # PARAMETER name for repeat count
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            saved_pos = self.pos
+            lit = self.advance()
+            if self.match(TokenKind.OPERATOR, "*"):
+                self.advance()
+                repeat_count = int(lit.value)
+            else:
+                self.pos = saved_pos  # not a repeat count
+        elif self.peek().kind == TokenKind.IDENTIFIER:
+            saved_pos = self.pos
+            id_tok = self.advance()
+            if self.match(TokenKind.OPERATOR, "*"):
+                self.advance()
+                # PARAMETER-based repeat count: param*value
+                repeat_count_param = id_tok.value
+            else:
+                self.pos = saved_pos  # not a repeat count
+        return repeat_count, repeat_count_param
+
+    def _parse_complex_parts(self):
+        """Parse ``(real, imag)`` complex-literal parts after ``(`` is consumed.
+
+        Returns ``(re_val, im_val, is_double)`` or None when the parenthesized
+        group is not a complex literal (caller skips the paren block).
+        """
+        re_val, im_val = None, None
+        re_sign = ""
+        re_is_double = False
+        if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+            re_sign = self.advance().value
+        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                 TokenKind.DOUBLE_LIT):
+            re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
+            re_lit = self.parse_literal()
+            re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
+        elif self.peek().kind == TokenKind.IDENTIFIER:
+            re_val = self.advance().value
+        if re_val is None or not self.match(TokenKind.DELIMITER, ","):
+            return None
+        self.advance()  # consume ,
+        im_sign = ""
+        im_is_double = False
+        if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
+            im_sign = self.advance().value
+        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                 TokenKind.DOUBLE_LIT):
+            im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
+            im_lit = self.parse_literal()
+            im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
+        elif self.peek().kind == TokenKind.IDENTIFIER:
+            im_val = self.advance().value
+        if im_val is None or not self.match(TokenKind.DELIMITER, ")"):
+            return None
+        self.advance()  # consume )
+        return re_val, im_val, (re_is_double or im_is_double)
+
+    def _parse_negated_data_value(self, ds, repeat_count, repeat_count_param) -> None:
+        """Parse a negated value in a DATA list: ``-0.49`` or ``-(1, -2)``."""
+        # Negative number: -0.49 or -(1, -2) → negate literal/complex value
+        self.advance()
+        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                 TokenKind.DOUBLE_LIT):
+            lit = self.parse_literal()
+            if isinstance(lit.value, str):
+                lit.value = "-" + lit.value
+            else:
+                lit.value = -lit.value
+            self._append_data_value(ds, lit, repeat_count, repeat_count_param)
+        elif self.match(TokenKind.DELIMITER, "("):
+            # -(real, imag): negated complex literal in DATA
+            self.advance()  # consume (
+            parts = self._parse_complex_parts()
+            if parts is None:
+                self._skip_paren_block()
+                return
+            re_val, im_val, is_double = parts
+            # Negate both real and imaginary parts
+            if isinstance(re_val, str):
+                if re_val.startswith("-"):
+                    re_val = re_val[1:]
+                elif re_val.startswith("+"):
+                    re_val = "-" + re_val[1:]
+                else:
+                    re_val = "-" + re_val
+            else:
+                re_val = -re_val
+            if isinstance(im_val, str):
+                if im_val.startswith("-"):
+                    im_val = im_val[1:]
+                elif im_val.startswith("+"):
+                    im_val = "-" + im_val[1:]
+                else:
+                    im_val = "-" + im_val
+            else:
+                im_val = -im_val
+            lit_type = "DOUBLE_COMPLEX" if is_double else "COMPLEX"
+            for _ in range(repeat_count):
+                ds.values.append(Literal(
+                    value=(re_val, im_val),
+                    lit_type=lit_type
+                ))
+
+    def _parse_complex_data_value(self, ds, repeat_count, repeat_count_param) -> None:
+        """Parse a ``(real, imag)`` complex literal in a DATA list."""
+        # Complex literal: (real, imag) in DATA statement
+        # real/imag may be numeric literals or identifiers (PARAMETER refs)
+        self.advance()  # consume (
+        parts = self._parse_complex_parts()
+        if parts is None:
+            # If we get here it wasn't a complex literal — skip rest of (..)
+            self._skip_paren_block()
+            return
+        re_val, im_val, is_double = parts
+        lit_type = "DOUBLE_COMPLEX" if is_double else "COMPLEX"
+        for _ in range(repeat_count):
+            ds.values.append(Literal(
+                value=(re_val, im_val),
+                lit_type=lit_type
+            ))
+
+    def _parse_data_value_list(self, ds, targets) -> bool:
+        """Parse a DATA value list /v1, v2, .../ into ds; True if matched."""
+        if (self.match(TokenKind.DELIMITER, "/") or
+            self.match(TokenKind.OPERATOR, "/")):
+            self.advance()
+            _vstart = len(ds.values)
+            while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+                if (self.match(TokenKind.DELIMITER, "/") or
+                    self.match(TokenKind.OPERATOR, "/")):
+                    self.advance()
+                    _vcount = len(ds.values) - _vstart
+                    ds.value_groups.append(_vcount)
+                    break
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                repeat_count, repeat_count_param = self._parse_data_repeat_count()
+                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                         TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
+                                         TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
+                                         TokenKind.BINARY_LIT):
+                    val_node = self.parse_literal()
+                    self._append_data_value(ds, val_node, repeat_count,
+                                            repeat_count_param)
+                elif self.peek().kind == TokenKind.HOLLERITH:
+                    h_val = self.advance().value
+                    self._append_data_value(ds, Literal(value=h_val, lit_type="HOLLERITH"),
+                                            repeat_count, repeat_count_param)
+                elif self.match(TokenKind.OPERATOR, "-"):
+                    self._parse_negated_data_value(ds, repeat_count, repeat_count_param)
+                elif (self.peek().kind == TokenKind.OPERATOR
+                      and self.peek().value.upper() in (".TRUE.", ".FALSE.", ".T.", ".F.")):
+                    # Logical constant in DATA statement: .true. / .false.
+                    tok = self.advance()
+                    val = 1 if tok.value.upper() in (".TRUE.", ".T.") else 0
+                    self._append_data_value(ds, Literal(value=val, lit_type="LOGICAL"),
+                                            repeat_count, repeat_count_param)
+                elif self.match(TokenKind.DELIMITER, "("):
+                    self._parse_complex_data_value(ds, repeat_count, repeat_count_param)
+                elif self.peek().kind == TokenKind.IDENTIFIER:
+                    # PARAMETER name as value: data x /param_name/
+                    id_val = self.advance().value
+                    self._append_data_value(ds, {"__type__": "Identifier", "name": id_val},
+                                            repeat_count, repeat_count_param)
+                else:
+                    self.advance()  # skip unrecognized
+            return True
+        return False
+
     def parse_data(self) -> DataStmt:
         """Parse DATA statement."""
         self.advance()  # DATA
@@ -3207,296 +3140,12 @@ class FortranParser(_ExprMixin):
         # nlist is a list of variable names (or implied-DO)
         # clist is a list of values enclosed in //
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            # Parse variable list: handles identifiers, array subscripts, and implied-DO
-            targets = []
-            while True:
-                if self.match(TokenKind.DELIMITER, "("):
-                    # Try implied-DO: (numsi(i), i=1,2)
-                    ido = self._try_parse_implied_do()
-                    if ido is not None:
-                        targets.append(ido)
-                    else:
-                        # Not an implied-DO, skip the (
-                        break
-                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    name = self.advance().value
-                    # Check for array subscript: numsj(1)
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()  # consume (
-                        indices = []
-                        while True:
-                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                     TokenKind.DOUBLE_LIT):
-                                val = self.parse_literal()
-                                # Check for colon range: lo:hi
-                                if self.match(TokenKind.DELIMITER, ":"):
-                                    self.advance()  # consume :
-                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                             TokenKind.DOUBLE_LIT):
-                                        end_val = self.parse_literal()
-                                        indices.append([val, end_val])
-                                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                                        end_val = {"__type__": "Identifier", "name": self.advance().value}
-                                        indices.append([val, end_val])
-                                    else:
-                                        indices.append([val, None])
-                                else:
-                                    indices.append(val)
-                            elif self.peek().kind == TokenKind.IDENTIFIER:
-                                id_name = self.advance().value
-                                # Check for colon range: id_lo:id_hi
-                                if self.match(TokenKind.DELIMITER, ":"):
-                                    self.advance()  # consume :
-                                    id_node = {"__type__": "Identifier", "name": id_name}
-                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                             TokenKind.DOUBLE_LIT):
-                                        end_val = self.parse_literal()
-                                        indices.append([id_node, end_val])
-                                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                                        id_end = self.advance().value
-                                        indices.append([id_node, {"__type__": "Identifier", "name": id_end}])
-                                    else:
-                                        indices.append([id_node, None])
-                                else:
-                                    indices.append({"__type__": "Identifier", "name": id_name})
-                            elif self.match(TokenKind.DELIMITER, ","):
-                                self.advance()
-                                continue
-                            elif self.match(TokenKind.DELIMITER, ")"):
-                                self.advance()
-                                break
-                            else:
-                                break
-                        targets.append({"__type__": "ArrayRef", "name": name, "indices": indices})
-                        # Check for character substring after array subscript: arr(idx)(lo:hi)
-                        if self.match(TokenKind.DELIMITER, "("):
-                            saved_pos = self.pos
-                            self.advance()  # consume (
-                            if (self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER)
-                                    and self.pos + 1 < len(self.tokens)
-                                    and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
-                                    and self.tokens[self.pos + 1].value == ":"):
-                                lo = self.parse_literal()
-                                if self.match(TokenKind.DELIMITER, ":"):
-                                    self.advance()  # consume :
-                                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER):
-                                        hi = self.parse_literal() if self.peek().kind == TokenKind.INTEGER_LIT else {"__type__": "Identifier", "name": self.advance().value}
-                                        if self.match(TokenKind.DELIMITER, ")"):
-                                            self.advance()  # consume )
-                                            arr_ref = targets[-1]
-                                            targets[-1] = {
-                                                "__type__": "SubstringRef",
-                                                "target": arr_ref,
-                                                "start": lo,
-                                                "end": hi
-                                            }
-                            else:
-                                self.pos = saved_pos
-                    else:
-                        targets.append(Identifier(name=name))
-                else:
-                    break
-                # Comma between targets: DATA a, b, c /...
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    # Peek ahead: if next is /, end of target list
-                    if (self.match(TokenKind.DELIMITER, "/") or
-                        self.match(TokenKind.OPERATOR, "/")):
-                        self.pos -= 1  # un-consume /
-                        break
-                else:
-                    break
+            targets = self._parse_data_targets()
             if targets:
                 ds.targets.extend(targets)
                 ds.target_groups.append(len(targets))
             # Parse value list: /val1, val2, .../
-            if (self.match(TokenKind.DELIMITER, "/") or
-                self.match(TokenKind.OPERATOR, "/")):
-                self.advance()
-                _vstart = len(ds.values)
-                while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                    if (self.match(TokenKind.DELIMITER, "/") or
-                        self.match(TokenKind.OPERATOR, "/")):
-                        self.advance()
-                        _vcount = len(ds.values) - _vstart
-                        ds.value_groups.append(_vcount)
-                        break
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        continue
-                    # Handle repeat count: n*val
-                    repeat_count = 1
-                    repeat_count_param = None  # PARAMETER name for repeat count
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        saved_pos = self.pos
-                        lit = self.advance()
-                        if self.match(TokenKind.OPERATOR, "*"):
-                            self.advance()
-                            repeat_count = int(lit.value)
-                        else:
-                            self.pos = saved_pos  # not a repeat count
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        saved_pos = self.pos
-                        id_tok = self.advance()
-                        if self.match(TokenKind.OPERATOR, "*"):
-                            self.advance()
-                            # PARAMETER-based repeat count: param*value
-                            repeat_count_param = id_tok.value
-                        else:
-                            self.pos = saved_pos  # not a repeat count
-                    if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                             TokenKind.STRING_LIT, TokenKind.DOUBLE_LIT,
-                                             TokenKind.HEX_LIT, TokenKind.OCTAL_LIT,
-                                             TokenKind.BINARY_LIT):
-                        val_node = self.parse_literal()
-                        if repeat_count_param:
-                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": val_node})
-                        else:
-                            for _ in range(repeat_count):
-                                ds.values.append(val_node)
-                    elif self.peek().kind == TokenKind.HOLLERITH:
-                        h_val = self.advance().value
-                        if repeat_count_param:
-                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": Literal(value=h_val, lit_type="HOLLERITH")})
-                        else:
-                            for _ in range(repeat_count):
-                                ds.values.append(Literal(value=h_val, lit_type="HOLLERITH"))
-                    elif self.match(TokenKind.OPERATOR, "-"):
-                        # Negative number: -0.49 or -(1, -2) → negate literal/complex value
-                        self.advance()
-                        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                 TokenKind.DOUBLE_LIT):
-                            lit = self.parse_literal()
-                            if isinstance(lit.value, str):
-                                lit.value = "-" + lit.value
-                            else:
-                                lit.value = -lit.value
-                            if repeat_count_param:
-                                ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": lit})
-                            else:
-                                for _ in range(repeat_count):
-                                    ds.values.append(lit)
-                        elif self.match(TokenKind.DELIMITER, "("):
-                            # -(real, imag): negated complex literal in DATA
-                            self.advance()  # consume (
-                            re_val, im_val = None, None
-                            re_sign = ""
-                            re_is_double = False
-                            if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
-                                re_sign = self.advance().value
-                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                     TokenKind.DOUBLE_LIT):
-                                re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
-                                re_lit = self.parse_literal()
-                                re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
-                            elif self.peek().kind == TokenKind.IDENTIFIER:
-                                re_val = self.advance().value
-                            if re_val is not None and self.match(TokenKind.DELIMITER, ","):
-                                self.advance()  # consume ,
-                                im_sign = ""
-                                im_is_double = False
-                                if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
-                                    im_sign = self.advance().value
-                                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                         TokenKind.DOUBLE_LIT):
-                                    im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
-                                    im_lit = self.parse_literal()
-                                    im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
-                                elif self.peek().kind == TokenKind.IDENTIFIER:
-                                    im_val = self.advance().value
-                                if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
-                                    self.advance()  # consume )
-                                    # Negate both real and imaginary parts
-                                    if isinstance(re_val, str):
-                                        if re_val.startswith("-"):
-                                            re_val = re_val[1:]
-                                        elif re_val.startswith("+"):
-                                            re_val = "-" + re_val[1:]
-                                        else:
-                                            re_val = "-" + re_val
-                                    else:
-                                        re_val = -re_val
-                                    if isinstance(im_val, str):
-                                        if im_val.startswith("-"):
-                                            im_val = im_val[1:]
-                                        elif im_val.startswith("+"):
-                                            im_val = "-" + im_val[1:]
-                                        else:
-                                            im_val = "-" + im_val
-                                    else:
-                                        im_val = -im_val
-                                    lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
-                                    for _ in range(repeat_count):
-                                        ds.values.append(Literal(
-                                            value=(re_val, im_val),
-                                            lit_type=lit_type
-                                        ))
-                                    continue
-                            # If we get here it wasn't a complex literal — skip rest of (..)
-                            self._skip_paren_block()
-                    elif self.peek().kind == TokenKind.OPERATOR and self.peek().value.upper() in (".TRUE.", ".FALSE.", ".T.", ".F."):
-                        # Logical constant in DATA statement: .true. / .false.
-                        tok = self.advance()
-                        val = 1 if tok.value.upper() in (".TRUE.", ".T.") else 0
-                        lit = Literal(value=val, lit_type="LOGICAL")
-                        if repeat_count_param:
-                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": lit})
-                        else:
-                            for _ in range(repeat_count):
-                                ds.values.append(lit)
-                    elif self.match(TokenKind.DELIMITER, "("):
-                        # Complex literal: (real, imag) in DATA statement
-                        # real/imag may be numeric literals or identifiers (PARAMETER refs)
-                        self.advance()  # consume ( already matched
-                        re_val, im_val = None, None
-                        # Handle optional sign before real part: (+1.2, ...) or (-1.2, ...)
-                        re_sign = ""
-                        re_is_double = False
-                        if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
-                            re_sign = self.advance().value
-                        if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                 TokenKind.DOUBLE_LIT):
-                            re_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
-                            re_lit = self.parse_literal()
-                            re_val = (re_sign + str(re_lit.value)) if re_sign else re_lit.value
-                        elif self.peek().kind == TokenKind.IDENTIFIER:
-                            re_val = self.advance().value  # PARAMETER name
-                        if re_val is not None and self.match(TokenKind.DELIMITER, ","):
-                            self.advance()  # consume ,
-                            # Handle optional sign before imag part: (..., +3.4) or (..., -3.4)
-                            im_sign = ""
-                            im_is_double = False
-                            if self.match(TokenKind.OPERATOR, "+") or self.match(TokenKind.OPERATOR, "-"):
-                                im_sign = self.advance().value
-                            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                                     TokenKind.DOUBLE_LIT):
-                                im_is_double = (self.peek().kind == TokenKind.DOUBLE_LIT)
-                                im_lit = self.parse_literal()
-                                im_val = (im_sign + str(im_lit.value)) if im_sign else im_lit.value
-                            elif self.peek().kind == TokenKind.IDENTIFIER:
-                                im_val = self.advance().value  # PARAMETER name
-                            if im_val is not None and self.match(TokenKind.DELIMITER, ")"):
-                                self.advance()  # consume )
-                                lit_type = "DOUBLE_COMPLEX" if (re_is_double or im_is_double) else "COMPLEX"
-                                for _ in range(repeat_count):
-                                    ds.values.append(Literal(
-                                        value=(re_val, im_val),
-                                        lit_type=lit_type
-                                    ))
-                                continue
-                        # If we get here it wasn't a complex literal — skip rest of (..)
-                        self._skip_paren_block()
-                    elif self.peek().kind == TokenKind.IDENTIFIER:
-                        # PARAMETER name as value: data x /param_name/
-                        id_val = self.advance().value
-                        if repeat_count_param:
-                            # Repeat count (PARAMETER) * another PARAMETER value
-                            ds.values.append({"__type__": "DataRepeatCount", "count_name": repeat_count_param, "value": {"__type__": "Identifier", "name": id_val}})
-                        else:
-                            for _ in range(repeat_count):
-                                ds.values.append({"__type__": "Identifier", "name": id_val})
-                    else:
-                        self.advance()  # skip unrecognized
+            if self._parse_data_value_list(ds, targets):
                 continue
             # If not /, move on
             if self.peek().kind in (TokenKind.DELIMITER, TokenKind.EOL, TokenKind.EOF):
@@ -3507,108 +3156,131 @@ class FortranParser(_ExprMixin):
             self.advance()
         return ds
 
+    def _parse_data_targets(self) -> list:
+        """Parse one DATA target list (identifiers, array refs, implied-DO)."""
+        targets = []
+        while True:
+            if self.match(TokenKind.DELIMITER, "("):
+                # Try implied-DO: (numsi(i), i=1,2)
+                ido = self._try_parse_implied_do()
+                if ido is not None:
+                    targets.append(ido)
+                else:
+                    break  # not an implied-DO, skip the (
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name = self.advance().value
+                if self.match(TokenKind.DELIMITER, "("):
+                    targets.append(self._parse_data_array_ref(name))
+                else:
+                    targets.append(Identifier(name=name))
+            else:
+                break
+            # Comma between targets: DATA a, b, c /...
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                # Peek ahead: if next is /, end of target list.
+                if (self.match(TokenKind.DELIMITER, "/")
+                        or self.match(TokenKind.OPERATOR, "/")):
+                    self.pos -= 1  # un-consume /
+                    break
+            else:
+                break
+        return targets
+
+    def _parse_data_array_ref(self, name) -> dict:
+        """Parse ``name(idx...)`` DATA target (with optional substring suffix)."""
+        self.advance()  # consume (
+        indices = []
+        while True:
+            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                    TokenKind.DOUBLE_LIT):
+                val = self.parse_literal()
+                # Colon range: lo:hi
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    if self.peek().kind in (TokenKind.INTEGER_LIT,
+                                            TokenKind.REAL_LIT,
+                                            TokenKind.DOUBLE_LIT):
+                        indices.append([val, self.parse_literal()])
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        indices.append([val, {"__type__": "Identifier",
+                                              "name": self.advance().value}])
+                    else:
+                        indices.append([val, None])
+                else:
+                    indices.append(val)
+            elif self.peek().kind == TokenKind.IDENTIFIER:
+                id_name = self.advance().value
+                # Colon range: id_lo:id_hi
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    id_node = {"__type__": "Identifier", "name": id_name}
+                    if self.peek().kind in (TokenKind.INTEGER_LIT,
+                                            TokenKind.REAL_LIT,
+                                            TokenKind.DOUBLE_LIT):
+                        indices.append([id_node, self.parse_literal()])
+                    elif self.peek().kind == TokenKind.IDENTIFIER:
+                        indices.append([id_node, {"__type__": "Identifier",
+                                                  "name": self.advance().value}])
+                    else:
+                        indices.append([id_node, None])
+                else:
+                    indices.append({"__type__": "Identifier", "name": id_name})
+            elif self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            elif self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+                break
+            else:
+                break
+        arr_ref = {"__type__": "ArrayRef", "name": name, "indices": indices}
+        return self._parse_data_substring_suffix(arr_ref)
+
+    def _parse_data_substring_suffix(self, arr_ref) -> dict:
+        """Parse an optional ``(lo:hi)`` substring suffix after a DATA array ref."""
+        if not self.match(TokenKind.DELIMITER, "("):
+            return arr_ref
+        saved_pos = self.pos
+        self.advance()  # consume (
+        if (self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER)
+                and self.pos + 1 < len(self.tokens)
+                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                and self.tokens[self.pos + 1].value == ":"):
+            lo = self.parse_literal()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                if self.peek().kind in (TokenKind.INTEGER_LIT,
+                                        TokenKind.IDENTIFIER):
+                    hi = self.parse_literal() \
+                        if self.peek().kind == TokenKind.INTEGER_LIT \
+                        else {"__type__": "Identifier",
+                              "name": self.advance().value}
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                        return {"__type__": "SubstringRef",
+                                "target": arr_ref,
+                                "start": lo,
+                                "end": hi}
+        self.pos = saved_pos
+        return arr_ref
+
     # ── Assignments and CALL ───────────────────────────────────
 
     def parse_assignment_or_call(self) -> ASTNode:
         """Parse an assignment or CALL statement."""
-        name = self.advance().value  # variable or function name
-        # Fortran ignores spaces: merge consecutive IDENTIFIER/KEYWORD tokens
-        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-            _next = self.advance()
-            _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
-            name += _part
+        name = self._merge_ident_name()  # variable or function name
         target = None
 
-        # Build initial target (Identifier or MemberAccess chain)
-        # Fortran TYPE uses %; DEC STRUCTURE uses . for member access
         if self.match(TokenKind.DELIMITER, "%"):
-            # name%member — F90 member access
-            self.advance()  # consume %
-            member = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                member = self.advance().value
-            member = member.lower()  # Fortran is case-insensitive
-            cur = MemberAccess(target=Identifier(name=name), member=member)
-            # Handle chained member access: a%b%c
-            while self.match(TokenKind.DELIMITER, "%"):
-                self.advance()
-                m = ""
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    m = self.advance().value
-                m = m.lower()
-                cur = MemberAccess(target=cur, member=m)
-            target = cur
+            target = self._parse_member_chain(name, "%")
         elif self.match(TokenKind.DELIMITER, "."):
-            # name.member — DEC STRUCTURE member access
-            self.advance()  # consume .
-            member = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                member = self.advance().value
-            member = member.lower()
-            cur = MemberAccess(target=Identifier(name=name), member=member)
-            # Handle chained member access: a.b.c
-            while self.match(TokenKind.DELIMITER, "."):
-                self.advance()
-                m = ""
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    m = self.advance().value
-                m = m.lower()
-                cur = MemberAccess(target=cur, member=m)
-            target = cur
+            target = self._parse_member_chain(name, ".")
         else:
             target = Identifier(name=name)
 
-        # Check for array reference: target(...) — also applies to member access like s%flags(1)
         if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            indices = self._parse_expression_list()
-            self.expect(TokenKind.DELIMITER, ")")
-
-            # Create appropriate target based on type
-            target_type = type(target).__name__
-            if target_type == "Identifier":
-                target = ArrayRef(name=name, indices=indices)
-            elif target_type == "MemberAccess":
-                # Build a dict-based representation for member array access
-                target = {
-                    "__type__": "MemberArrayRef",
-                    "member": target.member,
-                    "indices": indices,
-                    "target_name": name,
-                }
-
-            # Handle %member or .member after array subscript: o%items(1)%value or pts(i).x
-            while self.match(TokenKind.DELIMITER, "%") or self.match(TokenKind.DELIMITER, "."):
-                delim = self.advance().value  # consume % or .
-                m = ""
-                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    m = self.advance().value
-                m = m.lower()
-                target = MemberAccess(target=target, member=m)
-
-            # Check for substring reference: name(indices)(start:end)
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                start = self.parse_expression()
-                if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()
-                    end = self.parse_expression()
-                else:
-                    end = start  # single char: (i:i)
-                self.expect(TokenKind.DELIMITER, ")")
-                from src.ast_nodes import SubstringRef
-                target = SubstringRef(target=target, start=start, end=end)
-
-            # Check for assignment: target = expr
-            if self.match(TokenKind.OPERATOR, "="):
-                self.advance()
-                value = self.parse_expression()
-                return Assignment(target=target, value=value)
-            else:
-                # Function call (no assignment after)
-                if isinstance(target, dict) and target.get("__type__") == "ArrayRef":
-                    return FunctionCall(name=name, args=indices)
-                return target
+            return self._parse_indexed_target(name, target)
 
         # Check for assignment: target = expr
         if self.match(TokenKind.OPERATOR, "="):
@@ -3622,6 +3294,77 @@ class FortranParser(_ExprMixin):
             return Assignment(target=target, value=value)
 
         # Just a bare identifier/member-access
+        return target
+
+    def _merge_ident_name(self) -> str:
+        """Merge consecutive IDENTIFIER/KEYWORD/INTEGER_LIT tokens (Fortran spaces)."""
+        name = self.advance().value
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                                   TokenKind.INTEGER_LIT):
+            _next = self.advance()
+            _part = _next.value.lower() \
+                if _next.kind == TokenKind.KEYWORD else _next.value
+            name += _part
+        return name
+
+    def _parse_member_chain(self, name: str, delim: str) -> ASTNode:
+        """Parse ``name<delim>member[...]`` member-access chain (F90 ``%`` / DEC ``.``)."""
+        self.advance()  # consume the first delim
+        member = ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            member = self.advance().value
+        cur = MemberAccess(target=Identifier(name=name), member=member.lower())
+        while self.match(TokenKind.DELIMITER, delim):
+            self.advance()
+            m = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                m = self.advance().value
+            cur = MemberAccess(target=cur, member=m.lower())
+        return cur
+
+    def _parse_indexed_target(self, name: str, target) -> ASTNode:
+        """Parse ``target(...)`` array/substring access and any ``=`` assignment."""
+        self.advance()  # consume (
+        indices = self._parse_expression_list()
+        self.expect(TokenKind.DELIMITER, ")")
+
+        # Array reference (also applies to member access like s%flags(1)).
+        if isinstance(target, Identifier):
+            target = ArrayRef(name=name, indices=indices)
+        elif isinstance(target, MemberAccess):
+            target = {
+                "__type__": "MemberArrayRef",
+                "member": target.member,
+                "indices": indices,
+                "target_name": name,
+            }
+
+        # %member or .member after array subscript: o%items(1)%value / pts(i).x
+        while self.match(TokenKind.DELIMITER, "%") \
+                or self.match(TokenKind.DELIMITER, "."):
+            delim = self.advance().value
+            m = ""
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                m = self.advance().value
+            target = MemberAccess(target=target, member=m.lower())
+
+        # Substring reference: name(indices)(start:end)
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            start = self.parse_expression()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                end = self.parse_expression()
+            else:
+                end = start  # single char: (i:i)
+            self.expect(TokenKind.DELIMITER, ")")
+            target = SubstringRef(target=target, start=start, end=end)
+
+        if self.match(TokenKind.OPERATOR, "="):
+            self.advance()
+            return Assignment(target=target, value=self.parse_expression())
+        if isinstance(target, dict) and target.get("__type__") == "ArrayRef":
+            return FunctionCall(name=name, args=indices)
         return target
 
     # ── CALL ───────────────────────────────────────────────────
@@ -3686,51 +3429,61 @@ class FortranParser(_ExprMixin):
                self.peek().value.upper() == "STAT":
                 self.advance()  # STAT
                 self.expect(TokenKind.OPERATOR, "=")
-                stat_tok = self.advance()
-                stat_var = str(stat_tok.value)
+                stat_var = str(self.advance().value)
                 break
-            # Parse allocation expression: varname or varname(size_expr) or v%name(size_expr)
-            alloc_name = ""
-            alloc_shape = []
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                alloc_name = self.advance().value
-                # Handle member access: v%data
-                while self.match(TokenKind.DELIMITER, "%"):
-                    self.advance()
-                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        alloc_name += "%" + self.advance().value
-                if self.match(TokenKind.DELIMITER, "("):
-                    self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        expr = self.parse_expression()
-                        if expr is not None:
-                            alloc_shape.append(expr)
-                        else:
-                            break
-                    if self.match(TokenKind.DELIMITER, ")"):
-                        self.advance()
+            item = self._parse_allocate_item()
+            if item is not None:
+                allocations.append({"name": item[0], "shape": item[1]})
+            elif self._skip_allocate_unknown():
+                break
             else:
-                # Unknown token in allocate list — skip to next comma or )
-                while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
-                    if self.match(TokenKind.DELIMITER, ")") or self.match(TokenKind.DELIMITER, ","):
-                        break
-                    self.advance()
-                # Re-check what we stopped at
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                    break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
                 continue
-            allocations.append({"name": alloc_name, "shape": alloc_shape})
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
         return Allocate(allocations=allocations, stat_var=stat_var)
+
+    def _parse_allocate_item(self) -> Optional[tuple]:
+        """Parse one ALLOCATE item (varname / varname(shape) / v%name(shape))."""
+        alloc_name = ""
+        alloc_shape = []
+        if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            return None
+        alloc_name = self.advance().value
+        # Handle member access: v%data.
+        while self.match(TokenKind.DELIMITER, "%"):
+            self.advance()
+            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                alloc_name += "%" + self.advance().value
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    continue
+                expr = self.parse_expression()
+                if expr is not None:
+                    alloc_shape.append(expr)
+                else:
+                    break
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+        return alloc_name, alloc_shape
+
+    def _skip_allocate_unknown(self) -> bool:
+        """Skip an unrecognized ALLOCATE token to the next comma or ``)``."""
+        while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            if self.match(TokenKind.DELIMITER, ")") \
+                    or self.match(TokenKind.DELIMITER, ","):
+                break
+            self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+            return True  # reached the end of the allocate list
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+        return False
 
     def parse_deallocate(self) -> Deallocate:
         """Parse DEALLOCATE statement: DEALLOCATE(var, ... [, STAT=status])"""
@@ -3785,7 +3538,7 @@ class FortranParser(_ExprMixin):
 
     # ── Control flow ───────────────────────────────────────────
 
-    def _match_if_block_kw(self, keyword):
+    def _match_if_block_kw(self, keyword) -> Tuple[bool, int]:
         """Match block IF keyword (ENDIF/ELSE/ELSEIF/END) possibly preceded by a label.
         Also matches 'END IF' (two tokens).
         Returns (True, label_value) and consumes tokens on match, or (False, 0) without consuming."""
@@ -3793,71 +3546,258 @@ class FortranParser(_ExprMixin):
         if not tok:
             return False, 0
 
-        label_val = 0
-        # If current token is a label, peek ahead
         if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-            label_val = int(tok.value)
-            saved = self.pos
-            self.pos += 1
-            next_tok = self.peek() if self.pos < len(self.tokens) else None
-            self.pos = saved
-            if next_tok and next_tok.kind == TokenKind.KEYWORD:
-                nkw = next_tok.value.upper()
-                if nkw == keyword:
-                    self.advance()  # consume label
-                    self.advance()  # consume keyword
-                    return True, label_val
-                # Handle "label END IF"
-                if keyword == "ENDIF" and nkw == "END":
-                    saved2 = self.pos + 1  # skip label, at END
-                    self.pos = saved2 + 1
-                    after_end = self.peek() if self.pos < len(self.tokens) else None
-                    self.pos = saved
-                    if after_end and after_end.kind == TokenKind.KEYWORD and after_end.value.upper() == "IF":
-                        self.advance()  # consume label
-                        self.advance()  # consume END
-                        self.advance()  # consume IF
-                        return True, label_val
-                # Handle "label ELSE IF"
-                if keyword == "ELSEIF" and nkw == "ELSE":
-                    saved2 = self.pos + 1
-                    self.pos = saved2 + 1
-                    after_else = self.peek() if self.pos < len(self.tokens) else None
-                    self.pos = saved
-                    if after_else and after_else.kind == TokenKind.KEYWORD and after_else.value.upper() == "IF":
-                        self.advance()  # consume label
-                        self.advance()  # consume ELSE
-                        self.advance()  # consume IF
-                        return True, label_val
-            return False, 0
+            return self._match_labeled_block_kw(keyword, int(tok.value))
+        return self._match_direct_block_kw(keyword)
 
-        # Direct keyword match (no label prefix)
+    def _peek_keyword_after(self, offset: int = 1):
+        """Peek the keyword *offset* tokens ahead; None when absent."""
+        saved = self.pos
+        self.pos += offset
+        nxt = self.peek() if self.pos < len(self.tokens) else None
+        self.pos = saved
+        return nxt
+
+    def _match_labeled_block_kw(self, keyword, label_val) -> tuple:
+        """Match a label-prefixed block-IF keyword (incl. END IF / ELSE IF)."""
+        nxt = self._peek_keyword_after(1)
+        if nxt is None or nxt.kind != TokenKind.KEYWORD:
+            return False, 0
+        nkw = nxt.value.upper()
+        if nkw == keyword:
+            self.advance()  # consume label
+            self.advance()  # consume keyword
+            return True, label_val
+        # "label END IF" / "label ELSE IF".
+        if keyword == "ENDIF" and nkw == "END":
+            after = self._peek_keyword_after(2)
+            if after is not None and after.kind == TokenKind.KEYWORD \
+                    and after.value.upper() == "IF":
+                self.advance()  # consume label
+                self.advance()  # consume END
+                self.advance()  # consume IF
+                return True, label_val
+        if keyword == "ELSEIF" and nkw == "ELSE":
+            after = self._peek_keyword_after(2)
+            if after is not None and after.kind == TokenKind.KEYWORD \
+                    and after.value.upper() == "IF":
+                self.advance()  # consume label
+                self.advance()  # consume ELSE
+                self.advance()  # consume IF
+                return True, label_val
+        return False, 0
+
+    def _match_direct_block_kw(self, keyword) -> tuple:
+        """Match a direct (unlabeled) block-IF keyword (incl. END IF)."""
+        tok = self.peek()
+        if tok.kind != TokenKind.KEYWORD:
+            return False, 0
+        kw = tok.value.upper()
+        if kw == keyword:
+            self.advance()
+            return True, 0
+        if keyword == "ENDIF" and kw == "END":
+            nxt = self._peek_keyword_after(1)
+            if nxt is not None and nxt.kind == TokenKind.KEYWORD \
+                    and nxt.value.upper() == "IF":
+                self.advance()  # consume END
+                self.advance()  # consume IF
+                return True, 0
+        if keyword == "ELSEIF" and kw == "ELSE":
+            nxt = self._peek_keyword_after(1)
+            if nxt is not None and nxt.kind == TokenKind.KEYWORD \
+                    and nxt.value.upper() == "IF":
+                self.advance()  # consume ELSE
+                self.advance()  # consume IF
+                return True, 0
+        return False, 0
+
+    def _peek_if_end_labeled(self) -> Optional[Tuple[str, int]]:
+        """Peek a label-prefixed ENDIF/ELSE/ELSEIF (e.g. ``100 ENDIF``).
+
+        Returns ``(keyword, label)`` or None when the next token is not a
+        labeled block keyword.
+        """
+        tok = self.peek()
+        if tok.kind not in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            return None
+        lbl = int(tok.value)
+        saved = self.pos
+        self.pos += 1
+        nt = self.peek() if self.pos < len(self.tokens) else None
+        self.pos = saved
+        if not (nt and nt.kind == TokenKind.KEYWORD):
+            return None
+        nkw = nt.value.upper()
+        if nkw == "ENDIF":
+            return 'ENDIF', lbl
+        if nkw == "ELSEIF":
+            return 'ELSEIF', lbl
+        if nkw == "ELSE":
+            # Check if followed by IF (ELSE IF = ELSEIF)
+            saved2 = self.pos + 1
+            self.pos = saved2 + 1
+            nt2 = self.peek() if self.pos < len(self.tokens) else None
+            self.pos = saved
+            if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
+                return 'ELSEIF', lbl
+            return 'ELSE', lbl
+        if nkw == "END":
+            saved2 = self.pos + 1
+            self.pos = saved2 + 1
+            nt2 = self.peek() if self.pos < len(self.tokens) else None
+            self.pos = saved
+            if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
+                return 'ENDIF', lbl
+        return None
+
+    def _peek_if_end(self) -> Tuple[Optional[str], int]:
+        """Peek (don't consume) for ENDIF/ELSE/ELSEIF possibly with a label.
+
+        Returns ``(keyword, label_value)`` or ``(None, 0)``.
+        """
+        tok = self.peek()
+        if not tok:
+            return None, 0
+        if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            labeled = self._peek_if_end_labeled()
+            if labeled is not None:
+                return labeled
+            return None, 0
         if tok.kind == TokenKind.KEYWORD:
             kw = tok.value.upper()
-            if kw == keyword:
+            if kw == "ENDIF":
+                return 'ENDIF', 0
+            if kw == "ELSEIF":
+                return 'ELSEIF', 0
+            if kw == "ELSE":
+                # Check if followed by IF (ELSE IF = ELSEIF)
+                saved = self.pos
+                self.pos += 1
+                nt = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved
+                if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
+                    return 'ELSEIF', 0
+                return 'ELSE', 0
+            if kw == "END":
+                saved = self.pos
+                self.pos += 1
+                nt = self.peek() if self.pos < len(self.tokens) else None
+                self.pos = saved
+                if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
+                    return 'ENDIF', 0
+        return None, 0
+
+    def _consume_end_if(self, label_val, tgt_block) -> None:
+        """Consume ENDIF (possibly with label prefix) and set label on the block."""
+        tok = self.peek()
+        if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            self.advance()  # consume label
+        self.advance()  # consume ENDIF or END
+        if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "IF":
+            self.advance()  # consume IF after END
+        if label_val:
+            tgt_block.endif_label = label_val
+
+    def _parse_if_statement(self, stmt_list) -> None:
+        """Parse one statement into ``stmt_list`` with its statement label."""
+        _bl = self._consume_stmt_label()
+        stmt = self.parse_statement()
+        if stmt:
+            self._attach_label(stmt, _bl)
+            stmt_list.append(stmt)
+
+    def _parse_if_else_body(self, if_block) -> None:
+        """Parse the ELSE branch of a block IF."""
+        # Consume ELSE (possibly with label prefix)
+        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            self.advance()  # consume label
+        self.advance()  # consume ELSE
+        # Parse ELSE body
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            ekw, elbl = self._peek_if_end()
+            if ekw in ("ENDIF", "ELSE"):
+                if ekw == "ELSE":
+                    break  # Allow ELSE (nested ELSE) - unusual but valid
+                self._consume_end_if(elbl, if_block)
+                break
+            self._parse_if_statement(if_block.else_body)
+
+    def _parse_if_elseif_body(self, if_block) -> None:
+        """Parse an ELSEIF branch (condition + body) of a block IF."""
+        # Consume ELSEIF keyword (possibly with label prefix, possibly "ELSE IF")
+        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            self.advance()  # consume label
+        kw_tok = self.peek().value.upper()
+        if kw_tok == "ELSEIF":
+            self.advance()  # consume ELSEIF
+        elif kw_tok == "ELSE":
+            self.advance()  # consume ELSE
+            self.advance()  # consume IF
+        # Parse ELSEIF condition
+        self.expect(TokenKind.DELIMITER, "(")
+        econd = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+        self.expect(TokenKind.KEYWORD, "THEN")
+        eblock = IfBlock(condition=econd)
+        if_block.else_if_blocks.append(eblock)
+        # Parse this ELSEIF's body
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            ekw2, _ = self._peek_if_end()
+            if ekw2 in ("ELSE", "ELSEIF", "ENDIF"):
+                break
+            self._parse_if_statement(eblock.then_body)
+
+    def _parse_block_if_body(self, if_block) -> None:
+        """Parse the THEN/ELSE/ELSEIF body of a block IF until ENDIF."""
+        # Parse THEN body (until ELSEIF, ELSE, or ENDIF)
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            kw, lbl = self._peek_if_end()
+            if kw == "ELSE":
+                self._parse_if_else_body(if_block)
+                break
+            if kw == "ELSEIF":
+                self._parse_if_elseif_body(if_block)
+                # Don't break here — continue to ELSE/ELSEIF/ENDIF
+            elif kw == "ENDIF":
+                self._consume_end_if(lbl, if_block)
+                self.skip_to_eol()
+                break
+            else:
+                self._parse_if_statement(if_block.then_body)
+
+    def _parse_logical_or_arith_if(self, condition) -> ASTNode:
+        """Parse a logical IF or an arithmetic IF (label1, label2, label3)."""
+        # Logical IF: IF (cond) stmt
+        # Check for arithmetic IF pattern: IF (expr) label1, label2, label3
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            l1 = int(self.advance().value)
+            if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
-                return True, 0
-            # Handle END IF
-            if keyword == "ENDIF" and kw == "END":
-                saved = self.pos
-                self.pos += 1
-                next_tok = self.peek() if self.pos < len(self.tokens) else None
-                self.pos = saved
-                if next_tok and next_tok.kind == TokenKind.KEYWORD and next_tok.value.upper() == "IF":
-                    self.advance()  # consume END
-                    self.advance()  # consume IF
-                    return True, 0
-            # Handle ELSE IF
-            if keyword == "ELSEIF" and kw == "ELSE":
-                saved = self.pos
-                self.pos += 1
-                next_tok = self.peek() if self.pos < len(self.tokens) else None
-                self.pos = saved
-                if next_tok and next_tok.kind == TokenKind.KEYWORD and next_tok.value.upper() == "IF":
-                    self.advance()  # consume ELSE
-                    self.advance()  # consume IF
-                    return True, 0
-        return False, 0
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                l2 = int(self.advance().value)
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    l3 = int(self.advance().value)
+                    return ArithmeticIf(expression=condition,
+                                      neg_label=l1, zero_label=l2, pos_label=l3)
+        # Logical IF - parse the single statement
+        stmt = self.parse_statement()
+        # Wrap in if-then
+        if_block = IfBlock(condition=condition)
+        if stmt:
+            if_block.then_body.append(stmt)
+        return if_block
 
     def parse_if(self) -> ASTNode:
         """Parse IF statement (arithmetic, logical, or block)."""
@@ -3873,173 +3813,12 @@ class FortranParser(_ExprMixin):
                 self.advance()
                 # Block IF: IF (cond) THEN ... [ELSEIF ...] [ELSE ...] ENDIF
                 if_block = IfBlock(condition=condition)
-
-                def _peek_if_end():
-                    """Peek (don't consume) for ENDIF/ELSE/ELSEIF possibly with label.
-                    Returns (keyword, label_value) or (None, 0). Keyword is 'ENDIF', 'ELSE', 'ELSEIF', or None."""
-                    tok = self.peek()
-                    if not tok:
-                        return None, 0
-                    if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                        lbl = int(tok.value)
-                        saved = self.pos
-                        self.pos += 1
-                        nt = self.peek() if self.pos < len(self.tokens) else None
-                        self.pos = saved
-                        if nt and nt.kind == TokenKind.KEYWORD:
-                            nkw = nt.value.upper()
-                            if nkw == "ENDIF":
-                                return 'ENDIF', lbl
-                            if nkw == "ELSEIF":
-                                return 'ELSEIF', lbl
-                            if nkw == "ELSE":
-                                # Check if followed by IF (ELSE IF = ELSEIF)
-                                saved2 = self.pos + 1
-                                self.pos = saved2 + 1
-                                nt2 = self.peek() if self.pos < len(self.tokens) else None
-                                self.pos = saved
-                                if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
-                                    return 'ELSEIF', lbl
-                                return 'ELSE', lbl
-                            if nkw == "END":
-                                saved2 = self.pos + 1
-                                self.pos = saved2 + 1
-                                nt2 = self.peek() if self.pos < len(self.tokens) else None
-                                self.pos = saved
-                                if nt2 and nt2.kind == TokenKind.KEYWORD and nt2.value.upper() == "IF":
-                                    return 'ENDIF', lbl
-                        return None, 0
-                    if tok.kind == TokenKind.KEYWORD:
-                        kw = tok.value.upper()
-                        if kw == "ENDIF":
-                            return 'ENDIF', 0
-                        if kw == "ELSEIF":
-                            return 'ELSEIF', 0
-                        if kw == "ELSE":
-                            # Check if followed by IF (ELSE IF = ELSEIF)
-                            saved = self.pos
-                            self.pos += 1
-                            nt = self.peek() if self.pos < len(self.tokens) else None
-                            self.pos = saved
-                            if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
-                                return 'ELSEIF', 0
-                            return 'ELSE', 0
-                        if kw == "END":
-                            saved = self.pos
-                            self.pos += 1
-                            nt = self.peek() if self.pos < len(self.tokens) else None
-                            self.pos = saved
-                            if nt and nt.kind == TokenKind.KEYWORD and nt.value.upper() == "IF":
-                                return 'ENDIF', 0
-                    return None, 0
-
-                def _consume_end_if(label_val, tgt_block):
-                    """Consume ENDIF (possibly with label prefix) and set label on IfBlock."""
-                    tok = self.peek()
-                    if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                        self.advance()  # consume label
-                    self.advance()  # consume ENDIF or END
-                    if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "IF":
-                        self.advance()  # consume IF after END
-                    if label_val:
-                        tgt_block.endif_label = label_val
-
-                # Parse THEN body (until ELSEIF, ELSE, or ENDIF)
-                while self.peek().kind != TokenKind.EOF:
-                    self.skip_eol()
-                    if self.peek().kind == TokenKind.EOF:
-                        break
-                    kw, lbl = _peek_if_end()
-                    if kw == "ELSE":
-                        # Consume ELSE (possibly with label prefix)
-                        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                            self.advance()  # consume label
-                        self.advance()  # consume ELSE
-                        # Parse ELSE body
-                        while self.peek().kind != TokenKind.EOF:
-                            self.skip_eol()
-                            if self.peek().kind == TokenKind.EOF:
-                                break
-                            ekw, elbl = _peek_if_end()
-                            if ekw in ("ENDIF", "ELSE"):
-                                if ekw == "ELSE":
-                                    break  # Allow ELSE (nested ELSE) - unusual but valid
-                                _consume_end_if(elbl, if_block)
-                                break
-                            _bl = self._consume_stmt_label()
-                            stmt = self.parse_statement()
-                            if stmt:
-                                self._attach_label(stmt, _bl)
-                                if_block.else_body.append(stmt)
-                        break
-                    if kw == "ELSEIF":
-                        # Consume ELSEIF keyword (possibly with label prefix, possibly "ELSE IF")
-                        if self.peek().kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                            self.advance()  # consume label
-                        kw_tok = self.peek().value.upper()
-                        if kw_tok == "ELSEIF":
-                            self.advance()  # consume ELSEIF
-                        elif kw_tok == "ELSE":
-                            self.advance()  # consume ELSE
-                            self.advance()  # consume IF
-                        # Parse ELSEIF condition
-                        self.expect(TokenKind.DELIMITER, "(")
-                        econd = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        self.expect(TokenKind.KEYWORD, "THEN")
-                        eblock = IfBlock(condition=econd)
-                        if_block.else_if_blocks.append(eblock)
-                        # Parse this ELSEIF's body
-                        while self.peek().kind != TokenKind.EOF:
-                            self.skip_eol()
-                            if self.peek().kind == TokenKind.EOF:
-                                break
-                            ekw2, _ = _peek_if_end()
-                            if ekw2 in ("ELSE", "ELSEIF", "ENDIF"):
-                                break
-                            _bl = self._consume_stmt_label()
-                            stmt = self.parse_statement()
-                            if stmt:
-                                self._attach_label(stmt, _bl)
-                                eblock.then_body.append(stmt)
-                        # Don't break here — continue to ELSE/ELSEIF/ENDIF
-                    elif kw == "ENDIF":
-                        _consume_end_if(lbl, if_block)
-                        self.skip_to_eol()
-                        break
-                    else:
-                        _bl = self._consume_stmt_label()
-                        stmt = self.parse_statement()
-                        if stmt:
-                            self._attach_label(stmt, _bl)
-                            if_block.then_body.append(stmt)
-
+                self._parse_block_if_body(if_block)
                 return if_block
             else:
-                # Logical IF: IF (cond) stmt
-                # Check for arithmetic IF pattern: IF (expr) label1, label2, label3
-                if self.peek().kind == TokenKind.INTEGER_LIT:
-                    l1 = int(self.advance().value)
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        l2 = int(self.advance().value)
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                        if self.peek().kind == TokenKind.INTEGER_LIT:
-                            l3 = int(self.advance().value)
-                            return ArithmeticIf(expression=condition,
-                                              neg_label=l1, zero_label=l2, pos_label=l3)
-                # Logical IF - parse the single statement
-                stmt = self.parse_statement()
-                # Wrap in if-then
-                if_block = IfBlock(condition=condition)
-                if stmt:
-                    if_block.then_body.append(stmt)
-                return if_block
+                return self._parse_logical_or_arith_if(condition)
         else:
             raise ParseError("Expected ( after IF", self.peek())
-
     def _parse_select(self) -> SelectCase:
         """Parse SELECT CASE construct."""
         self.advance()  # consume SELECT
@@ -4054,119 +3833,121 @@ class FortranParser(_ExprMixin):
         self.skip_to_eol()
 
         select_node = SelectCase(expression=expr)
+        self._parse_select_branches(select_node)
+        return select_node
 
-        def _peek_case_or_end():
-            """Peek for CASE, DEFAULT, ENDSELECT, or END SELECT.
-            Returns ('CASE', None), ('DEFAULT', None), ('ENDSELECT', lbl), or (None, 0)."""
-            tok = self.peek()
-            if not tok or tok.kind == TokenKind.EOF:
-                return None, 0
-            if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
-                lbl = int(tok.value)
+    def _peek_case_or_end(self) -> Tuple[Optional[str], Any]:
+        """Peek for CASE, DEFAULT, ENDSELECT, or END SELECT.
+        Returns ('CASE', None), ('DEFAULT', None), ('ENDSELECT', lbl), or (None, 0)."""
+        tok = self.peek()
+        if not tok or tok.kind == TokenKind.EOF:
+            return None, 0
+        if tok.kind in (TokenKind.LABEL, TokenKind.INTEGER_LIT):
+            lbl = int(tok.value)
+            saved = self.pos
+            self.pos += 1
+            nt = self.peek() if self.pos < len(self.tokens) else None
+            self.pos = saved
+            if nt and (nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
+                nkw = nt.value.upper()
+                if nkw == "CASE":
+                    return 'CASE', lbl
+                if nkw == "DEFAULT":
+                    return 'DEFAULT', lbl
+                if nkw == "ENDSELECT":
+                    return 'ENDSELECT', lbl
+                if nkw == "END" and self.pos + 2 < len(self.tokens):
+                    saved2 = self.pos + 1
+                    nt2 = self.tokens[saved2] if saved2 < len(self.tokens) else None
+                    self.pos = saved
+                    if nt2 and nt2.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt2.value.upper() == "SELECT":
+                        return 'ENDSELECT', lbl
+            return None, 0
+        if tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+            kw = tok.value.upper()
+            if kw == "CASE":
+                return 'CASE', 0
+            if kw == "DEFAULT":
+                return 'DEFAULT', 0
+            if kw == "ENDSELECT":
+                return 'ENDSELECT', 0
+            if kw == "END":
                 saved = self.pos
                 self.pos += 1
                 nt = self.peek() if self.pos < len(self.tokens) else None
                 self.pos = saved
-                if nt and (nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER)):
-                    nkw = nt.value.upper()
-                    if nkw == "CASE":
-                        return 'CASE', lbl
-                    if nkw == "DEFAULT":
-                        return 'DEFAULT', lbl
-                    if nkw == "ENDSELECT":
-                        return 'ENDSELECT', lbl
-                    if nkw == "END" and self.pos + 2 < len(self.tokens):
-                        saved2 = self.pos + 1
-                        nt2 = self.tokens[saved2] if saved2 < len(self.tokens) else None
-                        self.pos = saved
-                        if nt2 and nt2.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt2.value.upper() == "SELECT":
-                            return 'ENDSELECT', lbl
-                return None, 0
-            if tok.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
-                kw = tok.value.upper()
-                if kw == "CASE":
-                    return 'CASE', 0
-                if kw == "DEFAULT":
-                    return 'DEFAULT', 0
-                if kw == "ENDSELECT":
+                if nt and nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt.value.upper() == "SELECT":
                     return 'ENDSELECT', 0
-                if kw == "END":
-                    saved = self.pos
-                    self.pos += 1
-                    nt = self.peek() if self.pos < len(self.tokens) else None
-                    self.pos = saved
-                    if nt and nt.kind in (TokenKind.KEYWORD, TokenKind.IDENTIFIER) and nt.value.upper() == "SELECT":
-                        return 'ENDSELECT', 0
-            return None, 0
+        return None, 0
 
-        def _parse_case_selector():
-            """Parse case selector value(s). Returns a list of selector dicts, each:
-            {'low': expr_or_None, 'high': expr_or_None}
-            or [{'is_default': True}] for CASE DEFAULT."""
-            if self.match(TokenKind.KEYWORD, "DEFAULT"):
+    def _parse_case_selector(self) -> List[dict]:
+        """Parse case selector value(s). Returns a list of selector dicts, each:
+        {'low': expr_or_None, 'high': expr_or_None}
+        or [{'is_default': True}] for CASE DEFAULT."""
+        if self.match(TokenKind.KEYWORD, "DEFAULT"):
+            self.advance()
+            return [{'is_default': True}]
+        self.expect(TokenKind.DELIMITER, "(")
+        selectors = []
+        while True:
+            if self.match(TokenKind.DELIMITER, ":"):
+                # case(:hi) - upper bound only
                 self.advance()
-                return [{'is_default': True}]
-            self.expect(TokenKind.DELIMITER, "(")
-            selectors = []
-            while True:
+                hi = self.parse_expression()
+                selectors.append({'low': None, 'high': hi})
+            elif self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+                break
+            else:
+                lo = self.parse_expression()
                 if self.match(TokenKind.DELIMITER, ":"):
-                    # case(:hi) - upper bound only
                     self.advance()
-                    hi = self.parse_expression()
-                    selectors.append({'low': None, 'high': hi})
-                elif self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                    break
-                else:
-                    lo = self.parse_expression()
-                    if self.match(TokenKind.DELIMITER, ":"):
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        # case(lo:) - lower bound only
+                        selectors.append({'low': lo, 'high': None})
                         self.advance()
-                        if self.match(TokenKind.DELIMITER, ")"):
-                            # case(lo:) - lower bound only
-                            selectors.append({'low': lo, 'high': None})
-                            self.advance()
-                            break
-                        hi = self.parse_expression()
-                        selectors.append({'low': lo, 'high': hi})
-                    else:
-                        # single value (exact match)
-                        selectors.append({'low': lo, 'high': lo})
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()
-                    break
-                # expect() already calls advance(), no extra advance() needed
-                self.expect(TokenKind.DELIMITER, ",")
-            return selectors
+                        break
+                    hi = self.parse_expression()
+                    selectors.append({'low': lo, 'high': hi})
+                else:
+                    # single value (exact match)
+                    selectors.append({'low': lo, 'high': lo})
+            if self.match(TokenKind.DELIMITER, ")"):
+                self.advance()
+                break
+            # expect() already calls advance(), no extra advance() needed
+            self.expect(TokenKind.DELIMITER, ",")
+        return selectors
 
-        # Parse case branches
+    def _flush_case(self, select_node, current_selectors, current_body, is_default) -> None:
+        """Flush the last parsed case into the select node."""
+        if current_selectors is not None:
+            if is_default:
+                select_node.default_body = current_body
+            else:
+                select_node.cases.append((current_selectors, current_body))
+
+    def _parse_select_branches(self, select_node) -> None:
+        """Parse SELECT CASE branches into *select_node*."""
         current_body = []
         current_selectors = None
         is_default = False
-
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-            kw, lbl = _peek_case_or_end()
+            kw, lbl = self._peek_case_or_end()
             if kw == "CASE":
-                if current_selectors is not None:
-                    if is_default:
-                        select_node.default_body = current_body
-                    else:
-                        select_node.cases.append((current_selectors, current_body))
+                self._flush_case(select_node, current_selectors, current_body, is_default)
                 if lbl:
                     self.advance()  # consume label
                 self.advance()  # consume CASE
-                current_selectors = _parse_case_selector()
+                current_selectors = self._parse_case_selector()
                 current_body = []
                 is_default = len(current_selectors) == 1 and current_selectors[0].get('is_default', False)
                 self.skip_to_eol()
             elif kw == "DEFAULT":
-                if current_selectors is not None:
-                    if is_default:
-                        select_node.default_body = current_body
-                    else:
-                        select_node.cases.append((current_selectors, current_body))
+                self._flush_case(select_node, current_selectors, current_body, is_default)
                 if lbl:
                     self.advance()
                 self.advance()  # consume DEFAULT
@@ -4175,15 +3956,9 @@ class FortranParser(_ExprMixin):
                 is_default = True
                 self.skip_to_eol()
             elif kw == "ENDSELECT":
-                # Flush last case body
-                if current_selectors is not None:
-                    if is_default:
-                        select_node.default_body = current_body
-                    else:
-                        select_node.cases.append((current_selectors, current_body))
+                self._flush_case(select_node, current_selectors, current_body, is_default)
                 if lbl:
                     self.advance()
-                # Consume ENDSELECT or END SELECT
                 if self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() == "ENDSELECT":
                     self.advance()
                 else:
@@ -4197,8 +3972,6 @@ class FortranParser(_ExprMixin):
                 if stmt:
                     self._attach_label(stmt, _bl)
                     current_body.append(stmt)
-
-        return select_node
 
     def parse_where(self) -> ASTNode:
         """Parse WHERE statement or WHERE construct.
@@ -4220,24 +3993,27 @@ class FortranParser(_ExprMixin):
             stmt = self.parse_statement()
             return WhereConstruct(mask_expr=mask_expr, body=[stmt] if stmt else [])
 
-        # WHERE construct
+        # WHERE construct.
+        return self._parse_where_body(mask_expr)
+
+    def _parse_where_body(self, mask_expr) -> WhereConstruct:
+        """Parse a WHERE construct body until ``END WHERE`` (ELSEWHERE-aware)."""
         self.advance()  # consume EOL
         node = WhereConstruct(mask_expr=mask_expr)
         in_elsewhere = False  # True when parsing an ELSEWHERE branch
-
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
                 break
-
             tok = self.peek()
             if tok.kind == TokenKind.KEYWORD:
                 kw = tok.value.upper()
                 if kw == "ELSEWHERE":
                     self.advance()  # consume ELSEWHERE
-                    # Check for optional mask: ELSEWHERE (mask)
                     cond = None
-                    if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+                    # Optional mask: ELSEWHERE (mask).
+                    if self.peek().kind == TokenKind.DELIMITER \
+                            and self.peek().value == "(":
                         self.advance()
                         cond = self.parse_expression()
                         self.expect(TokenKind.DELIMITER, ")")
@@ -4245,17 +4021,15 @@ class FortranParser(_ExprMixin):
                     node.elsewhere_body.append((cond, []))
                     in_elsewhere = True
                     continue
-                elif kw == "END":
+                if kw == "END":
                     saved = self.pos
                     self.advance()
                     if (self.peek().kind == TokenKind.KEYWORD
                             and self.peek().value.upper() == "WHERE"):
                         self.advance()  # consume WHERE
                         break
-                    else:
-                        self.pos = saved  # not END WHERE, restore
-
-            # Parse a regular statement
+                    self.pos = saved  # not END WHERE, restore
+            # Parse a regular statement.
             _bl = self._consume_stmt_label()
             stmt = self.parse_statement()
             if stmt:
@@ -4264,7 +4038,6 @@ class FortranParser(_ExprMixin):
                     node.elsewhere_body[-1][1].append(stmt)
                 else:
                     node.body.append(stmt)
-
         return node
 
     def parse_forall(self) -> ASTNode:
@@ -4276,47 +4049,7 @@ class FortranParser(_ExprMixin):
         self.advance()  # consume FORALL
 
         self.expect(TokenKind.DELIMITER, "(")
-
-        indices = []
-        mask = None
-
-        # Parse index specifications until we hit ')'
-        while not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")"):
-            # Try to parse index triplet: var = start : end [: step]
-            if self.peek().kind == TokenKind.IDENTIFIER:
-                saved_pos = self.pos
-                var_name = self.advance().value
-                if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # consume =
-                    start = self.parse_expression()
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()  # consume :
-                        end = self.parse_expression()
-                        step = None
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            step = self.parse_expression()
-                        indices.append((var_name, start, end, step))
-                        # After triplet, check for comma
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        else:
-                            break  # no more indices, expect ')' next
-                    else:
-                        # Not a triplet — restore and treat rest as mask
-                        self.pos = saved_pos
-                        break
-                else:
-                    self.pos = saved_pos
-                    break
-            else:
-                break
-
-        # If we haven't hit ')', the remaining is the mask expression
-        if not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ")"):
-            mask = self.parse_expression()
-
+        indices, mask = self._parse_forall_indices()
         self.expect(TokenKind.DELIMITER, ")")
 
         # Distinguish FORALL statement from FORALL construct:
@@ -4327,7 +4060,46 @@ class FortranParser(_ExprMixin):
             stmt = self.parse_statement()
             return ForallConstruct(indices=indices, mask=mask, body=[stmt] if stmt else [])
 
-        # FORALL construct
+        return self._parse_forall_body(indices, mask)
+
+    def _parse_forall_indices(self) -> tuple:
+        """Parse FORALL index triplets and the optional mask expression."""
+        indices = []
+        mask = None
+        while not (self.peek().kind == TokenKind.DELIMITER
+                   and self.peek().value == ")"):
+            if self.peek().kind != TokenKind.IDENTIFIER:
+                break
+            saved_pos = self.pos
+            var_name = self.advance().value
+            if not self.match(TokenKind.OPERATOR, "="):
+                self.pos = saved_pos
+                break
+            self.advance()  # consume =
+            start = self.parse_expression()
+            if not self.match(TokenKind.DELIMITER, ":"):
+                # Not a triplet — restore and treat the rest as mask.
+                self.pos = saved_pos
+                break
+            self.advance()  # consume :
+            end = self.parse_expression()
+            step = None
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                step = self.parse_expression()
+            indices.append((var_name, start, end, step))
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            break  # no more indices, expect ')' next
+        # If we haven't hit ')', the remaining is the mask expression.
+        if not (self.peek().kind == TokenKind.DELIMITER
+                and self.peek().value == ")"):
+            mask = self.parse_expression()
+        return indices, mask
+
+    def _parse_forall_body(self, indices, mask) -> ASTNode:
+        """Parse a FORALL construct body until ``END FORALL``."""
         self.advance()  # consume EOL
         node = ForallConstruct(indices=indices, mask=mask)
 
@@ -4364,25 +4136,13 @@ class FortranParser(_ExprMixin):
 
         # DO WHILE
         if self.match(TokenKind.KEYWORD, "WHILE"):
-            self.advance()
-            self.expect(TokenKind.DELIMITER, "(")
-            condition = self.parse_expression()
-            self.expect(TokenKind.DELIMITER, ")")
-            loop = DoLoop(is_do_while=True, while_condition=condition)
-            self._parse_do_body(loop.body)
-            return loop
+            return self._parse_do_while()
 
         # DO label WHILE (condition)
         if self.peek().kind == TokenKind.INTEGER_LIT:
             label = int(self.advance().value)
             if self.match(TokenKind.KEYWORD, "WHILE"):
-                self.advance()
-                self.expect(TokenKind.DELIMITER, "(")
-                condition = self.parse_expression()
-                self.expect(TokenKind.DELIMITER, ")")
-                loop = DoLoop(is_do_while=True, while_condition=condition, label=label)
-                self._parse_do_body(loop.body, label)
-                return loop
+                return self._parse_do_while(label)
         else:
             label = 0
 
@@ -4415,6 +4175,16 @@ class FortranParser(_ExprMixin):
         self._parse_do_body(loop.body, label)
         return loop
 
+    def _parse_do_while(self, label: int = 0) -> DoLoop:
+        """Parse ``DO [label] WHILE (condition)`` into a DoLoop."""
+        self.advance()  # WHILE
+        self.expect(TokenKind.DELIMITER, "(")
+        condition = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+        loop = DoLoop(is_do_while=True, while_condition=condition, label=label)
+        self._parse_do_body(loop.body, label)
+        return loop
+
     def parse_goto(self) -> ASTNode:
         """Parse GOTO statement."""
         self.advance()  # GOTO or GO
@@ -4424,16 +4194,7 @@ class FortranParser(_ExprMixin):
 
         # Computed GOTO: GOTO (l1, l2, ...) expr
         if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            labels = []
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.peek().kind == TokenKind.INTEGER_LIT:
-                    labels.append(int(self.advance().value))
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                else:
-                    break
-            self.expect(TokenKind.DELIMITER, ")")
+            labels = self._parse_goto_label_list()
             # Consume the expression after )
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
@@ -4470,6 +4231,22 @@ class FortranParser(_ExprMixin):
             return Goto(target_label=label)
 
         return Goto(target_label=0)
+
+    def _parse_goto_label_list(self) -> list:
+        """Parse a ``(l1, l2, ...)`` label list after GOTO/GO TO; returns ints."""
+        labels = []
+        if not self.match(TokenKind.DELIMITER, "("):
+            return labels
+        self.advance()
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                labels.append(int(self.advance().value))
+            elif self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+            else:
+                break
+        self.expect(TokenKind.DELIMITER, ")")
+        return labels
 
     def parse_return(self) -> Return:
         """Parse RETURN statement.
@@ -4535,207 +4312,230 @@ class FortranParser(_ExprMixin):
         io = IoStatement(io_type=kw)
 
         if kw == "PRINT":
-            # PRINT fmt, io_list
-            if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                io.fmt = "*"
-                self.advance()
-            elif self.peek().kind == TokenKind.INTEGER_LIT:
-                io.fmt_label = int(self.advance().value)
-            elif self.peek().kind == TokenKind.STRING_LIT:
-                io.fmt = self.advance().value
-            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                # Check if identifier is followed by '(' → function call as format
-                save_pos = self.pos
-                fmt_tok = self.advance()
-                fmt_name = fmt_tok.value.lower() if fmt_tok.kind == TokenKind.KEYWORD else fmt_tok.value
-                if self.match(TokenKind.DELIMITER, "("):
-                    # Function call as format: print func(args), items
-                    self.pos = save_pos
-                    expr = self.parse_expression()
-                    # Serialize to JSON-compatible dict
-                    io.fmt_expr = {
-                        "__type__": "FunctionCall",
-                        "name": getattr(expr, "name", fmt_name),
-                        "args": [{"__type__": "Identifier", "name": a.name} 
-                                 if hasattr(a, "name") else {"__type__": "Literal", "value": a.value}
-                                 for a in getattr(expr, "args", [])]
-                    }
-                    io.fmt = getattr(expr, "name", fmt_name)
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        io.io_list = self._parse_io_list()
-                else:
-                    # Variable format: print varname, items
-                    io.fmt = fmt_name
-
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-                io.io_list = self._parse_io_list()
-
+            self._parse_print_stmt(io)
         elif kw == "INQUIRE":
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                # First argument: unit number (bare integer, no unit=)
-                if self.peek().kind == TokenKind.INTEGER_LIT:
-                    io.unit = int(self.advance().value)
-                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                    saved = self.pos
-                    ident = self.advance().value
-                    if self.match(TokenKind.OPERATOR, "="):
-                        self.advance()
-                        self._parse_inquire_specifier_value(io, ident.upper())
-                    else:
-                        io.unit = int(ident) if ident.isdigit() else ident
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        spec = self.advance().value.upper()
-                        if self.match(TokenKind.OPERATOR, "="):
-                            self.advance()
-                            self._parse_inquire_specifier_value(io, spec)
-                    elif self.peek().kind == TokenKind.INTEGER_LIT:
-                        if io.unit is None:
-                            io.unit = int(self.advance().value)
-                        else:
-                            self.advance()
-                    elif self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                    else:
-                        self.advance()
-                self.expect(TokenKind.DELIMITER, ")")
-            return io
-
+            self._parse_inquire_stmt(io)
         elif kw in ("READ", "WRITE"):
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                # Check for internal file write: write(char_var, fmt) items
-                internal_file = None
-                if (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
-                    not (self.pos + 1 < len(self.tokens) and
-                         self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
-                         self.tokens[self.pos + 1].value == "=")):
-                    expr = self.parse_expression()
-                    if self.match(TokenKind.DELIMITER, ","):
-                        internal_file = expr
-                        if isinstance(expr, Identifier):
-                            io.unit = expr.name
-                        elif isinstance(expr, Literal):
-                            io.unit = expr.value
-                        elif hasattr(expr, 'name'):
-                            # Substring/array-element internal file: the unit
-                            # slot is occupied, so a following integer
-                            # specifier is the format label, not the unit.
-                            io.unit = expr.name
-                        self.advance()  # skip ,
-                    else:
-                        internal_file = expr
-                        if isinstance(expr, Identifier):
-                            io.unit = expr.name
-                        elif isinstance(expr, Literal):
-                            io.unit = expr.value
-                        elif hasattr(expr, 'name'):
-                            io.unit = expr.name
-
-                # Parse specifiers
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                        io.fmt = "*"
-                        if io.unit is None:
-                            io.unit = "*"   # mark unit as handled (default = 6)
-                        self.advance()
-                    elif self.peek().kind == TokenKind.INTEGER_LIT:
-                        value = int(self.advance().value)
-                        if io.unit is None:
-                            io.unit = value
-                        else:
-                            io.fmt_label = value
-                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        ident_value = self.advance().value
-                        spec = ident_value.upper()
-                        if self.match(TokenKind.OPERATOR, "="):
-                            self.advance()
-                            self._parse_io_specifier_value(io, spec)
-                        elif internal_file is not None:
-                            io.fmt = ident_value  # second bare identifier = format variable
-                        elif ident_value.lower() in self._namelist_groups:
-                            # F77-style namelist group: write(unit, groupname)
-                            io.nml_group = ident_value
-                        else:
-                            io.fmt = ident_value  # positional format variable
-                    elif self.peek().kind == TokenKind.STRING_LIT:
-                        io.fmt = self.advance().value
-                    elif self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                    else:
-                        self.advance()
-                self.expect(TokenKind.DELIMITER, ")")
-
-                if internal_file is not None:
-                    io.internal_file = internal_file
-
-            # Parse I/O list
-            if self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-                io.io_list = self._parse_io_list()
-
+            self._parse_read_write_stmt(io)
         elif kw in ("OPEN", "CLOSE"):
-            if self.match(TokenKind.DELIMITER, "("):
-                self.advance()
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        io.unit = int(self.advance().value)
-                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        saved = self.pos
-                        name = self.advance().value
-                        if self.match(TokenKind.OPERATOR, "="):
-                            self.advance()
-                            self._parse_io_specifier_value(io, name.upper())
-                        else:
-                            # Bare name without = is the unit value
-                            self.pos = saved
-                            io.unit = self.advance().value
-                    elif self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                    else:
-                        self.advance()
-                self.expect(TokenKind.DELIMITER, ")")
-
+            self._parse_open_close_stmt(io)
         elif kw in ("REWIND", "BACKSPACE", "ENDFILE"):
-            # REWIND unit or REWIND(unit) or REWIND(unit=expr)
+            self._parse_file_position_stmt(io)
+
+        return io
+
+    def _parse_print_stmt(self, io: IoStatement) -> IoStatement:
+        """Parse a PRINT statement's format and I/O list into ``io``."""
+        # PRINT fmt, io_list
+        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+            io.fmt = "*"
+            self.advance()
+        elif self.peek().kind == TokenKind.INTEGER_LIT:
+            io.fmt_label = int(self.advance().value)
+        elif self.peek().kind == TokenKind.STRING_LIT:
+            io.fmt = self.advance().value
+        elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            # Check if identifier is followed by '(' → function call as format
+            save_pos = self.pos
+            fmt_tok = self.advance()
+            fmt_name = fmt_tok.value.lower() if fmt_tok.kind == TokenKind.KEYWORD else fmt_tok.value
+            if self.match(TokenKind.DELIMITER, "("):
+                # Function call as format: print func(args), items
+                self.pos = save_pos
+                expr = self.parse_expression()
+                # Serialize to JSON-compatible dict
+                io.fmt_expr = {
+                    "__type__": "FunctionCall",
+                    "name": getattr(expr, "name", fmt_name),
+                    "args": [{"__type__": "Identifier", "name": a.name} 
+                             if hasattr(a, "name") else {"__type__": "Literal", "value": a.value}
+                             for a in getattr(expr, "args", [])]
+                }
+                io.fmt = getattr(expr, "name", fmt_name)
+                if self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                    io.io_list = self._parse_io_list()
+            else:
+                # Variable format: print varname, items
+                io.fmt = fmt_name
+
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            io.io_list = self._parse_io_list()
+        return io
+
+    def _parse_inquire_stmt(self, io: IoStatement) -> IoStatement:
+        """Parse an INQUIRE statement's specifiers into ``io``."""
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            # First argument: unit number (bare integer, no unit=)
             if self.peek().kind == TokenKind.INTEGER_LIT:
                 io.unit = int(self.advance().value)
-            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not self.match(TokenKind.DELIMITER, "("):
-                io.unit = self.advance().value
-            elif self.match(TokenKind.DELIMITER, "("):
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                ident = self.advance().value
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()
+                    self._parse_inquire_specifier_value(io, ident.upper())
+                else:
+                    io.unit = int(ident) if ident.isdigit() else ident
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    spec = self.advance().value.upper()
+                    if self.match(TokenKind.OPERATOR, "="):
+                        self.advance()
+                        self._parse_inquire_specifier_value(io, spec)
+                elif self.peek().kind == TokenKind.INTEGER_LIT:
+                    if io.unit is None:
+                        io.unit = int(self.advance().value)
+                    else:
+                        self.advance()
+                elif self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                else:
+                    self.advance()
+            self.expect(TokenKind.DELIMITER, ")")
+        return io
+
+    def _parse_read_write_stmt(self, io: IoStatement) -> IoStatement:
+        """Parse a READ/WRITE statement's unit, format, and I/O list into ``io``."""
+        internal_file = None
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            # Check for internal file write: write(char_var, fmt) items
+            internal_file = self._parse_internal_file(io)
+            self._parse_read_write_specifiers(io, internal_file)
+            if internal_file is not None:
+                io.internal_file = internal_file
+
+        # Parse I/O list
+        if self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            io.io_list = self._parse_io_list()
+        return io
+
+    def _parse_internal_file(self, io: IoStatement):
+        """Parse an internal-file unit expression (READ/WRITE (char_var, fmt)).
+
+        Returns the parsed expression, or None when the parenthesized list
+        does not start with an internal file.  The unit slot on ``io`` is
+        filled from the expression so a following integer is treated as the
+        format label, not the unit.
+        """
+        if not (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
+                not (self.pos + 1 < len(self.tokens) and
+                     self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
+                     self.tokens[self.pos + 1].value == "=")):
+            return None
+        expr = self.parse_expression()
+        internal_file = expr
+        if isinstance(expr, Identifier):
+            io.unit = expr.name
+        elif isinstance(expr, Literal):
+            io.unit = expr.value
+        elif hasattr(expr, 'name'):
+            # Substring/array-element internal file: the unit slot is occupied,
+            # so a following integer specifier is the format label, not the unit.
+            io.unit = expr.name
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()  # skip ,
+        return internal_file
+
+    def _parse_read_write_specifiers(self, io: IoStatement, internal_file) -> None:
+        """Parse the parenthesized specifier list of a READ/WRITE into ``io``."""
+        # Parse specifiers
+        while not self.match(TokenKind.DELIMITER, ")"):
+            if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
+                io.fmt = "*"
+                if io.unit is None:
+                    io.unit = "*"   # mark unit as handled (default = 6)
                 self.advance()
-                # First arg may be unit expression without 'unit='
+            elif self.peek().kind == TokenKind.INTEGER_LIT:
+                value = int(self.advance().value)
+                if io.unit is None:
+                    io.unit = value
+                else:
+                    io.fmt_label = value
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                ident_value = self.advance().value
+                spec = ident_value.upper()
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()
+                    self._parse_io_specifier_value(io, spec)
+                elif internal_file is not None:
+                    io.fmt = ident_value  # second bare identifier = format variable
+                elif ident_value.lower() in self._namelist_groups:
+                    # F77-style namelist group: write(unit, groupname)
+                    io.nml_group = ident_value
+                else:
+                    io.fmt = ident_value  # positional format variable
+            elif self.peek().kind == TokenKind.STRING_LIT:
+                io.fmt = self.advance().value
+            elif self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+            else:
+                self.advance()
+        self.expect(TokenKind.DELIMITER, ")")
+
+    def _parse_open_close_stmt(self, io: IoStatement) -> IoStatement:
+        """Parse OPEN/CLOSE statement specifiers into ``io``."""
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     io.unit = int(self.advance().value)
                 elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     saved = self.pos
                     name = self.advance().value
                     if self.match(TokenKind.OPERATOR, "="):
-                        # it's a specifier like unit=
                         self.advance()
                         self._parse_io_specifier_value(io, name.upper())
                     else:
-                        # it's a unit expression
-                        io.unit = int(name) if name.isdigit() else name
-                while not self.match(TokenKind.DELIMITER, ")"):
-                    if self.peek().kind == TokenKind.INTEGER_LIT:
-                        if io.unit is None:
-                            io.unit = int(self.advance().value)
-                        else:
-                            self.advance()
-                    elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        spec = self.advance().value.upper()
-                        if self.match(TokenKind.OPERATOR, "="):
-                            self.advance()
-                            self._parse_io_specifier_value(io, spec)
-                    elif self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
+                        # Bare name without = is the unit value
+                        self.pos = saved
+                        io.unit = self.advance().value
+                elif self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                else:
+                    self.advance()
+            self.expect(TokenKind.DELIMITER, ")")
+        return io
+
+    def _parse_file_position_stmt(self, io: IoStatement) -> IoStatement:
+        """Parse a REWIND/BACKSPACE/ENDFILE statement unit into ``io``."""
+        # REWIND unit or REWIND(unit) or REWIND(unit=expr)
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            io.unit = int(self.advance().value)
+        elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and not self.match(TokenKind.DELIMITER, "("):
+            io.unit = self.advance().value
+        elif self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            # First arg may be unit expression without 'unit='
+            if self.peek().kind == TokenKind.INTEGER_LIT:
+                io.unit = int(self.advance().value)
+            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                name = self.advance().value
+                if self.match(TokenKind.OPERATOR, "="):
+                    # it's a specifier like unit=
+                    self.advance()
+                    self._parse_io_specifier_value(io, name.upper())
+                else:
+                    # it's a unit expression
+                    io.unit = int(name) if name.isdigit() else name
+            while not self.match(TokenKind.DELIMITER, ")"):
+                if self.peek().kind == TokenKind.INTEGER_LIT:
+                    if io.unit is None:
+                        io.unit = int(self.advance().value)
                     else:
                         self.advance()
-                self.expect(TokenKind.DELIMITER, ")")
-
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    spec = self.advance().value.upper()
+                    if self.match(TokenKind.OPERATOR, "="):
+                        self.advance()
+                        self._parse_io_specifier_value(io, spec)
+                elif self.match(TokenKind.DELIMITER, ","):
+                    self.advance()
+                else:
+                    self.advance()
+            self.expect(TokenKind.DELIMITER, ")")
         return io
 
     def _io_expr_to_dict(self, expr) -> dict:
@@ -4765,7 +4565,7 @@ class FortranParser(_ExprMixin):
                     "args": [self._io_expr_to_dict(a) if isinstance(a, (Identifier, ArrayRef, Literal, BinaryOp, UnaryOp, FunctionCall)) else a for a in expr.args]}
         return str(expr)
 
-    def _parse_io_specifier_value(self, io: IoStatement, spec: str):
+    def _parse_io_specifier_value(self, io: IoStatement, spec: str) -> None:
         """Parse the value of an I/O specifier (OPEN, CLOSE, REWIND, etc.)."""
         spec_map = {
             "UNIT": "unit", "FMT": "fmt", "REC": "rec", "END": "end_label",
@@ -4803,15 +4603,18 @@ class FortranParser(_ExprMixin):
 
         setattr(io, attr, val)
 
-    def _parse_inquire_specifier_value(self, io: IoStatement, spec: str):
+    def _parse_inquire_specifier_value(self, io: IoStatement, spec: str) -> None:
         """Parse the value of an INQUIRE specifier (may be variable references)."""
-        # Remember the token kind before consuming it
-        token_kind = self.peek().kind
+        token_kind, val = self._parse_inquire_spec_value(spec)
+        self._assign_inquire_spec(io, spec, token_kind, val)
 
+    def _parse_inquire_spec_value(self, spec: str) -> tuple:
+        """Parse one INQUIRE specifier value; returns (token_kind, value)."""
+        token_kind = self.peek().kind
         if token_kind == TokenKind.STRING_LIT:
             val = self.advance().value
             # For FILE/NAME, preserve Fortran quotes to distinguish string
-            # literals from variable references (matching _parse_io_specifier_value).
+            # literals from variable references.
             if spec.upper() not in ("FILE", "NAME"):
                 val = val.strip("'\"")
         elif token_kind == TokenKind.INTEGER_LIT:
@@ -4823,12 +4626,16 @@ class FortranParser(_ExprMixin):
             self.advance()
         else:
             val = self.advance().value
+        return token_kind, val
 
+    @staticmethod
+    def _assign_inquire_spec(io, spec, token_kind, val) -> None:
+        """Map an INQUIRE spec to its IoStatement attribute and set it."""
         spec_map = {
             "UNIT": "unit", "FMT": "fmt", "END": "end_label",
             "ERR": "err_label", "IOSTAT": "iostat_var", "FILE": "file",
             "REC": "rec", "FORM": "form_var",
-            # INQUIRE variable-returning specifiers
+            # INQUIRE variable-returning specifiers.
             "NAME": "name_var", "EXIST": "exist_var", "OPENED": "opened_var",
             "NAMED": "named_var", "SEQUENTIAL": "sequential_var",
             "DIRECT": "direct_var", "NUMBER": "number_var",
@@ -4837,19 +4644,19 @@ class FortranParser(_ExprMixin):
             "FORMATTED": "formatted_var",
         }
         attr = spec_map.get(spec, spec.lower())
-        # FILE can be a literal string or a variable — distinguish by token kind
+        # FILE can be a literal string or a variable — distinguish by kind.
         if attr == "file":
             if token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                # Variable reference: store as Identifier dict (no quotes in codegen)
+                # Variable reference: Identifier dict (no quotes in codegen).
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:
-                # String literal or other: keep as plain string (quoted in codegen)
+                # String literal or other: plain string (quoted in codegen).
                 setattr(io, attr, val)
-        # INQUIRE variable specifiers: store as Identifier dict
+        # INQUIRE variable specifiers: store as Identifier dict.
         elif attr in ("name_var", "exist_var", "opened_var", "named_var",
-                     "sequential_var", "direct_var", "number_var",
-                     "access_var", "blank_var", "recl_var", "nextrec_var",
-                     "formatted_var", "form_var"):
+                      "sequential_var", "direct_var", "number_var",
+                      "access_var", "blank_var", "recl_var", "nextrec_var",
+                      "formatted_var", "form_var"):
             if isinstance(val, str) and not val.startswith("'"):
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:
@@ -4899,7 +4706,7 @@ class FortranParser(_ExprMixin):
                 break
         return items
 
-    def _skip_paren_block(self):
+    def _skip_paren_block(self) -> None:
         """Skip balanced parentheses from current position."""
         depth = 1
         while depth > 0 and self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
@@ -4918,62 +4725,20 @@ class FortranParser(_ExprMixin):
         saved_pos = self.pos  # position at '('
         self.advance()  # consume '('
 
-        # Parse the I/O items inside (could be expressions or nested implied-DOs)
+        # Parse the I/O items inside (expressions or nested implied-DOs).
         body_items = []
         while True:
-            # Try nested implied-DO
-            if self.match(TokenKind.DELIMITER, "("):
-                inner = self._try_parse_implied_do()
-                if inner is not None:
-                    body_items.append(inner)
-                else:
-                    # Not implied-DO, restore and treat as paren expr
-                    self.pos = saved_pos
-                    return None
-            elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT,
-                                       TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
-                                       TokenKind.STRING_LIT):
-                body_items.append(self.parse_expression())
-            elif self.match(TokenKind.OPERATOR, "-"):
-                self.advance()
-                if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
-                                         TokenKind.DOUBLE_LIT):
-                    lit = self.parse_literal()
-                    if isinstance(lit.value, str):
-                        lit.value = "-" + lit.value
-                    else:
-                        lit.value = -lit.value
-                    body_items.append(lit)
-                else:
-                    self.pos = saved_pos
-                    return None
-            else:
-                # Unexpected token, not an implied-DO
-                self.pos = saved_pos
+            item = self._parse_implied_do_body_item(saved_pos)
+            if item is None:
                 return None
+            body_items.append(item)
 
             # After each item, check for ',' or 'var=...' (implied-DO control)
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()  # consume ','
-                # Check if next is 'var=...' — implied-DO control
-                if (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and
-                    self.pos + 1 < len(self.tokens) and
-                    self.tokens[self.pos + 1].kind == TokenKind.OPERATOR and
-                    self.tokens[self.pos + 1].value == "="):
-                    do_tok = self.advance()
-                    do_var = do_tok.value.lower() if do_tok.kind == TokenKind.KEYWORD else do_tok.value
-                    self.advance()  # '='
-                    do_start = self.parse_expression()
-                    self.expect(TokenKind.DELIMITER, ",")
-                    do_end = self.parse_expression()
-                    do_step = None
-                    if self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        do_step = self.parse_expression()
-                    self.expect(TokenKind.DELIMITER, ")")
-                    body_expr = body_items[0] if len(body_items) == 1 else body_items
-                    return ImpliedDo(body=body_expr, var=do_var,
-                                     start=do_start, end=do_end, step=do_step)
+                ctrl = self._parse_implied_do_control(body_items)
+                if ctrl is not None:
+                    return ctrl
                 # Continue parsing more body items
                 continue
             elif self.match(TokenKind.DELIMITER, ")"):
@@ -4984,6 +4749,54 @@ class FortranParser(_ExprMixin):
             else:
                 self.pos = saved_pos
                 return None
+
+    def _parse_implied_do_body_item(self, saved_pos):
+        """Parse one implied-DO body item; None restores and aborts."""
+        if self.match(TokenKind.DELIMITER, "("):
+            inner = self._try_parse_implied_do()
+            if inner is not None:
+                return inner
+            self.pos = saved_pos  # not implied-DO, restore
+            return None
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                                TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
+            return self.parse_expression()
+        if self.match(TokenKind.OPERATOR, "-"):
+            self.advance()
+            if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                                    TokenKind.DOUBLE_LIT):
+                lit = self.parse_literal()
+                if isinstance(lit.value, str):
+                    lit.value = "-" + lit.value
+                else:
+                    lit.value = -lit.value
+                return lit
+        self.pos = saved_pos
+        return None
+
+    def _parse_implied_do_control(self, body_items) -> Optional[ImpliedDo]:
+        """Parse ``var=start, end [, step]`` after the comma; None if not ctrl."""
+        if not (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                and self.pos + 1 < len(self.tokens)
+                and self.tokens[self.pos + 1].kind == TokenKind.OPERATOR
+                and self.tokens[self.pos + 1].value == "="):
+            return None
+        do_tok = self.advance()
+        do_var = do_tok.value.lower() \
+            if do_tok.kind == TokenKind.KEYWORD else do_tok.value
+        self.advance()  # '='
+        do_start = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ",")
+        do_end = self.parse_expression()
+        do_step = None
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            do_step = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+        body_expr = body_items[0] if len(body_items) == 1 else body_items
+        return ImpliedDo(body=body_expr, var=do_var,
+                         start=do_start, end=do_end, step=do_step)
 
     def parse_format(self) -> Format:
         """Parse FORMAT statement."""
@@ -5015,3 +4828,132 @@ class FortranParser(_ExprMixin):
     #   parse_expression(), parse_primary(), parse_literal(),
     #   _parse_expression_list(), _get_prec()
     # plus class variables _PREC, _LOGICAL_OPS, _CMP_OPS.
+
+
+def _resolve_substring_bounds(tokens) -> tuple:
+    """Extract ``(start, end)`` for a ``start:end`` token list (end→start if absent)."""
+    start_val = None
+    end_val = None
+    for i, t in enumerate(tokens):
+        if t.kind == TokenKind.DELIMITER and t.value == ":":
+            if i > 0:
+                st = tokens[i - 1]
+                if st.kind == TokenKind.INTEGER_LIT:
+                    start_val = {"__type__": "Literal", "value": st.value,
+                                 "lit_type": "INTEGER"}
+                else:
+                    start_val = {"__type__": "Identifier", "name": st.value}
+            if i + 1 < len(tokens):
+                et = tokens[i + 1]
+                if et.kind == TokenKind.INTEGER_LIT:
+                    end_val = {"__type__": "Literal", "value": et.value,
+                               "lit_type": "INTEGER"}
+                else:
+                    end_val = {"__type__": "Identifier", "name": et.value}
+            break
+    if start_val is None:
+        return None, None
+    return start_val, end_val if end_val is not None else start_val
+
+
+def _indices_from_tokens(tokens) -> list:
+    """Convert balanced index tokens to a simple int/str index list."""
+    indices = []
+    current = ""
+    for t in tokens:
+        if t.kind == TokenKind.DELIMITER and t.value == ",":
+            try:
+                indices.append(int(current.strip()))
+            except ValueError:
+                indices.append(current.strip())
+            current = ""
+        else:
+            current += t.value
+    if current.strip():
+        try:
+            indices.append(int(current.strip()))
+        except ValueError:
+            indices.append(current.strip())
+    return indices
+
+
+_TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
+                  "LOGICAL", "CHARACTER", "BYTE", "TYPE", "DOUBLECOMPLEX")
+
+_IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
+                "BACKSPACE", "ENDFILE", "INQUIRE")
+
+# Keyword → parser-method dispatch table for _parse_keyword_statement.
+_KEYWORD_DISPATCH = {
+    "STRUCTURE": "parse_structure_block",
+    "RECORD": "parse_record_declaration",
+    "DIMENSION": "parse_dimension",
+    "COMMON": "parse_common",  # returns list; callers must handle
+    "ENTRY": "parse_entry",
+    "NAMELIST": "parse_namelist",
+    "PARAMETER": "parse_parameter",
+    "IMPLICIT": "parse_implicit",
+    "EXTERNAL": "parse_external",
+    "INTRINSIC": "parse_intrinsic",
+    "EQUIVALENCE": "parse_equivalence",
+    "POINTER": "parse_pointer",
+    "IF": "parse_if",
+    "DO": "parse_do",
+    "GOTO": "parse_goto",
+    "GO": "parse_goto",
+    "CALL": "parse_call",
+    "RETURN": "parse_return",
+    "STOP": "parse_stop",
+    "PAUSE": "parse_pause",
+    "ALLOCATE": "parse_allocate",
+    "DEALLOCATE": "parse_deallocate",
+    "NULLIFY": "parse_nullify",
+    "FORMAT": "parse_format",
+    "ASSIGN": "parse_assign",
+    "USE": "parse_use",
+    "WHERE": "parse_where",
+    "FORALL": "parse_forall",
+    "SELECT": "_parse_select",
+    "WRITE": "parse_io",
+    "READ": "parse_io",
+}
+
+
+_CONTAINS_TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION",
+                           "COMPLEX", "LOGICAL", "CHARACTER", "BYTE",
+                           "DOUBLECOMPLEX")
+
+# Keywords that start a statement (anything else is an assignment).
+_ASSIGNMENT_KEYWORDS = frozenset((
+    "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
+    "CHARACTER", "BYTE", "DIMENSION", "COMMON", "PARAMETER", "IMPLICIT",
+    "SAVE", "EXTERNAL", "INTRINSIC", "DATA", "EQUIVALENCE", "POINTER",
+    "IF", "DO", "GOTO", "GO", "CALL", "RETURN", "STOP", "PAUSE",
+    "CONTINUE", "CYCLE", "EXIT", "END", "PROGRAM", "SUBROUTINE",
+    "FUNCTION", "MODULE", "READ", "WRITE", "PRINT",
+    "OPEN", "CLOSE", "REWIND", "BACKSPACE", "ENDFILE", "INQUIRE",
+    "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
+    "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
+    "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
+    "DOUBLECOMPLEX", "STRUCTURE", "RECORD",
+))
+
+# Type keywords usable as array-assignment variable names (TYPE(1) = expr).
+_TYPE_ASSIGNMENT_KEYWORDS = frozenset((
+    "INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX", "LOGICAL",
+    "CHARACTER", "BYTE", "DOUBLECOMPLEX", "TYPE",
+))
+
+
+def _append_type_members(tdecl, mem_decl, is_pointer: bool = False) -> None:
+    """Append TypeMember entries from a member declaration to *tdecl*."""
+    for vi in getattr(mem_decl, "variables", []):
+        tdecl.members.append(TypeMember(
+            name=vi.name,
+            var_type=mem_decl.var_type,
+            kind=mem_decl.kind,
+            char_len=vi.char_len or mem_decl.length,
+            dimension=list(vi.dimension) if vi.dimension else [],
+            initial_value=vi.initial_value,
+            is_pointer=is_pointer,
+        ))

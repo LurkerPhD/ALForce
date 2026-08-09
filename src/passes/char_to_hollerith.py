@@ -262,52 +262,53 @@ class CharToHollerithPass(Pass):
 
         transformed = 0
 
-        def _walk_body(body: list) -> None:
-            """Recursively walk a body list, transforming statements and expressions.
-
-            Variable types resolve via the scoped ``global_symbols`` (current
-            unit's own declarations), so same-named variables in other units
-            never interfere.
-            """
-            nonlocal transformed
-            for stmt in body:
-                # Handle assignments
-                if isinstance(stmt, HirAssignment):
-                    if _is_hollerith_assignment_candidate(stmt, global_symbols):
-                        _transform_assignment(stmt, global_symbols)
-                        transformed += 1
-                # Walk expressions embedded in statements (e.g., IF conditions)
-                for attr in ('condition', 'start', 'end', 'step',
-                             'while_condition', 'computed_expr',
-                             'expression', 'low', 'high',
-                             'target_substr_lo', 'target_substr_hi',
-                             'file_expr'):
-                    child_expr = getattr(stmt, attr, None)
-                    if isinstance(child_expr, HirExpr):
-                        transformed += _walk_expr(child_expr, global_symbols)
-                # Walk expression lists (I/O lists, etc.)
-                for attr in ('io_list',):
-                    expr_list = getattr(stmt, attr, None)
-                    if isinstance(expr_list, list):
-                        for child_expr in expr_list:
-                            if isinstance(child_expr, HirExpr):
-                                transformed += _walk_expr(child_expr, global_symbols)
-                # Walk nested bodies (IF blocks, DO loops, etc.)
-                for attr in ('then_body', 'else_body', 'body'):
-                    children = getattr(stmt, attr, None)
-                    if isinstance(children, list):
-                        _walk_body(children)
-
         for hu in hir_units:
             global_symbols.set_current_unit(hu.name.lower())
-            _walk_body(hu.body)
+            transformed += self._walk_body(hu.body, global_symbols)
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
                 global_symbols.set_current_unit(contained.name.lower())
-                _walk_body(contained.body)
+                transformed += self._walk_body(contained.body, global_symbols)
         global_symbols.set_current_unit(None)
 
         if transformed:
             dc.note("N005", f"Transformed {transformed} CHARACTER→Hollerith assignment(s)/expr(s)")
 
         return PassResult.success(input_data, diagnostics=dc)
+
+    def _walk_body(self, body: list, global_symbols) -> int:
+        """Transform CHARACTER→Hollerith in one body list; returns count.
+
+        Variable types resolve via the scoped ``global_symbols`` (current
+        unit's own declarations), so same-named variables in other units
+        never interfere.
+        """
+        transformed = 0
+        for stmt in body:
+            # Handle assignments
+            if isinstance(stmt, HirAssignment):
+                if _is_hollerith_assignment_candidate(stmt, global_symbols):
+                    _transform_assignment(stmt, global_symbols)
+                    transformed += 1
+            # Walk expressions embedded in statements (e.g., IF conditions)
+            for attr in ('condition', 'start', 'end', 'step',
+                         'while_condition', 'computed_expr',
+                         'expression', 'low', 'high',
+                         'target_substr_lo', 'target_substr_hi',
+                         'file_expr'):
+                child_expr = getattr(stmt, attr, None)
+                if isinstance(child_expr, HirExpr):
+                    transformed += _walk_expr(child_expr, global_symbols)
+            # Walk expression lists (I/O lists, etc.)
+            for attr in ('io_list',):
+                expr_list = getattr(stmt, attr, None)
+                if isinstance(expr_list, list):
+                    for child_expr in expr_list:
+                        if isinstance(child_expr, HirExpr):
+                            transformed += _walk_expr(child_expr, global_symbols)
+            # Walk nested bodies (IF blocks, DO loops, etc.)
+            for attr in ('then_body', 'else_body', 'body'):
+                children = getattr(stmt, attr, None)
+                if isinstance(children, list):
+                    transformed += self._walk_body(children, global_symbols)
+        return transformed

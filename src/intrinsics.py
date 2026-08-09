@@ -218,6 +218,30 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
 )
 
 
+# ── Builtin runtime subroutine arg-wrapping strategy ──────────────
+# Single source of truth for the lowering layer's ABI choice per builtin
+# runtime subroutine (the strategy *semantics* live in lowering).  Kept in
+# the intrinsic-name authority so a new builtin is registered here, not
+# duplicated across layers.
+BUILTIN_ARG_STRATEGY = {
+    "free":           "passthrough",
+    "flush":          "flush_special",
+    "fortran_flush":  "flush_special",
+    "etime":          "addr_for_scalar",
+    "date":           "deref_string",
+    "time":           "deref_string",
+    "cpu_time":       "passthrough",
+    "getenv":         "passthrough",
+    "get_environment_variable": "passthrough",
+    "exit":           "passthrough_zero",
+    "random_number":  "passthrough",
+    "date_and_time":  "deref_array_or_char",
+    "itime":          "addr_for_scalar",
+    "idate":          "addr_for_scalar",
+    "getarg":         "passthrough",
+}
+
+
 def runtime_name(fortran_name: str) -> str:
     """Return the C++ runtime function name for a Fortran intrinsic.
 

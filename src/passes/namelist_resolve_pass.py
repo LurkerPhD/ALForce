@@ -42,7 +42,7 @@ class NamelistResolvePass(Pass):
 
         return PassResult.success(input_data)
 
-    def _collect_groups(self, body: list, result: Dict[str, List[str]]):
+    def _collect_groups(self, body: list, result: Dict[str, List[str]]) -> None:
         for stmt in body:
             if isinstance(stmt, HirDeclaration) and stmt.var_type == "NAMELIST":
                 group_name = stmt.common_name.lower()
@@ -53,7 +53,7 @@ class NamelistResolvePass(Pass):
                 if isinstance(nested, list):
                     self._collect_groups(nested, result)
 
-    def _resolve_groups(self, body: list, nml_groups: Dict[str, List[str]]):
+    def _resolve_groups(self, body: list, nml_groups: Dict[str, List[str]]) -> None:
         for stmt in body:
             if isinstance(stmt, HirIoStmt) and stmt.nml_group:
                 group_key = stmt.nml_group.lower()

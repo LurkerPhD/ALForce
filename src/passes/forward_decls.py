@@ -16,6 +16,7 @@ from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
+from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable
 from src.passes.hir_utils import collect_func_calls
 
@@ -41,26 +42,109 @@ class ForwardDeclPass(Pass):
                           "module_rename_map", "func_def_file"}
     produces: Set[str] = {"_external_fwd_decls"}
 
-    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        from src.ast_nodes import INTRINSIC_NAMES
-        gs = ctx.global_symbols
-        h_units = ctx.hir_units or []
-        impl_types = ctx.implicit_types or {}
-        array_result_funcs = ctx.array_result_functions or set()
-        struct_names: Set[str] = set()
-        for file_defs in (ctx.struct_defs or {}).values():
-            for sd in file_defs:
-                struct_names.add(sd.name.lower())
+    def _emit_file_fwd_decls(self, source_path, file_id_map, file_call_targets,
+                              call_stmt_targets, external_names, func_def_file,
+                              all_param_names, h_unit_names, sf_names_by_source,
+                              struct_names, _resolve_ret, call_arg_counts,
+                              param_count_by_name, result, gs, all_units_lower):
+        """Emit fallback forward declarations for one source file."""
+        curr_norm = os.path.normpath(source_path)
+        decls: List[str] = []
+        seen: Set[str] = set()
+        local_targets = file_call_targets.get(source_path, set())
+        sf_call_stmts = call_stmt_targets.get(source_path, set())
+        decls.extend(self._extern_fwd_decls(
+            local_targets, sf_call_stmts, external_names, func_def_file,
+            all_param_names, h_unit_names, _resolve_ret, call_arg_counts,
+            gs, seen))
+        decls.extend(self._call_target_fwd_decls(
+            local_targets, func_def_file, all_units_lower, all_param_names,
+            sf_names_by_source, source_path, struct_names, seen, _resolve_ret,
+            param_count_by_name, call_arg_counts, gs))
 
-        # ── Build call arg counts ──
-        call_arg_counts: Dict[str, int] = {}
-        # Track which call targets have alternate returns (from call sites)
-        alt_return_targets: Set[str] = set()
-        for hu in h_units:
-            self._count_call_args(hu, call_arg_counts, gs)
-            self._collect_alt_return_targets(hu, alt_return_targets)
+        result[curr_norm] = decls
 
-        # ── Build all unit names (for exclusion) ──
+    def _extern_fwd_decls(self, local_targets, sf_call_stmts, external_names,
+                          func_def_file, all_param_names, h_unit_names,
+                          _resolve_ret, call_arg_counts, gs, seen) -> List[str]:
+        """Fallback decls for EXTERNAL-declared functions THIS FILE calls.
+
+        An EXTERNAL declaration shadows the intrinsic of the same name
+        (e.g. ``EXTERNAL WRITE`` + ``CALL WRITE(...)`` is a user subroutine
+        call), so no INTRINSIC_NAMES exclusion applies here.
+        """
+        decls: List[str] = []
+        for name in external_names:
+            if name not in local_targets:
+                continue
+            if name in func_def_file:
+                continue  # defined elsewhere → cross-file include handles it
+            if name in all_param_names:
+                continue
+            if name in h_unit_names:
+                continue
+            if name in sf_call_stmts:
+                # Called via CALL statement → subroutine → void return.
+                ret = "void"
+            else:
+                ret = _resolve_ret(name, gs[name])
+            n_args = call_arg_counts.get(name, 1)
+            sig = emit_abi_fwd_decl(ret, name, n_args)
+            if sig not in seen:
+                decls.append(sig)
+                seen.add(sig)
+        return decls
+
+    def _call_target_fwd_decls(self, local_targets, func_def_file,
+                               all_units_lower, all_param_names,
+                               sf_names_by_source, source_path, struct_names,
+                               seen, _resolve_ret, param_count_by_name,
+                               call_arg_counts, gs) -> List[str]:
+        """Fallback decls for call targets undefined anywhere in the conversion."""
+        decls: List[str] = []
+        for cname in sorted(local_targets):
+            if cname in func_def_file:
+                continue  # defined elsewhere → cross-file include handles it
+            if cname in all_units_lower:
+                continue  # contained function (lambda, not ABI-exported)
+            if cname in all_param_names:
+                continue  # dummy argument (function pointer)
+            if cname in sf_names_by_source.get(source_path, set()):
+                continue  # statement function defined in THIS file (lambda)
+            if cname in struct_names:
+                continue
+            if any(cname in s for s in seen):
+                continue
+            ret = _resolve_ret(cname, gs.get(cname))
+            n_args = param_count_by_name.get(cname,
+                                             call_arg_counts.get(cname, 1))
+            sig = emit_abi_fwd_decl(ret, cname, n_args)
+            decls.append(sig)
+            seen.add(sig)
+        return decls
+
+    @staticmethod
+    def _collect_external_arg_targets(s, tset, cst, gs) -> None:
+        """Record EXTERNAL procedures passed as call arguments.
+
+        E.g. ``CALL INVP3(NORM11, SUB1, ...)`` — the argument is a function
+        reference, so its forward declaration must be emitted even though it
+        is never directly CALLed.  The symbol table (is_external) is the
+        semantic authority.
+        """
+        for _a in getattr(s, 'args', []):
+            _ae = getattr(_a, 'expr', _a)
+            if isinstance(_ae, HirVariable) \
+                    and getattr(_ae, 'name', ''):
+                _an = _ae.name.lower()
+                _asym = gs.lookup(_an)
+                if _asym and getattr(_asym, 'is_external', False):
+                    tset.add(_an)
+                    cst.add(_an)
+
+    @staticmethod
+    def _collect_unit_and_external_names(h_units, gs, all_param_names):
+        """Build lowercased unit/contained/ENTRY/EXTERNAL name sets."""
         all_units_lower = {hu.name.lower() for hu in h_units if hu.name}
         # Separate set of locally-defined unit names (before adding EXTERNAL below)
         h_unit_names = set(all_units_lower)
@@ -75,11 +159,6 @@ class ForwardDeclPass(Pass):
             for entry in getattr(hu, 'entries', []):
                 all_units_lower.add(entry.name.lower())
                 h_unit_names.add(entry.name.lower())
-        # Also add EXTERNAL-declared functions
-        all_param_names: Set[str] = set()
-        for hu in h_units:
-            for hp in hu.params:
-                all_param_names.add(hp.name.lower())
         # EXTERNAL shadows the intrinsic of the same name: the name is a
         # user procedure (subroutine/function defined outside this unit),
         # not the runtime intrinsic.  Kept so the intrinsic filter below
@@ -89,12 +168,15 @@ class ForwardDeclPass(Pass):
             if getattr(sym, 'is_external', False) and name not in all_param_names:
                 all_units_lower.add(name)
                 external_lower.add(name)
+        return all_units_lower, h_unit_names, external_lower
 
-        # ── Collect call targets per source file ──
+    @staticmethod
+    def _collect_file_call_targets(h_units, gs, ctx, external_lower):
+        """Collect per-source-file CALL/function targets for fallback decls."""
+        from src.ast_nodes import INTRINSIC_NAMES
         # Only functions a file actually calls may get a fallback decl;
         # functions defined elsewhere are handled via cross-file #include.
         interface_map: Dict[str, list] = ctx.interface_map or {}
-        func_def_file: Dict[str, str] = ctx.func_def_file or {}
         file_call_targets: Dict[str, Set[str]] = {}
         # CALL-statement targets per file (subroutine calls), never filtered
         # by INTRINSIC_NAMES — used to resolve the return type of an
@@ -110,20 +192,7 @@ class ForwardDeclPass(Pass):
                     cst.add(s.name.lower())
                 collect_func_calls(s, tset, include_names=external_lower,
                                    call_stmt_result=cst)
-                # EXTERNAL procedures passed as call arguments (e.g.
-                # CALL INVP3(NORM11, SUB1, ...)) — the argument is a
-                # function reference, so its forward declaration must be
-                # emitted even though it is never directly CALLed.  The
-                # symbol table (is_external) is the semantic authority.
-                for _a in getattr(s, 'args', []):
-                    _ae = getattr(_a, 'expr', _a)
-                    if isinstance(_ae, HirVariable) \
-                            and getattr(_ae, 'name', ''):
-                        _an = _ae.name.lower()
-                        _asym = gs.lookup(_an)
-                        if _asym and getattr(_asym, 'is_external', False):
-                            tset.add(_an)
-                            cst.add(_an)
+                ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)
         # Remove interface names — they are not real callable functions
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).
@@ -140,7 +209,11 @@ class ForwardDeclPass(Pass):
             # emitted for them.
             file_call_targets[sf] -= (intrin_lower - external_lower)
             file_call_targets[sf] -= all_alias_names
+        return file_call_targets, call_stmt_targets
 
+    @staticmethod
+    def _build_indexed_lookups(h_units, impl_types, array_result_funcs):
+        """Prebuild O(1) lookup indexes used by return-type resolution."""
         # ── file_id is available directly on each HirUnit ──
         file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
 
@@ -185,12 +258,12 @@ class ForwardDeclPass(Pass):
                                        if hp.name and not hp.is_alternate_return]
                         hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
                         param_count_by_name[n] = len(real_params) + hidden
+        return (file_id_map, unit_by_name, entry_by_name,
+                impl_type_by_name, param_count_by_name)
 
-        # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
-        external_names = [name for name, sym in gs.items()
-                          if getattr(sym, 'is_external', False)]
-
-        # ── Statement function names + callee types per source file ──
+    @staticmethod
+    def _collect_stmt_func_callee_types(h_units, gs):
+        """Per-source statement-function names and callee return types."""
         # A statement function is local to its defining program unit, so the
         # role lives on the unit-scope symbol (see StatementFunctionPass).
         # Only calls made INSIDE that file resolve to the unit's lambda —
@@ -233,6 +306,19 @@ class ForwardDeclPass(Pass):
                 if _is_callee_like and getattr(_s, 'cpp_type', None) is not None:
                     file_callee_types.setdefault(sf, {}).setdefault(n, _s.cpp_type)
         gs.set_current_unit(None)
+        return sf_names_by_source, file_callee_types
+
+    def _emit_all_file_fwd_decls(self, h_units, file_id_map, file_call_targets,
+                                 call_stmt_targets, func_def_file,
+                                 all_param_names, h_unit_names, sf_names_by_source,
+                                 struct_names, impl_type_by_name, unit_by_name,
+                                 entry_by_name, alt_return_targets, array_result_funcs,
+                                 file_callee_types, call_arg_counts,
+                                 param_count_by_name, gs, all_units_lower) -> Dict[str, List[str]]:
+        """Emit per-source forward declarations with memoized return types."""
+        # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
+        external_names = [name for name, sym in gs.items()
+                          if getattr(sym, 'is_external', False)]
 
         # ── Memoized ret-type resolver ──
         # Keyed by (source_path, name): the caller unit-scope type is a
@@ -240,7 +326,7 @@ class ForwardDeclPass(Pass):
         # for a same-named call in another file.
         ret_memo: Dict[tuple, str] = {}
 
-        def _resolve_ret(name, sym):
+        def _resolve_ret(name, sym) -> str:
             _key = (source_path, name)
             if _key not in ret_memo:
                 caller_cpp = file_callee_types.get(source_path, {}).get(name)
@@ -250,66 +336,62 @@ class ForwardDeclPass(Pass):
                     caller_cpp_type=caller_cpp)
             return ret_memo[_key]
 
-        # ── Build decls per source file ──
         result: Dict[str, List[str]] = {}
         # Group h_units by source_path
         sources = sorted({hu.source_file or "_unknown_" for hu in h_units})
         for source_path in sources:
-            curr_norm = os.path.normpath(source_path)
-            file_id = file_id_map.get(source_path, "")
-            decls: List[str] = []
-            seen: Set[str] = set()
-            local_targets = file_call_targets.get(source_path, set())
+            self._emit_file_fwd_decls(
+                source_path, file_id_map, file_call_targets,
+                call_stmt_targets, external_names, func_def_file,
+                all_param_names, h_unit_names, sf_names_by_source,
+                struct_names, _resolve_ret, call_arg_counts,
+                param_count_by_name, result, gs, all_units_lower)
+        return result
 
-            # (A) EXTERNAL-declared functions THIS FILE calls and that are
-            # not defined anywhere in the conversion → fallback decl.
-            # An EXTERNAL declaration shadows the intrinsic of the same name
-            # (e.g. ``EXTERNAL WRITE`` + ``CALL WRITE(...)`` is a user
-            # subroutine call), so no INTRINSIC_NAMES exclusion applies here.
-            sf_call_stmts = call_stmt_targets.get(source_path, set())
-            for name in external_names:
-                if name not in local_targets:
-                    continue
-                if name in func_def_file:
-                    continue  # defined elsewhere → cross-file include handles it
-                if name in all_param_names:
-                    continue
-                if name in h_unit_names:
-                    continue
-                if name in sf_call_stmts:
-                    # Called via CALL statement → subroutine → void return.
-                    # A CALL target is never an intrinsic I/O statement.
-                    ret = "void"
-                else:
-                    ret = _resolve_ret(name, gs[name])
-                n_args = call_arg_counts.get(name, 1)
-                sig = emit_abi_fwd_decl(ret, name, n_args)
-                if sig not in seen:
-                    decls.append(sig)
-                    seen.add(sig)
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        gs = ctx.global_symbols
+        h_units = ctx.hir_units or []
+        impl_types = ctx.implicit_types or {}
+        array_result_funcs = ctx.array_result_functions or set()
+        struct_names: Set[str] = set()
+        for file_defs in (ctx.struct_defs or {}).values():
+            for sd in file_defs:
+                struct_names.add(sd.name.lower())
 
-            # (B) Call targets THIS FILE calls that are undefined anywhere
-            # in the conversion → fallback decl at the call site.
-            for cname in sorted(local_targets):
-                if cname in func_def_file:
-                    continue  # defined elsewhere → cross-file include handles it
-                if cname in all_units_lower:
-                    continue  # contained function (lambda, not ABI-exported)
-                if cname in all_param_names:
-                    continue  # dummy argument (function pointer)
-                if cname in sf_names_by_source.get(source_path, set()):
-                    continue  # statement function defined in THIS file (lambda)
-                if cname in struct_names:
-                    continue
-                if any(cname in s for s in seen):
-                    continue
-                ret = _resolve_ret(cname, gs.get(cname))
-                n_args = param_count_by_name.get(cname, call_arg_counts.get(cname, 1))
-                sig = emit_abi_fwd_decl(ret, cname, n_args)
-                decls.append(sig)
-                seen.add(sig)
+        # ── Build call arg counts ──
+        call_arg_counts: Dict[str, int] = {}
+        # Track which call targets have alternate returns (from call sites)
+        alt_return_targets: Set[str] = set()
+        for hu in h_units:
+            self._count_call_args(hu, call_arg_counts, gs)
+            self._collect_alt_return_targets(hu, alt_return_targets)
 
-            result[curr_norm] = decls
+        # ── Build all unit names (for exclusion) ──
+        all_param_names: Set[str] = set()
+        for hu in h_units:
+            for hp in hu.params:
+                all_param_names.add(hp.name.lower())
+        all_units_lower, h_unit_names, external_lower = \
+            self._collect_unit_and_external_names(h_units, gs, all_param_names)
+
+        file_call_targets, call_stmt_targets = self._collect_file_call_targets(
+            h_units, gs, ctx, external_lower)
+        (file_id_map, unit_by_name, entry_by_name, impl_type_by_name,
+         param_count_by_name) = self._build_indexed_lookups(
+            h_units, impl_types, array_result_funcs)
+        sf_names_by_source, file_callee_types = \
+            self._collect_stmt_func_callee_types(h_units, gs)
+
+        # ── Build decls per source file ──
+        func_def_file: Dict[str, str] = ctx.func_def_file or {}
+        result = self._emit_all_file_fwd_decls(
+            h_units, file_id_map, file_call_targets,
+            call_stmt_targets, func_def_file,
+            all_param_names, h_unit_names, sf_names_by_source,
+            struct_names, impl_type_by_name, unit_by_name,
+            entry_by_name, alt_return_targets, array_result_funcs,
+            file_callee_types, call_arg_counts, param_count_by_name,
+            gs, all_units_lower)
 
         ctx._external_fwd_decls = result
         return PassResult.success(input_data)
@@ -323,35 +405,25 @@ class ForwardDeclPass(Pass):
         """Determine the C++ return type for a function name.
 
         All lookups are O(1) dict/set probes against prebuilt indexes
-        (no linear scans of the full HIR / implicit-types maps).
-
-        ``caller_cpp_type``: the calling unit's own declaration of *name*
-        (unit-scope symbol, e.g. ``INTEGER CFRUNC`` beside
-        ``EXTERNAL CFRUNC``).  It takes precedence over the global-scope
-        symbol: the unit's declaration is authoritative for how the call is
-        made, while the global EXTERNAL symbol carries no type.
+        (no linear scans).  ``caller_cpp_type`` (the calling unit's own
+        declaration of *name*) takes precedence over the global-scope
+        symbol: the unit's declaration is authoritative for the call.
         """
-        from src.cpp_ir.cpp_types import CppStringType
-
         # 0) Array-valued function → hidden-parameter ABI → void
         if array_result_funcs and name in array_result_funcs:
             return "void"
 
         # 0b) Caller unit-scope declaration (unit scope is authoritative)
         if caller_cpp_type is not None and not is_void_cpp_type(caller_cpp_type):
-            # CppStringType: CHARACTER function → hidden-parameter ABI → void
-            if isinstance(caller_cpp_type, CppStringType):
-                return "void"
-            if hasattr(caller_cpp_type, 'name'):
-                return caller_cpp_type.name
+            ret = ForwardDeclPass._cpp_type_ret_name(caller_cpp_type)
+            if ret is not None:
+                return ret
 
         # 1) From HirSymbol.cpp_type
         if sym and not is_void_cpp_type(sym.cpp_type):
-            # CppStringType: CHARACTER function → hidden-parameter ABI → void
-            if isinstance(sym.cpp_type, CppStringType):
-                return "void"
-            if hasattr(sym.cpp_type, 'name'):
-                return sym.cpp_type.name
+            ret = ForwardDeclPass._cpp_type_ret_name(sym.cpp_type)
+            if ret is not None:
+                return ret
 
         # 2) SUBROUTINE (with or without alternate returns)
         hu = unit_by_name.get(name)
@@ -373,16 +445,27 @@ class ForwardDeclPass(Pass):
         if ct is not None and hasattr(ct, 'name') and ct.name:
             return ct.name
 
-        # 5) Default IMPLICIT typing: I-N → integer, others → real.
-        #    (Per-unit IMPLICIT rules were already applied onto gs symbols by
-        #    ImplicitResolverPass; this fallback only covers names absent there.)
-        return "f2c_integer" if name and name[0] in 'ijklmn' else "f2c_real"
+        # 5) Default IMPLICIT typing (per-unit rules already applied to gs).
+        return default_implicit_type_name(name) if name else "f2c_real"
 
     @staticmethod
-    def _collect_alt_return_targets(hu, result: Set[str]):
+    def _cpp_type_ret_name(cpp_type) -> Optional[str]:
+        """C++ return-type name for a cpp_type; "void" for CHARACTER/void."""
+        from src.cpp_ir.cpp_types import CppStringType
+        if cpp_type is None or is_void_cpp_type(cpp_type):
+            return None
+        # CHARACTER function → hidden-parameter ABI → void
+        if isinstance(cpp_type, CppStringType):
+            return "void"
+        if hasattr(cpp_type, 'name'):
+            return cpp_type.name
+        return None
+
+    @staticmethod
+    def _collect_alt_return_targets(hu, result: Set[str]) -> None:
         """Collect names of call targets that have alternate return labels."""
         from src.hir.nodes import HirCall, HirFunctionCall
-        def _scan(n):
+        def _scan(n) -> None:
             if isinstance(n, HirCall) and n.alt_return_labels:
                 result.add(n.name.lower())
             if hasattr(n, 'args'):
@@ -402,7 +485,7 @@ class ForwardDeclPass(Pass):
             _scan(s)
 
     @staticmethod
-    def _count_call_args(hu, result: dict, gs: dict = None):
+    def _count_call_args(hu, result: dict, gs: dict = None) -> None:
         """Count max call args per function name, including hidden CHARACTER lengths.
 
         CHARACTER actual arguments resolve against the scanned unit's OWN
@@ -417,7 +500,7 @@ class ForwardDeclPass(Pass):
         if gs is not None and hasattr(gs, 'set_current_unit'):
             gs.set_current_unit(hu.name.lower() if hu.name else None)
         try:
-            def _scan(n):
+            def _scan(n) -> None:
                 if isinstance(n, (HirCall, HirFunctionCall)):
                     nm = n.name.lower()
                     cnt = len(n.args)

@@ -301,7 +301,7 @@ class PassPipeline:
     _completed: set = field(default_factory=set, repr=False)
     _produced: set = field(default_factory=set, repr=False)  # ctx fields produced so far
 
-    def add(self, p: Pass):
+    def add(self, p: Pass) -> None:
         self.passes.append(p)
 
     def run(self, ctx: PassContext, initial_input: Any,
@@ -334,17 +334,8 @@ class PassPipeline:
         data = initial_input
         agg_dc = DiagnosticCollector()
         for i, p in enumerate(self.passes):
-            # Check dependencies
-            unmet = self._unmet_deps(p)
-            if unmet:
-                if p.optional:
-                    print(f"[SKIP] {p.name} (unmet deps: {', '.join(sorted(unmet))})",
-                          file=sys.stderr)
-                    continue
-                else:
-                    print(f"[WARN] {p.name} running with unmet deps: "
-                          f"{', '.join(sorted(unmet))}", file=sys.stderr)
-
+            if not self._dependency_gate(p):
+                continue
             if self.debug:
                 self._dump_debug_snapshot(p.name, i, ctx, data)
             result = p.run(ctx, data)
@@ -354,13 +345,30 @@ class PassPipeline:
                 return result
             self._completed.add(p.name)
             self._produced.update(p.produces)
-            data = result.output
-
-            # ── Phase boundary: destroy raw AST after HIR is ready ──
-            if self.purge_ast_after_n_passes and i == self.purge_ast_after_n_passes - 1:
-                ctx._purge_ast_after_hir_conversion()
-                data = None  # AST consumed; Phase 2+ passes MUST use ctx.hir_units
+            data = self._maybe_purge_ast(i, ctx, result.output)
         return PassResult.success(data, diagnostics=agg_dc)
+
+    def _dependency_gate(self, p: Pass) -> bool:
+        """Emit skip/warn for unmet deps; returns True when the pass runs."""
+        import sys
+        unmet = self._unmet_deps(p)
+        if not unmet:
+            return True
+        if p.optional:
+            print(f"[SKIP] {p.name} (unmet deps: {', '.join(sorted(unmet))})",
+                  file=sys.stderr)
+            return False
+        print(f"[WARN] {p.name} running with unmet deps: "
+              f"{', '.join(sorted(unmet))}", file=sys.stderr)
+        return True
+
+    def _maybe_purge_ast(self, i: int, ctx: PassContext, data):
+        """Destroy the raw AST after the HIR bridge pass (Phase 2+ uses ctx)."""
+        if self.purge_ast_after_n_passes \
+                and i == self.purge_ast_after_n_passes - 1:
+            ctx._purge_ast_after_hir_conversion()
+            return None  # AST consumed; Phase 2+ passes MUST use ctx.hir_units
+        return data
 
     def _unmet_deps(self, p: Pass) -> Set[str]:
         """Return set of required ctx fields that have not yet been produced."""
@@ -404,7 +412,7 @@ class PassPipeline:
         return errors
 
     def _dump_debug_snapshot(self, pass_name: str, idx: int,
-                             ctx: PassContext, data: Any):
+                             ctx: PassContext, data: Any) -> None:
         """Dump intermediate JSON snapshot for debugging."""
         import json, os
         os.makedirs(self.debug_dir, exist_ok=True)
@@ -437,4 +445,3 @@ class PassPipeline:
         except (OSError, TypeError, ValueError) as e:
             import sys
             print(f"[WARN] Failed to write debug snapshot {fpath}: {e}", file=sys.stderr)
-

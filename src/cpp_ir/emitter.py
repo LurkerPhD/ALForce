@@ -20,7 +20,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch, CppCase,
     CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppDataInit, CppLambda, CppStructDef, CppStructMember,
+    CppLambda, CppStructDef, CppStructMember,
     CppWriteStmt, CppReadStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
@@ -45,7 +45,7 @@ def emit_type(t) -> str:
 
 # ── Statement / body emission helpers ───────────────────────────
 
-def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
+def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
     """Emit a variable declaration.  Uses ``init_expr`` exclusively.
 
     Legacy ``init`` strings are auto-converted to ``CppLiteral`` by
@@ -53,17 +53,7 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
     """
     if stmt.lead_comment:
         lines.append("    " * indent + f"// {stmt.lead_comment}")
-    prefix = ""
-    if stmt.is_constexpr:
-        prefix += "constexpr "
-    if stmt.is_static:
-        prefix += "static "
-    if stmt.is_const and not stmt.is_constexpr:
-        prefix += "const "
-    if stmt.is_extern:
-        prefix += "extern "
-    if stmt.alignas:
-        prefix += f"alignas({stmt.alignas}) "
+    prefix = _var_decl_prefix(stmt)
     cpp_type_str = emit_type(stmt.type)
     cpp_type = stmt.type
     comment = f"  // {stmt.comment}" if stmt.comment else ""
@@ -86,29 +76,12 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
             init = f" = {stmt.init_expr.render(emit_type)}"
         else:
             init = f"({dim_args})"
+        lines.append("    " * indent
+                     + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
     else:
-        # Structural check — the rendered type string is not a reliable
-        # string-identification source (audit finding 19): a
-        # common_ref<f2c::fstring<N>> also contains 'fstring' but is not
-        # a CppStringType.
-        is_string = isinstance(cpp_type, CppStringType)
-        if stmt.init_expr is not None:
-            init_val = stmt.init_expr.render(emit_type)
-            # CppStringType cannot be zero-initialized with {0} (ambiguous constructors)
-            if is_string and init_val == "{0}":
-                init = ""
-            else:
-                init = f" = {init_val}"
-        elif is_string:
-            lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name};{comment}")
-            return
-        elif stmt.init is not None:
-            init = f" = {stmt.init}"
-        else:
-            init = ""
-
-    comment = f"  // {stmt.comment}" if stmt.comment else ""
-    lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+        _emit_scalar_var_decl(stmt, prefix, cpp_type_str, cpp_type, comment,
+                              lines, indent)
+        return
     # Non-standard lower bounds → emit set_lbound calls after declaration
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         lbs = cpp_type.lower_bounds
@@ -118,7 +91,46 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int):
                     lines.append("    " * indent + f"{stmt.name}.set_lbound({dim_idx}, {lb});")
 
 
-def _emit_for(stmt: CppFor, lines: List[str], indent: int):
+def _var_decl_prefix(stmt) -> str:
+    """Compute the C++ declaration prefix (constexpr/static/const/extern/alignas)."""
+    prefix = ""
+    if stmt.is_constexpr:
+        prefix += "constexpr "
+    if stmt.is_static:
+        prefix += "static "
+    if stmt.is_const and not stmt.is_constexpr:
+        prefix += "const "
+    if stmt.is_extern:
+        prefix += "extern "
+    if stmt.alignas:
+        prefix += f"alignas({stmt.alignas}) "
+    return prefix
+
+
+def _emit_scalar_var_decl(stmt, prefix, cpp_type_str, cpp_type, comment,
+                          lines, indent) -> None:
+    """Emit a scalar (non-array) variable declaration."""
+    # Structural check — the rendered type string is not a reliable
+    # string-identification source: a common_ref<f2c::fstring<N>> also
+    # contains 'fstring' but is not a CppStringType.
+    is_string = isinstance(cpp_type, CppStringType)
+    if stmt.init_expr is not None:
+        init_val = stmt.init_expr.render(emit_type)
+        if is_string and init_val == "{0}":
+            init = ""  # CppStringType cannot be zero-initialized with {0}
+        else:
+            init = f" = {init_val}"
+    elif is_string:
+        lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name};{comment}")
+        return
+    elif stmt.init is not None:
+        init = f" = {stmt.init}"
+    else:
+        init = ""
+    lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+
+
+def _emit_for(stmt: CppFor, lines: List[str], indent: int) -> None:
     """Emit a for loop."""
     cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"for ({stmt.init}; {cond}; {stmt.incr})" + " {")
@@ -127,7 +139,7 @@ def _emit_for(stmt: CppFor, lines: List[str], indent: int):
     lines.append("    " * indent + "}")
 
 
-def _emit_while(stmt: CppWhile, lines: List[str], indent: int):
+def _emit_while(stmt: CppWhile, lines: List[str], indent: int) -> None:
     """Emit a while loop."""
     cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"while ({cond})" + " {")
@@ -136,7 +148,7 @@ def _emit_while(stmt: CppWhile, lines: List[str], indent: int):
     lines.append("    " * indent + "}")
 
 
-def _emit_if(stmt: CppIf, lines: List[str], indent: int):
+def _emit_if(stmt: CppIf, lines: List[str], indent: int) -> None:
     """Emit an if statement."""
     cond = stmt.cond_obj.render(emit_type) if stmt.cond_obj else ""
     lines.append("    " * indent + f"if ({cond})" + " {")
@@ -161,7 +173,7 @@ def _emit_if(stmt: CppIf, lines: List[str], indent: int):
         lines.append("    " * indent + "}")
 
 
-def _emit_else_chain(else_body: List, lines: List[str], indent: int):
+def _emit_else_chain(else_body: List, lines: List[str], indent: int) -> None:
     """Emit the tail of an else-if chain (else / else if ...)."""
     if not else_body:
         lines.append("    " * indent + "}")
@@ -180,7 +192,7 @@ def _emit_else_chain(else_body: List, lines: List[str], indent: int):
         lines.append("    " * indent + "}")
 
 
-def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
+def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int) -> None:
     """Emit a switch statement."""
     expr = stmt.expr_obj.render(emit_type) if stmt.expr_obj else ""
     lines.append("    " * indent + f"switch ({expr})" + " {")
@@ -197,7 +209,7 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int):
     lines.append("    " * indent + "}")
 
 
-def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
+def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int) -> None:
     """Emit a global variable declaration."""
     prefix = ""
     if stmt.is_constexpr:
@@ -228,7 +240,7 @@ def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int):
     lines.append("    " * indent + f"{prefix}{type_str} {stmt.name}{init};")
 
 
-def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
+def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     """Emit a WRITE/PRINT I/O statement.
 
     Generates the appropriate f2c::write(...) chain based on the statement's
@@ -247,40 +259,59 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         lines.append(I + "".join(nml_parts) + ";")
         return
 
-    # ── Build the write chain ──
-    # fmt is already C++-native: lowering converts Fortran formats to C++
-    # string literals when constructing CppIR (io_hir.fortran_fmt_to_cpp).
-    # Use fmt_expr (function call / expression) if present, else string fmt
+    # fmt is already C++-native (io_hir.fortran_fmt_to_cpp).  Use fmt_expr
+    # (function call / expression) if present, else the string fmt.
     if stmt.fmt_expr is not None:
         fmt = stmt.fmt_expr.render(emit_type)
     if stmt.internal_file:
-        # Internal WRITE: f2c::sprintf(char_var, fmt), items;
-        # OR for substring: f2c::sprintf(char_var, lo, hi, fmt), items;
-        if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
-            lo_str = str(stmt.internal_file_lo) if isinstance(stmt.internal_file_lo, int) else stmt.internal_file_lo.render(emit_type)
-            hi_str = str(stmt.internal_file_hi) if isinstance(stmt.internal_file_hi, int) else stmt.internal_file_hi.render(emit_type)
-            if not fmt or fmt == "*":
-                chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str})"
-            else:
-                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str}, {fmt})'
-        else:
-            if not fmt or fmt == "*":
-                chain = f"{_RN('_SPRINTF')}({stmt.internal_file})"
-            else:
-                chain = f'{_RN('_SPRINTF')}({stmt.internal_file}, {fmt})'
-        item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
-        if item_renders:
-            lines.append(I + f"{chain}, {', '.join(item_renders)};")
-        else:
-            lines.append(I + f"{chain};")
+        _emit_internal_write(stmt, fmt, lines, I)
         return
 
     # ── External (file) WRITE ──
+    chain = _write_chain_str(stmt, unit, fmt)
+
+    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
+
+    if stmt.err_label or stmt.end_label:
+        _emit_write_label_handling(stmt, chain, item_renders, lines, I)
+    elif item_renders:
+        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(I + f"{chain};")
+
+
+def _emit_internal_write(stmt, fmt, lines, I) -> None:
+    """Emit an internal-file WRITE via ``f2c::sprintf`` (substring-aware)."""
+    if stmt.internal_file_lo is not None and stmt.internal_file_hi is not None:
+        lo_str = str(stmt.internal_file_lo) \
+            if isinstance(stmt.internal_file_lo, int) \
+            else stmt.internal_file_lo.render(emit_type)
+        hi_str = str(stmt.internal_file_hi) \
+            if isinstance(stmt.internal_file_hi, int) \
+            else stmt.internal_file_hi.render(emit_type)
+        if not fmt or fmt == "*":
+            chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str})"
+        else:
+            chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {lo_str}, {hi_str}, {fmt})"
+    else:
+        if not fmt or fmt == "*":
+            chain = f"{_RN('_SPRINTF')}({stmt.internal_file})"
+        else:
+            chain = f"{_RN('_SPRINTF')}({stmt.internal_file}, {fmt})"
+    item_renders = [item.render(emit_type)
+                    for item in stmt.items if item is not None]
+    if item_renders:
+        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(I + f"{chain};")
+
+
+def _write_chain_str(stmt, unit, fmt) -> str:
+    """Build the ``f2c::write`` chain prefix with specifier modifiers."""
     chain = f"{_RN('write')}({unit}"
     if fmt and fmt != "*":
         chain += f", {fmt}"
     chain += ")"
-
     if stmt.unformatted:
         chain += ".unformatted()"
     if stmt.rec:
@@ -289,42 +320,41 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int):
         chain += f".iostat({stmt.iostat_var})"
     if stmt.advance and stmt.advance.upper() == "NO":
         chain += '.advance("NO")'
+    return chain
 
-    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
 
-    if stmt.err_label or stmt.end_label:
-        if stmt.iostat_var:
-            # With IOSTAT: destructor sets iostat_var at end of full expression.
-            # Use the chain inline; after the semicolon, iostat_var has been set.
-            if item_renders:
-                lines.append(I + f"{chain}, {', '.join(item_renders)};")
-            else:
-                lines.append(I + f"{chain};")
-            if stmt.end_label:
-                lines.append(I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
-            if stmt.err_label:
-                lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
+def _emit_write_label_handling(stmt, chain, item_renders, lines, I) -> None:
+    """Emit a WRITE with ERR/END label branches (iostat-aware)."""
+    if stmt.iostat_var:
+        # With IOSTAT the destructor sets iostat_var at the end of the full
+        # expression; use the chain inline (iostat_var is set after `;`).
+        if item_renders:
+            lines.append(I + f"{chain}, {', '.join(item_renders)};")
         else:
-            # No IOSTAT: hold builder via universal ref to extend lifetime,
-            # check ok() after writing.  Use block scope so multiple such
-            # statements in the same scope don't conflict on variable name.
-            var = "_f2c_w"
-            lines.append(I + "{")
-            lines.append(I + f"    auto&& {var} = {chain};")
-            if item_renders:
-                lines.append(I + f"    {var}, {', '.join(item_renders)};")
-            if stmt.end_label:
-                lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
-            if stmt.err_label:
-                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
-            lines.append(I + "}")
-    elif item_renders:
-        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+            lines.append(I + f"{chain};")
+        if stmt.end_label:
+            lines.append(
+                I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
+        if stmt.err_label:
+            lines.append(
+                I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
     else:
-        lines.append(I + f"{chain};")
+        # No IOSTAT: hold the builder via universal ref to extend lifetime,
+        # check ok() after writing.  Block scope so multiple such statements
+        # in the same scope don't conflict on the variable name.
+        var = "_f2c_w"
+        lines.append(I + "{")
+        lines.append(I + f"    auto&& {var} = {chain};")
+        if item_renders:
+            lines.append(I + f"    {var}, {', '.join(item_renders)};")
+        if stmt.end_label:
+            lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+        if stmt.err_label:
+            lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
+        lines.append(I + "}")
 
 
-def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
+def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
     """Emit a READ I/O statement.
 
     Generates: f2c::read(unit, fmt).rec(rec).iostat(ios), items;
@@ -346,37 +376,58 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
 
     # ── Internal READ ──
     if stmt.internal_file:
-        if not fmt or fmt == "*":
-            chain = _RN("_SSCANF") + "(" + stmt.internal_file + ")"
-        else:
-            chain = f"{_RN('_SSCANF')}({stmt.internal_file}, {fmt})"
-        if stmt.iostat_var:
-            chain += f".iostat({stmt.iostat_var})"
-        item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
-        if stmt.err_label or stmt.end_label:
-            # Use block scope so multiple internal READs can coexist.
-            var = "_f2c_rd"
-            lines.append(I + "{")
-            lines.append(I + f"    auto {var} = {chain};")
-            if item_renders:
-                lines.append(I + f"    {var}, {', '.join(item_renders)};")
-            if stmt.end_label:
-                lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
-            if stmt.err_label:
-                lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
-            lines.append(I + "}")
-        elif item_renders:
-            lines.append(I + f"{chain}, {', '.join(item_renders)};")
-        else:
-            lines.append(I + f"{chain};")
+        _emit_internal_read(stmt, fmt, lines, I)
         return
 
     # ── External (file) READ ──
+    chain = _read_chain_str(stmt, unit, fmt)
+
+    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
+
+    if stmt.err_label or stmt.end_label:
+        _emit_read_label_handling(stmt, chain, item_renders, lines, I)
+    elif item_renders:
+        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(I + f"{chain};")
+
+
+def _emit_internal_read(stmt, fmt, lines, I) -> None:
+    """Emit an internal-file READ via ``f2c::sscanf``."""
+    if not fmt or fmt == "*":
+        chain = _RN("_SSCANF") + "(" + stmt.internal_file + ")"
+    else:
+        chain = f"{_RN('_SSCANF')}({stmt.internal_file}, {fmt})"
+    if stmt.iostat_var:
+        chain += f".iostat({stmt.iostat_var})"
+    item_renders = [item.render(emit_type)
+                    for item in stmt.items if item is not None]
+    if stmt.err_label or stmt.end_label:
+        # Block scope so multiple internal READs can coexist.
+        var = "_f2c_rd"
+        lines.append(I + "{")
+        lines.append(I + f"    auto {var} = {chain};")
+        if item_renders:
+            lines.append(I + f"    {var}, {', '.join(item_renders)};")
+        if stmt.end_label:
+            lines.append(
+                I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+        if stmt.err_label:
+            lines.append(
+                I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
+        lines.append(I + "}")
+    elif item_renders:
+        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+    else:
+        lines.append(I + f"{chain};")
+
+
+def _read_chain_str(stmt, unit, fmt) -> str:
+    """Build the ``f2c::read`` chain prefix with specifier modifiers."""
     chain = f"{_RN('read')}({unit}"
     if fmt and fmt != "*":
         chain += f", {fmt}"
     chain += ")"
-
     if stmt.unformatted:
         chain += ".unformatted()"
     if stmt.rec:
@@ -385,32 +436,26 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int):
         chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
         chain += f".iostat({stmt.iostat_var})"
+    return chain
 
-    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
 
-    has_err = bool(stmt.err_label or stmt.end_label)
-    if has_err:
-        # Use block scope so multiple READs with err/end in the same
-        # function scope can each use the same builder variable name.
-        var = "_f2c_r"
-        lines.append(I + "{")
-        lines.append(I + f"    auto {var} = {chain};")
-        if item_renders:
-            lines.append(I + f"    {var}, {', '.join(item_renders)};")
-        else:
-            lines.append(I + f"    {var}._consume_record();")
-        if stmt.end_label:
-            lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
-        if stmt.err_label:
-            lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
-        lines.append(I + "}")
-    elif item_renders:
-        lines.append(I + f"{chain}, {', '.join(item_renders)};")
+def _emit_read_label_handling(stmt, chain, item_renders, lines, I) -> None:
+    """Emit a READ with ERR/END label branches (block-scoped builder)."""
+    var = "_f2c_r"
+    lines.append(I + "{")
+    lines.append(I + f"    auto {var} = {chain};")
+    if item_renders:
+        lines.append(I + f"    {var}, {', '.join(item_renders)};")
     else:
-        lines.append(I + f"{chain};")
+        lines.append(I + f"    {var}._consume_record();")
+    if stmt.end_label:
+        lines.append(I + f"    if ({var}.was_eof()) goto label_{stmt.end_label};")
+    if stmt.err_label:
+        lines.append(I + f"    if (!{var}.ok()) goto label_{stmt.err_label};")
+    lines.append(I + "}")
 
 
-def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int):
+def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
     """Emit an OPEN statement as a method chain."""
     I = "    " * indent
     if stmt.newunit_var:
@@ -451,7 +496,7 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int):
         lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
 
 
-def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int):
+def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int) -> None:
     """Emit a CLOSE statement."""
     I = "    " * indent
     if stmt.status:
@@ -460,7 +505,7 @@ def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int):
         lines.append(I + f"{_RN('close')}({stmt.unit});")
 
 
-def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int):
+def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:
     """Emit an INQUIRE statement."""
     I = "    " * indent
     if stmt.file_expr:
@@ -500,7 +545,7 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int):
         lines.append(I + chain + ";")
 
 
-def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int):
+def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int) -> None:
     """Emit a REWIND statement."""
     I = "    " * indent
     has_err = bool(stmt.err_label)
@@ -517,7 +562,7 @@ def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int):
         lines.append(I + f"{_RN('rewind')}({stmt.unit});")
 
 
-def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int):
+def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int) -> None:
     """Emit a BACKSPACE statement."""
     I = "    " * indent
     has_err = bool(stmt.err_label)
@@ -534,13 +579,13 @@ def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int):
         lines.append(I + f"{_RN('backspace')}({stmt.unit});")
 
 
-def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int):
+def _emit_endfile(stmt: CppEndfileStmt, lines: List[str], indent: int) -> None:
     """Emit an ENDFILE statement."""
     I = "    " * indent
     lines.append(I + f"{_RN('endfile')}({stmt.unit});")
 
 
-def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int):
+def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:
     """Emit a WHERE construct as a for-loop with element-wise masking.
 
     Outer WHERE (``loop_bound`` non-empty)::
@@ -567,47 +612,38 @@ def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int):
         lines.append(I + "{")
         lines.append(I + f"    f2c_integer const _f2c_where_n = {stmt.loop_bound};")
         lines.append(I + f"    for (f2c_integer {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
-
-        if stmt.mask_var:
-            lines.append(I + f"        if ({stmt.mask_var}) {{")
-
-        for s in stmt.body:
-            _emit_statement(s, lines, indent + 3 if stmt.mask_var else indent + 2)
-
-        for ew in stmt.elsewhere:
-            if ew.mask:
-                lines.append(I + f"        }} else if ({ew.mask}) {{")
-            else:
-                lines.append(I + f"        }} else {{")
-            for s in ew.body:
-                _emit_statement(s, lines, indent + 3)
-
-        if stmt.mask_var:
-            lines.append(I + "        }")
-
+        _emit_where_chain(stmt, lines, I, indent + 3, indent + 2,
+                          indent + 3, "        ")
         lines.append(I + "    }")
         lines.append(I + "}")
     else:
         # ── Nested WHERE: if-else chain only (no loop) ──
-        if stmt.mask_var:
-            lines.append(I + f"if ({stmt.mask_var}) {{")
+        _emit_where_chain(stmt, lines, I, indent + 1, indent,
+                          indent + 1, "")
 
+
+def _emit_where_chain(stmt, lines, I, body_indent, body_indent_nomask,
+                      else_indent, pad) -> None:
+    """Emit the WHERE if-else chain (mask + ELSEWHERE branches)."""
+    if stmt.mask_var:
+        lines.append(I + f"{pad}if ({stmt.mask_var}) {{")
         for s in stmt.body:
-            _emit_statement(s, lines, indent + 1 if stmt.mask_var else indent)
+            _emit_statement(s, lines, body_indent)
+    else:
+        for s in stmt.body:
+            _emit_statement(s, lines, body_indent_nomask)
+    for ew in stmt.elsewhere:
+        if ew.mask:
+            lines.append(I + f"{pad}}} else if ({ew.mask}) {{")
+        else:
+            lines.append(I + f"{pad}}} else {{")
+        for s in ew.body:
+            _emit_statement(s, lines, else_indent)
+    if stmt.mask_var:
+        lines.append(I + f"{pad}}}")
 
-        for ew in stmt.elsewhere:
-            if ew.mask:
-                lines.append(I + f"}} else if ({ew.mask}) {{")
-            else:
-                lines.append(I + f"}} else {{")
-            for s in ew.body:
-                _emit_statement(s, lines, indent + 1)
 
-        if stmt.mask_var:
-            lines.append(I + "}")
-
-
-def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int):
+def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int) -> None:
     """Emit a FORALL construct as nested for-loops."""
     I = "    " * indent
     lines.append(I + "{")
@@ -624,155 +660,121 @@ def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int):
     lines.append(I + "}")
 
 
-def _emit_statement(stmt: CppStatement, lines: List[str], indent: int):
+def _emit_statement(stmt: CppStatement, lines: List[str], indent: int) -> None:
     """Dispatch to the right emitter based on type."""
-    if isinstance(stmt, CppCompound):
-        lines.append("    " * indent + "{")
-        for s in stmt.stmts:
-            _emit_statement(s, lines, indent + 1)
-        lines.append("    " * indent + "}")
-    elif isinstance(stmt, CppVarDecl):
-        _emit_var_decl(stmt, lines, indent)
-    elif isinstance(stmt, CppExprStmt):
-        lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
-    elif isinstance(stmt, CppReturn):
-        if stmt.value_expr is not None:
-            lines.append("    " * indent + f"return {stmt.value_expr.render(emit_type)};")
-        else:
-            lines.append("    " * indent + "return;")
-    elif isinstance(stmt, CppFor):
-        _emit_for(stmt, lines, indent)
-    elif isinstance(stmt, CppWhile):
-        _emit_while(stmt, lines, indent)
-    elif isinstance(stmt, CppIf):
-        _emit_if(stmt, lines, indent)
-    elif isinstance(stmt, CppGoto):
-        if stmt.name:
-            lines.append("    " * indent + f"goto {stmt.name};")
-        else:
-            lines.append("    " * indent + f"goto label_{stmt.label};")
-    elif isinstance(stmt, CppContinue):
-        lines.append("    " * indent + "continue;")
-    elif isinstance(stmt, CppBreak):
-        lines.append("    " * indent + "break;")
-    elif isinstance(stmt, CppLabel):
-        if stmt.name:
-            lines.append("    " * (indent - 1) + f"{stmt.name}:;")
-        else:
-            lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
-    elif isinstance(stmt, CppSwitch):
-        _emit_switch(stmt, lines, indent)
-    elif isinstance(stmt, CppGlobalVar):
-        _emit_global_var(stmt, lines, indent)
-    elif isinstance(stmt, CppLambda):
-        ret = ""
-        if stmt.return_type:
-            ret = f" -> {emit_type(stmt.return_type)}"
-        params = ", ".join(
-            f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
-            else f"{emit_type(p.type)} {p.name}"
-            for p in stmt.params)
-        lines.append("    " * indent + f"auto {stmt.name} = [&]({params}){ret}" + " {")
-        # Void* dereference block (same as CppFunction)
-        deref_lines, _ = expand_void_params(stmt.params)
-        if deref_lines:
-            for dl in deref_lines:
-                lines.append("    " * (indent + 1) + dl)
-            lines.append("")
-        for s in stmt.body:
-            _emit_statement(s, lines, indent + 1)
-        lines.append("    " * indent + "};")
-    elif isinstance(stmt, CppDataInit):
-        lines.append("    " * indent + f"// DATA: {stmt.target} = {stmt.value}")
-    elif isinstance(stmt, CppWriteStmt):
-        _emit_write(stmt, lines, indent)
-    elif isinstance(stmt, CppReadStmt):
-        _emit_read(stmt, lines, indent)
-    elif isinstance(stmt, CppOpenStmt):
-        _emit_open(stmt, lines, indent)
-    elif isinstance(stmt, CppCloseStmt):
-        _emit_close(stmt, lines, indent)
-    elif isinstance(stmt, CppInquireStmt):
-        _emit_inquire(stmt, lines, indent)
-    elif isinstance(stmt, CppRewindStmt):
-        _emit_rewind(stmt, lines, indent)
-    elif isinstance(stmt, CppBackspaceStmt):
-        _emit_backspace(stmt, lines, indent)
-    elif isinstance(stmt, CppEndfileStmt):
-        _emit_endfile(stmt, lines, indent)
-    elif isinstance(stmt, CppWhereStmt):
-        _emit_where(stmt, lines, indent)
-    elif isinstance(stmt, CppForallStmt):
-        _emit_forall(stmt, lines, indent)
+    # Type → emitter registry (H10): replaces the 23-branch isinstance chain.
+    handler = _EMIT_STMT_DISPATCH.get(type(stmt))
+    if handler is not None:
+        handler(stmt, lines, indent)
+        return
+    # Unknown statement node: fail loudly instead of silently dropping
+    # it from the output (audit finding 20 — a silently skipped
+    # statement yields compiling-but-wrong C++).
+    raise PipelineError(
+        f"emitter: no emission rule for statement type "
+        f"{type(stmt).__name__}")
+
+
+def _emit_compound(stmt: CppCompound, lines: List[str], indent: int) -> None:
+    lines.append("    " * indent + "{")
+    for s in stmt.stmts:
+        _emit_statement(s, lines, indent + 1)
+    lines.append("    " * indent + "}")
+
+
+def _emit_expr_stmt(stmt: CppExprStmt, lines: List[str], indent: int) -> None:
+    lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
+
+
+def _emit_return(stmt: CppReturn, lines: List[str], indent: int) -> None:
+    if stmt.value_expr is not None:
+        lines.append("    " * indent + f"return {stmt.value_expr.render(emit_type)};")
     else:
-        # Unknown statement node: fail loudly instead of silently dropping
-        # it from the output (audit finding 20 — a silently skipped
-        # statement yields compiling-but-wrong C++).
-        raise PipelineError(
-            f"emitter: no emission rule for statement type "
-            f"{type(stmt).__name__}")
+        lines.append("    " * indent + "return;")
+
+
+def _emit_goto(stmt: CppGoto, lines: List[str], indent: int) -> None:
+    if stmt.name:
+        lines.append("    " * indent + f"goto {stmt.name};")
+    else:
+        lines.append("    " * indent + f"goto label_{stmt.label};")
+
+
+def _emit_continue(stmt: CppContinue, lines: List[str], indent: int) -> None:
+    lines.append("    " * indent + "continue;")
+
+
+def _emit_break(stmt: CppBreak, lines: List[str], indent: int) -> None:
+    lines.append("    " * indent + "break;")
+
+
+def _emit_label(stmt: CppLabel, lines: List[str], indent: int) -> None:
+    if stmt.name:
+        lines.append("    " * (indent - 1) + f"{stmt.name}:;")
+    else:
+        lines.append("    " * (indent - 1) + f"label_{stmt.label}:;")
+
+
+def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
+    ret = ""
+    if stmt.return_type:
+        ret = f" -> {emit_type(stmt.return_type)}"
+    params = ", ".join(
+        f"void* {param_void_ptr_name(p)}" if p.is_void_ptr
+        else f"{emit_type(p.type)} {p.name}"
+        for p in stmt.params)
+    lines.append("    " * indent + f"auto {stmt.name} = [&]({params}){ret}" + " {")
+    # Void* dereference block (same as CppFunction)
+    deref_lines, _ = expand_void_params(stmt.params)
+    if deref_lines:
+        for dl in deref_lines:
+            lines.append("    " * (indent + 1) + dl)
+        lines.append("")
+    for s in stmt.body:
+        _emit_statement(s, lines, indent + 1)
+    lines.append("    " * indent + "};")
+
+
+_EMIT_STMT_DISPATCH = {
+    CppCompound: _emit_compound,
+    CppVarDecl: _emit_var_decl,
+    CppExprStmt: _emit_expr_stmt,
+    CppReturn: _emit_return,
+    CppFor: _emit_for,
+    CppWhile: _emit_while,
+    CppIf: _emit_if,
+    CppGoto: _emit_goto,
+    CppContinue: _emit_continue,
+    CppBreak: _emit_break,
+    CppLabel: _emit_label,
+    CppSwitch: _emit_switch,
+    CppGlobalVar: _emit_global_var,
+    CppLambda: _emit_lambda,
+    CppWriteStmt: _emit_write,
+    CppReadStmt: _emit_read,
+    CppOpenStmt: _emit_open,
+    CppCloseStmt: _emit_close,
+    CppInquireStmt: _emit_inquire,
+    CppRewindStmt: _emit_rewind,
+    CppBackspaceStmt: _emit_backspace,
+    CppEndfileStmt: _emit_endfile,
+    CppWhereStmt: _emit_where,
+    CppForallStmt: _emit_forall,
+}
 
 
 # ── Function emission ───────────────────────────────────────────
 
-def _emit_function(func: CppFunction, lines: List[str], indent: int):
+def _emit_function(func: CppFunction, lines: List[str], indent: int) -> None:
     """Emit a function definition."""
     if func.comment:
         lines.append("    " * indent + f"// {func.comment}")
-    if func.is_constructor:
-        # BLOCK DATA initializers: per-unit unique name, static (internal
-        # linkage) so multiple converted BLOCK DATA units never collide at
-        # link time.  `static` inside `extern "C"` keeps internal linkage —
-        # the name is not part of the Fortran ABI surface.
-        lines.append("    " * indent +
-                     f"__attribute__((constructor)) static void {func.name}() {{")
-        for s in func.body:
-            _emit_statement(s, lines, indent + 1)
-        lines.append("    " * indent + "}")
+    if _emit_constructor_body(func, lines, indent):
         return
 
     ret = emit_type(func.return_type)
-    if func.is_program and len(func.params) >= 2:
-        params_str = "int argc, char** argv"
-        func_name = "main"
-    else:
-        def _param_str(p, used):
-            if func.is_bind_c:
-                # BIND(C): C calling convention — VALUE params by value,
-                # everything else as a typed pointer (by address).  The
-                # pointer keeps its `_p_` name so the in-body deref alias
-                # can use the plain Fortran name without collision.
-                if p.is_value or p.is_void_ptr is False:
-                    pname = p.name
-                    while pname in used:
-                        pname = pname + "_"
-                    used.add(pname)
-                    return f"{emit_type(p.type)} {pname}"
-                pname = param_void_ptr_name(p, used)
-                used.add(pname)
-                return f"{emit_type(p.type)}* {pname}"
-            if p.is_void_ptr:
-                pname = param_void_ptr_name(p, used)
-                used.add(pname)
-                return f"void* {pname}"
-            else:
-                base = f"{emit_type(p.type)} {p.name}"
-                if p.default_value is not None:
-                    base += f" = {p.default_value}"
-                return base
-        used_names = set()
-        params_str = ", ".join(_param_str(p, used_names) for p in func.params)
-    if func.is_program:
-        fn = "main"
-    elif func.is_bind_c:
-        # BIND(C): bare C symbol — no module prefix, no trailing underscore.
-        fn = func.name
-    elif func.module_name:
-        fn = f"F2C_ABI_MODULE({func.module_name}, {func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name})"
-    elif func.name.endswith('_') and len(func.name) > 1:
-        fn = f"F2C_ABI_PROC({func.name[:-1]})"
-    else:
-        fn = func.name
+    params_str = _emit_function_params(func)
+    fn = _emit_function_name(func)
     lines.append("    " * indent + f"{ret} {fn}({params_str})" + " {")
     i = indent + 1
 
@@ -796,20 +798,86 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
     for s in func.body:
         _emit_statement(s, lines, i)
 
-    # Ensure trailing return
+    _emit_trailing_return(func, lines, i)
+
+    lines.append("    " * indent + "}")
+
+
+def _emit_constructor_body(func, lines, indent) -> bool:
+    """Emit a BLOCK DATA constructor body; True when handled."""
+    if not func.is_constructor:
+        return False
+    # BLOCK DATA initializers: per-unit unique name, static (internal linkage)
+    # so multiple converted BLOCK DATA units never collide at link time.
+    # `static` inside `extern "C"` keeps internal linkage — the name is not
+    # part of the Fortran ABI surface.
+    lines.append("    " * indent +
+                 f"__attribute__((constructor)) static void {func.name}() {{")
+    for s in func.body:
+        _emit_statement(s, lines, indent + 1)
+    lines.append("    " * indent + "}")
+    return True
+
+
+def _emit_trailing_return(func, lines, indent) -> None:
+    """Ensure a function definition ends with a return statement."""
     has_return = any(isinstance(s, CppReturn) for s in func.body)
     is_void = is_void_cpp_type(func.return_type)
     if is_void and not has_return:
-        lines.append("    " * i + "return;")
+        lines.append("    " * indent + "return;")
     elif not is_void and not has_return:
         if func.is_program:
-            lines.append("    " * i + "return 0;")
+            lines.append("    " * indent + "return 0;")
         else:
-            # Function with non-void return: return the function variable
-            # (Fortran ABI: function name IS the return variable name)
-            lines.append("    " * i + f"return {func.name};")
+            # Fortran ABI: the function name IS the return variable name.
+            lines.append("    " * indent + f"return {func.name};")
 
-    lines.append("    " * indent + "}")
+
+def _emit_function_params(func) -> str:
+    """Build the parameter list string for a function definition."""
+    if func.is_program and len(func.params) >= 2:
+        return "int argc, char** argv"
+
+    def _param_str(p, used) -> str:
+        if func.is_bind_c:
+            # BIND(C): VALUE params by value, everything else a typed pointer
+            # (by address).  The pointer keeps its `_p_` name so the in-body
+            # deref alias can use the plain Fortran name without collision.
+            if p.is_value or p.is_void_ptr is False:
+                pname = p.name
+                while pname in used:
+                    pname = pname + "_"
+                used.add(pname)
+                return f"{emit_type(p.type)} {pname}"
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            return f"{emit_type(p.type)}* {pname}"
+        if p.is_void_ptr:
+            pname = param_void_ptr_name(p, used)
+            used.add(pname)
+            return f"void* {pname}"
+        base = f"{emit_type(p.type)} {p.name}"
+        if p.default_value is not None:
+            base += f" = {p.default_value}"
+        return base
+
+    used_names = set()
+    return ", ".join(_param_str(p, used_names) for p in func.params)
+
+
+def _emit_function_name(func) -> str:
+    """Compute the C++ symbol name for a function definition."""
+    if func.is_program:
+        return "main"
+    if func.is_bind_c:
+        return func.name  # bare C symbol — no module prefix/underscore
+    if func.module_name:
+        base = func.name[:-1] if func.name.endswith('_') \
+            and len(func.name) > 1 else func.name
+        return f"F2C_ABI_MODULE({func.module_name}, {base})"
+    if func.name.endswith('_') and len(func.name) > 1:
+        return f"F2C_ABI_PROC({func.name[:-1]})"
+    return func.name
 
 
 # ── Header emission ─────────────────────────────────────────────
@@ -817,7 +885,26 @@ def _emit_function(func: CppFunction, lines: List[str], indent: int):
 def emit_header(tu: CppTranslationUnit) -> str:
     """Emit the ``.h`` file."""
     lines: List[str] = []
-    guard = tu.header_name.upper().replace(".", "_") if tu.header_name else "HEADER_H"
+    guard = _emit_header_guard(tu, lines)
+    _emit_struct_defs(tu, lines)
+    # Forward declarations (wrapped in extern "C" for ABI linkage)
+    if tu.forward_decls:
+        lines.append('extern "C" {')
+        for fd in tu.forward_decls:
+            fds = fd if fd.endswith(';') else fd + ';'
+            lines.append(f"    {fds}")
+        lines.append("} // extern \"C\"")
+        lines.append("")
+    # Global vars (in header, as extern)
+    _emit_header_global_vars(tu, lines)
+    lines.append(f"#endif // {guard}")
+    return "\n".join(lines)
+
+
+def _emit_header_guard(tu, lines) -> str:
+    """Emit the include guard and runtime includes; returns the guard name."""
+    guard = tu.header_name.upper().replace(".", "_") \
+        if tu.header_name else "HEADER_H"
     if guard and guard[0].isdigit():
         guard = "F2C_" + guard
     lines.append(f"// Header for: {tu.source_path}")
@@ -832,27 +919,29 @@ def emit_header(tu: CppTranslationUnit) -> str:
         else:
             lines.append(f'#include "{inc}"')
     lines.append("")
-    if tu.struct_defs:
-        for sd in tu.struct_defs:
-            lines.append(f"struct {sd.name}" + " {")
-            for m in sd.members:
-                mtype = emit_type(m.type)
-                init = f" = {m.init}" if m.init else ""
-                if m.array_extents:
-                    lines.append(f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")
-                else:
-                    lines.append(f"    {mtype} {m.name}{init};")
-            lines.append("};")
-            lines.append("")
-    # Forward declarations (wrapped in extern "C" for ABI linkage)
-    if tu.forward_decls:
-        lines.append('extern "C" {')
-        for fd in tu.forward_decls:
-            fds = fd if fd.endswith(';') else fd + ';'
-            lines.append(f"    {fds}")
-        lines.append("} // extern \"C\"")
+    return guard
+
+
+def _emit_struct_defs(tu, lines) -> None:
+    """Emit struct definitions into the header lines."""
+    if not tu.struct_defs:
+        return
+    for sd in tu.struct_defs:
+        lines.append(f"struct {sd.name}" + " {")
+        for m in sd.members:
+            mtype = emit_type(m.type)
+            init = f" = {m.init}" if m.init else ""
+            if m.array_extents:
+                lines.append(
+                    f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")
+            else:
+                lines.append(f"    {mtype} {m.name}{init};")
+        lines.append("};")
         lines.append("")
-    # Global vars (in header, as extern)
+
+
+def _emit_header_global_vars(tu, lines) -> None:
+    """Emit file-scope global variable declarations into the header."""
     for gv in tu.global_vars:
         if gv.is_static and not gv.is_constexpr:
             continue
@@ -862,28 +951,25 @@ def emit_header(tu: CppTranslationUnit) -> str:
             prefix = "extern "
         else:
             prefix = ""
-        # Extern+init → extern declaration only (definition in .cpp)
+        # Extern+init → extern declaration only (definition lives in .cpp).
         if gv.is_extern and gv.init:
             lines.append(f"{prefix}{emit_type(gv.type)} {gv.name};")
-        else:
-            # Handle array types with known extents in header decl
-            gv_type = gv.type
-            if isinstance(gv_type, CppArrayType) and gv_type.extents:
-                dim_args = ", ".join(gv_type.extents)
-                if gv.init and gv.init != "{0}":
-                    if gv.init.startswith('{'):
-                        init = f" = {gv.init}"
-                    elif len(gv_type.extents) == 1:
-                        init = f"({dim_args}, {gv.init})"
-                    else:
-                        init = f" = {gv.init}"
+            continue
+        gv_type = gv.type
+        if isinstance(gv_type, CppArrayType) and gv_type.extents:
+            dim_args = ", ".join(gv_type.extents)
+            if gv.init and gv.init != "{0}":
+                if gv.init.startswith('{'):
+                    init = f" = {gv.init}"
+                elif len(gv_type.extents) == 1:
+                    init = f"({dim_args}, {gv.init})"
                 else:
-                    init = f"({dim_args})"
+                    init = f" = {gv.init}"
             else:
-                init = f" = {gv.init}" if gv.init else ""
-            lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init};")
-    lines.append(f"#endif // {guard}")
-    return "\n".join(lines)
+                init = f"({dim_args})"
+        else:
+            init = f" = {gv.init}" if gv.init else ""
+        lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init};")
 
 
 def emit_common_blocks_header(common_blocks: list) -> str:
@@ -901,16 +987,28 @@ def emit_common_blocks_header(common_blocks: list) -> str:
     storage.  Strong definitions (common_blocks.cpp) and Fortran BLOCK
     DATA symbols take precedence over common symbols.
     """
+    shim = (
+        "// Compiler-attribute shims: deepf2c targets GCC/Clang (ELF); "
+        "non-GNU compilers degrade to plain definitions.\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define F2C_ATTR_COMMON __attribute__((common))\n"
+        "#define F2C_ATTR_WEAK __attribute__((weak))\n"
+        "#else\n"
+        "#define F2C_ATTR_COMMON\n"
+        "#define F2C_ATTR_WEAK\n"
+        "#endif\n"
+    )
     lines = ["// Generated by deepf2c -- COMMON block common-symbol storage",
              "#pragma once",
              '#include <cstdint>',
+             shim,
              "",
              'extern "C" {']
     for cb in common_blocks:
         sym = cb.cpp_name
         sz = cb.size or 8
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
-        lines.append(f"    __attribute__((common)) char {sym}[{sz}];")
+        lines.append(f"    F2C_ATTR_COMMON char {sym}[{sz}];")
     lines.append("} // extern \"C\"")
     return "\n".join(lines)
 
@@ -933,14 +1031,26 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None,
     """
     if bd_blocks is None:
         bd_blocks = set()
+    shim = (
+        "// Compiler-attribute shims: deepf2c targets GCC/Clang (ELF); "
+        "non-GNU compilers degrade to plain definitions.\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define F2C_ATTR_COMMON __attribute__((common))\n"
+        "#define F2C_ATTR_WEAK __attribute__((weak))\n"
+        "#else\n"
+        "#define F2C_ATTR_COMMON\n"
+        "#define F2C_ATTR_WEAK\n"
+        "#endif\n"
+    )
     lines = ['// Generated by deepf2c -- COMMON block definitions',
+             shim,
              "",
              'extern "C" {']
     for cb in common_blocks:
         sym = cb.cpp_name
         sz = cb.size or 8
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
-        weak = " __attribute__((weak))" if cb.name in bd_blocks else ""
+        weak = " F2C_ATTR_WEAK" if cb.name in bd_blocks else ""
         lines.append(f"    char {sym}[{sz}]{weak};")
     lines.append("} // extern \"C\"")
     for cf in constructors or []:
@@ -953,10 +1063,9 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None,
 
 # ── Translation unit emission ───────────────────────────────────
 
-def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
-                          int_width: int = 4, real_width: int = 4) -> str:
-    """Emit the full ``.cpp`` file."""
-    lines: List[str] = []
+def _emit_translation_header(tu, compiler: str, int_width: int, real_width: int,
+                             lines: List[str]) -> None:
+    """Emit the generated-file banner, compiler macros, and includes."""
     lines.append(f"// Generated by deepf2c from: {tu.source_path}")
     lines.append(f"// Platform: linux, Compiler: {compiler}")
     lines.append("")
@@ -973,50 +1082,44 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
     lines.append(f'#include "{inc_name}"')
     lines.append("")
 
-    # Global vars: definitions in .cpp (extern+init or static)
-    for gv in tu.global_vars:
-        if gv.is_constexpr:
-            # constexpr goes in header only
-            continue
-        if gv.is_extern and not gv.init:
-            continue  # pure extern → header only
-        if not gv.is_static and not gv.init:
-            continue  # extern with no init → header only
-        prefix = ""
-        if gv.is_static:
-            prefix = "static "
-        if gv.alignas:
-            prefix = f"alignas({gv.alignas}) " + prefix
-        # Handle array types with known extents: use (extent) constructor syntax
-        # instead of = {0} (arr's initializer-list ctor is explicit).
-        # Raw C arrays (is_c_array) use `T name[N]` syntax — the name IS the
-        # storage, no runtime wrapper.
-        gv_type = gv.type
-        if isinstance(gv_type, CppArrayType) and gv_type.extents:
-            dim_args = ", ".join(gv_type.extents)
-            if gv_type.is_c_array:
-                elem_str = emit_type(gv_type.element_type)
-                lines.append(f"{prefix}{elem_str} {gv.name}[{dim_args}];")
-                continue
-            if gv.init and gv.init != "{0}":
-                if gv.init.startswith('{'):
-                    init_str = f" = {gv.init}"
-                elif len(gv_type.extents) == 1:
-                    init_str = f"({dim_args}, {gv.init})"
-                else:
-                    init_str = f" = {gv.init}"
-            else:
-                init_str = f"({dim_args})"
-        else:
-            if gv.init and gv.init != "{0}":
-                init_str = f" = {gv.init}"
-            else:
-                init_str = " = {}"
-        lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
-    if any(gv.is_static or (gv.init and not gv.is_constexpr) for gv in tu.global_vars):
-        lines.append("")
 
-    # Split: main() goes outside extern "C", everything else inside
+def _emit_global_var(gv, lines: List[str]) -> None:
+    """Emit one file-scope global variable definition."""
+    if gv.is_constexpr:
+        return  # constexpr goes in header only
+    if gv.is_extern and not gv.init:
+        return  # pure extern → header only
+    if not gv.is_static and not gv.init:
+        return  # extern with no init → header only
+    prefix = "static " if gv.is_static else ""
+    if gv.alignas:
+        prefix = f"alignas({gv.alignas}) " + prefix
+    # Array types use (extent) constructor syntax (arr's initializer-list
+    # ctor is explicit); raw C arrays use `T name[N]` — the name IS storage.
+    gv_type = gv.type
+    if isinstance(gv_type, CppArrayType) and gv_type.extents:
+        dim_args = ", ".join(gv_type.extents)
+        if gv_type.is_c_array:
+            lines.append(
+                f"{prefix}{emit_type(gv_type.element_type)} "
+                f"{gv.name}[{dim_args}];")
+            return
+        if gv.init and gv.init != "{0}":
+            if gv.init.startswith('{'):
+                init_str = f" = {gv.init}"
+            elif len(gv_type.extents) == 1:
+                init_str = f"({dim_args}, {gv.init})"
+            else:
+                init_str = f" = {gv.init}"
+        else:
+            init_str = f"({dim_args})"
+    else:
+        init_str = f" = {gv.init}" if gv.init and gv.init != "{0}" else " = {}"
+    lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
+
+
+def _split_program_funcs(tu) -> tuple:
+    """Split functions into main (program) and extern-C blocks."""
     main_funcs = []
     cblock_funcs = []
     for block in tu.extern_c_blocks:
@@ -1025,60 +1128,44 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
                 main_funcs.append(func)
             else:
                 cblock_funcs.append(func)
+    return main_funcs, cblock_funcs
 
-    # Collect all extern "C" content: forward decls + function definitions
-    extern_c_lines: List[str] = []
+
+def _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen: Set[str]) -> List[str]:
+    """Derive forward declarations from non-program function definitions."""
     from src.abi.calling import param_void_ptr_name as _pvn
-    fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
-
-    # Forward declarations derived from function definitions
+    lines: List[str] = []
     for func in cblock_funcs:
-        params = []
         used = set()
-        for p in func.params:
-            if func.is_bind_c:
-                # BIND(C): mirror the definition signature — VALUE by value,
-                # everything else a typed pointer (`T* _p_x`).
-                if p.is_value or p.is_void_ptr is False:
-                    pname = p.name
-                    if pname in used:
-                        i = 1
-                        while f"{pname}_{i}" in used:
-                            i += 1
-                        pname = f"{pname}_{i}"
-                    used.add(pname)
-                    params.append(f"{emit_type(p.type)} {pname}")
-                else:
-                    pname = _pvn(p, used)
-                    used.add(pname)
-                    params.append(f"{emit_type(p.type)}* {pname}")
-                continue
-            if p.is_void_ptr:
-                pname = _pvn(p, used)
-                used.add(pname)
-                params.append(f"void* {pname}")
-            else:
-                pname = p.name
-                if pname in used:
-                    i = 1
-                    while f"{pname}_{i}" in used:
-                        i += 1
-                    pname = f"{pname}_{i}"
-                used.add(pname)
-                params.append(f"{emit_type(p.type)} {pname}")
-        fn = func.name
-        if func.is_bind_c:
-            pass  # bare C name
-        elif func.module_name:
-            base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
-            fn = f"F2C_ABI_MODULE({func.module_name}, {base})"
-        elif not func.is_program and fn.endswith('_') and len(fn) > 1:
-            base = fn[:-1]
-            fn = f"F2C_ABI_PROC({base})"
+        params = [_fmt_fwd_param(p, used, _pvn, func.is_bind_c)
+                  for p in func.params]
+        fn = _abi_fwd_decl_name(func)
         fwd_text = f"{emit_type(func.return_type)} {fn}({', '.join(params)});"
         if fwd_text not in fwd_seen:
-            extern_c_lines.append(fwd_text)
+            lines.append(fwd_text)
             fwd_seen.add(fwd_text)
+    return lines
+
+
+def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
+                          int_width: int = 4, real_width: int = 4) -> str:
+    """Emit the full ``.cpp`` file."""
+    lines: List[str] = []
+    _emit_translation_header(tu, compiler, int_width, real_width, lines)
+
+    # Global vars: definitions in .cpp (extern+init or static)
+    for gv in tu.global_vars:
+        _emit_global_var(gv, lines)
+    if any(gv.is_static or (gv.init and not gv.is_constexpr)
+           for gv in tu.global_vars):
+        lines.append("")
+
+    # Split: main() goes outside extern "C", everything else inside
+    main_funcs, cblock_funcs = _split_program_funcs(tu)
+
+    # Collect all extern "C" content: forward decls + function definitions
+    fwd_seen: Set[str] = set(tu.forward_decls) if tu.forward_decls else set()
+    extern_c_lines = _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen)
 
     if extern_c_lines or cblock_funcs:
         lines.append('extern "C" {')
@@ -1123,6 +1210,49 @@ def emit_abi_fwd_decl(ret: str, name: str, n_args: int) -> str:
     return f"{ret} F2C_ABI_PROC({name})({args});"
 
 
+def _fmt_fwd_param(p, used_names, param_void_ptr_name, is_bind_c) -> str:
+    """Format one forward-declaration parameter, deduplicating names."""
+    if is_bind_c:
+        # BIND(C): mirror the definition signature — VALUE by value,
+        # everything else a typed pointer (`T* _p_x`).
+        if p.is_value or p.is_void_ptr is False:
+            pname = p.name
+            if pname in used_names:
+                i = 1
+                while f"{pname}_{i}" in used_names:
+                    i += 1
+                pname = f"{pname}_{i}"
+            used_names.add(pname)
+            return f"{emit_type(p.type)} {pname}"
+        pname = param_void_ptr_name(p, used_names)
+        used_names.add(pname)
+        return f"{emit_type(p.type)}* {pname}"
+    if p.is_void_ptr:
+        pname = param_void_ptr_name(p, used_names)
+        used_names.add(pname)
+        return f"void* {pname}"
+    pname = p.name
+    if pname in used_names:
+        i = 1
+        while f"{pname}_{i}" in used_names:
+            i += 1
+        pname = f"{pname}_{i}"
+    used_names.add(pname)
+    return f"{emit_type(p.type)} {pname}"
+
+
+def _abi_fwd_decl_name(func) -> str:
+    """Compute the C++ symbol name for a forward declaration."""
+    if func.is_bind_c:
+        return func.name  # bare C symbol name
+    if func.module_name:
+        base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
+        return f"F2C_ABI_MODULE({func.module_name}, {base})"
+    if func.name.endswith('_') and len(func.name) > 1:
+        return f"F2C_ABI_PROC({func.name[:-1]})"
+    return func.name
+
+
 def emit_fwd_decl(func, param_void_ptr_name) -> str:
     """Build a C++ forward declaration string from a CppFunction.
 
@@ -1138,45 +1268,9 @@ def emit_fwd_decl(func, param_void_ptr_name) -> str:
     used_names = set()
     params = []
     for p in func.params:
-        if func.is_bind_c:
-            # BIND(C): mirror the definition signature — VALUE by value,
-            # everything else a typed pointer (`T* _p_x`).
-            if p.is_value or p.is_void_ptr is False:
-                pname = p.name
-                if pname in used_names:
-                    i = 1
-                    while f"{pname}_{i}" in used_names:
-                        i += 1
-                    pname = f"{pname}_{i}"
-                used_names.add(pname)
-                params.append(f"{emit_type(p.type)} {pname}")
-            else:
-                pname = param_void_ptr_name(p, used_names)
-                used_names.add(pname)
-                params.append(f"{emit_type(p.type)}* {pname}")
-            continue
-        if p.is_void_ptr:
-            pname = param_void_ptr_name(p, used_names)
-            used_names.add(pname)
-            params.append(f"void* {pname}")
-        else:
-            pname = p.name
-            if pname in used_names:
-                i = 1
-                while f"{pname}_{i}" in used_names:
-                    i += 1
-                pname = f"{pname}_{i}"
-            used_names.add(pname)
-            params.append(f"{emit_type(p.type)} {pname}")
-    if func.is_bind_c:
-        fname = func.name  # bare C symbol name
-    elif func.module_name:
-        base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
-        fname = f"F2C_ABI_MODULE({func.module_name}, {base})"
-    elif func.name.endswith('_') and len(func.name) > 1:
-        fname = f"F2C_ABI_PROC({func.name[:-1]})"
-    else:
-        fname = func.name
+        params.append(_fmt_fwd_param(p, used_names, param_void_ptr_name,
+                                     func.is_bind_c))
+    fname = _abi_fwd_decl_name(func)
     return f"{ret} {fname}({', '.join(params)});"
 
 
@@ -1187,18 +1281,17 @@ class CppEmitter:
     call the module-level functions directly.
     """
 
-    def emit_translation_unit(self, tu, compiler="gfortran", int_width=4, real_width=4):
+    def emit_translation_unit(self, tu, compiler="gfortran", int_width=4, real_width=4) -> str:
         return emit_translation_unit(tu, compiler, int_width, real_width)
 
-    def emit_header(self, tu):
+    def emit_header(self, tu) -> str:
         return emit_header(tu)
 
-    def emit_common_blocks_header(self, common_blocks):
+    def emit_common_blocks_header(self, common_blocks) -> str:
         return emit_common_blocks_header(common_blocks)
 
-    def emit_common_blocks_source(self, common_blocks, bd_blocks=None, constructors=None):
+    def emit_common_blocks_source(self, common_blocks, bd_blocks=None, constructors=None) -> str:
         return emit_common_blocks_source(common_blocks, bd_blocks, constructors)
 
     def emit_type(self, t: CppType) -> str:
         return emit_type(t)
-

@@ -11,6 +11,7 @@ import sys, os
 import argparse
 import subprocess
 from pathlib import Path
+from typing import Callable, Optional
 from src.pipeline_utils import (
     STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
     load_config, collect_fortran_files, scan_project, load_manifest,
@@ -57,7 +58,7 @@ _IN_PROCESS_STEPS = {
 _IN_PROCESS_RESULTS: dict = {}
 
 
-def _import_step_function(step_name: str):
+def _import_step_function(step_name: str) -> Optional[Callable]:
     """Import and return the run_* function for an in-process step."""
     module_path, func_name = _IN_PROCESS_STEPS.get(step_name, (None, None))
     if module_path is None:
@@ -72,7 +73,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
-             quiet: bool = False, inplace: bool = False):
+             quiet: bool = False, inplace: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -95,38 +96,12 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             print(f"[DONE] {step_name}")
         return result
 
-    script_path = _STEP_SCRIPTS.get(step_name, script)
-    cmd = [sys.executable, script_path, "--work-dir", work_dir]
-
-    if paths and step_name == "discover":
-        cmd.extend(["--paths"] + paths)
-    if config_path:
-        cmd.extend(["--config", config_path])
-    if step_name == "preproc" and include_dirs:
-        for d in include_dirs:
-            cmd.extend(["--include-dir", d])
-    if step_name == "preproc":
-        cmd.extend(["--fc", fc])
-    if step_name == "transpile":
-        cmd.extend(["--output-dir", output_dir])
-        cmd.extend(["--fc", fc])
-        if int8:
-            cmd.append("--int8")
-        if real8:
-            cmd.append("--real8")
-        if fno_automatic:
-            cmd.append("--fno-automatic")
-        if inplace:
-            cmd.append("--inplace")
-    if step_name == "fallback":
-        cmd.extend(["--output-dir", output_dir])
-    if step_name == "package":
-        cmd.extend(["--output-dir", output_dir])
-    if force:
-        cmd.append("--force")
+    cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
+                          output_dir, include_dirs, fc, int8, real8,
+                          fno_automatic, inplace, force)
 
     if not quiet:
-        print(f"[RUN ] {step_name} — {os.path.basename(script_path)}")
+        print(f"[RUN ] {step_name} — {os.path.basename(cmd[1])}")
     stdout_val = subprocess.DEVNULL if quiet else None
     # Ensure subprocess inherits PYTHONPATH so `src.*` imports resolve
     env = os.environ.copy()
@@ -142,7 +117,39 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         print(f"[DONE] {step_name}")
 
 
-def cmd_status(work_dir: str, quiet: bool = False):
+def _build_step_cmd(step_name, script, work_dir, paths, config_path,
+                    output_dir, include_dirs, fc, int8, real8,
+                    fno_automatic, inplace, force) -> list:
+    """Build the subprocess command for an external pipeline step."""
+    script_path = _STEP_SCRIPTS.get(step_name, script)
+    cmd = [sys.executable, script_path, "--work-dir", work_dir]
+    if paths and step_name == "discover":
+        cmd.extend(["--paths"] + paths)
+    if config_path:
+        cmd.extend(["--config", config_path])
+    if step_name == "preproc":
+        for d in include_dirs or []:
+            cmd.extend(["--include-dir", d])
+        cmd.extend(["--fc", fc])
+    if step_name == "transpile":
+        cmd.extend(["--output-dir", output_dir])
+        cmd.extend(["--fc", fc])
+        if int8:
+            cmd.append("--int8")
+        if real8:
+            cmd.append("--real8")
+        if fno_automatic:
+            cmd.append("--fno-automatic")
+        if inplace:
+            cmd.append("--inplace")
+    if step_name in ("fallback", "package"):
+        cmd.extend(["--output-dir", output_dir])
+    if force:
+        cmd.append("--force")
+    return cmd
+
+
+def cmd_status(work_dir: str, quiet: bool = False) -> None:
     """Show pipeline status."""
     if quiet:
         return
@@ -158,7 +165,7 @@ def cmd_status(work_dir: str, quiet: bool = False):
     print()
 
 
-def cmd_clean(work_dir: str, quiet: bool = False):
+def cmd_clean(work_dir: str, quiet: bool = False) -> None:
     """Clean intermediate files."""
     import shutil
     wd = Path(work_dir)
@@ -173,7 +180,8 @@ def cmd_clean(work_dir: str, quiet: bool = False):
             print(f"Cleaned .f2c_output/")
 
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the DeepF2C command-line argument parser."""
     parser = argparse.ArgumentParser(
         description="DeepF2C — Fortran to C++ Transpiler",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -221,18 +229,31 @@ Examples:
                         help="Additional directory to search for INCLUDE files (may be repeated)")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Suppress all stdout output")
+    return parser
 
-    args = parser.parse_args()
 
-    # Handle meta-commands
-    if args.clean:
-        cmd_clean(args.work_dir, quiet=args.quiet)
-        return
+def _load_json_config_paths(args, paths):
+    """Resolve paths and config from a JSON config/manifest path argument.
 
-    if args.status:
-        cmd_status(args.work_dir, quiet=args.quiet)
-        return
+    Returns ``(paths, config)``.
+    """
+    config_path = args.paths[0]
+    config = load_config(config_path)
+    if is_manifest(config):
+        config_dir = os.path.dirname(os.path.abspath(config_path))
+        paths = [os.path.join(config_dir, p)
+                 for p in config.get("f", []) + config.get("f90", [])]
+    elif "f" in config:
+        paths = config["f"]
+    else:
+        paths = [config_path]
+    return paths, config
 
+def _resolve_input_paths(args):
+    """Resolve input paths and config from CLI args (project/manifest/single/config).
+
+    Returns ``(paths, config)``.
+    """
     # Determine paths
     paths = list(args.paths) if args.paths else []
 
@@ -272,16 +293,52 @@ Examples:
 
     # Check for JSON config/manifest passed as path argument
     if not paths and len(args.paths) == 1 and args.paths[0].endswith(".json"):
-        config_path = args.paths[0]
-        config = load_config(config_path)
-        if is_manifest(config):
-            config_dir = os.path.dirname(os.path.abspath(config_path))
-            paths = [os.path.join(config_dir, p)
-                     for p in config.get("f", []) + config.get("f90", [])]
-        elif "f" in config:
-            paths = config["f"]
-        else:
-            paths = [config_path]
+        paths, config = _load_json_config_paths(args, paths)
+    return paths, config
+
+def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
+    """Run the pipeline steps from *start_idx* through *end_idx*."""
+    # Run steps
+    for i in range(start_idx, end_idx + 1):
+        step_name, script = STEPS[i]
+
+        # Check if step is already done (skip for incremental)
+        if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
+            if not args.quiet:
+                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
+            continue
+
+        run_step(step_name, script, args.work_dir,
+                paths=paths if step_name == "discover" else None,
+                config_path=args.config,
+                output_dir=args.output_dir,
+                force=args.force,
+                int8=args.int8,
+                real8=args.real8,
+                fno_automatic=args.fno_automatic,
+                fc=args.fc,
+                include_dirs=args.include_dir,
+                quiet=args.quiet,
+                inplace=args.inplace)
+
+    if not args.quiet:
+        print()
+        print("Pipeline complete.")
+
+def main() -> None:
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    # Handle meta-commands
+    if args.clean:
+        cmd_clean(args.work_dir, quiet=args.quiet)
+        return
+
+    if args.status:
+        cmd_status(args.work_dir, quiet=args.quiet)
+        return
+
+    paths, config = _resolve_input_paths(args)
 
     if not paths and not args.from_step:
         raise ConfigError("No input paths specified. Usage: deepf2c <paths...>  or  deepf2c --from-step <step>")
@@ -317,31 +374,7 @@ Examples:
         return
 
     # Run steps
-    for i in range(start_idx, end_idx + 1):
-        step_name, script = STEPS[i]
-
-        # Check if step is already done (skip for incremental)
-        if check_step_done(step_name, args.work_dir) and not args.force and not args.step:
-            if not args.quiet:
-                print(f"[SKIP] {step_name} \u2014 already done (use --force to re-run)")
-            continue
-
-        run_step(step_name, script, args.work_dir,
-                paths=paths if step_name == "discover" else None,
-                config_path=args.config,
-                output_dir=args.output_dir,
-                force=args.force,
-                int8=args.int8,
-                real8=args.real8,
-                fno_automatic=args.fno_automatic,
-                fc=args.fc,
-                include_dirs=args.include_dir,
-                quiet=args.quiet,
-                inplace=args.inplace)
-
-    if not args.quiet:
-        print()
-        print("Pipeline complete.")
+    _run_pipeline_steps(args, paths, start_idx, end_idx)
 
 
 if __name__ == "__main__":

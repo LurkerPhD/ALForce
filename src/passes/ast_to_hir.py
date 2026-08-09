@@ -66,7 +66,7 @@ class FortranASTToHIRPass(Pass):
     requires: Set[str] = {"parse_result"}
     produces: Set[str] = {"hir_units"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._dc = DiagnosticCollector()
         self._param_values: Dict[str, Any] = {}
 
@@ -148,24 +148,26 @@ class FortranASTToHIRPass(Pass):
         if tt == "FunctionCall":
             name = t.get("name", "").lower()
             args = t.get("args", [])
-            idx_strs = []
-            for arg in args:
-                if isinstance(arg, dict):
-                    arg_tt = arg.get("__type__", "")
-                    if arg_tt == "Identifier":
-                        var_name = arg.get("name", "").lower()
-                        idx_strs.append(str(bound_vars.get(var_name, var_name)))
-                    elif arg_tt == "Literal":
-                        idx_strs.append(str(arg.get("value", "")))
-                    else:
-                        idx_strs.append("?")
-                else:
-                    idx_strs.append(str(arg))
+            idx_strs = [FortranASTToHIRPass._implied_do_call_arg_str(arg, bound_vars)
+                        for arg in args]
             if idx_strs:
                 return [f"{name}({', '.join(idx_strs)})"]
             return [name]
 
         return []
+
+    @staticmethod
+    def _implied_do_call_arg_str(arg, bound_vars: dict) -> str:
+        """Render one ImpliedDo call argument, substituting bound vars."""
+        if isinstance(arg, dict):
+            arg_tt = arg.get("__type__", "")
+            if arg_tt == "Identifier":
+                var_name = arg.get("name", "").lower()
+                return str(bound_vars.get(var_name, var_name))
+            if arg_tt == "Literal":
+                return str(arg.get("value", ""))
+            return "?"
+        return str(arg)
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -192,32 +194,88 @@ class FortranASTToHIRPass(Pass):
     # Unit conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_unit(self, unit: dict, source_file: str, file_id: str = "",
-                      inherited_arrays: Optional[Set[str]] = None,
-                      inherited_sizes: Optional[Dict[str, int]] = None,
-                      inherited_stmt_funcs: Optional[Set[str]] = None,
-                      inherited_params: Optional[Dict[str, Any]] = None) -> Optional[HirUnit]:
-        utype = unit.get("__type__", "")
-        kind = _UNIT_KIND_MAP.get(utype)
-        if kind is None:
-            return None
+    def _resolve_function_return_type(self, unit, hir, kind):
+        """Resolve a FUNCTION unit's return type from its header/declarations."""
+        if kind != HirUnitKind.FUNCTION:
+            return
+        ret_type = unit.get("return_type", "")
+        ret_kind = unit.get("return_kind", 0)
+        if ret_type == "INTEGER":
+            hir.return_type = CppFundamentalType(
+                "f2c_integer", ret_kind if ret_kind > 0 else 4)
+        elif ret_type in ("REAL",):
+            hir.return_type = CppFundamentalType(
+                "f2c_real", ret_kind if ret_kind > 0 else 4)
+        elif ret_type in ("COMPLEX",):
+            hir.return_type = CppFundamentalType(
+                "f2c_complex", (ret_kind if ret_kind > 0 else 4) * 2)
+        elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
+            hir.return_type = CppFundamentalType("f2c_double", 8)
+        elif ret_type == "LOGICAL":
+            hir.return_type = CppFundamentalType(
+                "f2c_logical", ret_kind if ret_kind > 0 else 4)
+        elif ret_type.upper().startswith("CHARACTER"):
+            import re
+            if re.match(r'CHARACTER\*\(?\*\)?', ret_type, re.IGNORECASE):
+                length = -1
+            else:
+                m2 = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
+                length = int(m2.group(1)) if m2 \
+                    else (ret_kind if ret_kind > 0 else 1)
+            hir.return_type = CppStringType(length=length)
+        elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
+            hir.return_type = CppNamedType(
+                name=ret_type[5:-1].strip().lower())
+        elif not ret_type:
+            # No explicit return type — scan body declarations for a variable
+            # matching the function (or RESULT) name.
+            hir.return_type = self._return_type_from_body_decl(unit)
 
-        self._param_values.clear()
-        if inherited_params:
-            self._param_values.update(inherited_params)
+    def _return_type_from_body_decl(self, unit) -> Optional[CppType]:
+        """Resolve a FUNCTION return type from its body declarations."""
+        func_name = unit.get("name", "").lower()
+        result_name = unit.get("result_name", "").lower()
+        for item in unit.get("body", []):
+            if not (isinstance(item, dict)
+                    and item.get("__type__") == "Declaration"):
+                continue
+            var_type = item.get("var_type", "")
+            for vi in item.get("variables", []):
+                vname = vi.get("name", "").lower()
+                if vname != func_name and vname != result_name:
+                    continue
+                if var_type.startswith("TYPE(") and var_type.endswith(")"):
+                    return CppNamedType(
+                        name=var_type[5:-1].strip().lower())
+                if var_type == "CHARACTER":
+                    char_len = vi.get("char_len", 1)
+                    if char_len == -1 or char_len == "*":
+                        char_len = -1
+                    elif not char_len or char_len == 0:
+                        char_len = 1
+                    return CppStringType(length=char_len)
+                if var_type == "INTEGER":
+                    vkind = vi.get("kind", 0)
+                    return CppFundamentalType(
+                        "f2c_integer", vkind if vkind > 0 else 4)
+                if var_type == "REAL":
+                    vkind = vi.get("kind", 0)
+                    return CppFundamentalType(
+                        "f2c_real", vkind if vkind > 0 else 4)
+                if var_type == "COMPLEX":
+                    vkind = vi.get("kind", 0)
+                    return CppFundamentalType(
+                        "f2c_complex", (vkind if vkind > 0 else 4) * 2)
+                if var_type in ("DOUBLE PRECISION", "DOUBLE"):
+                    return CppFundamentalType("f2c_double", 8)
+                if var_type == "LOGICAL":
+                    vkind = vi.get("kind", 0)
+                    return CppFundamentalType(
+                        "f2c_logical", vkind if vkind > 0 else 4)
+        return None
 
-        # Pre-scan body for array declarations to disambiguate ArrayRef vs FunctionCall
-        # AND statement function definitions (so FunctionCall to stmt func names
-        # is NOT marked as intrinsic — they shadow the intrinsic).
-        # CONTAINS units start from the host's environment (host association:
-        # internal procedures inherit the host unit's variables); their own
-        # declarations are added on top below.
-        self._known_arrays: set = set(inherited_arrays or ())
-        self._known_array_sizes: dict = dict(inherited_sizes or {})
-        self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
-        body_nodes = unit.get("body", [])
-
-        # Pre-collect PARAMETER values for dimension/DATA resolution
+    def _precollect_param_values(self, body_nodes) -> None:
+        """Pre-collect PARAMETER values for dimension/DATA resolution."""
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
                 var_type = node.get("var_type", "").upper()
@@ -234,9 +292,10 @@ class FortranASTToHIRPass(Pass):
                                     if isinstance(vv, (int, float)):
                                         self._param_values[vname] = vv
 
+    def _precollect_array_decls(self, body_nodes) -> None:
+        """Record array declarations (with element counts) from the body."""
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
-                var_type = node.get("var_type", "")
                 dimensions = node.get("dimensions", None) or node.get("dim", [])
                 # Check if this declaration has DIMENSION attribute
                 attrs = node.get("attributes", [])
@@ -270,6 +329,9 @@ class FortranASTToHIRPass(Pass):
                             if elem_count is not None:
                                 self._known_array_sizes[vname] = elem_count
 
+    def _precollect_stmt_funcs(self, body_nodes) -> None:
+        """Record DIMENSION statements, Cray pointees, and statement functions."""
+        for node in body_nodes:
             # Also handle DIMENSION-only statements
             if isinstance(node, dict) and node.get("__type__") == "Dimension":
                 for vi in node.get("variables", []):
@@ -295,13 +357,16 @@ class FortranASTToHIRPass(Pass):
                     ):
                         self._unit_stmt_funcs.add(name)
 
-        # Scan body for ENTRY points (Subroutine nodes embedded in Function/Subroutine body)
-        body_nodes = unit.get("body", [])
+    def _scan_entry_points(self, body_nodes, optional_names, value_names):
+        """Split body into statement list and embedded ENTRY points.
+
+        Returns ``(entry_list, body_stmts)``: ENTRY Subroutine/Function
+        nodes embedded in a unit body become HirEntry with the body
+        position where the entry starts; the nodes themselves are removed
+        from the statement body.
+        """
         entry_list = []
         body_stmts = []
-        # Collect optional param names from declarations (before body filtering)
-        optional_names = self._collect_optional_param_names(body_nodes)
-        value_names = self._collect_value_param_names(body_nodes)
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") in ("Subroutine", "Function"):
                 # This is an ENTRY point embedded in the function body
@@ -316,7 +381,37 @@ class FortranASTToHIRPass(Pass):
                 # The body after this point belongs to the entry.
             else:
                 body_stmts.append(node)
+        return entry_list, body_stmts
 
+    def _collect_parser_entries(self, unit, body_stmts, entry_list, optional_names) -> None:
+        """Read ENTRY points from the parser's ``entries`` field when present.
+
+        Adjusts body positions: the parser sets body_pos on the ORIGINAL
+        body (before Subroutine/ENTRY nodes are removed), so the number of
+        prior entries is subtracted to get the position in the cleaned body.
+        """
+        valid_body_len = len(body_stmts)
+        parser_entries = unit.get("entries", [])
+        for ei, entry in enumerate(parser_entries):
+            body_pos = entry.get("body_pos", -1)
+            if body_pos < 0 or body_pos >= valid_body_len + len(parser_entries):
+                continue  # skip entries with invalid body positions
+            # Adjust body_pos: parser sets body_pos on the ORIGINAL body
+            # (before Subroutine/ENTRY nodes are removed). Subtract the
+            # number of prior entries to get the position in the cleaned body.
+            corrected_pos = body_pos - ei
+            if corrected_pos < 0 or corrected_pos >= valid_body_len:
+                continue
+            entry_list.append(HirEntry(
+                name=entry.get("name", ""),
+                params=self._convert_params(entry.get("params", []),
+                                            optional_names),
+                body_index=corrected_pos,
+            ))
+
+    def _build_hir_unit(self, unit, kind, source_file, file_id, body_stmts,
+                       optional_names, value_names, entry_list) -> HirUnit:
+        """Construct the HirUnit and attach ENTRY points, return type, result_name."""
         hir = HirUnit(
             kind=kind,
             name=unit.get("name", ""),
@@ -334,112 +429,25 @@ class FortranASTToHIRPass(Pass):
             body=self._convert_body(body_stmts),
         )
         hir.entries = entry_list
-
-        # Also read entries from parser's entries field (some parsers populate this)
         if not entry_list:
-            valid_body_len = len(body_stmts)
-            parser_entries = unit.get("entries", [])
-            for ei, entry in enumerate(parser_entries):
-                body_pos = entry.get("body_pos", -1)
-                if body_pos < 0 or body_pos >= valid_body_len + len(parser_entries):
-                    continue  # skip entries with invalid body positions
-                # Adjust body_pos: parser sets body_pos on the ORIGINAL body
-                # (before Subroutine/ENTRY nodes are removed). Subtract the
-                # number of prior entries to get the position in the cleaned body.
-                corrected_pos = body_pos - ei
-                if corrected_pos < 0 or corrected_pos >= valid_body_len:
-                    continue
-                hir.entries.append(HirEntry(
-                    name=entry.get("name", ""),
-                    params=self._convert_params(entry.get("params", []),
-                                                optional_names),
-                    body_index=corrected_pos,
-                ))
-
-        # Return type for functions
-        if kind == HirUnitKind.FUNCTION:
-            ret_type = unit.get("return_type", "")
-            ret_kind = unit.get("return_kind", 0)
-            # Use return_kind to set proper size for non-default kind types
-            if ret_type == "INTEGER":
-                size = ret_kind if ret_kind > 0 else 4
-                hir.return_type = CppFundamentalType("f2c_integer", size)
-            elif ret_type in ("REAL",):
-                size = ret_kind if ret_kind > 0 else 4
-                hir.return_type = CppFundamentalType("f2c_real", size)
-            elif ret_type in ("COMPLEX",):
-                size = (ret_kind if ret_kind > 0 else 4) * 2
-                hir.return_type = CppFundamentalType("f2c_complex", size)
-            elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
-                hir.return_type = CppFundamentalType("f2c_double", 8)
-            elif ret_type == "LOGICAL":
-                size = ret_kind if ret_kind > 0 else 4
-                hir.return_type = CppFundamentalType("f2c_logical", size)
-            elif ret_type.upper().startswith("CHARACTER"):
-                import re
-                m = re.match(r'CHARACTER\*\(?\*\)?', ret_type, re.IGNORECASE)
-                if m:
-                    length = -1
-                else:
-                    m2 = re.match(r'CHARACTER\*(\d+)', ret_type, re.IGNORECASE)
-                    length = int(m2.group(1)) if m2 else (ret_kind if ret_kind > 0 else 1)
-                hir.return_type = CppStringType(length=length)
-
-            # Also handle CHARACTER*(*) via body declaration scan below
-            elif ret_type.startswith("TYPE(") and ret_type.endswith(")"):
-                type_name = ret_type[5:-1].strip().lower()
-                hir.return_type = CppNamedType(name=type_name)
-            elif not ret_type:
-                # No explicit return type in function header — scan body
-                # declarations for a variable matching the function name.
-                func_name = unit.get("name", "").lower()
-                result_name = unit.get("result_name", "").lower()
-                for item in unit.get("body", []):
-                    if isinstance(item, dict) and item.get("__type__") == "Declaration":
-                        var_type = item.get("var_type", "")
-                        for vi in item.get("variables", []):
-                            vname = vi.get("name", "").lower()
-                            if vname == func_name or vname == result_name:
-                                if var_type.startswith("TYPE(") and var_type.endswith(")"):
-                                    type_name = var_type[5:-1].strip().lower()
-                                    hir.return_type = CppNamedType(name=type_name)
-                                elif var_type == "CHARACTER":
-                                    char_len = vi.get("char_len", 1)
-                                    if char_len == -1 or char_len == "*":
-                                        char_len = -1
-                                    elif not char_len or char_len == 0:
-                                        char_len = 1
-                                    hir.return_type = CppStringType(length=char_len)
-                                elif var_type == "INTEGER":
-                                    vkind = vi.get("kind", 0)
-                                    size = vkind if vkind > 0 else 4
-                                    hir.return_type = CppFundamentalType("f2c_integer", size)
-                                elif var_type == "REAL":
-                                    vkind = vi.get("kind", 0)
-                                    size = vkind if vkind > 0 else 4
-                                    hir.return_type = CppFundamentalType("f2c_real", size)
-                                elif var_type == "COMPLEX":
-                                    vkind = vi.get("kind", 0)
-                                    size = (vkind if vkind > 0 else 4) * 2
-                                    hir.return_type = CppFundamentalType("f2c_complex", size)
-                                elif var_type in ("DOUBLE PRECISION", "DOUBLE"):
-                                    hir.return_type = CppFundamentalType("f2c_double", 8)
-                                elif var_type == "LOGICAL":
-                                    vkind = vi.get("kind", 0)
-                                    size = vkind if vkind > 0 else 4
-                                    hir.return_type = CppFundamentalType("f2c_logical", size)
-                                break
+            self._collect_parser_entries(unit, body_stmts, entry_list, optional_names)
+        self._resolve_function_return_type(unit, hir, kind)
 
         # Store result_name for RESULT clause handling in lowering
         result_name = unit.get("result_name", "").lower()
         if result_name:
             hir.result_name = result_name
+        return hir
 
-        # CONTAINS (recursive) — children see the host's symbols via host
-        # association (arrays, sizes, statement functions, PARAMETERs). The
-        # host env is captured once so sibling contains units each start from
-        # the same baseline; inherited_params is copied because _convert_unit
-        # clears self._param_values in place.
+    def _convert_contained_units(self, unit, source_file, file_id, hir) -> None:
+        """Convert CONTAINS children (host association) into ``hir.contains``.
+
+        Children see the host's symbols via host association (arrays, sizes,
+        statement functions, PARAMETERs).  The host env is captured once so
+        sibling contains units each start from the same baseline;
+        inherited_params is copied because _convert_unit clears
+        self._param_values in place.
+        """
         host_arrays = self._known_arrays
         host_sizes = self._known_array_sizes
         host_stmt_funcs = self._unit_stmt_funcs
@@ -455,6 +463,45 @@ class FortranASTToHIRPass(Pass):
             if child_hir:
                 hir.contains.append(child_hir)
 
+    def _convert_unit(self, unit: dict, source_file: str, file_id: str = "",
+                      inherited_arrays: Optional[Set[str]] = None,
+                      inherited_sizes: Optional[Dict[str, int]] = None,
+                      inherited_stmt_funcs: Optional[Set[str]] = None,
+                      inherited_params: Optional[Dict[str, Any]] = None) -> Optional[HirUnit]:
+        utype = unit.get("__type__", "")
+        kind = _UNIT_KIND_MAP.get(utype)
+        if kind is None:
+            return None
+
+        self._param_values.clear()
+        if inherited_params:
+            self._param_values.update(inherited_params)
+
+        # Pre-scan body for array declarations to disambiguate ArrayRef vs
+        # FunctionCall AND statement function definitions (so FunctionCall to
+        # stmt func names is NOT marked as intrinsic — they shadow the
+        # intrinsic).  CONTAINS units start from the host's environment
+        # (host association: internal procedures inherit the host unit's
+        # variables); their own declarations are added on top below.
+        self._known_arrays: set = set(inherited_arrays or ())
+        self._known_array_sizes: dict = dict(inherited_sizes or {})
+        self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
+        body_nodes = unit.get("body", [])
+
+        self._precollect_param_values(body_nodes)
+        self._precollect_array_decls(body_nodes)
+        self._precollect_stmt_funcs(body_nodes)
+
+        # Scan body for ENTRY points (Subroutine nodes embedded in body)
+        optional_names = self._collect_optional_param_names(body_nodes)
+        value_names = self._collect_value_param_names(body_nodes)
+        entry_list, body_stmts = self._scan_entry_points(
+            body_nodes, optional_names, value_names)
+
+        hir = self._build_hir_unit(
+            unit, kind, source_file, file_id, body_stmts,
+            optional_names, value_names, entry_list)
+        self._convert_contained_units(unit, source_file, file_id, hir)
         return hir
 
     def _convert_params(self, params: list,
@@ -535,11 +582,481 @@ class FortranASTToHIRPass(Pass):
                 stmts.append(s)
         return stmts
 
-    def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
-        tt = node.get("__type__", "")
-        label = node.get("label", 0)
+    def _convert_io_stmt(self, node: dict, label: int) -> Optional[HirIoStmt]:
+        # Detect internal file: unit is a CHARACTER variable
+        raw_unit = node.get("unit")
+        io_list_raw = node.get("io_list", [])
+        internal_file = self._resolve_io_internal_file(
+            node, raw_unit, node.get("internal_file", None))
 
-        # ── Assignments ──
+        raw_file = node.get("file", "") or ""
+        raw_file, file_expr = self._resolve_io_file_expr(raw_file)
+
+        fmt_expr_raw = node.get("fmt_expr")
+        fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
+        return HirIoStmt(
+            io_type=node.get("io_type", ""),
+            unit=raw_unit,
+            fmt=str(node.get("fmt", "")),
+            fmt_label=node.get("fmt_label", 0),
+            fmt_expr=fmt_expr,
+            rec=node.get("rec"),
+            internal_file=internal_file,
+            io_list=[self._convert_expr(i) for i in io_list_raw
+                     if isinstance(i, dict)],
+            file=raw_file,
+            file_expr=file_expr,
+            status=node.get("status", "") or "",
+            access=node.get("access", "") or "",
+            form=node.get("form", "") or "",
+            recl=node.get("recl"),
+            action=node.get("action", "") or "",
+            position=node.get("position", "") or "",
+            delim=node.get("delim", "") or "",
+            pad=node.get("pad", "") or "",
+            blank=node.get("blank", "") or "",
+            pos=node.get("pos"),
+            **_io_inquire_specs(node),
+            err_label=node.get("err_label", 0),
+            end_label=node.get("end_label", 0),
+            iostat_var=node.get("iostat_var", ""),
+            newunit=node.get("newunit", "") or "",
+            advance=node.get("advance", "") or "",
+            nml_group=node.get("nml_group", "") or "",
+            namelist_vars=node.get("namelist_vars", []) or [],
+            label=label,
+        )
+
+    def _resolve_io_internal_file(self, node, raw_unit, internal_file):
+        """Convert an internal-file unit to typed HIR (never raw AST dict)."""
+        if not internal_file and isinstance(raw_unit, dict) \
+                and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
+            internal_file = raw_unit
+        if not isinstance(internal_file, dict):
+            return internal_file
+        # Every expression shape the parser can produce here converts via
+        # _convert_expr; a None result means an unrecognized node (a
+        # conversion gap).
+        converted = self._convert_expr(internal_file)
+        if converted is None:
+            self._dc.warning(
+                "W004",
+                f"Unsupported internal-file expression "
+                f"({node.get('__type__', '?')} io unit) — treating as "
+                "external unit")
+        return converted
+
+    def _resolve_io_file_expr(self, raw_file) -> tuple:
+        """Convert a FILE= expression; returns (raw_file, file_expr)."""
+        if isinstance(raw_file, dict):
+            return "", self._convert_expr(raw_file)
+        if not raw_file:
+            return raw_file, None
+        # Strip Fortran string delimiters ('...' or "...") — the parser keeps
+        # them for FILE/name attributes to distinguish strings from variables.
+        if (raw_file[0] == "'" and raw_file[-1] == "'") or \
+           (raw_file[0] == '"' and raw_file[-1] == '"'):
+            return (raw_file[1:-1] if len(raw_file) >= 2 else raw_file), None
+        # Bare string without Fortran quotes = variable reference.
+        return "", self._convert_expr(
+            {"__type__": "Identifier", "name": raw_file})
+
+
+    def _convert_data_stmt(self, node: dict, label: int) -> Optional[HirDataStmt]:
+        from src.hir.nodes import HirDataStmt
+        targets = node.get("targets", [])
+        values = node.get("values", [])
+
+        pairs = []
+        vi = 0
+        # Use target_groups/value_groups from parser to determine grouping
+        target_groups = node.get("target_groups", [])
+        value_groups = node.get("value_groups", [])
+
+        # Expand DataRepeatCount values using known PARAMETER values
+        if any(isinstance(v, dict) and v.get("__type__") == "DataRepeatCount" for v in values):
+            new_values = []
+            new_value_groups = []
+            vi_exp = 0
+            for vg in value_groups:
+                cnt_in_group = 0
+                for _ in range(vg):
+                    if vi_exp < len(values):
+                        v = values[vi_exp]
+                        if isinstance(v, dict) and v.get("__type__") == "DataRepeatCount":
+                            cnt_name = v.get("count_name", "")
+                            cnt_val = self._param_values.get(cnt_name, 1)
+                            if isinstance(cnt_val, str) and cnt_val.strip().lstrip('-').isdigit():
+                                cnt_val = int(cnt_val.strip())
+                            elif not isinstance(cnt_val, int):
+                                cnt_val = 1
+                            inner_v = v.get("value")
+                            for _ in range(cnt_val):
+                                new_values.append(inner_v)
+                            cnt_in_group += cnt_val
+                        else:
+                            new_values.append(v)
+                            cnt_in_group += 1
+                        vi_exp += 1
+                new_value_groups.append(cnt_in_group)
+            values = new_values
+            value_groups = new_value_groups
+
+        if target_groups and value_groups and len(target_groups) == len(value_groups):
+            vi = self._pair_data_grouped(targets, values, target_groups, value_groups, pairs, vi)
+        else:
+            vi = self._pair_data_sequential(targets, values, pairs, vi)
+        if pairs:
+            return HirDataStmt(pairs=pairs, label=label)
+        return None
+
+    def _pair_data_grouped(self, targets, values, target_groups, value_groups,
+                           pairs, vi) -> int:
+        """Pair DATA targets/values using the parser's target_groups/value_groups."""
+        group_target_start = 0
+        for gi in range(len(target_groups)):
+            nt = target_groups[gi]
+            nv = value_groups[gi]
+            # Track how many values have been consumed in this group
+            group_values_consumed = 0
+            for ti_in_group in range(nt):
+                target_idx = group_target_start + ti_in_group
+                if target_idx >= len(targets) or vi >= len(values):
+                    break
+                t = targets[target_idx]
+                tname = self._data_target_name(t)
+                t_lo, t_hi = self._data_get_substring_bounds(t)
+                if not tname:
+                    r = self._pair_data_nameless_implied(
+                        t, ti_in_group, nt, nv, group_values_consumed,
+                        values, vi, pairs)
+                    if r is not None:
+                        vi, group_values_consumed = r
+                    else:
+                        vi += 1
+                        group_values_consumed += 1
+                    continue
+                # Determine how many values this target needs
+                vcount = self._data_target_value_count(t)
+                r = self._pair_data_named_implied(
+                    t, ti_in_group, nt, nv, vcount, group_values_consumed,
+                    values, vi, pairs)
+                if r is not None:
+                    vi, group_values_consumed = r
+                    continue
+                # Non-ImpliedDo targets
+                n_consume = nv - group_values_consumed \
+                    if ti_in_group == nt - 1 \
+                    else min(vcount, nv - group_values_consumed)
+                if n_consume > 0:
+                    consumed = self._convert_data_values(values, vi, n_consume)
+                    if len(consumed) > 1:
+                        pairs.append(HirDataPair(target=tname, value=consumed[0],
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                                 array_values=consumed))
+                    elif len(consumed) == 1:
+                        pairs.append(HirDataPair(target=tname, value=consumed[0],
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+                vi += n_consume
+                group_values_consumed += n_consume
+            group_target_start += nt
+        return vi
+
+    def _pair_data_nameless_implied(self, t, ti_in_group, nt, nv,
+                                    group_values_consumed, values, vi,
+                                    pairs) -> Optional[tuple]:
+        """Pair a nameless ImpliedDo DATA target; returns (vi, consumed)."""
+        if not (isinstance(t, dict) and t.get("__type__") == "ImpliedDo"
+                and (isinstance(t.get("body"), list)
+                     or (isinstance(t.get("body"), dict)
+                         and t["body"].get("__type__")
+                         in ("ImpliedDo", "FunctionCall")))):
+            return None
+        expanded = self._expand_implied_do_target(t)
+        n_consume = len(expanded)
+        if ti_in_group != nt - 1:
+            n_consume = min(n_consume, nv - group_values_consumed)
+        if n_consume > 0:
+            for j in range(n_consume):
+                ve = self._convert_expr(values[vi + j]) \
+                    if vi + j < len(values) \
+                    and isinstance(values[vi + j], dict) else None
+                if ve is not None:
+                    pairs.append(HirDataPair(target=expanded[j], value=ve))
+        return vi + n_consume, group_values_consumed + n_consume
+
+    def _pair_data_named_implied(self, t, ti_in_group, nt, nv, vcount,
+                                 group_values_consumed, values, vi,
+                                 pairs) -> Optional[tuple]:
+        """Pair a named ImpliedDo DATA target; returns (vi, consumed)."""
+        if not (isinstance(t, dict) and t.get("__type__") == "ImpliedDo"):
+            return None
+        arr_name = t.get("body", {}).get("name", "").lower() \
+            if isinstance(t.get("body"), dict) else ""
+        start_val = t.get("start", {}).get("value", 1) \
+            if isinstance(t.get("start"), dict) else 1
+        n_consume = nv - group_values_consumed \
+            if ti_in_group == nt - 1 \
+            else min(vcount, nv - group_values_consumed)
+        if n_consume > 0 and arr_name:
+            step_val = t.get("step", {}).get("value", 1) \
+                if isinstance(t.get("step"), dict) else 1
+            for j in range(n_consume):
+                ve = self._convert_expr(values[vi + j]) \
+                    if vi + j < len(values) \
+                    and isinstance(values[vi + j], dict) else None
+                if ve is not None:
+                    idx = int(start_val) + j * int(step_val) \
+                        if isinstance(start_val, int) else j + 1
+                    pairs.append(HirDataPair(target=f"{arr_name}({idx})",
+                                             value=ve))
+        return vi + n_consume, group_values_consumed + n_consume
+
+    def _convert_data_values(self, values, vi, n_consume) -> list:
+        """Convert *n_consume* values starting at *vi*; drops None results."""
+        converted = []
+        for j in range(n_consume):
+            if vi + j >= len(values) or not isinstance(values[vi + j], dict):
+                continue
+            ve = self._convert_expr(values[vi + j])
+            if ve is not None:
+                converted.append(ve)
+        return converted
+
+    def _pair_data_sequential(self, targets, values, pairs, vi) -> int:
+        """Pair DATA targets/values sequentially (no group info)."""
+        for ti, t in enumerate(targets):
+            tname = self._data_target_name(t)
+            t_lo, t_hi = self._data_get_substring_bounds(t)
+            vcount = self._data_target_value_count(t)
+            if not tname:
+                new_vi = self._pair_implied_do_no_name(t, values, pairs, vi)
+                if new_vi is not None:
+                    vi = new_vi
+                    continue
+                vi += vcount
+                continue
+            if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+                new_vi = self._pair_implied_do_array(t, values, pairs, vi, vcount)
+                if new_vi is not None:
+                    vi = new_vi
+                    continue
+            # Single target — consume 1 value, or all remaining for last bare identifier
+            if ti == len(targets) - 1 and vi < len(values):
+                remaining = [self._convert_expr(v) for v in values[vi:]
+                             if isinstance(v, dict) and self._convert_expr(v) is not None]
+                is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
+                if len(remaining) > 1 and is_bare_ident:
+                    ve = remaining[0]
+                    pairs.append(HirDataPair(target=tname, value=ve,
+                                             target_substr_lo=t_lo, target_substr_hi=t_hi,
+                                             array_values=remaining))
+                else:
+                    ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
+                    if ve is not None:
+                        pairs.append(HirDataPair(target=tname, value=ve,
+                                                 target_substr_lo=t_lo, target_substr_hi=t_hi))
+            elif vi < len(values):
+                ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
+                if ve is not None:
+                    pairs.append(HirDataPair(target=tname, value=ve,
+                                             target_substr_lo=t_lo, target_substr_hi=t_hi))
+            vi += 1
+        return vi
+
+    def _pair_implied_do_no_name(self, t, values, pairs, vi) -> Optional[int]:
+        """Expand a nameless ImpliedDo DATA target; returns new ``vi`` or None."""
+        if not isinstance(t, dict) or t.get("__type__") != "ImpliedDo":
+            return None
+        body = t.get("body")
+        if not (isinstance(body, list)
+                or (isinstance(body, dict)
+                    and body.get("__type__") in ("ImpliedDo", "FunctionCall"))):
+            return None
+        expanded = self._expand_implied_do_target(t)
+        n_consume = len(expanded)
+        if n_consume > 0 and vi + n_consume <= len(values):
+            for j in range(n_consume):
+                ve = self._convert_expr(values[vi + j]) \
+                    if isinstance(values[vi + j], dict) else None
+                if ve is not None:
+                    pairs.append(HirDataPair(target=expanded[j], value=ve))
+        return vi + n_consume
+
+    def _pair_implied_do_array(self, t, values, pairs, vi, vcount) -> Optional[int]:
+        """Expand a named ImpliedDo DATA target; returns new ``vi`` or None."""
+        if not isinstance(t, dict) or t.get("__type__") != "ImpliedDo":
+            return None
+        arr_name = t.get("body", {}).get("name", "").lower() \
+            if isinstance(t.get("body"), dict) else ""
+        if not (arr_name and vcount > 1 and vi + vcount <= len(values)):
+            return None
+        start_val = t.get("start", {}).get("value", 1) \
+            if isinstance(t.get("start"), dict) else 1
+        step_val = t.get("step", {}).get("value", 1) \
+            if isinstance(t.get("step"), dict) else 1
+        for j in range(vcount):
+            ve = self._convert_expr(values[vi + j]) \
+                if isinstance(values[vi + j], dict) else None
+            if ve is not None:
+                idx = int(start_val) + j * int(step_val) \
+                    if isinstance(start_val, int) else j + 1
+                pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
+        return vi + vcount
+
+    def _data_target_name(self, t: dict) -> str:
+        tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
+        if isinstance(t, dict) and t.get("__type__") == "ArrayRef":
+            idx_strs = []
+            for idx in t.get("indices", []):
+                if isinstance(idx, list):
+                    # Range index (substring lo:hi) — skip, handled separately
+                    continue
+                if isinstance(idx, dict) and idx.get("__type__") == "Literal":
+                    idx_strs.append(str(idx.get("value", 1)))
+                elif isinstance(idx, dict):
+                    e = self._convert_expr(idx)
+                    if e and hasattr(e, 'value'):
+                        idx_strs.append(str(e.value))
+                    else:
+                        idx_strs.append("?")
+                else:
+                    idx_strs.append(str(idx))
+            if idx_strs:
+                tname = f"{tname}({', '.join(idx_strs)})"
+        elif isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+            body = t.get("body", {})
+            tname = body.get("name", "").lower() if isinstance(body, dict) else ""
+        elif isinstance(t, dict) and t.get("__type__") == "SubstringRef":
+            # s(lo:hi) or arr(i)(lo:hi) — extract base name from inner target
+            inner = t.get("target", {})
+            if isinstance(inner, dict) and inner.get("__type__") == "ArrayRef":
+                tname = self._data_target_name(inner)
+            elif isinstance(inner, dict):
+                tname = inner.get("name", "").lower()
+        return tname
+
+    def _data_get_substring_bounds(self, t: dict) -> tuple:
+        """Extract (lo, hi) HirExpr from substring range, or (None, None)."""
+        if not isinstance(t, dict):
+            return None, None
+        if t.get("__type__") == "ArrayRef":
+            for idx in t.get("indices", []):
+                if isinstance(idx, list) and len(idx) == 2:
+                    lo = self._convert_expr(idx[0]) if isinstance(idx[0], dict) else None
+                    hi = self._convert_expr(idx[1]) if isinstance(idx[1], dict) else None
+                    return lo, hi
+        elif t.get("__type__") == "SubstringRef":
+            lo = self._convert_expr(t.get("start")) if isinstance(t.get("start"), dict) else None
+            hi = self._convert_expr(t.get("end")) if isinstance(t.get("end"), dict) else None
+            return lo, hi
+        return None, None
+
+    def _data_target_value_count(self, t: dict) -> int:
+        """Number of values this target consumes."""
+        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
+            start_n = t.get("start", {})
+            end_n = t.get("end", {})
+            if isinstance(start_n, dict) and isinstance(end_n, dict):
+                sv = start_n.get("value", 1) if start_n.get("__type__") == "Literal" else 1
+                ev = end_n.get("value", 1) if end_n.get("__type__") == "Literal" else 1
+                if isinstance(sv, (int, float)) and isinstance(ev, (int, float)):
+                    step_n = t.get("step", {})
+                    step_v = step_n.get("value", 1) if isinstance(step_n, dict) else 1
+                    return (int(ev) - int(sv)) // int(step_v) + 1
+            return 1
+        # Bare array identifier (e.g. DATA a /1,2,3/ where a is dimension(3))
+        if isinstance(t, dict) and t.get("__type__") == "Identifier":
+            name = t.get("name", "").lower()
+            if name in self._known_array_sizes:
+                return self._known_array_sizes[name]
+        return 1
+
+    def _convert_select_case(self, node: dict, label: int) -> HirSelectCase:
+        sc = HirSelectCase(
+            expression=self._convert_expr(node.get("expression")),
+            label=label,
+        )
+        for case_pair in node.get("cases", []):
+            if isinstance(case_pair, (list, tuple)) and len(case_pair) == 2:
+                selectors, body = case_pair
+                sc.cases.append(HirCase(
+                    selectors=self._convert_selectors(selectors),
+                    body=self._convert_body(body),
+                ))
+        sc.default_body = self._convert_body(node.get("default_body", []))
+        return sc
+
+    def _convert_allocate(self, node: dict, label: int) -> HirAllocate:
+        allocs = []
+        for a in node.get("allocations", []):
+            allocs.append(HirAllocation(
+                name=a.get("name", ""),
+                shape=[self._convert_expr(s) for s in a.get("shape", [])],
+            ))
+        return HirAllocate(allocations=allocs,
+                           stat_var=node.get("stat_var", ""), label=label)
+
+    def _convert_deallocate(self, node: dict, label: int) -> HirDeallocate:
+        return HirDeallocate(
+            names=[str(n) for n in node.get("allocations", [])],
+            stat_var=str(node.get("stat_var", "")), label=label)
+
+    def _convert_where(self, node: dict, label: int) -> HirWhere:
+        elsewhere_list = []
+        for eb in node.get("elsewhere_body", []):
+            if isinstance(eb, dict):
+                else_mask = self._convert_expr(eb.get("mask_expr"))
+                else_body = self._convert_body(eb.get("body", []))
+            elif isinstance(eb, (list, tuple)) and len(eb) == 2:
+                # Parser produces [mask_expr_or_null, [stmts]] tuples
+                else_mask = self._convert_expr(eb[0]) if eb[0] is not None else None
+                else_body = self._convert_body(eb[1]) if isinstance(eb[1], (list, tuple)) else []
+            else:
+                else_mask = None
+                else_body = []
+            elsewhere_list.append(HirElsewhere(mask=else_mask, body=else_body))
+        return HirWhere(
+            mask=self._convert_expr(node.get("mask_expr")),
+            body=self._convert_body(node.get("body", [])),
+            elsewhere=elsewhere_list,
+            label=label,
+        )
+
+    def _convert_forall(self, node: dict, label: int) -> HirForall:
+        indices = []
+        for idx_spec in node.get("indices", []):
+            if isinstance(idx_spec, (list, tuple)) and len(idx_spec) >= 3:
+                indices.append(HirForallIndex(
+                    var=idx_spec[0].lower() if isinstance(idx_spec[0], str) else str(idx_spec[0]),
+                    start=self._convert_expr(idx_spec[1]),
+                    end=self._convert_expr(idx_spec[2]),
+                    step=self._convert_expr(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else None,
+                ))
+        return HirForall(
+            indices=indices,
+            mask=self._convert_expr(node.get("mask")),
+            body=self._convert_body(node.get("body", [])),
+            label=label,
+        )
+
+    def _convert_pointer_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
+        from src.hir.nodes import HirCrayPointerStmt, HirCrayPointerPair
+        pairs = []
+        for pair in node.get("pairs", []):
+            if isinstance(pair, dict):
+                pairs.append(HirCrayPointerPair(
+                    pointer_name=pair.get("pointer", "").lower(),
+                    pointee_name=pair.get("pointee", "").lower(),
+                    pointee_dims=pair.get("dims", []),
+                ))
+        if pairs:
+            return HirCrayPointerStmt(pairs=pairs, label=label)
+        return None
+
+    def _convert_assign_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert an Assignment or CALL statement node into HIR."""
+        tt = node.get("__type__", "")
         if tt == "Assignment":
             return HirAssignment(
                 target=self._convert_expr(node.get("target")),
@@ -548,7 +1065,6 @@ class FortranASTToHIRPass(Pass):
                 is_assign_stmt=node.get("is_assign_stmt", False),
             )
 
-        # ── CALL ──
         if tt == "Call":
             return HirCall(
                 name=node.get("name", "").lower(),
@@ -558,7 +1074,9 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
-        # ── IF block ──
+    def _convert_if_block(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert a structured IF-block node into HIR."""
+        tt = node.get("__type__", "")
         if tt == "IfBlock":
             hir_if = HirIf(
                 condition=self._convert_expr(node.get("condition")),
@@ -574,7 +1092,9 @@ class FortranASTToHIRPass(Pass):
             hir_if.endif_label = node.get("endif_label", 0)
             return hir_if
 
-        # ── Arithmetic IF ──
+    def _convert_arithmetic_if(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert an arithmetic IF node into HIR."""
+        tt = node.get("__type__", "")
         if tt == "ArithmeticIf":
             return HirArithmeticIf(
                 condition=self._convert_expr(node.get("expression")),
@@ -584,7 +1104,9 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
-        # ── DO loop ──
+    def _convert_do_loop(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert a DO-loop node into HIR."""
+        tt = node.get("__type__", "")
         if tt == "DoLoop":
             return HirDoLoop(
                 var_name=node.get("var_name", ""),
@@ -598,7 +1120,9 @@ class FortranASTToHIRPass(Pass):
                 construct_name=node.get("construct_name", ""),
             )
 
-        # ── GOTO ──
+    def _convert_goto_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert a GOTO / computed-GOTO node into HIR."""
+        tt = node.get("__type__", "")
         if tt in ("Goto", "ComputedGoto"):
             # Goto stores label list in "allowed_labels" (parser field);
             # ComputedGoto stores them in "labels".  Unify into computed_labels.
@@ -613,7 +1137,9 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
-        # ── RETURN ──
+    def _convert_return_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert a RETURN statement node into HIR."""
+        tt = node.get("__type__", "")
         if tt == "Return":
             return HirReturn(
                 alternate_index=node.get("alternate_index", 0),
@@ -621,21 +1147,23 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
-        # ── STOP ──
+    def _convert_stop_continue(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert STOP / CONTINUE / CYCLE / EXIT / ASTNode nodes into HIR."""
+        tt = node.get("__type__", "")
         if tt == "Stop":
             return HirStop(message=str(node.get("message", "")), label=label)
 
-        # ── CONTINUE / CYCLE / EXIT ──
         if tt in ("Continue", "CONTINUE"):
             return HirContinue(label=label)
+
         if tt == "Cycle":
             return HirCycle(
                 construct_name=node.get("construct_name", "") or node.get("loop_name", ""), label=label)
+
         if tt == "Exit":
             return HirExit(
                 construct_name=node.get("construct_name", "") or node.get("loop_name", ""), label=label)
-        # ASTNode with node_type discriminator (parser can emit these instead
-        # of named types for some Fortran constructs)
+
         if tt == "ASTNode":
             nt = node.get("node_type", 0)
             # Node type 19 = CONTINUE, 20 = CYCLE, 21 = EXIT
@@ -647,86 +1175,13 @@ class FortranASTToHIRPass(Pass):
             if nt == 21:
                 return HirExit(
                     construct_name=node.get("construct_name", "") or node.get("loop_name", ""), label=label)
-            # Other ASTNode types are unsupported — return None (silently skip)
 
-        # ── I/O ──
+    def _convert_io_format_data(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert I/O, FORMAT, DATA, and EQUIVALENCE statement nodes into HIR."""
+        tt = node.get("__type__", "")
         if tt == "IoStatement":
-            # Detect internal file: unit is a CHARACTER variable
-            raw_unit = node.get("unit")
-            io_list_raw = node.get("io_list", [])
-            internal_file = node.get("internal_file", None)
-            if not internal_file and isinstance(raw_unit, dict) and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
-                internal_file = raw_unit
-            if isinstance(internal_file, dict):
-                internal_file_hir = self._convert_expr(internal_file)
-                if internal_file_hir is not None:
-                    internal_file = internal_file_hir
+            return self._convert_io_stmt(node, label)
 
-            raw_file = node.get("file", "") or ""
-            file_expr = None
-            if isinstance(raw_file, dict):
-                file_expr = self._convert_expr(raw_file)
-                raw_file = ""  # expression handled via file_expr
-            elif raw_file:
-                # Strip Fortran string delimiters ('...' or "...") — parser retains them
-                # for FILE/name attributes to distinguish string literals from variable refs.
-                if (raw_file[0] == "'" and raw_file[-1] == "'") or \
-                   (raw_file[0] == '"' and raw_file[-1] == '"'):
-                    raw_file = raw_file[1:-1] if len(raw_file) >= 2 else raw_file
-                else:
-                    # Bare string without Fortran quotes = variable reference
-                    file_expr = self._convert_expr({"__type__": "Identifier", "name": raw_file})
-                    raw_file = ""
-
-            fmt_expr_raw = node.get("fmt_expr")
-            fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
-            return HirIoStmt(
-                io_type=node.get("io_type", ""),
-                unit=raw_unit,
-                fmt=str(node.get("fmt", "")),
-                fmt_label=node.get("fmt_label", 0),
-                fmt_expr=fmt_expr,
-                rec=node.get("rec"),
-                internal_file=internal_file,
-                io_list=[self._convert_expr(i) for i in io_list_raw
-                         if isinstance(i, dict)],
-                file=raw_file,
-                file_expr=file_expr,
-                status=node.get("status", "") or "",
-                access=node.get("access", "") or "",
-                form=node.get("form", "") or "",
-                recl=node.get("recl"),
-                action=node.get("action", "") or "",
-                position=node.get("position", "") or "",
-                delim=node.get("delim", "") or "",
-                pad=node.get("pad", "") or "",
-                blank=node.get("blank", "") or "",
-                pos=node.get("pos"),
-                # ── INQUIRE specifiers ──
-                exist_var=node.get("exist_var"),
-                opened_var=node.get("opened_var"),
-                named_var=node.get("named_var"),
-                number_var=node.get("number_var"),
-                recl_var=node.get("recl_var"),
-                nextrec_var=node.get("nextrec_var"),
-                name_var=node.get("name_var"),
-                sequential_var=node.get("sequential_var"),
-                direct_var=node.get("direct_var"),
-                access_var=node.get("access_var"),
-                blank_var=node.get("blank_var"),
-                formatted_var=node.get("formatted_var"),
-                form_var=node.get("form_var"),
-                err_label=node.get("err_label", 0),
-                end_label=node.get("end_label", 0),
-                iostat_var=node.get("iostat_var", ""),
-                newunit=node.get("newunit", "") or "",
-                advance=node.get("advance", "") or "",
-                nml_group=node.get("nml_group", "") or "",
-                namelist_vars=node.get("namelist_vars", []) or [],
-                label=label,
-            )
-
-        # ── FORMAT ──
         if tt == "Format":
             return HirFormat(
                 format_string=node.get("format_string", ""),
@@ -734,39 +1189,38 @@ class FortranASTToHIRPass(Pass):
                 string_lits=node.get("_string_lits"),
             )
 
-        # ── SELECT CASE ──
-        if tt == "SelectCase":
-            sc = HirSelectCase(
-                expression=self._convert_expr(node.get("expression")),
-                label=label,
-            )
-            for case_pair in node.get("cases", []):
-                if isinstance(case_pair, (list, tuple)) and len(case_pair) == 2:
-                    selectors, body = case_pair
-                    sc.cases.append(HirCase(
-                        selectors=self._convert_selectors(selectors),
-                        body=self._convert_body(body),
-                    ))
-            sc.default_body = self._convert_body(node.get("default_body", []))
-            return sc
+        if tt == "DataStmt":
+            return self._convert_data_stmt(node, label)
 
-        # ── ALLOCATE / DEALLOCATE ──
+        if tt == "Equivalence":
+            from src.hir.nodes import HirEquivStmt, HirEquivMember
+            groups = []
+            for raw_group in node.get("groups", []):
+                members = []
+                for m in raw_group:
+                    if isinstance(m, dict):
+                        members.append(HirEquivMember(
+                            name=m.get("name", "").lower(),
+                            indices=m.get("indices", []),
+                            offset=m.get("offset", 0),
+                            substr_start=m.get("substr_start"),
+                            substr_end=m.get("substr_end"),
+                        ))
+                if len(members) >= 2:
+                    groups.append(members)
+            if groups:
+                return HirEquivStmt(groups=groups, label=label)
+            return None
+
+    def _convert_alloc_dealloc(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert ALLOCATE / DEALLOCATE / pointer-assignment / NULLIFY / Cray-pointer nodes into HIR."""
+        tt = node.get("__type__", "")
         if tt == "Allocate":
-            allocs = []
-            for a in node.get("allocations", []):
-                allocs.append(HirAllocation(
-                    name=a.get("name", ""),
-                    shape=[self._convert_expr(s) for s in a.get("shape", [])],
-                ))
-            return HirAllocate(allocations=allocs,
-                               stat_var=node.get("stat_var", ""), label=label)
+            return self._convert_allocate(node, label)
 
         if tt == "Deallocate":
-            return HirDeallocate(
-                names=[str(n) for n in node.get("allocations", [])],
-                stat_var=str(node.get("stat_var", "")), label=label)
+            return self._convert_deallocate(node, label)
 
-        # ── F90 pointer assignment ──
         if tt == "PointerAssignment":
             pointer_name = node.get("target", {}).get("name", "").lower()
             value = node.get("value", {})
@@ -792,325 +1246,25 @@ class FortranASTToHIRPass(Pass):
                 label=label,
             )
 
-        # ── NULLIFY ──
         if tt == "NullifyStmt":
             names = [n.lower() for n in node.get("names", [])]
             return HirNullify(names=names, label=label)
 
-        # ── WHERE ──
-        if tt == "WhereConstruct":
-            elsewhere_list = []
-            for eb in node.get("elsewhere_body", []):
-                if isinstance(eb, dict):
-                    else_mask = self._convert_expr(eb.get("mask_expr"))
-                    else_body = self._convert_body(eb.get("body", []))
-                elif isinstance(eb, (list, tuple)) and len(eb) == 2:
-                    # Parser produces [mask_expr_or_null, [stmts]] tuples
-                    else_mask = self._convert_expr(eb[0]) if eb[0] is not None else None
-                    else_body = self._convert_body(eb[1]) if isinstance(eb[1], (list, tuple)) else []
-                else:
-                    else_mask = None
-                    else_body = []
-                elsewhere_list.append(HirElsewhere(mask=else_mask, body=else_body))
-            return HirWhere(
-                mask=self._convert_expr(node.get("mask_expr")),
-                body=self._convert_body(node.get("body", [])),
-                elsewhere=elsewhere_list,
-                label=label,
-            )
-
-        # ── FORALL ──
-        if tt == "ForallConstruct":
-            indices = []
-            for idx_spec in node.get("indices", []):
-                if isinstance(idx_spec, (list, tuple)) and len(idx_spec) >= 3:
-                    indices.append(HirForallIndex(
-                        var=idx_spec[0].lower() if isinstance(idx_spec[0], str) else str(idx_spec[0]),
-                        start=self._convert_expr(idx_spec[1]),
-                        end=self._convert_expr(idx_spec[2]),
-                        step=self._convert_expr(idx_spec[3]) if len(idx_spec) > 3 and idx_spec[3] is not None else None,
-                    ))
-            return HirForall(
-                indices=indices,
-                mask=self._convert_expr(node.get("mask")),
-                body=self._convert_body(node.get("body", [])),
-                label=label,
-            )
-
-        # ── Pointer statement (Cray pointer: pointer(ptr, a(5))) ──
         if tt == "PointerStmt":
-            from src.hir.nodes import HirCrayPointerStmt, HirCrayPointerPair
-            pairs = []
-            for pair in node.get("pairs", []):
-                if isinstance(pair, dict):
-                    pairs.append(HirCrayPointerPair(
-                        pointer_name=pair.get("pointer", "").lower(),
-                        pointee_name=pair.get("pointee", "").lower(),
-                        pointee_dims=pair.get("dims", []),
-                    ))
-            if pairs:
-                return HirCrayPointerStmt(pairs=pairs, label=label)
-            return None
+            return self._convert_pointer_stmt(node, label)
 
-        # ── DATA statement ──
-        if tt == "DataStmt":
-            from src.hir.nodes import HirDataStmt, HirDataPair
-            targets = node.get("targets", [])
-            values = node.get("values", [])
+    def _convert_where_forall(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert WHERE / FORALL construct nodes into HIR."""
+        tt = node.get("__type__", "")
+        if tt == "WhereConstruct":
+            return self._convert_where(node, label)
 
-            def _target_name(t: dict) -> str:
-                tname = t.get("name", "").lower() if isinstance(t, dict) else str(t).lower()
-                if isinstance(t, dict) and t.get("__type__") == "ArrayRef":
-                    idx_strs = []
-                    for idx in t.get("indices", []):
-                        if isinstance(idx, list):
-                            # Range index (substring lo:hi) — skip, handled separately
-                            continue
-                        if isinstance(idx, dict) and idx.get("__type__") == "Literal":
-                            idx_strs.append(str(idx.get("value", 1)))
-                        elif isinstance(idx, dict):
-                            e = self._convert_expr(idx)
-                            if e and hasattr(e, 'value'):
-                                idx_strs.append(str(e.value))
-                            else:
-                                idx_strs.append("?")
-                        else:
-                            idx_strs.append(str(idx))
-                    if idx_strs:
-                        tname = f"{tname}({', '.join(idx_strs)})"
-                elif isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                    body = t.get("body", {})
-                    tname = body.get("name", "").lower() if isinstance(body, dict) else ""
-                elif isinstance(t, dict) and t.get("__type__") == "SubstringRef":
-                    # s(lo:hi) or arr(i)(lo:hi) — extract base name from inner target
-                    inner = t.get("target", {})
-                    if isinstance(inner, dict) and inner.get("__type__") == "ArrayRef":
-                        tname = _target_name(inner)
-                    elif isinstance(inner, dict):
-                        tname = inner.get("name", "").lower()
-                return tname
+        if tt == "ForallConstruct":
+            return self._convert_forall(node, label)
 
-            def _get_substring_bounds(t: dict):
-                """Extract (lo, hi) HirExpr from substring range, or (None, None)."""
-                if not isinstance(t, dict):
-                    return None, None
-                if t.get("__type__") == "ArrayRef":
-                    for idx in t.get("indices", []):
-                        if isinstance(idx, list) and len(idx) == 2:
-                            lo = self._convert_expr(idx[0]) if isinstance(idx[0], dict) else None
-                            hi = self._convert_expr(idx[1]) if isinstance(idx[1], dict) else None
-                            return lo, hi
-                elif t.get("__type__") == "SubstringRef":
-                    lo = self._convert_expr(t.get("start")) if isinstance(t.get("start"), dict) else None
-                    hi = self._convert_expr(t.get("end")) if isinstance(t.get("end"), dict) else None
-                    return lo, hi
-                return None, None
-
-            def _target_value_count(t: dict) -> int:
-                """Number of values this target consumes."""
-                if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                    start_n = t.get("start", {})
-                    end_n = t.get("end", {})
-                    if isinstance(start_n, dict) and isinstance(end_n, dict):
-                        sv = start_n.get("value", 1) if start_n.get("__type__") == "Literal" else 1
-                        ev = end_n.get("value", 1) if end_n.get("__type__") == "Literal" else 1
-                        if isinstance(sv, (int, float)) and isinstance(ev, (int, float)):
-                            step_n = t.get("step", {})
-                            step_v = step_n.get("value", 1) if isinstance(step_n, dict) else 1
-                            return (int(ev) - int(sv)) // int(step_v) + 1
-                    return 1
-                # Bare array identifier (e.g. DATA a /1,2,3/ where a is dimension(3))
-                if isinstance(t, dict) and t.get("__type__") == "Identifier":
-                    name = t.get("name", "").lower()
-                    if name in self._known_array_sizes:
-                        return self._known_array_sizes[name]
-                return 1
-
-            pairs = []
-            vi = 0
-            # Use target_groups/value_groups from parser to determine grouping
-            target_groups = node.get("target_groups", [])
-            value_groups = node.get("value_groups", [])
-
-            # Expand DataRepeatCount values using known PARAMETER values
-            if any(isinstance(v, dict) and v.get("__type__") == "DataRepeatCount" for v in values):
-                new_values = []
-                new_value_groups = []
-                vi_exp = 0
-                for vg in value_groups:
-                    cnt_in_group = 0
-                    for _ in range(vg):
-                        if vi_exp < len(values):
-                            v = values[vi_exp]
-                            if isinstance(v, dict) and v.get("__type__") == "DataRepeatCount":
-                                cnt_name = v.get("count_name", "")
-                                cnt_val = self._param_values.get(cnt_name, 1)
-                                if isinstance(cnt_val, str) and cnt_val.strip().lstrip('-').isdigit():
-                                    cnt_val = int(cnt_val.strip())
-                                elif not isinstance(cnt_val, int):
-                                    cnt_val = 1
-                                inner_v = v.get("value")
-                                for _ in range(cnt_val):
-                                    new_values.append(inner_v)
-                                cnt_in_group += cnt_val
-                            else:
-                                new_values.append(v)
-                                cnt_in_group += 1
-                            vi_exp += 1
-                    new_value_groups.append(cnt_in_group)
-                values = new_values
-                value_groups = new_value_groups
-
-            if target_groups and value_groups and len(target_groups) == len(value_groups):
-                # Proper grouped DATA: each group has N targets and M values
-                group_target_start = 0
-                for gi in range(len(target_groups)):
-                    nt = target_groups[gi]
-                    nv = value_groups[gi]
-                    # Track how many values have been consumed in this group
-                    group_values_consumed = 0
-                    for ti_in_group in range(nt):
-                        target_idx = group_target_start + ti_in_group
-                        if target_idx >= len(targets) or vi >= len(values):
-                            break
-                        t = targets[target_idx]
-                        tname = _target_name(t)
-                        t_lo, t_hi = _get_substring_bounds(t)
-                        if not tname:
-                            if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and (isinstance(t.get("body"), list) or (isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"))):
-                                expanded = self._expand_implied_do_target(t)
-                                n_consume = len(expanded)
-                                if ti_in_group != nt - 1:
-                                    n_consume = min(n_consume, nv - group_values_consumed)
-                                if n_consume > 0:
-                                    for j in range(n_consume):
-                                        ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
-                                        if ve is not None:
-                                            pairs.append(HirDataPair(target=expanded[j], value=ve))
-                                vi += n_consume
-                                group_values_consumed += n_consume
-                                continue
-                            vi += 1
-                            group_values_consumed += 1
-                            continue
-                        # Determine how many values this target needs
-                        vcount = _target_value_count(t)
-                        # Handle ImpliedDo: expand to individual assignments
-                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                            arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
-                            start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
-                            if ti_in_group == nt - 1:
-                                # Last target: consume remaining values in group
-                                n_consume = nv - group_values_consumed
-                            else:
-                                n_consume = min(vcount, nv - group_values_consumed)
-                            if n_consume > 0 and arr_name:
-                                step_val = t.get("step", {}).get("value", 1) if isinstance(t.get("step"), dict) else 1
-                                for j in range(n_consume):
-                                    ve = self._convert_expr(values[vi + j]) if vi + j < len(values) and isinstance(values[vi + j], dict) else None
-                                    if ve is not None:
-                                        idx = int(start_val) + j * int(step_val) if isinstance(start_val, int) else j + 1
-                                        pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
-                            vi += n_consume
-                            group_values_consumed += n_consume
-                            continue
-                        # Non-ImpliedDo targets
-                        if ti_in_group == nt - 1:
-                            # Last target in group: consume remaining values
-                            n_consume = nv - group_values_consumed
-                        else:
-                            n_consume = min(vcount, nv - group_values_consumed)
-                        if n_consume > 0:
-                            consumed = [self._convert_expr(v) for v in values[vi:vi+n_consume]
-                                         if isinstance(v, dict) and self._convert_expr(v) is not None]
-                            if len(consumed) > 1:
-                                pairs.append(HirDataPair(target=tname, value=consumed[0],
-                                                         target_substr_lo=t_lo, target_substr_hi=t_hi,
-                                                         array_values=consumed))
-                            elif len(consumed) == 1:
-                                pairs.append(HirDataPair(target=tname, value=consumed[0],
-                                                         target_substr_lo=t_lo, target_substr_hi=t_hi))
-                        vi += n_consume
-                        group_values_consumed += n_consume
-                    group_target_start += nt
-            else:
-                # Fallback: sequential pairing
-                for ti, t in enumerate(targets):
-                    tname = _target_name(t)
-                    t_lo, t_hi = _get_substring_bounds(t)
-                    vcount = _target_value_count(t)
-                    if not tname:
-                        if isinstance(t, dict) and t.get("__type__") == "ImpliedDo" and (isinstance(t.get("body"), list) or (isinstance(t.get("body"), dict) and t["body"].get("__type__") in ("ImpliedDo", "FunctionCall"))):
-                            expanded = self._expand_implied_do_target(t)
-                            n_consume = len(expanded)
-                            if n_consume > 0 and vi + n_consume <= len(values):
-                                for j in range(n_consume):
-                                    ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
-                                    if ve is not None:
-                                        pairs.append(HirDataPair(target=expanded[j], value=ve))
-                            vi += n_consume
-                            continue
-                        vi += vcount
-                        continue
-                    if isinstance(t, dict) and t.get("__type__") == "ImpliedDo":
-                        arr_name = t.get("body", {}).get("name", "").lower() if isinstance(t.get("body"), dict) else ""
-                        if arr_name and vcount > 1 and vi + vcount <= len(values):
-                            start_val = t.get("start", {}).get("value", 1) if isinstance(t.get("start"), dict) else 1
-                            step_val = t.get("step", {}).get("value", 1) if isinstance(t.get("step"), dict) else 1
-                            for j in range(vcount):
-                                ve = self._convert_expr(values[vi + j]) if isinstance(values[vi + j], dict) else None
-                                if ve is not None:
-                                    idx = int(start_val) + j * int(step_val) if isinstance(start_val, int) else j + 1
-                                    pairs.append(HirDataPair(target=f"{arr_name}({idx})", value=ve))
-                            vi += vcount
-                            continue
-                    # Single target — consume 1 value, or all remaining for last bare identifier
-                    if ti == len(targets) - 1 and vi < len(values):
-                        remaining = [self._convert_expr(v) for v in values[vi:]
-                                     if isinstance(v, dict) and self._convert_expr(v) is not None]
-                        is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
-                        if len(remaining) > 1 and is_bare_ident:
-                            ve = remaining[0]
-                            pairs.append(HirDataPair(target=tname, value=ve,
-                                                     target_substr_lo=t_lo, target_substr_hi=t_hi,
-                                                     array_values=remaining))
-                        else:
-                            ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
-                            if ve is not None:
-                                pairs.append(HirDataPair(target=tname, value=ve,
-                                                         target_substr_lo=t_lo, target_substr_hi=t_hi))
-                    elif vi < len(values):
-                        ve = self._convert_expr(values[vi]) if isinstance(values[vi], dict) else None
-                        if ve is not None:
-                            pairs.append(HirDataPair(target=tname, value=ve,
-                                                     target_substr_lo=t_lo, target_substr_hi=t_hi))
-                    vi += 1
-            if pairs:
-                return HirDataStmt(pairs=pairs, label=label)
-            return None
-
-        # ── Equivalence ──
-        if tt == "Equivalence":
-            from src.hir.nodes import HirEquivStmt, HirEquivMember
-            groups = []
-            for raw_group in node.get("groups", []):
-                members = []
-                for m in raw_group:
-                    if isinstance(m, dict):
-                        members.append(HirEquivMember(
-                            name=m.get("name", "").lower(),
-                            indices=m.get("indices", []),
-                            offset=m.get("offset", 0),
-                            substr_start=m.get("substr_start"),
-                            substr_end=m.get("substr_end"),
-                        ))
-                if len(members) >= 2:
-                    groups.append(members)
-            if groups:
-                return HirEquivStmt(groups=groups, label=label)
-            return None
-
-        # ── UseStmt ──
+    def _convert_decl_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
+        """Convert USE / declaration / structure / interface-block nodes into HIR."""
+        tt = node.get("__type__", "")
         if tt == "UseStmt":
             from src.hir.nodes import HirUseStmt
             module_name = node.get("module_name", "").lower()
@@ -1125,11 +1279,9 @@ class FortranASTToHIRPass(Pass):
             return HirUseStmt(module_name=module_name, only_flag=only_flag,
                               rename_pairs=pairs, label=label)
 
-        # ── Declaration ──
         if tt == "Declaration":
             return self._convert_declaration(node, label)
 
-        # ── Structure / Type declaration ──
         if tt in ("TypeDeclaration", "StructureDeclaration"):
             from src.hir.nodes import HirStructureDef, HirStructureMember
             name = node.get("name", "").lower()
@@ -1147,12 +1299,42 @@ class FortranASTToHIRPass(Pass):
                     ))
             return HirStructureDef(name=name, members=members, label=label)
 
-        # ── Interface block ──
         if tt == "InterfaceBlock":
             from src.hir.nodes import HirInterfaceBlock
             name = node.get("name", "").lower()
             procs = [p.lower() for p in node.get("procedures", [])]
             return HirInterfaceBlock(name=name, procedures=procs, label=label)
+
+    def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
+        tt = node.get("__type__", "")
+        label = node.get("label", 0)
+
+        if tt in ("Assignment", "Call"):
+            return self._convert_assign_stmt(node, label)
+        if tt == "IfBlock":
+            return self._convert_if_block(node, label)
+        if tt == "ArithmeticIf":
+            return self._convert_arithmetic_if(node, label)
+        if tt == "DoLoop":
+            return self._convert_do_loop(node, label)
+        if tt in ("Goto", "ComputedGoto"):
+            return self._convert_goto_stmt(node, label)
+        if tt == "Return":
+            return self._convert_return_stmt(node, label)
+        if tt in ("Stop", "Continue", "CONTINUE", "Cycle", "Exit", "ASTNode"):
+            return self._convert_stop_continue(node, label)
+        if tt in ("IoStatement", "Format", "DataStmt", "Equivalence"):
+            return self._convert_io_format_data(node, label)
+        if tt == "SelectCase":
+            return self._convert_select_case(node, label)
+        if tt in ("Allocate", "Deallocate", "PointerAssignment",
+                  "NullifyStmt", "PointerStmt"):
+            return self._convert_alloc_dealloc(node, label)
+        if tt in ("WhereConstruct", "ForallConstruct"):
+            return self._convert_where_forall(node, label)
+        if tt in ("Declaration", "TypeDeclaration", "StructureDeclaration",
+                  "UseStmt", "InterfaceBlock"):
+            return self._convert_decl_stmt(node, label)
 
         # ── Unsupported / pass-through ──
         return None
@@ -1160,30 +1342,9 @@ class FortranASTToHIRPass(Pass):
     def _convert_declaration(self, node: dict, label: int) -> Optional[HirDeclaration]:
         """Convert a Declaration dict node to HirDeclaration."""
         from src.hir.nodes import HirDeclaration, HirSymbol
-        var_type = node.get("var_type", "")
-
-        # Skip standalone DIMENSION/empty-type declarations — handled by SymbolCollectorPass.
-        # But function params with DIMENSION need a HirDeclaration so lowering creates CppVarDecls.
-        # Also emit HirDeclaration for non-param DIMENSION if variables have dimensions
-        # (so downstream passes can see array declarations like SUBR(2), AIJ(4)).
-        if not var_type:
-            has_dims = any(vi.get("dimension", []) if isinstance(vi, dict) else False
-                          for vi in node.get("variables", []))
-            if not has_dims:
-                return None
-            var_type = "DIMENSION"
-
-        # Normalize CHARACTER*(*) length: "*" → -1
-        raw_length = node.get("length", 0)
-        if var_type.upper() == "CHARACTER" and raw_length == "*":
-            raw_length = -1
-        # Also check variable-level char_len: CHARACTER s*(*) sets char_len=-1 on
-        # each variable but declaration length may stay 0.
-        if raw_length != -1 and var_type.upper() == "CHARACTER":
-            for vi in node.get("variables", []):
-                if isinstance(vi, dict) and vi.get("char_len", 0) == -1:
-                    raw_length = -1
-                    break
+        var_type, raw_length = self._normalize_decl_header(node)
+        if var_type is None:
+            return None
 
         # Meta statements (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL /
         # NAMELIST / IMPLICIT) carry a keyword, not a Fortran type — classify
@@ -1213,81 +1374,127 @@ class FortranASTToHIRPass(Pass):
             vname = vi.get("name", "").lower()
             if not vname:
                 continue
-            dims = []
-            for d in vi.get("dimension", []):
-                if isinstance(d, list):
-                    lo = None
-                    hi = None
-                    raw = ""
-                    if len(d) == 1:
-                        # Fortran DIMENSION A(N) or A(*) — single extent or assumed-size
-                        hi = d[0] if isinstance(d[0], int) else None
-                        raw = str(d[0]).lower() if isinstance(d[0], str) and hi is None else ""
-                        if hi is None and raw and raw in self._param_values:
-                            hi = int(self._param_values[raw])
-                            raw = ""
-                    else:
-                        # Fortran DIMENSION A(lo:hi) — explicit bounds
-                        lo = d[0] if isinstance(d[0], int) else None
-                        hi = d[-1] if isinstance(d[-1], int) else None
-                        raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
-                        if lo is None and isinstance(d[0], str) and d[0].lower() in self._param_values:
-                            lo = int(self._param_values[d[0].lower()])
-                        if hi is None and raw and raw in self._param_values:
-                            hi = int(self._param_values[raw])
-                            raw = ""
-                    if lo is None and hi is None and raw:
-                        dims.append(HirDim(dim_expr=raw.lower()))
-                    else:
-                        dims.append(HirDim(lower=lo, upper=hi, dim_expr=raw.lower() if raw else ""))
-                elif isinstance(d, int):
-                    dims.append(HirDim(lower=None, upper=d))
-                else:
-                    raw_dim = str(d).lower() if isinstance(d, str) else ""
-                    if raw_dim and raw_dim in self._param_values:
-                        dims.append(HirDim(lower=None, upper=int(self._param_values[raw_dim])))
-                    else:
-                        dims.append(HirDim(dim_expr=raw_dim))
-
-            # Resolve initial value
-            init_val = None
+            dims = self._convert_decl_dimensions(vi)
             raw_init = vi.get("initial_value")
-            if raw_init is not None:
-                init_val = self._convert_expr(raw_init)
-
-            cpp_type = None
-            if vt_upper == "CHARACTER":
-                cl = vi.get("char_len", 0) or node.get("length", 0)
-                if cl == 0:
-                    cl = 1  # bare CHARACTER → character*1
-                if cl > 0:
-                    cpp_type = CppStringType(length=cl)
-            elif vt_upper and not is_meta:
-                from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-                from src.ast_nodes import FortranType
-                flags = TypeMappingFlags(
-                    int_width=self._ctx.int_width,
-                    real_width=self._ctx.real_width,
-                    compiler=self._ctx.fortran_compiler,
-                )
-                kind = node.get("kind", 0) or vi.get("kind", 0)
-                raw_length = node.get("length", 0)
-                ft_obj = FortranType.from_decl(var_type, kind, raw_length,
-                                               vi.get("dimension", []))
-                cpp_type = fortran_to_cpp_type(ft_obj, flags)
-
-            decl.variables.append(HirSymbol(
-                name=vname,
-                cpp_name=vname,
-                cpp_type=cpp_type,
-                fortran_type="" if is_meta else vi.get("type", var_type),
-                is_array=len(dims) > 0,
-                dimensions=dims,
-                init_value=init_val,
-                is_common=var_type.upper() == "COMMON",
-            ))
+            init_val = self._convert_expr(raw_init) if raw_init is not None else None
+            cpp_type = self._convert_decl_cpp_type(var_type, is_meta, node, vi)
+            decl.variables.append(self._make_decl_symbol(
+                vname, vi, dims, init_val, cpp_type, is_meta, var_type))
 
         return decl
+
+    def _make_decl_symbol(self, vname, vi, dims, init_val, cpp_type,
+                          is_meta, var_type) -> HirSymbol:
+        """Build one HirSymbol from a declaration variable."""
+        return HirSymbol(
+            name=vname,
+            cpp_name=vname,
+            cpp_type=cpp_type,
+            fortran_type="" if is_meta else vi.get("type", var_type),
+            is_array=len(dims) > 0,
+            dimensions=dims,
+            init_value=init_val,
+            is_common=var_type.upper() == "COMMON",
+        )
+
+    def _normalize_decl_header(self, node: dict) -> tuple:
+        """Normalize declaration var_type and CHARACTER length.
+
+        Skips standalone empty-type/DIMENSION declarations that carry no
+        dimensions (handled by SymbolCollectorPass) unless the variables have
+        dimensions, so downstream passes see array declarations like
+        SUBR(2), AIJ(4).  Normalizes ``CHARACTER*(*)`` length ``*`` → -1.
+        """
+        var_type = node.get("var_type", "")
+        if not var_type:
+            has_dims = any(
+                vi.get("dimension", []) if isinstance(vi, dict) else False
+                for vi in node.get("variables", []))
+            if not has_dims:
+                return None, None
+            var_type = "DIMENSION"
+        raw_length = node.get("length", 0)
+        if var_type.upper() == "CHARACTER" and raw_length == "*":
+            raw_length = -1
+        # Variable-level char_len: CHARACTER s*(*) sets char_len=-1 on each
+        # variable while the declaration length may stay 0.
+        if raw_length != -1 and var_type.upper() == "CHARACTER":
+            for vi in node.get("variables", []):
+                if isinstance(vi, dict) and vi.get("char_len", 0) == -1:
+                    raw_length = -1
+                    break
+        return var_type, raw_length
+
+    def _convert_decl_dimensions(self, vi: dict) -> list:
+        """Convert a variable's raw dimension list to a HirDim list."""
+        dims = []
+        for d in vi.get("dimension", []):
+            if isinstance(d, list):
+                dims.append(self._convert_dim_pair(d))
+            elif isinstance(d, int):
+                dims.append(HirDim(lower=None, upper=d))
+            else:
+                raw_dim = str(d).lower() if isinstance(d, str) else ""
+                if raw_dim and raw_dim in self._param_values:
+                    dims.append(HirDim(
+                        lower=None, upper=int(self._param_values[raw_dim])))
+                else:
+                    dims.append(HirDim(dim_expr=raw_dim))
+        return dims
+
+    def _convert_dim_pair(self, d: list) -> HirDim:
+        """Convert one raw dimension pair to HirDim (resolving PARAMETERs)."""
+        lo = None
+        hi = None
+        raw = ""
+        if len(d) == 1:
+            # A(N) or A(*) — single extent or assumed-size.
+            hi = d[0] if isinstance(d[0], int) else None
+            raw = str(d[0]).lower() if isinstance(d[0], str) and hi is None else ""
+            if hi is None and raw and raw in self._param_values:
+                hi = int(self._param_values[raw])
+                raw = ""
+        else:
+            # A(lo:hi) — explicit bounds.
+            lo = d[0] if isinstance(d[0], int) else None
+            hi = d[-1] if isinstance(d[-1], int) else None
+            raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
+            if lo is None and isinstance(d[0], str) \
+                    and d[0].lower() in self._param_values:
+                lo = int(self._param_values[d[0].lower()])
+            if hi is None and raw and raw in self._param_values:
+                hi = int(self._param_values[raw])
+                raw = ""
+        if lo is None and hi is None and raw:
+            return HirDim(dim_expr=raw.lower())
+        return HirDim(lower=lo, upper=hi,
+                      dim_expr=raw.lower() if raw else "")
+
+    def _convert_decl_cpp_type(self, var_type: str, is_meta: bool,
+                               node: dict, vi: dict):
+        """Resolve the CppType for one declared variable."""
+        vt_upper = var_type.upper()
+        if vt_upper == "CHARACTER":
+            cl = vi.get("char_len", 0) or node.get("length", 0)
+            if cl == 0:
+                cl = 1  # bare CHARACTER → character*1
+            if cl > 0:
+                return CppStringType(length=cl)
+            return None
+        if not vt_upper or is_meta:
+            return None
+        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+        from src.ast_nodes import FortranType
+        flags = TypeMappingFlags(
+            int_width=self._ctx.int_width,
+            real_width=self._ctx.real_width,
+            compiler=self._ctx.fortran_compiler,
+        )
+        kind = node.get("kind", 0) or vi.get("kind", 0)
+        raw_length = node.get("length", 0)
+        ft_obj = FortranType.from_decl(var_type, kind, raw_length,
+                                       vi.get("dimension", []))
+        return fortran_to_cpp_type(ft_obj, flags)
 
     def _convert_selectors(self, selectors: list) -> List[HirCaseSelector]:
         result = []
@@ -1318,198 +1525,223 @@ class FortranASTToHIRPass(Pass):
         tt = node.get("__type__", "")
 
         if tt == "Literal":
-            lit_type = node.get("lit_type", "INTEGER")
-            value = node.get("value")
-            if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
-                converted = []
-                for v in value:
-                    if isinstance(v, str):
-                        converted.append(HirVariable(name=v.lower()))
-                    else:
-                        converted.append(self._convert_expr(v))
-                value = converted
-            return HirLiteral(
-                value=value,
-                lit_type=lit_type,
-            )
-
+            return self._convert_literal_expr(node)
         if tt == "Identifier":
             return HirVariable(name=node.get("name", "").lower())
-
         if tt == "BinaryOp":
             return HirBinaryOp(
                 op=node.get("op", ""),
                 left=self._convert_expr(node.get("left")),
                 right=self._convert_expr(node.get("right")),
             )
-
         if tt == "UnaryOp":
             return HirUnaryOp(
                 op=node.get("op", ""),
                 operand=self._convert_expr(node.get("operand")),
             )
-
         if tt == "ArrayRef":
-            raw_indices = node.get("indices", [])
-            # Detect range/slice: indices[i] is a list → a(1:2) style
-            if raw_indices and isinstance(raw_indices[0], list):
-                # Single range with 1D array or CHARACTER var → substring/slice
-                if len(raw_indices) == 1:
-                    range_pair = raw_indices[0]
-                    name = node.get("name", "").lower()
-                    # Fortran section shorthand: a(1,:) → parser emits [[Literal(1), None]]
-                    # (single range with start=scalar, end=None).  For known arrays, expand
-                    # to proper multi-dim HirArrayRef: [scalar, [None, None]].
-                    if (name in self._known_arrays
-                            and range_pair[0] is not None
-                            and range_pair[1] is None):
-                        # a(scalar, :) → HirArrayRef(name, [scalar, [None, None]])
-                        first_idx = self._convert_expr(range_pair[0])
-                        return HirArrayRef(
-                            name=name,
-                            indices=[first_idx, [None, None]],
-                        )
-                    # 1D slice: a(1:2) → HirSubstringRef (used for both strings and array slices)
-                    start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
-                    end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
-                    step = self._convert_expr(range_pair[2]) if len(range_pair) > 2 and range_pair[2] is not None else None
-                    return HirSubstringRef(
-                        name=name,
-                        start=start, end=end, step=step,
-                    )
-                # Multi-dimensional slice: a(1:2, 3) → HirArrayRef with mixed indices
-                conv_indices = []
-                for idx in raw_indices:
-                    if isinstance(idx, list):
-                        # Range: emit as list of HirExpr
-                        conv_indices.append([self._convert_expr(i) for i in idx])
-                    else:
-                        conv_indices.append(self._convert_expr(idx))
-                return HirArrayRef(
-                    name=node.get("name", "").lower(),
-                    indices=conv_indices,
-                )
-            # Mixed scalar + range: e.g. a(1, 1:36) where indices = [1, [1, 36]]
-            # raw_indices[0] is a scalar, but some raw_indices[i] is a list (range)
-            has_any_range = any(isinstance(i, list) for i in raw_indices)
-            if has_any_range:
-                conv_indices = []
-                for idx in raw_indices:
-                    if isinstance(idx, list):
-                        conv_indices.append([self._convert_expr(i) for i in idx])
-                    else:
-                        conv_indices.append(self._convert_expr(idx))
-                return HirArrayRef(
-                    name=node.get("name", "").lower(),
-                    indices=conv_indices,
-                )
-            return HirArrayRef(
-                name=node.get("name", "").lower(),
-                indices=[self._convert_expr(i) for i in raw_indices],
-            )
-
+            return self._convert_array_ref_expr(node)
         if tt == "FunctionCall":
-            raw_name = node.get("name", "")
-            # Check if this is actually an array reference (not a function call)
-            if raw_name.lower() in self._known_arrays:
-                raw_indices = node.get("args", [])
-                return HirArrayRef(
-                    name=raw_name.lower(),
-                    indices=[self._convert_expr(a) for a in raw_indices],
-                )
-            from src.ast_nodes import INTRINSIC_NAMES
-            # If the name shadows an intrinsic via a statement function definition,
-            # do NOT mark it as intrinsic — the statement function takes precedence.
-            is_intrin = node.get("is_intrinsic", False)
-            if raw_name.lower() not in self._unit_stmt_funcs:
-                is_intrin = is_intrin or raw_name.upper() in INTRINSIC_NAMES
-            return HirFunctionCall(
-                name=raw_name.lower(),
-                args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])],
-                is_intrinsic=is_intrin,
-            )
-
+            return self._convert_call_expr(node)
         if tt == "MemberAccess":
             return HirMemberAccess(
                 target=self._convert_expr(node.get("target")),
                 member=node.get("member", "").lower(),
             )
-
         if tt == "MemberArrayRef":
-            # Derived type member + array subscript: s%flags(1) → s.flags[0]
-            target_name = node.get("target_name", "").lower()
-            member = node.get("member", "").lower()
-            name = f"{target_name}.{member}"
-            raw_indices = node.get("indices", [])
-            # Detect range/slice: indices[i] is a list → items(1:2) style
-            if raw_indices and isinstance(raw_indices[0], list):
-                if len(raw_indices) == 1:
-                    range_pair = raw_indices[0]
-                    start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
-                    end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
-                    return HirSubstringRef(name=name, start=start, end=end)
-                conv_indices = []
-                for idx in raw_indices:
-                    if isinstance(idx, list):
-                        conv_indices.append([self._convert_expr(i) for i in idx])
-                    else:
-                        conv_indices.append(self._convert_expr(idx))
-                return HirArrayRef(name=name, indices=conv_indices)
-            has_any_range = any(isinstance(i, list) for i in raw_indices)
-            if has_any_range:
-                conv_indices = []
-                for idx in raw_indices:
-                    if isinstance(idx, list):
-                        conv_indices.append([self._convert_expr(i) for i in idx])
-                    else:
-                        conv_indices.append(self._convert_expr(idx))
-                return HirArrayRef(name=name, indices=conv_indices)
-            return HirArrayRef(
-                name=name,
-                indices=[self._convert_expr(i) for i in raw_indices],
-            )
-
+            return self._convert_member_array_ref(node)
         if tt == "ImpliedDo":
-            raw_body = node.get("body", [])
-            if isinstance(raw_body, dict):
-                raw_body = [raw_body]
-            return HirImpliedDo(
-                body=[self._convert_expr(b) for b in raw_body
-                      if isinstance(b, (dict, list))],
-                var=node.get("var", "").lower(),
-                start=self._convert_expr(node.get("start")),
-                end=self._convert_expr(node.get("end")),
-                step=self._convert_expr(node.get("step")),
-            )
-
+            return self._convert_implied_do_expr(node)
         if tt == "ArrayConstructor":
-            return HirArrayConstructor(
-                elements=[self._convert_expr(e) for e in node.get("values", [])],
-            )
-
+            return self._convert_array_constructor(node)
         if tt == "SubstringRef":
-            name = node.get("name", "").lower()
-            indices = []
-            target = node.get("target")
-            if isinstance(target, dict):
-                t_tt = target.get("__type__", "")
-                if t_tt == "ArrayRef":
-                    name = target.get("name", name).lower()
-                    for idx in target.get("indices", []):
-                        conv = self._convert_expr(idx)
-                        if conv is not None:
-                            indices.append(conv)
-                elif t_tt == "FunctionCall":
-                    name = target.get("name", name).lower()
-                    for idx in target.get("args", []):
-                        conv = self._convert_expr(idx)
-                        if conv is not None:
-                            indices.append(conv)
-            return HirSubstringRef(
-                name=name,
-                start=self._convert_expr(node.get("start")),
-                end=self._convert_expr(node.get("end")),
-                indices=indices,
-            )
-
+            return self._convert_substring_ref_expr(node)
         return None
+
+    def _convert_literal_expr(self, node) -> HirLiteral:
+        lit_type = node.get("lit_type", "INTEGER")
+        value = node.get("value")
+        if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
+            converted = []
+            for v in value:
+                if isinstance(v, str):
+                    converted.append(HirVariable(name=v.lower()))
+                else:
+                    converted.append(self._convert_expr(v))
+            value = converted
+        return HirLiteral(value=value, lit_type=lit_type)
+
+    def _convert_array_ref_expr(self, node) -> HirExpr:
+        raw_indices = node.get("indices", [])
+        # Detect range/slice: indices[i] is a list → a(1:2) style
+        if raw_indices and isinstance(raw_indices[0], list):
+            # Single range with 1D array or CHARACTER var → substring/slice
+            if len(raw_indices) == 1:
+                range_pair = raw_indices[0]
+                name = node.get("name", "").lower()
+                # Fortran section shorthand: a(1,:) → parser emits [[Literal(1), None]]
+                # (single range with start=scalar, end=None).  For known arrays, expand
+                # to proper multi-dim HirArrayRef: [scalar, [None, None]].
+                if (name in self._known_arrays
+                        and range_pair[0] is not None
+                        and range_pair[1] is None):
+                    # a(scalar, :) → HirArrayRef(name, [scalar, [None, None]])
+                    first_idx = self._convert_expr(range_pair[0])
+                    return HirArrayRef(
+                        name=name,
+                        indices=[first_idx, [None, None]],
+                    )
+                # 1D slice: a(1:2) → HirSubstringRef (used for both strings and array slices)
+                start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
+                end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                step = self._convert_expr(range_pair[2]) if len(range_pair) > 2 and range_pair[2] is not None else None
+                return HirSubstringRef(
+                    name=name,
+                    start=start, end=end, step=step,
+                )
+            # Multi-dimensional slice: a(1:2, 3) → HirArrayRef with mixed indices
+            conv_indices = self._convert_mixed_indices(raw_indices)
+            return HirArrayRef(
+                name=node.get("name", "").lower(),
+                indices=conv_indices,
+            )
+        # Mixed scalar + range: e.g. a(1, 1:36) where indices = [1, [1, 36]]
+        # raw_indices[0] is a scalar, but some raw_indices[i] is a list (range)
+        has_any_range = any(isinstance(i, list) for i in raw_indices)
+        if has_any_range:
+            conv_indices = self._convert_mixed_indices(raw_indices)
+            return HirArrayRef(
+                name=node.get("name", "").lower(),
+                indices=conv_indices,
+            )
+        return HirArrayRef(
+            name=node.get("name", "").lower(),
+            indices=[self._convert_expr(i) for i in raw_indices],
+        )
+
+    def _convert_mixed_indices(self, raw_indices) -> list:
+        """Convert raw array indices (scalars and ranges) to HirExpr lists."""
+        conv = []
+        for idx in raw_indices:
+            if isinstance(idx, list):
+                conv.append([self._convert_expr(i) for i in idx])
+            else:
+                conv.append(self._convert_expr(idx))
+        return conv
+
+    def _convert_call_expr(self, node) -> HirExpr:
+        raw_name = node.get("name", "")
+        # Check if this is actually an array reference (not a function call)
+        if raw_name.lower() in self._known_arrays:
+            raw_indices = node.get("args", [])
+            return HirArrayRef(
+                name=raw_name.lower(),
+                indices=[self._convert_expr(a) for a in raw_indices],
+            )
+        from src.ast_nodes import INTRINSIC_NAMES
+        # If the name shadows an intrinsic via a statement function definition,
+        # do NOT mark it as intrinsic — the statement function takes precedence.
+        is_intrin = node.get("is_intrinsic", False)
+        if raw_name.lower() not in self._unit_stmt_funcs:
+            is_intrin = is_intrin or raw_name.upper() in INTRINSIC_NAMES
+        return HirFunctionCall(
+            name=raw_name.lower(),
+            args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])],
+            is_intrinsic=is_intrin,
+        )
+
+    def _convert_member_array_ref(self, node) -> HirExpr:
+        # Derived type member + array subscript: s%flags(1) → s.flags[0]
+        target_name = node.get("target_name", "").lower()
+        member = node.get("member", "").lower()
+        name = f"{target_name}.{member}"
+        raw_indices = node.get("indices", [])
+        # Detect range/slice: indices[i] is a list → items(1:2) style
+        if raw_indices and isinstance(raw_indices[0], list):
+            if len(raw_indices) == 1:
+                range_pair = raw_indices[0]
+                start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
+                end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
+                return HirSubstringRef(name=name, start=start, end=end)
+            conv_indices = []
+            for idx in raw_indices:
+                if isinstance(idx, list):
+                    conv_indices.append([self._convert_expr(i) for i in idx])
+                else:
+                    conv_indices.append(self._convert_expr(idx))
+            return HirArrayRef(name=name, indices=conv_indices)
+        has_any_range = any(isinstance(i, list) for i in raw_indices)
+        if has_any_range:
+            conv_indices = []
+            for idx in raw_indices:
+                if isinstance(idx, list):
+                    conv_indices.append([self._convert_expr(i) for i in idx])
+                else:
+                    conv_indices.append(self._convert_expr(idx))
+            return HirArrayRef(name=name, indices=conv_indices)
+        return HirArrayRef(
+            name=name,
+            indices=[self._convert_expr(i) for i in raw_indices],
+        )
+
+    def _convert_implied_do_expr(self, node) -> HirImpliedDo:
+        raw_body = node.get("body", [])
+        if isinstance(raw_body, dict):
+            raw_body = [raw_body]
+        return HirImpliedDo(
+            body=[self._convert_expr(b) for b in raw_body
+                  if isinstance(b, (dict, list))],
+            var=node.get("var", "").lower(),
+            start=self._convert_expr(node.get("start")),
+            end=self._convert_expr(node.get("end")),
+            step=self._convert_expr(node.get("step")),
+        )
+
+    def _convert_array_constructor(self, node) -> HirArrayConstructor:
+        return HirArrayConstructor(
+            elements=[self._convert_expr(e) for e in node.get("values", [])],
+        )
+
+    def _convert_substring_ref_expr(self, node) -> HirSubstringRef:
+        name = node.get("name", "").lower()
+        indices = []
+        target = node.get("target")
+        if isinstance(target, dict):
+            t_tt = target.get("__type__", "")
+            if t_tt == "ArrayRef":
+                name = target.get("name", name).lower()
+                for idx in target.get("indices", []):
+                    conv = self._convert_expr(idx)
+                    if conv is not None:
+                        indices.append(conv)
+            elif t_tt == "FunctionCall":
+                name = target.get("name", name).lower()
+                for idx in target.get("args", []):
+                    conv = self._convert_expr(idx)
+                    if conv is not None:
+                        indices.append(conv)
+        return HirSubstringRef(
+            name=name,
+            start=self._convert_expr(node.get("start")),
+            end=self._convert_expr(node.get("end")),
+            indices=indices,
+        )
+
+
+def _io_inquire_specs(node: dict) -> dict:
+    """Extract INQUIRE specifier variable names from an I/O node."""
+    return {
+        "exist_var": node.get("exist_var"),
+        "opened_var": node.get("opened_var"),
+        "named_var": node.get("named_var"),
+        "number_var": node.get("number_var"),
+        "recl_var": node.get("recl_var"),
+        "nextrec_var": node.get("nextrec_var"),
+        "name_var": node.get("name_var"),
+        "sequential_var": node.get("sequential_var"),
+        "direct_var": node.get("direct_var"),
+        "access_var": node.get("access_var"),
+        "blank_var": node.get("blank_var"),
+        "formatted_var": node.get("formatted_var"),
+        "form_var": node.get("form_var"),
+    }

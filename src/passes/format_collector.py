@@ -79,7 +79,7 @@ class FormatCollectorPass(Pass):
         ctx.format_labels = format_labels
         return PassResult.success(input_data)
 
-    def _scan_hir_body(self, body: list, result: Dict[int, str]):
+    def _scan_hir_body(self, body: list, result: Dict[int, str]) -> None:
         """Walk HIR statements, collecting FORMAT label→string mappings."""
         for stmt in body:
             if not isinstance(stmt, HirStmt):

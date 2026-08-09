@@ -13,7 +13,7 @@ from pathlib import Path
 from src.pipeline_utils import read_json, write_json, setup_logging
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Step 7: Package output")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--output-dir", default=".f2c_output", help="Output directory")

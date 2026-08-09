@@ -122,7 +122,7 @@ def _scan_source(source_path: str) -> list:
     return names
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Step: Generate fallback headers for unparseable files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
@@ -138,24 +138,7 @@ def main():
     if not survey or not parse_result:
         raise PipelineError("survey.json or parse.json not found", step="fallback")
 
-    # Build map: filename → source_path from survey
-    file_path_map = {}
-    for f_info in survey.get("files", []):
-        file_path_map[os.path.basename(f_info["filename"])] = f_info["filepath"]
-
-    # Identify failed files from parse.json
-    failed_files = []
-    for f_info in parse_result.get("files", []):
-        if f_info.get("status") == "error":
-            src_path = f_info.get("source_path", "")
-            rel_base = _rel_output_path(src_path)
-            failed_files.append({
-                "id": f_info.get("id", ""),
-                "source_path": src_path,
-                "filename": os.path.basename(src_path),
-                "rel_base": rel_base,
-                "errors": f_info.get("errors", []),
-            })
+    failed_files = _collect_failed_files(parse_result)
 
     if not failed_files:
         print("\nNo parse failures — no fallback headers needed")
@@ -169,45 +152,7 @@ def main():
 
     outputs = []
     for ff in failed_files:
-        source_path = ff["source_path"]
-        src_filename = ff["filename"]
-        rel_base = ff["rel_base"]
-        func_names = _scan_source(source_path)
-
-        # Look up COMMON blocks referenced in this file from survey data
-        common_blocks = set()
-        for f_info in survey.get("files", []):
-            if os.path.basename(f_info.get("filepath", "")) == src_filename:
-                for cb in f_info.get("common_blocks", []):
-                    bn = cb.get("block", "")
-                    if bn:
-                        common_blocks.add(bn)
-                break
-
-        # Write .h with ABI signatures + COMMON externs
-        hdr_content = _fallback_header(src_filename, func_names,
-                                       common_blocks=list(common_blocks))
-        hdr_path = os.path.join(args.output_dir, f"{rel_base}.h")
-        os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
-        with open(hdr_path, "w") as f:
-            f.write(hdr_content)
-
-        # Write .cpp placeholder
-        cpp_content = _fallback_cpp(src_filename, func_names, rel_base=rel_base)
-        cpp_path = os.path.join(args.output_dir, f"{rel_base}.cpp")
-        os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
-        with open(cpp_path, "w") as f:
-            f.write(cpp_content)
-
-        outputs.append({
-            "file": cpp_path,
-            "header": hdr_path,
-            "source_path": source_path,
-            "functions": func_names,
-            "common_blocks": sorted(common_blocks),
-        })
-        print(f"  Fallback: {src_filename} → {rel_base}.h"
-              f" ({len(func_names)} funcs, {len(common_blocks)} common blocks)")
+        outputs.append(_emit_fallback_file(ff, survey, args.output_dir))
 
     fallback_result = {
         "step": "fallback",
@@ -216,6 +161,68 @@ def main():
     }
     write_json(args.work_dir, "fallback.json", fallback_result)
     print(f"Generated {len(outputs)} fallback file(s)")
+
+
+def _collect_failed_files(parse_result) -> list:
+    """Identify files that failed to parse from parse.json."""
+    failed_files = []
+    for f_info in parse_result.get("files", []):
+        if f_info.get("status") != "error":
+            continue
+        src_path = f_info.get("source_path", "")
+        failed_files.append({
+            "id": f_info.get("id", ""),
+            "source_path": src_path,
+            "filename": os.path.basename(src_path),
+            "rel_base": _rel_output_path(src_path),
+            "errors": f_info.get("errors", []),
+        })
+    return failed_files
+
+
+def _collect_file_common_blocks(survey, src_filename) -> set:
+    """COMMON blocks referenced by a file (from the survey data)."""
+    common_blocks = set()
+    for f_info in survey.get("files", []):
+        if os.path.basename(f_info.get("filepath", "")) != src_filename:
+            continue
+        for cb in f_info.get("common_blocks", []):
+            bn = cb.get("block", "")
+            if bn:
+                common_blocks.add(bn)
+        break
+    return common_blocks
+
+
+def _emit_fallback_file(ff, survey, output_dir) -> dict:
+    """Write one failed file's fallback .h/.cpp; returns the output record."""
+    source_path = ff["source_path"]
+    src_filename = ff["filename"]
+    rel_base = ff["rel_base"]
+    func_names = _scan_source(source_path)
+    common_blocks = _collect_file_common_blocks(survey, src_filename)
+    # Write .h with ABI signatures + COMMON externs.
+    hdr_content = _fallback_header(src_filename, func_names,
+                                   common_blocks=list(common_blocks))
+    hdr_path = os.path.join(output_dir, f"{rel_base}.h")
+    os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
+    with open(hdr_path, "w") as f:
+        f.write(hdr_content)
+    # Write .cpp placeholder.
+    cpp_content = _fallback_cpp(src_filename, func_names, rel_base=rel_base)
+    cpp_path = os.path.join(output_dir, f"{rel_base}.cpp")
+    os.makedirs(os.path.dirname(cpp_path), exist_ok=True)
+    with open(cpp_path, "w") as f:
+        f.write(cpp_content)
+    print(f"  Fallback: {src_filename} → {rel_base}.h"
+          f" ({len(func_names)} funcs, {len(common_blocks)} common blocks)")
+    return {
+        "file": cpp_path,
+        "header": hdr_path,
+        "source_path": source_path,
+        "functions": func_names,
+        "common_blocks": sorted(common_blocks),
+    }
 
 
 if __name__ == "__main__":

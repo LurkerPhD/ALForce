@@ -68,29 +68,37 @@ def expand_void_params(params) -> tuple:
 
     deref_lines = ["// Restore typed references from void*"]
     used_void_names = set()
+    _emit_scalar_derefs(void_params, used_void_names, deref_lines)
+    _emit_array_derefs(void_params, used_void_names, deref_lines)
+    _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)
 
-    # Phase 1: scalar derefs first (other params may depend on them)
+    return deref_lines, decl_lines
+
+
+def _emit_scalar_derefs(void_params, used_void_names, deref_lines) -> None:
+    """Phase 1: scalar derefs first (other params may depend on them)."""
+    from src.cpp_ir.cpp_types import (
+        CppArrayType, is_void_cpp_type,
+    )
+    from src.abi.types import type_to_string as _emit_type_str
     for p in void_params:
         if is_void_cpp_type(p.type):
             continue
         if not p.name:
             continue  # unnamed param (alternate return) — no deref
         if isinstance(p.type, CppArrayType):
-            continue  # ALL arrays deferred to phase 2 (fixed, assumed-size, assumed-shape)
+            continue  # ALL arrays deferred to phase 2
         cpp_type_name = _emit_type_str(p.type)
         # Skip unconditional deref for OPTIONAL scalar params — they may be
-        # nullptr. The deref happens inline where needed (via CppPtrDeref or
-        # inside present_ checks).
+        # nullptr.  The deref happens inline where needed.
         if p.is_optional:
             continue
         if p.is_bind_c_byaddr:
-            # BIND(C) by-address param: emitted as `T* _p_x`, so deref the
-            # `_p_` name into a typed reference under the plain Fortran name.
+            # BIND(C) by-address: `T* _p_x` → typed ref under the Fortran name.
             vname = param_void_ptr_name(p, used_void_names)
             used_void_names.add(vname)
             safe_pname = _safe_param_name(p)
-            deref_lines.append(
-                f"{cpp_type_name}& {safe_pname} = *{vname};")
+            deref_lines.append(f"{cpp_type_name}& {safe_pname} = *{vname};")
             continue
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
@@ -98,9 +106,32 @@ def expand_void_params(params) -> tuple:
         # INTENT(IN) params get a const-ref alias to enforce read-only contract.
         _const = "const " if p.is_const else ""
         deref_lines.append(
-            f"{_const}{cpp_type_name}& {safe_pname} = *static_cast<{cpp_type_name}*>({vname});")
+            f"{_const}{cpp_type_name}& {safe_pname} "
+            f"= *static_cast<{cpp_type_name}*>({vname});")
 
-    # Phase 2: array derefs (scalar deps already available)
+
+def _arr_view_deref(p, safe_pname, vname, elem_type, n, extent_args) -> str:
+    """Build an ``f2c::arr`` view deref line, incl. non-standard lower bounds."""
+    from src.type_mapping import arr_type_name
+    lbs = getattr(p.type, 'lower_bounds', []) or []
+    has_non_std_lb = any(lb != "1" for lb in lbs)
+    if has_non_std_lb and len(lbs) == n:
+        lb_exprs = ", ".join(lbs)
+        return (f"{arr_type_name(elem_type, n)} {safe_pname}"
+                f"(static_cast<{elem_type}*>({vname}), "
+                f"std::array<int, {n}>{{{extent_args}}}, "
+                f"std::array<int, {n}>{{{lb_exprs}}});")
+    return (f"{arr_type_name(elem_type, n)} {safe_pname}"
+            f"(static_cast<{elem_type}*>({vname}), "
+            f"std::array<int, {n}>{{{extent_args}}});")
+
+
+def _emit_array_derefs(void_params, used_void_names, deref_lines) -> None:
+    """Phase 2: array derefs (scalar deps already available)."""
+    from src.cpp_ir.cpp_types import (
+        CppArrayType, is_void_cpp_type,
+    )
+    from src.abi.types import type_to_string as _emit_type_str
     for p in void_params:
         if is_void_cpp_type(p.type):
             continue
@@ -108,73 +139,48 @@ def expand_void_params(params) -> tuple:
             continue
         if not isinstance(p.type, CppArrayType):
             continue  # already handled in phase 1
-        cpp_type_name = _emit_type_str(p.type)
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
         elem_type = _emit_type_str(p.type.element_type)
 
-        # Phase 2a: assumed-size arrays → raw pointer cast (no f2c::arr wrapper)
+        # Assumed-size arrays → raw pointer cast (no f2c::arr wrapper).
         if getattr(p.type, 'is_assumed_size', False):
             deref_lines.append(
-                f"{elem_type}* {safe_pname} = static_cast<{elem_type}*>({vname});")
+                f"{elem_type}* {safe_pname} "
+                f"= static_cast<{elem_type}*>({vname});")
             continue
 
         n = len(p.type.extents)
-
-        # Phase 2b: assumed-shape arrays → f2c::arr with hidden dim params
+        # Assumed-shape arrays → f2c::arr with hidden dim params.
         if getattr(p.type, 'is_assumed_shape', False):
             dim_args = ", ".join(
                 f"_f2c_dim_{p.name}_{di}" for di in range(n))
-            lbs = getattr(p.type, 'lower_bounds', []) or []
-            has_non_std_lb = any(lb != "1" for lb in lbs)
-            if has_non_std_lb and len(lbs) == n:
-                lb_exprs = ", ".join(lbs)
-                deref_lines.append(
-                    f"{arr_type_name(elem_type, n)} "
-                    f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-                    f"std::array<int, {n}>{{{dim_args}}}, "
-                    f"std::array<int, {n}>{{{lb_exprs}}});")
-            else:
-                deref_lines.append(
-                    f"{arr_type_name(elem_type, n)} "
-                    f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-                    f"std::array<int, {n}>{{{dim_args}}});")
+            deref_lines.append(
+                _arr_view_deref(p, safe_pname, vname, elem_type, n, dim_args))
             continue
 
         dim_exprs = ", ".join(p.type.extents)
-        # Check if any dimension has non-standard lower bound (not 1)
-        lbs = getattr(p.type, 'lower_bounds', []) or []
-        has_non_std_lb = any(lb != "1" for lb in lbs)
-        if has_non_std_lb and len(lbs) == n:
-            lb_exprs = ", ".join(lbs)
-            deref_lines.append(
-                f"{arr_type_name(elem_type, n)} "
-                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-                f"std::array<int, {n}>{{{dim_exprs}}}, "
-                f"std::array<int, {n}>{{{lb_exprs}}});")
-        else:
-            deref_lines.append(
-                f"{arr_type_name(elem_type, n)} "
-                f"{safe_pname}(static_cast<{elem_type}*>({vname}), "
-                f"std::array<int, {n}>{{{dim_exprs}}});")
+        deref_lines.append(
+            _arr_view_deref(p, safe_pname, vname, elem_type, n, dim_exprs))
 
+
+def _emit_assumed_char_derefs(assumed_char_params, used_void_names,
+                              deref_lines) -> None:
+    """Deref assumed-CHARACTER params with a hidden-length fixup."""
+    from src.type_mapping import (
+        fstring_view_type_name, f2c_len_type_name, resolve_len_name,
+    )
     for p in assumed_char_params:
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
         len_var = f"_f2c_len_{safe_pname}"
         # Hidden length -1 (unspecified) → compute from strlen.  Runtime
-        # names come from type_mapping helpers (audit finding 17 — no
-        # hardcoded f2c:: strings in the ABI layer).
-        from src.type_mapping import (
-            fstring_view_type_name, f2c_len_type_name, resolve_len_name,
-        )
+        # names come from type_mapping helpers (no hardcoded f2c:: strings).
         deref_lines.append(
             f"{f2c_len_type_name()} {len_var}_safe = {resolve_len_name()}"
             f"(static_cast<const char*>({vname}), {len_var});")
         deref_lines.append(
             f"{fstring_view_type_name()} {safe_pname}"
             f"(static_cast<char*>({vname}), {len_var}_safe);")
-
-    return deref_lines, decl_lines

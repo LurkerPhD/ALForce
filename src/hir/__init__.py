@@ -27,8 +27,7 @@ from src.hir.nodes import (
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
     HirImpliedDo, HirArrayConstructor,
     # COMMON / EQUIVALENCE
-    HirCommonBlock, HirCommonMember,
-    HirEquivalenceGroup, HirEquivMember,
+    HirEquivMember,
 )
 
 __all__ = [
@@ -43,6 +42,5 @@ __all__ = [
     'HirExpr', 'HirLiteral', 'HirVariable', 'HirArrayRef', 'HirSubstringRef',
     'HirBinaryOp', 'HirUnaryOp', 'HirFunctionCall', 'HirMemberAccess',
     'HirImpliedDo', 'HirArrayConstructor',
-    'HirCommonBlock', 'HirCommonMember',
-    'HirEquivalenceGroup', 'HirEquivMember',
+    'HirEquivMember',
 ]

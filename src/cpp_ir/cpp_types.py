@@ -32,6 +32,27 @@ def is_void_cpp_type(t) -> bool:
     return False
 
 
+def is_char_cpp_type(t) -> bool:
+    """Check if a CppType is the C++ ``char`` scalar (CHARACTER storage slot).
+
+    Fortran CHARACTER variables without an explicit length map to the
+    fundamental ``char`` type (1 byte).  Structural predicate so lowering
+    never compares rendered type-name text.
+    """
+    return isinstance(t, CppFundamentalType) and t.name == "char"
+
+
+def is_i8_cpp_type(t) -> bool:
+    """Check if a CppType is the explicit INTEGER*8 fundamental (``f2c_i8``).
+
+    Cray-pointer variables are stored as ``f2c_i8`` regardless of the -i8
+    flag (unlike bare INTEGER → ``f2c_integer``).  A plain ``size == 8``
+    check would also match REAL*8 / LOGICAL*8, so the identity is pinned
+    here in the type layer.
+    """
+    return isinstance(t, CppFundamentalType) and t.name == "f2c_i8"
+
+
 # ── Fundamental types ───────────────────────────────────────────────
 
 @dataclass
@@ -63,7 +84,6 @@ class CppArrayType(CppType):
     element_type: CppType = field(default_factory=CppFundamentalType)
     extents: List[str] = field(default_factory=list)
     lower_bounds: List[str] = field(default_factory=list)
-    is_view: bool = False  # semantic marker: constructed from raw pointer (non-owning view)
     is_c_array: bool = False  # raw C array syntax `T name[N]` (byte buffers, no runtime wrapper)
     is_assumed_size: bool = False
     is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
@@ -127,7 +147,7 @@ class CppTemplateType(CppType):
     kind: str = ""
     name: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # A semantic kind without rendered text would silently emit an
         # empty type; a rendered name without a kind would silently evade
         # every KIND_* branch.  Keep the two halves consistent.

@@ -26,6 +26,41 @@ def _resolve_dim_expr(dim_expr: str, gs: dict) -> str:
     return sym.cpp_name if (sym and sym.cpp_name) else dim_expr
 
 
+def _array_layout(dimensions, gs):
+    """Compute CppArrayType layout from a HirDim list.
+
+    Returns ``(extents, lower_bounds, is_assumed, is_assumed_shape)``:
+    each extent is a C++ expression string, resolved through
+    ``_resolve_dim_expr`` so symbolic bounds use the renamed cpp_name.
+    """
+    extents = []
+    lower_bounds = []
+    is_assumed = False
+    is_assumed_shape = False
+    for d in dimensions:
+        lb = d.lower if d.lower is not None else 1
+        if d.upper is not None:
+            extents.append(str(d.upper - lb + 1))
+        elif d.dim_expr:
+            if d.dim_expr in ("*", ":"):
+                extents.append("0")
+                if d.dim_expr == "*":
+                    is_assumed = True
+                else:
+                    is_assumed_shape = True
+            elif lb != 1:
+                # Symbolic upper bound with non-1 lower bound.
+                # Extent = (upper_expr) - lb + 1
+                dim_name = _resolve_dim_expr(d.dim_expr, gs)
+                extents.append(f"({dim_name})-({lb})+1")
+            else:
+                extents.append(_resolve_dim_expr(d.dim_expr, gs))
+        else:
+            extents.append("0")
+        lower_bounds.append(str(lb))
+    return extents, lower_bounds, is_assumed, is_assumed_shape
+
+
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
@@ -49,14 +84,8 @@ class DeclResolutionPass(Pass):
     requires: Set[str] = {"global_symbols", "type_decls", "implicit_types"}
     produces: Set[str] = {"global_symbols"}
 
-    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        gs = ctx.global_symbols
-        if not gs:
-            return PassResult.success(input_data)
-
-        type_decls = ctx.type_decls or {}
-        implicit_types = ctx.implicit_types or {}
-
+    def _merge_type_decls(self, gs, type_decls) -> None:
+        """Merge TypeDeclPass outputs into each scope's HirSymbol."""
         # ── Merge type_decls into HirSymbol ──
         for (file_id, uname), decls in type_decls.items():
             gs.set_current_unit(uname)
@@ -70,6 +99,8 @@ class DeclResolutionPass(Pass):
                     if not sym.cpp_name:
                         sym.cpp_name = safe_ident(vname)
 
+    def _merge_implicit_types(self, gs, implicit_types) -> None:
+        """Merge ImplicitResolverPass outputs into each scope's HirSymbol."""
         # ── Merge implicit_types into HirSymbol ──
         for (file_id, uname), decls in implicit_types.items():
             gs.set_current_unit(uname)
@@ -82,6 +113,8 @@ class DeclResolutionPass(Pass):
                         sym.cpp_name = safe_ident(vname)
         gs.set_current_unit(None)
 
+    def _set_cpp_names(self, gs) -> None:
+        """Assign cpp_name to every symbol (intrinsic collisions get _)."""
         # ── Set cpp_name for all symbols (including intrinsic name collisions) ──
         # Iterate each scope separately: a name shadowed by a later program
         # unit's scope is invisible to the merged ``gs.items()`` view, so its
@@ -96,6 +129,8 @@ class DeclResolutionPass(Pass):
                 if not sym.cpp_name.endswith('_'):
                     sym.cpp_name = sym.cpp_name + '_'
 
+    def _fix_array_extent_names(self, gs) -> None:
+        """Replace raw Fortran names in CppArrayType extents with cpp_name."""
         # ── Fix up CppArrayType extents that contain raw Fortran names ──
         # Passes before DeclResolutionPass (e.g. TypeDeclPass) may have wrapped
         # types in CppArrayType using raw dimension expression strings.  After
@@ -117,44 +152,24 @@ class DeclResolutionPass(Pass):
                     _sym.cpp_type = CppArrayType(
                         element_type=_ct.element_type, extents=_new_extents,
                         lower_bounds=list(_ct.lower_bounds),
-                        is_view=_ct.is_view,
                         is_assumed_size=_ct.is_assumed_size,
                         is_assumed_shape=_ct.is_assumed_shape,
                     )
 
+    def _wrap_array_types(self, gs) -> None:
+        """Wrap is_array+dimensions symbols whose cpp_type is not CppArrayType."""
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         # Iterate each scope separately: a name declared as an array in several
         # program units has a distinct HirSymbol per scope, and the merged
         # ``gs.items()`` view only exposes the last scope's symbol (e.g. an
         # assumed-size CHARACTER array dummy param shadowed by a same-named
         # fixed array in another unit would never get wrapped).
-        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-        from src.ast_nodes import FortranType
         for _unit, vname, sym in gs.items_each_scope():
             gs.set_current_unit(_unit or None)
             if sym.is_array and sym.dimensions and sym.cpp_type is not None:
                 if not isinstance(sym.cpp_type, CppArrayType):
-                    extents = []
-                    lower_bounds = []
-                    for d in sym.dimensions:
-                        lb = d.lower if d.lower is not None else 1
-                        if d.upper is not None:
-                            extents.append(str(d.upper - lb + 1))
-                        elif d.dim_expr:
-                            if d.dim_expr in ("*", ":"):
-                                extents.append("0")
-                            elif lb != 1:
-                                # Symbolic upper bound with non-1 lower bound.
-                                # Extent = (upper_expr) - lb + 1
-                                dim_name = _resolve_dim_expr(d.dim_expr, gs)
-                                extents.append(f"({dim_name})-({lb})+1")
-                            else:
-                                extents.append(_resolve_dim_expr(d.dim_expr, gs))
-                        else:
-                            extents.append("0")
-                        lower_bounds.append(str(lb))
-                    is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
-                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in sym.dimensions)
+                    extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
+                        _array_layout(sym.dimensions, gs)
                     sym.cpp_type = CppArrayType(element_type=sym.cpp_type, extents=extents,
                                                 lower_bounds=lower_bounds,
                                                 is_assumed_size=is_assumed,
@@ -182,6 +197,10 @@ class DeclResolutionPass(Pass):
                     elif lbs:
                         sym.cpp_type.lower_bounds = lbs
 
+    def _wrap_untyped_arrays(self, gs, ctx) -> None:
+        """Wrap arrays with cpp_type None but a Fortran type set."""
+        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+        from src.ast_nodes import FortranType
         # ── Also handle arrays where cpp_type is None but fortran_type is set ──
         # (e.g. subroutine params declared as "complex :: x(*)" which leave cpp_type=None)
         for _unit, vname, sym in gs.items_each_scope():
@@ -193,31 +212,16 @@ class DeclResolutionPass(Pass):
                 ft = FortranType.from_decl(sym.fortran_type, "", 0)
                 elem_type = fortran_to_cpp_type(ft, flags)
                 if not is_void_cpp_type(elem_type):
-                    extents = []
-                    lower_bounds = []
-                    for d in sym.dimensions:
-                        lb = d.lower if d.lower is not None else 1
-                        if d.upper is not None:
-                            extents.append(str(d.upper - lb + 1))
-                        elif d.dim_expr:
-                            if d.dim_expr in ("*", ":"):
-                                extents.append("0")
-                            elif lb != 1:
-                                dim_name = _resolve_dim_expr(d.dim_expr, gs)
-                                extents.append(f"({dim_name})-({lb})+1")
-                            else:
-                                extents.append(_resolve_dim_expr(d.dim_expr, gs))
-                        else:
-                            extents.append("0")
-                        lower_bounds.append(str(lb))
-                    is_assumed = any(d.dim_expr == "*" for d in sym.dimensions)
-                    is_assumed_shape_flag = any(d.dim_expr == ":" for d in sym.dimensions)
+                    extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
+                        _array_layout(sym.dimensions, gs)
                     sym.cpp_type = CppArrayType(
                         element_type=elem_type, extents=extents,
                         lower_bounds=lower_bounds, is_assumed_size=is_assumed,
                         is_assumed_shape=is_assumed_shape_flag)
         gs.set_current_unit(None)
 
+    def _wrap_cray_pointee_types(self, gs, ctx) -> None:
+        """Wrap array Cray pointees in CppArrayType (scalars untouched)."""
         # ── Cray pointee view type ──
         # Only wrap pointees with actual array dimensions as CppArrayType.
         # Scalar pointees (pointer(p,a) without dimensions) keep their original type.
@@ -260,6 +264,8 @@ class DeclResolutionPass(Pass):
                     extents.append("0")
                 sym.cpp_type = CppArrayType(element_type=elem, extents=extents)
 
+    def _wrap_f90_pointer_types(self, gs) -> None:
+        """Rewrite F90 POINTER symbols as scalar_ptr/ptr_array templates."""
         # ── F90 POINTER type wrapping ──
         # Scalar POINTER: real, pointer :: p → f2c::scalar_ptr<f2c_real>
         # Array  POINTER: real, pointer :: p(:) → f2c::ptr_array<f2c_real>
@@ -283,5 +289,25 @@ class DeclResolutionPass(Pass):
                     # Scalar pointer — use scalar_ptr<T>
                     sym.cpp_type = CppTemplateType(
                         kind=KIND_SCALAR_PTR, name=scalar_ptr_type_name(elem_str))
+
+    def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        gs = ctx.global_symbols
+        if not gs:
+            return PassResult.success(input_data)
+
+        type_decls = ctx.type_decls or {}
+        implicit_types = ctx.implicit_types or {}
+
+        # ── Merge type_decls / implicit_types into HirSymbol ──
+        self._merge_type_decls(gs, type_decls)
+        self._merge_implicit_types(gs, implicit_types)
+
+        # ── cpp_name + array type normalization ──
+        self._set_cpp_names(gs)
+        self._fix_array_extent_names(gs)
+        self._wrap_array_types(gs)
+        self._wrap_untyped_arrays(gs, ctx)
+        self._wrap_cray_pointee_types(gs, ctx)
+        self._wrap_f90_pointer_types(gs)
 
         return PassResult.success(input_data)

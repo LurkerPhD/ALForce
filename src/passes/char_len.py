@@ -78,7 +78,7 @@ class CharLenPass(Pass):
         return PassResult.success(input_data)
 
     def _scan_units(self, hu: HirUnit, result: Dict[str, List[int]],
-                    char_returns: Set[str]):
+                    char_returns: Set[str]) -> None:
         """Scan a HirUnit (and its contains) for CHARACTER*(*) params and returns."""
         if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             self._scan_unit(hu, result)
@@ -87,14 +87,14 @@ class CharLenPass(Pass):
         for child in hu.contains:
             self._scan_units(child, result, char_returns)
 
-    def _scan_return(self, hu: HirUnit, char_returns: Set[str]):
+    def _scan_return(self, hu: HirUnit, char_returns: Set[str]) -> None:
         """Detect CHARACTER*(*) function return."""
         from src.cpp_ir.cpp_types import CppStringType
         if hu.kind == HirUnitKind.FUNCTION:
             if isinstance(hu.return_type, CppStringType) and hu.return_type.length == -1:
                 char_returns.add(hu.name.lower())
 
-    def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]]):
+    def _scan_unit(self, hu: HirUnit, result: Dict[str, List[int]]) -> None:
         """Scan a single Subroutine/Function unit for CHARACTER*(*) params."""
         uname = hu.name.lower()
         param_index = self._build_param_index(hu.params)
@@ -104,7 +104,7 @@ class CharLenPass(Pass):
         if assumed:
             result[uname] = sorted(set(assumed))
 
-    def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]]):
+    def _scan_entries(self, hu: HirUnit, result: Dict[str, List[int]]) -> None:
         """Scan ENTRY points within a unit for CHARACTER*(*) params."""
         for entry in hu.entries:
             ename = entry.name.lower()

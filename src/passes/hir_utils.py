@@ -8,6 +8,170 @@ from HIR trees.  No Pass state dependencies.
 from typing import Set, List
 
 
+from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
+                            HirSubstringRef, HirAssignment, HirCall,
+                            HirCallArg, HirIoStmt,
+                            HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
+                            HirGoto, HirSelectCase, HirWhere, HirElsewhere,
+                            HirForall, HirPointerAssignment, HirAllocate)
+
+class _HirVarCollector:
+    """Collect variable names referenced in HIR statement bodies.
+
+    Walks statements and expressions recursively, recording every name that
+    is referenced as a *variable* (DATA targets, HirVariable refs,
+    HirArrayRef names, assignment targets, call-argument names) but not as
+    a function call.
+    """
+
+    def __init__(self, include_call_args: bool = True) -> None:
+        self.names: Set[str] = set()
+        self.include_call_args = include_call_args
+
+    def collect(self, body) -> Set[str]:
+        """Walk the statement body and return the collected variable names."""
+        for stmt in body:
+            self._visit_stmt(stmt)
+        return self.names
+
+    def _visit_stmt(self, stmt) -> None:
+        """Dispatch one statement to its variable-name collectors."""
+        if isinstance(stmt, HirDataStmt):
+            self._visit_data_stmt(stmt)
+        if isinstance(stmt, HirCall) and self.include_call_args:
+            for arg in getattr(stmt, 'args', []):
+                if isinstance(arg, HirCallArg):
+                    self._visit_expr(arg.expr)
+        if isinstance(stmt, HirAssignment):
+            self._visit_expr(stmt.target)
+            self._visit_expr(stmt.value)
+        if isinstance(stmt, HirIoStmt):
+            self._visit_io_stmt(stmt)
+        if isinstance(stmt, HirDoLoop):
+            self._visit_do_loop(stmt)
+        if isinstance(stmt, (HirIf, HirElseIf, HirArithmeticIf, HirGoto,
+                             HirSelectCase, HirWhere, HirElsewhere,
+                             HirForall, HirPointerAssignment, HirAllocate)):
+            self._visit_condition_exprs(stmt)
+        # Recursion into sub-blocks (including ELSE IF chains, CASE bodies,
+        # WHERE/ELSEWHERE bodies and SELECT CASE default blocks)
+        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
+                     'cases', 'default_body', 'elsewhere',
+                     'elseif_bodies', 'elsewhere_body', 'where_body'):
+            block = getattr(stmt, attr, None)
+            if isinstance(block, list):
+                for s in block:
+                    self._visit_stmt(s)
+
+    def _visit_data_stmt(self, stmt) -> None:
+        """Collect DATA statement target names."""
+        for pair in getattr(stmt, 'pairs', []):
+            tgt = getattr(pair, 'target', None)
+            if isinstance(tgt, str) and tgt:
+                self.names.add(tgt.lower())
+
+    def _visit_io_stmt(self, stmt) -> None:
+        """Collect I/O list and specifier-expression variable names."""
+        for item in getattr(stmt, 'io_list', []):
+            if isinstance(item, str):
+                self.names.add(item.lower())
+            elif hasattr(item, 'name') and item.name:
+                self.names.add(item.name.lower())
+        self._visit_expr(stmt.fmt_expr)
+        self._visit_expr(stmt.rec)
+        self._visit_expr(stmt.file_expr)
+
+    def _visit_do_loop(self, stmt) -> None:
+        """Collect the DO loop variable and bound/step/condition expressions.
+
+        The loop variable must be collected so it gets the same cpp_name
+        (safe_ident) as references inside the body; bound expressions may
+        reference PARAMETERs whose extern declaration a consumer unit must
+        emit.
+        """
+        if stmt.var_name:
+            self.names.add(stmt.var_name.lower())
+        for _e in (stmt.start, stmt.end, stmt.step):
+            self._visit_expr(_e)
+        self._visit_expr(stmt.while_condition)
+
+    def _visit_condition_exprs(self, stmt) -> None:
+        """Collect variable references inside condition/selector expressions.
+
+        A variable referenced ONLY in a condition (IF / arithmetic IF /
+        DO WHILE / SELECT CASE / WHERE mask / computed GOTO / FORALL mask /
+        pointer target) is still a variable use: its declaration must survive
+        even when the name collides with a project-wide procedure name.
+        """
+        if isinstance(stmt, (HirIf, HirElseIf, HirArithmeticIf)):
+            self._visit_expr(stmt.condition)
+        elif isinstance(stmt, HirGoto):
+            self._visit_expr(stmt.computed_expr)
+        elif isinstance(stmt, HirSelectCase):
+            self._visit_expr(stmt.expression)
+            for _c in getattr(stmt, 'cases', []) or []:
+                for _sel in getattr(_c, 'selectors', []) or []:
+                    self._visit_expr(_sel.low)
+                    self._visit_expr(_sel.high)
+        elif isinstance(stmt, (HirWhere, HirElsewhere)):
+            self._visit_expr(stmt.mask)
+        elif isinstance(stmt, HirForall):
+            for _idx in getattr(stmt, 'indices', []) or []:
+                self._visit_expr(_idx.start)
+                self._visit_expr(_idx.end)
+                self._visit_expr(_idx.step)
+            self._visit_expr(stmt.mask)
+        elif isinstance(stmt, HirPointerAssignment):
+            self._visit_expr(stmt.target)
+            for _b in getattr(stmt, 'array_bounds', []) or []:
+                self._visit_expr(_b)
+        elif isinstance(stmt, HirAllocate):
+            for _al in getattr(stmt, 'allocations', []) or []:
+                for _sh in getattr(_al, 'shape', []) or []:
+                    self._visit_expr(_sh)
+
+    def _visit_expr(self, expr) -> None:
+        """Recursively collect variable names from an HIR expression."""
+        if expr is None:
+            return
+        if isinstance(expr, HirVariable):
+            name = expr.name.lower()
+            if name:
+                self.names.add(name)
+        elif isinstance(expr, HirArrayRef):
+            name = expr.name.lower()
+            if name:
+                self.names.add(name)
+            for idx in getattr(expr, 'indices', []):
+                self._visit_expr(idx)
+        elif isinstance(expr, HirSubstringRef):
+            name = expr.name.lower()
+            if name:
+                self.names.add(name)
+            self._visit_expr(expr.start)
+            self._visit_expr(expr.end)
+        # Skip HirFunctionCall — those are function calls, not variable refs
+        elif hasattr(expr, 'left') and hasattr(expr, 'right'):
+            self._visit_expr(expr.left)
+            self._visit_expr(expr.right)
+        elif hasattr(expr, 'operand'):
+            self._visit_expr(expr.operand)
+        elif hasattr(expr, 'target'):
+            self._visit_expr(expr.target)
+        elif hasattr(expr, 'base'):
+            self._visit_expr(expr.base)
+            for idx in getattr(expr, 'indices', []):
+                self._visit_expr(idx)
+        # MemberAccess — target object
+        if hasattr(expr, 'member') and hasattr(expr, 'target'):
+            self._visit_expr(expr.target)
+        # ImpliedDo
+        if hasattr(expr, 'var') and isinstance(getattr(expr, 'var'), str):
+            self.names.add(expr.var.lower())
+        if hasattr(expr, 'body') and isinstance(expr.body, list):
+            for e in expr.body:
+                self._visit_expr(e)
+
 def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str]:
     """Collect all variable names referenced in an HIR statement body.
 
@@ -22,181 +186,12 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     names passed as dummy arguments).  The remaining set is the names
     used as variables in a definitive variable context.
     """
-    from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
-                                HirSubstringRef, HirAssignment, HirCall,
-                                HirCallArg, HirFunctionCall, HirIoStmt,
-                                HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
-                                HirGoto, HirSelectCase, HirWhere, HirElsewhere,
-                                HirForall, HirPointerAssignment, HirAllocate)
+    return _HirVarCollector(include_call_args).collect(body)
 
-    names: Set[str] = set()
-
-    def _visit_stmt(stmt):
-        # DATA statement target names
-        if isinstance(stmt, HirDataStmt):
-            for pair in getattr(stmt, 'pairs', []):
-                tgt = getattr(pair, 'target', None)
-                if isinstance(tgt, str) and tgt:
-                    names.add(tgt.lower())
-
-        # HirCall argument names (variable references passed as args)
-        if isinstance(stmt, HirCall) and include_call_args:
-            for arg in getattr(stmt, 'args', []):
-                if isinstance(arg, HirCallArg):
-                    _visit_expr(arg.expr)
-
-        # HirFunctionCall — these are function calls, not variable refs
-        # (skip — they go in call_targets, not variable names)
-
-        # HirAssignment — the target may be a variable name
-        if isinstance(stmt, HirAssignment):
-            _visit_expr(stmt.target)
-            _visit_expr(stmt.value)
-
-        # HirIoStmt — io_list contains variable names; fmt/rec/file
-        # specifier expressions are variable uses too
-        if isinstance(stmt, HirIoStmt):
-            for item in getattr(stmt, 'io_list', []):
-                if isinstance(item, str):
-                    names.add(item.lower())
-                elif hasattr(item, 'name') and item.name:
-                    names.add(item.name.lower())
-            _visit_expr(stmt.fmt_expr)
-            _visit_expr(stmt.rec)
-            _visit_expr(stmt.file_expr)
-
-        # HirDoLoop — the loop variable is a variable reference (e.g.
-        # DO 100 IF = 1, N → 'if' must be collected so it gets the same
-        # cpp_name (safe_ident) as the references inside the body); the
-        # start/end/step expressions may reference PARAMETERs (e.g.
-        # DO 100 I = 1, MAXFCB → 'maxfcb' must be collected so a consumer
-        # unit emits its extern declaration).  A DO WHILE condition is a
-        # variable use just like any other expression.
-        if isinstance(stmt, HirDoLoop):
-            if stmt.var_name:
-                names.add(stmt.var_name.lower())
-            for _e in (stmt.start, stmt.end, stmt.step):
-                _visit_expr(_e)
-            _visit_expr(stmt.while_condition)
-
-        # Condition / selector expressions — a variable referenced ONLY in a
-        # condition (IF / ELSE IF / arithmetic IF / DO WHILE / SELECT CASE /
-        # WHERE mask / computed GOTO / FORALL mask / pointer target) is still
-        # a variable use: its declaration must survive even when the name
-        # collides with a project-wide procedure name (used_as_variable
-        # annotation drives the lowering declaration guard).
-        if isinstance(stmt, HirIf):
-            _visit_expr(stmt.condition)
-        elif isinstance(stmt, HirElseIf):
-            _visit_expr(stmt.condition)
-        elif isinstance(stmt, HirArithmeticIf):
-            _visit_expr(stmt.condition)
-        elif isinstance(stmt, HirGoto):
-            _visit_expr(stmt.computed_expr)
-        elif isinstance(stmt, HirSelectCase):
-            _visit_expr(stmt.expression)
-            for _c in getattr(stmt, 'cases', []) or []:
-                for _sel in getattr(_c, 'selectors', []) or []:
-                    _visit_expr(_sel.low)
-                    _visit_expr(_sel.high)
-        elif isinstance(stmt, HirWhere):
-            _visit_expr(stmt.mask)
-        elif isinstance(stmt, HirElsewhere):
-            _visit_expr(stmt.mask)
-        elif isinstance(stmt, HirForall):
-            for _idx in getattr(stmt, 'indices', []) or []:
-                _visit_expr(_idx.start)
-                _visit_expr(_idx.end)
-                _visit_expr(_idx.step)
-            _visit_expr(stmt.mask)
-        elif isinstance(stmt, HirPointerAssignment):
-            _visit_expr(stmt.target)
-            for _b in getattr(stmt, 'array_bounds', []) or []:
-                _visit_expr(_b)
-        elif isinstance(stmt, HirAllocate):
-            for _al in getattr(stmt, 'allocations', []) or []:
-                for _sh in getattr(_al, 'shape', []) or []:
-                    _visit_expr(_sh)
-
-        # Recursion into sub-blocks (including ELSE IF chains, CASE bodies,
-        # WHERE/ELSEWHERE bodies and SELECT CASE default blocks)
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
-                     'cases', 'default_body', 'elsewhere',
-                     'elseif_bodies', 'elsewhere_body', 'where_body'):
-            block = getattr(stmt, attr, None)
-            if isinstance(block, list):
-                for s in block:
-                    _visit_stmt(s)
-
-    def _visit_expr(expr):
-        if expr is None:
-            return
-        if isinstance(expr, HirVariable):
-            name = expr.name.lower()
-            if name:
-                names.add(name)
-        elif isinstance(expr, HirArrayRef):
-            name = expr.name.lower()
-            if name:
-                names.add(name)
-            for idx in getattr(expr, 'indices', []):
-                _visit_expr(idx)
-        elif isinstance(expr, HirSubstringRef):
-            name = expr.name.lower()
-            if name:
-                names.add(name)
-            _visit_expr(expr.start)
-            _visit_expr(expr.end)
-        # Skip HirFunctionCall — those are function calls, not variable refs
-        elif hasattr(expr, 'left') and hasattr(expr, 'right'):
-            _visit_expr(expr.left)
-            _visit_expr(expr.right)
-        elif hasattr(expr, 'operand'):
-            _visit_expr(expr.operand)
-        elif hasattr(expr, 'target'):
-            _visit_expr(expr.target)
-        elif hasattr(expr, 'base'):
-            _visit_expr(expr.base)
-            for idx in getattr(expr, 'indices', []):
-                _visit_expr(idx)
-        # MemberAccess — target object
-        if hasattr(expr, 'member') and hasattr(expr, 'target'):
-            _visit_expr(expr.target)
-        # ImpliedDo
-        if hasattr(expr, 'var') and isinstance(getattr(expr, 'var'), str):
-            names.add(expr.var.lower())
-        if hasattr(expr, 'body') and isinstance(expr.body, list):
-            for e in expr.body:
-                _visit_expr(e)
-
-    for stmt in body:
-        _visit_stmt(stmt)
-
-    return names
-
-
-def collect_func_calls(node, result: Set[str],
-                       include_names: Set[str] = None,
-                       call_stmt_result: Set[str] = None):
-    """Recursively collect HirFunctionCall and HirCall names from HIR nodes.
-
-    Traverses HirAssignment, HirIf, HirDoLoop, and generic
-    body/target/value/args attributes to find all function/subroutine
-    calls in an expression tree.
-
-    Args:
-        node: A HIR statement or expression node.
-        result: Mutable set to accumulate function/subroutine names (lowercased).
-        include_names: Names that must NOT be filtered out by the intrinsic
-            check.  An ``EXTERNAL`` declaration shadows the intrinsic of the
-            same name, so a call to it is a user procedure call that still
-            needs a forward declaration.
-        call_stmt_result: Optional set to accumulate CALL-statement targets
-            only (subroutine calls).  Unlike ``result``, it is NOT filtered
-            by INTRINSIC_NAMES — a CALL target is always a subroutine, never
-            an intrinsic I/O statement.
-    """
-    from src.hir.nodes import HirFunctionCall, HirCall, HirAssignment, HirIf, HirDoLoop, HirIoStmt
+def _record_call_name(node, result: Set[str], include_names: Set[str],
+                      call_stmt_result: Set[str]) -> None:
+    """Record one call name, subject to intrinsic-name filtering."""
+    from src.hir.nodes import HirFunctionCall, HirCall
     from src.ast_nodes import INTRINSIC_NAMES
 
     if isinstance(node, HirCall):
@@ -207,6 +202,20 @@ def collect_func_calls(node, result: Set[str],
     if isinstance(node, HirFunctionCall):
         if (not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES) or (include_names and node.name.lower() in include_names):
             result.add(node.name.lower())
+
+
+def collect_func_calls(node, result: Set[str],
+                       include_names: Set[str] = None,
+                       call_stmt_result: Set[str] = None) -> None:
+    """Recursively collect HirFunctionCall/HirCall names from a HIR tree.
+
+    Traverses assignment targets/values, IF/DO children, I/O lists, and
+    generic body/target/value/args attributes.  ``include_names`` are kept
+    even when they shadow intrinsics (EXTERNAL); ``call_stmt_result``
+    collects CALL targets without intrinsic filtering.
+    """
+    from src.hir.nodes import HirAssignment, HirIf, HirDoLoop, HirIoStmt
+    _record_call_name(node, result, include_names, call_stmt_result)
     if isinstance(node, HirAssignment):
         collect_func_calls(node.target, result, include_names, call_stmt_result)
         collect_func_calls(node.value, result, include_names, call_stmt_result)

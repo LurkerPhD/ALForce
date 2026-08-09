@@ -52,35 +52,7 @@ class _ExprMixin:
     def parse_expression(self, *, stop_at_logical: bool = False,
                          min_prec: int = 0) -> Optional[ASTNode]:
         """Parse an expression using precedence climbing."""
-        tok = self.peek()
-        # Handle parenthesized expression
-        if tok.kind == TokenKind.DELIMITER and tok.value == "(":
-            self.advance()
-            left = self.parse_expression(stop_at_logical=stop_at_logical)
-            if left is None:
-                return None
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-                right = self.parse_expression(stop_at_logical=stop_at_logical)
-                self.expect(TokenKind.DELIMITER, ")")
-                return Literal(value=(left, right), lit_type="COMPLEX")
-            self.expect(TokenKind.DELIMITER, ")")
-        elif tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
-            self.advance()
-            unary_min_prec = max(min_prec, self._get_prec("**"))
-            operand = self.parse_expression(min_prec=unary_min_prec)
-            if operand is None:
-                return None
-            left = UnaryOp(op=tok.value, operand=operand)
-        elif tok.kind == TokenKind.OPERATOR and tok.value.upper() == ".NOT.":
-            self.advance()
-            operand = self.parse_expression(min_prec=self._get_prec(".NOT."))
-            if operand is None:
-                return None
-            left = UnaryOp(op=".NOT.", operand=operand)
-        else:
-            left = self.parse_primary()
-
+        left = self._parse_expression_primary(stop_at_logical, min_prec)
         if left is None:
             return None
 
@@ -106,33 +78,68 @@ class _ExprMixin:
                     break
                 continue
 
-            if not self.match(TokenKind.DELIMITER, "%") and not self.match(TokenKind.DELIMITER, "."):
+            if not (self.match(TokenKind.DELIMITER, "%")
+                    or self.match(TokenKind.DELIMITER, ".")):
                 break
-            self.advance()  # consume % or .
-            member_name = ""
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                member_name = self.advance().value
-            member_name = member_name.lower()
-            left = MemberAccess(target=left, member=member_name)
+            left = self._parse_member_suffix(left)
 
-            if self.match(TokenKind.DELIMITER, "("):
+        return left
+
+    def _parse_expression_primary(self, stop_at_logical, min_prec):
+        """Parse the leading primary (or parenthesized/unary expression)."""
+        tok = self.peek()
+        if tok.kind == TokenKind.DELIMITER and tok.value == "(":
+            self.advance()
+            left = self.parse_expression(stop_at_logical=stop_at_logical)
+            if left is None:
+                return None
+            if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
-                indices = self._parse_expression_list()
+                right = self.parse_expression(stop_at_logical=stop_at_logical)
                 self.expect(TokenKind.DELIMITER, ")")
-                base_name = member_name
-                if isinstance(left, MemberAccess):
-                    t = left.target
-                    while isinstance(t, MemberAccess):
-                        t = t.target
-                    if hasattr(t, 'name'):
-                        base_name = t.name
-                left = {
-                    "__type__": "MemberArrayRef",
-                    "member": member_name,
-                    "indices": indices,
-                    "target_name": base_name,
-                }
+                return Literal(value=(left, right), lit_type="COMPLEX")
+            self.expect(TokenKind.DELIMITER, ")")
+            return left
+        if tok.kind == TokenKind.OPERATOR and tok.value in ("-", "+"):
+            self.advance()
+            unary_min_prec = max(min_prec, self._get_prec("**"))
+            operand = self.parse_expression(min_prec=unary_min_prec)
+            if operand is None:
+                return None
+            return UnaryOp(op=tok.value, operand=operand)
+        if tok.kind == TokenKind.OPERATOR and tok.value.upper() == ".NOT.":
+            self.advance()
+            operand = self.parse_expression(min_prec=self._get_prec(".NOT."))
+            if operand is None:
+                return None
+            return UnaryOp(op=".NOT.", operand=operand)
+        return self.parse_primary()
 
+    def _parse_member_suffix(self, left):
+        """Parse a ``%``/``.`` member-access chain with optional array suffix."""
+        self.advance()  # consume % or .
+        member_name = ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            member_name = self.advance().value
+        member_name = member_name.lower()
+        left = MemberAccess(target=left, member=member_name)
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            indices = self._parse_expression_list()
+            self.expect(TokenKind.DELIMITER, ")")
+            base_name = member_name
+            if isinstance(left, MemberAccess):
+                t = left.target
+                while isinstance(t, MemberAccess):
+                    t = t.target
+                if hasattr(t, 'name'):
+                    base_name = t.name
+            left = {
+                "__type__": "MemberArrayRef",
+                "member": member_name,
+                "indices": indices,
+                "target_name": base_name,
+            }
         return left
 
     def parse_primary(self) -> Optional[ASTNode]:
@@ -155,132 +162,141 @@ class _ExprMixin:
                 self.advance()
             return ArrayConstructor(values=values)
         elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            name_tok = self.advance()
-            name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
-            while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-                _next = self.advance()
-                _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
-                name += _part
+            name = self._parse_primary_name()
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
-                if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()  # consume ':'
-                    # Fortran section shorthand: B(:j1) or B(:) or B(::stride)
-                    # Always produces a range pair [lo, hi{, stride}] for proper
-                    # substring/slice handling downstream.
-                    indices = []
-                    range_pair = [Literal(value=1, lit_type="INTEGER")]  # lo=1
-                    second = self.parse_expression()
-                    if second is not None:
-                        range_pair.append(second)  # hi
-                    else:
-                        range_pair.append(None)
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        third = self.parse_expression()
-                        range_pair.append(third if third is not None else None)  # stride
-                    indices.append(range_pair)
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return ArrayRef(name=name, indices=indices)
-                first = self.parse_expression()
-                if first is None:
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return FunctionCall(name=name, args=[])
-                if self.match(TokenKind.DELIMITER, ":"):
-                    self.advance()
-                    indices = []
-                    first_range = [first if first is not None else Literal(value=1, lit_type="INTEGER")]
-                    second = self.parse_expression()
-                    if second is not None:
-                        first_range.append(second)
-                    else:
-                        first_range.append(None)
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        third = self.parse_expression()
-                        if third is not None:
-                            first_range.append(third)
-                    indices.append(first_range)
-                    while self.match(TokenKind.DELIMITER, ","):
-                        self.advance()
-                        dim_lo = self.parse_expression()
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            dim_hi = self.parse_expression()
-                            dim_range = [dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER")]
-                            dim_range.append(dim_hi if dim_hi is not None else None)
-                            if self.match(TokenKind.DELIMITER, ":"):
-                                self.advance()
-                                step = self.parse_expression()
-                                if step is not None:
-                                    dim_range.append(step)
-                            indices.append(dim_range)
-                        else:
-                            indices.append(dim_lo if dim_lo is not None else Literal(value=1, lit_type="INTEGER"))
-                    self.expect(TokenKind.DELIMITER, ")")
-                    return ArrayRef(name=name, indices=indices)
-                elif self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    rest = self._parse_expression_list()
-                    args = [first] + rest
-                    self.expect(TokenKind.DELIMITER, ")")
-                    has_range = any(isinstance(a, list) for a in args)
-                    if has_range:
-                        return ArrayRef(name=name, indices=args)
-                    result = FunctionCall(name=name, args=args)
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()
-                        start = self.parse_expression()
-                        end = start
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            end = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        result = SubstringRef(target=result, start=start, end=end)
-                    return result
-                else:
-                    self.expect(TokenKind.DELIMITER, ")")
-                    result = FunctionCall(name=name, args=[first])
-                    if self.match(TokenKind.DELIMITER, "("):
-                        self.advance()
-                        start = self.parse_expression()
-                        end = start
-                        if self.match(TokenKind.DELIMITER, ":"):
-                            self.advance()
-                            end = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        result = SubstringRef(target=result, start=start, end=end)
-                    return result
+                return self._parse_paren_call_or_ref(name)
             return Identifier(name=name)
         if tok.kind == TokenKind.DELIMITER and tok.value == "(/":
+            return self._parse_slash_array_constructor()
+        return None
+
+    def _parse_primary_name(self) -> str:
+        """Parse a (possibly space-merged) identifier name."""
+        name_tok = self.advance()
+        name = name_tok.value.lower() \
+            if name_tok.kind == TokenKind.KEYWORD else name_tok.value
+        while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                                   TokenKind.INTEGER_LIT):
+            _next = self.advance()
+            _part = _next.value.lower() \
+                if _next.kind == TokenKind.KEYWORD else _next.value
+            name += _part
+        return name
+
+    def _maybe_substring_suffix(self, result) -> ASTNode:
+        """Wrap *result* in a SubstringRef when a ``(lo:hi)`` suffix follows."""
+        if not self.match(TokenKind.DELIMITER, "("):
+            return result
+        self.advance()
+        start = self.parse_expression()
+        end = start
+        if self.match(TokenKind.DELIMITER, ":"):
             self.advance()
-            values = []
-            while not (self.peek().kind == TokenKind.DELIMITER and self.peek().value == "/)"):
-                if self.match(TokenKind.DELIMITER, ","):
+            end = self.parse_expression()
+        self.expect(TokenKind.DELIMITER, ")")
+        return SubstringRef(target=result, start=start, end=end)
+
+    def _parse_multi_dim_range(self, name, first) -> ASTNode:
+        """Parse ``name(first:second[, dim...])`` multi-dim range array ref."""
+        self.advance()  # consume ':'
+        indices = []
+        first_range = [first if first is not None
+                       else Literal(value=1, lit_type="INTEGER")]
+        second = self.parse_expression()
+        first_range.append(second if second is not None else None)
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()
+            third = self.parse_expression()
+            if third is not None:
+                first_range.append(third)
+        indices.append(first_range)
+        while self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            dim_lo = self.parse_expression()
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                dim_hi = self.parse_expression()
+                dim_range = [dim_lo if dim_lo is not None
+                             else Literal(value=1, lit_type="INTEGER")]
+                dim_range.append(dim_hi if dim_hi is not None else None)
+                if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
-                    continue
-                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
-                    ido = self._try_parse_implied_do()
-                    if ido is not None:
-                        values.append(ido)
-                    else:
-                        self.advance()
-                        expr = self.parse_expression()
-                        self.expect(TokenKind.DELIMITER, ")")
-                        if expr is not None:
-                            values.append(expr)
+                    step = self.parse_expression()
+                    if step is not None:
+                        dim_range.append(step)
+                indices.append(dim_range)
+            else:
+                indices.append(dim_lo if dim_lo is not None
+                               else Literal(value=1, lit_type="INTEGER"))
+        self.expect(TokenKind.DELIMITER, ")")
+        return ArrayRef(name=name, indices=indices)
+
+    def _parse_paren_call_or_ref(self, name) -> ASTNode:
+        """Parse a parenthesized primary: call, array ref, or section range."""
+        if self.match(TokenKind.DELIMITER, ":"):
+            self.advance()  # consume ':'
+            # Fortran section shorthand: B(:j1) / B(:) / B(::stride).
+            # Always a range pair [lo, hi{, stride}] for slice handling.
+            range_pair = [Literal(value=1, lit_type="INTEGER")]  # lo=1
+            second = self.parse_expression()
+            range_pair.append(second if second is not None else None)
+            if self.match(TokenKind.DELIMITER, ":"):
+                self.advance()
+                third = self.parse_expression()
+                range_pair.append(third if third is not None else None)
+            self.expect(TokenKind.DELIMITER, ")")
+            return ArrayRef(name=name, indices=[range_pair])
+        first = self.parse_expression()
+        if first is None:
+            self.expect(TokenKind.DELIMITER, ")")
+            return FunctionCall(name=name, args=[])
+        if self.match(TokenKind.DELIMITER, ":"):
+            return self._parse_multi_dim_range(name, first)
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            rest = self._parse_expression_list()
+            args = [first] + rest
+            self.expect(TokenKind.DELIMITER, ")")
+            if any(isinstance(a, list) for a in args):
+                return ArrayRef(name=name, indices=args)
+            return self._maybe_substring_suffix(
+                FunctionCall(name=name, args=args))
+        self.expect(TokenKind.DELIMITER, ")")
+        return self._maybe_substring_suffix(
+            FunctionCall(name=name, args=[first]))
+
+    def _parse_slash_array_constructor(self) -> ArrayConstructor:
+        """Parse an old-style ``(/ values /)`` array constructor."""
+        self.advance()  # consume (/
+        values = []
+        while not (self.peek().kind == TokenKind.DELIMITER
+                   and self.peek().value == "/)"):
+            if self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                continue
+            if self.peek().kind == TokenKind.DELIMITER \
+                    and self.peek().value == "(":
+                ido = self._try_parse_implied_do()
+                if ido is not None:
+                    values.append(ido)
                 else:
+                    self.advance()
                     expr = self.parse_expression()
+                    self.expect(TokenKind.DELIMITER, ")")
                     if expr is not None:
                         values.append(expr)
-                    else:
-                        break
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-            if self.match(TokenKind.DELIMITER, "/)"):
+            else:
+                expr = self.parse_expression()
+                if expr is not None:
+                    values.append(expr)
+                else:
+                    break
+            if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
-            return ArrayConstructor(values=values)
-        return None
+        if self.match(TokenKind.DELIMITER, "/)"):
+            self.advance()
+        return ArrayConstructor(values=values)
 
     def parse_literal(self) -> Literal:
         """Parse a literal value."""
@@ -329,6 +345,10 @@ class _ExprMixin:
         """Parse a list of expressions separated by commas, stopping at ) or EOL."""
         exprs = []
         depth = 0
+        _EXPR_START = (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
+                       TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
+                       TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
+                       TokenKind.HEX_LIT)
         while self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
             tok = self.peek()
             if tok.kind == TokenKind.DELIMITER and tok.value in (")", "]") and depth == 0:
@@ -348,28 +368,8 @@ class _ExprMixin:
                     hi = None
                 exprs.append([lo, hi])
                 continue
-            if tok.kind == TokenKind.OPERATOR:
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            elif tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
-                            TokenKind.INTEGER_LIT,
-                            TokenKind.REAL_LIT, TokenKind.DOUBLE_LIT,
-                            TokenKind.STRING_LIT, TokenKind.HEX_LIT):
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            elif tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "["):
-                expr = self.parse_expression()
-                if expr is not None:
-                    exprs.append(expr)
-                else:
-                    break
-            elif tok.kind == TokenKind.DELIMITER and tok.value == "(":
+            if tok.kind == TokenKind.OPERATOR or tok.kind in _EXPR_START or \
+               (tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "[", "(")):
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)

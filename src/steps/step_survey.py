@@ -140,11 +140,55 @@ def scan_file(filepath: str) -> dict:
         raw_lines = f.readlines()
 
     is_free = is_free_format(filepath)
+    lines = _preprocess_lines(raw_lines, is_free)
+    info = _new_file_scan_info(filepath, raw_lines, is_free)
 
+    # Scan for program units using a simple state machine
+    in_unit = False
+    in_module_with_contains = False  # inside module, after CONTAINS
+    unit_type = ""
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        # Check for END first
+        if _RE_END.match(stripped):
+            in_unit, in_module_with_contains = _scan_end_line(
+                stripped, in_unit, in_module_with_contains, unit_type)
+            continue
+
+        # Detect CONTAINS inside a module
+        if _RE_CONTAINS.match(stripped) and unit_type == "module":
+            in_module_with_contains = True
+            continue
+
+        hdr = _scan_unit_header(stripped, in_unit, in_module_with_contains, info)
+        if hdr is not None:
+            in_unit, in_module_with_contains = hdr[0], hdr[1]
+            if hdr[2]:
+                unit_type = hdr[2]
+            continue
+
+        _record_stmt_patterns(stripped, info)
+
+    # De-duplicate
+    info["calls"] = sorted(set(info["calls"]))
+    info["uses"] = sorted(set(info["uses"]))
+
+    return info
+
+
+def _preprocess_lines(raw_lines, is_free) -> list:
+    """Clean and drop empty lines for structural scanning."""
     lines = [_clean_line(L, is_free) for L in raw_lines]
-    lines = [L for L in lines if L]
+    return [L for L in lines if L]
 
-    info = {
+
+def _new_file_scan_info(filepath, raw_lines, is_free) -> dict:
+    """Build the per-file scan result dict."""
+    return {
         "filepath": filepath,
         "filename": os.path.basename(filepath),
         "format": "free" if is_free else "fixed",
@@ -155,107 +199,77 @@ def scan_file(filepath: str) -> dict:
         "total_lines": len(raw_lines),
     }
 
-    # Scan for program units using a simple state machine
-    in_unit = False
-    in_module_with_contains = False  # inside module, after CONTAINS
-    unit_type = ""
-    unit_name = ""
 
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
+def _scan_unit_header(stripped, in_unit, in_module_with_contains, info):
+    """Detect MODULE / program-unit headers.
 
-        # Check for END first
-        if _RE_END.match(stripped):
-            if in_module_with_contains:
-                if _RE_END_MODULE.match(stripped):
-                    in_unit = False
-                    in_module_with_contains = False
-                elif _RE_END_SUB.match(stripped):
-                    pass
-                else:
-                    if unit_type == "module":
-                        in_unit = False
-                        in_module_with_contains = False
-            elif in_unit and _RE_END_SUB.match(stripped):
-                in_unit = False
-            elif in_unit:
-                in_unit = False
-            continue
+    Returns ``(in_unit, in_contains, unit_type)`` or None.  Only MODULE sets
+    a non-empty *unit_type* (needed for CONTAINS detection).
+    """
+    m = _RE_MODULE_H.match(stripped)
+    if m and not in_unit:
+        info["program_units"].append(_extract_func_info(stripped, "module"))
+        return True, False, "module"
+    if in_module_with_contains:
+        ut = _match_unit_header(stripped, allow_program=False)
+        if ut:
+            info["program_units"].append(_extract_func_info(stripped, ut))
+            return True, True, ""
+        return None
+    if not in_unit:
+        ut = _match_unit_header(stripped)
+        if ut:
+            info["program_units"].append(_extract_func_info(stripped, ut))
+            return True, in_module_with_contains, ""
+    return None
 
-        # Detect CONTAINS inside a module
-        if _RE_CONTAINS.match(stripped) and unit_type == "module":
-            in_module_with_contains = True
-            continue
 
-        # Detect MODULE header
-        m = _RE_MODULE_H.match(stripped)
-        if m and not in_unit:
-            unit_name = m.group(1).lower()
-            unit_type = "module"
-            info["program_units"].append(_extract_func_info(stripped, "module"))
-            in_unit = True
-            in_module_with_contains = False
-            continue
+def _scan_end_line(stripped, in_unit, in_module_with_contains, unit_type):
+    """Apply END-statement state transitions; returns (in_unit, in_contains)."""
+    if in_module_with_contains:
+        if _RE_END_MODULE.match(stripped):
+            return False, False
+        if _RE_END_SUB.match(stripped):
+            return in_unit, True  # nested subprogram END inside CONTAINS
+        if unit_type == "module":
+            return False, False
+        return in_unit, True
+    if in_unit:
+        return False, False
+    return in_unit, in_module_with_contains
 
-        # Inside a module's CONTAINS section: check for subprograms
-        if in_module_with_contains:
-            if _RE_SUBROUTINE.match(stripped):
-                info["program_units"].append(_extract_func_info(stripped, "subroutine"))
-                in_unit = True
-                continue
-            if _RE_FUNCTION2.match(stripped) or re.match(r'^\s*function\s+(\w+)\s*\(', stripped, re.I):
-                info["program_units"].append(_extract_func_info(stripped, "function"))
-                in_unit = True
-                continue
 
-        # Not in a module CONTAINS section: detect top-level units
-        if not in_unit:
-            if _RE_PROGRAM_H.match(stripped):
-                info["program_units"].append(_extract_func_info(stripped, "program"))
-                in_unit = True
-                continue
-            if _RE_BLOCK_DATA.match(stripped):
-                info["program_units"].append(_extract_func_info(stripped, "block_data"))
-                in_unit = True
-                continue
-            if _RE_SUBROUTINE.match(stripped):
-                info["program_units"].append(_extract_func_info(stripped, "subroutine"))
-                in_unit = True
-                continue
-            if _RE_FUNCTION2.match(stripped) or re.match(r'^\s*function\s+(\w+)\s*\(', stripped, re.I):
-                info["program_units"].append(_extract_func_info(stripped, "function"))
-                in_unit = True
-                continue
+def _match_unit_header(stripped, allow_program: bool = True):
+    """Return the unit-type string if *stripped* starts a unit header."""
+    if _RE_SUBROUTINE.match(stripped):
+        return "subroutine"
+    if _RE_FUNCTION2.match(stripped) \
+            or re.match(r'^\s*function\s+(\w+)\s*\(', stripped, re.I):
+        return "function"
+    if not allow_program:
+        return None
+    if _RE_PROGRAM_H.match(stripped):
+        return "program"
+    if _RE_BLOCK_DATA.match(stripped):
+        return "block_data"
+    return None
 
-        # COMMON block (detect inside or outside units)
-        m = _RE_COMMON.match(stripped)
-        if m:
-            block_name = m.group(1).lower() if m.group(1) else ""
-            var_part = m.group(2).strip()
-            info["common_blocks"].append({
-                "block": block_name,
-                "vars": var_part,
-            })
 
-        # CALL statement
-        m = _RE_CALL.match(stripped)
-        if m:
-            callee = m.group(1).lower()
-            info["calls"].append(callee)
-
-        # USE statement
-        m = _RE_USE.match(stripped)
-        if m:
-            mod_name = m.group(1).lower()
-            info["uses"].append(mod_name)
-
-    # De-duplicate
-    info["calls"] = sorted(set(info["calls"]))
-    info["uses"] = sorted(set(info["uses"]))
-
-    return info
+def _record_stmt_patterns(stripped, info) -> None:
+    """Record COMMON / CALL / USE patterns from a line."""
+    m = _RE_COMMON.match(stripped)
+    if m:
+        block_name = m.group(1).lower() if m.group(1) else ""
+        info["common_blocks"].append({
+            "block": block_name,
+            "vars": m.group(2).strip(),
+        })
+    m = _RE_CALL.match(stripped)
+    if m:
+        info["calls"].append(m.group(1).lower())
+    m = _RE_USE.match(stripped)
+    if m:
+        info["uses"].append(m.group(1).lower())
 
 
 def build_survey(files: list) -> dict:
@@ -278,71 +292,92 @@ def build_survey(files: list) -> dict:
         },
     }
 
-    all_common: dict = {}       # block_name -> [file_info]
-    all_subs = set()
-    all_funcs = set()
-    all_mods = set()
-    all_progs = []
-    call_graph = []
-    mod_uses = []
-    module_definers: dict = {}  # module_name -> file that defines it
-    common_block_files: dict = {}  # block_name -> set of files referencing it
-    func_signatures: dict = {}  # func_name -> list of {file, params, return_type}
+    acc = _new_survey_accumulator()
 
     for fpath in files:
         info = scan_file(fpath)
         survey["files"].append(info)
-        filename = os.path.basename(fpath)
-
-        for pu in info["program_units"]:
-            t = pu["type"]
-            n = pu["name"]
-            if t == "subroutine":
-                all_subs.add(n)
-            elif t == "function":
-                all_funcs.add(n)
-            elif t == "module":
-                all_mods.add(n)
-                module_definers[n] = filename
-            elif t == "program":
-                all_progs.append(n)
-            elif t == "block_data":
-                # BLOCK DATA owns the COMMON blocks it appears alongside
-                pass
-
-            # Collect function signatures
-            if t in ("subroutine", "function"):
-                sig = {"file": filename, "params": pu.get("params", []),
-                       "return_type": pu.get("return_type", "")}
-                if n not in func_signatures:
-                    func_signatures[n] = []
-                func_signatures[n].append(sig)
-
-        for cb in info["common_blocks"]:
-            bn = cb["block"]
-            if bn not in all_common:
-                all_common[bn] = []
-            all_common[bn].append({
-                "file": filename,
-                "vars": cb["vars"],
-            })
-            if bn not in common_block_files:
-                common_block_files[bn] = set()
-            common_block_files[bn].add(filename)
-
-        for callee in info["calls"]:
-            call_graph.append({
-                "caller_file": filename,
-                "callee": callee,
-            })
-
-        for mod_name in info["uses"]:
-            mod_uses.append({
-                "user_file": filename,
-                "module": mod_name,
-            })
+        _accumulate_file_survey(info, os.path.basename(fpath), acc)
 
     # Build COMMON block topology
+    common_topology = _build_common_topology(acc["all_common"])
+    module_relations = _build_module_relations(
+        acc["all_mods"], acc["module_definers"], acc["mod_uses"])
+
+    # Convert sets to sorted lists for JSON
+    survey["cross_file"]["all_common_blocks"] = acc["all_common"]
+    survey["cross_file"]["all_subroutines"] = sorted(acc["all_subs"])
+    survey["cross_file"]["all_functions"] = sorted(acc["all_funcs"])
+    survey["cross_file"]["all_modules"] = sorted(acc["all_mods"])
+    survey["cross_file"]["all_programs"] = acc["all_progs"]
+    survey["cross_file"]["call_graph"] = acc["call_graph"]
+    survey["cross_file"]["module_uses"] = acc["mod_uses"]
+    survey["cross_file"]["module_definers"] = acc["module_definers"]
+    survey["cross_file"]["common_topology"] = common_topology
+    survey["cross_file"]["module_relations"] = module_relations
+    survey["cross_file"]["function_signatures"] = acc["func_signatures"]
+
+    return survey
+
+
+def _new_survey_accumulator() -> dict:
+    """Fresh cross-file survey accumulator state."""
+    return {
+        "all_common": {},          # block_name -> [file_info]
+        "all_subs": set(),
+        "all_funcs": set(),
+        "all_mods": set(),
+        "all_progs": [],
+        "call_graph": [],
+        "mod_uses": [],
+        "module_definers": {},     # module_name -> defining file
+        "common_block_files": {},  # block_name -> set of files
+        "func_signatures": {},     # func_name -> [{file, params, return_type}]
+    }
+
+
+def _accumulate_file_survey(info, filename, acc) -> None:
+    """Accumulate one file's scan results into the cross-file survey state."""
+    for pu in info["program_units"]:
+        t = pu["type"]
+        n = pu["name"]
+        if t == "subroutine":
+            acc["all_subs"].add(n)
+        elif t == "function":
+            acc["all_funcs"].add(n)
+        elif t == "module":
+            acc["all_mods"].add(n)
+            acc["module_definers"][n] = filename
+        elif t == "program":
+            acc["all_progs"].append(n)
+        # block_data: owns the COMMON blocks it appears alongside — no-op here.
+        if t in ("subroutine", "function"):
+            acc["func_signatures"].setdefault(n, []).append({
+                "file": filename,
+                "params": pu.get("params", []),
+                "return_type": pu.get("return_type", ""),
+            })
+    for cb in info["common_blocks"]:
+        bn = cb["block"]
+        acc["all_common"].setdefault(bn, []).append({
+            "file": filename,
+            "vars": cb["vars"],
+        })
+        acc["common_block_files"].setdefault(bn, set()).add(filename)
+    for callee in info["calls"]:
+        acc["call_graph"].append({
+            "caller_file": filename,
+            "callee": callee,
+        })
+    for mod_name in info["uses"]:
+        acc["mod_uses"].append({
+            "user_file": filename,
+            "module": mod_name,
+        })
+
+
+def _build_common_topology(all_common) -> dict:
+    """Build COMMON block → {files, count} topology."""
     common_topology = {}
     for bn, file_infos in all_common.items():
         files_with_block = sorted(set(fi["file"] for fi in file_infos))
@@ -350,39 +385,24 @@ def build_survey(files: list) -> dict:
             "files": files_with_block,
             "count": len(files_with_block),
         }
+    return common_topology
 
-    # Build module relations
+
+def _build_module_relations(all_mods, module_definers, mod_uses) -> dict:
+    """Build module → {definer, users} relations."""
     module_users: dict = {}
     for mu in mod_uses:
-        mod_name = mu["module"]
-        if mod_name not in module_users:
-            module_users[mod_name] = []
-        module_users[mod_name].append(mu["user_file"])
-
+        module_users.setdefault(mu["module"], []).append(mu["user_file"])
     module_relations = {}
     for mod_name in all_mods:
         module_relations[mod_name] = {
             "definer": module_definers.get(mod_name, ""),
             "users": sorted(set(module_users.get(mod_name, []))),
         }
-
-    # Convert sets to sorted lists for JSON
-    survey["cross_file"]["all_common_blocks"] = all_common
-    survey["cross_file"]["all_subroutines"] = sorted(all_subs)
-    survey["cross_file"]["all_functions"] = sorted(all_funcs)
-    survey["cross_file"]["all_modules"] = sorted(all_mods)
-    survey["cross_file"]["all_programs"] = all_progs
-    survey["cross_file"]["call_graph"] = call_graph
-    survey["cross_file"]["module_uses"] = mod_uses
-    survey["cross_file"]["module_definers"] = module_definers
-    survey["cross_file"]["common_topology"] = common_topology
-    survey["cross_file"]["module_relations"] = module_relations
-    survey["cross_file"]["function_signatures"] = func_signatures
-
-    return survey
+    return module_relations
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Step 0: Survey Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--paths", nargs="*", default=[], help="Input paths")

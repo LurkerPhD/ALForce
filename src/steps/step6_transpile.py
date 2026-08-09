@@ -6,6 +6,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import sys, os
 
 import argparse
+from typing import List
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 
 
@@ -34,7 +35,7 @@ def _bundle_runtime(output_dir: str) -> None:
     except OSError:
         import shutil
 
-        def _ignore_build_artifacts(_d, names):
+        def _ignore_build_artifacts(_d, names) -> List[str]:
             return [n for n in names
                     if n.endswith((".gch", ".d", ".o", ".a"))
                     or n == "__pycache__"]
@@ -82,38 +83,11 @@ def _generate_module_stub(unit: dict) -> str:
     return "\n".join(lines)
 
 
-def run_transpile(work_dir, output_dir,
-                 parse_result=None,
-                 int8=False, real8=False,
-                 fno_automatic=False, fc="gfortran",
-                 inplace=False):
-    if not hasattr(run_transpile, "_log_setup"):
-        setup_logging(work_dir, "step6_transpile")
-        run_transpile._log_setup = True
+def _collect_module_metadata(parse_result):
+    """Collect source paths, parse-ok set, and module stubs from parse_result.
 
-    if parse_result is None: parse_result = read_json(work_dir, "parse.json")
-    manifest = read_json(work_dir, "manifest.json")
-
-    src_dir_map = {}
-    for e in manifest.get("files", []):
-        base = os.path.splitext(os.path.basename(e.get("path", "")))[0]
-        src_dir_map[base] = os.path.dirname(e.get("path", ""))
-
-    if not inplace: os.makedirs(output_dir, exist_ok=True)
-
-    _bundle_runtime(output_dir)
-
-    config = {
-        "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,
-        "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
-    }
-
-    from src.passes.infrastructure import PassContext
-    from src.passes.pipeline_def import create_full_pipeline
-    from src.diagnostics import DiagnosticCollector, SourceMap
-
-    # ── Pre-pipeline: collect metadata and generate module stubs ──
-    # (AST parse_result is needed here; it will be unreachable after pipeline)
+    Returns ``(source_paths, file_parse_ok, module_stubs)``.
+    """
     source_paths = []
     file_parse_ok = set()
     module_stubs: Dict[str, str] = {}
@@ -126,56 +100,13 @@ def run_transpile(work_dir, output_dir,
             if unit.get("__type__") == "Module":
                 stub = _generate_module_stub(unit)
                 module_stubs[unit.get("name", "").lower()] = stub
+    return source_paths, file_parse_ok, module_stubs
 
-    # ── Run full 38-pass pipeline: parse.json → C++ source text ──
-    # After this, parse_result must NOT be accessed anymore.
-    ctx = PassContext.from_config(config)
-    ctx.work_dir = work_dir
-    ctx.output_dir = output_dir
-    pipeline = create_full_pipeline()
-    try:
-        # fail_fast=False: a per-file lowering/validation failure must not
-        # abort the whole batch — EmitPass still runs and emits every file
-        # that converted successfully.  Individual failures are reported
-        # below and degraded to a fallback header + Fortran build.
-        pipeline_result = pipeline.run(ctx, parse_result, fail_fast=False)
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
-        raise StepError(f"Pipeline crashed: {e}") from e
-
-    # parse_result is no longer needed — pipeline has ctx.hir_units
-    del parse_result
-
-    dc = pipeline_result.diagnostics
-    if dc.has_errors:
-        # Attach source text for caret rendering so diagnostics show the
-        # offending line (diagnostics finding #6).
-        sm = SourceMap(root_dirs=[os.path.dirname(p) for p in source_paths
-                                  if os.path.dirname(p)])
-        print(dc.report(source=sm), file=sys.stderr)
-
-    n_implicit = sum(len(v) for v in ctx.implicit_types.values())
-    n_entries = sum(len(v) for v in ctx.entry_info.values())
-    n_symbols = len(ctx.global_symbols)
-    print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
-
-    # ── Emitted source text (already produced by EmitPass in pipeline) ──
-    emitted = ctx._emitted
-    shared = ctx._shared_headers
-    lower_errors = getattr(ctx, "_lower_errors", None) or []
-    errors = list(lower_errors)
-
-    # Files that produced no output — log as errors
-    for sp in source_paths:
-        if sp not in emitted and sp in file_parse_ok:
-            errors.append((sp, "no output from pipeline"))
-
-    # ── Write output files ──
+def _write_output_files(emitted, inplace, src_dir_map, output_dir,
+                        failed_sources):
+    """Write emitted .cpp/.h files; returns (result_files, outputs)."""
     result_files = []
     outputs = []
-    failed_sources = {sp for sp, _ in errors}
     for sp, src in emitted.items():
         if sp in failed_sources:
             continue  # failed file → fallback header only (see below)
@@ -197,37 +128,144 @@ def run_transpile(work_dir, output_dir,
             "file": f"{base}.cpp", "header": f"{base}.h",
             "cpp_source": cpp_src, "header_source": hdr_src,
         })
+    return result_files, outputs
 
-    # ── Per-file fallback: failed files get a header only, no .cpp ──
-    # A single file's conversion failure must NOT abort the batch.  The
-    # failed stem is logged with a "[FAIL] <rel>.cpp" marker so the bulk
-    # converter marks it F2C_FAIL and the build falls back to Fortran.
-    if errors:
-        from src.steps.step_fallback import _fallback_header, _scan_source, _rel_output_path
-        for sp, err in errors:
-            print(f"  [WARN] {sp}: {err}", file=sys.stderr)
-            rel_base = _rel_output_path(sp)
-            hdr_path = os.path.join(output_dir, f"{rel_base}.h")
-            os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
-            func_names = _scan_source(sp)
-            with open(hdr_path, "w") as f:
-                f.write(_fallback_header(os.path.basename(sp), func_names))
-            outputs.append(hdr_path)
-            print(f"  [FAIL] {rel_base}.cpp — generator error, no .cpp produced",
-                  file=sys.stderr)
-        print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
+def _write_fallback_headers(errors, output_dir, outputs):
+    """Write fallback headers for failed files (no .cpp produced)."""
+    if not errors:
+        return
+    from src.steps.step_fallback import _fallback_header, _scan_source, _rel_output_path
+    for sp, err in errors:
+        print(f"  [WARN] {sp}: {err}", file=sys.stderr)
+        rel_base = _rel_output_path(sp)
+        hdr_path = os.path.join(output_dir, f"{rel_base}.h")
+        os.makedirs(os.path.dirname(hdr_path), exist_ok=True)
+        func_names = _scan_source(sp)
+        with open(hdr_path, "w") as f:
+            f.write(_fallback_header(os.path.basename(sp), func_names))
+        outputs.append(hdr_path)
+        print(f"  [FAIL] {rel_base}.cpp — generator error, no .cpp produced",
+              file=sys.stderr)
+    print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
 
-    # ── Shared headers ──
+def _write_shared_headers(shared, output_dir, outputs):
+    """Write shared runtime header files."""
     for fname, content in shared.items():
         p = os.path.join(output_dir, fname)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as f: f.write(content); outputs.append(p)
 
-    # ── Module stubs (generated from AST BEFORE pipeline ran) ──
+def _write_module_stubs(module_stubs, output_dir, outputs):
+    """Write F90 module stubs (generated from AST before pipeline ran)."""
     for mname, stub in module_stubs.items():
         stub_path = os.path.join(output_dir, f"{mname}_stub.f90")
         os.makedirs(os.path.dirname(stub_path), exist_ok=True)
         with open(stub_path, "w") as f: f.write(stub); outputs.append(stub_path)
+
+def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
+                             int8, real8, fc, fno_automatic):
+    """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
+    from src.passes.infrastructure import PassContext
+    from src.passes.pipeline_def import create_full_pipeline
+    from src.diagnostics import SourceMap
+    config = {
+        "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,
+        "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
+    }
+    ctx = PassContext.from_config(config)
+    ctx.work_dir = work_dir
+    ctx.output_dir = output_dir
+    pipeline = create_full_pipeline()
+    try:
+        # fail_fast=False: a per-file lowering/validation failure must not
+        # abort the whole batch — EmitPass still runs and emits every file
+        # that converted successfully.
+        pipeline_result = pipeline.run(ctx, parse_result, fail_fast=False)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"  [F2C_ERROR] Pipeline crashed: {e}", file=sys.stderr)
+        raise StepError(f"Pipeline crashed: {e}") from e
+
+    # parse_result is no longer needed — pipeline has ctx.hir_units
+    del parse_result
+
+    dc = pipeline_result.diagnostics
+    if dc.has_errors:
+        sm = SourceMap(root_dirs=[os.path.dirname(p) for p in source_paths
+                                  if os.path.dirname(p)])
+        print(dc.report(source=sm), file=sys.stderr)
+
+    n_implicit = sum(len(v) for v in ctx.implicit_types.values())
+    n_entries = sum(len(v) for v in ctx.entry_info.values())
+    n_symbols = len(ctx.global_symbols)
+    print(f"  [HIR] {n_symbols} symbols, {n_implicit} implicit vars, {n_entries} entry points")
+    return ctx, dc
+
+
+def _collect_emitted_and_errors(ctx, source_paths, file_parse_ok):
+    """Collect emitted sources, shared headers, and conversion errors."""
+    emitted = ctx._emitted
+    shared = ctx._shared_headers
+    lower_errors = getattr(ctx, "_lower_errors", None) or []
+    errors = list(lower_errors)
+    # Files that produced no output — log as errors
+    for sp in source_paths:
+        if sp not in emitted and sp in file_parse_ok:
+            errors.append((sp, "no output from pipeline"))
+    return emitted, shared, errors
+
+
+def _init_run(work_dir, output_dir, inplace):
+    """Load manifest, build source-dir map, and prepare output directory."""
+    manifest = read_json(work_dir, "manifest.json")
+    src_dir_map = {}
+    for e in manifest.get("files", []):
+        base = os.path.splitext(os.path.basename(e.get("path", "")))[0]
+        src_dir_map[base] = os.path.dirname(e.get("path", ""))
+    if not inplace:
+        os.makedirs(output_dir, exist_ok=True)
+    _bundle_runtime(output_dir)
+    return src_dir_map
+
+
+def run_transpile(work_dir, output_dir,
+                 parse_result=None,
+                 int8=False, real8=False,
+                 fno_automatic=False, fc="gfortran",
+                 inplace=False) -> dict:
+    if not hasattr(run_transpile, "_log_setup"):
+        setup_logging(work_dir, "step6_transpile")
+        run_transpile._log_setup = True
+
+    if parse_result is None: parse_result = read_json(work_dir, "parse.json")
+    src_dir_map = _init_run(work_dir, output_dir, inplace)
+
+    # ── Pre-pipeline: collect metadata and generate module stubs ──
+    source_paths, file_parse_ok, module_stubs = _collect_module_metadata(
+        parse_result)
+
+    ctx, dc = _run_pipeline_and_report(
+        work_dir, output_dir, parse_result, source_paths, int8, real8, fc,
+        fno_automatic)
+
+    # ── Emitted source text (already produced by EmitPass in pipeline) ──
+    emitted, shared, errors = _collect_emitted_and_errors(
+        ctx, source_paths, file_parse_ok)
+
+    # ── Write output files ──
+    failed_sources = {sp for sp, _ in errors}
+    result_files, outputs = _write_output_files(
+        emitted, inplace, src_dir_map, output_dir, failed_sources)
+
+    # ── Per-file fallback: failed files get a header only, no .cpp ──
+    _write_fallback_headers(errors, output_dir, outputs)
+
+    # ── Shared headers ──
+    _write_shared_headers(shared, output_dir, outputs)
+
+    # ── Module stubs (generated from AST BEFORE pipeline ran) ──
+    _write_module_stubs(module_stubs, output_dir, outputs)
 
     result = {"files": result_files, "shared": shared,
               "diagnostics": dc.to_json()}
@@ -238,7 +276,8 @@ def run_transpile(work_dir, output_dir,
     return result
 
 
-def main():
+
+def main() -> None:
     p = argparse.ArgumentParser(description="Step 6: Generate C++ code")
     p.add_argument("--work-dir", default=".f2c_work")
     p.add_argument("--output-dir", default=".f2c_output")

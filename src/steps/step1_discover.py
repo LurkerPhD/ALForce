@@ -15,7 +15,7 @@ from src.pipeline_utils import (
 )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Step 1: Discover Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--paths", nargs="*", default=[], help="Input paths")
@@ -25,26 +25,39 @@ def main():
 
     setup_logging(args.work_dir, "step1_discover")
 
-    # Load config if provided
-    config = {}
-    if args.config:
-        with open(args.config, "r") as f:
-            import json
-            config = json.load(f)
-
-    # Determine input paths
-    paths = args.paths if args.paths else config.get("paths_input", [])
-    if not paths and "f" in config:
-        # JSON config with "f" key
-        paths = config["f"]
+    config = _load_config(args)
+    paths = _resolve_input_paths(args, config)
 
     if not paths:
         raise ConfigError("No input paths specified")
 
     # Discover files
     files = collect_fortran_files(paths)
+    manifest = _build_manifest(paths, args, files)
 
-    # Build manifest
+    write_json(args.work_dir, "manifest.json", manifest)
+    print(f"Discovered {len(files)} Fortran file(s)")
+
+
+def _load_config(args) -> dict:
+    """Load the optional JSON config file."""
+    if not args.config:
+        return {}
+    with open(args.config, "r") as f:
+        import json
+        return json.load(f)
+
+
+def _resolve_input_paths(args, config: dict) -> list:
+    """Resolve input paths from CLI args or config."""
+    paths = args.paths if args.paths else config.get("paths_input", [])
+    if not paths and "f" in config:
+        paths = config["f"]
+    return paths
+
+
+def _build_manifest(paths, args, files) -> dict:
+    """Build the discovery manifest dict with per-file metadata."""
     manifest = {
         "step": "discover",
         "version": "0.1.0",
@@ -56,20 +69,16 @@ def main():
         "total_count": len(files),
         "skipped": [],
     }
-
     for i, fpath in enumerate(files):
-        fid = f"f{i+1:03d}"
         manifest["files"].append({
-            "id": fid,
+            "id": f"f{i+1:03d}",
             "path": fpath,
             "abs_path": os.path.abspath(fpath),
             "format": "free" if is_free_format(fpath) else "fixed",
             "size_bytes": os.path.getsize(fpath),
             "sha256": file_sha256(fpath),
         })
-
-    write_json(args.work_dir, "manifest.json", manifest)
-    print(f"Discovered {len(files)} Fortran file(s)")
+    return manifest
 
 
 if __name__ == "__main__":

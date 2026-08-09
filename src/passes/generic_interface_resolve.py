@@ -16,6 +16,7 @@ from typing import Dict, List, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppType
+from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import (
     HirUnit, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
@@ -66,12 +67,12 @@ class GenericInterfaceResolvePass(Pass):
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache):
+    def _walk_body(self, body: list, interface_map, contained_index, type_cache) -> None:
         """Walk body statements, resolving generic calls in-place."""
         for stmt in body:
             self._walk_stmt(stmt, interface_map, contained_index, type_cache)
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache):
+    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache) -> None:
         """Recurse into HirCall, HirIf bodies, HirAssignment values, etc."""
         if isinstance(stmt, HirCall):
             self._resolve_call(stmt, interface_map, contained_index, type_cache)
@@ -92,7 +93,7 @@ class GenericInterfaceResolvePass(Pass):
                 if isinstance(item, HirFunctionCall):
                     self._resolve_call(item, interface_map, contained_index, type_cache)
 
-    def _resolve_call(self, call, interface_map, contained_index, type_cache):
+    def _resolve_call(self, call, interface_map, contained_index, type_cache) -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
@@ -122,8 +123,7 @@ class GenericInterfaceResolvePass(Pass):
                     arg_types.append(atype)
                 else:
                     # Fallback: implicit typing
-                    first = vname[0] if vname else 'i'
-                    arg_types.append("f2c_integer" if first in 'ijklmn' else "f2c_real")
+                    arg_types.append(default_implicit_type_name(vname))
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
                 if lit_type == 'INTEGER':

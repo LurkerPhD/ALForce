@@ -76,6 +76,40 @@ from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 # Hollerith FORMAT conversion
 # ═══════════════════════════════════════════════════════════════════
 
+def _replace_hollerith_tokens(fmt: str) -> str:
+    """Iteratively replace each ``nH<chars>`` token with just the characters."""
+    result = fmt
+    while True:
+        m = re.search(r'(\d+)[hH]', result)
+        if not m:
+            break
+        count = int(m.group(1))
+        start = m.start()
+        after_h = m.end()
+        if after_h + count > len(result):
+            break  # malformed, bail
+        chars = result[after_h:after_h + count]
+        result = result[:start] + chars + result[after_h + count:]
+    return result
+
+def _finalize_hollerith_format(result: str) -> str:
+    """Strip one outer paren pair, preserve pure numbers, quote plain strings."""
+    # Strip ONE outer pair of parentheses
+    if result.startswith('(') and result.endswith(')'):
+        inner = result[1:-1]
+    else:
+        inner = result
+
+    # If the result is purely a number (from 1H1 → 1), preserve original
+    if inner.lstrip('-').isdigit():
+        return result
+
+    # If there are still format edit descriptors, return as quoted string
+    has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
+    if inner and not has_fmt and '/' not in inner and ',' not in inner:
+        return f"'{inner}'"
+    return result
+
 def convert_hollerith_format(fmt: str) -> str:
     """Convert Hollerith format specifiers like (3HXuW) to 'XuW'.
 
@@ -103,35 +137,8 @@ def convert_hollerith_format(fmt: str) -> str:
         if depth > 1:
             return fmt
 
-    # Iteratively replace each nH token (handles multiple Holleriths)
-    result = fmt
-    while True:
-        m = re.search(r'(\d+)[hH]', result)
-        if not m:
-            break
-        count = int(m.group(1))
-        start = m.start()
-        after_h = m.end()
-        if after_h + count > len(result):
-            break  # malformed, bail
-        chars = result[after_h:after_h + count]
-        result = result[:start] + chars + result[after_h + count:]
-
-    # Strip ONE outer pair of parentheses
-    if result.startswith('(') and result.endswith(')'):
-        inner = result[1:-1]
-    else:
-        inner = result
-
-    # If the result is purely a number (from 1H1 → 1), preserve original
-    if inner.lstrip('-').isdigit():
-        return result
-
-    # If there are still format edit descriptors, return as quoted string
-    has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
-    if inner and not has_fmt and '/' not in inner and ',' not in inner:
-        return f"'{inner}'"
-    return result
+    result = _replace_hollerith_tokens(fmt)
+    return _finalize_hollerith_format(result)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -236,19 +243,8 @@ def _is_char_array(name: str, ctx: LowerContext) -> bool:
 # Main entry point
 # ═══════════════════════════════════════════════════════════════════
 
-def lower_io(stmt, ctx: LowerContext,
-             format_labels: dict = None,
-             hir_units: list = None) -> Optional[List[CppStatement]]:
-    """Lower a HirIoStmt to typed CppStatement(s).
-
-    Routes to the appropriate handler based on ``io_type``.
-    Each handler produces CppIR nodes — no raw C++ string building.
-    """
-    if format_labels is None:
-        format_labels = {}
-
-    io_type = stmt.io_type.upper()
-    unit = _unit_str(stmt.unit, ctx)
+def _resolve_io_fmt(stmt, fmt_raw_orig, format_labels, ctx):
+    """Resolve the FORMAT raw string, optional format expression, and C++ fmt string."""
     # Keep the original case for Hollerith string preservation; the
     # assign-targets check needs lowercase (Fortran is case-insensitive).
     fmt_raw_orig = stmt.fmt or "*"
@@ -281,8 +277,10 @@ def lower_io(stmt, ctx: LowerContext,
     else:
         fmt = _resolve_fmt(fmt_raw, stmt.fmt_label, format_labels)
         fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
-    io_items = stmt.io_list or []
+    return fmt_raw, fmt_expr, fmt
 
+def _lower_io_items(io_type, io_items, ctx):
+    """Lower I/O list items; READ context captures implied-DO lambdas by reference."""
     # ── Build item expressions ──
     # READ context: implied-DO lambdas must capture by reference so that
     # values are read INTO the original array elements.
@@ -292,7 +290,83 @@ def lower_io(stmt, ctx: LowerContext,
     if io_type == "READ":
         ctx.is_read_context = False
     item_exprs = [e for e in item_exprs if e is not None]
+    return item_exprs
 
+def _resolve_internal_substring_bounds(internal_file, ctx):
+    """Extract substring bounds from an internal-file HirSubstringRef.
+
+    Returns ``(substring_lo, substring_hi, has_substring)``.
+    """
+    # Extract substring bounds from HirSubstringRef (has start/end attributes)
+    substring_lo = None
+    substring_hi = None
+    has_substring = hasattr(internal_file, 'start') and hasattr(internal_file, 'end')
+    if has_substring:
+        lo_node = internal_file.start
+        hi_node = internal_file.end
+        if lo_node is not None and hi_node is not None:
+            if hasattr(lo_node, 'value') and hasattr(hi_node, 'value'):
+                substring_lo = int(lo_node.value)
+                substring_hi = int(hi_node.value)
+            elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
+                substring_lo = CppVariableRef(name=_cpp_var_name(lo_node.name, ctx))
+                substring_hi = CppVariableRef(name=_cpp_var_name(hi_node.name, ctx))
+    return substring_lo, substring_hi, has_substring
+
+def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
+                                    substring_hi, has_substring):
+    """Resolve an internal file with array indices or substring ranges."""
+    internal_file_str = ""
+    internal_file_lo = None
+    internal_file_hi = None
+    indices = getattr(internal_file, 'indices', None) or []
+    # Check if indices[0] is old-style substring range tuple
+    is_old_substr = (indices and len(indices) == 1
+                     and isinstance(indices[0], (list, tuple))
+                     and len(indices[0]) == 2)
+    if is_old_substr and not has_substring:
+        # Old-style substring: buf(lo:hi)
+        lo_hir, hi_hir = indices[0]
+        if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
+            internal_file_lo = int(lo_hir.value)
+            internal_file_hi = int(hi_hir.value)
+            internal_file_str = _cpp_var_name(iname, ctx)
+        else:
+            lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
+            hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
+            if lo_name and hi_name:
+                internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
+                internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
+                internal_file_str = _cpp_var_name(iname, ctx)
+            else:
+                internal_file_str = _cpp_var_name(iname, ctx)
+    elif indices and len(indices) > 0:
+        # Array element access: build expression with indices
+        idx_strs = []
+        for idx in indices:
+            if hasattr(idx, 'name'):
+                idx_strs.append(_cpp_var_name(idx.name, ctx))
+            elif hasattr(idx, 'value'):
+                idx_strs.append(str(idx.value))
+            else:
+                idx_strs.append(str(idx))
+        internal_file_str = f"{_cpp_var_name(iname, ctx)}({', '.join(idx_strs)})"
+        if substring_lo is not None:
+            internal_file_lo = substring_lo
+            internal_file_hi = substring_hi
+    elif substring_lo is not None:
+        # Simple variable with substring range
+        internal_file_str = _cpp_var_name(iname, ctx)
+        internal_file_lo = substring_lo
+        internal_file_hi = substring_hi
+    elif _is_char_array(iname, ctx):
+        internal_file_str = f"{_cpp_var_name(iname, ctx)}(1)"
+    else:
+        internal_file_str = _cpp_var_name(iname, ctx)
+    return internal_file_str, internal_file_lo, internal_file_hi
+
+def _resolve_internal_file(stmt, ctx):
+    """Resolve an internal-file unit into ``(file_str, lo, hi)`` bounds."""
     # ── Internal file detection ──
     internal_file = stmt.internal_file
     internal_file_str = ""
@@ -301,103 +375,24 @@ def lower_io(stmt, ctx: LowerContext,
     if internal_file is not None:
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
-            # Extract substring bounds from HirSubstringRef (has start/end attributes)
-            substring_lo = None
-            substring_hi = None
-            has_substring = hasattr(internal_file, 'start') and hasattr(internal_file, 'end')
-            if has_substring:
-                lo_node = internal_file.start
-                hi_node = internal_file.end
-                if lo_node is not None and hi_node is not None:
-                    if hasattr(lo_node, 'value') and hasattr(hi_node, 'value'):
-                        substring_lo = int(lo_node.value)
-                        substring_hi = int(hi_node.value)
-                    elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
-                        substring_lo = CppVariableRef(name=_cpp_var_name(lo_node.name, ctx))
-                        substring_hi = CppVariableRef(name=_cpp_var_name(hi_node.name, ctx))
-
+            substring_lo, substring_hi, has_substring = \
+                _resolve_internal_substring_bounds(internal_file, ctx)
             if _is_char_var(iname, ctx) or _is_char_array(iname, ctx):
-                indices = getattr(internal_file, 'indices', None) or []
-                # Check if indices[0] is old-style substring range tuple
-                is_old_substr = (indices and len(indices) == 1
-                                 and isinstance(indices[0], (list, tuple))
-                                 and len(indices[0]) == 2)
-                if is_old_substr and not has_substring:
-                    # Old-style substring: buf(lo:hi)
-                    lo_hir, hi_hir = indices[0]
-                    if hasattr(lo_hir, 'value') and hasattr(hi_hir, 'value'):
-                        internal_file_lo = int(lo_hir.value)
-                        internal_file_hi = int(hi_hir.value)
-                        internal_file_str = _cpp_var_name(iname, ctx)
-                    else:
-                        lo_name = lo_hir.get('name', '') if isinstance(lo_hir, dict) else getattr(lo_hir, 'name', '')
-                        hi_name = hi_hir.get('name', '') if isinstance(hi_hir, dict) else getattr(hi_hir, 'name', '')
-                        if lo_name and hi_name:
-                            internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
-                            internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
-                            internal_file_str = _cpp_var_name(iname, ctx)
-                        else:
-                            internal_file_str = _cpp_var_name(iname, ctx)
-                elif indices and len(indices) > 0:
-                    # Array element access: build expression with indices
-                    idx_strs = []
-                    for idx in indices:
-                        if hasattr(idx, 'name'):
-                            idx_strs.append(_cpp_var_name(idx.name, ctx))
-                        elif hasattr(idx, 'value'):
-                            idx_strs.append(str(idx.value))
-                        else:
-                            idx_strs.append(str(idx))
-                    internal_file_str = f"{_cpp_var_name(iname, ctx)}({', '.join(idx_strs)})"
-                    if substring_lo is not None:
-                        internal_file_lo = substring_lo
-                        internal_file_hi = substring_hi
-                elif substring_lo is not None:
-                    # Simple variable with substring range
-                    internal_file_str = _cpp_var_name(iname, ctx)
-                    internal_file_lo = substring_lo
-                    internal_file_hi = substring_hi
-                elif _is_char_array(iname, ctx):
-                    internal_file_str = f"{_cpp_var_name(iname, ctx)}(1)"
-                else:
-                    internal_file_str = _cpp_var_name(iname, ctx)
+                internal_file_str, internal_file_lo, internal_file_hi = \
+                    _resolve_internal_file_indexed(
+                        iname, internal_file, ctx, substring_lo,
+                        substring_hi, has_substring)
             # else: INTEGER variable used as unit, not internal
-        elif isinstance(internal_file, dict):
-            # Raw AST dict from ast_to_hir — extract name via key lookup
-            iname = internal_file.get('name', '') or ''
-            if iname:
-                iname_lower = iname.lower()
-                if _is_char_var(iname_lower, ctx):
-                    # Check for substring range: ArrayRef with 2-element index
-                    indices = internal_file.get('indices', [])
-                    if len(indices) == 1 and isinstance(indices[0], (list, tuple)) and len(indices[0]) == 2:
-                        lo_node, hi_node = indices[0]
-                        if isinstance(lo_node, dict) and isinstance(hi_node, dict) \
-                           and 'value' in lo_node and 'value' in hi_node:
-                            internal_file_lo = int(lo_node['value'])
-                            internal_file_hi = int(hi_node['value'])
-                            internal_file_str = _cpp_var_name(iname_lower, ctx)
-                        else:
-                            # Variable bounds: extract name from raw Identifier dict
-                            lo_name = lo_node.get('name', '') if isinstance(lo_node, dict) else ''
-                            hi_name = hi_node.get('name', '') if isinstance(hi_node, dict) else ''
-                            if lo_name and hi_name:
-                                internal_file_lo = CppVariableRef(name=_cpp_var_name(lo_name, ctx))
-                                internal_file_hi = CppVariableRef(name=_cpp_var_name(hi_name, ctx))
-                                internal_file_str = _cpp_var_name(iname_lower, ctx)
-                            else:
-                                internal_file_str = _cpp_var_name(iname_lower, ctx)  # fallback: whole-string
-                    elif _is_char_array(iname_lower, ctx):
-                        internal_file_str = f"{_cpp_var_name(iname_lower, ctx)}(1)"
-                    else:
-                        internal_file_str = _cpp_var_name(iname_lower, ctx)
         elif isinstance(internal_file, str):
             if _is_char_var(internal_file, ctx):
                 if _is_char_array(internal_file, ctx):
                     internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
                 else:
                     internal_file_str = _cpp_var_name(internal_file, ctx)
+    return internal_file_str, internal_file_lo, internal_file_hi
 
+def _extract_io_specifiers(stmt, ctx):
+    """Extract REC/IOSTAT/ERR/END/ADVANCE specifier values from the I/O statement."""
     # ── Extract specifier values ──
     rec_raw = stmt.rec
     rec_str = ""
@@ -413,7 +408,13 @@ def lower_io(stmt, ctx: LowerContext,
     err_label = stmt.err_label or 0
     end_label = stmt.end_label or 0
     advance = getattr(stmt, 'advance', '') or ""
+    return rec_str, iostat_var, err_label, end_label, advance
 
+def _dispatch_io_statement(io_type, stmt, ctx, unit, fmt, item_exprs,
+                            iostat_var, err_label, end_label, advance,
+                            rec_str, internal_file_str,
+                            internal_file_lo, internal_file_hi, fmt_expr):
+    """Dispatch an I/O statement to its lowering handler."""
     # ── Dispatch ──
     if io_type in ("WRITE", "PRINT"):
         return _lower_write(stmt, ctx, unit, fmt, item_exprs,
@@ -445,6 +446,41 @@ def lower_io(stmt, ctx: LowerContext,
         for item in item_exprs:
             args.append(item)
         return [CppExprStmt(expr_obj=CppFunctionCall(name=fn_name, args=args))]
+    return None
+
+def lower_io(stmt, ctx: LowerContext,
+             format_labels: dict = None,
+             hir_units: list = None) -> Optional[List[CppStatement]]:
+    """Lower a HirIoStmt to typed CppStatement(s).
+
+    Routes to the appropriate handler based on ``io_type``.
+    Each handler produces CppIR nodes — no raw C++ string building.
+    """
+    if format_labels is None:
+        format_labels = {}
+
+    io_type = stmt.io_type.upper()
+    unit = _unit_str(stmt.unit, ctx)
+    fmt_raw_orig = stmt.fmt or "*"
+
+    fmt_raw, fmt_expr, fmt = _resolve_io_fmt(
+        stmt, fmt_raw_orig, format_labels, ctx)
+    io_items = stmt.io_list or []
+    item_exprs = _lower_io_items(io_type, io_items, ctx)
+
+    internal_file_str, internal_file_lo, internal_file_hi = \
+        _resolve_internal_file(stmt, ctx)
+
+    rec_str, iostat_var, err_label, end_label, advance = \
+        _extract_io_specifiers(stmt, ctx)
+
+    result = _dispatch_io_statement(
+        io_type, stmt, ctx, unit, fmt, item_exprs,
+        iostat_var, err_label, end_label, advance,
+        rec_str, internal_file_str, internal_file_lo, internal_file_hi,
+        fmt_expr)
+    if result is not None:
+        return result
 
     return None
 
@@ -496,7 +532,6 @@ def _lower_write(stmt, ctx: LowerContext,
         nml_group=nml_group,
         namelist_vars=namelist_vars,
         unformatted=unformatted,
-        is_print=is_print,
     )]
 
 

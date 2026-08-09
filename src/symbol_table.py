@@ -15,7 +15,7 @@ implemented for drop-in compatibility with the previous flat
 """
 
 from __future__ import annotations
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, ItemsView, KeysView, List, Optional, Set, Tuple, ValuesView
 
 from src.hir.nodes import HirSymbol
 
@@ -32,7 +32,7 @@ class ScopedSymbolTable:
       pre-existing behaviour.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._scopes: List[Dict[str, HirSymbol]] = [{}]  # index 0 = global
         self._scope_units: List[str] = [""]
         self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
@@ -157,7 +157,7 @@ class ScopedSymbolTable:
 
     # ── dict protocol (drop-in for the old flat dict) ─────────────
 
-    def get(self, name, default=None):
+    def get(self, name, default=None) -> Optional[HirSymbol]:
         """Dict-protocol get — per-unit resolution.
 
         Same semantics as ``lookup()`` (unit scope, then non-COMMON global).
@@ -172,40 +172,34 @@ class ScopedSymbolTable:
             return sym
         return default
 
-    def __getitem__(self, name):
+    def __getitem__(self, name) -> HirSymbol:
         sym = self.get(name)
         if sym is None:
             raise KeyError(name)
         return sym
 
-    def __contains__(self, name):
+    def __contains__(self, name) -> bool:
         return self.get(name) is not None
 
-    def __setitem__(self, name, sym):
+    def __setitem__(self, name, sym) -> None:
         self.declare_current(name, sym)
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self._merged())
 
-    def __bool__(self):
-        # A scoped table is never "empty-like": consumer guards such as
-        # ``gs = ctx.global_symbols or {}`` must keep the table (not swap in a
-        # plain dict) even when no symbols are registered yet.
-        return True
-
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self._merged())
 
-    def keys(self):
+    def keys(self) -> KeysView[str]:
         return self._merged().keys()
 
-    def values(self):
+    def values(self) -> ValuesView[HirSymbol]:
         return self._merged().values()
 
-    def items(self):
+    def items(self) -> ItemsView[str, HirSymbol]:
         return self._merged().items()
 
-    def items_global(self):
+    def items_global(self) -> ItemsView[str, HirSymbol]:
         """Items restricted to the global scope (scope 0)."""
         return self._scopes[0].items()
 
@@ -223,14 +217,14 @@ class ScopedSymbolTable:
             for name, sym in sc.items():
                 yield unit, name, sym
 
-    def setdefault(self, name, default=None):
+    def setdefault(self, name, default=None) -> Optional[HirSymbol]:
         low = name.lower()
         sc = self._current_scope()
         if low not in sc:
             sc[low] = default
         return sc[low]
 
-    def update(self, *args, **kwargs):
+    def update(self, *args, **kwargs) -> None:
         sc = self._current_scope()
         for d in args:
             for k, v in d.items():
@@ -238,17 +232,17 @@ class ScopedSymbolTable:
         for k, v in kwargs.items():
             sc[k.lower()] = v
 
-    def pop(self, name, default=None):
+    def pop(self, name, default=None) -> Optional[HirSymbol]:
         low = name.lower()
         for sc in reversed(self._scopes):
             if low in sc:
                 return sc.pop(low)
         return default
 
-    def copy(self):
+    def copy(self) -> Dict[str, HirSymbol]:
         return self._merged().copy()
 
-    def clear(self):
+    def clear(self) -> None:
         self._scopes[0].clear()
 
     # ── Semantic queries (scoped attribute lookups) ─────────────
@@ -285,7 +279,7 @@ class ScopedSymbolTable:
         sym = self.lookup_current(name)
         return sym is not None and sym.is_dummy
 
-    def current_scope_keys(self):
+    def current_scope_keys(self) -> List[str]:
         """Names declared in the current unit's scope (or global if none)."""
         return list(self._current_scope().keys())
 
@@ -295,6 +289,3 @@ class ScopedSymbolTable:
     def is_save(self, name) -> bool:
         sym = self.lookup(name)
         return sym is not None and sym.is_save
-
-
-

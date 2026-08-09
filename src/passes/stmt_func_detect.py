@@ -64,55 +64,53 @@ class StatementFunctionPass(Pass):
             gs.set_current_unit(hu.name.lower() if hu.name else None)
             # Scan body for statement function assignments
             for s in hu.body:
-                if not isinstance(s, HirAssignment):
+                if not self._is_stmt_func_assignment(s, gs):
                     continue
-                if not isinstance(s.target, HirArrayRef):
-                    continue
-
                 name = s.target.name.lower()
                 if not name:
                     continue
-
-                # Rule 1: Not a known array variable
-                sym = gs.get(name)
-                if sym is not None and getattr(sym, 'is_array', False):
-                    continue
-
-                # Rule 2: All indices are simple identifiers (dummy args)
-                all_idents = True
-                for idx in s.target.indices:
-                    if not isinstance(idx, HirVariable):
-                        all_idents = False
-                        break
-
-                if all_idents and s.target.indices:
-                    s.is_stmt_func = True
-                    stmt_func_names.add(name)
-                    # ── Symbolize (audit finding #3): mark the statement
-                    #    function's category + dummy-arg names on its symbol.
-                    # A statement function is LOCAL to its defining program
-                    # unit (Fortran standard): the role must live on the
-                    # unit-scope symbol only.  Never stamp it onto a
-                    # global-scope symbol — a same-named EXTERNAL/ENTRY/
-                    # procedure in another unit (e.g. an ENTRY RSHIFT vs a
-                    # local `RSHIFT(K,J)=...` statement function) would then
-                    # be mis-classified as a statement function in every
-                    # unit, lowering its calls as bare `rshift(...)` lambdas
-                    # that do not exist there (BUILD_FAIL).
-                    dummy_names = [i.name.lower() for i in s.target.indices
-                                   if isinstance(i, HirVariable) and i.name]
-                    _sym = gs.lookup_current(name)
-                    if _sym is None:
-                        _sym = HirSymbol(name=name, cpp_name=name,
-                                         is_stmt_func=True,
-                                         stmt_func_params=dummy_names)
-                        gs.declare_current(name, _sym)
-                    else:
-                        _sym.is_stmt_func = True
-                        _sym.stmt_func_params = dummy_names
+                s.is_stmt_func = True
+                stmt_func_names.add(name)
+                self._symbolize_stmt_func(s, name, gs)
 
         # Store in context for lowering to use
         gs.set_current_unit(None)
         ctx.stmt_func_names = stmt_func_names
 
         return PassResult.success(input_data)
+
+    def _is_stmt_func_assignment(self, s, gs) -> bool:
+        """True when an assignment is a statement-function definition."""
+        if not isinstance(s, HirAssignment) \
+                or not isinstance(s.target, HirArrayRef):
+            return False
+        name = s.target.name.lower()
+        if not name:
+            return False
+        # Rule 1: not a known array variable.
+        sym = gs.get(name)
+        if sym is not None and getattr(sym, 'is_array', False):
+            return False
+        # Rule 2: all indices are simple identifiers (dummy args).
+        if not s.target.indices:
+            return False
+        return all(isinstance(idx, HirVariable) for idx in s.target.indices)
+
+    def _symbolize_stmt_func(self, s, name, gs) -> None:
+        """Mark a statement function's role + dummy args on its unit symbol.
+
+        A statement function is LOCAL to its defining program unit: the role
+        must live on the unit-scope symbol only.  Never stamp it onto a
+        global-scope symbol — a same-named EXTERNAL/ENTRY/procedure in
+        another unit would then be mis-classified everywhere (BUILD_FAIL).
+        """
+        dummy_names = [i.name.lower() for i in s.target.indices
+                       if isinstance(i, HirVariable) and i.name]
+        _sym = gs.lookup_current(name)
+        if _sym is None:
+            _sym = HirSymbol(name=name, cpp_name=name, is_stmt_func=True,
+                             stmt_func_params=dummy_names)
+            gs.declare_current(name, _sym)
+        else:
+            _sym.is_stmt_func = True
+            _sym.stmt_func_params = dummy_names

@@ -33,16 +33,32 @@ class SaveParamPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _scan_hir(self, hu, ctx: PassContext):
+    def _scan_hir(self, hu, ctx: PassContext) -> None:
         body = hu.body
-        bare_save = False
+        bare_save = self._scan_save_declarations(body, ctx)
+        if bare_save:
+            self._mark_bare_save_locals(hu, ctx)
+        self._mark_initialized_save(body, ctx)
+        self._mark_data_save(body, ctx)
+        self._mark_fno_automatic_save(hu, ctx)
 
+        for child in getattr(hu, 'contains', []):
+            if getattr(child, 'name', None):
+                ctx.global_symbols.set_current_unit(child.name.lower())
+                self._scan_hir(child, ctx)
+                ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
+            else:
+                self._scan_hir(child, ctx)
+
+    @staticmethod
+    def _scan_save_declarations(body, ctx) -> bool:
+        """Scan SAVE/PARAMETER declarations; True when a bare SAVE was seen."""
+        bare_save = False
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
             vt = stmt.var_type
             attributes = [a.upper() for a in stmt.attributes]
-
             if vt == "SAVE":
                 if not stmt.variables:
                     bare_save = True
@@ -56,35 +72,37 @@ class SaveParamPass(Pass):
                     vname = sym.name.lower()
                     if vname and vname in ctx.global_symbols:
                         ctx.global_symbols[vname].is_parameter = True
+        return bare_save
 
-        if bare_save:
-            unit_name = hu.name.lower() if hu.name else ""
-            param_names = {p.name.lower() for p in hu.params if p.name}
-            result_name = hu.result_name.lower() if hu.result_name else ""
+    def _mark_bare_save_locals(self, hu, ctx) -> None:
+        """Mark all of the unit's locals SAVE (bare SAVE statement)."""
+        unit_name = hu.name.lower() if hu.name else ""
+        param_names = {p.name.lower() for p in hu.params if p.name}
+        result_name = hu.result_name.lower() if hu.result_name else ""
+        local_var_names = set()
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if stmt.is_meta:
+                continue
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname:
+                    local_var_names.add(vname)
+        local_var_names -= param_names
+        local_var_names.discard(unit_name)
+        local_var_names.discard(result_name)
+        for vname in local_var_names:
+            sym = ctx.global_symbols.get(vname)
+            if sym is None:
+                continue
+            if sym.is_parameter or sym.is_common or sym.is_external:
+                continue
+            sym.is_save = True
 
-            local_var_names = set()
-            for stmt in body:
-                if not isinstance(stmt, HirDeclaration):
-                    continue
-                if stmt.is_meta:
-                    continue
-                for sym in stmt.variables:
-                    vname = sym.name.lower()
-                    if vname:
-                        local_var_names.add(vname)
-
-            local_var_names -= param_names
-            local_var_names.discard(unit_name)
-            local_var_names.discard(result_name)
-            for vname in local_var_names:
-                sym = ctx.global_symbols.get(vname)
-                if sym is None:
-                    continue
-                if sym.is_parameter or sym.is_common or sym.is_external:
-                    continue
-                sym.is_save = True
-
-        # F90 initialized data objects implicitly imply SAVE
+    @staticmethod
+    def _mark_initialized_save(body, ctx) -> None:
+        """F90 initialized data objects implicitly imply SAVE."""
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
@@ -96,7 +114,9 @@ class SaveParamPass(Pass):
                     if vname and vname in ctx.global_symbols:
                         ctx.global_symbols[vname].is_save = True
 
-        # DATA statements implicitly imply SAVE (but not for COMMON variables)
+    @staticmethod
+    def _mark_data_save(body, ctx) -> None:
+        """DATA statements implicitly imply SAVE (not for COMMON variables)."""
         for stmt in body:
             if not isinstance(stmt, HirDataStmt):
                 continue
@@ -108,44 +128,33 @@ class SaveParamPass(Pass):
                         continue
                     gs_sym.is_save = True
 
-        # -fno-automatic
-        if ctx.fno_automatic:
-            if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
-                param_names = {p.name.lower() for p in hu.params if p.name}
-                # ENTRY dummy arguments are not local variables — they are
-                # caller-supplied (like the unit's own params) and must not
-                # be SAVE'd.  They are registered in the host unit's scope
-                # (symbol_collector), so this scope walk would otherwise mark
-                # them; the hoist side (LowerToCppIRPass entry_param_names)
-                # skips them, but the flag itself must stay accurate.
-                entry_param_names = {
-                    ep.name.lower()
-                    for e in hu.entries for ep in e.params if ep.name
-                }
-                unit_name = hu.name.lower() if hu.name else ""
-                result_name = hu.result_name.lower() if hu.result_name else ""
-                # Mark ONLY this unit's own locals — the merged flat view
-                # (``items()``) resolves a same-named variable to the LAST
-                # scope that declared it, so every other unit's local with
-                # that name would stay unmarked.  Hoisting (LowerToCppIRPass)
-                # reads is_save per unit through ``gs.get()`` (unit scope
-                # first), so the SAVE flag must live on THIS unit's symbol.
-                for vname in ctx.global_symbols.current_scope_keys():
-                    sym = ctx.global_symbols.lookup_current(vname)
-                    if sym is None:
-                        continue
-                    if vname in param_names or vname in entry_param_names:
-                        continue
-                    if vname == unit_name or vname == result_name:
-                        continue
-                    if sym.is_parameter or sym.is_common or sym.is_external:
-                        continue
-                    sym.is_save = True
-
-        for child in getattr(hu, 'contains', []):
-            if getattr(child, 'name', None):
-                ctx.global_symbols.set_current_unit(child.name.lower())
-                self._scan_hir(child, ctx)
-                ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
-            else:
-                self._scan_hir(child, ctx)
+    def _mark_fno_automatic_save(self, hu, ctx) -> None:
+        """-fno-automatic: mark THIS unit's own locals SAVE'd."""
+        if not ctx.fno_automatic:
+            return
+        if hu.kind not in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
+            return
+        param_names = {p.name.lower() for p in hu.params if p.name}
+        # ENTRY dummy arguments are caller-supplied (like params) and must
+        # not be SAVE'd; the hoist side skips them, but the flag must stay
+        # accurate.
+        entry_param_names = {
+            ep.name.lower() for e in hu.entries for ep in e.params if ep.name
+        }
+        unit_name = hu.name.lower() if hu.name else ""
+        result_name = hu.result_name.lower() if hu.result_name else ""
+        # Mark ONLY this unit's own locals — the merged flat view resolves a
+        # same-named variable to the LAST scope that declared it.  Hoisting
+        # reads is_save per unit through ``gs.get()`` (unit scope first), so
+        # the SAVE flag must live on THIS unit's symbol.
+        for vname in ctx.global_symbols.current_scope_keys():
+            sym = ctx.global_symbols.lookup_current(vname)
+            if sym is None:
+                continue
+            if vname in param_names or vname in entry_param_names:
+                continue
+            if vname == unit_name or vname == result_name:
+                continue
+            if sym.is_parameter or sym.is_common or sym.is_external:
+                continue
+            sym.is_save = True

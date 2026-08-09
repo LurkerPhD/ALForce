@@ -31,142 +31,135 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
-    Args:
-        abi: Fortran ABI classification (``"scalar"``, ``"array"``,
-             ``"char_star"``, ``"char_star_null"``, ``"literal"``,
-             ``"external_func"``, ``"subroutine_dummy"``).
-        arg_expr: Already-lowered CppExpression for this argument.
-        ea: Original HIR expression (needed for ``char_star`` temp detection).
-        temp_counter: Running counter for temporary variable names.
-        char_len: Declared CHARACTER length (for ``char_star`` simple-var case).
-        is_raw_ptr: If True, the expression is already a raw T* pointer
-            (assumed-size array param) — pass through without wrapping.
-        callee_is_assumed_char: If True, the callee parameter is CHARACTER*(*)
-            and needs an explicit hidden length argument.
-
-    Returns:
-        (wrapped_expr, extra_stmts, new_temp_counter, second_arg)
-        - ``wrapped_expr`` — the ABI-wrapped call argument
-        - ``extra_stmts`` — any CppVarDecl / temp statements
-        - ``new_temp_counter`` — updated counter
-        - ``second_arg`` — for ``char_star``, the second call arg
-          (length): ``CppLiteral(char_len)`` or ``CppFunctionCall(.size())``.
-          ``None`` for all other ABI types.
+    *abi*: scalar / array / char_star / char_star_null / literal /
+    external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
+    an already-raw T* pointer (pass through); *callee_is_assumed_char* adds
+    an explicit hidden length.  Returns
+    ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)`` where
+    *second_arg* is the char_star length (``CppLiteral`` or ``.size()``).
     """
     extra_stmts: List[CppStatement] = []
     tc = temp_counter
-    second_arg: Optional[CppExpression] = None
 
     if abi == "char_star":
-        # COMMON CHARACTER members are already lowered to a void* cast by
-        # call_hir (common_ref has no .data()) — pass through.
-        from src.cpp_ir.expressions import CppReinterpretCast as _CRC
-        if isinstance(arg_expr, _CRC) \
-                and getattr(arg_expr, 'target_type', '') == 'void*':
-            return arg_expr, extra_stmts, tc, None
-        if _is_simple_var(ea) or _is_array_elem_var(ea):
-            # Addressable lvalue: pass pointer into the actual storage.
-            # No temporary copy needed — the callee reads/writes the original.
-            wrapped = CppDataRef(inner=arg_expr)
-            if callee_is_assumed_char:
-                if char_len > 0:
-                    # CHARACTER*(*) callee: explicitly pass the element length
-                    # so the callee's resolve_len uses the correct stride.
-                    second_arg = CppLiteral(value=str(char_len))
-                elif _is_simple_var(ea) and isinstance(arg_expr, CppVariableRef):
-                    # Assumed-length actual (e.g. a CHARACTER*(*) dummy or a
-                    # variable-length CHARACTER): only the runtime length is
-                    # known — pass the view's .size() so the callee's
-                    # resolve_len restores the actual argument's length.
-                    second_arg = CppFunctionCall(
-                        name=f"{arg_expr.safe_name}.size", args=[])
-                else:
-                    # Unresolvable actual length: pass no hidden length
-                    # (the callee falls back to its default).
-                    second_arg = None
-            else:
-                # Fixed-length callee: no hidden length needed — the callee
-                # uses its own declared length.
-                second_arg = None
-        else:
-            # Non-addressable: need a temporary copy
-            tc += 1
-            temp_name = f"_f2c_cat_{tc}"
-            if char_len > 0:
-                extra_stmts.append(CppVarDecl(
-                    name=temp_name,
-                    type=CppFundamentalType("auto", 0),
-                    init_expr=CppFunctionCall(
-                        name=fstring_type_name(char_len),
-                        args=[arg_expr])))
-                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
-                second_arg = CppLiteral(value=str(char_len)) if callee_is_assumed_char else None
-            else:
-                # Unknown-length CHARACTER expression (e.g. TRIM, substring,
-                # concatenation): materialize into a temporary and pass the
-                # data pointer plus the runtime length.  `-1` is NOT usable
-                # here — the temp (std::string / fstring_view) is not a
-                # null-terminated C string, and `&temp` is not a char buffer.
-                extra_stmts.append(CppVarDecl(
-                    name=temp_name,
-                    type=CppFundamentalType("auto", 0),
-                    init_expr=arg_expr))
-                wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
-                second_arg = CppFunctionCall(
-                    name=f"{temp_name}.size", args=[])
-        return wrapped, extra_stmts, tc, second_arg
+        return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
+                               callee_is_assumed_char)
+    if abi == "char_star_null":
+        return _wrap_char_star_null(temp_counter)
+    if abi == "scalar":
+        return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
+    if abi == "array":
+        # Raw T* pointer (assumed-size array param) passes through directly.
+        wrapped = arg_expr if is_raw_ptr else CppDataRef(inner=arg_expr)
+        return wrapped, extra_stmts, tc, None
+    if abi == "external_func":
+        return _wrap_external_func(ea), extra_stmts, tc, None
+    if abi == "external_dummy":
+        # Dummy function-pointer argument — pass the void* param directly.
+        return _wrap_external_dummy(ea), extra_stmts, tc, None
+    if abi == "literal":
+        return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+    if abi == "subroutine_dummy":
+        return arg_expr, extra_stmts, tc, None
+    # Default: literal-style wrapping.
+    return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
 
-    elif abi == "char_star_null":
-        # Non-character scalar passed to a CHARACTER*(*) dummy (NASTRAN
-        # "pass 0 for empty string" trick): pass a null data pointer plus
-        # a zero hidden length.  The callee sees a zero-length string.
-        tc += 1
-        temp_name = f"_f2c_cat_{tc}"
+
+def _wrap_external_func(ea) -> CppExpression:
+    """Wrap an EXTERNAL function argument as a ``void*`` function pointer."""
+    ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    from src.cpp_ir.emitter import emit_abi_func_name
+    return CppReinterpretCast(
+        target_type="void*",
+        inner=CppAddrOf(inner=CppVariableRef(
+            name=emit_abi_func_name(ea_name))))
+
+
+def _wrap_external_dummy(ea) -> CppExpression:
+    """Wrap an EXTERNAL dummy (function pointer) as the ``void*`` param."""
+    ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
+    return CppVariableRef(name=f"_p_{ea_name}")
+
+
+def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
+                    char_len: int, callee_is_assumed_char: bool,
+                    ) -> Tuple[CppExpression, List[CppStatement], int,
+                               Optional[CppExpression]]:
+    """CHARACTER actual argument: pass a data pointer + optional hidden length."""
+    extra_stmts: List[CppStatement] = []
+    tc = temp_counter
+    second_arg: Optional[CppExpression] = None
+    # COMMON CHARACTER members are already lowered to a void* cast by
+    # call_hir (common_ref has no .data()) — pass through.
+    from src.cpp_ir.expressions import CppReinterpretCast as _CRC
+    if isinstance(arg_expr, _CRC) \
+            and getattr(arg_expr, 'target_type', '') == 'void*':
+        return arg_expr, extra_stmts, tc, None
+    if _is_simple_var(ea) or _is_array_elem_var(ea):
+        wrapped, second_arg = _wrap_char_star_lvalue(
+            arg_expr, ea, char_len, callee_is_assumed_char)
+        return wrapped, extra_stmts, tc, second_arg
+    return _wrap_char_star_temp(
+        arg_expr, temp_counter, char_len, callee_is_assumed_char)
+
+
+def _wrap_char_star_lvalue(arg_expr, ea, char_len,
+                           callee_is_assumed_char) -> tuple:
+    """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
+    wrapped = CppDataRef(inner=arg_expr)
+    second_arg = None
+    if not callee_is_assumed_char:
+        return wrapped, second_arg  # fixed-length callee: no hidden length
+    if char_len > 0:
+        # CHARACTER*(*) callee: pass the element length so resolve_len
+        # uses the correct stride.
+        second_arg = CppLiteral(value=str(char_len))
+    elif _is_simple_var(ea) and isinstance(arg_expr, CppVariableRef):
+        # Assumed-length actual: only the runtime length is known — pass the
+        # view's .size() so the callee's resolve_len restores the length.
+        second_arg = CppFunctionCall(
+            name=f"{arg_expr.safe_name}.size", args=[])
+    return wrapped, second_arg
+
+
+def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
+                         callee_is_assumed_char) -> tuple:
+    """Wrap a non-addressable CHARACTER expression via a temporary copy."""
+    tc = temp_counter + 1
+    temp_name = f"_f2c_cat_{tc}"
+    extra_stmts: List[CppStatement] = []
+    if char_len > 0:
         extra_stmts.append(CppVarDecl(
-            name=temp_name,
-            type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
-            init_expr=CppLiteral(value="nullptr")))
-        wrapped = CppVariableRef(name=temp_name)
-        second_arg = CppLiteral(value="0")
-        return wrapped, extra_stmts, tc, second_arg
-
-    elif abi == "scalar":
-        wrapped = CppAddrOf(inner=arg_expr)
-        return wrapped, extra_stmts, tc, None
-
-    elif abi == "array":
-        if is_raw_ptr:
-            wrapped = arg_expr  # raw T* pointer — pass through directly
-        else:
-            wrapped = CppDataRef(inner=arg_expr)
-        return wrapped, extra_stmts, tc, None
-
-    elif abi == "external_func":
-        ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
-        from src.cpp_ir.emitter import emit_abi_func_name
-        wrapped = CppReinterpretCast(
-            target_type="void*",
-            inner=CppAddrOf(inner=CppVariableRef(name=emit_abi_func_name(ea_name))))
-        return wrapped, extra_stmts, tc, None
-
-    elif abi == "external_dummy":
-        # Dummy argument that is a function pointer — pass void* param directly
-        ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
-        wrapped = CppVariableRef(name=f"_p_{ea_name}")
-        return wrapped, extra_stmts, tc, None
-
-    elif abi == "literal":
-        wrapped = CppF2CArg(inner=arg_expr)
-        return wrapped, extra_stmts, tc, None
-
-    elif abi == "subroutine_dummy":
-        wrapped = arg_expr
-        return wrapped, extra_stmts, tc, None
-
+            name=temp_name, type=CppFundamentalType("auto", 0),
+            init_expr=CppFunctionCall(
+                name=fstring_type_name(char_len), args=[arg_expr])))
+        second_arg = CppLiteral(value=str(char_len)) \
+            if callee_is_assumed_char else None
     else:
-        # Default: literal-style wrapping
-        wrapped = CppF2CArg(inner=arg_expr)
-        return wrapped, extra_stmts, tc, None
+        # Unknown-length CHARACTER expression (TRIM, substring, ...): the temp
+        # (std::string / fstring_view) is not a null-terminated C string, so
+        # `-1` is NOT usable — pass the data pointer plus the runtime length.
+        extra_stmts.append(CppVarDecl(
+            name=temp_name, type=CppFundamentalType("auto", 0),
+            init_expr=arg_expr))
+        second_arg = CppFunctionCall(name=f"{temp_name}.size", args=[])
+    wrapped = CppDataRef(inner=CppVariableRef(name=temp_name))
+    return wrapped, extra_stmts, tc, second_arg
+
+
+def _wrap_char_star_null(temp_counter: int,
+                         ) -> Tuple[CppExpression, List[CppStatement], int,
+                                    Optional[CppExpression]]:
+    """Non-character scalar passed to a CHARACTER*(*) dummy (NASTRAN
+    "pass 0 for empty string" trick): pass a null data pointer plus
+    a zero hidden length.  The callee sees a zero-length string."""
+    tc = temp_counter + 1
+    temp_name = f"_f2c_cat_{tc}"
+    extra_stmts = [CppVarDecl(
+        name=temp_name,
+        type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
+        init_expr=CppLiteral(value="nullptr"))]
+    return CppVariableRef(name=temp_name), extra_stmts, tc, CppLiteral(value="0")
 
 
 def _is_simple_var(expr) -> bool:
@@ -174,14 +167,14 @@ def _is_simple_var(expr) -> bool:
 
     Duck-typed instead of importing HIR classes: the ABI layer must not
     depend on ``src.hir`` (audit finding 16).  A HIR simple variable
-    carries ``name`` and ``symbol`` (a resolved HirSymbol) and none of
-    ``indices``/``args``/``start`` (array-element, call, and substring
-    refs all have one of those).  ``symbol`` also excludes lowered
-    CppIR nodes (CppVariableRef has no ``symbol``).
+    carries ``name`` and none of ``indices``/``args``/``start``
+    (array-element, call, and substring refs all have one of those).
+    ``CppExpression`` excludes lowered CppIR nodes (which also carry
+    ``name`` but live in a different layer).
     """
     return (expr is not None
+            and not isinstance(expr, CppExpression)
             and hasattr(expr, 'name')
-            and hasattr(expr, 'symbol')
             and not hasattr(expr, 'indices')
             and not hasattr(expr, 'args')
             and not hasattr(expr, 'start'))
@@ -190,12 +183,12 @@ def _is_simple_var(expr) -> bool:
 def _is_array_elem_var(expr) -> bool:
     """True if *expr* is a HIR array-element reference (addressable lvalue).
 
-    Duck-typed: carries ``name``, ``symbol`` and ``indices`` (HirArrayRef).
-    ``start`` must be absent — HirSubstringRef also carries
-    name/symbol/indices but is a (start:end) substring, not an
-    addressable whole element."""
+    Duck-typed: carries ``name`` and ``indices`` (HirArrayRef); ``start``
+    must be absent — HirSubstringRef also carries name/indices but is a
+    (start:end) substring, not an addressable whole element.  Not a
+    CppExpression (lowered CppIR nodes carry ``name`` too)."""
     return (expr is not None
+            and not isinstance(expr, CppExpression)
             and hasattr(expr, 'name')
-            and hasattr(expr, 'symbol')
             and hasattr(expr, 'indices')
             and not hasattr(expr, 'start'))

@@ -88,7 +88,7 @@ class Program(ASTNode):
     body: list = field(default_factory=list)
     contains: list = field(default_factory=list)  # internal procedures (F90)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.PROGRAM
 
 
@@ -100,6 +100,7 @@ class Subroutine(ASTNode):
     contains: list = field(default_factory=list)
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
+    is_entry: bool = False       # True when parsed from an ENTRY statement
     is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
@@ -107,7 +108,7 @@ class Subroutine(ASTNode):
     save_vars: list = field(default_factory=list)
     body_pos: int = -1  # Index in parent body (for ENTRY points)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.SUBROUTINE
 
 
@@ -126,7 +127,7 @@ class Function(ASTNode):
     is_bind_c: bool = False           # BIND(C): C calling convention
     result_name: str = ""  # Name from RESULT(result_name) clause
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION
 
 
@@ -135,7 +136,7 @@ class BlockData(ASTNode):
     name: str = ""  # empty for unnamed
     body: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.BLOCK_DATA
 
 
@@ -148,7 +149,7 @@ class Module(ASTNode):
     private_names: list = field(default_factory=list)  # `private :: a, b`
     public_names: list = field(default_factory=list)   # `public :: a, b`
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.MODULE
 
 
@@ -253,7 +254,7 @@ class ArrayType(FortranType):
     """
     element_type: FortranType = field(default_factory=FortranType)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.is_array = True
 
 
@@ -281,7 +282,7 @@ class Declaration(ASTNode):
     implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: Fortran_type}
     fortran_type: Any = None  # Optional[FortranType] — structured type (currently unused by codegen)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.DECLARATION
 
 
@@ -301,7 +302,7 @@ class Assignment(ASTNode):
     value: Any = None        # ASTNode for the value expression
     is_assign_stmt: bool = False  # True if from Fortran ASSIGN (assigned GOTO label)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ASSIGNMENT
 
 
@@ -311,7 +312,7 @@ class PointerAssignment(ASTNode):
     target: Any = None       # pointer variable (Identifier)
     value: Any = None        # target variable (Identifier)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ASSIGNMENT  # reuse ASSIGNMENT type for codegen dispatch
 
 
@@ -322,7 +323,7 @@ class Call(ASTNode):
     alternate_return_labels: list = field(default_factory=list)  # * label indices
     is_intrinsic: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.CALL
 
 
@@ -334,7 +335,7 @@ class IfBlock(ASTNode):
     else_body: list = field(default_factory=list)
     endif_label: int = 0   # label on END IF statement
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.IF_BLOCK
 
 
@@ -350,7 +351,7 @@ class DoLoop(ASTNode):
     while_condition: Any = None
     construct_name: str = ""  # F90 construct name: "outer" in "outer: do i=1,5"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.DO_LOOP
 
 
@@ -361,7 +362,7 @@ class Goto(ASTNode):
     label_variable: str = ""
     allowed_labels: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.GOTO
 
 
@@ -370,7 +371,7 @@ class ComputedGoto(ASTNode):
     labels: list = field(default_factory=list)
     expression: Any = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.COMPUTED_GOTO
 
 
@@ -381,7 +382,7 @@ class ArithmeticIf(ASTNode):
     zero_label: int = 0
     pos_label: int = 0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ARITHMETIC_IF
 
 
@@ -390,7 +391,7 @@ class Return(ASTNode):
     alternate_index: int = 0  # 0 = normal return, 1+ = alternate return
     alternate_var: str = ""   # variable name for runtime alternate return (e.g., 'return a')
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.RETURN
 
 
@@ -398,7 +399,7 @@ class Return(ASTNode):
 class Stop(ASTNode):
     message: str = ""  # stop code or message
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.STOP
 
 
@@ -444,7 +445,7 @@ class IoStatement(ASTNode):
     formatted_var: Any = None  # variable for INQUIRE(..., FORMATTED=var)
     form_var: Any = None  # variable for INQUIRE(..., FORM=var)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.WRITE  # default, overridden by io_type
 
 
@@ -457,7 +458,7 @@ class Format(ASTNode):
     # Used by code generation to insert column-72 spaces for gfortran builds.
     _string_lits: Optional[list[str]] = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.FORMAT
 
 
@@ -471,7 +472,7 @@ class DataStmt(ASTNode):
     target_groups: list = field(default_factory=list)  # targets per group (backward compat)
     value_groups: list = field(default_factory=list)   # values per group
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.DATA
 
 
@@ -481,7 +482,7 @@ class SelectCase(ASTNode):
     cases: list = field(default_factory=list)  # list of (case_expr, body)
     default_body: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.SELECT_CASE
 
 
@@ -491,7 +492,7 @@ class WhereConstruct(ASTNode):
     body: list = field(default_factory=list)
     elsewhere_body: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.WHERE
 
 
@@ -501,7 +502,7 @@ class ForallConstruct(ASTNode):
     mask: Any = None
     body: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.FORALL
 
 
@@ -511,7 +512,7 @@ class Allocate(ASTNode):
     allocations: list = field(default_factory=list)  # list of {"name": var_name, "shape": [exprs]}
     stat_var: str = ""  # STAT= variable name
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ALLOCATE
 
 
@@ -521,7 +522,7 @@ class Deallocate(ASTNode):
     allocations: list = field(default_factory=list)  # list of variable names
     stat_var: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.DEALLOCATE
 
 
@@ -530,7 +531,7 @@ class NullifyStmt(ASTNode):
     """NULLIFY statement (disassociate pointer)."""
     names: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.NULLIFY
 
 
@@ -539,7 +540,7 @@ class ArrayConstructor(ASTNode):
     """Array constructor: (/1, 2, 3, 4, 5/)."""
     values: list = field(default_factory=list)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.LITERAL  # treat as literal expression
 
 
@@ -553,7 +554,7 @@ class ImpliedDo(ASTNode):
     end: Any = None          # end value
     step: Any = None         # step (default 1)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ARRAY_REF  # reuse existing type
 
 
@@ -564,7 +565,7 @@ class UseStmt(ASTNode):
     only_flag: bool = False      # True if ONLY: clause present
     rename_pairs: list = field(default_factory=list)  # [(local_name, original_name), ...]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.USE
 
 
@@ -577,7 +578,7 @@ class BinaryOp(ASTNode):
     right: Any = None
     resolved_type: str = ""  # populated by semantic analysis
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.BINARY_OP
 
 
@@ -587,7 +588,7 @@ class UnaryOp(ASTNode):
     operand: Any = None
     resolved_type: str = ""  # populated by semantic analysis
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.UNARY_OP
 
 
@@ -597,7 +598,7 @@ class Literal(ASTNode):
     lit_type: str = ""  # INTEGER, REAL, DOUBLE, COMPLEX, LOGICAL, CHARACTER, HOLLERITH, HEX
     raw: str = ""       # Original source form (e.g., "0xFFFF" for BOZ hex literals)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.LITERAL
 
 
@@ -606,7 +607,7 @@ class Identifier(ASTNode):
     name: str = ""
     resolved_type: str = ""  # populated by semantic analysis
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.IDENTIFIER
 
 
@@ -616,7 +617,7 @@ class ArrayRef(ASTNode):
     indices: list = field(default_factory=list)  # list of index expressions
     resolved_type: str = ""  # populated by semantic analysis
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ARRAY_REF
 
 
@@ -627,7 +628,7 @@ class SubstringRef(ASTNode):
     start: Any = None   # lower bound expression (1-based, inclusive)
     end: Any = None     # upper bound expression (1-based, inclusive)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.ARRAY_REF  # reuse existing type
 
 
@@ -637,7 +638,7 @@ class MemberAccess(ASTNode):
     target: Any = None
     member: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.MEMBER_ACCESS
 
 
@@ -648,96 +649,13 @@ class FunctionCall(ASTNode):
     is_intrinsic: bool = False
     resolved_type: str = ""  # populated by semantic analysis
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.FUNCTION_CALL
 
-
-# ── Type mapping utilities ─────────────────────────────────────────
-# All types use f2c_* typedef aliases so they can be reconfigured
-# to match Fortran compiler flags (-fdefault-real-8, -i8, -r8, etc.)
-
-FORTRAN_TO_C_TYPE = {
-    "INTEGER":     "f2c_integer",
-    "INTEGER*1":   "f2c_i1",
-    "INTEGER*2":   "f2c_i2",
-    "INTEGER*4":   "f2c_i4",
-    "INTEGER*8":   "f2c_i8",
-    "BYTE":        "f2c_i1",
-    "REAL":        "f2c_real",
-    "REAL*4":      "f2c_r4",
-    "REAL*8":      "f2c_r8",
-    "REAL*16":     "f2c_r16",
-    "DOUBLE PRECISION": "f2c_double",
-    "DOUBLEPRECISION":  "f2c_double",
-    "COMPLEX":     "f2c_complex",
-    "COMPLEX*8":   "f2c_complex",
-    "COMPLEX*16":  "f2c_dcomplex",
-    "COMPLEX*32":  "f2c_c32",
-    "DOUBLE COMPLEX": "f2c_dcomplex",
-    "LOGICAL":     "f2c_logical",
-    "LOGICAL*1":   "f2c_l1",
-    "LOGICAL*2":   "f2c_l2",
-    "LOGICAL*4":   "f2c_logical",
-    "CHARACTER":   "char",
-}
-
-FORTRAN_TO_C_SIZE = {
-    "INTEGER":     4,
-    "INTEGER*1":   1,
-    "INTEGER*2":   2,
-    "INTEGER*4":   4,
-    "INTEGER*8":   8,
-    "BYTE":        1,
-    "REAL":        4,
-    "REAL*4":      4,
-    "REAL*8":      8,
-    "REAL*16":     16,
-    "DOUBLE PRECISION": 8,
-    "COMPLEX":     8,
-    "COMPLEX*8":   8,
-    "COMPLEX*16":  16,
-    "COMPLEX*32":  32,
-    "LOGICAL":     4,
-    "LOGICAL*1":   1,
-    "LOGICAL*2":   2,
-    "LOGICAL*4":   4,
-}
 
 # Re-exported from src.intrinsics.py for backward compatibility
 # (architecture audit N-6: data table separated from AST node definitions)
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
-
-# ── Symbol Table ───────────────────────────────────────────────────
-
-@dataclass
-class SymbolInfo:
-    """Information about a symbol (variable, function, subroutine)."""
-    name: str = ""
-    sym_type: str = ""        # VARIABLE, SUBROUTINE, FUNCTION, COMMON, PARAMETER
-    data_type: str = ""       # INTEGER, REAL, etc.
-    kind: int = 0
-    length: int = 0           # for CHARACTER
-    dimension: list = field(default_factory=list)
-    is_array: bool = False
-    is_external: bool = False
-    is_intrinsic: bool = False
-    is_parameter: bool = False
-    is_elemental: bool = False
-    param_value: Any = None
-    common_name: str = ""
-    file_id: str = ""
-    line: int = 0
-
-
-@dataclass
-class CommonBlockInfo:
-    """Information about a COMMON block across all files."""
-    name: str = ""             # COMMON block name ("" for blank)
-    symbol_name: str = ""      # Linker symbol name
-    members: list = field(default_factory=list)  # list of SymbolInfo
-    max_size: int = 0
-    block_data_init: dict = field(default_factory=dict)
-    referenced_files: list = field(default_factory=list)
 
 
 # ── Derived Type Support ──────────────────────────────────────────
@@ -761,7 +679,7 @@ class TypeDeclaration(ASTNode):
     members: list = field(default_factory=list)  # list of TypeMember
     is_sequence: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.TYPE_DECLARATION
 
 
@@ -771,7 +689,7 @@ class StructureDeclaration(ASTNode):
     name: str = ""
     members: list = field(default_factory=list)  # list of TypeMember
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.STRUCTURE_DECLARATION
 
 
@@ -781,5 +699,5 @@ class InterfaceBlock(ASTNode):
     name: str = ""
     procedures: list = field(default_factory=list)  # list of specific procedure names
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.node_type = NodeType.INTERFACE

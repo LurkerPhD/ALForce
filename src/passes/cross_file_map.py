@@ -69,7 +69,7 @@ class CrossFileMapPass(Pass):
         ctx.file_id_to_header = file_id_to_header
         return PassResult.success(input_data)
 
-    def _scan_contains(self, hu, fid: str, func_def_file: Dict[str, str]):
+    def _scan_contains(self, hu, fid: str, func_def_file: Dict[str, str]) -> None:
         for child in getattr(hu, 'contains', []):
             if child.name:
                 func_def_file[child.name.lower()] = fid

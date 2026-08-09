@@ -100,120 +100,117 @@ class FlowAnalysisPass(Pass):
             if lbl:
                 info.label_to_stmt[lbl] = i
 
-        # Pass 2: find all DO loops and build nesting info
-        do_stack: List[int] = []          # stack of DO loop indices (into info.do_loops)
-        do_by_label: Dict[int, int] = {}  # terminal_label → do_loop index
-
-        for i, stmt in enumerate(hu.body):
-            # Track which DO we're inside
-            info.stmt_to_do[i] = do_stack[-1] if do_stack else -1
-
-            if isinstance(stmt, HirDoLoop):
-                dl = DoLoopFlowInfo(
-                    stmt_index=i,
-                    var_name=stmt.var_name.lower() if stmt.var_name else "",
-                    terminal_label=stmt.terminal_label,
-                    body_first=i + 1,
-                    body_last=i + len(stmt.body),
-                    is_infinite=not stmt.var_name,
-                )
-                do_idx = len(info.do_loops)
-                info.do_loops.append(dl)
-                do_stack.append(do_idx)
-
-                if stmt.terminal_label:
-                    # Detect shared terminal: if another DO already uses this label
-                    existing = do_by_label.get(stmt.terminal_label)
-                    if existing is not None:
-                        dl.is_shared_terminal = True
-                        info.do_loops[existing].is_shared_terminal = True
-                    do_by_label[stmt.terminal_label] = do_idx
-
-                # Find terminal statement for this DO
-                tl = stmt.terminal_label
-                if tl:
-                    ts_idx = info.label_to_stmt.get(tl, -1)
-                    dl.terminal_stmt_index = ts_idx
-
-                # Recurse into DO body to mark stmt_to_do
-                self._mark_do_body(info, stmt.body, do_idx, i + 1)
-
-            # Pop DO stack after processing the DO's body range
-            # (HirDoLoop.body contains its children; the DO itself is one stmt)
-            # The stack pops when we move past the DO's terminal statement
-            # We handle this in pass 3
+        # Pass 2: find all DO loops and build nesting info.
+        self._analyse_do_loops(hu, info)
 
         # Pass 3: set body_last to the terminal statement index
         for dl in info.do_loops:
             if dl.terminal_label and dl.terminal_stmt_index >= 0:
                 dl.body_last = dl.terminal_stmt_index
 
-        # Pass 4: collect GOTO targets and detect exit/return gotos
-        for i, stmt in enumerate(hu.body):
-            if isinstance(stmt, HirGoto):
-                target = stmt.target_label
-                if target:
-                    # Find enclosing DO
-                    enclosing_do = self._enclosing_do(info, i)
-                    if enclosing_do >= 0:
-                        dl = info.do_loops[enclosing_do]
-                        target_idx = info.label_to_stmt.get(target, -1)
-                        if target_idx < dl.body_first or target_idx > dl.body_last:
-                            # GOTO exits the loop
-                            if target not in dl.exit_gotos:
-                                dl.exit_gotos.append(target)
-
-                # Assigned GOTO — initialise (if not already populated by ASSIGN)
-                if stmt.is_assigned and stmt.label_variable:
-                    info.assigned_targets.setdefault(stmt.label_variable.lower(), set())
-
-                # Computed GOTO
-                if stmt.is_computed:
-                    expr_str = str(stmt.computed_expr) if stmt.computed_expr else ""
-                    info.computed_gotos.append({
-                        "index": i,
-                        "expr": expr_str,
-                        "labels": list(stmt.computed_labels),
-                    })
-
-            # ASSIGN label TO var → record label value
-            # (separate if, not elif — compound stmts may also be HirGoto etc.)
-            if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
-                var_name = ""
-                if hasattr(stmt.target, 'name'):
-                    var_name = stmt.target.name.lower()
-                # Extract the label integer from HirLiteral value
-                if var_name and isinstance(stmt.value, HirLiteral):
-                    label_val = stmt.value.value
-                    if isinstance(label_val, int):
-                        info.assigned_targets.setdefault(var_name, set()).add(label_val)
-
-            elif isinstance(stmt, HirArithmeticIf):
-                enclosing_do = self._enclosing_do(info, i)
-                if enclosing_do >= 0:
-                    dl = info.do_loops[enclosing_do]
-                    for lbl in (stmt.neg_label, stmt.zero_label, stmt.pos_label):
-                        if lbl:
-                            target_idx = info.label_to_stmt.get(lbl, -1)
-                            if target_idx < dl.body_first or target_idx > dl.body_last:
-                                if lbl not in dl.exit_gotos:
-                                    dl.exit_gotos.append(lbl)
-
-            elif isinstance(stmt, HirReturn):
-                if stmt.alternate_index or stmt.alternate_var:
-                    info.alt_returns.append({
-                        "index": i,
-                        "alt_index": stmt.alternate_index,
-                        "alt_var": stmt.alternate_var,
-                    })
+        # Pass 4: collect GOTO targets and detect exit/return gotos.
+        self._collect_goto_flow(hu, info)
 
         # Pass 5: recursively scan compound bodies for nested ASSIGN stmts
         self._collect_assign_targets(hu.body, info)
 
         return info
 
+    def _analyse_do_loops(self, hu, info) -> None:
+        """Pass 2: find all DO loops, build nesting info and terminal links."""
+        do_stack: List[int] = []          # stack of DO loop indices
+        do_by_label: Dict[int, int] = {}  # terminal_label → do_loop index
+        for i, stmt in enumerate(hu.body):
+            info.stmt_to_do[i] = do_stack[-1] if do_stack else -1
+            if not isinstance(stmt, HirDoLoop):
+                continue
+            dl = DoLoopFlowInfo(
+                stmt_index=i,
+                var_name=stmt.var_name.lower() if stmt.var_name else "",
+                terminal_label=stmt.terminal_label,
+                body_first=i + 1,
+                body_last=i + len(stmt.body),
+                is_infinite=not stmt.var_name,
+            )
+            do_idx = len(info.do_loops)
+            info.do_loops.append(dl)
+            do_stack.append(do_idx)
+            if stmt.terminal_label:
+                # Detect shared terminal: another DO already uses this label.
+                existing = do_by_label.get(stmt.terminal_label)
+                if existing is not None:
+                    dl.is_shared_terminal = True
+                    info.do_loops[existing].is_shared_terminal = True
+                do_by_label[stmt.terminal_label] = do_idx
+                dl.terminal_stmt_index = info.label_to_stmt.get(
+                    stmt.terminal_label, -1)
+            # Recurse into DO body to mark stmt_to_do.
+            self._mark_do_body(info, stmt.body, do_idx, i + 1)
+
+    def _collect_goto_flow(self, hu, info) -> None:
+        """Pass 4: collect GOTO/ASSIGN/ArithmeticIf/RETURN flow facts."""
+        for i, stmt in enumerate(hu.body):
+            if isinstance(stmt, HirGoto):
+                self._collect_goto_stmt(stmt, i, info)
+            # ASSIGN label TO var → record label value (separate if: compound
+            # statements may also be HirGoto etc.).
+            self._collect_assign_flow(stmt, i, info)
+
+    def _collect_goto_stmt(self, stmt, i, info) -> None:
+        """Collect flow facts from one GOTO statement."""
+        target = stmt.target_label
+        if target:
+            enclosing_do = self._enclosing_do(info, i)
+            if enclosing_do >= 0:
+                dl = info.do_loops[enclosing_do]
+                target_idx = info.label_to_stmt.get(target, -1)
+                if target_idx < dl.body_first or target_idx > dl.body_last:
+                    if target not in dl.exit_gotos:
+                        dl.exit_gotos.append(target)
+        # Assigned GOTO — initialise (populated later by ASSIGN).
+        if stmt.is_assigned and stmt.label_variable:
+            info.assigned_targets.setdefault(stmt.label_variable.lower(), set())
+        # Computed GOTO.
+        if stmt.is_computed:
+            expr_str = str(stmt.computed_expr) if stmt.computed_expr else ""
+            info.computed_gotos.append({
+                "index": i,
+                "expr": expr_str,
+                "labels": list(stmt.computed_labels),
+            })
+
+    def _collect_assign_flow(self, stmt, i, info) -> None:
+        """Collect ASSIGN / ArithmeticIf / RETURN flow facts from a statement."""
+        if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
+            var_name = ""
+            if hasattr(stmt.target, 'name'):
+                var_name = stmt.target.name.lower()
+            if var_name and isinstance(stmt.value, HirLiteral):
+                label_val = stmt.value.value
+                if isinstance(label_val, int):
+                    info.assigned_targets.setdefault(
+                        var_name, set()).add(label_val)
+        elif isinstance(stmt, HirArithmeticIf):
+            enclosing_do = self._enclosing_do(info, i)
+            if enclosing_do >= 0:
+                dl = info.do_loops[enclosing_do]
+                for lbl in (stmt.neg_label, stmt.zero_label, stmt.pos_label):
+                    if lbl:
+                        target_idx = info.label_to_stmt.get(lbl, -1)
+                        if target_idx < dl.body_first \
+                                or target_idx > dl.body_last:
+                            if lbl not in dl.exit_gotos:
+                                dl.exit_gotos.append(lbl)
+        elif isinstance(stmt, HirReturn):
+            if stmt.alternate_index or stmt.alternate_var:
+                info.alt_returns.append({
+                    "index": i,
+                    "alt_index": stmt.alternate_index,
+                    "alt_var": stmt.alternate_var,
+                })
+
     @staticmethod
-    def _collect_assign_targets(body: List[HirStmt], info: FlowUnitInfo):
+    def _collect_assign_targets(body: List[HirStmt], info: FlowUnitInfo) -> None:
         """Recursively scan *body* for ASSIGN-label statements inside
         compound constructs (IF/ELSE blocks, DO loops, etc.)."""
         for stmt in body:
@@ -242,7 +239,7 @@ class FlowAnalysisPass(Pass):
                         FlowAnalysisPass._collect_assign_targets(eif_body, info)
 
     def _mark_do_body(self, info: FlowUnitInfo, body: List[HirStmt],
-                      do_idx: int, start_offset: int):
+                      do_idx: int, start_offset: int) -> None:
         """Mark stmt_to_do for statements inside a DO body (1 level)."""
         for j, s in enumerate(body):
             info.stmt_to_do[start_offset + j] = do_idx

@@ -30,7 +30,7 @@ class ParamCollectPass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"param_globals", "param_def_source"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._param_values = {}
         self._param_def_source: Dict[str, str] = {}
         self._dc = DiagnosticCollector()
@@ -53,23 +53,12 @@ class ParamCollectPass(Pass):
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
-                        ctx: PassContext = None, seen: set = None):
+                        ctx: PassContext = None, seen: set = None) -> None:
         if seen is None:
             seen = set()
         body = hu.body
 
-        # First pass: collect simple integer PARAMETER values
-        for stmt in body:
-            if not isinstance(stmt, HirDeclaration):
-                continue
-            if stmt.var_type != "PARAMETER" and "PARAMETER" not in [a.upper() for a in stmt.attributes]:
-                continue
-            for sym in stmt.variables:
-                vname = sym.name.lower()
-                init_expr = sym.init_value
-                if vname and init_expr is not None:
-                    if isinstance(init_expr, HirLiteral) and init_expr.lit_type == "INTEGER":
-                        self._param_values[vname] = init_expr.value
+        self._collect_simple_int_params(body)
 
         # Second pass: collect all PARAMETER values with full expression resolution
         for stmt in body:
@@ -83,41 +72,62 @@ class ParamCollectPass(Pass):
                 init_expr = sym.init_value
                 if not vname or init_expr is None:
                     continue
-                if vname in seen:
-                    continue
-                seen.add(vname)
-
-                # Determine target cpp_type
-                gs_sym = ctx.global_symbols.get(vname) if ctx else None
-                if gs_sym and gs_sym.cpp_type:
-                    cpp_type = gs_sym.cpp_type
-                else:
-                    # Meta declarations (PARAMETER etc.) carry fortran_type=""
-                    # (ast_to_hir — they have no Fortran type of their own);
-                    # the default INTEGER applies, matching Fortran's
-                    # implicit-typing fallback for a bare constant.
-                    ft = sym.fortran_type or "INTEGER"
-                    from src.ast_nodes import FortranType
-                    if ft.startswith("CHARACTER"):
-                        cl = 0
-                        if isinstance(sym.cpp_type, CppStringType):
-                            cl = sym.cpp_type.length
-                        cpp_type = CppStringType(length=cl) if cl > 0 else CppFundamentalType("char", 1)
-                    else:
-                        ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
-                        cpp_type = fortran_to_cpp_type(ft_obj, flags)
-
-                init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
-
-                if init_str:
-                    self._param_values[vname] = init_str
-                result.append((vname, cpp_type, init_str))
-                src_file = getattr(hu, 'source_file', None)
-                if src_file and vname not in self._param_def_source:
-                    self._param_def_source[vname] = src_file
+                self._collect_param_symbol(
+                    sym, stmt, hu, vname, init_expr, flags, ctx, result, seen)
 
         for child in getattr(hu, 'contains', []):
             self._scan_hir_unit(child, result, flags, ctx, seen)
+
+    def _collect_simple_int_params(self, body) -> None:
+        """First pass: collect simple integer PARAMETER values."""
+        for stmt in body:
+            if not isinstance(stmt, HirDeclaration):
+                continue
+            if stmt.var_type != "PARAMETER" \
+                    and "PARAMETER" not in [
+                        a.upper() for a in stmt.attributes]:
+                continue
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                init_expr = sym.init_value
+                if vname and init_expr is not None \
+                        and isinstance(init_expr, HirLiteral) \
+                        and init_expr.lit_type == "INTEGER":
+                    self._param_values[vname] = init_expr.value
+
+    def _collect_param_symbol(self, sym, stmt, hu, vname, init_expr, flags,
+                              ctx, result, seen) -> None:
+        """Second pass: collect one PARAMETER with full expression resolution."""
+        if vname in seen:
+            return
+        seen.add(vname)
+        cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags)
+        init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
+        if init_str:
+            self._param_values[vname] = init_str
+        result.append((vname, cpp_type, init_str))
+        src_file = getattr(hu, 'source_file', None)
+        if src_file and vname not in self._param_def_source:
+            self._param_def_source[vname] = src_file
+
+    def _param_target_type(self, sym, stmt, vname, ctx, flags) -> CppType:
+        """Resolve a PARAMETER's target CppType (symbol or declaration)."""
+        gs_sym = ctx.global_symbols.get(vname) if ctx else None
+        if gs_sym and gs_sym.cpp_type:
+            return gs_sym.cpp_type
+        # Meta declarations (PARAMETER etc.) carry fortran_type="" — the
+        # default INTEGER applies, matching Fortran's implicit-typing
+        # fallback for a bare constant.
+        ft = sym.fortran_type or "INTEGER"
+        from src.ast_nodes import FortranType
+        if ft.startswith("CHARACTER"):
+            cl = 0
+            if isinstance(sym.cpp_type, CppStringType):
+                cl = sym.cpp_type.length
+            return CppStringType(length=cl) if cl > 0 \
+                else CppFundamentalType("char", 1)
+        ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
+        return fortran_to_cpp_type(ft_obj, flags)
 
     @staticmethod
     def _fortran_char_to_cpp(s: str) -> str:
@@ -147,49 +157,8 @@ class ParamCollectPass(Pass):
         """
         if expr is None:
             return ""
-
-        # HirLiteral
         if isinstance(expr, HirLiteral):
-            lit_type = expr.lit_type
-            value = expr.value
-            if lit_type in ("INTEGER",):
-                return str(value)
-            if lit_type in ("REAL", "DOUBLE"):
-                v = str(value)
-                if "." not in v and "e" not in v.lower():
-                    v += ".0"
-                return v
-            if lit_type == "LOGICAL":
-                sv = str(value).upper()
-                return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
-            if lit_type == "CHARACTER":
-                return f'"{self._fortran_char_to_cpp(str(value))}"'
-            if lit_type == "HOLLERITH":
-                h_str = str(value)
-                m = re.match(r'(\d+)[Hh](.*)', h_str)
-                if m:
-                    count = int(m.group(1))
-                    chars = m.group(2)[:count]
-                    chars = chars.replace("\\", "\\\\").replace('"', '\\"')
-                    template_type = "f2c_integer"
-                    if target_cpp_type is not None:
-                        ct = target_cpp_type
-                        if isinstance(ct, CppArrayType):
-                            ct = ct.element_type
-                        if isinstance(ct, CppFundamentalType) and ct.name:
-                            template_type = ct.name
-                    return f'f2c::hollerith<{template_type}>("{chars}")'
-                return str(value)
-            if lit_type == "COMPLEX":
-                if isinstance(value, (list, tuple)) and len(value) >= 2:
-                    re_str = self._resolve_hir_expr(value[0], flags)
-                    im_str = self._resolve_hir_expr(value[1], flags)
-                    if re_str and im_str:
-                        return f"f2c_complex{{{re_str}, {im_str}}}"
-                return str(value)
-            return str(value)
-
-        # HirVariable — reference to another PARAMETER
+            return self._resolve_literal_expr(expr, flags, target_cpp_type)
         if isinstance(expr, HirVariable):
             name = expr.name.lower()
             if name in self._param_values:
@@ -198,70 +167,130 @@ class ParamCollectPass(Pass):
                     return str(val)
                 return name
             return ""
-
-        # HirBinaryOp
         if isinstance(expr, HirBinaryOp):
-            if self._has_non_constexpr_dep(expr):
-                return ""
-            op = expr.op.strip()
-            left = expr.left
-            right = expr.right
-            lv = self._resolve_hir_expr(left, flags)
-            rv = self._resolve_hir_expr(right, flags)
-            try:
-                li = int(lv); ri = int(rv)
-                if op == "+": return str(li + ri)
-                if op == "-": return str(li - ri)
-                if op == "*": return str(li * ri)
-                if op == "/": return str(li // ri) if ri != 0 else ""
-                if op == "**": return str(li ** ri) if ri >= 0 else ""
-            except (ValueError, TypeError):
-                pass
-            try:
-                lf = float(lv); rf = float(rv)
-                if op == "+": return str(lf + rf)
-                if op == "-": return str(lf - rf)
-                if op == "*": return str(lf * rf)
-                if op == "/": return str(lf / rf)
-                if op == "**": return str(lf ** rf)
-            except (ValueError, TypeError):
-                pass
-            return ""
-
-        # HirUnaryOp
+            return self._resolve_binary_expr(expr, flags)
         if isinstance(expr, HirUnaryOp):
-            op = expr.op.strip()
-            operand = expr.operand
-            ov = self._resolve_hir_expr(operand, flags)
-            try:
-                oi = int(ov)
-                if op == "-": return str(-oi)
-                if op == "+": return str(oi)
-            except (ValueError, TypeError):
-                pass
-            try:
-                of = float(ov)
-                if op == "-": return str(-of)
-                if op == "+": return str(of)
-            except (ValueError, TypeError):
-                pass
-            return ""
-
-        # HirFunctionCall — intrinsic function in PARAMETER expression
+            return self._resolve_unary_expr(expr, flags)
         if isinstance(expr, HirFunctionCall):
-            name = expr.name.upper()
-            from src.intrinsics import FORTRAN_INTRINSIC_TO_C
-            c_name = FORTRAN_INTRINSIC_TO_C.get(name)
-            if c_name:
-                # Handle HirCallArg wrappers
-                raw_args = []
-                for a in expr.args:
-                    inner = getattr(a, 'expr', a)
-                    raw_args.append(self._resolve_hir_expr(inner, flags))
-                if all(raw_args):
-                    return f"{c_name}({', '.join(raw_args)})"
-            return ""
-
-        # Fallback
+            return self._resolve_call_expr(expr, flags)
         return ""
 
+    def _resolve_literal_expr(self, expr, flags, target_cpp_type) -> str:
+        """Resolve a HirLiteral PARAMETER initializer to a C++ literal."""
+        lit_type = expr.lit_type
+        value = expr.value
+        if lit_type in ("INTEGER",):
+            return str(value)
+        if lit_type in ("REAL", "DOUBLE"):
+            v = str(value)
+            if "." not in v and "e" not in v.lower():
+                v += ".0"
+            return v
+        if lit_type == "LOGICAL":
+            sv = str(value).upper()
+            return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
+        if lit_type == "CHARACTER":
+            return f'"{self._fortran_char_to_cpp(str(value))}"'
+        if lit_type == "HOLLERITH":
+            return self._resolve_hollerith_literal(expr, target_cpp_type)
+        if lit_type == "COMPLEX":
+            if isinstance(value, (list, tuple)) and len(value) >= 2:
+                re_str = self._resolve_hir_expr(value[0], flags)
+                im_str = self._resolve_hir_expr(value[1], flags)
+                if re_str and im_str:
+                    return f"f2c_complex{{{re_str}, {im_str}}}"
+        return str(value)
+
+    def _resolve_hollerith_literal(self, expr, target_cpp_type) -> str:
+        """Resolve a HOLLERITH literal via ``f2c::hollerith<T>``."""
+        h_str = str(expr.value)
+        m = re.match(r'(\d+)[Hh](.*)', h_str)
+        if not m:
+            return str(expr.value)
+        count = int(m.group(1))
+        chars = m.group(2)[:count]
+        chars = chars.replace("\\", "\\\\").replace('"', '\\"')
+        template_type = "f2c_integer"
+        if target_cpp_type is not None:
+            ct = target_cpp_type
+            if isinstance(ct, CppArrayType):
+                ct = ct.element_type
+            if isinstance(ct, CppFundamentalType) and ct.name:
+                template_type = ct.name
+        return f'f2c::hollerith<{template_type}>("{chars}")'
+
+    def _resolve_binary_expr(self, expr, flags) -> str:
+        """Resolve a constant HirBinaryOp PARAMETER initializer."""
+        if self._has_non_constexpr_dep(expr):
+            return ""
+        op = expr.op.strip()
+        lv = self._resolve_hir_expr(expr.left, flags)
+        rv = self._resolve_hir_expr(expr.right, flags)
+        try:
+            li = int(lv)
+            ri = int(rv)
+            if op == "+":
+                return str(li + ri)
+            if op == "-":
+                return str(li - ri)
+            if op == "*":
+                return str(li * ri)
+            if op == "/":
+                return str(li // ri) if ri != 0 else ""
+            if op == "**":
+                return str(li ** ri) if ri >= 0 else ""
+        except (ValueError, TypeError):
+            pass
+        try:
+            lf = float(lv)
+            rf = float(rv)
+            if op == "+":
+                return str(lf + rf)
+            if op == "-":
+                return str(lf - rf)
+            if op == "*":
+                return str(lf * rf)
+            if op == "/":
+                return str(lf / rf)
+            if op == "**":
+                return str(lf ** rf)
+        except (ValueError, TypeError):
+            pass
+        return ""
+
+    def _resolve_unary_expr(self, expr, flags) -> str:
+        """Resolve a constant HirUnaryOp PARAMETER initializer."""
+        op = expr.op.strip()
+        ov = self._resolve_hir_expr(expr.operand, flags)
+        try:
+            oi = int(ov)
+            if op == "-":
+                return str(-oi)
+            if op == "+":
+                return str(oi)
+        except (ValueError, TypeError):
+            pass
+        try:
+            of = float(ov)
+            if op == "-":
+                return str(-of)
+            if op == "+":
+                return str(of)
+        except (ValueError, TypeError):
+            pass
+        return ""
+
+    def _resolve_call_expr(self, expr, flags) -> str:
+        """Resolve an intrinsic function call in a PARAMETER expression."""
+        name = expr.name.upper()
+        from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+        c_name = FORTRAN_INTRINSIC_TO_C.get(name)
+        if not c_name:
+            return ""
+        raw_args = []
+        for a in expr.args:
+            inner = getattr(a, 'expr', a)
+            raw_args.append(self._resolve_hir_expr(inner, flags))
+        if all(raw_args):
+            return f"{c_name}({', '.join(raw_args)})"
+        return ""

@@ -39,7 +39,7 @@ class WriteFuncHoistPass(Pass):
     requires: Set[str] = {"_cpp_units"}
     produces: Set[str] = {"_cpp_units"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self._tmp_counter = 0
 

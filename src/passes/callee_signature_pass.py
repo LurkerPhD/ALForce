@@ -80,7 +80,7 @@ class CalleeSignaturePass(Pass):
         ctx.entry_names = entry_names
         return PassResult.success(input_data)
 
-    def _scan_contains(self, hu, callee_signatures: dict, entry_names: Set[str]):
+    def _scan_contains(self, hu, callee_signatures: dict, entry_names: Set[str]) -> None:
         """Recurse into contained units to register their callables."""
         from src.hir.nodes import HirUnitKind
         for child in getattr(hu, 'contains', []):

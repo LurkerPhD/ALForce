@@ -12,7 +12,8 @@ these dependencies.
 
 from __future__ import annotations
 import re
-from typing import Dict, List, Optional, Set, TYPE_CHECKING
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
     CppStatement, CppFunction, CppParam, CppVarDecl,
@@ -23,6 +24,8 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
 )
 from src.cpp_ir.emitter import emit_abi_func_name
+from src.hir.implicit import default_implicit_cpp_type
+from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
 
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
@@ -46,7 +49,7 @@ def _collect_var_refs(node, out: Set[str]) -> None:
     from src.cpp_ir.expressions import (
         CppVariableRef, CppArrayRef, CppFortranArrayRef, CppMemberAccess,
     )
-    from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt, CppFor
+    from src.cpp_ir.nodes import CppFor
     import dataclasses
     if node is None:
         return
@@ -66,19 +69,7 @@ def _collect_var_refs(node, out: Set[str]) -> None:
                     out.add(_m.group(0).lower())
     if isinstance(node, CppMemberAccess) and node.target is not None:
         _collect_var_refs(node.target, out)
-    if isinstance(node, (CppWriteStmt, CppReadStmt)):
-        # String-typed variable-name fields (skipped by the dataclass walk
-        # below, which only descends into non-scalar fields).  internal_file
-        # may be "d" or "d(1)" for an array-element target — strip indices.
-        for f in ("internal_file", "iostat_var", "unit", "rec", "pos"):
-            v = getattr(node, f, None)
-            if v:
-                _name = str(v).split("(")[0].strip()
-                if _name:
-                    out.add(_name.lower())
-        for vn in (getattr(node, "namelist_vars", None) or []):
-            if vn:
-                out.add(str(vn).lower())
+    _collect_io_string_refs(node, out)
     if dataclasses.is_dataclass(node) and not isinstance(node, (str, int, float)):
         for f in dataclasses.fields(node):
             v = getattr(node, f.name, None)
@@ -89,8 +80,27 @@ def _collect_var_refs(node, out: Set[str]) -> None:
                 _collect_var_refs(v, out)
 
 
+def _collect_io_string_refs(node, out: Set[str]) -> None:
+    """Collect variable names stored as plain strings in I/O statements."""
+    from src.cpp_ir.nodes import CppWriteStmt, CppReadStmt
+    if not isinstance(node, (CppWriteStmt, CppReadStmt)):
+        return
+    # String-typed fields are skipped by the dataclass walk, which only
+    # descends into non-scalar fields.  internal_file may be "d" or "d(1)"
+    # for an array-element target — strip indices.
+    for f in ("internal_file", "iostat_var", "unit", "rec", "pos"):
+        v = getattr(node, f, None)
+        if v:
+            _name = str(v).split("(")[0].strip()
+            if _name:
+                out.add(_name.lower())
+    for vn in (getattr(node, "namelist_vars", None) or []):
+        if vn:
+            out.add(str(vn).lower())
+
+
 def _hir_scan_goto_targets(hir_stmts: list, targets: set,
-                           assigned_targets: Optional[Dict[str, Set[int]]] = None):
+                           assigned_targets: Optional[Dict[str, Set[int]]] = None) -> None:
     """Recursively collect GOTO/alt-return label targets from HIR statements.
 
     Descends into HirIf (then_body, else_if_blocks, else_body),
@@ -169,71 +179,135 @@ def _fix_entry_array_extents(atype: CppArrayType,
         return atype
     return CppArrayType(
         element_type=atype.element_type, extents=new_extents,
-        lower_bounds=atype.lower_bounds, is_view=atype.is_view,
+        lower_bounds=atype.lower_bounds,
         is_assumed_size=atype.is_assumed_size,
         is_assumed_shape=atype.is_assumed_shape)
 
 
-def lower_entry(pass_inst, hu, entry, ctx: PassContext,
-                declared: Dict[str, CppType],
-                common_blocks: List[CppCommonBlock],
-                equiv_groups: List[list],
-                file_static_vars: List[CppGlobalVar],
-                file_id: str = ""
-                ) -> Optional[CppFunction]:
-    """Lower a single ENTRY point to CppFunction.
+def _copy_entry_label_segments(pass_inst, hu, ctx, entry_declared,
+                                 body_index, end_idx, entry_hir_targets,
+                                 _assigned_targets, ename, has_alt_return,
+                                 saved_unit_name) -> List[CppStatement]:
+    """Copy GOTO-reachable pre-body/tail label segments into the entry body.
 
-    Args:
-        pass_inst: The LowerToCppIRPass instance (for method access).
-        hu: Parent HirUnit.
-        entry: HirEntry to lower.
-        ctx: Shared PassContext.
-        declared: Already-declared variable name → CppType mapping.
-        common_blocks: List of CppCommonBlock for this file.
-        equiv_groups: EQUIVALENCE groups for this unit.
-        file_static_vars: File-level static variables (SAVE hoisting).
-        file_id: File identifier for implicit_types lookup.
+    The entry function only contains [body_index, end_idx).  Every GOTO
+    target outside that range must have its defining segment copied in:
+      - pre-body labels (pos < body_index): shared code before the ENTRY
+      - tail labels (pos >= end_idx): shared tail code after the entry's
+        RETURN.  A pre-body segment may itself GOTO a tail error handler,
+        so the tail labels are reached INDIRECTLY and must be copied too.
+    Copying is iterative: a copied segment may introduce NEW goto targets,
+    so keep expanding until no new target appears.
 
-    Returns:
-        CppFunction for the entry point, or None on failure.
+    Returns the lowered ``label_stmts`` list (context restored on return).
     """
-    from src.hir.nodes import (HirUnitKind, HirDeclaration, HirGoto,
-                               HirArithmeticIf, HirEntry)
+    _label_positions: Dict[int, int] = {}
+    for _i, _s in enumerate(hu.body):
+        _lbl = getattr(_s, 'label', 0)
+        if _lbl:
+            _label_positions[_lbl] = _i
+    _saved = _entry_label_context(pass_inst, ename, saved_unit_name,
+                                  has_alt_return)
+    reachable = _reachable_label_closure(
+        hu, body_index, end_idx, entry_hir_targets,
+        _label_positions, _assigned_targets)
 
-    ename = entry.name.lower()
-    body_index = entry.body_index
+    # Phase B — copy all reachable sections once, in source order: the whole
+    # pre-body section from the earliest reachable pre-body label to the
+    # ENTRY, then the whole tail from the earliest reachable tail label to
+    # the end of the unit.  Continuous copying keeps fall-through between
+    # adjacent label segments intact.
+    label_stmts: List[CppStatement] = []
+    _reach_pre = sorted(pos for lbl, pos in _label_positions.items()
+                        if lbl in reachable and pos < body_index)
+    _reach_tail = [pos for lbl, pos in _label_positions.items()
+                   if lbl in reachable and pos >= end_idx]
+    if _reach_pre:
+        _copy_label_section(pass_inst, hu, ctx, entry_declared,
+                            _reach_pre[0], body_index, label_stmts)
+    if _reach_tail:
+        _copy_label_section(pass_inst, hu, ctx, entry_declared,
+                            min(_reach_tail), len(hu.body), label_stmts)
+    _restore_entry_context(pass_inst, _saved)
+    return label_stmts
 
-    # ── Determine return type ──
-    is_func = hu.kind == HirUnitKind.FUNCTION
-    ret_type = hu.return_type if is_func and hu.return_type else None
-    if ret_type is None and is_func:
-        gs = ctx.global_symbols
-        parent_gs = gs.get(hu.name.lower())
-        if parent_gs and not is_void_cpp_type(parent_gs.cpp_type):
-            ret_type = parent_gs.cpp_type
-        else:
-            ret_type = CppFundamentalType("void", 0)
-    if ret_type is None:
-        ret_type = CppFundamentalType("void", 0)
-    if is_func:
-        gs = ctx.global_symbols
-        gs_sym = gs.get(ename)
-        if gs_sym and gs_sym.cpp_type:
-            ret_type = gs_sym.cpp_type
 
-    # ── Entry params: skip alt-return markers ──
-    has_alt_return = any(hp.is_alternate_return for hp in entry.params)
+def _entry_label_context(pass_inst, ename, saved_unit_name,
+                         has_alt_return) -> tuple:
+    """Switch to the ENTRY lowering context for copied label segments.
 
-    # Scan parent body declarations for CHARACTER*(*) entry params
-    # so we can set is_assumed_char and add _f2c_len_ hidden params.
-    from src.hir.nodes import HirDeclaration as _HirDeclaration
-    assumed_char_entry_params: set = set()
-    for s in hu.body:
-        if isinstance(s, _HirDeclaration) and s.var_type == "CHARACTER" and s.length == -1:
-            for v in s.variables:
-                if v.name.lower() in {hp.name.lower() for hp in entry.params}:
-                    assumed_char_entry_params.add(v.name.lower())
+    The copied label/tail segments live INSIDE the ENTRY function, so they
+    must lower with the same context as the entry body: RETURN resolves to
+    ``_ret_<entry>_`` (the entry actually called), while parent references
+    resolve via parent_unit_name.  Returns the saved context for restore.
+    """
+    saved = (getattr(pass_inst, '_current_has_alt_return', False),
+             getattr(pass_inst, '_current_unit_name', ''),
+             getattr(pass_inst, '_current_parent_unit_name', ''))
+    pass_inst._current_has_alt_return = has_alt_return
+    pass_inst._current_unit_name = ename
+    pass_inst._current_parent_unit_name = saved_unit_name
+    pass_inst._invalidate_lctx()
+    return saved
 
+
+def _restore_entry_context(pass_inst, saved) -> None:
+    """Restore the parent-unit lowering context after label copying."""
+    pass_inst._current_has_alt_return = saved[0]
+    pass_inst._current_unit_name = saved[1]
+    pass_inst._current_parent_unit_name = saved[2]
+    pass_inst._invalidate_lctx()
+
+
+def _reachable_label_closure(hu, body_index, end_idx, entry_hir_targets,
+                             label_positions, assigned_targets) -> set:
+    """Phase A: iterative closure of GOTO-reachable label segments.
+
+    A copied segment may itself GOTO further labels (a pre-body segment may
+    reach a tail error handler and vice versa).  Fall-through between
+    adjacent label segments means a reached segment also executes every
+    later segment in its section, so each reached label's scan covers the
+    WHOLE remaining section (pre-body up to the ENTRY, tail to the end of
+    the unit).
+    """
+    def _segment_goto_targets(pos: int, seg_end: int) -> Set[int]:
+        t: Set[int] = set()
+        for j in range(pos, seg_end):
+            _hir_scan_goto_targets([hu.body[j]], t, assigned_targets)
+        return t
+
+    reachable: Set[int] = set(entry_hir_targets)
+    while True:
+        grown = False
+        for lbl in list(reachable):
+            pos = label_positions.get(lbl)
+            if pos is None or body_index <= pos < end_idx:
+                continue  # segment already inside the entry body
+            seg_end = body_index if pos < body_index else len(hu.body)
+            for tgt in _segment_goto_targets(pos, seg_end):
+                if tgt not in reachable:
+                    reachable.add(tgt)
+                    grown = True
+        if not grown:
+            break
+    return reachable
+
+
+def _copy_label_section(pass_inst, hu, ctx, entry_declared, start, end,
+                        label_stmts) -> None:
+    """Lower and append one label/tail segment range ``[start, end)``."""
+    for j in range(start, end):
+        s = hu.body[j]
+        if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
+            continue
+        lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
+        if lowered:
+            if isinstance(lowered, list):
+                label_stmts.extend(lowered)
+            else:
+                label_stmts.append(lowered)
+
+def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
     entry_params = []
     for hp in entry.params:
         if not hp.name or hp.is_alternate_return:
@@ -257,10 +331,8 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
             ptype = unit_impl.get(pname)
             if ptype is None:
-                first = pname[0] if pname else 'i'
-                dflt = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                ptype = CppFundamentalType(
-                    dflt, ctx.int_width if first in 'ijklmn' else ctx.real_width)
+                ptype = default_implicit_cpp_type(
+                    pname, ctx.int_width, ctx.real_width)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the
@@ -279,19 +351,530 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 type=CppFundamentalType("f2c_len", 4),
                 is_void_ptr=False, is_assumed_char=False))
 
-    # Reorder params: move _f2c_len_ (hidden CHARACTER length) to end
+    return entry_params
+
+
+@dataclass
+class _EntryBuild:
+    """Shared state threaded through the ENTRY lowering phases.
+
+    The original monolithic ``lower_entry`` threaded ~30 inter-dependent
+    locals through its phases; this dataclass makes that state explicit so
+    each phase helper keeps a single responsibility without a long
+    positional-parameter list.
+    """
+
+    # ── Immutable inputs ──
+    pass_inst: Any
+    hu: Any
+    entry: Any
+    ctx: Any
+    declared: Dict[str, CppType]
+    common_blocks: List[CppCommonBlock]
+    equiv_groups: List[list]
+    file_static_vars: List[CppGlobalVar]
+    file_id: str
+
+    # ── Signature (filled by _build_entry_signature) ──
+    ename: str = ""
+    body_index: int = 0
+    is_func: bool = False
+    has_alt_return: bool = False
+    ret_type: Optional[CppType] = None
+    entry_params: Optional[list] = None
+
+    # ── Produced by the body/decl/label phases ──
+    entry_declared: Optional[Dict[str, CppType]] = None
+    end_idx: int = 0
+    found_alt_return: bool = False
+    saved_unit_name: str = ""
+    entry_body: Optional[List[CppStatement]] = None
+    existing_var_names: Optional[Set[str]] = None
+    static_names: Optional[Set[str]] = None
+    entry_param_names: Optional[Set[str]] = None
+    skip_names: Optional[Set[str]] = None
+    inherited_decls: Optional[list] = None
+    inherited_declared: Optional[Dict[str, CppType]] = None
+    entry_implicit_decls: Optional[list] = None
+    label_stmts: Optional[list] = None
+    early_decls: Optional[list] = None
+
+
+def _entry_body_start(hu, body_index) -> int:
+    """Clamp a malformed ENTRY body_index to an empty statement range."""
+    if body_index < 0 or body_index >= len(hu.body):
+        return len(hu.body)
+    return body_index
+
+
+def _finalize_entry_params(pass_inst, entry_params, ename, ctx) -> list:
+    """Move hidden ``_f2c_len_`` params last, then pad to max call args."""
     entry_params = ([p for p in entry_params if not p.name.startswith("_f2c_len_")]
                     + [p for p in entry_params if p.name.startswith("_f2c_len_")])
-
-    # Pad ENTRY parameters to match max call args
     pass_inst._finalize_params(entry_params, ename, ctx)
+    return entry_params
 
-    # ── Determine body range: entry point to its own RETURN ──
-    # Each ENTRY section terminates at the next HirReturn.  This range
-    # excludes subsequent entry sections entirely.
-    # Plain returns (no alternate_index, no alternate_var) are excluded
-    # and replaced with a generic terminator.  Alternate returns with
-    # values (e.g. RETURN a, RETURN 1) must be preserved in the body.
+
+def _entry_common_member_names(hu) -> Set[str]:
+    """COMMON member names declared by the parent unit's COMMON statements.
+
+    Only these members are bound into COMMON storage for the entry; a LOCAL
+    variable that merely shares a name with a member of another file's merged
+    COMMON block stays function-local.
+    """
+    names: Set[str] = set()
+    for s in hu.body:
+        if isinstance(s, HirDeclaration) and s.var_type == "COMMON":
+            for v in s.variables:
+                if v.name:
+                    names.add(v.name.lower())
+    return names
+
+
+def _entry_skip_names(unit_common_member_names, entry_param_names,
+                      static_names) -> Set[str]:
+    """Names never re-declared locally inside the entry function.
+
+    Includes safe-identified variants (e.g. C++ keyword 'int' → 'int_')
+    since _lower_hir_decl produces CppVarDecl names via _safe_ident().
+    """
+    skip_names_raw = unit_common_member_names | entry_param_names | static_names
+    return skip_names_raw | {_safe_ident(n) for n in skip_names_raw}
+
+
+def _entry_assigned_targets(pass_inst) -> Dict[str, Set[int]]:
+    """Flow-analysis ASSIGN label → target sets (the semantic authority)."""
+    _unit_flow = getattr(pass_inst, '_unit_flow', None)
+    if _unit_flow:
+        return getattr(_unit_flow, 'assigned_targets', {}) or {}
+    return {}
+
+
+def _entry_goto_targets(hu, body_index, end_idx, assigned_targets) -> set:
+    """GOTO/alt-return label targets referenced by the entry body range."""
+    targets: Set[int] = set()
+    _hir_scan_goto_targets(hu.body[body_index:end_idx], targets,
+                           assigned_targets)
+    return targets
+
+
+def _build_entry_signature(b: _EntryBuild) -> None:
+    """Resolve the ENTRY's C++ signature: return type and parameters."""
+    b.ret_type = _entry_return_type(b.hu, b.entry, b.ctx)
+    b.entry_params = _finalize_entry_params(
+        b.pass_inst,
+        _build_entry_params(b.entry, b.hu, b.ctx,
+                            _entry_assumed_char_params(b.hu, b.entry)),
+        b.ename, b.ctx)
+
+
+def _build_entry_body(b: _EntryBuild) -> None:
+    """Lower the ENTRY's own statement range [body_index, end_idx)."""
+    b.entry_declared = dict(b.declared)
+    b.saved_unit_name = getattr(b.pass_inst, '_current_unit_name', '')
+    b.end_idx, b.found_alt_return = _entry_body_range(b.hu, b.body_index)
+    b.entry_body = _lower_entry_body(
+        b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
+        b.ename, b.has_alt_return, b.saved_unit_name)
+
+
+def _build_entry_locals(b: _EntryBuild) -> None:
+    """Compute inherited + implicit local declarations for the entry body."""
+    b.existing_var_names = {s.name.lower() for s in b.entry_body
+                            if isinstance(s, CppVarDecl)}
+    unit_implicit = (b.ctx.implicit_types or {}).get(
+        (b.file_id, b.hu.name.lower()), {})
+    b.static_names = {gv.name.lower() for gv in b.file_static_vars}
+    b.entry_param_names = {hp.name.lower() for hp in b.entry.params}
+    b.skip_names = _entry_skip_names(
+        _entry_common_member_names(b.hu), b.entry_param_names, b.static_names)
+    b.inherited_decls, b.inherited_declared = _entry_inherited_decls(
+        b.pass_inst, b.hu, b.ctx, b.body_index, b.existing_var_names,
+        b.entry_param_names, b.static_names, b.skip_names)
+    b.entry_implicit_decls = _entry_implicit_locals(
+        b.hu, b.ctx, b.is_func, b.ret_type, b.existing_var_names,
+        b.entry_param_names, b.static_names, unit_implicit, b.skip_names)
+
+
+def _build_entry_labels(b: _EntryBuild) -> None:
+    """Copy GOTO-reachable pre-body/tail label segments into the body."""
+    assigned_targets = _entry_assigned_targets(b.pass_inst)
+    b.label_stmts = _copy_entry_label_segments(
+        b.pass_inst, b.hu, b.ctx, b.entry_declared, b.body_index, b.end_idx,
+        _entry_goto_targets(b.hu, b.body_index, b.end_idx, assigned_targets),
+        assigned_targets, b.ename, b.has_alt_return, b.saved_unit_name)
+
+
+def _assemble_entry_body(b: _EntryBuild) -> None:
+    """Order leading decls, terminate the entry section, append label code."""
+    _non_arr, _arr = _order_entry_decls(b.entry_implicit_decls,
+                                        b.inherited_decls)
+    # The entry body's own section ends at the Fortran RETURN at end_idx.
+    # When copied label/tail segments follow it, a non-terminating last
+    # statement of the entry section would fall through into the copied code
+    # instead of returning — terminate the section explicitly.
+    if b.label_stmts and b.entry_body \
+            and not isinstance(b.entry_body[-1], (CppReturn, CppGoto)):
+        if b.is_func:
+            b.entry_body.append(CppReturn(value=f"_ret_{b.ename}_"))
+        elif b.has_alt_return and not b.found_alt_return:
+            b.entry_body.append(CppReturn(value="0"))
+        else:
+            b.entry_body.append(CppReturn())
+    b.entry_body = _non_arr + _arr + b.entry_body + b.label_stmts
+
+
+def _dedup_init_entry_body(b: _EntryBuild) -> None:
+    """Deduplicate CppVarDecls and apply DATA initializers."""
+    from src.cpp_ir.transform import (dedup_cpp_var_decls,
+                                      apply_data_inits as _apply_data_inits)
+    b.entry_body = dedup_cpp_var_decls(b.entry_body)
+    _local_data_inits = b.ctx._local_data_inits or {}
+    if _local_data_inits:
+        b.entry_body = _apply_data_inits(b.entry_body, _local_data_inits)
+
+
+def _prune_unused_entry_decls(b: _EntryBuild) -> None:
+    """Remove CppVarDecls unreferenced by the entry body's statements.
+
+    EQUIVALENCE members are referenced via &name inside aliases, so their
+    declarations are kept unconditionally.  Structured reference collection
+    (audit finding 12), not rendered-text substring match.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
+    _equiv_member_names = set()
+    for _grp in b.equiv_groups:
+        for _mem in _grp:
+            _emn = _mem.get("name", "") if isinstance(_mem, dict) else ""
+            if _emn:
+                _equiv_member_names.add(_emn.lower())
+    _ref_names: Set[str] = set()
+    for _s in b.entry_body:
+        if isinstance(_s, CppVarDecl):
+            continue
+        _collect_var_refs(_s, _ref_names)
+    b.entry_body = [s for s in b.entry_body
+                    if not (isinstance(s, CppVarDecl)
+                            and s.name.lower() not in _ref_names
+                            and s.name.lower() not in _equiv_member_names
+                            and not isinstance(s.type, _CppArrTypeCheck))]
+
+
+def _fix_entry_body_extents(b: _EntryBuild) -> None:
+    """Fix array extents that reference removed/unavailable scalars.
+
+    A no-arg ENTRY inherits parent dummy arrays whose dimension vars are
+    neither params nor referenced elsewhere in this entry body — the scalar
+    decls were dropped as unused, leaving dangling extent references.  Fall
+    back to fixed "1" extents so the declaration stays constructible.
+    COMMON-member names stay valid (their bindings are in early_decls).
+    """
+    from dataclasses import replace as _dc_replace
+    _known_names = {s.name.lower() for s in b.entry_body
+                    if isinstance(s, CppVarDecl)}
+    for _cb in b.common_blocks:
+        for _m in getattr(_cb, 'members', []):
+            _mn = getattr(_m, 'name', '')
+            if _mn:
+                _known_names.add(_mn.lower())
+    _fixed = []
+    for _s in b.entry_body:
+        if (isinstance(_s, CppVarDecl)
+                and isinstance(_s.type, CppArrayType) and _s.type.extents):
+            _ft = _fix_entry_array_extents(
+                _s.type, b.entry_param_names, _known_names, b.static_names)
+            if _ft is not _s.type:
+                _s = _dc_replace(_s, type=_ft)
+        _fixed.append(_s)
+    b.entry_body = _fixed
+
+
+def _add_entry_return_var(b: _EntryBuild) -> None:
+    """Declare the entry function's return variable when it is a function."""
+    if not b.is_func:
+        return
+    ret_var_name = f"_ret_{b.ename}_"
+    has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name
+                       for s in b.entry_body)
+    if not has_ret_decl:
+        b.entry_body.insert(0, CppVarDecl(name=ret_var_name, type=b.ret_type))
+
+
+def _seed_entry_equiv_bases(b: _EntryBuild) -> None:
+    """Declare EQUIVALENCE base variables inside the entry function.
+
+    The ENTRY shares the parent unit's EQUIVALENCE storage: every member's
+    base variable (e.g. J1 in EQUIVALENCE (J1,ZJ1)) must be declared inside
+    the entry function too — the parent's local decl is not visible here.
+    Members that will be buffer-redirected (pure-local-array components with
+    no owning anchor) are re-declared by emit_equiv_aliases as buffer views,
+    so they are NOT pre-declared here (avoid duplicate declarations).
+    """
+    _gs = b.ctx.global_symbols
+    for _grp in b.equiv_groups:
+        for _mem in _grp:
+            _mn = _mem.get("name", "") if isinstance(_mem, dict) else ""
+            if not _mn:
+                continue
+            _ml = _mn.lower()
+            if _ml in b.static_names:
+                continue
+            _msym = _gs.lookup(_ml) if _gs else None
+            if _msym and _msym.cpp_type and not is_void_cpp_type(_msym.cpp_type):
+                b.entry_declared[_ml] = _msym.cpp_type
+                # Also declare the base variable in THIS entry function —
+                # the parent's local decl is not visible here and the alias
+                # emits `&base` against a function-scoped name.
+                _cname = _msym.cpp_name or _safe_ident(_ml)
+                if _cname.lower() in b.skip_names:
+                    continue
+                # If a declaration already exists later in the body (e.g. a
+                # DO-loop variable), move it to the head so the alias
+                # (emitted at the top) sees it — never duplicate.
+                _moved = False
+                for _bi, _bs in enumerate(b.entry_body):
+                    if isinstance(_bs, CppVarDecl) \
+                            and _bs.name.lower() == _cname.lower() \
+                            and not isinstance(_bs.type, CppReferenceType):
+                        b.entry_body.insert(0, b.entry_body.pop(_bi))
+                        _moved = True
+                        break
+                if not _moved:
+                    b.entry_body.insert(0, CppVarDecl(
+                        name=_cname, type=_msym.cpp_type, init="{0}"))
+                    b.existing_var_names.add(_cname.lower())
+
+
+def _emit_entry_equiv_aliases(b: _EntryBuild) -> None:
+    """Pre-declare EQUIVALENCE bases and emit aliases for the entry body."""
+    if not b.equiv_groups:
+        return
+    _seed_entry_equiv_bases(b)
+    from src.lowering.equiv_hir import emit_equiv_aliases
+    _redirected = emit_equiv_aliases(b.entry_body, b.equiv_groups,
+                                     b.entry_declared,
+                                     symtab=b.ctx.global_symbols,
+                                     int_width=b.ctx.int_width)
+    # Remove the raw pre-declared CppVarDecls for buffer-redirected names —
+    # emit_equiv_aliases already re-declared them as buffer views, and both
+    # would collide.
+    if _redirected:
+        _red_low = {_r.lower() for _r in _redirected}
+        b.entry_body = [s for s in b.entry_body
+                        if not (isinstance(s, CppVarDecl)
+                                and s.name.lower() in _red_low
+                                and isinstance(s.type, CppArrayType))]
+    # The parent unit hoists EQUIVALENCE buffers to file scope when the unit
+    # has ENTRY points, so every entry shares one storage sequence.
+    # emit_equiv_aliases also emits a local buffer declaration here; drop it
+    # and keep the views bound to the file-scope buffer.
+    b.entry_body = [s for s in b.entry_body
+                    if not (isinstance(s, CppVarDecl)
+                            and s.name.startswith('_f2c_equiv_')
+                            and isinstance(s.type, CppArrayType)
+                            and s.type.is_c_array)]
+
+
+def _build_entry_common_bindings(b: _EntryBuild) -> None:
+    """Build COMMON bindings (early_decls) and strip duplicate local decls."""
+    from src.lowering.common_hir import (build_common_bindings,
+                                         collect_unit_common_order)
+    from src.cpp_ir.analysis import collect_cpp_var_names
+    entry_skip_names = set()
+    for s in b.entry_body:
+        if isinstance(s, CppVarDecl) and s.name:
+            entry_skip_names.add(s.name.lower())
+    # Include inherited declaration names and the entry's own declared names
+    # so COMMON bindings for variables actually referenced by the entry/tail
+    # code are built.  (Do NOT add every COMMON block member — that would
+    # bind hundreds of unused members in every ENTRY function.)
+    entry_skip_names |= {k.lower() for k in b.inherited_declared}
+    entry_skip_names |= {k.lower() for k in b.entry_declared}
+    entry_skip_names |= {hp.name.lower() for hp in b.hu.params}
+    entry_skip_names |= {hp.name.lower() for hp in b.entry.params}
+    # Also bind COMMON members that are referenced (not merely declared) by
+    # the entry body or its shared tail code — e.g. ``ncpw`` used only inside
+    # an ``IF (ncpw < 8)`` expression never appears as a local CppVarDecl.
+    common_member_names = {m.name.lower() for cb in b.common_blocks
+                           if hasattr(cb, 'members')
+                           for m in cb.members if hasattr(m, 'name') and m.name}
+    entry_skip_names |= collect_cpp_var_names(b.entry_body) & common_member_names
+    entry_param_names_all = ({hp.name.lower() for hp in b.entry.params}
+                             | {hp.name.lower() for hp in b.hu.params})
+    common_entry_decls, _, safe_comm_names = build_common_bindings(
+        b.common_blocks, entry_skip_names, entry_param_names_all,
+        gs=b.ctx.global_symbols,
+        default_int_width=b.ctx.int_width,
+        unit_common_order=collect_unit_common_order(b.hu.body))
+    b.early_decls = common_entry_decls
+    # Remove entry-body CppVarDecls that overlap with COMMON member names
+    # (the COMMON bindings in early_decls already declare them).  Mirrors the
+    # main-path exclusion in lower_to_cppir.py — without it an ENTRY function
+    # gets both the common_ref binding and a duplicate local declaration of
+    # the same cpp name (e.g. COUNT → count_ when the name collides with a
+    # Fortran intrinsic), a C++ conflicting-declaration error.
+    b.entry_body = [s for s in b.entry_body
+                    if not (isinstance(s, CppVarDecl)
+                            and s.name.lower()
+                            in (safe_comm_names - entry_param_names_all))]
+
+
+def _add_entry_assign_tracking(b: _EntryBuild) -> None:
+    """Declare ``_f2c_assign_*`` tracking vars for assigned GOTOs.
+
+    FlowAnalysisPass collects these variables recursively (walking into
+    DO/IF bodies), so union its set with the top-level body scan below.
+    """
+    f2c_assign_vars_entry: Set[str] = set()
+    unit_flow = getattr(b.pass_inst, '_unit_flow', None)
+    if unit_flow:
+        f2c_assign_vars_entry.update(
+            getattr(unit_flow, 'assigned_targets', {}).keys())
+    for s in b.hu.body:
+        if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
+            if hasattr(s, 'target') and hasattr(s.target, 'name'):
+                f2c_assign_vars_entry.add(s.target.name.lower())
+        if hasattr(s, 'is_assigned') and s.is_assigned:
+            if hasattr(s, 'label_variable') and s.label_variable:
+                f2c_assign_vars_entry.add(s.label_variable.lower())
+    if not f2c_assign_vars_entry:
+        return
+    # ifort -i8 stores the label code directly in the variable (no tracking var).
+    if b.ctx.fortran_compiler == "ifort" and b.ctx.int_width == 8:
+        return
+    for var_name in sorted(f2c_assign_vars_entry):
+        safe = f"_f2c_assign_{var_name}"
+        if not any(isinstance(s, CppVarDecl) and s.name == safe
+                   for s in b.entry_body):
+            b.entry_body.insert(0, CppVarDecl(
+                name=safe,
+                type=CppFundamentalType("f2c_integer", b.ctx.int_width),
+                init="{0}",
+            ))
+
+
+def _add_entry_trailing_return(b: _EntryBuild) -> None:
+    """Append the entry function's trailing RETURN statement."""
+    if b.is_func:
+        b.entry_body.append(CppReturn(value=f"_ret_{b.ename}_"))
+    elif b.has_alt_return and not b.found_alt_return:
+        # Subroutine with alt returns: return 0 (normal, no alternate
+        # selected).  Skip if an alternate return with a value was already
+        # included in the body.
+        b.entry_body.append(CppReturn(value="0"))
+
+
+def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
+    """Wrap the lowered entry into a CppFunction node."""
+    # BIND(C): use the bare C symbol name (no underscore suffix, no module
+    # prefix) so a plain C caller can link it directly.
+    if b.hu.is_bind_c:
+        func_name = b.ename
+    else:
+        func_name = emit_abi_func_name(b.ename)
+    if b.has_alt_return:
+        b.ret_type = CppFundamentalType("f2c_integer", b.ctx.int_width)
+    return CppFunction(
+        name=func_name,
+        return_type=b.ret_type,
+        params=b.entry_params,
+        early_decls=b.early_decls,
+        body=b.entry_body,
+        is_bind_c=bool(b.hu.is_bind_c),
+    )
+
+
+def lower_entry(pass_inst, hu, entry, ctx: PassContext,
+                declared: Dict[str, CppType],
+                common_blocks: List[CppCommonBlock],
+                equiv_groups: List[list],
+                file_static_vars: List[CppGlobalVar],
+                file_id: str = ""
+                ) -> Optional[CppFunction]:
+    """Lower a single ENTRY point to CppFunction.
+
+    Each phase (signature, body, local decls, label copying, body
+    refinement, EQUIVALENCE/COMMON/ASSIGN handling) lives in a
+    single-responsibility helper mutating a shared ``_EntryBuild`` state;
+    this orchestrator runs them in order and wraps the result.
+    """
+    b = _EntryBuild(
+        pass_inst=pass_inst, hu=hu, entry=entry, ctx=ctx,
+        declared=declared, common_blocks=common_blocks,
+        equiv_groups=equiv_groups, file_static_vars=file_static_vars,
+        file_id=file_id,
+        ename=entry.name.lower(),
+        body_index=_entry_body_start(hu, entry.body_index),
+        is_func=hu.kind == HirUnitKind.FUNCTION,
+        has_alt_return=any(hp.is_alternate_return for hp in entry.params),
+    )
+    _build_entry_signature(b)
+    _build_entry_body(b)
+    _build_entry_locals(b)
+    _build_entry_labels(b)
+    _assemble_entry_body(b)
+    _dedup_init_entry_body(b)
+    _prune_unused_entry_decls(b)
+    _fix_entry_body_extents(b)
+    _add_entry_return_var(b)
+    _emit_entry_equiv_aliases(b)
+    _build_entry_common_bindings(b)
+    _add_entry_assign_tracking(b)
+    _add_entry_trailing_return(b)
+    return _make_entry_cpp_function(b)
+
+def _entry_return_type(hu, entry, ctx) -> CppType:
+    """Resolve the C++ return type for an ENTRY point.
+
+    Prefers the entry's own symbol-table type (DeclResolutionPass), then the
+    parent function's declared return type, then the parent unit's symbol
+    entry, falling back to ``void``.
+    """
+    from src.hir.nodes import HirUnitKind
+    if hu.kind != HirUnitKind.FUNCTION:
+        return CppFundamentalType("void", 0)
+    ename = entry.name.lower()
+    gs = ctx.global_symbols
+    ret_type = hu.return_type if hu.return_type else None
+    if ret_type is None:
+        parent_gs = gs.get(hu.name.lower())
+        if parent_gs and not is_void_cpp_type(parent_gs.cpp_type):
+            ret_type = parent_gs.cpp_type
+        else:
+            ret_type = CppFundamentalType("void", 0)
+    gs_sym = gs.get(ename)
+    if gs_sym and gs_sym.cpp_type:
+        ret_type = gs_sym.cpp_type
+    return ret_type
+
+
+def _entry_assumed_char_params(hu, entry) -> set:
+    """Collect CHARACTER*(*) entry params needing hidden ``_f2c_len_`` params.
+
+    The parent body's ``CHARACTER*(*)`` declarations are the authority for
+    which entry params are assumed-length: those are emitted with an extra
+    hidden ``_f2c_len_<name>`` parameter.
+    """
+    from src.hir.nodes import HirDeclaration as _HirDeclaration
+    assumed_char_entry_params: set = set()
+    for s in hu.body:
+        if isinstance(s, _HirDeclaration) and s.var_type == "CHARACTER" \
+                and s.length == -1:
+            for v in s.variables:
+                if v.name.lower() in {hp.name.lower() for hp in entry.params}:
+                    assumed_char_entry_params.add(v.name.lower())
+    return assumed_char_entry_params
+
+
+def _entry_body_range(hu, body_index):
+    """Return (end_idx, found_alt_return) for the entry's own body section.
+
+    Each ENTRY section terminates at the next HirReturn; the range excludes
+    subsequent entry sections entirely.  Plain returns (no alternate_index,
+    no alternate_var) are excluded and replaced with a generic terminator.
+    Alternate returns with values (e.g. RETURN a, RETURN 1) must be preserved
+    in the body.
+    """
     from src.hir.nodes import HirReturn as _HirReturn
     end_idx = len(hu.body)
     _found_alt_return = False
@@ -304,14 +887,19 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
             else:
                 end_idx = i  # stop BEFORE plain return (we'll append our own)
             break
+    return end_idx, _found_alt_return
 
-    # ── Lower body from entry point onward ──
+
+def _lower_entry_body(pass_inst, hu, ctx, entry_declared, body_index, end_idx,
+                      ename, has_alt_return, saved_unit_name
+                      ) -> List[CppStatement]:
+    """Lower HIR statements [body_index, end_idx) as the ENTRY body.
+
+    Sets the ENTRY lowering context (unit name, parent unit, alt-return
+    mode) so HirReturn resolves to ``_ret_<entry>_`` and parent references
+    resolve via the parent unit, then restores the parent's context on exit.
+    """
     entry_body: List[CppStatement] = []
-    entry_declared: Dict[str, CppType] = dict(declared)
-    saved_entry_return = getattr(pass_inst, '_current_entry_return_name', '')
-    pass_inst._current_entry_return_name = ename
-    # Set unit context to entry name so HirReturn resolves to _ret_{ename}_
-    saved_unit_name = getattr(pass_inst, '_current_unit_name', '')
     saved_parent_unit_name = getattr(pass_inst, '_current_parent_unit_name', '')
     pass_inst._current_parent_unit_name = saved_unit_name
     pass_inst._current_unit_name = ename
@@ -319,12 +907,9 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
     # the parent so the entry's own params (registered is_dummy there) and the
     # shared parent locals both resolve via lookup.
     ctx.global_symbols.set_current_unit(saved_unit_name)
-    # Temporarily override has_alt_return for entry context (restore later)
     saved_has_alt_return = getattr(pass_inst, '_current_has_alt_return', False)
     pass_inst._current_has_alt_return = has_alt_return
     pass_inst._invalidate_lctx()  # entry context differs from parent unit
-    if body_index < 0 or body_index >= len(hu.body):
-        body_index = len(hu.body)
     for i in range(body_index, end_idx):
         stmt = hu.body[i]
         result = pass_inst._lower_hir_stmt(stmt, hu, ctx, entry_declared)
@@ -333,46 +918,26 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 entry_body.extend(result)
             else:
                 entry_body.append(result)
-    # Shared tail/label segments referenced from the entry body are copied
-    # below (unified pre-body + tail handling) — a pre-body segment may GOTO
-    # a tail error handler, so both ranges are expanded together until no new
-    # GOTO target appears.
     # Restore original context
     pass_inst._current_has_alt_return = saved_has_alt_return
     pass_inst._current_unit_name = saved_unit_name
     pass_inst._current_parent_unit_name = saved_parent_unit_name
     ctx.global_symbols.set_current_unit(saved_unit_name)
     pass_inst._invalidate_lctx()  # parent context restored
+    return entry_body
 
-    # ── Implicit variable declarations for entry body ──
-    implicit_types = ctx.implicit_types or {}
-    unit_implicit = implicit_types.get((file_id, hu.name.lower()), {})
-    existing_var_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
-    # Collect all entry names (including the current one) for filtering
-    all_entry_names_lower = {e.name.lower() for e in hu.entries}
-    parent_func_name_lower = hu.name.lower() if is_func else ""
 
-    # Collect COMMON block names and per-block member names declared by the
-    # parent unit.  Only these members are bound into COMMON storage for the
-    # entry; a LOCAL variable that merely shares a name with a member of
-    # another file's merged COMMON block stays function-local.
-    unit_common_member_names: Set[str] = set()
-    for s in hu.body:
-        if isinstance(s, HirDeclaration) and s.var_type == "COMMON":
-            for v in s.variables:
-                if v.name:
-                    unit_common_member_names.add(v.name.lower())
+def _entry_inherited_decls(pass_inst, hu, ctx, body_index, existing_var_names,
+                           entry_param_names, static_names, skip_names):
+    """Lower pre-ENTRY HirDeclarations into inherited local declarations.
 
-    # Inherit HirDeclaration statements from before entry point
-    inherited_decls = []
+    Declarations before the entry point are shared with the parent function.
+    Returns (inherited_decls, inherited_declared) — the latter seeds the
+    symbol map used while lowering the entry body.  ``existing_var_names`` is
+    updated in place so later declaration phases don't re-declare names.
+    """
+    inherited_decls: List[CppStatement] = []
     inherited_declared: Dict[str, CppType] = {}
-    entry_param_names = {hp.name.lower() for hp in entry.params}
-    # SAVE'd variables hoisted to file-level statics — skip local redecl
-    static_names = {gv.name.lower() for gv in file_static_vars}
-    skip_names_raw = unit_common_member_names | entry_param_names | static_names
-    # Also include safe-identified variants (e.g. C++ keyword 'int' → 'int_')
-    # since _lower_hir_decl produces CppVarDecl names via _safe_ident()
-    skip_names = skip_names_raw | {_safe_ident(n) for n in skip_names_raw}
     for i in range(0, body_index):
         stmt = hu.body[i]
         if isinstance(stmt, HirDeclaration):
@@ -384,30 +949,71 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     if (isinstance(d, CppVarDecl)
                             and d.name.lower() not in existing_var_names
                             and d.name.lower() not in skip_names):
-                        # Entry may lack dimension variables — replace unknown refs with "1"
+                        # Entry may lack dimension variables — replace unknown
+                        # refs with "1" (mirrors _fix_entry_array_extents).
                         if isinstance(d.type, CppArrayType) and d.type.extents:
                             _fixed = _fix_entry_array_extents(
-                                d.type, entry_param_names, existing_var_names, static_names)
+                                d.type, entry_param_names,
+                                existing_var_names, static_names)
                             d = CppVarDecl(name=d.name, type=_fixed, init=d.init)
                         inherited_decls.append(d)
                         existing_var_names.add(d.name.lower())
+    return inherited_decls, inherited_declared
 
-    # Implicit typing vars
+
+def _entry_implicit_locals(hu, ctx, is_func, ret_type,
+                           existing_var_names, entry_param_names, static_names,
+                           unit_implicit, skip_names) -> List[CppStatement]:
+    """Build implicit-typing local declarations for the entry body.
+
+    Also adds the parent function's return variable and inherited parent
+    params as function-locals (an ENTRY shares the parent's symbol scope).
+    ``existing_var_names`` is updated in place.
+    """
     entry_implicit_decls: List[CppStatement] = []
-    entry_param_names_lower = {hp.name.lower() for hp in entry.params}
     parent_func_name = hu.name.lower() if is_func else ""
+    entry_implicit_decls += _entry_implicit_unit_vars(
+        hu, ctx, existing_var_names, entry_param_names, static_names,
+        unit_implicit, skip_names, parent_func_name)
+
+    # Add parent function's return variable
+    if is_func and parent_func_name:
+        # Use same naming convention as main function (with _ret_ prefix)
+        parent_ret_name = f"_ret_{parent_func_name}_"
+        if parent_ret_name not in existing_var_names:
+            entry_implicit_decls.append(CppVarDecl(
+                name=parent_ret_name, type=ret_type, init="{0}"))
+            existing_var_names.add(parent_ret_name)
+
+    entry_implicit_decls += _entry_inherited_param_locals(
+        hu, ctx, existing_var_names, entry_param_names, static_names,
+        skip_names)
+    return entry_implicit_decls
+
+
+def _entry_implicit_unit_vars(hu, ctx, existing_var_names, entry_param_names,
+                              static_names, unit_implicit, skip_names,
+                              parent_func_name) -> List[CppStatement]:
+    """Implicit-typed locals for the entry body from the unit's IMPLICIT map.
+
+    Function/entry names are skipped — they are return variables, not
+    locals.  ``existing_var_names`` is updated in place.
+    """
+    decls: List[CppStatement] = []
+    all_entry_names_lower = {e.name.lower() for e in hu.entries}
     gs = ctx.global_symbols
     for vname in unit_implicit:
         vname_lower = vname.lower()
         # Skip function/entry names — they are return variables, not locals
-        if vname_lower == parent_func_name_lower or vname_lower in all_entry_names_lower:
+        if vname_lower == parent_func_name or vname_lower in all_entry_names_lower:
             continue
-        # Use cpp_name from DeclResolutionPass (handles intrinsic name collisions
-        # like ALL → all_), fall back to safe_ident for C++ keyword safety.
+        # Use cpp_name from DeclResolutionPass (handles intrinsic name
+        # collisions like ALL → all_), fall back to safe_ident.
         gs_sym = gs.get(vname_lower)
-        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(vname_lower)
+        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name \
+            else _safe_ident(vname_lower)
         if (safe_name.lower() not in existing_var_names
-                and vname_lower not in entry_param_names_lower
+                and vname_lower not in entry_param_names
                 and vname_lower not in static_names
                 and safe_name.lower() not in static_names):
             cpp_type = gs_sym.cpp_type if gs_sym else None
@@ -420,24 +1026,28 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                     # double-wrapping into arr<arr<T>>.
                     arr_type = cpp_type
                 else:
-                    extents = [str(d.upper) if d.upper and d.upper > 0 else "0" for d in gs_sym.dimensions]
+                    extents = [str(d.upper) if d.upper and d.upper > 0 else "0"
+                               for d in gs_sym.dimensions]
                     arr_type = CppArrayType(element_type=cpp_type, extents=extents)
-                entry_implicit_decls.append(CppVarDecl(
-                    name=safe_name, type=arr_type))
+                decls.append(CppVarDecl(name=safe_name, type=arr_type))
             else:
-                entry_implicit_decls.append(CppVarDecl(
-                    name=safe_name, type=cpp_type, init="{0}"))
+                decls.append(CppVarDecl(name=safe_name, type=cpp_type, init="{0}"))
             existing_var_names.add(safe_name.lower())
             existing_var_names.add(vname_lower)
+    return decls
 
-    # Add parent function's return variable
-    if is_func and parent_func_name:
-        # Use same naming convention as main function (with _ret_ prefix)
-        parent_ret_name = f"_ret_{parent_func_name}_"
-        if parent_ret_name not in existing_var_names:
-            entry_implicit_decls.append(CppVarDecl(
-                name=parent_ret_name, type=ret_type, init="{0}"))
-            existing_var_names.add(parent_ret_name)
+
+def _entry_inherited_param_locals(hu, ctx, existing_var_names,
+                                  entry_param_names, static_names,
+                                  skip_names) -> List[CppStatement]:
+    """Inherit parent dummies as entry function-local declarations.
+
+    An ENTRY shares the parent's dummy scope, so inherited params that are
+    not already declared locally are re-declared inside the entry function.
+    ``existing_var_names`` is updated in place.
+    """
+    decls: List[CppStatement] = []
+    gs = ctx.global_symbols
 
     # Inherit parent params as local variables
     for hp in hu.params:
@@ -451,398 +1061,46 @@ def lower_entry(pass_inst, hu, entry, ctx: PassContext,
                 ptype = gs_sym.cpp_type
             else:
                 # Undeclared inherited param: implicit typing (audit 13).
-                unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
+                unit_impl = ctx.implicit_types.get(
+                    (hu.file_id, hu.name.lower()), {})
                 ptype = unit_impl.get(pname)
                 if ptype is None:
-                    first = pname[0] if pname else 'i'
-                    dflt = "f2c_integer" if first in 'ijklmn' else "f2c_real"
-                    ptype = CppFundamentalType(
-                        dflt, ctx.int_width if first in 'ijklmn' else ctx.real_width)
-        # Use cpp_name from DeclResolutionPass when available (handles intrinsic
-        # name collisions like INDEX → index_), fall back to safe_ident for
-        # C++ keyword safety.
+                    ptype = default_implicit_cpp_type(
+                        pname, ctx.int_width, ctx.real_width)
+        # Use cpp_name from DeclResolutionPass when available, fall back to
+        # safe_ident for C++ keyword safety.
         gs_sym = gs.get(pname)
-        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name else _safe_ident(pname)
+        safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name \
+            else _safe_ident(pname)
         if safe_name.lower() in existing_var_names:
             continue
         # For array types, use constructor-based init with extents (no brace init)
         if isinstance(ptype, CppArrayType) and ptype.extents:
             # Entry may lack dimension variables — replace unknown refs with "1"
-            _fixed = _fix_entry_array_extents(ptype, entry_param_names, existing_var_names, static_names)
-            entry_implicit_decls.append(CppVarDecl(
-                name=safe_name, type=_fixed))
+            _fixed = _fix_entry_array_extents(
+                ptype, entry_param_names, existing_var_names, static_names)
+            decls.append(CppVarDecl(name=safe_name, type=_fixed))
         else:
-            entry_implicit_decls.append(CppVarDecl(
-                name=safe_name, type=ptype, init="{0}"))
+            decls.append(CppVarDecl(name=safe_name, type=ptype, init="{0}"))
         existing_var_names.add(safe_name.lower())
         existing_var_names.add(pname)
 
-    # ── Label definitions referenced from entry body ──
-    # The semantic authority for assigned-GOTO targets is the unit's flow
-    # analysis (ASSIGN label TO var statements collected by FlowAnalysisPass).
-    # ENTRY shares the parent unit's label space, so the parent's flow info
-    # is the authority here.
-    _unit_flow = getattr(pass_inst, '_unit_flow', None)
-    _assigned_targets = {}
-    if _unit_flow:
-        _assigned_targets = getattr(_unit_flow, 'assigned_targets', {}) or {}
+    return decls
 
-    entry_hir_targets = set()
-    # Scan primary entry body range (recursively into nested bodies)
-    _hir_scan_goto_targets(hu.body[body_index:end_idx], entry_hir_targets,
-                           _assigned_targets)
 
-    # ── Label/tail segments referenced from the entry body ──
-    # The entry function only contains [body_index, end_idx).  Every GOTO
-    # target outside that range must have its defining segment copied in:
-    #   - pre-body labels (pos < body_index): shared code before the ENTRY
-    #   - tail labels (pos >= end_idx): shared tail code after the entry's
-    #     RETURN.  A pre-body segment may itself GOTO a tail error handler
-    #     (e.g. gap_entry_shared_tail_label), so the tail labels are reached
-    #     INDIRECTLY and must be copied too — the old scan only followed
-    #     direct entry-body targets, leaving such tail labels undefined.
-    # Copying is iterative: a copied segment may introduce NEW goto targets
-    # (e.g. gap_fndpnt: ENTRY goto 40, the label-40 segment does goto 10), so
-    # keep expanding until no new target appears.
-    _label_positions: Dict[int, int] = {}
-    for _i, _s in enumerate(hu.body):
-        _lbl = getattr(_s, 'label', 0)
-        if _lbl:
-            _label_positions[_lbl] = _i
-    # The copied label/tail segments live INSIDE the ENTRY function, so they
-    # must lower with the same context as the entry body: RETURN resolves to
-    # _ret_<entry>_ (the result variable of the entry actually called), while
-    # parent-function references resolve via parent_unit_name.  Lowering them
-    # with the parent's context makes an entry-body GOTO branch emit
-    # `return _ret_<parent>_;` — an undeclared name in the entry function.
-    _saved_label_har = getattr(pass_inst, '_current_has_alt_return', False)
-    _saved_label_unit = getattr(pass_inst, '_current_unit_name', '')
-    _saved_label_parent = getattr(pass_inst, '_current_parent_unit_name', '')
-    pass_inst._current_has_alt_return = has_alt_return
-    pass_inst._current_unit_name = ename
-    pass_inst._current_parent_unit_name = saved_unit_name
-    pass_inst._invalidate_lctx()
+def _order_entry_decls(entry_implicit_decls, inherited_decls):
+    """Order the entry's leading declarations: scalars before arrays.
 
-    # Phase A — reachable-label closure (pure analysis, no copying).
-    # The entry body may GOTO pre-body and tail labels; a copied segment may
-    # itself GOTO further labels (a pre-body segment may reach a tail error
-    # handler and vice versa).  Fall-through between adjacent label segments
-    # means a reached segment also executes every later segment in its
-    # section, so each reached label's scan covers the WHOLE remaining
-    # section (pre-body up to the ENTRY, tail to the end of the unit) — the
-    # old incremental copy appended a later-discovered earlier tail label at
-    # the END of the copied block, breaking fall-through chains
-    # (e.g. label_1810 → label_1820 in ofp-style code).
-    def _segment_goto_targets(pos: int, seg_end: int) -> Set[int]:
-        t: Set[int] = set()
-        for j in range(pos, seg_end):
-            _hir_scan_goto_targets([hu.body[j]], t, _assigned_targets)
-        return t
-
-    reachable: Set[int] = set(entry_hir_targets)
-    while True:
-        grown = False
-        for lbl in list(reachable):
-            pos = _label_positions.get(lbl)
-            if pos is None or body_index <= pos < end_idx:
-                continue  # segment already inside the entry body
-            seg_end = body_index if pos < body_index else len(hu.body)
-            for tgt in _segment_goto_targets(pos, seg_end):
-                if tgt not in reachable:
-                    reachable.add(tgt)
-                    grown = True
-        if not grown:
-            break
-
-    # Phase B — copy all reachable sections once, in source order: the whole
-    # pre-body section from the earliest reachable pre-body label to the
-    # ENTRY, then the whole tail from the earliest reachable tail label to
-    # the end of the unit.  Continuous copying keeps fall-through between
-    # adjacent label segments intact.
-    label_stmts: List[CppStatement] = []
-    _reach_pre = sorted(pos for lbl, pos in _label_positions.items()
-                        if lbl in reachable and pos < body_index)
-    _reach_tail = [pos for lbl, pos in _label_positions.items()
-                   if lbl in reachable and pos >= end_idx]
-    if _reach_pre:
-        for j in range(_reach_pre[0], body_index):
-            s = hu.body[j]
-            if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
-                continue
-            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-            if lowered:
-                if isinstance(lowered, list):
-                    label_stmts.extend(lowered)
-                else:
-                    label_stmts.append(lowered)
-    if _reach_tail:
-        _tail_start = min(_reach_tail)
-        for j in range(_tail_start, len(hu.body)):
-            s = hu.body[j]
-            if isinstance(s, HirEntry) or isinstance(s, HirDeclaration):
-                continue
-            lowered = pass_inst._lower_hir_stmt(s, hu, ctx, entry_declared)
-            if lowered:
-                if isinstance(lowered, list):
-                    label_stmts.extend(lowered)
-                else:
-                    label_stmts.append(lowered)
-    # Restore context for parent body processing
-    pass_inst._current_has_alt_return = _saved_label_har
-    pass_inst._current_unit_name = _saved_label_unit
-    pass_inst._current_parent_unit_name = _saved_label_parent
-    pass_inst._invalidate_lctx()
-
-    # Order declarations: scalars before arrays (arrays may use scalar dim vars).
-    # Apply to the WHOLE leading block (implicit locals + inherited parent decls):
-    # a parent dummy array (e.g. A(N,M)) may use scalar dim vars (N,M) that are
-    # inherited as implicit locals, so the scalars must precede the arrays that
-    # reference them regardless of which group each declaration belongs to.
+    A parent dummy array (e.g. A(N,M)) may use scalar dim vars (N,M) that
+    are inherited as implicit locals, so the scalars must precede the arrays
+    that reference them regardless of which group each declaration belongs to.
+    """
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
     _lead_decls = entry_implicit_decls + inherited_decls
     _non_arr_decls = [d for d in _lead_decls
-                      if not (isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck))]
+                      if not (isinstance(d, CppVarDecl)
+                              and isinstance(d.type, _CppArrTypeCheck))]
     _arr_decls = [d for d in _lead_decls
-                  if isinstance(d, CppVarDecl) and isinstance(d.type, _CppArrTypeCheck)]
-    # The entry body's own section ends at the Fortran RETURN at end_idx.
-    # When copied label/tail segments follow it, a non-terminating last
-    # statement of the entry section would fall through into the copied code
-    # instead of returning — terminate the section explicitly.
-    if label_stmts and entry_body \
-            and not isinstance(entry_body[-1], (CppReturn, CppGoto)):
-        if is_func:
-            entry_body.append(CppReturn(value=f"_ret_{ename}_"))
-        elif has_alt_return and not _found_alt_return:
-            entry_body.append(CppReturn(value="0"))
-        else:
-            entry_body.append(CppReturn())
-    entry_body = _non_arr_decls + _arr_decls + entry_body + label_stmts
-
-    # ── Deduplicate CppVarDecls in entry body ──
-    from src.cpp_ir.transform import dedup_cpp_var_decls, apply_data_inits as _apply_data_inits
-    entry_body = dedup_cpp_var_decls(entry_body)
-
-    # Apply DATA initializers to entry body variables (same as parent function)
-    # so that DATA-initialized variables (e.g. CHARACTER*8 TEMP with DATA init)
-    # are properly static-initialized in the entry function.
-    _local_data_inits = ctx._local_data_inits or {}
-    if _local_data_inits:
-        entry_body = _apply_data_inits(entry_body, _local_data_inits)
-
-    # ── Remove unused CppVarDecls (e.g. parent return var not referenced in entry body) ──
-    from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck2
-    # EQUIVALENCE members are referenced via &name inside aliases; keep
-    # their declarations unconditionally.
-    _equiv_member_names = set()
-    for _grp in equiv_groups:
-        for _mem in _grp:
-            _emn = _mem.get("name", "") if isinstance(_mem, dict) else ""
-            if _emn:
-                _equiv_member_names.add(_emn.lower())
-    # Structured reference collection (audit finding 12): a declaration
-    # survives iff its exact name appears as a variable reference in the
-    # body's non-declaration statements — no rendered-text substring match.
-    _ref_names: Set[str] = set()
-    for _s in entry_body:
-        if isinstance(_s, CppVarDecl):
-            continue
-        _collect_var_refs(_s, _ref_names)
-    entry_body = [s for s in entry_body
-                  if not (isinstance(s, CppVarDecl)
-                          and s.name.lower() not in _ref_names
-                          and s.name.lower() not in _equiv_member_names
-                          and not isinstance(s.type, _CppArrTypeCheck2))]
-
-    # ── Fix array extents that reference removed/unavailable scalars ──
-    # A no-arg ENTRY inherits parent dummy arrays whose dimension vars are
-    # neither params nor referenced elsewhere in this entry body — the scalar
-    # decls were dropped as unused above, leaving dangling extent references.
-    # Fall back to fixed "1" extents so the declaration stays constructible
-    # (mirrors _fix_entry_array_extents applied at the other array-decl sites).
-    # COMMON-member names stay valid (their bindings are emitted in early_decls).
-    _known_names = {s.name.lower() for s in entry_body if isinstance(s, CppVarDecl)}
-    for _cb in common_blocks:
-        for _m in getattr(_cb, 'members', []):
-            _mn = getattr(_m, 'name', '')
-            if _mn:
-                _known_names.add(_mn.lower())
-    _fixed_entry_body = []
-    for _s in entry_body:
-        if (isinstance(_s, CppVarDecl)
-                and isinstance(_s.type, CppArrayType) and _s.type.extents):
-            from dataclasses import replace as _dc_replace
-            _ft = _fix_entry_array_extents(
-                _s.type, entry_param_names, _known_names, static_names)
-            if _ft is not _s.type:
-                _s = _dc_replace(_s, type=_ft)
-        _fixed_entry_body.append(_s)
-    entry_body = _fixed_entry_body
-
-    # ── Return variable declaration ──
-    if is_func:
-        ret_var_name = f"_ret_{ename}_"
-        has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name for s in entry_body)
-        if not has_ret_decl:
-            entry_body.insert(0, CppVarDecl(name=ret_var_name, type=ret_type))
-
-    # ── EQUIVALENCE aliases ──
-    if equiv_groups:
-        # The ENTRY shares the parent unit's EQUIVALENCE storage: every
-        # member's base variable (e.g. J1 in EQUIVALENCE (J1,ZJ1)) must be
-        # declared inside the entry function too — the parent's local decl
-        # is not visible here.  Seed entry_declared from the symbol table so
-        # emit_equiv_aliases emits the aliases against declared bases.
-        # Members that will be buffer-redirected (pure-local-array components
-        # with no owning anchor) are re-declared by emit_equiv_aliases as
-        # `auto x = f2c::arr<...>(buffer ...)` views — pre-declaring them
-        # here would produce a conflicting duplicate declaration.
-        _redirected: set = set()
-        _gs = ctx.global_symbols
-        for _grp in equiv_groups:
-            for _mem in _grp:
-                _mn = _mem.get("name", "") if isinstance(_mem, dict) else ""
-                if not _mn:
-                    continue
-                _ml = _mn.lower()
-                if _ml in static_names:
-                    continue
-                _msym = _gs.lookup(_ml) if _gs else None
-                if _msym and _msym.cpp_type and not is_void_cpp_type(_msym.cpp_type):
-                    entry_declared[_ml] = _msym.cpp_type
-                    # Also declare the base variable in THIS entry function —
-                    # the parent's local decl is not visible here and the
-                    # alias emits `&base` against a function-scoped name.
-                    _cname = _msym.cpp_name or _safe_ident(_ml)
-                    if _cname.lower() in skip_names:
-                        continue
-                    # If a declaration already exists later in the body (e.g.
-                    # a DO-loop variable), move it to the head so the alias
-                    # (emitted at the top) sees it — never duplicate.
-                    _moved = False
-                    for _bi, _bs in enumerate(entry_body):
-                        if isinstance(_bs, CppVarDecl) \
-                                and _bs.name.lower() == _cname.lower() \
-                                and not isinstance(_bs.type, CppReferenceType):
-                            entry_body.insert(0, entry_body.pop(_bi))
-                            _moved = True
-                            break
-                    if not _moved:
-                        entry_body.insert(0, CppVarDecl(
-                            name=_cname, type=_msym.cpp_type, init="{0}"))
-                        existing_var_names.add(_cname.lower())
-        from src.lowering.equiv_hir import emit_equiv_aliases
-        _redirected = emit_equiv_aliases(entry_body, equiv_groups, entry_declared,
-                                         symtab=ctx.global_symbols, int_width=ctx.int_width)
-        # Remove the raw pre-declared CppVarDecls for buffer-redirected names
-        # — emit_equiv_aliases already re-declared them as buffer views, and
-        # both would collide.
-        if _redirected:
-            _red_low = {_r.lower() for _r in _redirected}
-            entry_body = [s for s in entry_body
-                          if not (isinstance(s, CppVarDecl)
-                                  and s.name.lower() in _red_low
-                                  and isinstance(s.type, CppArrayType))]
-        # The parent unit hoists EQUIVALENCE buffers to file scope when the
-        # unit has ENTRY points, so every entry shares one storage sequence.
-        # emit_equiv_aliases also emits a local buffer declaration here; drop
-        # it and keep the views bound to the file-scope buffer.
-        entry_body = [s for s in entry_body
-                      if not (isinstance(s, CppVarDecl)
-                              and s.name.startswith('_f2c_equiv_')
-                              and isinstance(s.type, CppArrayType)
-                              and s.type.is_c_array)]
-
-    # ── COMMON refs ──
-    from src.lowering.common_hir import build_common_bindings
-    from src.lowering.common_hir import collect_unit_common_order
-    from src.hir.nodes import HirDeclaration as _HirD
-    entry_skip_names = set()
-    for s in entry_body:
-        if isinstance(s, CppVarDecl) and s.name:
-            entry_skip_names.add(s.name.lower())
-    # Include inherited declaration names and the entry's own declared names
-    # so COMMON bindings for variables actually referenced by the entry/tail
-    # code are built.  (Do NOT add every COMMON block member — that would bind
-    # hundreds of unused members in every ENTRY function.)
-    entry_skip_names |= {k.lower() for k in inherited_declared}
-    entry_skip_names |= {k.lower() for k in entry_declared}
-    entry_skip_names |= {hp.name.lower() for hp in hu.params}
-    entry_skip_names |= {hp.name.lower() for hp in entry.params}
-    # Also bind COMMON members that are referenced (not merely declared) by the
-    # entry body or its shared tail code — e.g. ``ncpw`` used only inside an
-    # ``IF (ncpw < 8)`` expression never appears as a local CppVarDecl.
-    from src.cpp_ir.analysis import collect_cpp_var_names
-    common_member_names = {m.name.lower() for cb in common_blocks
-                           if hasattr(cb, 'members')
-                           for m in cb.members if hasattr(m, 'name') and m.name}
-    entry_skip_names |= collect_cpp_var_names(entry_body) & common_member_names
-    entry_param_names_all = {hp.name.lower() for hp in entry.params} | {hp.name.lower() for hp in hu.params}
-    common_entry_decls, _, safe_comm_names = build_common_bindings(
-        common_blocks, entry_skip_names, entry_param_names_all,
-        gs=ctx.global_symbols,
-        default_int_width=ctx.int_width,
-        unit_common_order=collect_unit_common_order(hu.body))
-    entry_early_decls = common_entry_decls
-    # Remove entry-body CppVarDecls that overlap with COMMON member names
-    # (the COMMON bindings in early_decls already declare them).  Mirrors the
-    # main-path exclusion in lower_to_cppir.py — without it an ENTRY function
-    # gets both the common_ref binding and a duplicate local declaration of
-    # the same cpp name (e.g. COUNT → count_ when the name collides with a
-    # Fortran intrinsic), a C++ conflicting-declaration error.
-    entry_body = [s for s in entry_body
-                  if not (isinstance(s, CppVarDecl)
-                          and s.name.lower() in (safe_comm_names - entry_param_names_all))]
-
-    # ── ASSIGN tracking variable declarations ──
-    # FlowAnalysisPass collects these variables recursively (walking into
-    # DO/IF bodies), so union its set with the top-level body scan below.
-    f2c_assign_vars_entry: Set[str] = set()
-    unit_flow = getattr(pass_inst, '_unit_flow', None)
-    if unit_flow:
-        f2c_assign_vars_entry.update(getattr(unit_flow, 'assigned_targets', {}).keys())
-    for s in hu.body:
-        if hasattr(s, 'is_assign_stmt') and s.is_assign_stmt:
-            if hasattr(s, 'target') and hasattr(s.target, 'name'):
-                f2c_assign_vars_entry.add(s.target.name.lower())
-        if hasattr(s, 'is_assigned') and s.is_assigned:
-            if hasattr(s, 'label_variable') and s.label_variable:
-                f2c_assign_vars_entry.add(s.label_variable.lower())
-    if f2c_assign_vars_entry:
-        # ifort -i8 stores the label code directly in the variable (no tracking var).
-        if not (ctx.fortran_compiler == "ifort" and ctx.int_width == 8):
-            for var_name in sorted(f2c_assign_vars_entry):
-                safe = f"_f2c_assign_{var_name}"
-                if not any(isinstance(s, CppVarDecl) and s.name == safe for s in entry_body):
-                    entry_body.insert(0, CppVarDecl(
-                        name=safe,
-                        type=CppFundamentalType("f2c_integer", ctx.int_width),
-                        init="{0}",
-                    ))
-
-    # ── Trailing return ──
-    if is_func:
-        entry_body.append(CppReturn(value=f"_ret_{ename}_"))
-    elif has_alt_return and not _found_alt_return:
-        # Subroutine with alt returns: return 0 (normal, no alternate selected)
-        # Skip if an alternate return with a value was already included in the body.
-        entry_body.append(CppReturn(value="0"))
-
-    # BIND(C): use the bare C symbol name (no underscore suffix, no module
-    # prefix) so a plain C caller can link it directly.
-    if hu.is_bind_c:
-        func_name = ename
-    else:
-        func_name = emit_abi_func_name(ename)
-
-    if has_alt_return:
-        ret_type = CppFundamentalType("f2c_integer", ctx.int_width)
-
-    return CppFunction(
-        name=func_name,
-        return_type=ret_type,
-        params=entry_params,
-        early_decls=entry_early_decls,
-        body=entry_body,
-        is_bind_c=bool(hu.is_bind_c),
-    )
-
+                  if isinstance(d, CppVarDecl)
+                  and isinstance(d.type, _CppArrTypeCheck)]
+    return _non_arr_decls, _arr_decls

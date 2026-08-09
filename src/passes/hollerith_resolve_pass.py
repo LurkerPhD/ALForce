@@ -20,7 +20,7 @@ CHARACTER→INTEGER → HOLLERITH) and before ``LowerToCppIRPass``.
 
 from __future__ import annotations
 import re
-from typing import Any, Set
+from typing import Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -30,7 +30,9 @@ from src.hir.nodes import (
     HirBinaryOp, HirAssignment, HirVariable, HirExpr, HirArrayRef,
     HirDeclaration,
 )
-from src.cpp_ir.cpp_types import CppStringType, CppArrayType, CppFundamentalType
+from src.cpp_ir.cpp_types import (
+    CppStringType, CppArrayType, CppFundamentalType, CppType,
+)
 
 
 # ── Helpers ──────────────────────────────────────────────────────
@@ -184,7 +186,7 @@ def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
 
 
 def _assignment_element_type(assignment: HirAssignment,
-                             global_symbols: dict):
+                             global_symbols: dict) -> Optional[CppType]:
     """Resolve the element cpp_type of an assignment target.
 
     Supports scalar (HirVariable) and array-element (HirArrayRef) targets
@@ -291,60 +293,62 @@ def _walk_call_args(node: Any) -> int:
     return converted
 
 
+def _walk_stmt(stmt, global_symbols: dict) -> int:
+    """Resolve HOLLERITH in one statement's data, args, and expressions."""
+    converted = 0
+    if isinstance(stmt, HirDataStmt):
+        for pair in stmt.pairs:
+            if _resolve_pair(pair, global_symbols):
+                converted += 1
+    elif isinstance(stmt, (HirCall, HirFunctionCall)):
+        converted += _walk_call_args(stmt)
+    elif isinstance(stmt, HirAssignment):
+        if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
+            _transform_hollerith_to_character_inplace(stmt.value)
+            converted += 1
+        elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
+            elem_type = _assignment_element_type(stmt, global_symbols)
+            if elem_type is not None:
+                stmt.value.cpp_type = elem_type
+                converted += 1
+    # Walk expressions embedded in statements (e.g., IF conditions)
+    for attr in ('condition', 'start', 'end', 'step',
+                 'while_condition', 'computed_expr',
+                 'expression', 'low', 'high',
+                 'target_substr_lo', 'target_substr_hi',
+                 'file_expr'):
+        child_expr = getattr(stmt, attr, None)
+        if isinstance(child_expr, HirExpr):
+            converted += _walk_expr(child_expr, global_symbols)
+    # Walk expression lists (I/O lists, etc.)
+    for attr in ('io_list',):
+        expr_list = getattr(stmt, attr, None)
+        if isinstance(expr_list, list):
+            for i, child_expr in enumerate(expr_list):
+                if isinstance(child_expr, HirExpr):
+                    # Convert standalone HOLLERITH literals to CHARACTER.
+                    if _is_hollerith_literal(child_expr):
+                        _transform_hollerith_to_character_inplace(child_expr)
+                        converted += 1
+                    converted += _walk_expr(child_expr, global_symbols)
+    # Walk nested bodies
+    for attr in ('then_body', 'else_body', 'body'):
+        children = getattr(stmt, attr, None)
+        if isinstance(children, list):
+            converted += _walk_body(children, global_symbols)
+    # Descend into assignment values (may contain HirFunctionCall)
+    if hasattr(stmt, 'value') and stmt.value is not None:
+        val = stmt.value
+        if isinstance(val, HirFunctionCall):
+            converted += _walk_call_args(val)
+    return converted
+
+
 def _walk_body(body: list, global_symbols: dict) -> int:
-    """Recursively walk HIR body, resolving HOLLERITH in DATA pairs, call args,
-    assignments, and binary expressions."""
+    """Recursively walk HIR body, resolving HOLLERITH in each statement."""
     converted = 0
     for stmt in body:
-        if isinstance(stmt, HirDataStmt):
-            for pair in stmt.pairs:
-                if _resolve_pair(pair, global_symbols):
-                    converted += 1
-        elif isinstance(stmt, HirCall):
-            converted += _walk_call_args(stmt)
-        elif isinstance(stmt, HirFunctionCall):
-            converted += _walk_call_args(stmt)
-        elif isinstance(stmt, HirAssignment):
-            if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
-                _transform_hollerith_to_character_inplace(stmt.value)
-                converted += 1
-            elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
-                elem_type = _assignment_element_type(stmt, global_symbols)
-                if elem_type is not None:
-                    stmt.value.cpp_type = elem_type
-                    converted += 1
-        # Walk expressions embedded in statements (e.g., IF conditions)
-        for attr in ('condition', 'start', 'end', 'step',
-                     'while_condition', 'computed_expr',
-                     'expression', 'low', 'high',
-                     'target_substr_lo', 'target_substr_hi',
-                     'file_expr'):
-            child_expr = getattr(stmt, attr, None)
-            if isinstance(child_expr, HirExpr):
-                converted += _walk_expr(child_expr, global_symbols)
-        # Walk expression lists (I/O lists, etc.)
-        for attr in ('io_list',):
-            expr_list = getattr(stmt, attr, None)
-            if isinstance(expr_list, list):
-                for i, child_expr in enumerate(expr_list):
-                    if isinstance(child_expr, HirExpr):
-                        # Convert standalone HOLLERITH literals to CHARACTER.
-                        # In Fortran, Hollerith constants in I/O statements (WRITE, PRINT)
-                        # are always output as character strings.
-                        if _is_hollerith_literal(child_expr):
-                            _transform_hollerith_to_character_inplace(child_expr)
-                            converted += 1
-                        converted += _walk_expr(child_expr, global_symbols)
-        # Walk nested bodies
-        for attr in ('then_body', 'else_body', 'body'):
-            children = getattr(stmt, attr, None)
-            if isinstance(children, list):
-                converted += _walk_body(children, global_symbols)
-        # Descend into assignment values (may contain HirFunctionCall)
-        if hasattr(stmt, 'value') and stmt.value is not None:
-            val = stmt.value
-            if isinstance(val, HirFunctionCall):
-                converted += _walk_call_args(val)
+        converted += _walk_stmt(stmt, global_symbols)
     return converted
 
 

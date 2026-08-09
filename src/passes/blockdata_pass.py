@@ -159,7 +159,7 @@ class BlockDataPass(Pass):
 
     @staticmethod
     def _collect_hir_data(stmt: HirDataStmt, group_data_maps: List[Dict[str, Any]],
-                          var_to_group: Dict[str, int]):
+                          var_to_group: Dict[str, int]) -> None:
         """Extract DATA initializer pairs from a HIR DataStmt, routing each
         target to the COMMON group that owns it (by member base name).
 

@@ -31,7 +31,7 @@ class EquivAnalyzerPass(Pass):
         ctx.equiv_groups = equiv_groups
         return PassResult.success(input_data)
 
-    def _scan_hir_unit(self, hu, result: Dict[tuple, List[list]]):
+    def _scan_hir_unit(self, hu, result: Dict[tuple, List[list]]) -> None:
         key = (hu.file_id, hu.name)
         groups: List[list] = []
 

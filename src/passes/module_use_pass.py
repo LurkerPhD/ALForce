@@ -39,78 +39,8 @@ class ModuleUsePass(Pass):
         self._dc = DiagnosticCollector()
         # ── Phase 1: Collect module-level variables from HIR ──
         h_units = ctx.hir_units
-        module_vars: Dict[str, List[Dict]] = {}
-        # Per-module visibility: name_lower → "public" | "private"
-        module_visibility: Dict[str, Dict[str, str]] = {}
+        module_vars, module_visibility = self._collect_module_vars(h_units, ctx)
         ctx.module_visibility = module_visibility
-
-        for hu in h_units:
-            if hu.kind != HirUnitKind.MODULE:
-                continue
-            mname = hu.name.lower()
-            info_list: List[Dict] = []
-            visibility: Dict[str, str] = {}
-
-            # Resolve the module's effective default visibility: a bare
-            # `private` makes everything private unless explicitly `public :: x`.
-            default_private = bool(getattr(hu, 'private_default', False))
-            explicit_public = {n.lower() for n in getattr(hu, 'public_names', [])}
-            explicit_private = {n.lower() for n in getattr(hu, 'private_names', [])}
-
-            for stmt in hu.body:
-                if not isinstance(stmt, HirDeclaration):
-                    continue
-                for sym in stmt.variables:
-                    vname = sym.name.lower()
-                    if not vname:
-                        continue
-                    # PRIVATE attribute on a declaration (either captured onto
-                    # the symbol by SymbolCollectorPass, or still in the raw
-                    # HirDeclaration.attributes list at unit-test level).
-                    if getattr(sym, 'is_private', False) or \
-                       "PRIVATE" in [a.upper() for a in stmt.attributes]:
-                        visibility[vname] = "private"
-                    elif getattr(sym, 'is_public', False):
-                        # A PUBLIC attribute on the declaration wins over the
-                        # module's default visibility (F90 `public` attribute).
-                        visibility[vname] = "public"
-                    elif vname in explicit_private:
-                        visibility[vname] = "private"
-                    elif vname in explicit_public:
-                        visibility[vname] = "public"
-                    else:
-                        visibility[vname] = "private" if default_private else "public"
-
-                    gs = ctx.global_symbols
-                    gs_sym = gs.lookup_global(vname)
-                    cpp_type = None
-                    if gs_sym and gs_sym.cpp_type:
-                        cpp_type = gs_sym.cpp_type
-                    elif sym.cpp_type:
-                        cpp_type = sym.cpp_type
-                    if cpp_type is None:
-                        continue
-                    is_param = sym.is_parameter or "PARAMETER" in stmt.attributes
-                    init_val = sym.init_value
-                    info_list.append({
-                        "name": vname,
-                        "cpp_type": cpp_type,
-                        "is_parameter": is_param,
-                        "init_value": init_val,
-                    })
-                    # Also add to global symbols (module variables are cross-unit)
-                    if gs_sym is None:
-                        gs.declare_global(vname, sym)
-                    elif is_param and not gs_sym.is_parameter:
-                        gs_sym.is_parameter = True
-            if visibility:
-                module_visibility[mname] = visibility
-            if info_list:
-                module_vars[mname] = info_list
-                # Register module name itself so unit names don't collide
-                if mname not in ctx.global_symbols:
-                    from src.hir.nodes import HirSymbol
-                    ctx.global_symbols[mname] = HirSymbol(name=mname, cpp_name=mname)
 
         # ── Phase 2: Scan HIR bodies for USE statements ──
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
@@ -135,6 +65,90 @@ class ModuleUsePass(Pass):
             )
 
         # ── Phase 3 (part 2): Build module_proc_map: procedure → parent module ──
+        ctx.module_proc_map = self._build_module_proc_map(h_units)
+
+        return PassResult.success(input_data, diagnostics=self._dc)
+
+    def _collect_module_vars(self, h_units, ctx) -> tuple:
+        """Phase 1: collect module-level variables and their visibility."""
+        module_vars: Dict[str, List[Dict]] = {}
+        module_visibility: Dict[str, Dict[str, str]] = {}
+        for hu in h_units:
+            if hu.kind != HirUnitKind.MODULE:
+                continue
+            mname = hu.name.lower()
+            info_list: List[Dict] = []
+            visibility: Dict[str, str] = {}
+            # Bare `private` makes everything private unless `public :: x`.
+            default_private = bool(getattr(hu, 'private_default', False))
+            explicit_public = {
+                n.lower() for n in getattr(hu, 'public_names', [])}
+            explicit_private = {
+                n.lower() for n in getattr(hu, 'private_names', [])}
+            for stmt in hu.body:
+                if not isinstance(stmt, HirDeclaration):
+                    continue
+                for sym in stmt.variables:
+                    vname = sym.name.lower()
+                    if vname:
+                        self._record_module_var(
+                            sym, stmt, visibility, info_list, ctx,
+                            default_private, explicit_public, explicit_private)
+            if visibility:
+                module_visibility[mname] = visibility
+            if info_list:
+                module_vars[mname] = info_list
+                # Register the module name so unit names don't collide.
+                if mname not in ctx.global_symbols:
+                    from src.hir.nodes import HirSymbol
+                    ctx.global_symbols[mname] = HirSymbol(
+                        name=mname, cpp_name=mname)
+        return module_vars, module_visibility
+
+    def _record_module_var(self, sym, stmt, visibility, info_list, ctx,
+                           default_private, explicit_public,
+                           explicit_private) -> None:
+        """Record one module variable's visibility/type/param/init."""
+        vname = sym.name.lower()
+        # PRIVATE attribute on the declaration (captured onto the symbol by
+        # SymbolCollectorPass, or still in the raw attributes at unit-test
+        # level); a PUBLIC attribute wins over the module default.
+        if getattr(sym, 'is_private', False) \
+                or "PRIVATE" in [a.upper() for a in stmt.attributes]:
+            visibility[vname] = "private"
+        elif getattr(sym, 'is_public', False):
+            visibility[vname] = "public"
+        elif vname in explicit_private:
+            visibility[vname] = "private"
+        elif vname in explicit_public:
+            visibility[vname] = "public"
+        else:
+            visibility[vname] = "private" if default_private else "public"
+        gs = ctx.global_symbols
+        gs_sym = gs.lookup_global(vname)
+        cpp_type = None
+        if gs_sym and gs_sym.cpp_type:
+            cpp_type = gs_sym.cpp_type
+        elif sym.cpp_type:
+            cpp_type = sym.cpp_type
+        if cpp_type is None:
+            return
+        is_param = sym.is_parameter or "PARAMETER" in stmt.attributes
+        info_list.append({
+            "name": vname,
+            "cpp_type": cpp_type,
+            "is_parameter": is_param,
+            "init_value": sym.init_value,
+        })
+        # Module variables are cross-unit → global scope.
+        if gs_sym is None:
+            gs.declare_global(vname, sym)
+        elif is_param and not gs_sym.is_parameter:
+            gs_sym.is_parameter = True
+
+    @staticmethod
+    def _build_module_proc_map(h_units) -> dict:
+        """Build the procedure → parent module map."""
         module_proc_map: Dict[str, str] = {}
         for hu in h_units:
             if hu.kind != HirUnitKind.MODULE:
@@ -143,15 +157,13 @@ class ModuleUsePass(Pass):
             for child in hu.contains:
                 if child.name:
                     module_proc_map[child.name.lower()] = mname
-        ctx.module_proc_map = module_proc_map
-
-        return PassResult.success(input_data, diagnostics=self._dc)
+        return module_proc_map
 
     def _scan_hir_use(self, hu,
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
                        module_vars: Dict[str, List[Dict]],
-                       module_visibility: Dict[str, Dict[str, str]] = None):
+                       module_visibility: Dict[str, Dict[str, str]] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -168,42 +180,14 @@ class ModuleUsePass(Pass):
             if not isinstance(stmt, HirUseStmt):
                 continue
             module_name = stmt.module_name
-            only_flag = stmt.only_flag
-            rename_pairs = stmt.rename_pairs
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
-
-            def _is_public(mv_name: str) -> bool:
-                return visibility.get(mv_name, "public") != "private"
-
-            imported = []
-            if only_flag and rename_pairs:
-                local_to_orig = {}
-                for lname, oname in rename_pairs:
-                    local_to_orig[lname] = oname
-                only_names = set(local_to_orig.values())
-                for mv in mod_vars:
-                    if not _is_public(mv["name"]):
-                        continue
-                    if mv["name"] in only_names:
-                        imported.append(mv["name"])
-                    for local_n, orig_n in local_to_orig.items():
-                        if orig_n == mv["name"] and local_n not in imported:
-                            imported.append(local_n)
-                if local_to_orig:
-                    if key not in module_rename_map:
-                        module_rename_map[key] = {}
-                    module_rename_map[key].update(local_to_orig)
-            elif rename_pairs:
-                imported = [mv["name"] for mv in mod_vars if _is_public(mv["name"])]
-                for lname, oname in rename_pairs:
-                    if lname not in imported:
-                        imported.append(lname)
-                    if key not in module_rename_map:
-                        module_rename_map[key] = {}
-                    module_rename_map[key][lname] = oname
-            else:
-                imported = [mv["name"] for mv in mod_vars if _is_public(mv["name"])]
+            imported, rename_updates = self._use_imported_names(
+                stmt, mod_vars, visibility)
+            if rename_updates:
+                if key not in module_rename_map:
+                    module_rename_map[key] = {}
+                module_rename_map[key].update(rename_updates)
 
             if imported:
                 if key not in module_use_map:
@@ -216,6 +200,39 @@ class ModuleUsePass(Pass):
         for child in getattr(hu, 'contains', []):
             self._scan_hir_use(child, module_use_map, module_rename_map,
                                module_vars, module_visibility)
+
+    def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
+        """Compute imported names and rename updates for one USE statement."""
+        rename_pairs = stmt.rename_pairs
+
+        def _is_public(mv_name: str) -> bool:
+            return visibility.get(mv_name, "public") != "private"
+
+        imported = []
+        rename_updates = {}
+        if stmt.only_flag and rename_pairs:
+            local_to_orig = dict(rename_pairs)
+            only_names = set(local_to_orig.values())
+            for mv in mod_vars:
+                if not _is_public(mv["name"]):
+                    continue
+                if mv["name"] in only_names:
+                    imported.append(mv["name"])
+                for local_n, orig_n in local_to_orig.items():
+                    if orig_n == mv["name"] and local_n not in imported:
+                        imported.append(local_n)
+            rename_updates = local_to_orig
+        elif rename_pairs:
+            imported = [mv["name"] for mv in mod_vars
+                        if _is_public(mv["name"])]
+            for lname, oname in rename_pairs:
+                if lname not in imported:
+                    imported.append(lname)
+                rename_updates[lname] = oname
+        else:
+            imported = [mv["name"] for mv in mod_vars
+                        if _is_public(mv["name"])]
+        return imported, rename_updates
 
     def _detect_use_cycles(self, h_units) -> List[List[str]]:
         """Detect USE dependency cycles between MODULE units.
@@ -242,7 +259,7 @@ class ModuleUsePass(Pass):
         cycles: List[List[str]] = []
         path: List[str] = []
 
-        def _dfs(node: str):
+        def _dfs(node: str) -> None:
             state[node] = 1
             path.append(node)
             for dep in use_graph.get(node, []):

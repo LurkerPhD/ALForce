@@ -17,6 +17,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
+    is_i8_cpp_type,
 )
 from src.type_mapping import TypeMappingFlags, double_precision_size
 
@@ -48,95 +49,10 @@ class CommonLoweringPass(Pass):
         for block_key, layout in layouts.items():
             from src.cpp_ir.emitter import emit_abi_func_name
             cpp_name = layout.get("cpp_name", emit_abi_func_name(block_key))
-            members = []
-            for m in layout.get("members", []):
-                mname = m["name"]
-                # Prefer type from global_symbols for Cray pointer variables
-                # (they have cpp_type=f2c_i8 instead of fortran_type=INTEGER → f2c_integer)
-                gs_sym = global_symbols.get(mname.lower())
-                if gs_sym and getattr(gs_sym, 'cpp_type', None) and \
-                   hasattr(gs_sym.cpp_type, 'name') and gs_sym.cpp_type.name == 'f2c_i8':
-                    cpp_type = gs_sym.cpp_type
-                else:
-                    cpp_type = self._resolve_type(mname, m.get("fortran_type", "REAL"),
-                                                   implicit_types, flags)
-                dims = m.get("dimensions", [])
-                members.append(CppCommonMember(
-                    name=mname,
-                    type=cpp_type,
-                    offset=m.get("offset", 0),
-                    is_array=bool(dims),
-                    array_extents=[str(self._dim_size(d)) for d in dims],
-                    lower_bounds=[str(self._dim_lower(d)) for d in dims],
-                ))
-
-            # Adjust COMMON block size for EQUIVALENCE: if any equivalence
-            # group references a member of this COMMON block, compute the
-            # max byte extent needed across all aliases.
-            #
-            # Both the block association and the alias sizing are resolved
-            # against the group's own unit scope: a COMMON member is only
-            # associated with the block declared by its unit (a same-named
-            # member in an unrelated unit's block must not hijack it), and an
-            # alias's byte extent comes from the local declaration (e.g.
-            # ``INTEGER IZ(1)``) rather than the merged global symbol, which
-            # may carry a much larger cross-unit dimension.
-            base_size = layout.get("size", 0)
-            max_extent = base_size
-            for unit_key, _groups in equiv_groups_all.items():
-                unit_name = unit_key[1] if isinstance(unit_key, tuple) and len(unit_key) > 1 else ""
-                if unit_name:
-                    global_symbols.set_current_unit(unit_name)
-                try:
-                    for group in _groups:
-                        if not group:
-                            continue
-                        _common_idx = -1
-                        for mi, member in enumerate(group):
-                            mname = member.get("name", "").lower() if isinstance(member, dict) else ""
-                            if not mname:
-                                continue
-                            local_sym = global_symbols.lookup_current(mname)
-                            if local_sym is None:
-                                local_sym = global_symbols.lookup_global(mname)
-                            if local_sym is not None and local_sym.is_common and \
-                               local_sym.common_name and local_sym.common_name.lower() == block_key:
-                                _common_idx = mi
-                                break
-                        if _common_idx < 0:
-                            continue
-                        comm_member = group[_common_idx] if isinstance(group[_common_idx], dict) else {}
-                        comm_name = comm_member.get("name", "").lower()
-                        comm_indices = comm_member.get("indices", [])
-                        comm_gs = global_symbols.get(comm_name)
-                        comm_elem_size = self._get_elem_size(comm_gs, flags)
-                        comm_first_idx = self._parse_int_index(comm_indices, 0, 1)
-                        for mi, member in enumerate(group):
-                            if mi == _common_idx:
-                                continue
-                            if not isinstance(member, dict):
-                                continue
-                            mname = member.get("name", "").lower()
-                            mindices = member.get("indices", [])
-                            mgs = global_symbols.get(mname)
-                            m_elem_size = self._get_elem_size(mgs, flags)
-                            m_first_idx = self._parse_int_index(mindices, 0, 1)
-                            # Compute byte offset from equivalence point to this alias's first element
-                            byte_off = (1 - m_first_idx) * m_elem_size
-                            # Compute COMMON member's own base offset within the block
-                            comm_base_off = (comm_first_idx - 1) * comm_elem_size
-                            total_off = comm_base_off + byte_off
-                            if total_off < 0:
-                                total_off = 0
-                            # Compute total byte size of this alias
-                            alias_byte_size = self._alias_byte_extent(mgs, flags)
-                            if alias_byte_size > 0:
-                                extent = total_off + alias_byte_size
-                                if extent > max_extent:
-                                    max_extent = extent
-                finally:
-                    global_symbols.set_current_unit(None)
-            cb_size = max_extent
+            members = self._build_common_members(
+                layout, global_symbols, implicit_types, flags)
+            cb_size = self._equiv_adjusted_size(
+                layout, equiv_groups_all, global_symbols, flags, block_key)
 
             cb = CppCommonBlock(
                 name=block_key,
@@ -159,6 +75,100 @@ class CommonLoweringPass(Pass):
                 file_common_blocks.setdefault(fid, []).append(cb)
         ctx.file_common_blocks = file_common_blocks
         return PassResult.success(input_data)
+
+    def _build_common_members(self, layout, global_symbols, implicit_types,
+                              flags) -> list:
+        """Build the CppCommonMember list for one COMMON block layout."""
+        members = []
+        for m in layout.get("members", []):
+            mname = m["name"]
+            # Prefer type from global_symbols for Cray pointer variables
+            # (cpp_type=f2c_i8 instead of fortran_type=INTEGER → f2c_integer).
+            gs_sym = global_symbols.get(mname.lower())
+            if gs_sym and is_i8_cpp_type(getattr(gs_sym, 'cpp_type', None)):
+                cpp_type = gs_sym.cpp_type
+            else:
+                cpp_type = self._resolve_type(
+                    mname, m.get("fortran_type", "REAL"),
+                    implicit_types, flags)
+            dims = m.get("dimensions", [])
+            members.append(CppCommonMember(
+                name=mname,
+                type=cpp_type,
+                offset=m.get("offset", 0),
+                is_array=bool(dims),
+                array_extents=[str(self._dim_size(d)) for d in dims],
+                lower_bounds=[str(self._dim_lower(d)) for d in dims],
+            ))
+        return members
+
+    def _equiv_adjusted_size(self, layout, equiv_groups_all, global_symbols,
+                             flags, block_key) -> int:
+        """COMMON block size adjusted for EQUIVALENCE aliases past the block.
+
+        If any equivalence group references a member of this COMMON block,
+        compute the max byte extent needed across all aliases.  Both the
+        block association and the alias sizing are resolved against the
+        group's own unit scope: a COMMON member is only associated with the
+        block declared by its unit, and an alias's byte extent comes from
+        the local declaration rather than the merged global symbol.
+        """
+        base_size = layout.get("size", 0)
+        max_extent = base_size
+        for unit_key, _groups in equiv_groups_all.items():
+            unit_name = unit_key[1] \
+                if isinstance(unit_key, tuple) and len(unit_key) > 1 else ""
+            if unit_name:
+                global_symbols.set_current_unit(unit_name)
+            try:
+                for group in _groups:
+                    if not group:
+                        continue
+                    _common_idx = self._group_common_member(
+                        group, global_symbols, block_key)
+                    if _common_idx < 0:
+                        continue
+                    comm_member = group[_common_idx] \
+                        if isinstance(group[_common_idx], dict) else {}
+                    comm_name = comm_member.get("name", "").lower()
+                    comm_indices = comm_member.get("indices", [])
+                    comm_gs = global_symbols.get(comm_name)
+                    comm_elem_size = self._get_elem_size(comm_gs, flags)
+                    comm_first_idx = self._parse_int_index(comm_indices, 0, 1)
+                    for mi, member in enumerate(group):
+                        if mi == _common_idx or not isinstance(member, dict):
+                            continue
+                        mname = member.get("name", "").lower()
+                        mgs = global_symbols.get(mname)
+                        m_elem_size = self._get_elem_size(mgs, flags)
+                        m_first_idx = self._parse_int_index(
+                            member.get("indices", []), 0, 1)
+                        byte_off = (1 - m_first_idx) * m_elem_size
+                        comm_base_off = (comm_first_idx - 1) * comm_elem_size
+                        total_off = max(0, comm_base_off + byte_off)
+                        alias_byte_size = self._alias_byte_extent(mgs, flags)
+                        if alias_byte_size > 0:
+                            max_extent = max(
+                                max_extent, total_off + alias_byte_size)
+            finally:
+                global_symbols.set_current_unit(None)
+        return max_extent
+
+    def _group_common_member(self, group, global_symbols, block_key) -> int:
+        """Index of the group member declared in this unit's COMMON *block_key*."""
+        for mi, member in enumerate(group):
+            mname = member.get("name", "").lower() \
+                if isinstance(member, dict) else ""
+            if not mname:
+                continue
+            local_sym = global_symbols.lookup_current(mname)
+            if local_sym is None:
+                local_sym = global_symbols.lookup_global(mname)
+            if local_sym is not None and local_sym.is_common \
+                    and local_sym.common_name \
+                    and local_sym.common_name.lower() == block_key:
+                return mi
+        return -1
 
     @staticmethod
     def _get_elem_size(gs_sym, flags: TypeMappingFlags) -> int:
@@ -228,29 +238,10 @@ class CommonLoweringPass(Pass):
         """
         # Map explicit Fortran types FIRST — they come from the actual
         # declaration (e.g. ``INTEGER a``) and are authoritative over
-        # implicit types from other units (which may have different
-        # implicit rules for the same variable name).
-        # Handle kind-suffixed types (INTEGER*2, REAL*4, etc.)
-        import re
-        m = re.match(r'(INTEGER)\*(\d+)', fort_type)
-        if m:
-            sz = int(m.group(2))
-            name_map = {2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}
-            return CppFundamentalType(name_map.get(sz, 'f2c_integer'), sz)
-        m = re.match(r'(REAL)\*(\d+)', fort_type)
-        if m:
-            sz = int(m.group(2))
-            return CppFundamentalType('f2c_r8' if sz == 8 else 'f2c_r4', sz)
-        m = re.match(r'(LOGICAL)\*(\d+)', fort_type)
-        if m:
-            sz = int(m.group(2))
-            name_map = {1: 'f2c_l1', 2: 'f2c_l2', 4: 'f2c_logical'}
-            return CppFundamentalType(name_map.get(sz, 'f2c_logical'), sz)
-        m = re.match(r'(COMPLEX)\*(\d+)', fort_type)
-        if m:
-            sz = int(m.group(2))
-            name_map = {8: 'f2c_complex', 16: 'f2c_dcomplex'}
-            return CppFundamentalType(name_map.get(sz, 'f2c_complex'), sz)
+        # implicit types from other units.
+        kind_type = CommonLoweringPass._kind_suffixed_type(fort_type)
+        if kind_type is not None:
+            return kind_type
         if fort_type in ("INTEGER",):
             return CppFundamentalType("f2c_integer", flags.int_width)
         if fort_type in ("REAL",):
@@ -266,6 +257,7 @@ class CommonLoweringPass(Pass):
         if fort_type in ("LOGICAL",):
             return CppFundamentalType("f2c_logical", flags.int_width)
         if fort_type.startswith("CHARACTER"):
+            import re
             m = re.search(r'\*(\d+)', fort_type)
             if m:
                 return CppStringType(length=int(m.group(1)))
@@ -279,7 +271,25 @@ class CommonLoweringPass(Pass):
         return CppFundamentalType("f2c_real", flags.real_width)
 
     @staticmethod
-    def _dim_size(d):
+    def _kind_suffixed_type(fort_type: str) -> Optional[CppType]:
+        """Map ``TYPE*N`` (INTEGER*4, REAL*8, ...) to a CppType, else None."""
+        import re
+        _KIND_MAPS = (
+            ('INTEGER', {2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}, 'f2c_integer'),
+            ('REAL', {4: 'f2c_r4', 8: 'f2c_r8'}, 'f2c_r4'),
+            ('LOGICAL', {1: 'f2c_l1', 2: 'f2c_l2', 4: 'f2c_logical'},
+             'f2c_logical'),
+            ('COMPLEX', {8: 'f2c_complex', 16: 'f2c_dcomplex'}, 'f2c_complex'),
+        )
+        for base, name_map, default in _KIND_MAPS:
+            m = re.match(rf'({base})\*(\d+)', fort_type)
+            if m:
+                sz = int(m.group(2))
+                return CppFundamentalType(name_map.get(sz, default), sz)
+        return None
+
+    @staticmethod
+    def _dim_size(d) -> Any:
         """Compute array size from a dimension descriptor. Returns int for
         resolved sizes or str for symbolic dimension expressions."""
         if isinstance(d, list):

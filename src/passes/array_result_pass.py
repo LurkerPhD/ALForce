@@ -28,7 +28,10 @@ class ArrayResultPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         array_results: Set[str] = set()
-        gs = ctx.global_symbols or {}
+        # Keep the scoped table object even when it holds no symbols — the
+        # pass calls set_current_unit()/lookup_current() below, which a plain
+        # dict (the old ``or {}`` fallback) would not provide.
+        gs = ctx.global_symbols if ctx.global_symbols is not None else {}
 
         for hu in ctx.hir_units or []:
             gs.set_current_unit(hu.name.lower())
@@ -42,7 +45,7 @@ class ArrayResultPass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _scan(hu, result: Set[str], gs: dict):
+    def _scan(hu, result: Set[str], gs: dict) -> None:
         if hu.kind != HirUnitKind.FUNCTION:
             return
         if not hu.name:

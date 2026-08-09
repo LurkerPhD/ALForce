@@ -147,21 +147,12 @@ def _is_inside_string(text: str) -> bool:
 
 
 def _is_inside_hollerith(text: str, tail_padding: int = 0) -> bool:
-    """Check if text ends with an unterminated Hollerith constant (nH...).
+    """True if *text* ends inside an unterminated Hollerith constant (nH...).
 
-    A Hollerith constant is ``nH`` followed by exactly ``n`` characters.
-    Returns True if the text ends with a Hollerith prefix whose content
-    has not yet been fully consumed — i.e., fewer than ``n`` characters
-    follow the ``H``.
-
-    *tail_padding*: number of trailing characters in *text* that are
-    column-72 filler (spaces).  These are excluded from the Hollerith
-    content when checking completeness, so a constant whose remaining
-    characters all fall in the filler still counts as unterminated and
-    the continuation line provides the missing characters.
-
-    Character literals are skipped (quotes inside them are not Hollerith
-    markers), mirroring _is_inside_string which skips Hollerith content.
+    *tail_padding* trailing column-72 filler chars are excluded from the
+    Hollerith content when checking completeness, so a constant whose
+    remaining characters fall in the filler still counts as unterminated.
+    Character literals are skipped (mirrors ``_is_inside_string``).
     """
     import re
     effective_len = len(text) - tail_padding
@@ -237,35 +228,11 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
             break
         ch = line[i]
         if ch == '\t':
-            if in_str:
-                # Literal tab inside a string value: preserve the character,
-                # but still count it toward the column position.
-                out.append('\t')
-                if fc == "gfortran" and col <= 6:
-                    col = 7
-                else:
-                    col += 1
-            elif fc == "gfortran" and col <= 6:
-                # Tab in the label/continuation field: the following
-                # character starts the statement field at column 7.
-                out.append(' ' * (7 - col))
-                col = 7
-            else:
-                out.append(' ')
-                col += 1
+            col = _expand_fixed_tab(col, fc, in_str, out)
             i += 1
         elif in_str:
-            out.append(ch)
-            col += 1
-            i += 1
-            if ch == str_q:
-                if i < n and line[i] == str_q:
-                    # Doubled quote: escaped quote inside a literal.
-                    out.append(line[i])
-                    col += 1
-                    i += 1
-                else:
-                    in_str = False
+            i, col, in_str = _append_fixed_string_char(
+                ch, line, i, str_q, out, col)
         elif ch in "'\"":
             in_str = True
             str_q = ch
@@ -279,205 +246,176 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
     return ''.join(out)
 
 
-def _join_fixed_format(lines: List[str], fc: str = "gfortran",
-                       fpp: bool = True) -> List[str]:
-    """Join fixed-format Fortran continuation lines.
+def _expand_fixed_tab(col, fc, in_str, out) -> int:
+    """Expand one tab per the compiler's column rules; returns the new col."""
+    if in_str:
+        # Literal tab inside a string value: preserve the character, but
+        # still count it toward the column position.
+        out.append('\t')
+        return 7 if fc == "gfortran" and col <= 6 else col + 1
+    if fc == "gfortran" and col <= 6:
+        # Tab in the label/continuation field: the following character
+        # starts the statement field at column 7.
+        out.append(' ' * (7 - col))
+        return 7
+    out.append(' ')
+    return col + 1
 
-    *fc*: Fortran compiler name.  gfortran preserves column-72 trailing spaces
-    inside continued string literals (standard F77 behaviour); ifort strips
-    them only when compiled without ``-fpp`` preprocessing (see *fpp*).
 
-    *fpp*: whether the source is compiled with the ifort ``-fpp``
-    preprocessor.  This only matters for ifort: with ``-fpp`` (the default)
-    the preprocessor rewrites the column-72 filler of a continued character
-    context as a ``$`` continuation marker that participates in the
-    literal/Hollerith value, so the filler must be preserved.  Without
-    ``-fpp`` (Fortran_PREPROCESS OFF, e.g. files declared with the
-    ``NEEDS_NO_PREPROCESS`` marker), ifort ignores the filler.
+def _append_fixed_string_char(ch, line, i, str_q, out, col) -> tuple:
+    """Append a char inside a string literal; returns (i, col, in_str)."""
+    out.append(ch)
+    if ch != str_q:
+        return i + 1, col + 1, True
+    if i + 1 < len(line) and line[i + 1] == str_q:
+        # Doubled quote: escaped quote inside a literal.
+        out.append(line[i + 1])
+        return i + 2, col + 2, True
+    return i + 1, col + 1, False
 
-    Returns logical lines with 6-column padding preserved so the
-    fixed-format lexer can still apply column rules.
 
-    Rules applied:
-    - Columns 73+ are truncated (fixed-format ignores them); tabs are expanded
-      per the compiler's column rules (see _expand_fixed_form_tabs) before
-      truncation so the effective column is used
-    - Lines with non-blank, non-zero, non-tab in column 6 are continuations
-    - Outside a character literal, a continuation fragment joins DIRECTLY
-      after the previous line's last character — no column-72 filler is
-      inserted, so an identifier split across the break rejoins (verified
-      against gfortran: RDI + US → RDIUS, not "RDI US")
-    - Inside an open character literal, each physical line contributes
-      columns 7-72 including column-filler spaces (F77 standard)
-    - A line that ends inside an open character literal forces the next
-      non-blank, non-comment line to be a continuation (F77 char-context
-      rule) — blank and comment lines in between are skipped without
-      breaking the chain
-    - Blank lines (cols 1-72 all spaces) are skipped — they don't break
-      the continuation chain
-    - Short lines (len < 7) are padded to at least 7 chars so column
-      analysis works uniformly
-    - Comment lines (C/c/* in column 1) are skipped — they don't participate
-    - Inline comments (!) are stripped from each logical line after joining,
-      but continuation fragments that join within a string literal are not
-      stripped (to avoid treating ! inside a string as an inline comment).
-    - A continued character literal spans only columns 7-72 of each physical
-      line; columns 73+ (sequence-number field) never become part of the
-      literal value.
+def _merge_fixed_continuation(line, result, cont_char, prev_in_string,
+                             prev_pad, cur_pad, prev_overflow, cur_overflow,
+                             fc, fpp):
+    """Merge one fixed-format continuation into the logical line.
+
+    Returns ``(line, result, prev_pad, prev_overflow)`` with the
+    post-merge state (result may have a new logical line appended).
     """
-    # Step 1: normalize, handle $, and apply fixed-form column rules.
-    # gfortran and ifort both truncate fixed-form lines at column 72
-    # (the F77 punch-card limit).  Tabs are expanded per the compiler's
-    # column rules BEFORE truncation so the effective column is used.
+    if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:
+        # Continuation: check if previous logical line is inside a string
+        # literal or a Hollerith constant.  In either case, do NOT strip
+        # inline comments (!), and strip column-72 filler (ifort does not
+        # preserve trailing filler spaces inside character contexts).
+        inside_string = _is_inside_string(result[-1])
+        inside_hollerith = _is_inside_hollerith(result[-1], prev_pad)
+        stmt = line[6:]
+        if not inside_string and not inside_hollerith:
+            stmt = _strip_inline_comment(stmt)
+        else:
+            stmt, cur_pad = _strip_cont_filler(
+                result, stmt, prev_pad, cur_pad, prev_overflow,
+                fc, fpp, inside_string)
+        result[-1] = result[-1] + stmt
+    else:
+        # New logical line: strip inline comment to keep code clean
+        line = _strip_inline_comment(line)
+        result.append(line)
+        prev_pad = 0  # reset for new logical line
+        prev_overflow = 0
+
+    prev_pad = cur_pad
+    prev_overflow = cur_overflow
+    return line, result, prev_pad, prev_overflow
+
+
+def _strip_cont_filler(result, stmt, prev_pad, cur_pad, prev_overflow,
+                       fc, fpp, inside_string) -> tuple:
+    """Strip column-72 filler of a continued character context (ifort rules).
+
+    Cols 73+ (sequence area) are never part of the literal value.  Filler
+    handling differs by compiler: gfortran preserves it (standard F77 column
+    padding); ifort strips it for continued STRING literals even with -fpp,
+    and for continued Hollerith only without -fpp (Fortran_PREPROCESS OFF,
+    declared via the NEEDS_NO_PREPROCESS marker).  Verified against ifort
+    reference output (gap_fmt_cont_char, gap entry hollerith cases).
+
+    Returns ``(stmt, cur_pad)``: *cur_pad* is reset to 0 once the current
+    line's filler has been stripped, so the caller's ``prev_pad`` hand-off
+    does not double-strip on the next continuation.
+    """
+    if prev_overflow > 0:
+        result[-1] = result[-1][:-prev_overflow]
+    if fc != "gfortran" and (not fpp or inside_string):
+        if prev_pad > 0:
+            result[-1] = result[-1][:-prev_pad]
+        if cur_pad > 0:
+            stmt = stmt[:-cur_pad]
+            cur_pad = 0
+    return stmt, cur_pad
+
+
+def _normalize_fixed_lines(lines: List[str], fc: str) -> List[str]:
+    """Expand tabs, truncate at column 72, and handle VMS ``$`` terminators."""
     _TRUNCATE_AT = _FIXED_FORM_COL_WIDTH
     processed = []
     for line in lines:
         stripped = line.rstrip('\n\r')
-        # Strip VMS $ terminator at end of line (acts as statement separator
-        # in VMS fixed-format Fortran). Only strip $ when it appears at the
-        # end (possibly trailing whitespace), not inside string literals.
-        # When $ is present, skip the fixed-format truncation because
-        # VMS systems didn't have the punch-card column limit.
-        had_dollar = stripped.rstrip('\n\r').endswith('$')
-        stripped = stripped.rstrip('\n\r').rstrip('$')
-        # Fixed-format: cols beyond limit are ignored (unless $ was present)
+        had_dollar = stripped.endswith('$')
+        stripped = stripped.rstrip('$')
         if had_dollar:
             processed.append(_expand_fixed_form_tabs(stripped, fc))
         else:
-            processed.append(_expand_fixed_form_tabs(stripped, fc, truncate_at=_TRUNCATE_AT))
-
-    # Step 2: remove trailing empty line
+            processed.append(_expand_fixed_form_tabs(
+                stripped, fc, truncate_at=_TRUNCATE_AT))
     while processed and processed[-1] == '':
         processed.pop()
+    return processed
 
-    # Step 3: join continuations
+
+def _analyze_fixed_line(line: str, result) -> Optional[tuple]:
+    """Per-line column analysis for the continuation join.
+
+    Returns ``(line, cont_char, prev_in_string, cur_pad, cur_overflow)``
+    or None when the line is blank/comment and must be skipped.  Short
+    lines are padded to 7 chars (right-side) so the column-6 continuation
+    marker stays in position; a line inside an open character literal is
+    truncated at column 72 and padded with filler to that width (F77).
+    """
+    is_comment = bool(line) and line[0] in 'Cc*!'
+    if len(line) < 7:
+        line = line.ljust(7)
+    prev_in_string = _is_inside_string(result[-1]) if result else False
+    check_line = line[:_FIXED_FORM_COL_WIDTH] if prev_in_string else line
+    if check_line.rstrip(' ') == '':
+        return None
+    if is_comment:
+        return None
+    orig_len = len(line)
+    if prev_in_string and len(line) > _FIXED_FORM_COL_WIDTH:
+        line = line[:_FIXED_FORM_COL_WIDTH]
+        cur_overflow = 0  # already excluded from the content
+    else:
+        cur_overflow = max(0, orig_len - _FIXED_FORM_COL_WIDTH)
+    in_string_now = _is_inside_string(line)
+    inside_hollerith_now = _is_inside_hollerith(line)
+    fill = prev_in_string or in_string_now or inside_hollerith_now
+    if fill and len(line) < _FIXED_FORM_COL_WIDTH:
+        line = line + ' ' * (_FIXED_FORM_COL_WIDTH - len(line))
+    cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len) if fill else 0
+    cont_char = line[5]
+    return line, cont_char, prev_in_string, cur_pad, cur_overflow
+
+
+def _join_fixed_format(lines: List[str], fc: str = "gfortran",
+                       fpp: bool = True) -> List[str]:
+    """Join fixed-format Fortran continuation lines.
+
+    *fc*: gfortran preserves column-72 trailing spaces inside continued
+    string literals (standard F77); ifort strips them without ``-fpp``.
+    *fpp*: with -fpp (default) ifort rewrites the filler of a continued
+    character context as a ``$`` marker that participates in the value.
+
+    Returns logical lines with 6-column padding preserved.  Columns 73+ are
+    truncated; non-blank col-6 marks a continuation; outside a character
+    literal a fragment joins DIRECTLY (no filler, so split identifiers
+    rejoin — RDI+US → RDIUS); inside an open character literal each line
+    contributes cols 7-72 including filler, and a line ending inside an
+    open literal forces the next non-blank/comment line to continue.
+    Blank and comment lines are skipped without breaking the chain.
+    """
+    processed = _normalize_fixed_lines(lines, fc)
     result = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line in processed:
-        # Check for comment line: C/c/* in column 1 — they must be detected
-        # BEFORE padding, since padding pushes the comment char out of col 1.
-        # Also handle ! in column 1 (free-format comment convention commonly
-        # used even in fixed-format files by modern Fortran compilers).
-        is_comment = bool(line) and line[0] in 'Cc*!'
-
-        if len(line) < 7:
-            # Short line: pad to at least 7 chars by appending spaces on the right,
-            # NOT prepending on the left, which would shift the column-6 continuation
-            # marker out of position.
-            line = line.ljust(7)
-
-        # If the accumulated logical line still has an open character literal,
-        # the character context (not the column-6 marker) is the continuation
-        # indicator: the next non-blank, non-comment line keeps the literal
-        # going until its closing quote.  Blank and comment lines in between
-        # are skipped without breaking the chain.
-        prev_in_string = _is_inside_string(result[-1]) if result else False
-
-        # In a character context, columns 73+ belong to the sequence-number
-        # field and are ignored, so blank-line detection must look at cols 7-72.
-        check_line = line[:_FIXED_FORM_COL_WIDTH] if prev_in_string else line
-        if check_line.rstrip(' ') == '':
+        analyzed = _analyze_fixed_line(line, result)
+        if analyzed is None:
             continue
-
-        # Skip comment lines — they don't participate in the continuation chain
-        if is_comment:
-            continue
-
-        # Save original length before padding so we can compute
-        # how much filler was added.  This matters for
-        # string-literal continuations: ifort does NOT preserve trailing
-        # column-filler spaces inside continued character literals, so we
-        # must strip them when joining inside a string.
-        orig_len = len(line)
-
-        # Character context: the continued literal only spans cols 7-72 of
-        # each physical line.  Cols 73+ are ignored (sequence-number field),
-        # so truncate before joining.
-        if prev_in_string and len(line) > _FIXED_FORM_COL_WIDTH:
-            line = line[:_FIXED_FORM_COL_WIDTH]
-            cur_overflow = 0  # already excluded from the content
-        else:
-            # Cols 73+ of a non-truncated line stay in the joined text and
-            # must be trimmed when the next line joins in a character context.
-            cur_overflow = max(0, orig_len - _FIXED_FORM_COL_WIDTH)
-
-        # Fixed-format column-72 filler.  Filler spaces belong to the
-        # logical line ONLY inside a character literal, where each physical
-        # line contributes columns 7-72 (standard F77; gfortran preserves
-        # the filler, ifort strips it below).  Outside a character context
-        # a continuation fragment appends DIRECTLY after the previous line's
-        # last character — inserting filler there would split an identifier
-        # across the break (e.g. "RDI" at the end of a line + "US" on the
-        # continuation line must rejoin as "RDIUS", matching gfortran, not
-        # "RDI US").
-        in_string_now = _is_inside_string(line)
-        # A line that ends inside an open Hollerith constant (nH... with
-        # fewer than n characters following) is also a character context:
-        # fixed-form columns 7-72 of each physical line belong to the
-        # Hollerith value (F77 standard), so the column-72 filler must be
-        # preserved across the break (e.g. "18HNUMBER" ending at column 71
-        # + the col-72 space + continued "OF STATIONS" = "NUMBER OF
-        # STATIONS", verified against gfortran and ifort).
-        inside_hollerith_now = _is_inside_hollerith(line)
-        fill = prev_in_string or in_string_now or inside_hollerith_now
-        if fill and len(line) < _FIXED_FORM_COL_WIDTH:
-            line = line + ' ' * (_FIXED_FORM_COL_WIDTH - len(line))
-        cur_pad = max(0, _FIXED_FORM_COL_WIDTH - orig_len) if fill else 0
-
-        cont_char = line[5]
-        if (cont_char not in (' ', '0', '\t') or prev_in_string) and result:
-            # Continuation: check if previous logical line is inside a string
-            # literal or a Hollerith constant.  In either case, do NOT strip
-            # inline comments (!), and strip column-72 filler (ifort does not
-            # preserve trailing filler spaces inside character contexts).
-            inside_string = _is_inside_string(result[-1])
-            inside_hollerith = _is_inside_hollerith(result[-1], prev_pad)
-            stmt = line[6:]
-            if not inside_string and not inside_hollerith:
-                stmt = _strip_inline_comment(stmt)
-            else:
-                # Character context: cols 73+ (sequence area) of the previous
-                # physical line are never part of the literal value.
-                if prev_overflow > 0:
-                    result[-1] = result[-1][:-prev_overflow]
-                # Column-72 filler handling:
-                # - gfortran: preserve filler (standard F77 column padding)
-                # - ifort, continued STRING literal: strip filler — ifort
-                #   does not preserve the column-72 filler of a continued
-                #   character literal even with -fpp preprocessing
-                #   (verified against ifort reference output, e.g.
-                #   gap_fmt_cont_char "LOSS" + continued "DIFFUSION" =
-                #   "LOSSDIFFUSION", no filler spaces).
-                # - ifort, continued Hollerith with -fpp (default):
-                #   preserve filler — the preprocessor turns it into a '$'
-                #   continuation marker that participates in the Hollerith
-                #   value (verified against ifort reference output, e.g.
-                #   "18HNUMBER" ending at col 71 + col-72 filler +
-                #   "OF STATIONS" = "NUMBER OF STATIONS").
-                # - ifort, continued Hollerith without -fpp
-                #   (Fortran_PREPROCESS OFF, declared via the
-                #   NEEDS_NO_PREPROCESS marker): strip filler — ifort
-                #   ignores the column-72 filler of a continued character
-                #   context (verified against ifort reference output, e.g.
-                #   "17hLMnO" + continued "PqRstUvWxyZ@#" =
-                #   "LMnOPqRstUvWxyZ@#" with no filler spaces).
-                if fc != "gfortran" and (not fpp or inside_string):
-                    if prev_pad > 0:
-                        result[-1] = result[-1][:-prev_pad]
-                    if cur_pad > 0:
-                        stmt = stmt[:-cur_pad]
-                        cur_pad = 0
-            result[-1] = result[-1] + stmt
-        else:
-            # New logical line: strip inline comment to keep code clean
-            line = _strip_inline_comment(line)
-            result.append(line)
-            prev_pad = 0  # reset for new logical line
-            prev_overflow = 0
-
-        prev_pad = cur_pad
-        prev_overflow = cur_overflow
+        line, cont_char, prev_in_string, cur_pad, cur_overflow = analyzed
+        line, result, prev_pad, prev_overflow = _merge_fixed_continuation(
+            line, result, cont_char, prev_in_string,
+            prev_pad, cur_pad, prev_overflow, cur_overflow, fc, fpp)
 
     result = [l.rstrip(chr(36)) for l in result]
     return [l + '\n' for l in result]
@@ -573,21 +511,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()
 
-    # ifort's -fpp preprocessing changes the semantics of a continued
-    # character context: it rewrites the column-72 filler as a '$'
-    # continuation marker that participates in the literal/Hollerith value.
-    # Files compiled WITHOUT preprocessing (Fortran_PREPROCESS OFF, declared
-    # in the source via the NEEDS_NO_PREPROCESS marker) follow ifort's
-    # native behaviour instead: the filler is ignored.  Detect the marker so
-    # the fixed-form join mirrors the real build configuration.  The marker
-    # is only recognized in comment lines (column-1 C/c/*/!), matching the
-    # CMake-side Fortran_PREPROCESS OFF detection.  gfortran always
-    # preserves the filler (standard F77), so fpp only matters for ifort.
-    fpp = True
-    for line in raw_text.split("\n"):
-        if line[:1] in 'Cc*!' and 'NEEDS_NO_PREPROCESS' in line:
-            fpp = False
-            break
+    fpp = _detect_fpp(raw_text)
 
     # 1. Normalize line endings
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -609,23 +533,11 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     except UnicodeEncodeError:
         encoding = "utf-8"
 
-    # 5. Record includes (from the final resolved text, after inlining)
-    includes = []
-    for line in text.split("\n"):
-        stripped = line.strip()
-        if stripped.upper().startswith("INCLUDE "):
-            parts = stripped.split("'")
-            if len(parts) >= 3:
-                includes.append(parts[1])
+    # 5. Record includes (from the final resolved text, after inlining).
+    includes = _collect_include_names(text)
 
-    # 6. Generate line map (output line → source info)
-    line_map = []
-    for i, line in enumerate(text.split("\n"), 1):
-        line_map.append({
-            "output_line": i,
-            "source_file": filepath,
-            "source_line": i,
-        })
+    # 6. Generate line map (output line → source info).
+    line_map = _build_line_map(text, filepath)
 
     return {
         "preprocessed_text": text,
@@ -638,7 +550,47 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     }
 
 
-def main():
+def _detect_fpp(raw_text) -> bool:
+    """Detect whether ifort -fpp preprocessing applies.
+
+    ifort's -fpp rewrites the column-72 filler of a continued character
+    context as a ``$`` marker that participates in the literal/Hollerith
+    value.  Files compiled WITHOUT preprocessing (Fortran_PREPROCESS OFF,
+    declared via the NEEDS_NO_PREPROCESS marker in a comment line) follow
+    ifort's native behaviour instead: the filler is ignored.  gfortran
+    always preserves the filler, so fpp only matters for ifort.
+    """
+    for line in raw_text.split("\n"):
+        if line[:1] in 'Cc*!' and 'NEEDS_NO_PREPROCESS' in line:
+            return False
+    return True
+
+
+def _collect_include_names(text) -> list:
+    """Collect INCLUDE names from the resolved text (after inlining)."""
+    includes = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.upper().startswith("INCLUDE "):
+            parts = stripped.split("'")
+            if len(parts) >= 3:
+                includes.append(parts[1])
+    return includes
+
+
+def _build_line_map(text, filepath) -> list:
+    """Build the output-line → source-info mapping."""
+    line_map = []
+    for i in range(1, len(text.split("\n")) + 1):
+        line_map.append({
+            "output_line": i,
+            "source_file": filepath,
+            "source_line": i,
+        })
+    return line_map
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Step 2: Preprocess Fortran files")
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--include-dir", action="append", default=[],

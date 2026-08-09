@@ -51,7 +51,7 @@ class CrayPointerFixupPass(Pass):
     requires: Set[str] = {"_cpp_units", "global_symbols"}
     produces: Set[str] = {"_cpp_units"}
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self._gs: dict = {}
         self._dc = DiagnosticCollector()
@@ -78,7 +78,7 @@ class CrayPointerFixupPass(Pass):
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _fixup_function_body(self, body: List[CppStatement],
-                             cray_entries: list):
+                             cray_entries: list) -> None:
         """Apply Cray pointer fixups to a single function body."""
         if not body:
             return
@@ -115,30 +115,40 @@ class CrayPointerFixupPass(Pass):
                 self._fixup_malloc_pointer(body, safe_ptr, safe_pointee)
 
         # Phase 2: add set_ptr calls after every cray pointer assignment.
-        # Handles both:
-        #   - LOCs with complex args (loc(b(2,2))) — not matched by Phase 1
-        #   - Non-LOC pointer reassignments (ib = ia + 2*sizeof(i))
+        self._add_set_ptr_after_assignments(body, ptr_to_pointee)
+
+    def _add_set_ptr_after_assignments(self, body, ptr_to_pointee) -> None:
+        """Add set_ptr after every Cray pointer assignment (reverse scan).
+
+        Handles LOCs with complex args (loc(b(2,2))) not matched by Phase 1,
+        and non-LOC pointer reassignments (ib = ia + 2*sizeof(i)).
+        """
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
-            if isinstance(s, CppExprStmt):
-                m = match_any_assignment(s.expr_obj, set(ptr_to_pointee.keys()))
-                if m:
-                    pn = m[0]
-                    if pn in ptr_to_pointee:
-                        ptee_name = ptr_to_pointee[pn]
-                        if not self._is_scalar_pointee(ptee_name):
-                            # Check if the NEXT statement is already a set_ptr
-                            # for this pointee — skip if so (avoids double-insert).
-                            if (i + 1 < len(body)) and isinstance(body[i + 1], CppExprStmt):
-                                next_expr = body[i + 1].expr_obj
-                                if (isinstance(next_expr, CppFunctionCall)
-                                        and _safe_ident(ptee_name) in next_expr.name
-                                        and "set_ptr" in next_expr.name):
-                                    continue
-                            set_ptr_stmt = self._build_pointee_set_ptr(
-                                ptee_name, _safe_ident(pn))
-                            if set_ptr_stmt:
-                                body.insert(i + 1, set_ptr_stmt)
+            if not isinstance(s, CppExprStmt):
+                continue
+            m = match_any_assignment(s.expr_obj,
+                                     set(ptr_to_pointee.keys()))
+            if not m:
+                continue
+            pn = m[0]
+            if pn not in ptr_to_pointee:
+                continue
+            ptee_name = ptr_to_pointee[pn]
+            if self._is_scalar_pointee(ptee_name):
+                continue
+            # Skip if the next statement is already a set_ptr for this
+            # pointee (avoids double-insert).
+            if (i + 1 < len(body)) and isinstance(body[i + 1], CppExprStmt):
+                next_expr = body[i + 1].expr_obj
+                if (isinstance(next_expr, CppFunctionCall)
+                        and _safe_ident(ptee_name) in next_expr.name
+                        and "set_ptr" in next_expr.name):
+                    continue
+            set_ptr_stmt = self._build_pointee_set_ptr(
+                ptee_name, _safe_ident(pn))
+            if set_ptr_stmt:
+                body.insert(i + 1, set_ptr_stmt)
 
     def _is_scalar_pointee(self, pointee_name: str) -> bool:
         """Check if a Cray pointee is a scalar (no real array dimensions).
@@ -233,43 +243,19 @@ class CrayPointerFixupPass(Pass):
     def _build_pointee_set_ptr(self, pointee_name: str,
                                 safe_ptr: str) -> Optional[CppExprStmt]:
         """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
-        from src.abi.types import type_to_string as _type_to_str
         sym = self._gs.lookup_flat(pointee_name.lower())
         if not sym:
             return None
         if self._is_scalar_pointee(pointee_name):
             return None  # Scalar pointees use dereference, not set_ptr
 
-        # Compute proper element type name for the reinterpret_cast target.
-        # Unlike _get_pointee_type_name (which returns "char" for CppStringType
-        # for scalar deref), we need the full runtime fstring type name
-        # so set_ptr's T* matches the array element type.
+        elem_name = self._pointee_elem_type_name(sym)
         pointee_type = getattr(sym, 'cpp_type', None)
-        if isinstance(pointee_type, CppArrayType):
-            elem_type = pointee_type.element_type
-        else:
-            elem_type = pointee_type
-        if elem_type is not None:
-            elem_name = _type_to_str(elem_type)
-        else:
-            elem_name = "f2c_integer"
         if isinstance(pointee_type, CppArrayType) and pointee_type.extents:
             raw_extents = pointee_type.extents
         else:
             raw_extents = ["0"]
-
-        # Try to resolve symbolic extents using HirDim.dim_expr
-        hdims = getattr(sym, 'dimensions', None)
-        extents = []
-        for i, e in enumerate(raw_extents):
-            if e == "0" and hdims and i < len(hdims):
-                de = getattr(hdims[i], 'dim_expr', '')
-                if de:
-                    resolved = self._resolve_symbolic_dim(de)
-                    if resolved:
-                        extents.append(resolved)
-                        continue
-            extents.append(e)
+        extents = self._pointee_extents(sym, raw_extents)
 
         # Build pointer expression:
         # reinterpret_cast<T*>(static_cast<std::intptr_t>(ptr1))
@@ -283,7 +269,8 @@ class CrayPointerFixupPass(Pass):
         dim_expr = CppTemplateInstantiation(
             template_name="std::array",
             template_args=["int", str(len(extents))],
-            ctor_args=[CppLiteral(value=e) for e in extents])
+            ctor_args=[CppLiteral(value=e) for e in extents],
+            is_aggregate=True)
 
         # Build: a.set_ptr(ptr_expr, dim_expr)
         safe_pointee = _safe_ident(pointee_name)
@@ -291,8 +278,40 @@ class CrayPointerFixupPass(Pass):
             name=f"{safe_pointee}.set_ptr",
             args=[ptr_expr, dim_expr]))
 
+    def _pointee_elem_type_name(self, sym) -> str:
+        """Resolve the array element type name for a pointee's set_ptr cast.
+
+        Unlike ``_get_pointee_type_name`` (which returns "char" for
+        CppStringType for scalar deref), we need the full runtime fstring
+        type name so set_ptr's T* matches the array element type.
+        """
+        from src.abi.types import type_to_string as _type_to_str
+        pointee_type = getattr(sym, 'cpp_type', None)
+        if isinstance(pointee_type, CppArrayType):
+            elem_type = pointee_type.element_type
+        else:
+            elem_type = pointee_type
+        if elem_type is not None:
+            return _type_to_str(elem_type)
+        return "f2c_integer"
+
+    def _pointee_extents(self, sym, raw_extents) -> list:
+        """Resolve symbolic pointee extents using ``HirDim.dim_expr``."""
+        hdims = getattr(sym, 'dimensions', None)
+        extents = []
+        for i, e in enumerate(raw_extents):
+            if e == "0" and hdims and i < len(hdims):
+                de = getattr(hdims[i], 'dim_expr', '')
+                if de:
+                    resolved = self._resolve_symbolic_dim(de)
+                    if resolved:
+                        extents.append(resolved)
+                        continue
+            extents.append(e)
+        return extents
+
     def _replace_pointee_refs_in_body(self, body: list,
-                                       pointee_name: str, safe_ptr: str):
+                                       pointee_name: str, safe_ptr: str) -> None:
         """Replace all CppVariableRef for the pointee with a dereference expr.
         
         For scalar pointees, every reference to the pointee variable is replaced
@@ -366,7 +385,7 @@ class CrayPointerFixupPass(Pass):
         return expr
 
     def _fixup_loc_pointer(self, body: list, safe_ptr: str, safe_pointee: str,
-                           ptr_name: str):
+                           ptr_name: str) -> None:
         """Fixup a Cray pointer assigned via f2c::loc().
 
         Handles multiple LOC assignments to the same pointer (each with a
@@ -387,18 +406,7 @@ class CrayPointerFixupPass(Pass):
             # ── Scalar pointee ──
             # 1. Rewrite each LOC independently with its own target
             for idx, loc_target in loc_indices:
-                safe_target = _safe_ident(loc_target)
-                target_is_array = self._is_target_array(loc_target)
-                s = body[idx]
-                inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
-                              if target_is_array
-                              else CppAddrOf(inner=CppVariableRef(name=safe_target)))
-                s.expr_obj = CppBinaryOp(
-                    left=CppVariableRef(name=safe_ptr),
-                    op=" = ",
-                    right=CppReinterpretCast(
-                        target_type="f2c_i8",
-                        inner=inner_expr))
+                self._rewrite_loc_expr(body[idx], safe_ptr, loc_target)
 
             # 2. Replace pointee refs in body with dereference through pointer
             self._replace_pointee_refs_in_body(body, safe_pointee, safe_ptr)
@@ -407,32 +415,28 @@ class CrayPointerFixupPass(Pass):
         # ── Array pointee ──
         # Process in reverse so indices remain valid after set_ptr inserts
         for idx, loc_target in reversed(loc_indices):
-            safe_target = _safe_ident(loc_target)
-            target_is_array = self._is_target_array(loc_target)
-
-            # Rewrite this LOC: p = f2c::loc(buf) → reinterpret_cast
-            s = body[idx]
-            if target_is_array:
-                s.expr_obj = CppBinaryOp(
-                    left=CppVariableRef(name=safe_ptr),
-                    op=" = ",
-                    right=CppReinterpretCast(
-                        target_type="f2c_i8",
-                        inner=CppDataRef(inner=CppVariableRef(name=safe_target))))
-            else:
-                s.expr_obj = CppBinaryOp(
-                    left=CppVariableRef(name=safe_ptr),
-                    op=" = ",
-                    right=CppReinterpretCast(
-                        target_type="f2c_i8",
-                        inner=CppAddrOf(inner=CppVariableRef(name=safe_target))))
+            # Rewrite this LOC: p = f2c::loc(buf) → reinterpret_cast.
+            self._rewrite_loc_expr(body[idx], safe_ptr, loc_target)
 
             # Insert set_ptr after this LOC so the view tracks the new target
             set_ptr_stmt = self._build_pointee_set_ptr(safe_pointee, safe_ptr)
             if set_ptr_stmt:
                 body.insert(idx + 1, set_ptr_stmt)
 
-    def _fixup_malloc_pointer(self, body: list, safe_ptr: str, safe_pointee: str):
+    def _rewrite_loc_expr(self, s, safe_ptr, loc_target) -> None:
+        """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast."""
+        safe_target = _safe_ident(loc_target)
+        target_is_array = self._is_target_array(loc_target)
+        inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
+                      if target_is_array
+                      else CppAddrOf(inner=CppVariableRef(name=safe_target)))
+        s.expr_obj = CppBinaryOp(
+            left=CppVariableRef(name=safe_ptr),
+            op=" = ",
+            right=CppReinterpretCast(target_type="f2c_i8",
+                                     inner=inner_expr))
+
+    def _fixup_malloc_pointer(self, body: list, safe_ptr: str, safe_pointee: str) -> None:
         """Fixup a Cray pointer assigned via malloc/alloc."""
         pointee_decl = next((s for s in body
             if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower()), None)
@@ -453,54 +457,66 @@ class CrayPointerFixupPass(Pass):
         if not set_ptr_stmt:
             return
 
-        # Insert after malloc/alloc statement, or at the pointee's
-        # declaration position if no malloc is found (e.g. COMMON-based
-        # Cray pointers where the pointer is set by another function).
+        insert_pos, pointee_pos = self._malloc_insert_pos(
+            body, safe_ptr, safe_pointee)
+        equiv_alias_idx, equiv_primary_name = self._equiv_pointer_pos(
+            body, safe_ptr)
+        target_pos = self._set_ptr_target_pos(
+            body, safe_pointee, insert_pos, pointee_pos,
+            equiv_alias_idx, equiv_primary_name)
+        if target_pos is not None:
+            body.insert(target_pos, set_ptr_stmt)
+
+    @staticmethod
+    def _malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
+        """Find the malloc-call and pointee-decl positions in *body*."""
         insert_pos = None
         pointee_pos = None
         for i in range(len(body) - 1, -1, -1):
             s = body[i]
-            if isinstance(s, CppVarDecl) and s.name.lower() == safe_pointee.lower():
-                pointee_pos = i + 1  # insert right after pointee decl
-            if isinstance(s, CppExprStmt):
-                if match_malloc_call(s.expr_obj, safe_ptr):
-                    insert_pos = i + 1
-                    break
+            if isinstance(s, CppVarDecl) \
+                    and s.name.lower() == safe_pointee.lower():
+                pointee_pos = i + 1  # insert right after the pointee decl
+            if isinstance(s, CppExprStmt) \
+                    and match_malloc_call(s.expr_obj, safe_ptr):
+                insert_pos = i + 1
+                break
+        return insert_pos, pointee_pos
 
-        # Determine equivalence-backed pointer info for better positioning.
-        # When the pointer is an equivalence alias (e.g. dynworkoff0ptr is a
-        # reference to xnstrnptrs(1)), set_ptr must be placed AFTER all
-        # assignments to the equivalence primary so the pointer variable
-        # holds a valid address.
+    @staticmethod
+    def _equiv_pointer_pos(body, safe_ptr) -> tuple:
+        """Equivalence-backed pointer info: (alias_idx, primary_name)."""
         ptr_lower = safe_ptr.lower()
-        equiv_alias_idx = None
-        equiv_primary_name = None
         for j, s in enumerate(body):
             if isinstance(s, CppVarDecl) and s.name.lower() == ptr_lower:
                 if isinstance(s.type, CppReferenceType):
-                    equiv_alias_idx = j
-                    if s.init_expr is not None:
-                        _pname = match_reinterpret_to_data(s.init_expr)
-                        if _pname:
-                            equiv_primary_name = _pname
+                    _pname = match_reinterpret_to_data(s.init_expr) \
+                        if s.init_expr is not None else None
+                    return j, _pname
                 break
+        return None, None
 
+    def _set_ptr_target_pos(self, body, safe_pointee, insert_pos,
+                            pointee_pos, equiv_alias_idx,
+                            equiv_primary_name) -> Optional[int]:
+        """Compute where the set_ptr statement should be inserted."""
         if insert_pos is not None:
-            target_pos = insert_pos
-        elif equiv_alias_idx is not None:
+            return insert_pos  # right after the malloc/alloc statement
+        if equiv_alias_idx is not None:
             # Equivalence-backed: position AFTER all the primary's assignments
-            # and the alias declaration itself.
+            # and the alias declaration itself, so the pointer holds a valid
+            # address (e.g. dynworkoff0ptr references xnstrnptrs(1)).
             target_pos = equiv_alias_idx + 1
             if equiv_primary_name:
                 _last_assign = target_pos
                 for _j in range(target_pos, len(body)):
                     _s = body[_j]
-                    if isinstance(_s, CppExprStmt):
-                        if match_equiv_assignment(_s.expr_obj, equiv_primary_name):
-                            _last_assign = _j + 1
-                target_pos = max(target_pos, _last_assign)
-        else:
-            target_pos = pointee_pos
-
-        if target_pos is not None:
-            body.insert(target_pos, set_ptr_stmt)
+                    if isinstance(_s, CppExprStmt) \
+                            and match_equiv_assignment(
+                                _s.expr_obj, equiv_primary_name):
+                        _last_assign = _j + 1
+                return max(target_pos, _last_assign)
+            return target_pos
+        # No malloc/equiv: insert after the pointee's declaration (e.g.
+        # COMMON-based Cray pointers set by another function).
+        return pointee_pos

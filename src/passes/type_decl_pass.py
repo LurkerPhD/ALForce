@@ -75,13 +75,11 @@ class TypeDeclPass(Pass):
         return declared
 
     def _scan_hir_body(self, body: list, declared: Dict[str, CppType],
-                        flags: TypeMappingFlags):
+                        flags: TypeMappingFlags) -> None:
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
                 continue
             var_type = stmt.var_type
-            kind = stmt.kind
-            length = stmt.length
 
             # Meta statements carry a keyword, not a Fortran type — except
             # DIMENSION, whose variables still register as array symbols
@@ -97,63 +95,76 @@ class TypeDeclPass(Pass):
                 vname = sym.name.lower()
                 if not vname:
                     continue
-                ft = sym.fortran_type if has_explicit_type and sym.fortran_type else effective_vt
+                ft = sym.fortran_type \
+                    if has_explicit_type and sym.fortran_type else effective_vt
                 dims = sym.dimensions
-                cl = sym.is_assumed_char if hasattr(sym, 'is_assumed_char') else False
-
-                if not ft:
-                    new_type = None
-                elif ft.startswith("CHARACTER"):
-                    char_len = sym.cpp_type.length if hasattr(sym.cpp_type, 'length') else (0 if cl else 1)
-                    if isinstance(char_len, int) and char_len > 0:
-                        new_type = CppStringType(length=char_len)
-                    else:
-                        new_type = CppStringType(length=0)
-                else:
-                    ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
-                    new_type = fortran_to_cpp_type(ft_obj, flags)
-
+                new_type = self._decl_type_for(
+                    sym, ft, stmt.kind, stmt.length, flags)
                 if dims and new_type is not None:
-                    ext_strs = []
-                    lb_strs = []
-                    is_assumed = False
-                    for d in dims:
-                        ub = str(d.upper) if d.upper is not None else (d.dim_expr if d.dim_expr else "0")
-                        lb = str(d.lower) if d.lower is not None else "1"
-                        ext_strs.append(ub.lower())
-                        lb_strs.append(lb)
-                        if d.upper is None and (not d.dim_expr or d.dim_expr == "*"):
-                            is_assumed = True
-                    new_type = CppArrayType(
-                        element_type=new_type,
-                        extents=ext_strs,
-                        lower_bounds=lb_strs,
-                        is_assumed_size=is_assumed,
-                    )
-                elif dims and new_type is None:
-                    pass
+                    new_type = self._wrap_decl_dims(new_type, dims)
+                self._merge_declared_type(
+                    declared, vname, new_type, dims, has_explicit_type)
 
-                existing = declared.get(vname)
-                if existing is None:
-                    declared[vname] = new_type
-                elif new_type is not None:
-                    if not has_explicit_type and isinstance(new_type, CppArrayType):
-                        if not isinstance(existing, CppArrayType) and dims:
-                            ext_info = []
-                            for d in dims:
-                                ub = str(d.upper) if d.upper is not None else (d.dim_expr if d.dim_expr else "0")
-                                lb = str(d.lower) if d.lower is not None else "1"
-                                ext_info.append((ub.lower(), lb, d.upper is None and not d.dim_expr))
-                            declared[vname] = CppArrayType(
-                                element_type=existing,
-                                extents=[ei[0] for ei in ext_info],
-                                lower_bounds=[ei[1] for ei in ext_info],
-                                is_assumed_size=any(ei[2] for ei in ext_info),
-                            )
-                    elif has_explicit_type and isinstance(existing, CppArrayType) and not dims:
-                        pass
-                    elif has_explicit_type:
-                        declared[vname] = new_type
+    def _decl_type_for(self, sym, ft, kind, length, flags) -> Optional[CppType]:
+        """Resolve one declaration variable's CppType from its Fortran type."""
+        cl = sym.is_assumed_char if hasattr(sym, 'is_assumed_char') else False
+        if not ft:
+            return None
+        if ft.startswith("CHARACTER"):
+            char_len = sym.cpp_type.length \
+                if hasattr(sym.cpp_type, 'length') else (0 if cl else 1)
+            if isinstance(char_len, int) and char_len > 0:
+                return CppStringType(length=char_len)
+            return CppStringType(length=0)
+        ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
+        return fortran_to_cpp_type(ft_obj, flags)
+
+    @staticmethod
+    def _wrap_decl_dims(new_type, dims) -> CppType:
+        """Wrap a scalar CppType in a CppArrayType from dimension info."""
+        ext_strs = []
+        lb_strs = []
+        is_assumed = False
+        for d in dims:
+            ub = str(d.upper) if d.upper is not None \
+                else (d.dim_expr if d.dim_expr else "0")
+            lb = str(d.lower) if d.lower is not None else "1"
+            ext_strs.append(ub.lower())
+            lb_strs.append(lb)
+            if d.upper is None and (not d.dim_expr or d.dim_expr == "*"):
+                is_assumed = True
+        return CppArrayType(element_type=new_type, extents=ext_strs,
+                            lower_bounds=lb_strs, is_assumed_size=is_assumed)
+
+    def _merge_declared_type(self, declared, vname, new_type, dims,
+                             has_explicit_type) -> None:
+        """Merge a computed type into the declared map (array wraps/updates)."""
+        existing = declared.get(vname)
+        if existing is None:
+            declared[vname] = new_type
+            return
+        if new_type is None:
+            return
+        if not has_explicit_type and isinstance(new_type, CppArrayType):
+            if not isinstance(existing, CppArrayType) and dims:
+                ext_info = []
+                for d in dims:
+                    ub = str(d.upper) if d.upper is not None \
+                        else (d.dim_expr if d.dim_expr else "0")
+                    lb = str(d.lower) if d.lower is not None else "1"
+                    ext_info.append(
+                        (ub.lower(), lb, d.upper is None and not d.dim_expr))
+                declared[vname] = CppArrayType(
+                    element_type=existing,
+                    extents=[ei[0] for ei in ext_info],
+                    lower_bounds=[ei[1] for ei in ext_info],
+                    is_assumed_size=any(ei[2] for ei in ext_info),
+                )
+        elif has_explicit_type and isinstance(existing, CppArrayType) \
+                and not dims:
+            pass
+        elif has_explicit_type:
+            declared[vname] = new_type
 
     def _collect_hir_structs(self, hu, flags: TypeMappingFlags) -> List[CppStructDef]:
         """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes."""
@@ -196,7 +207,7 @@ class TypeDeclPass(Pass):
             result.extend(self._collect_hir_structs(child, flags))
         return result
 
-    def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]]):
+    def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]]) -> None:
         """Scan a HIR unit for InterfaceBlock statements."""
         for stmt in hu.body:
             if not isinstance(stmt, HirInterfaceBlock):

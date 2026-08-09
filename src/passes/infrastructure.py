@@ -172,6 +172,8 @@ class PassContext:
 
     # ── Derived analysis results (pre-computed by passes) ──
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointee-carrying pointer var names
+    cray_pointee_names: Set[str] = field(default_factory=set)  # pointee var names (project-wide)
+    cray_ptr_to_pointees: Dict[str, Set[str]] = field(default_factory=dict)  # pointer → {pointee names}
 
     # ── Internal fields (_ prefix: implementation detail) ──
     _cray_pointer_map: Dict[tuple, str] = field(default_factory=dict)

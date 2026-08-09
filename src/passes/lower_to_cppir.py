@@ -136,6 +136,7 @@ class LowerToCppIRPass(Pass):
         "callee_signatures", "entry_names",
         "array_result_functions", "file_id_to_header", "func_def_file",
         "param_def_source", "assumed_char_returns", "cray_pointer_names",
+        "cray_pointee_names", "cray_ptr_to_pointees",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
 
@@ -216,6 +217,8 @@ class LowerToCppIRPass(Pass):
             stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             cray_pointer_names=ctx_pass.cray_pointer_names,
+            cray_pointee_names=ctx_pass.cray_pointee_names,
+            cray_ptr_to_pointees=ctx_pass.cray_ptr_to_pointees,
             call_arg_counts=ctx_pass.call_arg_counts,
             int_width=ctx_pass.int_width,
             real_width=ctx_pass.real_width,

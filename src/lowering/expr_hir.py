@@ -53,6 +53,8 @@ class LowerContext:
     stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee
+    cray_pointee_names: Set[str] = field(default_factory=set)  # pointee var names (project-wide)
+    cray_ptr_to_pointees: Dict[str, Set[str]] = field(default_factory=dict)  # pointer → {pointee names}
 
     # ── ABI / type system ──
     int_width: int = 4

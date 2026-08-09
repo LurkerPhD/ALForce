@@ -98,11 +98,10 @@ def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,
     pointee is active in the current unit.
     """
     gs = ctx.global_symbols
-    ptr_to_pointees: Dict[str, set] = {}
-    for name, sym in gs.items():
-        if sym.is_cray_pointee and sym.cray_pointer_name:
-            pn = sym.cray_pointer_name.lower()
-            ptr_to_pointees.setdefault(pn, set()).add(name.lower())
+    # Project-wide pointer → pointees map, precomputed once by
+    # CrayPointerResolverPass (scanning gs.items() here would rebuild the
+    # merged view once per unit — O(total symbols) per file).
+    ptr_to_pointees: Dict[str, set] = ctx.cray_ptr_to_pointees
     scope_var_names = set(gs.current_scope_keys()) if gs else set()
     all_unit_vars = scope_var_names | body_var_names
     for ptr_name in sorted(cray_ptr_names):
@@ -126,14 +125,11 @@ def build_implicit_decls(unit_implicit: set,
     Uses ctx.global_symbols for type info (populated by ImplicitResolverPass).
     """
     gs = ctx.global_symbols
-    cray_ptr_names = {
-        sym.cray_pointer_name for sym in gs.values()
-        if sym.is_cray_pointee and sym.cray_pointer_name
-    }
-    cray_pointee_names = {
-        name for name, sym in gs.items()
-        if sym.is_cray_pointee and sym.cray_pointer_name
-    }
+    # Precomputed project-wide by CrayPointerResolverPass — the sets are the
+    # same every unit, so re-deriving them from the merged view per call was
+    # O(total symbols) per file (quadratic over a large project).
+    cray_ptr_names = ctx.cray_pointer_names
+    cray_pointee_names = ctx.cray_pointee_names
 
     # PARAMETER globals are emitted as file-scope variables — skip local decls
     param_global_names = {p[0] for p in ctx.param_globals}

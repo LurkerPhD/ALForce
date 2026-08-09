@@ -29,7 +29,8 @@ class CrayPointerResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"_cray_pointer_map", "global_symbols"}
-    produces: Set[str] = {"global_symbols", "cray_pointer_names"}
+    produces: Set[str] = {"global_symbols", "cray_pointer_names",
+                          "cray_pointee_names", "cray_ptr_to_pointees"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cray_map = ctx._cray_pointer_map
@@ -74,6 +75,22 @@ class CrayPointerResolverPass(Pass):
             sym.cray_pointer_name for sym in gs.values()
             if sym.is_cray_pointee and sym.cray_pointer_name
         }
+        # Pre-compute the project-wide pointee structures lowering needs.
+        # decl_hir's implicit-decl builder used to re-derive these from
+        # ``gs.items()`` once per unit — O(total symbols) per file, quadratic
+        # over a large project (the same anti-pattern as _add_unit_safe_name_decls).
+        # The resolver runs once, so computing them here is the LLVM-style
+        # authoritative structure lowering reads.
+        ctx.cray_pointee_names = {
+            name for name, sym in gs.items()
+            if sym.is_cray_pointee and sym.cray_pointer_name
+        }
+        ptr_to_pointees: Dict[str, Set[str]] = {}
+        for name, sym in gs.items():
+            if sym.is_cray_pointee and sym.cray_pointer_name:
+                ptr_to_pointees.setdefault(
+                    sym.cray_pointer_name.lower(), set()).add(name.lower())
+        ctx.cray_ptr_to_pointees = ptr_to_pointees
 
         return PassResult.success(input_data, diagnostics=self._dc)
 

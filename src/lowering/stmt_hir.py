@@ -1620,7 +1620,7 @@ def _all_numeric_dims(dimensions) -> bool:
             return False
     return True
 
-def _decl_should_skip(vname, sym, ctx: LowerContext, param_global_names) -> Optional[str]:
+def _decl_should_skip(vname, sym, ctx: LowerContext) -> Optional[str]:
     """Return a skip reason when this symbol must not be lowered as a CppVarDecl."""
     hu_name = ctx.unit_name
     # Skip function return variable
@@ -1664,8 +1664,12 @@ def _decl_should_skip(vname, sym, ctx: LowerContext, param_global_names) -> Opti
     # Skip Cray pointer variables (handled by build_implicit_decls)
     if vname in ctx.cray_pointer_names:
         return "Cray pointer"
-    # Skip PARAMETERs (emitted as file-scope constexpr globals)
-    if vname in param_global_names:
+    # Skip PARAMETERs (emitted as file-scope globals) — program-unit scoped:
+    # only THIS unit's own symbol being a PARAMETER constant skips the local
+    # decl (the reference resolves to the file-scope PARAMETER global).  A
+    # same-named local variable in another unit keeps its declaration
+    # (PARAMETER does not leak across units; gap_parameter_global_conflict).
+    if cur_sym is not None and cur_sym.is_parameter:
         return "PARAMETER global"
 
 
@@ -1675,13 +1679,11 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
     from src.cpp_ir.cpp_types import is_void_cpp_type
 
     stmts = []
-    # PARAMETER globals are emitted as file-scope constexpr — skip local decls
-    param_global_names = {p[0] for p in ctx.param_globals}
 
     for sym in stmt.variables:
         vname = sym.name.lower()
 
-        if _decl_should_skip(vname, sym, ctx, param_global_names):
+        if _decl_should_skip(vname, sym, ctx):
             continue
         if _decl_already_declared(vname, sym, stmt, ctx, declared, stmts):
             continue

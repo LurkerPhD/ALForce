@@ -15,12 +15,18 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 
 
-def _should_skip_implicit_decl(vname: str, ctx: LowerContext,
-                               param_global_names: set) -> bool:
+def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
     """True when *vname* must NOT get an implicit CppVarDecl."""
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
     gs = ctx.global_symbols
-    if vname.lower() in param_global_names:
+    # PARAMETER constants are program-unit scoped: only THIS unit's own
+    # symbol being a PARAMETER skips the local decl (the reference resolves
+    # to the file-scope PARAMETER global).  A same-named implicit variable
+    # in another unit must get its own declaration — the project-wide
+    # param_globals name set is NOT the authority (PARAMETER does not leak
+    # across units; gap_parameter_global_conflict).
+    _cur = gs.lookup_current(vname.lower()) if gs else None
+    if _cur is not None and _cur.is_parameter:
         return True
     if vname.upper() in FORTRAN_INTRINSIC_TO_C or vname.upper() in INTRINSIC_NAMES:
         # Intrinsic name collision: declare only if DeclResolutionPass
@@ -131,16 +137,13 @@ def build_implicit_decls(unit_implicit: set,
     cray_ptr_names = ctx.cray_pointer_names
     cray_pointee_names = ctx.cray_pointee_names
 
-    # PARAMETER globals are emitted as file-scope variables — skip local decls
-    param_global_names = {p[0] for p in ctx.param_globals}
-
     body_var_names = {d.name.lower() for d in body if isinstance(d, CppVarDecl)}
     cray_ptr_decls: List[CppStatement] = []
     pointee_decls: List[CppStatement] = []
     other_decls: List[CppStatement] = []
 
     for vname in unit_implicit:
-        if _should_skip_implicit_decl(vname, ctx, param_global_names):
+        if _should_skip_implicit_decl(vname, ctx):
             continue
 
         gs_sym = gs.get(vname.lower())

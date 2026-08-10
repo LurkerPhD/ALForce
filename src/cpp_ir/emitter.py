@@ -137,12 +137,23 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                 init_suffix = f" = {stmt.init}"
             lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}]{init_suffix};{comment}")
             return
-        if stmt.init_expr is not None:
+        if cpp_type.view_base:
+            # Non-owning view over externally-owned storage (COMMON member):
+            # `arr<T> name((T*)::base_, {e1, e2})` — the shape is declared but
+            # nothing is allocated; the base symbol owns the storage and the
+            # F2C_COMMON binding re-points the view at the member's offset.
+            # The `::` qualification is required: a local symbol may legally
+            # shadow the block base (COMMON /SYSTEM/ SYSTEM → system_).
+            elem_str = emit_type(cpp_type.element_type)
+            view_dims = "{" + dim_args + "}"
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name}(({elem_str}*)::{cpp_type.view_base}, {view_dims});{comment}")
+        elif stmt.init_expr is not None:
             init = f" = {stmt.init_expr.render(emit_type)}"
         else:
             init = f"({dim_args})"
-        lines.append("    " * indent
-                     + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
     else:
         _emit_scalar_var_decl(stmt, prefix, cpp_type_str, cpp_type, comment,
                               lines, indent)

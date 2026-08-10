@@ -87,6 +87,14 @@ class CppArrayType(CppType):
     is_c_array: bool = False  # raw C array syntax `T name[N]` (byte buffers, no runtime wrapper)
     is_assumed_size: bool = False
     is_assumed_shape: bool = False  # True → Fortran assumed-shape (:), extent unknown
+    # Non-empty → declare as a NON-OWNING view over externally-owned storage:
+    # `arr<T> name((T*)::BASE, {extents})`.  BASE is the ABI symbol name
+    # (e.g. "bigblk_" — the COMMON block base; the emitter adds the `::`
+    # qualification).  The view carries the shape but allocates nothing;
+    # storage lives in the referenced symbol.  C++-level semantics only —
+    # the lowering layer decides when a declaration is a storage alias
+    # (COMMON members) vs an owner (plain arrays).
+    view_base: str = ""
 
 
 # ── String types ────────────────────────────────────────────────────

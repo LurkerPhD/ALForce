@@ -95,13 +95,23 @@ def _emit_common_member_decl(m, safe_mname, extents, per_unit_type,
     """Emit one COMMON member's declaration (array view or common_ref)."""
     lead_comment = _block_lead_comment(first_decl, cb)
     if extents:
+        # COMMON members are ALIASES of the block's shared storage, never
+        # owners: declare the array as a non-owning view over the block base
+        # symbol (``cb.cpp_name`` — the same ABI symbol F2C_COMMON binds
+        # to).  An owning ``arr`` would malloc+memset the whole block on
+        # EVERY call, then _bind() throws the buffer away
+        # (gap_big_common_per_call).  The F2C_COMMON binding statement below
+        # re-points the view at the member's byte offset; the view only
+        # carries the shape.
+        base = cb.cpp_name
         return CppVarDecl(
             name=safe_mname,
             type=CppArrayType(
                 element_type=_common_member_elem_type(
                     m, per_unit_type, default_int_width),
                 extents=list(extents),
-                lower_bounds=list(getattr(m, 'lower_bounds', []))),
+                lower_bounds=list(getattr(m, 'lower_bounds', [])),
+                view_base=base),
             lead_comment=lead_comment)
     from src.type_mapping import common_ref_type_name
     return CppVarDecl(

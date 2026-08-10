@@ -588,6 +588,53 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     return fortran_e_format(val, width, decimals, 'E');
 }
 
+// Detect a top-level '$' control in a Fortran FORMAT string.
+// The legacy F77 '$' extension suppresses the trailing newline ONLY when it
+// appears at the top level of the format (outside quoted character literals
+// and Hollerith constants).  A '$' inside a quoted literal (e.g. 'AAA $') or
+// inside nH Hollerith content (e.g. 1h$) is an ordinary character and must
+// NOT suppress the record terminator.  This mirrors the literal/Hollerith
+// skipping rules of fortran_format_to_printf.
+inline bool format_has_dollar_control(const char* fmt) {
+    if (!fmt) return false;
+    const char* p = fmt;
+    while (*p) {
+        char c = *p;
+        // Quoted character literal: '...' or "..." with Fortran doubled
+        // quote escapes ('' → ' and "" → ").  All content is literal.
+        if (c == '\'' || c == '"') {
+            char quote = c;
+            p++; // skip opening quote
+            while (*p) {
+                if (*p == quote) {
+                    if (*(p + 1) == quote) p += 2;  // doubled quote → literal
+                    else { p++; break; }            // end of literal
+                } else {
+                    p++;
+                }
+            }
+            continue;
+        }
+        // Hollerith constant: nH<chars> — the n chars are literal content.
+        if (c >= '0' && c <= '9') {
+            const char* num = p;
+            while (*p >= '0' && *p <= '9') p++;
+            if (*p == 'H' || *p == 'h') {
+                int count = 0;
+                for (const char* q = num; q < p; q++)
+                    count = count * 10 + (*q - '0');
+                p++; // skip H
+                for (int i = 0; i < count && *p; i++) p++;
+                continue;
+            }
+            p = num; // not a Hollerith — rescan the digits
+        }
+        if (*p == '$') return true;
+        p++;
+    }
+    return false;
+}
+
 // Convert a Fortran FORMAT string to a C printf-style format.
 // e.g. "(I5, F10.3)"  →  "%5d %10.3f"
 //      "(4('one',i2,:))" → "one%2done%2done%2done%2d"
@@ -1273,30 +1320,13 @@ struct write_builder {
 
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
-        // Check if format contains $ (suppress trailing newline).
-        // The $ must NOT be inside a Hollerith constant nH<chars>, otherwise
-        // literal $ characters in Hollerith content (e.g. 1h$) would
-        // incorrectly suppress the newline.
-        if (fm) {
-            for (const char* p = fm; *p; p++) {
-                if (*p == '$') {
-                    // Check $ is NOT inside a Hollerith constant by scanning
-                    // backward: if preceded by digits+H/h, it's part of nH content.
-                    bool inside_hollerith = false;
-                    if (p > fm) {
-                        const char* q = p - 1;
-                        // Skip digits backward
-                        while (q >= fm && *q >= '0' && *q <= '9') q--;
-                        if (q >= fm && (*q == 'H' || *q == 'h')) {
-                            inside_hollerith = true;
-                        }
-                    }
-                    if (!inside_hollerith) {
-                        advance_val = "NO";
-                        break;
-                    }
-                }
-            }
+        // Check if the format contains a TOP-LEVEL $ (the legacy F77
+        // "suppress trailing newline" control).  A $ inside a quoted
+        // character literal (e.g. 'AAA $') or inside a Hollerith constant
+        // (e.g. 1h$) is an ordinary character and does not suppress the
+        // newline — see format_has_dollar_control.
+        if (fm && format_has_dollar_control(fm)) {
+            advance_val = "NO";
         }
         f2c_write_depth++;
         if (f2c_write_depth > 1) _suppressed = true;

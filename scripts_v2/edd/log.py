@@ -73,9 +73,23 @@ def reset_step_ts() -> None:
 
 
 def ts(step_override: float | None = None) -> str:
-    """Combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+    """Combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``.
+
+    ``+step`` is the elapsed time since the previous output line (or the
+    last ``reset_step_ts()``) — it re-arms on every call, so each line
+    shows the delta since the last one.  ``(total)`` keeps accumulating
+    from ``reset_ts()``.  A *step_override* (e.g. a benchmark's own
+    elapsed) is used verbatim and does NOT re-arm the delta clock — it is
+    an independent duration, not an output interval.
+    """
+    global _STEP_TS
     now = time.monotonic()
-    step = step_override if step_override is not None else (now - _STEP_TS)
+    if step_override is not None:
+        step = step_override
+    else:
+        step = now - _STEP_TS
+        # Re-arm the delta clock so the next line shows its own interval.
+        _STEP_TS = now
     total = now - _START_TS
     return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 

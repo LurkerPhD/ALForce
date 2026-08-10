@@ -6,6 +6,7 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <string>
+#include <vector>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -1274,8 +1275,8 @@ struct write_builder {
 
     // ── Parsed format state ──
     std::string pf_full;                 // full printf format string
-    std::string specs[32];
-    std::string spec_prefixes[32];       // literal text before each %
+    std::vector<std::string> specs;      // one entry per data descriptor
+    std::vector<std::string> spec_prefixes;  // literal text before each %
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
     std::string trailing;                // literal text after last spec
@@ -1373,6 +1374,8 @@ struct write_builder {
           first(other.first), prev_char(other.prev_char),
           item_index(other.item_index), col_pos(other.col_pos),
           pf_full(std::move(other.pf_full)),
+          specs(std::move(other.specs)),
+          spec_prefixes(std::move(other.spec_prefixes)),
           nspec(other.nspec), _fmt_no_data(other._fmt_no_data),
           trailing(std::move(other.trailing)),
           trailing_emitted(other.trailing_emitted),
@@ -1395,11 +1398,7 @@ struct write_builder {
           _unformatted_data_start(other._unformatted_data_start),
           _suppressed(other._suppressed)
     {
-        // Move specs arrays
-        for (int i = 0; i < 32; i++) {
-            specs[i] = std::move(other.specs[i]);
-            spec_prefixes[i] = std::move(other.spec_prefixes[i]);
-        }
+        // Move remaining fixed-size member arrays
         for (int i = 0; i < 16; i++) {
             group_trailing[i] = std::move(other.group_trailing[i]);
         }
@@ -1515,13 +1514,13 @@ struct write_builder {
             const char* s = pf_full.c_str();
             // First collect any prefix before first % or special markers
             while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
-            while (*s && nspec < 32) {
+            while (*s) {
                 if (*s == '%') {
                     const char* start = s++;
                     while (*s && !isalpha((unsigned char)*s)) s++;
                     if (*s) s++;
-                    spec_prefixes[nspec] = current_prefix;
-                    specs[nspec] = std::string(start, s - start);
+                    spec_prefixes.push_back(current_prefix);
+                    specs.push_back(std::string(start, s - start));
                     current_prefix.clear();
                     nspec++;
             } else if (static_cast<unsigned char>(*s) == 0x01) {
@@ -1536,8 +1535,8 @@ struct write_builder {
                         if (*s == '-') s++; // negative scale
                         while (*s && *s >= '0' && *s <= '9') s++;
                     }
-                    spec_prefixes[nspec] = current_prefix;
-                    specs[nspec] = std::string("\x01") + spec_type + std::string(start, s - start);
+                    spec_prefixes.push_back(current_prefix);
+                    specs.push_back(std::string("\x01") + spec_type + std::string(start, s - start));
                     current_prefix.clear();
                     nspec++;
                 } else if (*s == '\x02') {
@@ -2698,7 +2697,7 @@ struct sprintf_builder {
     size_t _range_hi = N;             // substring end (1-based, inclusive)
     int nspec = 0;
     int spec_idx = 0;
-    std::string specs[32];
+    std::vector<std::string> specs;
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
@@ -2721,14 +2720,15 @@ struct sprintf_builder {
         // First, collect any literal prefix before the first %
         std::string prefix;
         while (*s && *s != '%') { prefix += *s; s++; }
-        while (*s && nspec < 32) {
+        while (*s) {
             if (*s == '%') {
                 const char* start = s;
                 s++;
                 while (*s && !std::isalpha((unsigned char)*s)) s++;
                 if (*s) s++;
                 // Combine prefix with specifier
-                specs[nspec++] = prefix + std::string(start, s - start);
+                specs.push_back(prefix + std::string(start, s - start));
+                nspec++;
                 prefix.clear();
                 // Collect any literal text after this spec
                 while (*s && *s != '%') { prefix += *s; s++; }

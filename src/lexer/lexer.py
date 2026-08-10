@@ -416,8 +416,16 @@ class FortranLexer:
         Two bare IDENTIFIERs separated by whitespace stay separate tokens.
         The initial word is tracked to detect soft-keyword + keyword merges
         that produce invalid compounds ("case default" → "casedefault").
+
+        The whole run is tried as one keyword first: stepwise merging would
+        otherwise stop at an intermediate sub-keyword ("C O N T I N U E"
+        would lex as "C O N T" + "IN" + "U E" because "I N" is itself the
+        keyword IN).
         """
         _initial_j = j
+        run_end, full_upper = self._full_run_keyword(text, i, j)
+        if full_upper:
+            return run_end, _initial_j
         while True:
             k = j
             while k < len(text) and text[k] in ' \t':
@@ -447,6 +455,41 @@ class FortranLexer:
             else:
                 break
         return j, _initial_j
+
+    def _full_run_keyword(self, text, i, j) -> tuple:
+        """Whole-run keyword join for fixed-form blank-insensitive tokens.
+
+        Returns ``(end, keyword)`` when the blank-stripped join of the
+        initial word and every following pure-alphabetic segment spells a
+        Fortran keyword — e.g. ``C O N T I N U E`` → ("CONTINUE", end after
+        'E').  A trailing non-alphabetic segment (digits, e.g. ``GOT O 340``)
+        is left as a separate token, so the returned end stops at the last
+        alphabetic segment.  Returns ``(j, '')`` when no whole-run keyword
+        exists, leaving the caller's stepwise merge to handle the run.
+        """
+        k = j
+        chars = [text[i:j]]
+        last_alpha_end = j
+        while k < len(text):
+            while k < len(text) and text[k] in ' \t':
+                k += 1
+            if k >= len(text):
+                break
+            if not (text[k].isalnum() or text[k] == "_"):
+                break
+            k2 = k
+            while k2 < len(text) and (text[k2].isalnum() or text[k2] == "_"):
+                k2 += 1
+            seg = text[k:k2]
+            if not seg.isalpha():
+                break
+            chars.append(seg)
+            last_alpha_end = k2
+            k = k2
+        joined = ''.join(chars).upper()
+        if joined in FORTRAN_KEYWORDS:
+            return last_alpha_end, joined
+        return j, ''
 
     def _finalize_identifier_word(self, text, i, j, _initial_j) -> tuple:
         """Strip internal spaces and roll back invalid soft-keyword merges."""

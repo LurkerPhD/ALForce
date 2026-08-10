@@ -20,8 +20,10 @@ Design principles:
     are computed fresh by the NASTRAN binary.
   - Restart chain dependencies are explicit in TEST_DEPENDENCIES.
     The chain runs all prerequisite tests in order, forwarding .sof1 files.
-  - Each test's fresh output is compared against the golden .out in
-    verification/ (or Archive/demoout/ as fallback).
+  - Each test's fresh output is compared against the golden .out in the
+    baseline dir given via --baseline (e.g. build_nastran/origin).  The
+    bundled verification/ tree holds inputs only and is never used as a
+    golden source.
 """
 
 import sys
@@ -209,7 +211,9 @@ def compare_outputs(gen_text, base_text, rtol=0.05):
 def find_tests(pattern=None, baseline_dir=None):
     """Discover tests by .inp files in verification/.  Does NOT require .out files.
 
-    Golden .out files are looked up in *baseline_dir* (default: verification/ itself).
+    Golden .out files are looked up in *baseline_dir* only.  The bundled
+    verification/ tree holds inputs only — golden outputs must come from a
+    baseline dir (e.g. build_nastran/origin via --baseline).
     """
     verif = NASTRAN_ROOT / 'verification'
     dirs = sorted(d for d in verif.iterdir()
@@ -218,8 +222,7 @@ def find_tests(pattern=None, baseline_dir=None):
         dirs = sorted(verif.glob(pattern))
 
     tests = []
-    archive_out = verif / 'Archive' / 'demoout'
-    baseline_dir = Path(baseline_dir) if baseline_dir else verif
+    baseline_dir = Path(baseline_dir) if baseline_dir else None
     for d in dirs:
         name = d.name
         stem = name.lower().replace('-', '')
@@ -228,16 +231,15 @@ def find_tests(pattern=None, baseline_dir=None):
         if not inp.exists():
             continue
 
-        # Look for golden .out in baseline_dir/<name>/, fall back to verification/ Archive
-        out = baseline_dir / name / f'{stem}.out'
-        if not out.exists():
-            out = archive_out / f'{stem}.out'
+        # Golden .out only from the explicit baseline dir (never from the
+        # bundled verification/ tree, which holds inputs only).
+        out = (baseline_dir / name / f'{stem}.out') if baseline_dir else None
 
         tests.append({
             'name': name,
             'dir': d,
             'inp': inp,
-            'output_golden': out if out.exists() else None,
+            'output_golden': out if (out and out.exists()) else None,
         })
     return tests
 
@@ -472,7 +474,9 @@ def main():
                    help='Continue to next test after a failure instead of skipping to next repeat')
     p.add_argument('--baseline', '-b', type=str, default=None,
                    help='Baseline directory with golden .out files '
-                        '(default: benchmarks/NASTRAN-95/benchmark_results)')
+                        '(default: benchmarks/NASTRAN-95/benchmark_results; '
+                        'must exist — the bundled verification/ tree is never '
+                        'used as a golden source)')
     args = p.parse_args()
 
     nastran_exe = Path(args.nastran_exe).resolve()
@@ -484,13 +488,19 @@ def main():
     results_dir = nastran_exe.parent.parent / 'benchmark_results'
     work_base = results_dir / 'work'
 
-    # Resolve baseline directory
+    # Resolve baseline directory.  Golden .out files must come from an
+    # explicit baseline dir (e.g. build_nastran/origin via --baseline);
+    # the bundled verification/ tree holds inputs only and is never used
+    # as a golden source.
     if args.baseline:
         baseline_dir = Path(args.baseline).resolve()
     else:
         baseline_dir = NASTRAN_ROOT / 'benchmark_results'
     if not baseline_dir.exists():
-        baseline_dir = NASTRAN_ROOT / 'verification'
+        print(f"ERROR: baseline directory not found: {baseline_dir}")
+        print("  Golden .out files must be provided via --baseline "
+              "(e.g. --baseline build_nastran/origin).")
+        sys.exit(1)
 
     # ── Discover tests ──
     tests = find_tests(args.test, baseline_dir=baseline_dir)

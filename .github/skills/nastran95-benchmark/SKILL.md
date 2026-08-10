@@ -94,10 +94,11 @@ Tests are found under `benchmarks/NASTRAN-95/verification/`. Each test directory
 | File | Required | Description |
 |------|----------|-------------|
 | `{test_name}.inp` | ✅ Yes | NASTRAN input file (lowercase, no dashes) |
-| `{test_name}.out` | ❌ No | Baseline output file (for comparison) |
 | Other files | ❌ No | `RSCARDS`, `COS*`, `.optp`, `.dic`, `.sof*` — copied to work dir |
 
-Baseline `.out` files may also reside in `verification/Archive/demoout/` as a fallback.
+The bundled `verification/` tree holds **inputs only** — golden `.out` files
+are never read from it.  Golden outputs must be supplied via `--baseline`
+(e.g. `--baseline build_nastran/origin`, the generated pure-Fortran goldens).
 
 ### Blacklist
 

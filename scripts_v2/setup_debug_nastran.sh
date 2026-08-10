@@ -38,7 +38,6 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # ── Paths ─────────────────────────────────────────────────────
 NASTRAN_ROOT="$PROJECT_ROOT/benchmarks/NASTRAN-95"
 INP_DIR="$NASTRAN_ROOT/verification/Archive/inp"
-OUT_DIR="$NASTRAN_ROOT/verification/Archive/demoout"
 NASTRAN_NML="$NASTRAN_ROOT/bin/nastran.nml"
 SCRATCH="$NASTRAN_ROOT/scratch"
 
@@ -91,11 +90,14 @@ for f in "$INP_DIR/${STEM}"*; do
     fi
 done
 
-# Copy baseline output (for manual diff, if exists)
-BASELINE="$OUT_DIR/${STEM}.out"
+# Copy baseline output (for manual diff, if exists) from the generated
+# origin golden dir (build_nastran/origin); the bundled verification/ tree
+# holds inputs only.
+ORIGIN_DIR="$PROJECT_ROOT/build_nastran/origin"
+BASELINE="$ORIGIN_DIR/$TEST_NAME/${STEM}.out"
 if [[ -f "$BASELINE" ]]; then
     cp "$BASELINE" "$DEBUG_DIR/baseline.out"
-    echo "  Baseline: $(basename $BASELINE) (copied)"
+    echo "  Baseline: $(basename $BASELINE) (copied from origin)"
 fi
 
 # ── Update current_cpp/current_fort symlink ───────────────────

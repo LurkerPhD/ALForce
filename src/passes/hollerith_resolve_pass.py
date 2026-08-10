@@ -99,7 +99,7 @@ def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
     if sym is None:
         return False
 
-    cpp_type = getattr(sym, 'cpp_type', None)
+    cpp_type = _unwrap_array_element_type(getattr(sym, 'cpp_type', None))
     if cpp_type is None:
         return False
 
@@ -185,6 +185,20 @@ def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
     return False
 
 
+def _unwrap_array_element_type(cpp_type: Optional[CppType]) -> Optional[CppType]:
+    """Unwrap a CppArrayType to its element type (scalars pass through).
+
+    A HOLLERITH literal stored into an array element must be annotated with
+    the *element* type: ``REAL HEAD(2,4)`` / ``4HAPPL`` → ``f2c_real`` so
+    lowering emits ``f2c::hollerith<f2c_real>`` (bit-pattern memcpy) instead
+    of ``f2c::hollerith<f2c_integer>`` (integral bit-shift, destroyed by the
+    int→float conversion on assignment into a REAL array element).
+    """
+    if isinstance(cpp_type, CppArrayType):
+        return cpp_type.element_type
+    return cpp_type
+
+
 def _assignment_element_type(assignment: HirAssignment,
                              global_symbols: dict) -> Optional[CppType]:
     """Resolve the element cpp_type of an assignment target.
@@ -205,10 +219,7 @@ def _assignment_element_type(assignment: HirAssignment,
     sym = global_symbols.get(raw_name)
     if sym is None:
         return None
-    cpp_type = getattr(sym, 'cpp_type', None)
-    if isinstance(cpp_type, CppArrayType):
-        cpp_type = cpp_type.element_type
-    return cpp_type
+    return _unwrap_array_element_type(getattr(sym, 'cpp_type', None))
 
 
 def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,

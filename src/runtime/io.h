@@ -1367,21 +1367,20 @@ inline read_builder read(int unit) {
 // string.  Mirrors the WRITE-side overloads in write.h.
 template<int N>
 inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
-    static thread_local char _fmt_buf[65];  // enough for reasonable format (8 int64 = 64 chars + NUL)
-    int pos = 0;
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
     int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+    for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)) && pos < 64; ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
-            _fmt_buf[pos++] = c;
+            _fmt_buf.push_back(c);
         }
     }
     // Trim trailing spaces
-    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
-    _fmt_buf[pos] = '\0';
-    return read_builder(units().get_fp(unit), _fmt_buf, unit);
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // ── Hollerith format from REAL array ──
@@ -1390,23 +1389,22 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
 // <f2c_real>).  Decode the bytes back into a format string.
 template<int N>
 inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
-    static thread_local char _fmt_buf[65];  // enough for reasonable format
-    int pos = 0;
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
     int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap && pos < 64; ++ai) {
+    for (int ai = 0; ai < cap; ++ai) {
         f2c_real fval = fmt_arr[ai];
         char bytes[sizeof(f2c_real)];
         std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real) && pos < 64; ++bi) {
+        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
-            _fmt_buf[pos++] = c;
+            _fmt_buf.push_back(c);
         }
     }
     // Trim trailing spaces
-    while (pos > 0 && _fmt_buf[pos - 1] == ' ') --pos;
-    _fmt_buf[pos] = '\0';
-    return read_builder(units().get_fp(unit), _fmt_buf, unit);
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
 // ── Character array format ──

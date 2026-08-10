@@ -23,7 +23,8 @@ from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
     CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
-    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda)
+    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda,
+    CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
     CppTemplateType, KIND_COMMON_REF)
@@ -1494,18 +1495,45 @@ class LowerToCppIRPass(Pass):
         # Remove redundant assignments for SAVE variables that have init values
         # (the init is already in the file-scope static declaration).  Only
         # remove assignments whose right side is a literal matching the init
-        # value, NOT regular runtime assignments like `num = num + 1`.
+        # value AND whose target is still provably holding that value (no
+        # intervening write).  A later identical assignment — e.g. `X = 5`
+        # after `X = 7` with DATA X/5/ — is a real runtime write restoring
+        # the initial state and must be kept.  Regular runtime assignments
+        # like `num = num + 1` never match.
         from src.cpp_ir.expressions import CppLiteral, CppInitializerList
-        body = [s for s in body
-                if not (isinstance(s, CppExprStmt)
-                        and isinstance(getattr(s, 'expr_obj', None), CppBinaryOp)
-                        and isinstance(getattr(s.expr_obj, 'left', None), CppVariableRef)
-                        and s.expr_obj.left.name.lower() in save_vars_with_init
-                        and isinstance(getattr(s.expr_obj, 'right', None),
-                                       (CppLiteral, CppInitializerList))
-                        and s.expr_obj.right.render().strip()
-                            == save_var_init_vals.get(
-                                s.expr_obj.left.name.lower(), None))]
+        from src.cpp_ir.transform import _ASSIGN_OP
+        written: set = set()
+        new_body = []
+        for s in body:
+            eo = getattr(s, 'expr_obj', None)
+            if (isinstance(s, CppExprStmt)
+                    and isinstance(eo, CppBinaryOp)
+                    and eo.op == _ASSIGN_OP
+                    and isinstance(getattr(eo, 'left', None), CppVariableRef)
+                    and eo.left.name.lower() in save_vars_with_init):
+                vn = eo.left.name.lower()
+                rhs = getattr(eo, 'right', None)
+                if (isinstance(rhs, (CppLiteral, CppInitializerList))
+                        and rhs.render().strip()
+                            == save_var_init_vals.get(vn, None)
+                        and vn not in written):
+                    continue  # redundant — init already sets this value
+                written.add(vn)
+                new_body.append(s)
+            else:
+                # A statement that may write an init variable (call, control
+                # flow, READ, ...) disqualifies it from further dedup.
+                # Internal-file WRITE (WRITE(buf, ...)) writes its target
+                # variable; external WRITE is read-only.
+                if isinstance(s, CppWriteStmt):
+                    if s.internal_file:
+                        _bname = s.internal_file.split("(")[0].strip().lower()
+                        if _bname in save_vars_with_init:
+                            written.add(_bname)
+                elif not isinstance(s, CppVarDecl):
+                    written.update(save_vars_with_init)
+                new_body.append(s)
+        body = new_body
         return body
 
     def _unit_common_exclusions(self, hu, ctx, is_prog, is_mod):

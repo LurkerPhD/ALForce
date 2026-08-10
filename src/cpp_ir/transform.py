@@ -294,7 +294,10 @@ def apply_data_inits(
       and mark it ``is_static=True``.
 
     Also deduplicates simple ``name = literal;`` statements that are already
-    covered by DATA initialization.
+    covered by DATA initialization — but only while the variable is still
+    provably holding its DATA value (no intervening write).  A later
+    identical assignment (e.g. ``X = 5`` after ``X = 7`` with DATA X/5/) is a
+    real runtime write restoring the initial state and must be kept.
 
     ``is_commontype_fn`` is a callable ``(cpp_type) -> bool`` that returns
     True if the type is a COMMON reference type.  Defaults to always False.
@@ -305,15 +308,47 @@ def apply_data_inits(
         return body
 
     new_body: List[CppStatement] = []
+    written: Set[str] = set()  # DATA vars written by an executable statement
     for s in body:
         if isinstance(s, CppVarDecl) and s.name.lower() in local_data_inits:
+            # Expanded DATA-init assignments (COMMON/array/reference cases)
+            # are initialization, not runtime writes — appended directly and
+            # excluded from the dedup/written tracking below.
             new_body.extend(_apply_data_init_to_decl(
                 s, local_data_inits[s.name.lower()], is_commontype_fn))
         elif isinstance(s, CppExprStmt):
-            deduped = _dedup_data_init_stmt(s, local_data_inits)
-            if deduped is not None:
-                new_body.append(deduped)
+            eo = s.expr_obj
+            if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
+                    and isinstance(eo.left, CppVariableRef)
+                    and eo.left.name.lower() in local_data_inits):
+                vn = eo.left.name.lower()
+                dv = local_data_inits[vn]
+                # Function-call DATA inits (f2c::hollerith) can't be static
+                # initializers — the body assignment must always be kept.
+                if (isinstance(eo.right, CppLiteral)
+                        and eo.right.value.strip() == dv
+                        and vn not in written
+                        and '(' not in dv.lstrip()):
+                    continue  # redundant — DATA init already sets this value
+                written.add(vn)
+            else:
+                # Side-effecting expression (call, compound assign, ...): may
+                # write a DATA variable — conservatively disqualify dedup.
+                written.update(local_data_inits.keys())
+            new_body.append(s)
+        elif isinstance(s, CppWriteStmt):
+            # Internal-file WRITE (WRITE(buf, ...)) writes the target
+            # variable — track its base name so a later identical restore
+            # assignment is not mistaken for a redundant DATA dedup.
+            if s.internal_file:
+                written.add(s.internal_file.split("(")[0].strip().lower())
+            new_body.append(s)  # external WRITE is read-only
+        elif isinstance(s, CppVarDecl):
+            new_body.append(s)  # fresh declaration — no write tracking
         else:
+            # Control flow / READ / other statement: may write a DATA
+            # variable — conservatively disqualify dedup.
+            written.update(local_data_inits.keys())
             new_body.append(s)
     return new_body
 
@@ -342,24 +377,6 @@ def _apply_data_init_to_decl(s, dv, is_commontype_fn) -> list:
     s.is_static = True
     s.init_expr = CppLiteral(value=dv)
     return [s]
-
-
-def _dedup_data_init_stmt(s, local_data_inits) -> Optional[CppStatement]:
-    """Dedup a ``name = literal;`` statement already covered by DATA init."""
-    eo = s.expr_obj
-    if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
-            and isinstance(eo.left, CppVariableRef)
-            and eo.left.name.lower() in local_data_inits
-            and isinstance(eo.right, CppLiteral)):
-        vn = eo.left.name.lower()
-        dv = local_data_inits[vn]
-        if eo.right.value.strip() == dv:
-            # For function-call DATA inits (f2c::hollerith), keep the body
-            # assignment — the declaration may have been hoisted to file
-            # scope, making the init unavailable as a static initializer.
-            if '(' not in dv.lstrip():
-                return None  # skip — already covered by DATA init
-    return s
 
 
 def insert_assign_tracking_var(

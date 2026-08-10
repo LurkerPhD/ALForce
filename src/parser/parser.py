@@ -1834,8 +1834,11 @@ class FortranParser(_ExprMixin):
         if after_keyword.kind != TokenKind.DELIMITER \
                 or after_keyword.value != "(":
             return False
-        if value == "MODULE":
-            return True  # MODULE(3) = expr is an array assignment
+        if value in ("MODULE", "USE"):
+            # MODULE(3) = expr / USE(1) = expr are array assignments: both
+            # statement forms (MODULE name / USE module_name) take a unit
+            # name, which can never start with an opening paren.
+            return True
         if value in _TYPE_ASSIGNMENT_KEYWORDS:
             # TYPE(1) = expr / REAL(1) = expr are array assignments; TYPE(foo)
             # :: var / REAL(kind=4) :: var are declarations.  Only the former

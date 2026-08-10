@@ -10,3 +10,4 @@ is standalone and must not import ``src.type_mapping`` or ``src.cpp_ir``.
 F2C_ARG_WRAPPER = "f2c_arg"
 F2C_INTEGER_CTOR = "f2c_integer"
 F2C_REAL_CTOR = "f2c_real"
+F2C_LOGICAL_CTOR = "f2c_logical"

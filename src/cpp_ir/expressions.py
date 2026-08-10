@@ -13,6 +13,7 @@ from src.abi.names import (
     F2C_ARG_WRAPPER,
     F2C_INTEGER_CTOR,
     F2C_REAL_CTOR,
+    F2C_LOGICAL_CTOR,
 )
 
 
@@ -104,6 +105,11 @@ class CppF2CArg(CppExpression):
         # function operand is already f2c_*-typed and propagates the width.
         if self._is_integer_literal_expr(self.inner):
             return f"{F2C_ARG_WRAPPER}({F2C_INTEGER_CTOR}({inner_str}))"
+        # LOGICAL literals lower to C++ bool (1 byte); widen to f2c_logical
+        # (4/8 bytes) so the ABI temporary matches the Fortran LOGICAL dummy's
+        # storage — otherwise the callee reads uninitialized high bytes.
+        if self._is_logical_literal_expr(self.inner):
+            return f"{F2C_ARG_WRAPPER}({F2C_LOGICAL_CTOR}({inner_str}))"
         if self._is_float_literal(inner_str):
             return f"{F2C_ARG_WRAPPER}({F2C_REAL_CTOR}({inner_str}))"
         return f"{F2C_ARG_WRAPPER}({inner_str})"
@@ -127,6 +133,28 @@ class CppF2CArg(CppExpression):
                 cls._is_integer_literal_expr(e.left) and cls._is_integer_literal_expr(e.right)
         if isinstance(e, CppParenExpr):
             return cls._is_integer_literal_expr(e.inner)
+        return False
+
+    @classmethod
+    def _is_logical_literal_expr(cls, e) -> bool:
+        """True if e is a CppIR expression built solely from LOGICAL literals.
+
+        Covers bare literals (true, false) and logical expressions over them
+        (!true, true && false).  Any non-literal operand yields a f2c_logical
+        result (via the runtime operators) or a C++ bool of matching width,
+        so no widening is needed there.
+        """
+        if e is None:
+            return False
+        if isinstance(e, CppLiteral):
+            return e.lit_type == "LOGICAL" and e.value in ("true", "false")
+        if isinstance(e, CppUnaryOp):
+            return e.op == "!" and cls._is_logical_literal_expr(e.operand)
+        if isinstance(e, CppBinaryOp):
+            return e.op in (" && ", " || ") and \
+                cls._is_logical_literal_expr(e.left) and cls._is_logical_literal_expr(e.right)
+        if isinstance(e, CppParenExpr):
+            return cls._is_logical_literal_expr(e.inner)
         return False
 
     @staticmethod

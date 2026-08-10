@@ -89,6 +89,19 @@ struct F2cGfcStParameterInquire {
 
 extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
 
+// ifort runtime marker — resolves to a non-NULL address iff the program is
+// linked with libifcore (ifort-compiled Fortran main).  `for_open` is the
+// entry every ifort OPEN() statement references, so it is always pulled in
+// by the Fortran main's linker.  Used to gate the fd-table scan in
+// _sync_fortran_stdin(): a pure-C++ program links no Fortran runtime, so
+// the scan must not run there (it could adopt an unrelated file).  Only
+// existence is probed; the function is never called.
+extern "C" void for_open() __attribute__((weak));
+
+inline bool _ifort_runtime_present() {
+    return for_open != nullptr;
+}
+
 static_assert(sizeof(F2cGfcStParameterCommon) == 48,
               "gfortran st_parameter_common layout mismatch");
 static_assert(offsetof(F2cGfcStParameterInquire, opened) == 56,
@@ -322,34 +335,145 @@ public:
     // pre-wires unit 5 to stdin; when the gfortran runtime has
     // redirected it to a real file, adopt that file so C++ READ(5)
     // reads the same data the Fortran main opened.
+    //
+    // The adopted stream must SHARE the Fortran runtime's file offset:
+    // reopening the file with fopen() yields an independent FILE* whose
+    // offset starts at 0, so the gfortran runtime's own unit-5 stream is
+    // never advanced and a later Fortran READ(5) re-reads the first
+    // record (NASTRAN ffhelp D01-04-1A: C++ ffread reads unit 5, then the
+    // Fortran INPUT module reads it again → "Bad value during integer
+    // read").  Sharing the Fortran runtime's own descriptor (dup + fdopen,
+    // unbuffered) keeps one kernel file offset for both sides.
     void _sync_fortran_stdin() {
-        if (!_gfortran_st_inquire) return;  // not linked with gfortran
-        char name_buf[512];
-        memset(name_buf, ' ', sizeof(name_buf));
-        int32_t opened = 0;
-        F2cGfcStParameterInquire iq;
-        memset(&iq, 0, sizeof(iq));
-        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED | F2C_IOPARM_INQUIRE_HAS_NAME;
-        iq.common.unit = 5;
-        iq.opened = &opened;
-        iq.name = name_buf;
-        iq.name_len = sizeof(name_buf);
-        _gfortran_st_inquire(&iq);
-        if (!opened) return;
-        // Trim Fortran blank padding.
-        size_t len = iq.name_len;
-        while (len > 0 && name_buf[len - 1] == ' ') --len;
-        std::string nm(name_buf, len);
-        // Preconnected unit 5 still points at stdin → nothing to adopt.
-        if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
-        // Verify the file is openable before adopting it — open_unit()
-        // closes the current connection first, so a failed fopen would
-        // leave unit 5 disconnected.  Keep stdin as the fallback.
+        std::string nm;
+        if (_gfortran_st_inquire) {  // gfortran-only: resolve the filename
+            char name_buf[512];
+            memset(name_buf, ' ', sizeof(name_buf));
+            int32_t opened = 0;
+            F2cGfcStParameterInquire iq;
+            memset(&iq, 0, sizeof(iq));
+            iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED | F2C_IOPARM_INQUIRE_HAS_NAME;
+            iq.common.unit = 5;
+            iq.opened = &opened;
+            iq.name = name_buf;
+            iq.name_len = sizeof(name_buf);
+            _gfortran_st_inquire(&iq);
+            if (!opened) return;
+            // Trim Fortran blank padding.
+            size_t len = iq.name_len;
+            while (len > 0 && name_buf[len - 1] == ' ') --len;
+            nm.assign(name_buf, len);
+            // Preconnected unit 5 still points at stdin → nothing to adopt.
+            if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+        }
+#ifndef _WIN32
+        if (!nm.empty()) {
+            // Share the Fortran runtime's own fd for this file (located by
+            // inode — gfortran opens it on the lowest free fd, not fd 5).
+            FILE* fp = _adopt_fortran_fd(nm);
+            if (fp) {
+                units_[5] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
+                units_[5].is_open = true;
+                return;
+            }
+        } else if (_ifort_runtime_present()) {
+            // ifort: no INQUIRE bridge (libifcore has no public unit→file
+            // query).  Locate the file the Fortran runtime opened as unit 5
+            // by scanning the descriptor table for the one regular external
+            // file the C++ UnitManager does not already own.  Fortran
+            // preconnects unit 5 to stdin; once the Fortran main has done
+            // OPEN(5, FILE=...) the redirected file is the only external
+            // input at the moment a converted subroutine first reads it
+            // (the mixed-build gap test: data.txt).  When the fd table is
+            // ambiguous (several candidate files) keep stdin rather than
+            // guess — a later Fortran READ(5) still owns the real stream.
+            // Guarded by the ifort-runtime marker so a pure-C++ program
+            // (no Fortran runtime linked) never adopts an unrelated file.
+            // The scan runs once: the Fortran main opens unit 5 before any
+            // converted subroutine reads it, so the fd table is settled by
+            // the first READ(5).
+            if (_unit5_sync_attempted) return;
+            _unit5_sync_attempted = true;
+            std::string candidate;
+            for (int fd = 3; fd < 1024; ++fd) {
+                struct stat fst;
+                if (fstat(fd, &fst) != 0) continue;
+                if (!S_ISREG(fst.st_mode)) continue;
+                if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
+                char link[512];
+                ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(),
+                                     link, sizeof(link) - 1);
+                if (n <= 0) continue;
+                link[n] = '\0';
+                if (!candidate.empty()) return;  // ambiguous → keep stdin
+                candidate.assign(link, n);
+            }
+            if (!candidate.empty()) {
+                FILE* fp = _adopt_fortran_fd(candidate);
+                if (fp) {
+                    units_[5] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
+                    units_[5].is_open = true;
+                    return;
+                }
+            }
+        }
+#endif
+        // Fallback (no shared fd found): verify the file is openable before
+        // adopting it — open_unit() closes the current connection first, so
+        // a failed fopen would leave unit 5 disconnected.  Keep stdin as
+        // the fallback.  Reopening yields an independent offset, which is
+        // only correct when the Fortran side never reads unit 5 again.
+        if (nm.empty()) return;
         FILE* test_fp = fopen(nm.c_str(), "r");
         if (!test_fp) return;
         fclose(test_fp);
-        // Fortran redirected unit 5 to a real file → adopt it.
         open_unit(5, nm.c_str(), "SEQUENTIAL", "FORMATTED", "UNKNOWN");
+    }
+
+    // True when `fd` belongs to a file the C++ UnitManager already opened
+    // (any unit), matched by st_dev/st_ino like _adopt_fortran_fd.
+    bool _fd_owned_by_us(int fd) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) return false;
+        for (const auto& kv : units_) {
+            if (!kv.second.is_open || kv.second.fp == nullptr) continue;
+            int ofd = fileno(kv.second.fp);
+            if (ofd < 0) continue;
+            struct stat ost;
+            if (fstat(ofd, &ost) == 0 &&
+                ost.st_dev == st.st_dev && ost.st_ino == st.st_ino)
+                return true;
+        }
+        return false;
+    }
+
+    // Locate the file descriptor the Fortran runtime opened for `nm`
+    // (matched by st_dev/st_ino) and return a shared, unbuffered FILE*
+    // over a dup() of it.  Both runtimes then read through one kernel
+    // file offset, so a C++ READ(5) advances the position a later
+    // Fortran READ(5) continues from.  Returns nullptr when no match.
+    FILE* _adopt_fortran_fd(const std::string& nm) {
+        struct stat st;
+        if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
+        // Scan the descriptor table for an fd pointing at the same file.
+        // gfortran/ifort open external units on the lowest free fd (not the
+        // unit number), so the match is by st_dev/st_ino.  1024 covers any
+        // realistic fd count (RLIMIT_NOFILE default) at ~1µs per fstat,
+        // once per unit-5 adoption.
+        for (int fd = 3; fd < 1024; ++fd) {
+            struct stat fst;
+            if (fstat(fd, &fst) != 0) continue;
+            if (!S_ISREG(fst.st_mode)) continue;
+            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) {
+                int dupfd = dup(fd);
+                if (dupfd < 0) return nullptr;
+                FILE* fp = fdopen(dupfd, "r");
+                if (!fp) { close(dupfd); return nullptr; }
+                setbuf(fp, NULL);  // no stdio pre-read: keep the shared offset exact
+                return fp;
+            }
+        }
+        return nullptr;
     }
 
     // ── Sync C stdout with Fortran's unit 6 ──
@@ -494,6 +618,11 @@ public:
 private:
     UnitManager() { init_defaults(); }
     std::unordered_map<int, UnitInfo> units_;
+    // Set after the first ifort unit-5 fd-table scan, so a failed/ambiguous
+    // sync is not re-scanned on every READ(5).  The Fortran main opens
+    // unit 5 before any converted subroutine reads it, so the fd table is
+    // settled by the first scan.
+    bool _unit5_sync_attempted = false;
 };
 
 // Convenience global accessor

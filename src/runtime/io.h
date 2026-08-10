@@ -1271,11 +1271,21 @@ struct read_builder {
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                     clearerr(fp);
                 } else {
+                    // Look ahead one character: if the record ended exactly
+                    // here, drop the '\n' consumed by the record read; if a
+                    // data character follows, rewind so the next READ sees it.
+                    // The rewind must restore the UNDERLYING kernel offset,
+                    // not just stdio's pushback: unit_manager's shared-fd
+                    // adopt path (dup + fdopen + setbuf(NULL)) has no stdio
+                    // buffer, so ungetc() leaves the shared file offset
+                    // advanced and desyncs a Fortran runtime that continues
+                    // reading the same descriptor.
                     int c = fgetc(fp);
                     if (c == EOF) {
                         clearerr(fp);
                     } else if (c != '\n') {
-                        ungetc(c, fp);
+                        if (fseeko(fp, -1, SEEK_CUR) != 0)
+                            ungetc(c, fp);
                     }
                 }
             }

@@ -1148,6 +1148,13 @@ struct read_builder {
                                 processed[i] == 'd' || processed[i] == 'D')
                                 has_exponent = true;
                         }
+                        // Fortran D edit descriptor: the exponent marker may be
+                        // 'D'/'d' (e.g. D26.17 writes 0.10000000000000001D+01),
+                        // which strtod does not accept. Normalize D/d exponents
+                        // to E so the field parses like gfortran/ifort.
+                        for (int i = 0; processed[i]; i++)
+                            if (processed[i] == 'd' || processed[i] == 'D')
+                                processed[i] = 'E';
                         char* end = nullptr;
                         double v = std::strtod(processed, &end);
                         bool complete = true;
@@ -1190,12 +1197,15 @@ struct read_builder {
                     }
                     }
                     if (n < 1 && item_index > 0) {
-                        // Zero on subsequent specs (Fortran record exhaustion)
+                        // Zero on subsequent specs (Fortran record exhaustion).
+                        // The failing branch above already advanced the field
+                        // width (_record_offset += w) — a formatted data edit
+                        // descriptor consumes exactly w characters regardless
+                        // of parse success, so do not advance again here.
                         if constexpr (std::is_integral_v<T>)
                             val = 0;
                         else if constexpr (std::is_floating_point_v<T>)
                             val = 0;
-                        _record_offset += w;
                     }
                 }
                 ++item_index;

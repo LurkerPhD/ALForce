@@ -35,7 +35,12 @@ constexpr int F2C_SIGD_R8 = 15;
 // Fortran (ifort) suppresses I/O from functions called within I/O
 // statements. This counter tracks write nesting depth; nested writes
 // (depth > 1) are silently suppressed to match ifort behavior.
-static thread_local int f2c_write_depth = 0;
+// NOTE: must be `inline` (C++17), not `static`: the write_builder
+// ctor/dtor are inline functions whose COMDAT instance the linker
+// binds to one TU, but a `static` (internal-linkage) variable is
+// per-TU, so ctor and dtor could touch different copies and the
+// depth would leak (nested WRITEs get spuriously suppressed).
+inline thread_local int f2c_write_depth = 0;
 
 // ── Nested-write detection for record advance ──
 

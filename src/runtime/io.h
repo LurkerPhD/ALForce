@@ -398,6 +398,7 @@ struct read_builder {
     // ── Record-based read state ──
     char _record_buf[1024];
     int _record_offset = 0;
+    int _record_len = 0;               // actual bytes in _record_buf (trailing newline excluded)
 
     // ── BN/BZ blank mode and P-scale factor ──
     int _blank_mode = 0;             // 0=default, 1=BN (blanks nullified), 2=BZ (blanks as zeros)
@@ -415,10 +416,10 @@ struct read_builder {
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _blank_mode = 0; _scale_factor = 0; }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; }
+    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; }
 
     read_builder(const read_builder&) = delete;
     read_builder& operator=(const read_builder&) = delete;
@@ -428,7 +429,8 @@ struct read_builder {
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
-          _record_offset(other._record_offset), _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
+          _record_offset(other._record_offset), _record_len(other._record_len),
+          _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
@@ -453,6 +455,7 @@ struct read_builder {
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
+            _record_len = other._record_len;
             _blank_mode = other._blank_mode;
             _scale_factor = other._scale_factor;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
@@ -581,6 +584,22 @@ struct read_builder {
 
     bool ok() const { return !read_error; }
     bool was_eof() const { return end_of_file; }
+    // Read one sequential record into _record_buf, returning the number of
+    // bytes read (trailing newline excluded), or 0 when the stream is at
+    // EOF/error (caller distinguishes via feof()/ferror()).
+    // Unlike fgets()+strlen(), this counts NUL bytes, so the true record
+    // length is known for binary (Hollerith A4/A8) data.
+    int _read_sequential_record() {
+        int n = 0;
+        int c;
+        while (n < (int)sizeof(_record_buf) - 1) {
+            c = fgetc(fp);
+            if (c == EOF || c == '\n') break;
+            _record_buf[n++] = (char)c;
+        }
+        _record_buf[n] = '\0';
+        return n;
+    }
     // Read and discard one record (for READ with no data items).
     // After this call, was_eof() reflects EOF status.
     void _consume_record() {
@@ -597,6 +616,8 @@ struct read_builder {
             int _rlen = _rd_info.recl > 0 ? _rd_info.recl : (int)sizeof(_record_buf) - 1;
             if (_rlen > (int)sizeof(_record_buf) - 1) _rlen = sizeof(_record_buf) - 1;
             size_t _got = fread(_record_buf, 1, _rlen, fp);
+            _record_buf[_got] = '\0';
+            _record_len = (int)_got;
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
                 if (!end_of_file) {
@@ -606,18 +627,16 @@ struct read_builder {
             } else {
                 clearerr(fp);
             }
-        } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-            end_of_file = feof(fp) != 0;
-            if (!end_of_file) {
+        } else {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && feof(fp)) {
+                end_of_file = true;
+            } else if (ferror(fp)) {
                 read_error = true;
                 iostat_ptr.assign(5005);
+            } else {
+                clearerr(fp);
             }
-        } else {
-            // Success: strip newline and clear EOF
-            size_t len = strlen(_record_buf);
-            if (len > 0 && _record_buf[len-1] == '\n')
-                _record_buf[len-1] = '\0';
-            clearerr(fp);
         }
     }
     // ── Read next sequential record from fp into _record_buf ──
@@ -625,6 +644,7 @@ struct read_builder {
     // Returns true on success, false on EOF/error (sets flags).
     bool _read_next_record() {
         _record_buf[0] = '\0';
+        _record_len = 0;
         if (rec_num != 0) {
             rec_num++;
             _seek_to_record();
@@ -634,6 +654,7 @@ struct read_builder {
             size_t _got = fread(_record_buf, 1, _rl, fp);
             _record_buf[_got] = '\0';
             while (_got > 0 && _record_buf[_got - 1] == ' ') _record_buf[--_got] = '\0';
+            _record_len = (int)_got;
             if (_got == 0) {
                 end_of_file = feof(fp) != 0;
                 if (end_of_file) iostat_ptr.assign(-1);
@@ -644,19 +665,19 @@ struct read_builder {
                 return false;
             }
             clearerr(fp);
-        } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-            end_of_file = feof(fp) != 0;
-            if (end_of_file) iostat_ptr.assign(-1);
-            else {
+        } else {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && feof(fp)) {
+                end_of_file = true;
+                iostat_ptr.assign(-1);
+                return false;
+            }
+            if (ferror(fp)) {
                 read_error = true;
                 iostat_ptr.assign(5005);
+                return false;
             }
-            return false;
-        } else {
             clearerr(fp);
-            size_t len = strlen(_record_buf);
-            if (len > 0 && _record_buf[len-1] == '\n')
-                _record_buf[len-1] = '\0';
         }
         return true;
     }
@@ -831,6 +852,7 @@ struct read_builder {
             if (item_index == 0) {
                 _record_buf[0] = '\0';
                 _record_offset = 0;
+                _record_len = 0;
                 if (rec_num != 0) {
                     // Direct access: seek to record and read fixed recl bytes
                     _seek_to_record();
@@ -841,6 +863,7 @@ struct read_builder {
                     _record_buf[_got] = '\0';
                     // Strip trailing spaces (Fortran pads records with spaces)
                     while (_got > 0 && _record_buf[_got - 1] == ' ') _record_buf[--_got] = '\0';
+                    _record_len = (int)_got;
                     if (_got == 0) {
                         end_of_file = feof(fp) != 0;
                         if (end_of_file) {
@@ -851,27 +874,25 @@ struct read_builder {
                         return *this;
                     }
                     clearerr(fp);
-                } else if (!fgets(_record_buf, sizeof(_record_buf), fp)) {
-                    // EOF or error: set end_of_file for was_eof() check
-                    end_of_file = feof(fp) != 0;
-                    if (end_of_file) {
+                } else {
+                    _record_len = _read_sequential_record();
+                    if (_record_len == 0 && feof(fp)) {
+                        // EOF or error: set end_of_file for was_eof() check
+                        end_of_file = true;
                         iostat_ptr.assign(-1);
-                    } else {
+                        return *this;
+                    }
+                    if (ferror(fp)) {
                         // Non-EOF read error (e.g., reading from write-only file)
                         // Assign iostat immediately (not just in destructor) so
                         // that the caller's ios != 0 check works before ~read_builder.
                         read_error = true;
                         iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+                        return *this;
                     }
-                    return *this;
-                }
-                // Clear EOF: a successful record read should not falsely
-                // trigger feof() checks (which indicate PREVIOUS-read EOF)
-                if (rec_num == 0) {
+                    // Clear EOF: a successful record read should not falsely
+                    // trigger feof() checks (which indicate PREVIOUS-read EOF)
                     clearerr(fp);
-                    size_t len = strlen(_record_buf);
-                    if (len > 0 && _record_buf[len-1] == '\n')
-                        _record_buf[len-1] = '\0';
                 }
                 // Apply pre-computed X-skip offset
                 _record_offset = 0;
@@ -890,7 +911,7 @@ struct read_builder {
                     // the existing buffer (padding with spaces). Set offset
                     // past end so all subsequent reads get full padding.
                     if (unit_num == 0) {
-                        _record_offset = (int)strlen(_record_buf);
+                        _record_offset = _record_len;
                         end_of_file = false;
                         if (fp) clearerr(fp);
                     } else
@@ -918,7 +939,7 @@ struct read_builder {
                     int w = _spec_widths[item_index];
                     int cap = (int)val.capacity();
                     if (w <= 0) w = cap;
-                    int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
+                    int avail = std::max(0, _record_len - _record_offset);
                     // PAD='NO': fail if field width exceeds available data
                     if (unit_num > 0 && avail < w) {
                         auto& _info = units().get_info(unit_num);
@@ -966,13 +987,9 @@ struct read_builder {
                     }
                     int w = _spec_widths[item_index];
                     if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
-                    int avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
-                    // For A format, strlen may give 0 if the record starts with
-                    // NUL bytes (binary A4 data).  In that case, assume the
-                    // full field width is available.
-                    if (is_a_format && avail <= 0 && w > 0) {
-                        avail = w;
-                    }
+                    // avail derives from the tracked record length (_record_len),
+                    // which counts NUL bytes — no strlen fallback needed.
+                    int avail = std::max(0, _record_len - _record_offset);
                     // PAD='NO': fail if field width exceeds available data
                     if (unit_num > 0 && avail < w) {
                         auto& _info = units().get_info(unit_num);
@@ -1001,21 +1018,11 @@ struct read_builder {
                             // When w > 0: copy w bytes (explicit width), capped at sizeof(T)
                             // When w == 0: copy up to sizeof(T) bytes (no width specified)
                             int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
-                            // For A format, strlen is unreliable when the record
-                            // contains binary data with NUL bytes (Hollerith A4/A8
-                            // data).  For internal files (unit_num <= 0), the record
-                            // length is always exactly w (the character variable
-                            // capacity).  For external files, use strlen (variable-
-                            // length records), with a fallback for all-NUL data.
-                            int _rec_avail;
-                            if (is_a_format && w > 0 && unit_num <= 0) {
-                                _rec_avail = w;
-                            } else {
-                                _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
-                                if (is_a_format && _rec_avail <= 0 && w > 0) {
-                                    _rec_avail = w;
-                                }
-                            }
+                            // Record length is tracked exactly at read time
+                            // (_record_len), so NUL bytes in binary A4 data are
+                            // counted and a short record yields a short avail —
+                            // the field is then padded with spaces (PAD='YES').
+                            int _rec_avail = std::max(0, _record_len - _record_offset);
                             _cpy_sz = std::min(_cpy_sz, _rec_avail);
                             // When w > sizeof(T), Fortran A format right-justifies:
                             // take the rightmost sizeof(T) bytes from the field.
@@ -1081,21 +1088,11 @@ struct read_builder {
                         // the value, then pad remaining bytes with spaces.
                         // Do NOT narrow to float - match ifort behavior exactly.
                         int _cpy_sz = w > 0 ? std::min(w, (int)sizeof(T)) : (int)sizeof(T);
-                        // For A format, strlen is unreliable when the record
-                        // contains binary data with NUL bytes (Hollerith A4/A8
-                        // data).  For internal files (unit_num <= 0), the record
-                        // length is always exactly w (the character variable
-                        // capacity).  For external files, use strlen (variable-
-                        // length records), with a fallback for all-NUL data.
-                        int _rec_avail;
-                        if (is_a_format && w > 0 && unit_num <= 0) {
-                            _rec_avail = w;
-                        } else {
-                            _rec_avail = std::max(0, (int)strlen(_record_buf) - _record_offset);
-                            if (is_a_format && _rec_avail <= 0 && w > 0) {
-                                _rec_avail = w;
-                            }
-                        }
+                        // Record length is tracked exactly at read time
+                        // (_record_len), so NUL bytes in binary A4 data are
+                        // counted and a short record yields a short avail —
+                        // the field is then padded with spaces (PAD='YES').
+                        int _rec_avail = std::max(0, _record_len - _record_offset);
                         _cpy_sz = std::min(_cpy_sz, _rec_avail);
                         // When w > sizeof(T), Fortran A format right-justifies:
                         // take the rightmost sizeof(T) bytes from the field.

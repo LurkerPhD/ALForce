@@ -150,6 +150,8 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
                          + f"{prefix}{cpp_type_str} {stmt.name}(({elem_str}*)::{cpp_type.view_base}, {view_dims});{comment}")
         elif stmt.init_expr is not None:
             init = f" = {stmt.init_expr.render(emit_type)}"
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
         else:
             init = f"({dim_args})"
             lines.append("    " * indent

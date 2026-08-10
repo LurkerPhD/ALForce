@@ -184,6 +184,14 @@ class PassContext:
     _external_fwd_decls: Dict[str, list] = field(default_factory=dict)
     _common_data_init: Any = None
     _local_data_inits: Dict[str, Any] = field(default_factory=dict)
+    # Array DATA initializer values, grouped per unit (unit name →
+    # array name → {0-based flat storage position: rendered C++ value}).
+    # Populated by LowerToCppIRPass from HIR DATA statements so SAVE-hoisted
+    # arrays can be statically initialized.  Per-unit grouping is required:
+    # a plain name-to-values map would let a same-named array in another
+    # unit (e.g. DATA-initialized `nums` in both the PROGRAM and a called
+    # SUBROUTINE) overwrite the values of the hoisted file-scope array.
+    _array_data_inits: Dict[str, Dict[str, Dict[int, str]]] = field(default_factory=dict)
 
     # ── AST lifecycle — once HIR is ready, the raw dict AST must die ──
     _purged: bool = False                   # True after _purge_ast_after_hir_conversion()

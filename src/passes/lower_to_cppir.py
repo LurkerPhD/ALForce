@@ -139,7 +139,7 @@ class LowerToCppIRPass(Pass):
         "param_def_source", "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
     }
-    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits"}
+    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits"}
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
@@ -1466,9 +1466,15 @@ class LowerToCppIRPass(Pass):
         save_vars_with_init: set = set()
         local_data_inits_early = ctx._local_data_inits or {}
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
+        array_data_inits = (ctx._array_data_inits or {}) \
+            .get(self._current_unit_name, {})
         save_var_init_vals: Dict[str, str] = dict(local_data_inits_early)
         for s in body:
             if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names:
+                if s.name.lower() in array_data_inits:
+                    # SAVE array with a compile-time DATA initializer — the
+                    # file-scope static declaration carries the values.
+                    save_vars_with_init.add(s.name.lower())
                 has_data_init = s.name.lower() in local_data_inits_early
                 # For array types with function-call DATA inits (e.g.
                 # f2c::hollerith), keep the body assignment — can't use as a
@@ -1532,6 +1538,25 @@ class LowerToCppIRPass(Pass):
                         and isinstance(getattr(eo, 'left', None),
                                        CppFunctionCall)):
                     _aname = eo.left.name.lower()
+                    # Array DATA initializer `arr(k) = literal`: the value is
+                    # already baked into the file-scope static initializer,
+                    # so drop the entry-time assignment — otherwise the
+                    # array is reset on every call and the SAVE state is
+                    # lost.
+                    if (_aname in save_vars_with_init
+                            and _aname in array_data_inits
+                            and _aname not in written):
+                        _gs_sym = ctx.global_symbols.get(_aname)
+                        _cpp_t = _gs_sym.cpp_type if _gs_sym else None
+                        _rhs = eo.right
+                        if _cpp_t is not None:
+                            _pos = self._data_flat_pos_from_call(
+                                eo.left, _cpp_t)
+                            if (_pos is not None
+                                    and isinstance(_rhs, CppLiteral)
+                                    and _rhs.render().strip()
+                                        == array_data_inits[_aname].get(_pos)):
+                                continue  # redundant — static init sets it
                     if _aname in save_vars_with_init:
                         written.add(_aname)
                 # A statement that may write an init variable (call, control
@@ -1643,12 +1668,30 @@ class LowerToCppIRPass(Pass):
         # file_static_vars).  For array types with non-trivial inits (function
         # calls like f2c::hollerith), don't set file-scope init — let the body
         # assignment handle it.
-        if local_data_inits and file_static_vars:
+        if file_static_vars:
             from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
+            array_data_inits = (ctx._array_data_inits or {}) \
+                .get(self._current_unit_name, {})
             for fsv in file_static_vars:
+                # SAVE array with DATA values: build a full compile-time
+                # initializer list so the DATA initialization runs once at
+                # program start instead of at every function entry (which
+                # would destroy the SAVE state across calls).  Only arrays
+                # hoisted by THIS unit (in shared_var_names) get this unit's
+                # DATA values — a same-named array hoisted by an earlier unit
+                # must keep that unit's initializer.
+                if (fsv.name.lower() in shared_var_names
+                        and isinstance(fsv.type, _CppArrType)
+                        and fsv.name.lower() in array_data_inits):
+                    init_list = self._build_array_static_init(
+                        fsv.name.lower(), fsv.type, array_data_inits)
+                    if init_list is not None:
+                        fsv.init = init_list
+                    continue
                 dinit = local_data_inits.get(fsv.name.lower())
                 if dinit is not None:
-                    if isinstance(fsv.type, _CppArrType) and '(' in dinit.lstrip():
+                    if isinstance(fsv.type, _CppArrType) \
+                            and '(' in dinit.lstrip():
                         continue
                     fsv.init = dinit
         return body
@@ -1857,16 +1900,122 @@ class LowerToCppIRPass(Pass):
                                           mixed=stmt_mixed)
             elif (not is_common and hu.kind not in
                   (HirUnitKind.BLOCK_DATA, HirUnitKind.MODULE)
-                  and pair.target == target_base and pair.value
-                  and not pair.array_values
                   and pair.target_substr_lo is None
                   and pair.target_substr_hi is None):
-                lctx = self._build_lower_ctx()
-                val_cpp = lower_expr(pair.value, lctx)
-                if val_cpp is not None:
-                    data_key = tsym.cpp_name if tsym and tsym.cpp_name \
-                        else target_base
-                    ctx._local_data_inits[data_key] = val_cpp.render()
+                # ── Scalar DATA init (bare identifier, single value) ──
+                if pair.target == target_base and pair.value \
+                        and not pair.array_values:
+                    lctx = self._build_lower_ctx()
+                    val_cpp = lower_expr(pair.value, lctx)
+                    if val_cpp is not None:
+                        data_key = tsym.cpp_name if tsym and tsym.cpp_name \
+                            else target_base
+                        ctx._local_data_inits[data_key] = val_cpp.render()
+                # ── Array DATA init (whole-array value list or element
+                # target) — collect element values so SAVE-hoisted arrays
+                # can be statically initialized instead of being reset at
+                # every function entry (SAVE semantics under
+                # -fno-automatic / gfortran default). ──
+                elif tsym is not None \
+                        and isinstance(tsym.cpp_type, CppArrayType):
+                    collected = self._collect_array_data_pair(
+                        pair, target_base, tsym.cpp_type)
+                    if collected is not None:
+                        ctx._array_data_inits.setdefault(
+                            self._current_unit_name, {}
+                        ).setdefault(target_base, {}).update(collected)
+
+    def _collect_array_data_pair(self, pair, target_base,
+                                 cpp_type) -> Optional[dict]:
+        """Collect one array-DATA pair as {0-based flat position: value}.
+
+        Only 1-D arrays with compile-time-known extent are eligible — the
+        C++ ``f2c::arr`` initializer-list constructor derives its shape from
+        the list length, which is exact only for a flat 1-D array.
+
+        Returns None when the array cannot be expressed as a compile-time
+        static initializer (multi-dim / symbolic extent / function-call
+        values like Hollerith) — the caller then keeps the entry-time
+        element assignments unchanged.
+        """
+        if len(cpp_type.extents) != 1:
+            return None
+        if _try_int(cpp_type.extents[0]) is None:
+            return None  # symbolic extent — no compile-time known size
+        lctx = self._build_lower_ctx()
+        out: Dict[int, str] = {}
+        if pair.array_values:
+            # Consecutive values fill the array from its lower bound.
+            for i, av in enumerate(pair.array_values):
+                if av is None:
+                    continue
+                val_cpp = lower_expr(av, lctx)
+                if val_cpp is None:
+                    return None
+                if isinstance(val_cpp, CppFunctionCall):
+                    return None  # function-call value — keep body assignment
+                out[i] = val_cpp.render()
+            return out
+        # Discrete element target: "arr(k)".
+        if '(' not in pair.target or pair.value is None:
+            return None
+        inner = pair.target[pair.target.index('(') + 1:
+                            pair.target.rindex(')')]
+        idx_strs = [s.strip() for s in inner.split(',')]
+        pos = self._data_flat_pos(idx_strs, cpp_type)
+        if pos is None:
+            return None
+        val_cpp = lower_expr(pair.value, lctx)
+        if val_cpp is None:
+            return None
+        if isinstance(val_cpp, CppFunctionCall):
+            return None
+        out[pos] = val_cpp.render()
+        return out
+
+    @staticmethod
+    def _data_flat_pos(idx_strs, cpp_type) -> Optional[int]:
+        """0-based storage position of a 1-D DATA element target ``arr(k)``."""
+        if len(idx_strs) != 1:
+            return None
+        k = _try_int(idx_strs[0])
+        if k is None:
+            return None
+        lb = 1
+        if cpp_type.lower_bounds:
+            lbi = _try_int(cpp_type.lower_bounds[0])
+            if lbi is not None:
+                lb = lbi
+        return k - lb
+
+    @classmethod
+    def _data_flat_pos_from_call(cls, fcall, cpp_type) -> Optional[int]:
+        """0-based flat storage position of a lowered ``arr(k)`` call target."""
+        args = list(fcall.args or [])
+        idx_strs = []
+        for a in args:
+            if isinstance(a, CppLiteral):
+                idx_strs.append(a.value.strip())
+            else:
+                return None
+        return cls._data_flat_pos(idx_strs, cpp_type)
+
+    @staticmethod
+    def _build_array_static_init(name, cpp_type, array_data_inits) \
+            -> Optional[str]:
+        """Full initializer-list string for a SAVE array's static init.
+
+        ``array_data_inits`` is the per-unit map (array name →
+        {flat position: value}).  DATA positions that were never mentioned
+        stay zero-initialized, matching Fortran's static-initialization
+        rule for arrays.
+        """
+        total = _try_int(cpp_type.extents[0])
+        if total is None:
+            return None
+        m = array_data_inits.get(name, {})
+        vals = [m.get(pos, "0") for pos in range(total)]
+        return "{" + ", ".join(vals) + "}"
 
     def _lower_hir_assign(self, stmt, ctx) -> Any:
         """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""

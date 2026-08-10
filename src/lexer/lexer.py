@@ -704,7 +704,12 @@ class FortranLexer:
         Returns (token, end_pos) where end_pos is the index after the last consumed char.
         Whitespace within numeric literals is skipped (valid Fortran, e.g. "0. 0D0")."""
         i, has_dot = self._scan_number_prefix(text, start)
-        i, end_pos, has_d, has_exp = self._lex_number_exponent(text, i, False)
+        # A real constant that already contains a decimal point may carry
+        # embedded blanks, including before the E/D exponent (legacy Fortran,
+        # e.g. "3.1415 92653 D0").  A pure integer constant must NOT skip
+        # blanks before E/D: that would swallow an adjacent identifier
+        # (e.g. "CHARACTER*8 E1" → E1 must stay a separate token).
+        i, end_pos, has_d, has_exp = self._lex_number_exponent(text, i, False, allow_ws=has_dot)
         end_pos = self._lex_number_kind(text, i, end_pos)
 
         val = ''.join(c for c in text[start:end_pos] if not c.isspace())
@@ -761,24 +766,27 @@ class FortranLexer:
             pos += 1
         return pos
 
-    def _lex_number_exponent(self, text, i, has_d) -> tuple:
+    def _lex_number_exponent(self, text, i, has_d, allow_ws=False) -> tuple:
         """Consume an E/D exponent suffix; returns (i, end, has_d, has_exp).
 
-        Fortran does not allow whitespace inside numeric literals: if there
-        is whitespace between digits and E/D, the E/D starts a separate token
-        (e.g. CHARACTER*8 E1 → *8 + E1, not 8E1).
+        For real constants that already contain a decimal point, blanks
+        before the E/D exponent are ignored (legacy Fortran: "3.1415 92653
+        D0" is one DOUBLE PRECISION literal).  For pure integer constants,
+        whitespace before E/D is NOT skipped so that an adjacent identifier
+        stays a separate token (e.g. CHARACTER*8 E1 → *8 + E1, not 8E1).
         """
         end_pos = i
         has_exp = False
-        if i < len(text) and text[i].upper() in "ED":
-            j = i + 1
-            if j < len(text) and text[j] in "+-":
-                j += 1
-            if j < len(text) and text[j].isdigit():
-                if text[i].upper() == "D":
+        j = self._skip_ws(text, i) if allow_ws else i
+        if j < len(text) and text[j].upper() in "ED":
+            k = j + 1
+            if k < len(text) and text[k] in "+-":
+                k += 1
+            if k < len(text) and text[k].isdigit():
+                if text[j].upper() == "D":
                     has_d = True
                 has_exp = True
-                i = j
+                i = k
                 while i < len(text) and text[i].isdigit():
                     i += 1
                 end_pos = i

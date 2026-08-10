@@ -1,0 +1,11 @@
+# gap_unf_write_tls_split — unformatted WRITE lost due to f2c_write_depth TLS split
+# Extracted from benchmarks/NASTRAN-95/source/mis/dumod5.f (T01-23-1A tape DIFF)
+#
+# ORDER MATTERS: prewrite.f MUST come before main.f.  The C++ executable
+# links objects in this order, and the linker picks the write_builder
+# ctor/dtor COMDAT from the FIRST TU.  With prewrite.o first, main's
+# write_builder ctor increments prewrite.o's f2c_write_depth while the
+# dtor decrements main.o's — the depth leaks and the 2nd unformatted
+# WRITE is suppressed.  See main.f header for the full analysis.
+prewrite.f
+main.f

@@ -162,16 +162,23 @@ struct arr {
     bool _is_view() const { return _view_ptr != nullptr; }
 
     // ── 1-based Fortran indexing (also provides flat access for any ND) ──
+    // A view is a window over real memory (COMMON buffer, actual argument
+    // storage): Fortran compilers without bounds checking treat an
+    // out-of-range index as a plain memory access, so a negative index reads
+    // the adjacent memory (e.g. the preceding COMMON variable) exactly like
+    // the original program.  Only the owning storage keeps the negative-index
+    // sink: reading before an Eigen buffer is genuine UB that cannot be made
+    // reproducible, so it stays a safe zero.
     T& operator()(int i) {
         int _idx = i - _lb[0];
-        if (_idx < 0) { static T _sink{}; return _sink; }
         if (_is_view()) return _view_ptr[_idx];
+        if (_idx < 0) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
     const T& operator()(int i) const {
         int _idx = i - _lb[0];
-        if (_idx < 0) { static T _sink{}; return _sink; }
         if (_is_view()) return _view_ptr[_idx];
+        if (_idx < 0) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
 

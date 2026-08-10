@@ -408,6 +408,11 @@ class FortranLexer:
         """Extend *j* across internal spaces when the next segment is a
         keyword or digit suffix (e.g. "GOTO 10" → GOTO10, "END IF" → ENDIF).
 
+        Fixed-form Fortran ignores blanks inside tokens, so a keyword may be
+        split across space-separated segments ("GOT O" ≡ "GOTO").  Once the
+        accumulated word forms a keyword, a following digit is NOT merged —
+        it is a separate label/number token ("GOT O 340" → GOTO + 340).
+
         Two bare IDENTIFIERs separated by whitespace stay separate tokens.
         The initial word is tracked to detect soft-keyword + keyword merges
         that produce invalid compounds ("case default" → "casedefault").
@@ -425,8 +430,17 @@ class FortranLexer:
                         and (text[j2].isalnum() or text[j2] == "_"):
                     j2 += 1
                 next_word = text[k:j2]
-                if next_word.upper() in FORTRAN_KEYWORDS \
-                        or next_word.isdigit():
+                merged_so_far = text[i:j].replace(' ', '').replace('\t', '').upper()
+                if next_word.upper() in FORTRAN_KEYWORDS:
+                    j = j2
+                elif next_word.isdigit():
+                    # A digit suffix joins an identifier ("CNT 1" → CNT1),
+                    # but never a keyword ("GOT O 340" → GOTO + 340).
+                    if merged_so_far in FORTRAN_KEYWORDS:
+                        break
+                    j = j2
+                elif (merged_so_far + next_word).upper() in FORTRAN_KEYWORDS:
+                    # Keyword split across blanks: "GOT O" ≡ GOTO
                     j = j2
                 else:
                     break

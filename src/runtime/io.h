@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace f2c {
 
@@ -388,12 +389,15 @@ struct read_builder {
     // ── Parsed formatted read state ──
     int item_index = 0;
     int n_specs = 0;
-    int r_decimals[32] = {0};   // decimal places for each spec (for E/D/F scaling)
-    int _spec_widths[32] = {0}; // field width for each spec
-    std::string r_specs[32];             // individual scanf specifiers like "%3d"
+    // Spec lists are dynamic (std::vector): a format like (94A1) expands to
+    // 94 individual specs — a fixed-size cap would silently truncate the
+    // format and corrupt record-boundary tracking.
+    std::vector<int> r_decimals;        // decimal places for each spec (for E/D/F scaling)
+    std::vector<int> _spec_widths;      // field width for each spec
+    std::vector<std::string> r_specs;   // individual scanf specifiers like "%3d"
     bool specs_parsed = false;
-    bool _spec_record_break[32] = {false}; // true = read a new record before this spec
-    int _spec_x_skip[32] = {0};            // X-editing width to skip before this spec
+    std::vector<char> _spec_record_break; // true = read a new record before this spec
+    std::vector<int> _spec_x_skip;        // X-editing width to skip before this spec
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -435,7 +439,12 @@ struct read_builder {
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
-        for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
+        r_specs = std::move(other.r_specs);
+        r_decimals = std::move(other.r_decimals);
+        _spec_widths = std::move(other._spec_widths);
+        _spec_record_break = std::move(other._spec_record_break);
+        _spec_x_skip = std::move(other._spec_x_skip);
+        other.n_specs = 0;  // source is moved-from: spec vectors are empty
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
@@ -462,7 +471,12 @@ struct read_builder {
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
-            for (int i = 0; i < other.n_specs; i++) r_specs[i] = std::move(other.r_specs[i]);
+            r_specs = std::move(other.r_specs);
+            r_decimals = std::move(other.r_decimals);
+            _spec_widths = std::move(other._spec_widths);
+            _spec_record_break = std::move(other._spec_record_break);
+            _spec_x_skip = std::move(other._spec_x_skip);
+            other.n_specs = 0;  // source is moved-from: spec vectors are empty
             other.fp = nullptr; other.owns_fp = false;
         }
         return *this;
@@ -474,6 +488,10 @@ struct read_builder {
     // '/' distinction.
     void _parse_record_breaks() {
         if (!fmt) return;
+        // Sized by the spec count established by _parse_format_specs();
+        // both parsers walk the same Fortran format and must agree.
+        _spec_record_break.assign(n_specs, 0);
+        _spec_x_skip.assign(n_specs, 0);
         const char* p = fmt;
         int spec_count = 0;
         int pending_x = 0;   // X-editing width accumulated before the next data spec
@@ -483,7 +501,7 @@ struct read_builder {
                 // '/' means a record break before the NEXT data item.
                 // A new record starts at offset 0, so the X accumulation
                 // resets as well.
-                _spec_record_break[spec_count] = true;
+                if (spec_count < n_specs) _spec_record_break[spec_count] = 1;
                 pending_x = 0;
                 p++;
                 continue;
@@ -511,7 +529,8 @@ struct read_builder {
                 while (*p >= '0' && *p <= '9') p++; // width
                 if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
                 for (int r = 0; r < repeat; r++)
-                    _spec_x_skip[spec_count + r] = pending_x;
+                    if (spec_count + r < n_specs)
+                        _spec_x_skip[spec_count + r] = pending_x;
                 spec_count += repeat;
                 pending_x = 0;
             } else if (c == 'X') {
@@ -548,12 +567,12 @@ struct read_builder {
         // Build scanf format from Fortran format, then split into individual specs
         std::string full = fortran_format_to_scanf(fmt);
         const char* s = full.c_str();
-        while (*s && n_specs < 32) {
+        while (*s) {
             if (*s == '%') {
                 const char* start = s++;
                 int w = 0;
                 while (*s && *s >= '0' && *s <= '9') { w = w * 10 + (*s - '0'); s++; }
-                _spec_widths[n_specs] = w;
+                _spec_widths.push_back(w);
                 if (*s && (*s == '.')) {
                     s++; // skip dot
                     while (*s && *s >= '0' && *s <= '9') s++;
@@ -573,9 +592,10 @@ struct read_builder {
                     s++;
                     while (*s && *s >= '0' && *s <= '9') { dec = dec * 10 + (*s - '0'); s++; }
                 }
-                r_decimals[n_specs] = dec;
+                r_decimals.push_back(dec);
                 // Store spec WITHOUT the _N suffix
-                r_specs[n_specs++] = std::string(start, dec_start - start);
+                r_specs.push_back(std::string(start, dec_start - start));
+                n_specs++;
             } else {
                 s++;
             }

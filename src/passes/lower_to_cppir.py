@@ -28,7 +28,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
     CppTemplateType, KIND_COMMON_REF)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF2CCommonBind
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
 from src.type_mapping import arr_type_name
@@ -1521,11 +1521,24 @@ class LowerToCppIRPass(Pass):
                 written.add(vn)
                 new_body.append(s)
             else:
+                # Array-element assignment `nam(1) = x` writes ONLY `nam` —
+                # a deterministic single-variable write.  It must not
+                # disqualify DATA dedup for other variables (e.g. a scalar
+                # DATA init `done = false;` following an array DATA
+                # statement with Hollerith/function-call values).
+                if (isinstance(s, CppExprStmt)
+                        and isinstance(eo, CppBinaryOp)
+                        and eo.op == _ASSIGN_OP
+                        and isinstance(getattr(eo, 'left', None),
+                                       CppFunctionCall)):
+                    _aname = eo.left.name.lower()
+                    if _aname in save_vars_with_init:
+                        written.add(_aname)
                 # A statement that may write an init variable (call, control
                 # flow, READ, ...) disqualifies it from further dedup.
                 # Internal-file WRITE (WRITE(buf, ...)) writes its target
                 # variable; external WRITE is read-only.
-                if isinstance(s, CppWriteStmt):
+                elif isinstance(s, CppWriteStmt):
                     if s.internal_file:
                         _bname = s.internal_file.split("(")[0].strip().lower()
                         if _bname in save_vars_with_init:

@@ -332,9 +332,21 @@ def apply_data_inits(
                     continue  # redundant — DATA init already sets this value
                 written.add(vn)
             else:
-                # Side-effecting expression (call, compound assign, ...): may
-                # write a DATA variable — conservatively disqualify dedup.
-                written.update(local_data_inits.keys())
+                # Array-element assignment `arr(1) = x` writes ONLY `arr` —
+                # a deterministic single-variable write.  It must not
+                # disqualify DATA dedup for other variables (e.g. a scalar
+                # DATA init following an array DATA statement with
+                # function-call / Hollerith values).
+                if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
+                        and isinstance(eo.left, CppFunctionCall)):
+                    _aname = eo.left.name.lower()
+                    if _aname in local_data_inits:
+                        written.add(_aname)
+                else:
+                    # Side-effecting expression (call, compound assign, ...):
+                    # may write a DATA variable — conservatively disqualify
+                    # dedup.
+                    written.update(local_data_inits.keys())
             new_body.append(s)
         elif isinstance(s, CppWriteStmt):
             # Internal-file WRITE (WRITE(buf, ...)) writes the target

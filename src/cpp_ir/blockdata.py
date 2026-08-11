@@ -233,10 +233,19 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     for i, val in enumerate(values):
         if indices:
             # Explicitly subscripted target (e.g. A(2)): values fill the
-            # successive array elements.
-            elem_off = (element_offset(
-                indices, var_dims, elem_size)
-                + flat_element_offset(i, var_dims, elem_size))
+            # successive array elements.  F77 DATA semantics: the remaining
+            # values are stored contiguously from the subscripted element in
+            # storage order, one element per value — the i-th successor sits
+            # i*elem_size bytes past the start (column-major storage is
+            # contiguous, so a flat index i maps to byte offset i*elem_size).
+            # Expanding through the anchor member's own dimensions instead
+            # (flat_element_offset) would wrap around modulo the member's
+            # extent when the DATA object is an EQUIVALENCE alias larger than
+            # the anchored member (e.g. DATA RFMTS(8) aliasing STA(2) in
+            # /GAPEQ/): values beyond STA would overwrite STA(1..2) instead of
+            # flowing into the following COMMON members.
+            elem_off = element_offset(
+                indices, var_dims, elem_size) + i * elem_size
         else:
             # Bare array name: expand element i in column-major order.
             elem_off = flat_element_offset(i, var_dims, elem_size)

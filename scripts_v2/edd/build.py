@@ -12,20 +12,21 @@ from . import bench
 from . import log
 
 
-def build_and_bench(ctx) -> tuple[bool, str, str, float]:
+def build_and_bench(ctx, clean: bool = False) -> tuple[bool, str, str, float]:
     """Build the current mixed tree and run the benchmark suite.
 
     Returns ``(ok, output, fail_details, bench_elapsed)``.
 
     *ctx.stem_status* is the FULL state dict — PASS+WIP use .cpp,
-    everything else uses .f.
+    everything else uses .f.  *clean* forces a from-scratch build
+    (required by bisect so each batch is isolated from stale .o).
     """
     builder = ctx.builder
     state = {'stem_status': ctx.stem_status}
 
     ok, build_output = builder._build_mixed(
         ctx.build_curr, state, ctx.args.jobs, ctx.fflags, ctx.cxxflags,
-        clean=False, incremental=ctx.incr,
+        clean=clean, incremental=(not clean) and ctx.incr,
         cpp_candidates_dir=ctx.cpp_candidates)
     if not ok:
         return False, build_output, '', 0.0

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""scripts_v2/find_bad_apples.py — BFS bisect to locate problem stems.
+"""scripts_v2/find_bad_apples.py — bisect to locate problem stems.
 
 After a large batch conversion, quickly find which stems' .cpp files break
 the build or benchmark: split the PASS set into batches, build+benchmark
-each batch, failing batches re-split until single stems are isolated.
+each batch, failing batches split until single stems are isolated.
+
+Default is depth-first (failing batches split immediately).  Pass --bfs
+for breadth-first (failing batches accumulate a level, then re-split).
 
 Usage:
   python3 scripts_v2/find_bad_apples.py [-c f2c_nastran95.json]
       [--batches N] [--suspect mis/a.f mis/b.f ...] [--resume]
-      [-j N] [-m debug|release]
+      [--bfs] [-j N] [-m debug|release]
 """
 
 
@@ -29,7 +32,7 @@ from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description='find_bad_apples — BFS bisect to locate problem stems')
+        description='find_bad_apples — bisect to locate problem stems')
     ap.add_argument('--config', '-c', default='f2c_nastran95.json',
                     help='Path to project JSON config')
     ap.add_argument('--batches', type=int, default=4,
@@ -38,6 +41,8 @@ def main() -> None:
                     help='Suspect stem keys (default: all PASS stems)')
     ap.add_argument('--resume', action='store_true',
                     help='Resume from the last checkpoint')
+    ap.add_argument('--bfs', action='store_true',
+                    help='Breadth-first bisect (default: depth-first)')
     ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='debug')

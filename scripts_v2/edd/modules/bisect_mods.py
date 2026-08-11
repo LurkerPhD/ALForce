@@ -1,10 +1,15 @@
-"""BFS-bisect flow modules (find_bad_apples): quickly locate which stems'
+"""Bisect flow modules (find_bad_apples): quickly locate which stems'
 .cpp files break a large converted set.
 
-Intuition (same as v1): start with suspect = all PASS stems; split into
-batches; build + benchmark each batch as the PASS set; passing batches
-join `clean`, failing batches stay suspect (single-stem failing batch =
-a bad apple).  Checkpoint per batch so the run can resume.
+Intuition: start with suspect = all PASS stems; split into batches; build
++ benchmark each batch as the PASS set; a passing batch joins `clean`,
+failing batches keep splitting until single stems are isolated (bad
+apples).  Checkpoint per batch so the run can resume.
+
+Two traversal modes (default depth-first; --bfs for breadth-first):
+  - DFS: a failing batch is split and re-tested immediately (stack).
+  - BFS: failing batches accumulate a `pending` level, promoted to fresh
+    batches only after the current level is exhausted.
 
 Unlike v1, the temporary PASS set lives in memory (ctx.stem_status) —
 f2c_state.json is never touched.
@@ -12,6 +17,7 @@ f2c_state.json is never touched.
 
 
 import json
+import shutil
 import time
 
 
@@ -23,14 +29,18 @@ from ..log import C
 from ..mod import NEXT, register
 
 CKPT_NAME = 'bisect_ckpt.json'
-
-
-def bisect_has_suspect(ctx) -> bool:
-    return bool(getattr(ctx, 'suspect', []))
+LOG_DIR = 'bisect_logs'
 
 
 def bisect_has_batch(ctx) -> bool:
-    return bool(getattr(ctx, 'batch_queue', []))
+    return bool(getattr(ctx, 'batch_queue', [])) or \
+        bool(getattr(ctx, 'pending', []))
+
+
+def _split(keys, n_batches):
+    """Split *keys* into contiguous batches."""
+    size = max(1, (len(keys) + n_batches - 1) // n_batches)
+    return [keys[i:i + size] for i in range(0, len(keys), size)]
 
 
 # ── modules ───────────────────────────────────────────────────
@@ -40,12 +50,14 @@ def bisect_prepare(ctx) -> str:
     from f2c_state.json PASS stems or --suspect; checkpoint resume when
     --resume given."""
     import convert_project
+    ctx.stem_status = st.load_state(ctx.state_path)
     all_sources = convert_project.scan_sources(ctx.cfg['source_dirs'])
     stem_to_subdir = convert_project.build_stem_map(
         all_sources, ctx.cfg['source_dirs'])
     for src in all_sources:
         ctx.stem_status.setdefault(f"{stem_to_subdir[src.stem]}/{src.name}",
                                    st.STATE_TODO)
+    ctx.bisect_log_dir = ctx.target_dir / LOG_DIR
     if getattr(ctx.args, 'resume', False):
         ckpt = ctx.target_dir / CKPT_NAME
         if ckpt.exists():
@@ -53,6 +65,10 @@ def bisect_prepare(ctx) -> str:
             ctx.clean = set(data['clean'])
             ctx.suspect = list(data['suspect'])
             ctx.bad = set(data['bad'])
+            ctx.bisect_log_seq = data.get('log_seq', 0)
+            ctx.pending = list(data.get('pending', []))
+            ctx.batch_queue = _split(ctx.suspect,
+                                     getattr(ctx.args, 'batches', 4))
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
@@ -67,32 +83,30 @@ def bisect_prepare(ctx) -> str:
                        if v == st.STATE_PASS]
     ctx.clean = set()
     ctx.bad = set()
-    log.info(f"BFS bisect: {len(ctx.suspect)} suspect stems, "
+    ctx.bisect_log_seq = 0
+    ctx.pending = []
+    ctx.batch_queue = _split(ctx.suspect,
+                             getattr(ctx.args, 'batches', 4))
+    if ctx.bisect_log_dir.exists():
+        shutil.rmtree(ctx.bisect_log_dir)
+    log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
+          f"bisect: {len(ctx.suspect)} suspect stems, "
           f"{getattr(ctx.args, 'batches', 4)} batches per level")
     return NEXT
 
 
 @register
-def bisect_split(ctx) -> str:
-    """Split suspect into contiguous batches."""
-    n_batches = max(1, getattr(ctx.args, 'batches', 4))
-    suspect = ctx.suspect
-    size = max(1, (len(suspect) + n_batches - 1) // n_batches)
-    ctx.batches = [suspect[i:i + size] for i in range(0, len(suspect), size)]
-    ctx.batch_queue = list(range(len(ctx.batches)))
-    log.info(f"level: {len(suspect)} suspect → {len(ctx.batches)} batches "
-          f"(size ≤ {size})")
-    return NEXT
-
-
-@register
 def bisect_batch_build(ctx) -> str:
-    """Build + benchmark one batch as the temporary PASS set (in-memory)."""
-    idx = ctx.batch_queue.pop(0)
-    ctx.batch_idx = idx
-    batch = ctx.batches[idx]
+    """Build + benchmark one batch as the temporary PASS set (in-memory).
+
+    Builds from scratch (clean) so each batch is isolated from stale .o
+    left by earlier batches.  Full build+bench output is written to
+    bisect_logs/{seq:03d}.log for later diagnosis.
+    """
+    batch = ctx.batch_queue.pop()
+    ctx.batch = batch
     log.raw(f"  {'─' * 50}")
-    log.raw(f"  batch {idx + 1}/{len(ctx.batches)}: {len(batch)} stems")
+    log.raw(f"  batch ({len(batch)} stems): {batch[0]} .. {batch[-1]}")
     # Temporary PASS set = clean + this batch; everything else TODO.
     saved_status = dict(ctx.stem_status)
     for k in ctx.stem_status:
@@ -102,17 +116,20 @@ def bisect_batch_build(ctx) -> str:
             ctx.stem_status[k] = st.STATE_PASS
     try:
         ctx.build_ok, ctx.output, ctx.fail_details, ctx.bench_elapsed = \
-            build.build_and_bench(ctx)
+            build.build_and_bench(ctx, clean=True)
     finally:
         ctx.stem_status = saved_status
+    ctx.bisect_log_seq += 1
+    log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
+    log.write_log(log_path, ctx.output)
     return NEXT
 
 
 @register
 def bisect_batch_classify(ctx) -> str:
-    """Batch PASS → clean; FAIL → suspect (single stem → bad apple)."""
+    """Batch PASS → clean; FAIL → split deeper (single stem → bad apple)."""
     bc = count.BenchCounts.parse(ctx.output)
-    batch = ctx.batches[ctx.batch_idx]
+    batch = ctx.batch
     passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
         and bc.diff == 0
     if passed:
@@ -126,10 +143,32 @@ def bisect_batch_classify(ctx) -> str:
             ctx.bad |= set(batch)
             ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
             log.fail(f"{batch[0]}")
-        else:
-            ctx.suspect = batch  # re-split next level
+        elif getattr(ctx.args, 'bfs', False):
+            # Breadth-first: accumulate the failing batch, re-split it
+            # only after the current level's batches are all tested.
+            ctx.pending.extend(batch)
             log.warn(f"— {len(batch)} "
-                  f"stems stay suspect")
+                  f"stems stay suspect (BFS level)")
+        else:
+            # Depth-first: split this batch and push sub-batches onto the
+            # stack so the next build digs into this failure immediately.
+            sub_batches = _split(batch, getattr(ctx.args, 'batches', 4))
+            ctx.batch_queue.extend(reversed(sub_batches))
+            log.warn(f"— {len(batch)} "
+                  f"stems → {len(sub_batches)} sub-batches (depth-first)")
+    return NEXT
+
+
+@register
+def bisect_refill(ctx) -> str:
+    """BFS: promote the pending level into fresh batches for the next level.
+    No-op under DFS (pending stays empty)."""
+    if getattr(ctx.args, 'bfs', False) and not ctx.batch_queue and ctx.pending:
+        ctx.batch_queue = _split(ctx.pending,
+                                 getattr(ctx.args, 'batches', 4))
+        ctx.pending = []
+        log.info(f"level: {len(ctx.batch_queue)} batches "
+              f"(size ≤ {max(len(b) for b in ctx.batch_queue)})")
     return NEXT
 
 
@@ -138,7 +177,8 @@ def bisect_checkpoint(ctx) -> str:
     ckpt = ctx.target_dir / CKPT_NAME
     ckpt.write_text(json.dumps(
         {'clean': sorted(ctx.clean), 'suspect': sorted(ctx.suspect),
-         'bad': sorted(ctx.bad),
+         'bad': sorted(ctx.bad), 'log_seq': ctx.bisect_log_seq,
+         'pending': sorted(getattr(ctx, 'pending', [])),
          'updated': time.strftime('%Y-%m-%d %H:%M:%S')}, indent=2))
     return NEXT
 
@@ -162,16 +202,12 @@ def bisect_flow(ctx) -> list:
     return [
         'bisect_prepare',
         {'loop': 'bisect_loop',
-         'cond': bisect_has_suspect,
+         'cond': bisect_has_batch,
          'body': [
-             'bisect_split',
-             {'loop': 'batch_loop',
-              'cond': bisect_has_batch,
-              'body': [
-                  'bisect_batch_build',
-                  'bisect_batch_classify',
-                  'bisect_checkpoint',
-              ]},
+             'bisect_batch_build',
+             'bisect_batch_classify',
+             'bisect_checkpoint',
+             'bisect_refill',
          ]},
         'bisect_report',
     ]

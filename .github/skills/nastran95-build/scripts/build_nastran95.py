@@ -56,28 +56,40 @@ _C = {
 }
 
 # ── Timestamp / elapsed tracking ──────────────────────────────
-_START_TS = time.monotonic()
-_STEP_TS = time.monotonic()
-
-
-def _ts(step_override: float | None = None) -> str:
-    """Return combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
-    now = time.monotonic()
-    step = step_override if step_override is not None else (now - _STEP_TS)
-    total = now - _START_TS
-    return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
-
-
-def _reset_ts() -> None:
-    global _START_TS, _STEP_TS
-    now = time.monotonic()
-    _START_TS = now
-    _STEP_TS = now
-
-
-def _reset_step_ts() -> None:
-    global _STEP_TS
+# Prefer the unified log timing from scripts_v2/edd/log.py so build
+# output shares the same clock semantics as the EDD loop (each line's
+# ``+step`` = interval since the previous line).  Fall back to a local
+# copy only if the unified module cannot be imported (standalone run
+# outside the repo layout).
+try:
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    from scripts_v2.edd.log import ts as _ts
+    from scripts_v2.edd.log import reset_ts as _reset_ts
+    from scripts_v2.edd.log import reset_step_ts as _reset_step_ts
+except ImportError:
+    _START_TS = time.monotonic()
     _STEP_TS = time.monotonic()
+
+
+    def _ts(step_override: float | None = None) -> str:
+        """Return combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+        now = time.monotonic()
+        step = step_override if step_override is not None else (now - _STEP_TS)
+        total = now - _START_TS
+        return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
+
+
+    def _reset_ts() -> None:
+        global _START_TS, _STEP_TS
+        now = time.monotonic()
+        _START_TS = now
+        _STEP_TS = now
+
+
+    def _reset_step_ts() -> None:
+        global _STEP_TS
+        _STEP_TS = time.monotonic()
 
 
 def _filter_build_output(text: str) -> str:

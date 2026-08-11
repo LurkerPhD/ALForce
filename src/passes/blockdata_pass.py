@@ -7,14 +7,22 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 A single BLOCK DATA unit may declare several COMMON blocks; each COMMON
 block is an independent storage unit, so each gets its own entry and the
 DATA initializers are grouped by the COMMON block their target belongs to.
+
+DATA targets may be EQUIVALENCE aliases of COMMON members (the standard
+allows BLOCK DATA to initialize a variable that shares storage with a
+COMMON member through EQUIVALENCE).  Such aliases are resolved back to the
+COMMON member + subscript form here, so BlockDataGenPass emits the values
+at the aliased storage location through the existing single emission path.
 """
 
 from __future__ import annotations
 import re
-from typing import Dict, List, Any
+from typing import Dict, List, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt, HirDataPair
+from src.hir.nodes import (
+    HirUnitKind, HirDeclaration, HirDataStmt, HirDataPair,
+)
 
 
 class BlockDataPass(Pass):
@@ -24,7 +32,7 @@ class BlockDataPass(Pass):
     description = "Extract BlockData DATA initialization info"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols"}
+    requires: Set[str] = {"hir_units", "global_symbols", "equiv_groups"}
     produces: Set[str] = {"blockdata_inits"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -60,8 +68,23 @@ class BlockDataPass(Pass):
                         var_to_group[vname] = gidx
                     groups.append({"common_name": stmt.common_name, "vars": common_vars})
                     group_data_maps.append({})
-                elif isinstance(stmt, HirDataStmt):
-                    self._collect_hir_data(stmt, group_data_maps, var_to_group)
+
+            # DATA targets that alias a COMMON member through EQUIVALENCE are
+            # legal in BLOCK DATA (F77 8.4: "The initial value ... of any
+            # element of a common block may be supplied by a DATA statement
+            # specifying a variable that has been associated with the element
+            # by means of an EQUIVALENCE statement").  The alias is rewritten
+            # to the owning member's ``name(subscript)`` form so the single
+            # emission path below places the values at the aliased storage.
+            # The EQUIVALENCE groups come from EquivAnalyzerPass's
+            # authoritative ``ctx.equiv_groups`` (keyed per unit).
+            equiv_groups = ctx.equiv_groups.get((hu.file_id, hu.name), [])
+            alias_map = self._equiv_alias_map(equiv_groups, set(var_to_group.keys()))
+
+            for stmt in hu.body:
+                if isinstance(stmt, HirDataStmt):
+                    self._collect_hir_data(
+                        stmt, group_data_maps, var_to_group, alias_map)
 
             for gidx, group in enumerate(groups):
                 data_inits = group_data_maps[gidx]
@@ -82,6 +105,106 @@ class BlockDataPass(Pass):
         """DATA target base name: 'kb(3)' → 'kb', 'ia' → 'ia'."""
         m = re.match(r'^(\w[\w]*)\s*\(', tname)
         return m.group(1).lower() if m else tname.lower()
+
+    @classmethod
+    def _equiv_alias_map(cls, groups: list,
+                         member_names: Set[str]) -> Dict[str, tuple]:
+        """Map EQUIVALENCE alias name → (COMMON member, 1-based subscript).
+
+        BLOCK DATA may initialize a variable that shares storage with a
+        COMMON member through EQUIVALENCE (F77 8.4).  For each EQUIVALENCE
+        group containing a COMMON member, the non-COMMON members are
+        rewritten into the COMMON member's ``name(subscript)`` form so the
+        single DATA emission path places the values at the aliased storage.
+
+        Element addressing follows the anchor model of ``equiv_hir.py``:
+        member ``m``'s first element sits at ``(first_index - 1)`` elements
+        into ``m``'s array, and EQUIVALENCE aligns those positions across
+        members.  For two same-stride members ``m`` (alias) and ``cm``
+        (COMMON), ``m`` element 1 ≡ ``cm`` element ``first_index(cm) -
+        first_index(m) + 1``.  Only single-subscript integer targets are
+        rewritten; scalar/substring/multi-dim aliases keep the previous
+        (unrouted) behavior.
+        """
+        alias_map: Dict[str, tuple] = {}
+        for group in groups:
+            if len(group) < 2:
+                continue
+            for m in group:
+                m_name = m["name"]
+                if m_name in alias_map or m_name in member_names:
+                    continue
+                m_idx = cls._first_index(m)
+                if m_idx is None or len(cls._member_indices(m)) != 1:
+                    continue
+                for cm in group:
+                    cm_name = cm["name"]
+                    if cm_name == m_name or cm_name not in member_names:
+                        continue
+                    cm_idx = cls._first_index(cm)
+                    if cm_idx is None or len(cls._member_indices(cm)) != 1:
+                        continue
+                    # m element 1 ≡ cm element (cm_idx - m_idx + 1).
+                    base = cm_idx - m_idx + 1
+                    if base >= 1:
+                        alias_map[m_name] = (cm_name, base)
+                        break
+        return alias_map
+
+    @staticmethod
+    def _member_indices(member: dict) -> list:
+        """Array indices of an EQUIVALENCE group member (dict form)."""
+        return member.get("indices", [])
+
+    @staticmethod
+    def _first_index(member: dict) -> Optional[int]:
+        """First array index of an EQUIVALENCE member (None when scalar)."""
+        indices = BlockDataPass._member_indices(member)
+        idx = indices[0] if indices else None
+        if isinstance(idx, int):
+            return idx
+        if isinstance(idx, str) and idx.strip().lstrip('-').isdigit():
+            return int(idx.strip())
+        return None
+
+    @classmethod
+    def _route_target(cls, tname: str, var_to_group: Dict[str, int],
+                      alias_map: Dict[str, tuple]) -> tuple:
+        """Route a DATA target to its COMMON group, rewriting aliases.
+
+        Returns ``(gidx, target_name)``; ``gidx`` is None when the target
+        belongs to no COMMON group (kept silent, as before).
+        """
+        base = cls._target_base(tname)
+        gidx = var_to_group.get(base)
+        if gidx is not None:
+            return gidx, tname
+        entry = alias_map.get(base)
+        if entry is None:
+            return None, tname
+        cm_name, cm_base = entry
+        gidx = var_to_group.get(cm_name)
+        if gidx is None:
+            return None, tname
+        return gidx, cls._alias_target(tname, cm_name, cm_base)
+
+    @staticmethod
+    def _alias_target(tname: str, cm_name: str, cm_base: int) -> str:
+        """Rewrite a DATA target to its COMMON member subscript form.
+
+        ``e1`` → ``e(5)`` and ``e1(3)`` → ``e(7)`` when ``e1(1)`` ≡ ``e(5)``.
+        Non-numeric / multi-dim targets are returned unchanged.
+        """
+        m = re.match(r'^(\w[\w]*)\s*(?:\((.*)\))?\s*$', tname)
+        if not m:
+            return tname
+        idx_expr = m.group(2)
+        if not idx_expr:
+            return f"{cm_name}({cm_base})"
+        idxs = [part.strip() for part in idx_expr.split(',')]
+        if len(idxs) == 1 and idxs[0].lstrip('-').isdigit():
+            return f"{cm_name}({int(idxs[0]) + cm_base - 1})"
+        return tname
 
     def _member_info(self, sym, unit_types: Dict[str, str], ctx) -> tuple:
         """Resolve (name, fortran_type, dims) for one COMMON member.
@@ -157,11 +280,13 @@ class BlockDataPass(Pass):
                     type_map[vname] = vt
         return type_map
 
-    @staticmethod
-    def _collect_hir_data(stmt: HirDataStmt, group_data_maps: List[Dict[str, Any]],
-                          var_to_group: Dict[str, int]) -> None:
+    @classmethod
+    def _collect_hir_data(cls, stmt: HirDataStmt, group_data_maps: List[Dict[str, Any]],
+                          var_to_group: Dict[str, int],
+                          alias_map: Dict[str, tuple]) -> None:
         """Extract DATA initializer pairs from a HIR DataStmt, routing each
-        target to the COMMON group that owns it (by member base name).
+        target to the COMMON group that owns it (by member base name,
+        following EQUIVALENCE aliases to their owning COMMON member).
 
         Values are kept as HIR expression nodes (with ``lit_type``) so
         downstream passes can distinguish HOLLERITH from numeric literals.
@@ -176,9 +301,9 @@ class BlockDataPass(Pass):
         if len(pairs) == 1 and pairs[0].array_values:
             p = pairs[0]
             tname = p.target.lower()
-            gidx = var_to_group.get(BlockDataPass._target_base(tname))
+            gidx, rtname = cls._route_target(tname, var_to_group, alias_map)
             if gidx is not None:
-                group_data_maps[gidx][tname] = list(p.array_values)
+                group_data_maps[gidx][rtname] = list(p.array_values)
             return
         # Multiple pairs with the same target: combine as array init
         if len(pairs) > 1 and all(p.target == pairs[0].target for p in pairs):
@@ -190,16 +315,16 @@ class BlockDataPass(Pass):
                 elif p.value is not None:
                     all_vals.append(p.value)
             if all_vals:
-                gidx = var_to_group.get(BlockDataPass._target_base(tname))
+                gidx, rtname = cls._route_target(tname, var_to_group, alias_map)
                 if gidx is not None:
-                    group_data_maps[gidx][tname] = all_vals
+                    group_data_maps[gidx][rtname] = all_vals
         else:
             for p in pairs:
                 tname = p.target.lower()
-                gidx = var_to_group.get(BlockDataPass._target_base(tname))
+                gidx, rtname = cls._route_target(tname, var_to_group, alias_map)
                 if gidx is None:
                     continue
                 if p.array_values:
-                    group_data_maps[gidx][tname] = list(p.array_values)
+                    group_data_maps[gidx][rtname] = list(p.array_values)
                 elif p.value is not None:
-                    group_data_maps[gidx][tname] = p.value
+                    group_data_maps[gidx][rtname] = p.value

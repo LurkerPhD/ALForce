@@ -398,6 +398,10 @@ struct read_builder {
     bool specs_parsed = false;
     std::vector<char> _spec_record_break; // true = read a new record before this spec
     std::vector<int> _spec_x_skip;        // X-editing width to skip before this spec
+    // Fortran format reversion point: when the format is exhausted mid-read,
+    // processing resumes at the start of the innermost format group (not the
+    // format start).  Populated by _parse_record_breaks().
+    int _reversion_start = 0;
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -437,7 +441,8 @@ struct read_builder {
           _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
-          _unformatted_rec_marker_read(other._unformatted_rec_marker_read) {
+          _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
+          _reversion_start(other._reversion_start) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
         r_decimals = std::move(other.r_decimals);
@@ -470,6 +475,7 @@ struct read_builder {
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
+            _reversion_start = other._reversion_start;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
             r_decimals = std::move(other.r_decimals);
@@ -486,6 +492,12 @@ struct read_builder {
     // and map them to spec indices.  This is separate from
     // _parse_format_specs() because the scanf-format translation loses the
     // '/' distinction.
+    //
+    // Also computes the format reversion point: Fortran reverts an exhausted
+    // format to the start of the INNERMOST format group, not to the format
+    // start.  (3I8,/,(10E13.6)) therefore resumes at spec index 3 on each
+    // reversion, so a long implied-DO keeps reading E13.6 fields instead of
+    // misparsing them as I8.
     void _parse_record_breaks() {
         if (!fmt) return;
         // Sized by the spec count established by _parse_format_specs();
@@ -495,8 +507,24 @@ struct read_builder {
         const char* p = fmt;
         int spec_count = 0;
         int pending_x = 0;   // X-editing width accumulated before the next data spec
-        while (*p && *p != ')') {
-            if (*p == '(' || *p == ',' || *p == ' ') { p++; continue; }
+        int depth = 0;       // group nesting depth (outer format paren = depth 1)
+        int innermost_start = -1;  // spec index at the innermost nested group start
+        while (*p) {
+            if (*p == '(') {
+                depth++;
+                // depth >= 2 = a genuinely nested group (the outermost paren
+                // is the format container itself).  The innermost nested group
+                // is the reversion point.
+                if (depth >= 2) innermost_start = spec_count;
+                p++;
+                continue;
+            }
+            if (*p == ')') {
+                if (depth > 0) depth--;
+                p++;
+                continue;
+            }
+            if (*p == ',' || *p == ' ') { p++; continue; }
             if (*p == '/') {
                 // '/' means a record break before the NEXT data item.
                 // A new record starts at offset 0, so the X accumulation
@@ -516,7 +544,7 @@ struct read_builder {
             int repeat = 0;
             while (*p >= '0' && *p <= '9') { repeat = repeat * 10 + (*p - '0'); p++; }
             if (repeat == 0) repeat = 1;
-            if (!*p || *p == ')') break;
+            if (!*p) break;
             char c = (char)toupper((unsigned char)*p);
             if (c == 'I' || c == 'F' || c == 'E' || c == 'D' || c == 'A' ||
                 c == 'L' || c == 'G') {
@@ -561,6 +589,11 @@ struct read_builder {
                 p++;
             }
         }
+        // Reversion point: innermost nested group if any, else format start.
+        if (innermost_start >= 0 && innermost_start < n_specs)
+            _reversion_start = innermost_start;
+        else
+            _reversion_start = 0;
     }
 
     void _parse_format_specs() {
@@ -921,13 +954,20 @@ struct read_builder {
                 _record_offset = 0;
             }
             // Format reversion: if all format specs consumed but more items
-            // remain, read next record and reset to start of format
+            // remain, read next record and resume at the start of the
+            // innermost format group (Fortran reversion semantics), not the
+            // format start.
             if (n_specs > 0 && item_index >= n_specs) {
-                item_index = 0;
+                item_index = _reversion_start;
                 _record_offset = 0;
                 bool _next = _read_next_record();
                 if (_next) {
                     _record_offset = 0;
+                    // Reversion already advanced to a new record.  Suppress
+                    // the '/' record break that marks the group start so it
+                    // does not skip an extra record on the resumed pass.
+                    if (item_index < (int)_spec_record_break.size())
+                        _spec_record_break[item_index] = 0;
                 } else {
 #if defined(F2C_COMPILER_GFORTRAN)
                     // gfortran internal files: no more records → re-read from

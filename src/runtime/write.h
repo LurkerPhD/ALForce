@@ -1823,6 +1823,35 @@ struct write_builder {
                 else
                     fprintf(fp, fmt_spec.c_str(), val.c_str());
             }
+            else if constexpr (std::is_same_v<std::decay_t<T>, const char*> ||
+                               std::is_same_v<std::decay_t<T>, char*>) {
+                // C string literal under a Fortran A format: the A edit
+                // descriptor outputs exactly w characters — the FIRST w
+                // characters when the string is longer (left-truncation), or
+                // right-justified with leading spaces when it is shorter.
+                // printf %w s pads but never truncates, so handle it here.
+                if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 's') {
+                    int _aw = 0;
+                    for (size_t _i = 1; _i + 1 < fmt_spec.size(); _i++) {
+                        if (fmt_spec[_i] >= '0' && fmt_spec[_i] <= '9')
+                            _aw = _aw * 10 + (fmt_spec[_i] - '0');
+                    }
+                    if (_aw <= 0) {
+                        fwrite(val, 1, strlen(val), fp);
+                    } else {
+                        size_t _len = strlen(val);
+                        if (_len >= (size_t)_aw)
+                            fwrite(val, 1, (size_t)_aw, fp);
+                        else {
+                            for (int _i = 0; _i < _aw - (int)_len; _i++)
+                                fputc(' ', fp);
+                            fwrite(val, 1, _len, fp);
+                        }
+                    }
+                } else {
+                    fprintf(fp, fmt_spec.c_str(), val);
+                }
+            }
             else
                 fprintf(fp, fmt_spec.c_str(), val);
         } else if (nspec > 0) {

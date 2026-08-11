@@ -522,6 +522,14 @@ public:
     // (trailing the just-read record), then continue backwards to find
     // the preceding newline that starts the record boundary.
     // Finally position just after that preceding newline.
+    // For unformatted sequential files there are no newlines: each record
+    // is [int32 size][data][int32 size], the layout emitted and parsed by
+    // write.h/io.h (gfortran -frecord-marker=4, the default).  Record
+    // boundaries are recovered by walking the record chain from BOF until
+    // the record containing the current position is found; the file is
+    // repositioned at the start of that record (or of the preceding one
+    // when positioned exactly at a record start), so the next READ
+    // re-reads it from its header marker.
     // Returns true on success, false on error.
     bool backspace_unit(int unit) {
         FILE* fp = get_fp(unit);
@@ -529,6 +537,39 @@ public:
         clearerr(fp);
         long pos = ftell(fp);
         if (pos <= 0) return true;  // At BOF is not an error
+        UnitInfo& info = get_info(unit);
+        if (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0 &&
+            strcasecmp(info.access.c_str(), "SEQUENTIAL") == 0) {
+            long target = 0;
+            long rec_start = 0;   // start of the record being walked
+            long prev_start = 0;  // start of the preceding record
+            bool found = false;
+            fseeko(fp, 0, SEEK_SET);
+            for (;;) {
+                int32_t size = 0;
+                if (fread(&size, sizeof(int32_t), 1, fp) != 1) break;  // EOF
+                if (size < 0) break;  // corrupt marker → stop scanning
+                if (fseeko(fp, (off_t)size, SEEK_CUR) != 0) break;
+                int32_t end_marker = 0;
+                if (fread(&end_marker, sizeof(int32_t), 1, fp) != 1) break;
+                long next_start = ftell(fp);
+                if (next_start < 0) break;
+                if (pos <= next_start) {
+                    // `pos` lies within this record, or exactly at its start:
+                    // reposition before this record, or before the preceding
+                    // one when already at the record start.
+                    target = (pos == rec_start) ? prev_start : rec_start;
+                    found = true;
+                    break;
+                }
+                prev_start = rec_start;
+                rec_start = next_start;
+            }
+            if (!found) target = rec_start;  // past the last record → before it
+            fseeko(fp, target, SEEK_SET);
+            clearerr(fp);
+            return true;
+        }
         // Step 1: scan backwards from pos-1 to find the trailing newline
         // of the current record (if any)
         long first_nl = -1;

@@ -27,7 +27,8 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppForallIndex,
 )
-from src.cpp_ir.expressions import CppExpression
+from src.cpp_ir.expressions import CppExpression, CppLiteral
+from src.abi.names import F2C_INTEGER_CTOR
 from src.abi.mangle import compiler_header_macros
 from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.pipeline_utils import PipelineError
@@ -348,7 +349,8 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     # ── External (file) WRITE ──
     chain = _write_chain_str(stmt, unit, fmt)
 
-    item_renders = [item.render(emit_type) for item in stmt.items if item is not None]
+    item_renders = [_render_write_item(item, emit_type, stmt.unformatted)
+                    for item in stmt.items if item is not None]
 
     if stmt.err_label or stmt.end_label:
         _emit_write_label_handling(stmt, chain, item_renders, lines, I)
@@ -356,6 +358,21 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
     else:
         lines.append(I + f"{chain};")
+
+
+def _render_write_item(item, emit_type, unformatted) -> str:
+    """Render one WRITE item, widening bare INTEGER literals for unformatted I/O.
+
+    Fortran default-kind INTEGER is 8 bytes under -i8 but a C++ literal is
+    int (4 bytes); wrapping the literal in f2c_integer() makes the runtime
+    write the compiler's INTEGER width so the unformatted record layout
+    matches the Fortran runtime.  Only pure literals are wrapped — variables
+    and expressions already carry f2c_* types of the correct width.  This is
+    the same widening CppF2CArg applies to ABI call arguments.
+    """
+    if unformatted and isinstance(item, CppLiteral) and item.lit_type == "INTEGER":
+        return f"{F2C_INTEGER_CTOR}({item.value})"
+    return item.render(emit_type)
 
 
 def _emit_internal_write(stmt, fmt, lines, I) -> None:

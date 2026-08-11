@@ -506,15 +506,15 @@ def _lower_write(stmt, ctx: LowerContext,
     nml_group = getattr(stmt, 'nml_group', '') or ''
     namelist_vars = getattr(stmt, 'namelist_vars', []) or []
 
-    # Detect unformatted
-    unformatted = not fmt or fmt == "*"  # Only list-directed matters; empty fmt → unformatted
-    # Actually, unformatted means fmt="" and no "*"
+    # Detect unformatted: a WRITE with NO format specifier writes
+    # unformatted records.  The resolved `fmt` collapses both "no format"
+    # and list-directed "*" to "*", so judge from the raw stmt.fmt:
+    # "" (and no label) = unformatted; "*" = list-directed; else formatted.
+    no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
     if fmt_expr is not None:
         unformatted = False  # Format expression → formatted output
-    elif fmt == "*" or (fmt.startswith("(") or fmt.startswith("'")):
-        unformatted = False
-    elif not fmt:
-        unformatted = True
+    else:
+        unformatted = no_format
 
     return [CppWriteStmt(
         unit=actual_unit,
@@ -550,10 +550,10 @@ def _lower_read(stmt, ctx: LowerContext,
     nml_group = getattr(stmt, 'nml_group', '') or ''
     namelist_vars = getattr(stmt, 'namelist_vars', []) or []
 
-    # Detect unformatted
-    unformatted = False
-    if not fmt:
-        unformatted = True
+    # Detect unformatted: same rule as WRITE — a READ with no format
+    # specifier reads unformatted records (raw stmt.fmt "" vs "*").
+    no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
+    unformatted = no_format
 
     pos_raw = getattr(stmt, 'pos', None)
     pos_str = ""

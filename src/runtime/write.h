@@ -451,34 +451,24 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         int total_precision = scale_factor + effective_decimals;
         if (total_precision < 1) total_precision = 1;
         std::snprintf(buf, sizeof(buf), "%.*f", total_precision, n_mant);
-        std::string s(buf);  // e.g. "0.476837158203125000000000" or "-0.476837158203125000000000"
-        // Remove leading "0." or "-0." to get raw digit string
+        std::string s(buf);  // e.g. "0.476837158203125000000000" or "-0.999999880"
+        // Rounding to total_precision decimals may carry the mantissa up to 1.0
+        // (e.g. -0.99999988 -> "-1.000000"); keep the leading digit so the carry
+        // is not lost, and bump the exponent below (mantissa moves to [1, 10)).
         bool neg = (s[0] == '-');
-        std::string raw_digits;
-        if (neg) {
-            // "-0.xxxx..." → omit "-0."
-            raw_digits = s.substr(3); // skip "-0."
-        } else {
-            // "0.xxxx..." → omit "0."
-            raw_digits = s.substr(2); // skip "0."
-        }
+        size_t p = neg ? 1 : 0;
+        bool carried = (s[p] == '1');
+        // Digits after the decimal point, prefixed by the integer digit so a
+        // rounding carry keeps its "1"; drop the placeholder "0" of "0.xxx".
+        std::string digits = s.substr(p, 1) + s.substr(p + 2);
+        if (digits.size() > 1 && digits[0] == '0') digits = digits.substr(1);
         // Split into integer part (first scale_factor chars) and fractional part
-        std::string int_part = raw_digits.substr(0, scale_factor);
-        std::string frac_part = raw_digits.substr(scale_factor);
+        std::string int_part = digits.substr(0, scale_factor);
+        std::string frac_part = digits.substr(scale_factor, effective_decimals);
         if (frac_part.empty() && effective_decimals > 0) frac_part = "0";
         if (neg) int_part = "-" + int_part;
-        // Handle rounding overflow: if integer part gained an extra digit
-        if (static_cast<int>(int_part.size()) > scale_factor + (neg ? 1 : 0)) {
-            // Too many digits; re-normalize: shift one digit from int to frac
-            if (neg) {
-                frac_part = int_part.substr(int_part.size() - 1, 1) + frac_part;
-                int_part = int_part.substr(0, int_part.size() - 1);
-            } else {
-                frac_part = int_part.substr(int_part.size() - 1, 1) + frac_part;
-                int_part = int_part.substr(0, int_part.size() - 1);
-            }
-            e_val += 1;
-        }
+        // Rounding carry: the mantissa now occupies [1.0, 10.0), one exponent higher
+        if (carried) e_val += 1;
         mant_str = int_part + "." + frac_part;
         // If effective_decimals == 0 and mantissa string has trailing ".0", strip the 0
         if (effective_decimals == 0 && mant_str.size() >= 2

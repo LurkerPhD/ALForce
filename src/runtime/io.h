@@ -799,17 +799,20 @@ struct read_builder {
 #endif
             return *this;
         }
+        // COMMON block members are f2c::common_ref<T>, a transparent
+        // non-owning reference wrapper.  Unwrap to the underlying value
+        // so the integral/floating/string branches below read into the
+        // pointed-to storage (same pattern as the unformatted path).
+        // static_cast<_VT&> invokes common_ref::operator T&(), yielding a
+        // plain _VT&, so the recursive call terminates on the value type.
+        if constexpr (is_common_ref<std::decay_t<T>>::value) {
+            using _VT = typename std::decay_t<T>::value_type;
+            return (*this), static_cast<_VT&>(val);
+        }
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            if constexpr (is_common_ref<std::decay_t<T>>::value) {
-                using _VT = typename std::decay_t<T>::value_type;
-                _VT _v;
-                auto _ = fread(&_v, sizeof(_VT), 1, fp);
-                val = _v;
-            } else {
-                auto _ = fread(&val, sizeof(T), 1, fp);
-            }
+            auto _ = fread(&val, sizeof(T), 1, fp);
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
             // (one fgets line = one Fortran formatted record)

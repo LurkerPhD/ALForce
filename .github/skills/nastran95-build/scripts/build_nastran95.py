@@ -56,26 +56,41 @@ _C = {
 }
 
 # ── Timestamp / elapsed tracking ──────────────────────────────
-# Prefer the unified log timing from scripts_v2/edd/log.py so build
-# output shares the same clock semantics as the EDD loop (each line's
-# ``+step`` = interval since the previous line).  Fall back to a local
-# copy only if the unified module cannot be imported (standalone run
-# outside the repo layout).
-try:
-    if str(PROJECT_ROOT) not in sys.path:
-        sys.path.insert(0, str(PROJECT_ROOT))
-    from scripts_v2.edd.log import ts as _ts
-    from scripts_v2.edd.log import reset_ts as _reset_ts
-    from scripts_v2.edd.log import reset_step_ts as _reset_step_ts
-except ImportError:
+# Prefer the unified log timing, matching the module name the current
+# process already uses: inside an EDD process ``scripts_v2`` is on
+# sys.path and the process imports ``edd.log``, so ``from edd.log import``
+# reuses the SAME module instance (same step clock).  ``scripts_v2.edd.log``
+# is only reached for standalone runs; a local copy is the last resort.
+def _import_unified(*names):
+    for pkg in ('edd.log', 'scripts_v2.edd.log'):
+        try:
+            mod = __import__(pkg, fromlist=names)
+            if all(hasattr(mod, n) for n in names):
+                return mod
+        except ImportError:
+            continue
+    return None
+
+
+_unified_log = _import_unified('ts', 'reset_ts', 'reset_step_ts')
+if _unified_log is not None:
+    _ts = _unified_log.ts
+    _reset_ts = _unified_log.reset_ts
+    _reset_step_ts = _unified_log.reset_step_ts
+else:
     _START_TS = time.monotonic()
     _STEP_TS = time.monotonic()
 
 
     def _ts(step_override: float | None = None) -> str:
-        """Return combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+        """Combined timestamp + elapsed: ``[HH:MM:SS +step(total)]``."""
+        global _STEP_TS
         now = time.monotonic()
-        step = step_override if step_override is not None else (now - _STEP_TS)
+        if step_override is not None:
+            step = step_override
+        else:
+            step = now - _STEP_TS
+            _STEP_TS = now
         total = now - _START_TS
         return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
@@ -640,14 +655,42 @@ def _clean_objects(build_dir: Path) -> None:
             o.unlink(missing_ok=True)
 
 
+def _clean_objects_changed(build_dir: Path, prev_converted: set,
+                           new_converted: set) -> None:
+    """Delete .o only for stems whose compilation mode changed.
+
+    *prev_converted* / *new_converted* are the previous / current PASS+WIP
+    stem sets (keys like ``"mis/a42a8.f"`` or bare stems).  A stem whose
+    mode switched (.cpp <-> .f) must have its stale .o removed so make
+    rebuilds it from the new source; every unchanged object — including
+    all pure-Fortran objects — is kept and reused by make.
+    """
+    def _bare(stems):
+        return {Path(s.split('/')[-1]).stem for s in stems}
+
+    changed = _bare(prev_converted) ^ _bare(new_converted)
+    if not changed:
+        return
+    for sub in ('', 'mis', 'bd', 'mds'):
+        d = build_dir / sub
+        for o in d.glob('*.o'):
+            if o.stem in changed:
+                o.unlink(missing_ok=True)
+
+
 def _build_all_mixed(build_dir: Path, jobs: int, fflags: str = '', cxxflags: str = '',
-                     incremental: bool = False) -> tuple[bool, str]:
+                     incremental: bool = False,
+                     converted: set | None = None,
+                     prev_converted: set | None = None) -> tuple[bool, str]:
     build_mis = build_dir / 'mis'
     build_bd  = build_dir / 'bd'
     build_mds = build_dir / 'mds'
 
     if not incremental:
-        _clean_objects(build_dir)
+        if prev_converted is not None and converted is not None:
+            _clean_objects_changed(build_dir, prev_converted, converted)
+        else:
+            _clean_objects(build_dir)
 
     parts: list[str] = []
 
@@ -975,7 +1018,8 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str, clean: bool) -> tuple[b
 def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  fflags: str, cxxflags: str,
                  clean: bool, incremental: bool,
-                 cpp_candidates_dir: Path | None = None) -> tuple[bool, str]:
+                 cpp_candidates_dir: Path | None = None,
+                 prev_converted: set | None = None) -> tuple[bool, str]:
     """Mixed Fortran/C++ build — matches build_nastran95_cpp.py's _build_and_benchmark.
 
     Reads stem_status from the state dict.  PASS+WIP → .cpp, everything else → .f.
@@ -1030,7 +1074,10 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
             o = build_dir / subdir / f'{stem}.o'
             o.unlink(missing_ok=True)
     else:
-        _clean_objects(build_dir)
+        if prev_converted is not None:
+            _clean_objects_changed(build_dir, prev_converted, pass_wip)
+        else:
+            _clean_objects(build_dir)
 
     _regenerate_makefiles(build_dir, pass_wip, fflags, cxxflags)
 
@@ -1040,7 +1087,9 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     print(f"    {_ts()} Mixed mode: {n_cpp} cpp, {n_total - n_cpp} fortran files ...")
 
     ok, build_output = _build_all_mixed(build_dir, jobs, fflags, cxxflags,
-                                        incremental=incremental)
+                                        incremental=incremental,
+                                        converted=pass_wip,
+                                        prev_converted=prev_converted)
     if not ok:
         return False, build_output
 

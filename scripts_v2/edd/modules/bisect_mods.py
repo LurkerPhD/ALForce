@@ -18,7 +18,6 @@ f2c_state.json is never touched.
 
 import json
 import shutil
-import time
 
 
 from .. import build
@@ -67,8 +66,15 @@ def bisect_prepare(ctx) -> str:
             ctx.bad = set(data['bad'])
             ctx.bisect_log_seq = data.get('log_seq', 0)
             ctx.pending = list(data.get('pending', []))
-            ctx.batch_queue = list(reversed(_split(
-                ctx.suspect, getattr(ctx.args, 'batches', 4))))
+            # Resume starts with a FULL purge.  The curr/ build dir may hold
+            # .o left over from the interrupted iteration (partial
+            # _clean_objects_changed + partial make), whose compilation mode
+            # no longer matches any in-memory converted set.  Forcing
+            # prev_converted=None makes the first build a full clean;
+            # incremental object cleanup resumes from iteration 2 on.
+            ctx.cur_converted = None
+            ctx.batch_queue = [(b, 1) for b in reversed(_split(
+                ctx.suspect, getattr(ctx.args, 'batches', 4)))]
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
@@ -87,8 +93,8 @@ def bisect_prepare(ctx) -> str:
     ctx.pending = []
     # reversed so pop() (stack top) yields batches in lexical order:
     # a42a8..conm2s first, not ifs2p..mred2f.
-    ctx.batch_queue = list(reversed(_split(ctx.suspect,
-                                           getattr(ctx.args, 'batches', 4))))
+    ctx.batch_queue = [(b, 1) for b in reversed(_split(
+        ctx.suspect, getattr(ctx.args, 'batches', 4)))]
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
     log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
@@ -101,14 +107,24 @@ def bisect_prepare(ctx) -> str:
 def bisect_batch_build(ctx) -> str:
     """Build + benchmark one batch as the temporary PASS set (in-memory).
 
-    Builds from scratch (clean) so each batch is isolated from stale .o
-    left by earlier batches.  Full build+bench output is written to
-    bisect_logs/{seq:03d}.log for later diagnosis.
+    Builds incrementally: only .o whose compilation mode changed between
+    the previous iteration's PASS set and this one are removed; make
+    reuses every unchanged object (the clean set grows monotonically, so
+    its .o — and all pure-Fortran .o — never need rebuilding).  The first
+    iteration has no previous set, so it degenerates to a full build.
+    Full build+bench output is written to bisect_logs/{seq:03d}.log for
+    later diagnosis.
     """
-    batch = ctx.batch_queue.pop()
+    batch, level = ctx.batch_queue.pop()
     ctx.batch = batch
+    ctx.batch_level = level
     log.raw(f"  {'─' * 50}")
-    log.raw(f"  batch ({len(batch)} stems): {batch[0]} .. {batch[-1]}")
+    log.raw(f"  batch ({len(batch)} stems | {level} level): "
+          f"{batch[0]} .. {batch[-1]}")
+    # Record the previous converted (PASS+WIP) set for incremental .o
+    # cleanup, then this iteration's converted set = clean ∪ batch.
+    ctx.prev_converted = getattr(ctx, 'cur_converted', None)
+    ctx.cur_converted = set(ctx.clean) | set(batch)
     # Temporary PASS set = clean + this batch; everything else TODO.
     saved_status = dict(ctx.stem_status)
     for k in ctx.stem_status:
@@ -118,7 +134,9 @@ def bisect_batch_build(ctx) -> str:
             ctx.stem_status[k] = st.STATE_PASS
     try:
         ctx.build_ok, ctx.output, ctx.fail_details, ctx.bench_elapsed = \
-            build.build_and_bench(ctx, clean=True)
+            build.build_and_bench(ctx, clean=False,
+                                  prev_converted=ctx.prev_converted,
+                                  incremental_override=False)
     finally:
         ctx.stem_status = saved_status
     ctx.bisect_log_seq += 1
@@ -155,9 +173,11 @@ def bisect_batch_classify(ctx) -> str:
             # Depth-first: split this batch and push sub-batches onto the
             # stack so the next build digs into this failure immediately.
             sub_batches = _split(batch, getattr(ctx.args, 'batches', 4))
-            ctx.batch_queue.extend(reversed(sub_batches))
+            ctx.batch_queue.extend(
+                (sb, ctx.batch_level + 1) for sb in reversed(sub_batches))
             log.warn(f"— {len(batch)} "
-                  f"stems → {len(sub_batches)} sub-batches (depth-first)")
+                  f"stems → {len(sub_batches)} sub-batches "
+                  f"(depth-first, level {ctx.batch_level + 1})")
     return NEXT
 
 
@@ -166,11 +186,12 @@ def bisect_refill(ctx) -> str:
     """BFS: promote the pending level into fresh batches for the next level.
     No-op under DFS (pending stays empty)."""
     if getattr(ctx.args, 'bfs', False) and not ctx.batch_queue and ctx.pending:
-        ctx.batch_queue = list(reversed(_split(ctx.pending,
-                                               getattr(ctx.args, 'batches', 4))))
+        ctx.bfs_level = getattr(ctx, 'bfs_level', 1) + 1
+        ctx.batch_queue = [(b, ctx.bfs_level) for b in reversed(_split(
+            ctx.pending, getattr(ctx.args, 'batches', 4)))]
         ctx.pending = []
-        log.info(f"level: {len(ctx.batch_queue)} batches "
-              f"(size ≤ {max(len(b) for b in ctx.batch_queue)})")
+        log.info(f"level: {ctx.bfs_level} — {len(ctx.batch_queue)} batches "
+              f"(size ≤ {max(len(b) for b, _ in ctx.batch_queue)})")
     return NEXT
 
 
@@ -181,7 +202,8 @@ def bisect_checkpoint(ctx) -> str:
         {'clean': sorted(ctx.clean), 'suspect': sorted(ctx.suspect),
          'bad': sorted(ctx.bad), 'log_seq': ctx.bisect_log_seq,
          'pending': sorted(getattr(ctx, 'pending', [])),
-         'updated': time.strftime('%Y-%m-%d %H:%M:%S')}, indent=2))
+         'cur_converted': sorted(getattr(ctx, 'cur_converted', [])),
+         'updated': log.now_str()}, indent=2))
     return NEXT
 
 

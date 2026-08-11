@@ -748,4 +748,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    _t0 = time.monotonic()
+    try:
+        main()
+    finally:
+        print(f"\n{'='*70}")
+        print(f"  Total elapsed time: {time.monotonic() - _t0:.1f}s")
+        print(f"{'='*70}")

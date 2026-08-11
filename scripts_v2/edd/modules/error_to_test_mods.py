@@ -289,12 +289,11 @@ def et_commit(ctx) -> str:
     # sync drops it by id and et_verify_tdd (which looks up the id)
     # finds nothing, so the fix never lands (observed 2026-08-08:
     # gap_blockdata_multi_common_2 "not marked done after tdd").
-    import time
     entry_id = first_test
     todo_v2.upsert_entry(root / 'todo_v2.yml', todo_v2.Entry(
         id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
         test='', fail_type=ctx.fail_status, configs=[],
-        created=time.strftime('%Y-%m-%d %H:%M:%S')))
+        created=log.now_str()))
     log.info(f"registered todo entry {entry_id} ({first_fmt})")
     ctx.et_done = True
     ctx.et_entry_id = entry_id

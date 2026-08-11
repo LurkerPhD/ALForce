@@ -94,6 +94,16 @@ def ts(step_override: float | None = None) -> str:
     return f"[{time.strftime('%H:%M:%S')} +{step:.1f}({total:.1f})]"
 
 
+def now_str() -> str:
+    """Data-file timestamp: ``'%Y-%m-%d %H:%M:%S'``.
+
+    Single source for state/yml writers (f2c_state.json ``updated``,
+    todo_v2.yml header / entry ``created``, bisect checkpoint).  External
+    scripts import this via the same try/except fallback as ``ts()``.
+    """
+    return time.strftime('%Y-%m-%d %H:%M:%S')
+
+
 # ── Unified output API ────────────────────────────────────────
 _INDENT = '    '
 

@@ -29,11 +29,12 @@ stops the loop instead of derailing it.
 
 
 
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+from . import log
 
 REQUIRED_FIELDS = ('id', 'kind')
 VALID_STATUS = ('open', 'done', 'skip')
@@ -208,7 +209,7 @@ def write(path: Path, entries: list[Entry]) -> None:
     n_skip = sum(len(s.get('skip', [])) for s in sections if 'skip' in s)
     header = (f"# DeepF2C 待办列表 (v2) — open: {n_open}  "
               f"done: {n_done}  skip: {n_skip}\n"
-              f"# updated: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+              f"# updated: {log.now_str()}\n"
               f"# generator: scripts_v2/test.py run\n")
     path.write_text(header + yaml.safe_dump(sections, allow_unicode=True,
                                             sort_keys=False,
@@ -296,7 +297,7 @@ def generate(failures: dict[str, dict], unit_failures: list[str],
     """
     existing = existing or []
     by_id = {e.id: e for e in existing}
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    now = log.now_str()
 
     result: list[Entry] = []
     for test, info in sorted(failures.items()):
@@ -383,7 +384,7 @@ def sync_with_results(entries: list[Entry], results: list,
 
     new_list: list[Entry] = []
     seen: set[str] = set()
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    now = log.now_str()
     for e in managed:
         t = e.test or e.id
         if t in outcome:
@@ -436,7 +437,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
       - blacklisted tests with no real result become ``skip``; newly
         discovered tests are appended (blacklisted -> skip, else open).
     """
-    now = time.strftime('%Y-%m-%d %H:%M:%S')
+    now = log.now_str()
     managed = [e for e in entries if e.kind in MANAGED_KINDS]
     others = [e for e in entries if e.kind not in MANAGED_KINDS]
     by_id = {e.id: e for e in managed}

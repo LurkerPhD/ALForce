@@ -12,22 +12,31 @@ from . import bench
 from . import log
 
 
-def build_and_bench(ctx, clean: bool = False) -> tuple[bool, str, str, float]:
+def build_and_bench(ctx, clean: bool = False, prev_converted=None,
+                    incremental_override=None) -> tuple[bool, str, str, float]:
     """Build the current mixed tree and run the benchmark suite.
 
     Returns ``(ok, output, fail_details, bench_elapsed)``.
 
     *ctx.stem_status* is the FULL state dict — PASS+WIP use .cpp,
-    everything else uses .f.  *clean* forces a from-scratch build
-    (required by bisect so each batch is isolated from stale .o).
+    everything else uses .f.  *clean* forces a from-scratch build.
+
+    *prev_converted*: the previous iteration's PASS+WIP stem set, enabling
+    incremental object cleanup (find_bad_apples).  With ``clean=False`` and
+    *prev_converted* given, only .o whose compilation mode changed are
+    deleted; make reuses every unchanged object.  *incremental_override*
+    forces the WIP-only incremental mode regardless of ``ctx.incr``.
     """
     builder = ctx.builder
     state = {'stem_status': ctx.stem_status}
 
+    incremental = (not clean) and (
+        incremental_override if incremental_override is not None else ctx.incr)
     ok, build_output = builder._build_mixed(
         ctx.build_curr, state, ctx.args.jobs, ctx.fflags, ctx.cxxflags,
-        clean=clean, incremental=(not clean) and ctx.incr,
-        cpp_candidates_dir=ctx.cpp_candidates)
+        clean=clean, incremental=incremental,
+        cpp_candidates_dir=ctx.cpp_candidates,
+        prev_converted=prev_converted)
     if not ok:
         return False, build_output, '', 0.0
 

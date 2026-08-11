@@ -6,7 +6,6 @@ organize output → mark F2C_FAIL.  Same behavior as v1's action_f2c.
 import json
 import shutil
 
-import time
 from pathlib import Path
 
 import convert_project  # from .github/skills/convert/scripts (see context)
@@ -102,7 +101,7 @@ def run(ctx, reset: bool = False, force: bool = False,
                     modified = True
                     break
         if modified:
-            state['updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            state['updated'] = log.now_str()
             state_path.write_text(json.dumps(state, indent=2) + '\n')
             log.info(f"Marked {len(pipeline_failed)} pipeline-failed files as F2C_FAIL")
 

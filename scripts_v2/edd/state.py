@@ -6,8 +6,9 @@ v2 only owns reading/writing it, never its content semantics.
 
 
 import json
-import time
 from pathlib import Path
+
+from . import log
 
 # ── Canonical state names ─────────────────────────────────────
 STATE_PASS = 'PASS'
@@ -71,7 +72,7 @@ def load_state(state_path: Path) -> dict[str, str]:
 
 def save_state(state_path: Path, stem_status: dict[str, str]) -> None:
     state = {'stem_status': stem_status,
-             'updated': time.strftime('%Y-%m-%d %H:%M:%S')}
+             'updated': log.now_str()}
     state_path.write_text(json.dumps(state, indent=2) + '\n')
 
 

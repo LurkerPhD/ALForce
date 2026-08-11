@@ -79,7 +79,9 @@ class BlockDataPass(Pass):
             # The EQUIVALENCE groups come from EquivAnalyzerPass's
             # authoritative ``ctx.equiv_groups`` (keyed per unit).
             equiv_groups = ctx.equiv_groups.get((hu.file_id, hu.name), [])
-            alias_map = self._equiv_alias_map(equiv_groups, set(var_to_group.keys()))
+            dims_of = self._make_dims_resolver(hu, ctx)
+            alias_map = self._equiv_alias_map(
+                equiv_groups, set(var_to_group.keys()), dims_of)
 
             for stmt in hu.body:
                 if isinstance(stmt, HirDataStmt):
@@ -108,8 +110,9 @@ class BlockDataPass(Pass):
 
     @classmethod
     def _equiv_alias_map(cls, groups: list,
-                         member_names: Set[str]) -> Dict[str, tuple]:
-        """Map EQUIVALENCE alias name → (COMMON member, 1-based subscript).
+                         member_names: Set[str],
+                         dims_of) -> Dict[str, tuple]:
+        """Map EQUIVALENCE alias name → (COMMON member, flat base, alias dims).
 
         BLOCK DATA may initialize a variable that shares storage with a
         COMMON member through EQUIVALENCE (F77 8.4).  For each EQUIVALENCE
@@ -117,14 +120,19 @@ class BlockDataPass(Pass):
         rewritten into the COMMON member's ``name(subscript)`` form so the
         single DATA emission path places the values at the aliased storage.
 
-        Element addressing follows the anchor model of ``equiv_hir.py``:
-        member ``m``'s first element sits at ``(first_index - 1)`` elements
-        into ``m``'s array, and EQUIVALENCE aligns those positions across
-        members.  For two same-stride members ``m`` (alias) and ``cm``
-        (COMMON), ``m`` element 1 ≡ ``cm`` element ``first_index(cm) -
-        first_index(m) + 1``.  Only single-subscript integer targets are
-        rewritten; scalar/substring/multi-dim aliases keep the previous
-        (unrouted) behavior.
+        Addressing follows the storage-association (anchor) model used by
+        ``equiv_hir.py`` / ``common_lowering.py``: EQUIVALENCE aligns byte
+        positions, not subscript counts — an alias array of any rank is
+        legal as long as its declared extent fits inside the group.  The
+        anchor is expressed in 1-based column-major flat elements: member
+        ``m`` element ``(i1..in)`` sits at flat position
+        ``flat_m(i1..in)``, and the EQUIVALENCE anchor equates the two
+        members' anchored elements, so ``m`` element ``(i1..in)`` ≡ ``cm``
+        flat element ``flat_cm(cm_idx) - flat_m(m_idx) + flat_m(i1..in)``.
+        Member dimensions come from the unit's own declarations / global
+        symbol table (the semantic authority).  Scalar members (no array
+        indices) and members whose dimensions cannot be resolved are not
+        routable and keep the previous (unrouted) behavior.
         """
         alias_map: Dict[str, tuple] = {}
         for group in groups:
@@ -134,38 +142,103 @@ class BlockDataPass(Pass):
                 m_name = m["name"]
                 if m_name in alias_map or m_name in member_names:
                     continue
-                m_idx = cls._first_index(m)
-                if m_idx is None or len(cls._member_indices(m)) != 1:
+                m_idx = cls._parse_indices(m)
+                if not m_idx:
+                    continue
+                m_dims = dims_of(m_name)
+                if not m_dims:
                     continue
                 for cm in group:
                     cm_name = cm["name"]
                     if cm_name == m_name or cm_name not in member_names:
                         continue
-                    cm_idx = cls._first_index(cm)
-                    if cm_idx is None or len(cls._member_indices(cm)) != 1:
+                    cm_idx = cls._parse_indices(cm)
+                    if not cm_idx:
                         continue
-                    # m element 1 ≡ cm element (cm_idx - m_idx + 1).
-                    base = cm_idx - m_idx + 1
+                    cm_dims = dims_of(cm_name)
+                    if not cm_dims:
+                        continue
+                    # m element 1 ≡ cm flat element (cm_flat - m_flat + 1).
+                    m_flat = cls._flat_indices(m_idx, m_dims)
+                    cm_flat = cls._flat_indices(cm_idx, cm_dims)
+                    base = cm_flat - m_flat + 1
                     if base >= 1:
-                        alias_map[m_name] = (cm_name, base)
+                        alias_map[m_name] = (cm_name, base, m_dims)
                         break
         return alias_map
 
     @staticmethod
-    def _member_indices(member: dict) -> list:
-        """Array indices of an EQUIVALENCE group member (dict form)."""
-        return member.get("indices", [])
+    def _parse_indices(member: dict) -> Optional[list]:
+        """Array indices of an EQUIVALENCE group member as ints.
+
+        Returns ``None`` for a scalar member or any non-numeric index
+        (not routable through the flat-element anchor model).
+        """
+        indices = member.get("indices", [])
+        parsed = []
+        for idx in indices:
+            if isinstance(idx, int):
+                parsed.append(idx)
+            elif isinstance(idx, str) and idx.strip().lstrip('-').isdigit():
+                parsed.append(int(idx.strip()))
+            else:
+                return None
+        return parsed or None
 
     @staticmethod
-    def _first_index(member: dict) -> Optional[int]:
-        """First array index of an EQUIVALENCE member (None when scalar)."""
-        indices = BlockDataPass._member_indices(member)
-        idx = indices[0] if indices else None
-        if isinstance(idx, int):
-            return idx
-        if isinstance(idx, str) and idx.strip().lstrip('-').isdigit():
-            return int(idx.strip())
-        return None
+    def _flat_indices(indices: list, dims: list) -> int:
+        """1-based column-major flat element index of ``(i1..in)``.
+
+        First (leftmost) subscript varies fastest, matching Fortran
+        storage order; missing/excess dimensions degrade to a single
+        element so the anchor stays conservative.
+        """
+        flat = 1
+        stride = 1
+        for k in range(len(indices)):
+            if k < len(dims):
+                lo, hi = dims[k]
+            else:
+                lo, hi = 1, 1
+            extent = int(hi) - int(lo) + 1
+            if extent < 1:
+                extent = 1
+            flat += (int(indices[k]) - int(lo)) * stride
+            stride *= extent
+        return flat
+
+    @staticmethod
+    def _make_dims_resolver(hu, ctx):
+        """Build ``name → [(lo, hi), ...]`` from the unit's own declarations,
+        falling back to the global symbol table (the semantic authority for
+        array dimensions)."""
+        from src.hir.nodes import HirDeclaration
+        dims_map = {}
+
+        def _dims_of_sym(sym):
+            if not getattr(sym, 'dimensions', None):
+                return None
+            return [(d.lower if d.lower is not None else 1,
+                     d.upper if d.upper is not None else (d.lower or 1))
+                    for d in sym.dimensions]
+
+        for stmt in hu.body:
+            if not isinstance(stmt, HirDeclaration) or stmt.is_meta:
+                continue
+            for sym in stmt.variables:
+                vname = sym.name.lower()
+                if vname and vname not in dims_map:
+                    dims = _dims_of_sym(sym)
+                    if dims:
+                        dims_map[vname] = dims
+
+        def dims_of(name: str) -> Optional[list]:
+            if name in dims_map:
+                return dims_map[name]
+            gs = ctx.global_symbols.get(name)
+            return _dims_of_sym(gs) if gs is not None else None
+
+        return dims_of
 
     @classmethod
     def _route_target(cls, tname: str, var_to_group: Dict[str, int],
@@ -182,18 +255,21 @@ class BlockDataPass(Pass):
         entry = alias_map.get(base)
         if entry is None:
             return None, tname
-        cm_name, cm_base = entry
+        cm_name, cm_base, m_dims = entry
         gidx = var_to_group.get(cm_name)
         if gidx is None:
             return None, tname
-        return gidx, cls._alias_target(tname, cm_name, cm_base)
+        return gidx, cls._alias_target(tname, cm_name, cm_base, m_dims)
 
     @staticmethod
-    def _alias_target(tname: str, cm_name: str, cm_base: int) -> str:
+    def _alias_target(tname: str, cm_name: str, cm_base: int, m_dims: list) -> str:
         """Rewrite a DATA target to its COMMON member subscript form.
 
         ``e1`` → ``e(5)`` and ``e1(3)`` → ``e(7)`` when ``e1(1)`` ≡ ``e(5)``.
-        Non-numeric / multi-dim targets are returned unchanged.
+        Multi-dim targets are linearized through the alias's own column-
+        major flat index, e.g. ``a(2,1)`` → ``e(2)`` when ``a(1,1)`` ≡
+        ``e(1)`` and ``a`` is 7×2.  Non-numeric targets are returned
+        unchanged.
         """
         m = re.match(r'^(\w[\w]*)\s*(?:\((.*)\))?\s*$', tname)
         if not m:
@@ -202,8 +278,10 @@ class BlockDataPass(Pass):
         if not idx_expr:
             return f"{cm_name}({cm_base})"
         idxs = [part.strip() for part in idx_expr.split(',')]
-        if len(idxs) == 1 and idxs[0].lstrip('-').isdigit():
-            return f"{cm_name}({int(idxs[0]) + cm_base - 1})"
+        if all(p.lstrip('-').isdigit() for p in idxs):
+            flat_t = BlockDataPass._flat_indices(
+                [int(p) for p in idxs], m_dims)
+            return f"{cm_name}({flat_t + cm_base - 1})"
         return tname
 
     def _member_info(self, sym, unit_types: Dict[str, str], ctx) -> tuple:

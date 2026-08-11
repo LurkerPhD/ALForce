@@ -1796,11 +1796,11 @@ struct write_builder {
                     if (_spec_w > 0) {
                         // Fortran Aw for CHARACTER (output): right-justified.
                         // If w > len: pad with leading spaces, then write len chars.
-                        // If w < len: write the rightmost w characters.
+                        // If w < len: write the leftmost w characters (F90 10.7.2.2).
                         // If w == len: write all characters.
                         if (_spec_w < (int)_len) {
-                            // Take the rightmost _spec_w characters
-                            fwrite(val.data() + _len - _spec_w, 1, _spec_w, fp);
+                            // Take the leftmost _spec_w characters
+                            fwrite(val.data(), 1, _spec_w, fp);
                         } else {
                             if (_spec_w > (int)_len) {
                                 for (int _i = 0; _i < _spec_w - (int)_len; _i++)
@@ -2804,9 +2804,9 @@ struct sprintf_builder {
                 }
                 if (w <= 0) w = (int)val.capacity();
                 if (w < (int)val.capacity()) {
-                    // Take rightmost w characters
+                    // Fortran Aw with w < len: take the leftmost w characters
                     size_t cpy = std::min((size_t)w, sizeof(_buf) - _pos - 1);
-                    std::memcpy(_buf + _pos, val.data() + val.capacity() - w, cpy);
+                    std::memcpy(_buf + _pos, val.data(), cpy);
                     _pos += (int)cpy;
                 } else {
                     // Right-justify: leading spaces + all characters

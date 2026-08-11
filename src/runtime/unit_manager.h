@@ -89,6 +89,34 @@ struct F2cGfcStParameterInquire {
 
 extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
 
+// ── libgfortran CLOSE bridge (weak symbol, gfortran-only) ──
+// A converted C++ CLOSE may target a unit that the Fortran runtime
+// opened (mixed build: Fortran OPEN → converted C++ CLOSE).  The
+// UnitManager registry only knows C++-opened units, so such a close
+// would be a silent no-op and the gfortran connection would survive,
+// breaking a later Fortran OPEN of the same unit (NASTRAN dsclos:
+// reopen fails with IOSTAT=5002).  libgfortran exports
+// _gfortran_st_close, which releases the connection — the same
+// weak-symbol pattern as the INQUIRE bridge above.  Layout follows the
+// gfortran runtime ABI: st_parameter_close = st_parameter_common +
+// GFC_CHARACTER1(status) (char* then length, offset 48), verified by
+// the static_asserts below and by gfortran 13 codegen (flags 0x80 =
+// IOPARM_CLOSE_HAS_STATUS).
+struct F2cGfcStParameterClose {
+    F2cGfcStParameterCommon common;
+    char* status;          // GFC_CHARACTER1(status): char* then length
+    size_t status_len;
+};
+
+#define F2C_IOPARM_CLOSE_HAS_STATUS (1 << 7)
+
+extern "C" void _gfortran_st_close(F2cGfcStParameterClose*) __attribute__((weak));
+
+static_assert(sizeof(F2cGfcStParameterClose) == 64,
+              "gfortran st_parameter_close layout mismatch");
+static_assert(offsetof(F2cGfcStParameterClose, status) == 48,
+              "gfortran close.status offset mismatch");
+
 // ifort runtime marker — resolves to a non-NULL address iff the program is
 // linked with libifcore (ifort-compiled Fortran main).  `for_open` is the
 // entry every ifort OPEN() statement references, so it is always pulled in
@@ -285,7 +313,29 @@ public:
     // ── CLOSE ──
     void close_unit(int unit, const char* del_status = nullptr) {
         auto it = units_.find(unit);
-        if (it == units_.end()) return;
+        if (it == units_.end()) {
+            // Unknown to the C++ UnitManager: the connection may be owned
+            // by the Fortran runtime (mixed build).  Release it there via
+            // the weak libgfortran bridge.  Pure-C++ programs link no
+            // Fortran runtime → the symbol is NULL and this is skipped;
+            // gfortran itself treats CLOSE of an unconnected unit as a
+            // no-op, so a bare miss is harmless.  A local iostat catches
+            // any runtime error instead of printing to stderr.
+            if (_gfortran_st_close) {
+                F2cGfcStParameterClose cl;
+                memset(&cl, 0, sizeof(cl));
+                cl.common.unit = unit;
+                int32_t iostat = 0;
+                cl.common.iostat = &iostat;
+                if (del_status && *del_status) {
+                    cl.common.flags = F2C_IOPARM_CLOSE_HAS_STATUS;
+                    cl.status = const_cast<char*>(del_status);
+                    cl.status_len = strlen(del_status);
+                }
+                _gfortran_st_close(&cl);
+            }
+            return;
+        }
 
         if (it->second.fp && it->second.fp != stdin
             && it->second.fp != stdout && it->second.fp != stderr) {

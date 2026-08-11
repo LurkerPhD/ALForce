@@ -745,6 +745,11 @@ def _add_entry_assign_tracking(b: _EntryBuild) -> None:
         return
     for var_name in sorted(f2c_assign_vars_entry):
         safe = f"_f2c_assign_{var_name}"
+        # A tracking var hoisted to file scope by the main unit path (SAVE /
+        # -fno-automatic) is shared storage — the entry must reference it,
+        # not shadow it with a fresh local that resets the label.
+        if any(gv.name == safe for gv in b.file_static_vars):
+            continue
         if not any(isinstance(s, CppVarDecl) and s.name == safe
                    for s in b.entry_body):
             b.entry_body.insert(0, CppVarDecl(

@@ -1658,7 +1658,31 @@ class LowerToCppIRPass(Pass):
         use_label_codes = ctx.fortran_compiler == "ifort" and ctx.int_width == 8
         if f2c_assign_vars and not use_label_codes:
             for var_name in sorted(f2c_assign_vars):
-                body = insert_assign_tracking_var(body, var_name)
+                # The tracking var mirrors the ASSIGN'd variable's storage:
+                # when that variable is SAVE'd (explicit SAVE, DATA, or
+                # -fno-automatic) it was hoisted to file scope above, so the
+                # assigned label must live there too or it is lost between
+                # calls (gap_assigned_goto_save).  Otherwise keep it local.
+                assign_var = f"_f2c_assign_{var_name}"
+                hoisted_var = (var_name in shared_var_names
+                               or _safe_ident(var_name) in shared_var_names)
+                already_file = any(gv.name == assign_var
+                                   for gv in file_static_vars)
+                if hoisted_var:
+                    # Mirror the host variable's file-scope storage; a
+                    # tracking var hoisted by an earlier unit in this file
+                    # is shared storage — reference it, never shadow it with
+                    # a fresh local.
+                    if not already_file:
+                        file_static_vars.append(CppGlobalVar(
+                            name=assign_var,
+                            type=CppFundamentalType(
+                                "f2c_integer", ctx.int_width),
+                            is_static=True,
+                            init="{0}",
+                        ))
+                else:
+                    body = insert_assign_tracking_var(body, var_name)
         local_data_inits = ctx._local_data_inits or {}
         if local_data_inits:
             def _is_commontype(t) -> bool:

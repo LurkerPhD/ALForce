@@ -586,9 +586,14 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
     if stmt.iostat_var:
         parts.append(f".iostat({stmt.iostat_var})")
 
-    lines.append(I + "".join(parts) + ";")
-    if stmt.err_label and stmt.iostat_var:
-        lines.append(I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
+    if stmt.err_label:
+        # ERR= branch: execute the OPEN eagerly via exec() so the result can
+        # be checked before the temporary builder is destroyed.  Mirrors the
+        # REWIND/BACKSPACE ERR= handling — works with or without IOSTAT=.
+        lines.append(
+            I + f"if (!{''.join(parts)}.exec()) goto label_{stmt.err_label};")
+    else:
+        lines.append(I + "".join(parts) + ";")
 
 
 def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int) -> None:

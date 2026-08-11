@@ -137,6 +137,8 @@ struct open_builder {
     const char* pad_      = nullptr;
     int recl_ = 0;
     iostat_var iostat_ptr_;
+    bool _executed = false;
+    bool _ok = true;
 
     explicit open_builder(int u) : unit(u) {}
     open_builder(const open_builder&) = delete;
@@ -188,15 +190,21 @@ struct open_builder {
     open_builder& delim(const char* d)  { delim_ = d;   return *this; }
     open_builder& pad(const char* p)    { pad_ = p;     return *this; }
 
-    ~open_builder() {
+    /// Execute the OPEN eagerly and return success.  Mirrors the
+    /// rewind/backspace builders so an ERR= branch can check the result
+    /// before the temporary builder is destroyed (the destructor only runs
+    /// the OPEN as a fallback for plain statements without ERR=).
+    bool exec() {
+        if (_executed) return _ok;
+        _executed = true;
         // Resolve Fortran default for FORM:
         //   - ACCESS='DIRECT' → default 'UNFORMATTED'
         //   - Otherwise → default 'FORMATTED'
         const char* _form = form_ ? form_
                            : (strcasecmp(access_, "DIRECT") == 0 ? "UNFORMATTED" : "FORMATTED");
-        bool _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                     access_, _form, status_, action_,
-                                     blank_, position_, recl_, delim_, pad_);
+        _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
+                                access_, _form, status_, action_,
+                                blank_, position_, recl_, delim_, pad_);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status
@@ -220,6 +228,13 @@ struct open_builder {
             } else {
                 iostat_ptr_.assign(0);
             }
+        }
+        return _ok;
+    }
+
+    ~open_builder() {
+        if (!_executed) {
+            exec();
         }
     }
 };

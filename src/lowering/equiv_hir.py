@@ -528,15 +528,37 @@ def _primary_byte_extent(ptype) -> int:
 
 def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
                            declared, symtab, int_width) -> bool:
-    """Return True when a member array in *group* overflows primary storage."""
+    """Return True when a member array in *group* overflows primary storage.
+
+    Also detects a scalar member whose type is wider than a scalar primary:
+    EQUIVALENCE(REAL X, DOUBLE PRECISION DX) makes DX an 8-byte write over
+    X's 4-byte storage, overrunning the adjacent variable unless the group
+    is backed by a shared buffer (detgbs.f EQUIVALENCE(XMIN,DXMIN)).
+    """
+    prim_elem_size = _elem_byte_size(ptype)
     for member in group[1:]:
         mname = member.get("name", "") if isinstance(member, dict) else ""
         midx = member.get("indices", [])
-        if not mname or not midx:
+        if not mname:
             continue
         mlow = mname.lower()
         msym = symtab.lookup(mlow) if symtab else None
-        if not (msym and msym.is_array and msym.dimensions):
+        if not msym:
+            continue
+        # Scalar member wider than scalar primary → overruns primary storage.
+        # Scalar members have no indices; do NOT require midx here (the
+        # array-overflow path below still does).
+        if not (msym.is_array and msym.dimensions):
+            # Only for scalar primaries: an array primary's extent covers all
+            # members via the byte-offset logic below (and a scalar member of
+            # an array primary cannot overflow its own element cell there).
+            if not isinstance(ptype, CppArrayType):
+                mtype = declared.get(mlow)
+                member_sz = _elem_byte_size(mtype)
+                if member_sz > prim_elem_size:
+                    return True
+            continue
+        if not midx:
             continue
         alias_total, is_symbolic = _try_eval_dimensions(msym.dimensions)
         _p0v = _try_int(_expr_val(pidx[0])) if pidx else 1

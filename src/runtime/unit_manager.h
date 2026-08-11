@@ -117,14 +117,81 @@ static_assert(sizeof(F2cGfcStParameterClose) == 64,
 static_assert(offsetof(F2cGfcStParameterClose, status) == 48,
               "gfortran close.status offset mismatch");
 
+// ── libgfortran OPEN bridge (weak symbol, gfortran-only) ──
+// The mirror of the CLOSE bridge above: a converted C++ OPEN may target
+// a unit that the *Fortran* runtime will use next (mixed build: C++ OPEN
+// → Fortran WRITE/READ).  The UnitManager registry only knows
+// C++-opened units, so a subsequent Fortran I/O statement on that unit
+// fails ("unit not connected", NASTRAN dsocff → dswrit: STATUS=5001).
+// _gfortran_st_open registers the connection with libgfortran so the
+// Fortran side can use it.  Layout follows the gfortran runtime ABI
+// (libgfortran/io/io.h st_parameter_open, GFORTRAN_8): common(48) +
+// recl_in(GFC_IO_INT, 8) + CHARACTER2(file) + CHARACTER1(status) +
+// CHARACTER2(access) + CHARACTER1(form) — offsets verified below and by
+// gfortran 13 codegen.
+struct F2cGfcStParameterOpen {
+    F2cGfcStParameterCommon common;
+    int64_t recl_in;         // GFC_IO_INT @48
+    size_t file_len;         // CHARACTER2(file): len then ptr @56
+    char* file;
+    char* status;            // CHARACTER1(status): ptr then len @72
+    size_t status_len;
+    size_t access_len;       // CHARACTER2(access) @88
+    char* access;
+    char* form;              // CHARACTER1(form): ptr then len @104
+    size_t form_len;
+};
+
+#define F2C_IOPARM_OPEN_HAS_RECL_IN (1 << 7)
+#define F2C_IOPARM_OPEN_HAS_FILE    (1 << 8)
+#define F2C_IOPARM_OPEN_HAS_STATUS  (1 << 9)
+#define F2C_IOPARM_OPEN_HAS_ACCESS  (1 << 10)
+#define F2C_IOPARM_OPEN_HAS_FORM    (1 << 11)
+#define F2C_IOPARM_HAS_IOSTAT       (1 << 5)
+
+extern "C" void _gfortran_st_open(F2cGfcStParameterOpen*) __attribute__((weak));
+
+static_assert(offsetof(F2cGfcStParameterOpen, recl_in) == 48,
+              "gfortran open.recl_in offset mismatch");
+static_assert(offsetof(F2cGfcStParameterOpen, file) == 64,
+              "gfortran open.file offset mismatch");
+static_assert(offsetof(F2cGfcStParameterOpen, status) == 72,
+              "gfortran open.status offset mismatch");
+static_assert(offsetof(F2cGfcStParameterOpen, access) == 96,
+              "gfortran open.access offset mismatch");
+static_assert(offsetof(F2cGfcStParameterOpen, form) == 104,
+              "gfortran open.form offset mismatch");
+
+
 // ifort runtime marker — resolves to a non-NULL address iff the program is
 // linked with libifcore (ifort-compiled Fortran main).  `for_open` is the
 // entry every ifort OPEN() statement references, so it is always pulled in
 // by the Fortran main's linker.  Used to gate the fd-table scan in
 // _sync_fortran_stdin(): a pure-C++ program links no Fortran runtime, so
-// the scan must not run there (it could adopt an unrelated file).  Only
-// existence is probed; the function is never called.
-extern "C" void for_open() __attribute__((weak));
+// the scan must not run there (it could adopt an unrelated file).
+//
+// for_open is also the ifort OPEN bridge (mirror of _gfortran_st_open):
+// it registers a unit with the ifort runtime so a later Fortran I/O
+// statement can use a connection the converted C++ opened.  Signature
+// verified against ifort 2021.4 codegen (-O0, x86-64 SysV): the compiler
+// emits for_open(params, unit, flags, litpack, str_zone) with
+// rdi=params (8 qwords, zeroed), esi=unit, rdx=0x12083a4ff03 (constant),
+// rcx=litpack (one 4-byte descriptor per keyword in statement order,
+// terminated by 1), r8=str_zone (interleaved value/pointer pairs, one
+// per keyword: file=[len,ptr], recl=[value], status=[len,ptr],
+// access=[len,ptr], form=[len,ptr]).  This is the ifort internal ABI —
+// it is not documented, but the layout is stable across the 2021.x
+// line and is validated by the gap_cpp_open_fortran_write test.
+extern "C" int for_open(void* params, int unit, uint64_t flags,
+                        uint32_t* litpack, void* str_zone) __attribute__((weak));
+
+// ifort CLOSE bridge — same internal ABI shape as for_open (verified
+// against ifort 2021.4 codegen): params, unit, flags, litpack (status
+// keyword), value zone.  Used to release an ifort runtime connection
+// that a converted C++ CLOSE must tear down so a later Fortran OPEN of
+// the same unit does not hit the already_open path.
+extern "C" int for_close(void* params, int unit, uint64_t flags,
+                         uint32_t* litpack, void* str_zone) __attribute__((weak));
 
 inline bool _ifort_runtime_present() {
     return for_open != nullptr;
@@ -178,6 +245,76 @@ public:
     }
 
     // ── OPEN ──
+    // Register a freshly C++-opened unit with the Fortran runtime so a
+    // later Fortran I/O statement (mixed build) can use the connection.
+    // The converted C++ OPEN owns a FILE*; the Fortran runtime owns its
+    // own unit table.  Bridging the two is required for NASTRAN patterns
+    // like dsocff → dswrit (C++ OPEN unit 8, then Fortran WRITE on it).
+    // Both bridges are weak symbols: pure-C++ programs link no Fortran
+    // runtime and skip registration.  gfortran and ifort have separate
+    // ABI entry points (see the struct definitions above).
+    static void register_with_fortran_runtime(
+        int unit, const char* filename, const char* access,
+        const char* form, const char* status, int recl) {
+        // The C++ side has already created the file when STATUS='NEW',
+        // so the runtime's NEW check ("file must not exist") would fail.
+        // Register with UNKNOWN semantics instead — the connection is
+        // what matters, not the creation mode.  SCRATCH is skipped: the
+        // gfortran runtime forbids a FILE specifier with SCRATCH and the
+        // C++ side already owns the anonymous temp file.
+        if (strcasecmp(status, "SCRATCH") == 0) return;
+        const char* reg_status = (strcasecmp(status, "NEW") == 0) ? "UNKNOWN" : status;
+        if (_gfortran_st_open) {
+            F2cGfcStParameterOpen op;
+            memset(&op, 0, sizeof(op));
+            op.common.flags = F2C_IOPARM_OPEN_HAS_RECL_IN
+                            | F2C_IOPARM_OPEN_HAS_FILE
+                            | F2C_IOPARM_OPEN_HAS_STATUS
+                            | F2C_IOPARM_OPEN_HAS_ACCESS
+                            | F2C_IOPARM_OPEN_HAS_FORM
+                            | F2C_IOPARM_HAS_IOSTAT;
+            op.common.unit = unit;
+            int32_t iostat = 0;
+            op.common.iostat = &iostat;
+            op.recl_in = recl;
+            op.file = const_cast<char*>(filename);
+            op.file_len = strlen(filename);
+            op.status = const_cast<char*>(reg_status);
+            op.status_len = strlen(reg_status);
+            op.access = const_cast<char*>(access);
+            op.access_len = strlen(access);
+            op.form = const_cast<char*>(form);
+            op.form_len = strlen(form);
+            _gfortran_st_open(&op);
+        } else if (for_open) {
+            // ifort internal ABI — one 4-byte litpack descriptor per
+            // keyword (statement order, terminator 1) and an interleaved
+            // value zone: file=[len,ptr], recl=[value], status=[len,ptr],
+            // access=[len,ptr], form=[len,ptr].  Verified against ifort
+            // 2021.4 codegen; the unit is registered even if the flags
+            // differ from what the compiler would emit for a partial
+            // keyword set — the descriptors only carry keyword identity
+            // and the zone carries the values.
+            uint32_t litpack[6] = {
+                0xd0438,   // file
+                0x15010b,  // recl
+                0x1a0438,  // status
+                0x20438,   // access
+                0xf0438,   // form
+                1          // terminator
+            };
+            int64_t zone[9] = {
+                (int64_t)strlen(filename), (int64_t)(intptr_t)filename,  // file
+                (int64_t)recl,                                            // recl
+                (int64_t)strlen(reg_status), (int64_t)(intptr_t)reg_status,  // status
+                (int64_t)strlen(access), (int64_t)(intptr_t)access,      // access
+                (int64_t)strlen(form), (int64_t)(intptr_t)form           // form
+            };
+            alignas(8) int64_t params[8] = {0};
+            for_open(params, unit, 0x12083a4ff03ULL, litpack, zone);
+        }
+    }
+
     bool open_unit(int unit, const char* filename,
                    const char* access = "SEQUENTIAL",
                    const char* form = "FORMATTED",
@@ -307,6 +444,14 @@ public:
 
         info.is_open = true;
         units_[unit] = info;
+
+        // Mixed build: register the connection with the Fortran runtime so
+        // later Fortran I/O statements on this unit succeed.  Only after
+        // the C++ side owns its FILE*; registration failures are not
+        // fatal (the C++ side still works standalone).
+        register_with_fortran_runtime(unit, info.filename.c_str(),
+                                      info.access.c_str(), info.form.c_str(),
+                                      info.status.c_str(), info.recl);
         return true;
     }
 
@@ -343,6 +488,40 @@ public:
         }
         it->second.is_open = false;
         it->second.fp = nullptr;
+
+        // Mixed build: this unit was also registered with the Fortran
+        // runtime (open_unit → register_with_fortran_runtime).  Release
+        // the Fortran-side connection too, so a later Fortran OPEN of
+        // the same unit does not hit the runtime's already_open path
+        // ("Cannot change STATUS", NASTRAN dsocff: NEW → UNKNOWN → NEW).
+        // The weak-symbol check keeps pure-C++ programs (no Fortran
+        // runtime linked) on the C++-only path.  gfortran uses the
+        // st_close bridge; ifort uses for_close (same call convention as
+        // for_open, litpack carries the status keyword when deleting).
+        if (_gfortran_st_close) {
+            F2cGfcStParameterClose cl;
+            memset(&cl, 0, sizeof(cl));
+            cl.common.unit = unit;
+            int32_t iostat = 0;
+            cl.common.iostat = &iostat;
+            if (del_status && *del_status) {
+                cl.common.flags = F2C_IOPARM_CLOSE_HAS_STATUS;
+                cl.status = const_cast<char*>(del_status);
+                cl.status_len = strlen(del_status);
+            }
+            _gfortran_st_close(&cl);
+        } else if (for_close) {
+            // ifort internal ABI — same shape as for_open: params, unit,
+            // flags, litpack (status keyword, terminator), value zone.
+            uint32_t litpack[2] = {0xc0438, 1};  // status, terminator
+            alignas(8) int64_t params[8] = {0};
+            alignas(8) int64_t zone[2] = {0, 0};
+            if (del_status && *del_status) {
+                zone[0] = (int64_t)strlen(del_status);
+                zone[1] = (int64_t)(intptr_t)del_status;
+            }
+            for_close(params, unit, 0x1208384ff00ULL, litpack, zone);
+        }
 
         // SCRATCH files: auto-delete on close
         std::string status_upper = it->second.status;

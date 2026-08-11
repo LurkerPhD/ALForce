@@ -67,8 +67,8 @@ def bisect_prepare(ctx) -> str:
             ctx.bad = set(data['bad'])
             ctx.bisect_log_seq = data.get('log_seq', 0)
             ctx.pending = list(data.get('pending', []))
-            ctx.batch_queue = _split(ctx.suspect,
-                                     getattr(ctx.args, 'batches', 4))
+            ctx.batch_queue = list(reversed(_split(
+                ctx.suspect, getattr(ctx.args, 'batches', 4))))
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
@@ -85,8 +85,10 @@ def bisect_prepare(ctx) -> str:
     ctx.bad = set()
     ctx.bisect_log_seq = 0
     ctx.pending = []
-    ctx.batch_queue = _split(ctx.suspect,
-                             getattr(ctx.args, 'batches', 4))
+    # reversed so pop() (stack top) yields batches in lexical order:
+    # a42a8..conm2s first, not ifs2p..mred2f.
+    ctx.batch_queue = list(reversed(_split(ctx.suspect,
+                                           getattr(ctx.args, 'batches', 4))))
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
     log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
@@ -164,8 +166,8 @@ def bisect_refill(ctx) -> str:
     """BFS: promote the pending level into fresh batches for the next level.
     No-op under DFS (pending stays empty)."""
     if getattr(ctx.args, 'bfs', False) and not ctx.batch_queue and ctx.pending:
-        ctx.batch_queue = _split(ctx.pending,
-                                 getattr(ctx.args, 'batches', 4))
+        ctx.batch_queue = list(reversed(_split(ctx.pending,
+                                               getattr(ctx.args, 'batches', 4))))
         ctx.pending = []
         log.info(f"level: {len(ctx.batch_queue)} batches "
               f"(size ≤ {max(len(b) for b in ctx.batch_queue)})")

@@ -57,6 +57,7 @@ class BlockDataPass(Pass):
             groups: List[dict] = []          # [{"common_name", "vars"}]
             var_to_group: Dict[str, int] = {}
             group_data_maps: List[Dict[str, Any]] = []
+            group_type_maps: List[Dict[str, str]] = []
 
             for stmt in hu.body:
                 if isinstance(stmt, HirDeclaration) and stmt.var_type == "COMMON":
@@ -68,6 +69,7 @@ class BlockDataPass(Pass):
                         var_to_group[vname] = gidx
                     groups.append({"common_name": stmt.common_name, "vars": common_vars})
                     group_data_maps.append({})
+                    group_type_maps.append({})
 
             # DATA targets that alias a COMMON member through EQUIVALENCE are
             # legal in BLOCK DATA (F77 8.4: "The initial value ... of any
@@ -86,7 +88,9 @@ class BlockDataPass(Pass):
             for stmt in hu.body:
                 if isinstance(stmt, HirDataStmt):
                     self._collect_hir_data(
-                        stmt, group_data_maps, var_to_group, alias_map)
+                        stmt, group_data_maps, var_to_group, alias_map,
+                        group_type_maps, self._make_target_type_resolver(
+                            unit_types, ctx))
 
             for gidx, group in enumerate(groups):
                 data_inits = group_data_maps[gidx]
@@ -96,6 +100,7 @@ class BlockDataPass(Pass):
                         "unit_name": hu.name or "",
                         "vars": group["vars"],
                         "inits": data_inits,
+                        "target_types": group_type_maps[gidx],
                         "source_file": hu.source_file or "",
                     })
 
@@ -359,9 +364,34 @@ class BlockDataPass(Pass):
         return type_map
 
     @classmethod
+    def _make_target_type_resolver(cls, unit_types: Dict[str, str], ctx):
+        """Build ``target → Fortran type`` resolver for DATA objects.
+
+        The Fortran type of the DATA object itself is the semantic
+        authority for the stored bit pattern (F77 8.4): BLOCK DATA may
+        initialize a variable aliased to a COMMON member through
+        EQUIVALENCE, and the value is stored as the DATA object's type —
+        EQUIVALENCE is storage overlap without type conversion.  The
+        unit's own type declarations win (a BLOCK DATA unit must declare
+        the type of every DATA object), with the global symbol table as
+        fallback.
+        """
+        def type_of_target(tname: str) -> Optional[str]:
+            base = cls._target_base(tname)
+            if base in unit_types:
+                return unit_types[base]
+            gs = ctx.global_symbols.get(base)
+            if gs is not None and gs.fortran_type:
+                return gs.fortran_type
+            return None
+        return type_of_target
+
+    @classmethod
     def _collect_hir_data(cls, stmt: HirDataStmt, group_data_maps: List[Dict[str, Any]],
                           var_to_group: Dict[str, int],
-                          alias_map: Dict[str, tuple]) -> None:
+                          alias_map: Dict[str, tuple],
+                          group_type_maps: List[Dict[str, str]],
+                          type_of_target) -> None:
         """Extract DATA initializer pairs from a HIR DataStmt, routing each
         target to the COMMON group that owns it (by member base name,
         following EQUIVALENCE aliases to their owning COMMON member).
@@ -371,7 +401,19 @@ class BlockDataPass(Pass):
         Array-valued initializers (a single target consuming multiple values,
         e.g. ``DATA A / 1, 2, 3 /``) are stored as value lists and expanded
         element-by-element by BlockDataGenPass.
+
+        The DATA object's own Fortran type is recorded alongside the routed
+        target (``target_types``): when a target is an EQUIVALENCE alias of
+        a COMMON member, the emitted write must use the DATA object's type,
+        not the member's, so the stored bit pattern matches Fortran.
         """
+        def record(gidx, rtname, tname):
+            if gidx is None:
+                return
+            ftype = type_of_target(tname)
+            if ftype:
+                group_type_maps[gidx][rtname] = ftype
+
         pairs = stmt.pairs
         if not pairs:
             return
@@ -382,6 +424,7 @@ class BlockDataPass(Pass):
             gidx, rtname = cls._route_target(tname, var_to_group, alias_map)
             if gidx is not None:
                 group_data_maps[gidx][rtname] = list(p.array_values)
+                record(gidx, rtname, tname)
             return
         # Multiple pairs with the same target: combine as array init
         if len(pairs) > 1 and all(p.target == pairs[0].target for p in pairs):
@@ -396,6 +439,7 @@ class BlockDataPass(Pass):
                 gidx, rtname = cls._route_target(tname, var_to_group, alias_map)
                 if gidx is not None:
                     group_data_maps[gidx][rtname] = all_vals
+                    record(gidx, rtname, tname)
         else:
             for p in pairs:
                 tname = p.target.lower()
@@ -404,5 +448,7 @@ class BlockDataPass(Pass):
                     continue
                 if p.array_values:
                     group_data_maps[gidx][rtname] = list(p.array_values)
+                    record(gidx, rtname, tname)
                 elif p.value is not None:
                     group_data_maps[gidx][rtname] = p.value
+                    record(gidx, rtname, tname)

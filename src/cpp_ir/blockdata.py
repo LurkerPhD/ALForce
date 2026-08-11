@@ -138,6 +138,7 @@ def build_blockdata_init_stmts(bd: dict, layouts: dict,
     cname = bd.get("common_name", "")
     vars_list = bd.get("vars", [])
     data_inits = bd.get("inits", {})
+    target_types = bd.get("target_types", {})
 
     if not data_inits or not cname:
         return []
@@ -151,7 +152,7 @@ def build_blockdata_init_stmts(bd: dict, layouts: dict,
     for var_name, init_val in data_inits.items():
         init_stmts.extend(bd_emit_data_init(
             var_name, init_val, vars_list, offsets, elem_sizes,
-            member_dims, cb_sym, flags))
+            member_dims, cb_sym, flags, target_types))
     return init_stmts
 
 
@@ -192,7 +193,8 @@ def bd_var_offsets(vars_list, member_offsets, flags) -> tuple:
 
 
 def bd_emit_data_init(var_name, init_val, vars_list, offsets,
-                      elem_sizes, member_dims, cb_sym, flags) -> list:
+                      elem_sizes, member_dims, cb_sym, flags,
+                      target_types: Dict[str, str] = None) -> list:
     """Emit the write statements for one DATA variable's values."""
     base_name, indices = parse_var_name(var_name)
     var_offset = offsets.get(base_name, 0)
@@ -210,13 +212,23 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     # declarations elsewhere in the unit).
     if base_name in member_dims:
         var_dims = member_dims[base_name]
+    # The DATA object's own Fortran type is the semantic authority for the
+    # stored bit pattern: when the target is an EQUIVALENCE alias of a
+    # COMMON member, the value is stored as the DATA object's type —
+    # EQUIVALENCE is storage overlap without type conversion (F77 8.4).
+    # e.g. DATA NPENS(1,1)/64/ writes INTEGER 64 even when NPENS aliases a
+    # REAL COMMON member.
+    ft = (target_types or {}).get(var_name)
+    if ft:
+        cpp_type_str = cpp_type(ft)
+        elem_size = type_size(ft, flags)
     # Values: a single literal, or a list for array-valued initializers
     # (DATA A /1,2,3/ — one element per value).
     values = init_val if isinstance(init_val, list) else [init_val]
     # CHARACTER*N members take string-literal DATA values; decided from
     # the Fortran type string (the semantic authority), never from a
     # rendered C++ type name.
-    is_char = is_char_ftype(vt)
+    is_char = is_char_ftype(ft) if ft else is_char_ftype(vt)
     stmts = []
     for i, val in enumerate(values):
         if indices:

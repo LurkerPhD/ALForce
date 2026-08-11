@@ -909,7 +909,16 @@ class LowerToCppIRPass(Pass):
     @staticmethod
     def _hoist_equiv_decls(body, file_static_vars, save_primaries,
                            shared_var_names) -> list:
-        """Hoist EQUIVALENCE buffers to file scope; track SAVE'd primaries."""
+        """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope.
+
+        Two kinds of storage move to file scope:
+          * ``_f2c_equiv_*`` buffers — shared storage for alias chains.
+          * SAVE'd primaries — when a group's aliases stay inside the
+            primary's own declaration, that declaration IS the storage
+            carrier; with SAVE (explicit, DATA, or -fno-automatic) the
+            Fortran storage persists across calls, so the C++ carrier must
+            be a file-scope static too.
+        """
         _new_body = []
         _hoisted_names: set = set()
         for _s in body:
@@ -924,11 +933,41 @@ class LowerToCppIRPass(Pass):
                 continue
             if isinstance(_s, CppVarDecl) \
                     and _s.name.lower() in save_primaries:
-                # Skip if already hoisted by the SAVE path (shared_var_names)
-                # or a duplicate decl (parent + shared-tail) — hoist once.
-                if _s.name.lower() not in shared_var_names \
-                        and _s.name.lower() not in _hoisted_names:
-                    _hoisted_names.add(_s.name.lower())
+                # Already hoisted by the SAVE path (shared_var_names) — keep
+                # the local decl; the SAVE path owns the storage.
+                if _s.name.lower() in shared_var_names:
+                    _new_body.append(_s)
+                    continue
+                # Reference aliases: drop them when a hoisted storage carrier
+                # provides the name at file scope (the local alias would
+                # shadow the static carrier).  Exception: bridge primaries of
+                # EQUIVALENCE chains have no storage carrier of their own —
+                # their storage lives on the chain's root primary, so the
+                # reference alias is the ONLY binding and must stay in body.
+                if isinstance(_s.type, CppReferenceType):
+                    _has_carrier = any(
+                        isinstance(_s2, CppVarDecl)
+                        and _s2.name.lower() == _s.name.lower()
+                        and not isinstance(_s2.type, CppReferenceType)
+                        for _s2 in body)
+                    if _has_carrier:
+                        continue
+                    _new_body.append(_s)
+                    continue
+                # Multiple declarations of the same name in body (parent +
+                # shared-tail) — hoist once; keep the rest local.
+                if _s.name.lower() in _hoisted_names:
+                    _new_body.append(_s)
+                    continue
+                _hoisted_names.add(_s.name.lower())
+                _init_s = _s.init_expr.render() \
+                    if _s.init_expr is not None else ""
+                file_static_vars.append(CppGlobalVar(
+                    name=_s.name, type=_s.type,
+                    is_static=True, is_extern=False, init=_init_s,
+                    alignas=_s.alignas,
+                ))
+                continue
             _new_body.append(_s)
         return _new_body
 

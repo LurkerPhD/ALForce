@@ -804,7 +804,8 @@ class LowerToCppIRPass(Pass):
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope."""
         if not equiv_groups:
             return body
-        from src.lowering.equiv_hir import emit_equiv_aliases
+        from src.lowering.equiv_hir import emit_equiv_aliases, \
+            _common_anchored_names
         emit_equiv_aliases(body, equiv_groups, declared,
                            symtab=ctx.global_symbols, int_width=ctx.int_width)
         # Hoist the equivalence BUFFER to file scope when any member is SAVE'd
@@ -821,53 +822,12 @@ class LowerToCppIRPass(Pass):
         )
         if not (_any_equiv_save or hu.entries):
             return body
-        _common_anchored = self._common_anchored_closure(
+        _common_anchored = _common_anchored_names(
             equiv_groups, ctx.global_symbols)
         _save_primaries = self._save_equiv_primaries(
             equiv_groups, ctx.global_symbols, _common_anchored)
         return self._hoist_equiv_decls(
             body, file_static_vars, _save_primaries, shared_var_names)
-
-    @staticmethod
-    def _common_anchored_closure(equiv_groups, gs) -> set:
-        """Transitive closure of EQUIVALENCE names anchored in COMMON storage.
-
-        Any member anchored in COMMON storage anchors the WHOLE group:
-        EQUIVALENCE makes every member share one storage sequence, so if any
-        member is a COMMON member (or aliased to one through another group),
-        the group's storage IS the COMMON storage and the closure propagates
-        to all members.  Checking only the primary breaks chains like
-        IGPTH(1)->GPTH(1)->EST(6) where the middle group's primary is local
-        while its member is already COMMON-anchored.
-        """
-        _common_anchored: set = set()
-        _closure_changed = True
-        while _closure_changed:
-            _closure_changed = False
-            for _group in equiv_groups:
-                if len(_group) < 2:
-                    continue
-                _gp = _group[0].get("name", "").lower() \
-                    if isinstance(_group[0], dict) else ""
-                if not _gp:
-                    continue
-                _names = {_gp} | {m.get("name", "").lower() for m in _group
-                                  if isinstance(m, dict) and m.get("name")}
-                _group_anchored = False
-                for _nm in _names:
-                    _gs_m = gs.get(_nm) if _nm else None
-                    if _nm in _common_anchored or (
-                            _gs_m is not None
-                            and getattr(_gs_m, 'is_common', False)):
-                        _group_anchored = True
-                        break
-                if not _group_anchored:
-                    continue
-                for _nm in _names:
-                    if _nm not in _common_anchored:
-                        _common_anchored.add(_nm)
-                        _closure_changed = True
-        return _common_anchored
 
     @staticmethod
     def _save_equiv_primaries(equiv_groups, gs, common_anchored) -> set:

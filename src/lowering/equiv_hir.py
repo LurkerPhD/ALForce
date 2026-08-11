@@ -555,8 +555,48 @@ def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
             return True
     return False
 
+def _common_anchored_names(equiv_groups, symtab) -> set:
+    """Transitive closure of EQUIVALENCE names anchored in COMMON storage.
+
+    A variable anchored in COMMON storage shares the COMMON block's memory
+    (gfortran marks every member of an EQUIVALENCE group in_common when any
+    member is — its storage IS the COMMON storage).  The closure propagates
+    through chains: (IELID,ECPT(1)) then (ECPT(71),DP(1)) anchors ECPT and
+    DP in COMMON even though only IELID is a declared COMMON member.
+
+    COMMON-anchored names must NEVER be buffer-redirected: the compiler
+    extends the COMMON block to hold every alias, so the "alias larger than
+    declared size" overflow test cannot fire for them.
+    """
+    _anchored: set = set()
+    _changed = True
+    while _changed:
+        _changed = False
+        for _group in equiv_groups:
+            if len(_group) < 2:
+                continue
+            _names = {_gm.get("name", "").lower()
+                      for _gm in _group if isinstance(_gm, dict)}
+            _names.discard("")
+            if not _names:
+                continue
+            _group_anchored = any(
+                _nm in _anchored
+                or (symtab is not None
+                    and getattr(symtab.lookup(_nm), 'is_common', False))
+                for _nm in _names)
+            if not _group_anchored:
+                continue
+            for _nm in _names:
+                if _nm not in _anchored:
+                    _anchored.add(_nm)
+                    _changed = True
+    return _anchored
+
+
 def _scan_buffer_overflow_redirects(equiv_groups, declared, symtab, int_width,
-                                    bridge_primaries, aliased_names) -> set:
+                                    bridge_primaries, aliased_names,
+                                    common_anchored) -> set:
     """Pre-scan: alias arrays larger than their primary get a shared buffer."""
     # Pre-scan: detect equiv groups where an alias array is larger than
     # the primary, requiring a shared buffer.  The primary must also
@@ -580,7 +620,9 @@ def _scan_buffer_overflow_redirects(equiv_groups, declared, symtab, int_width,
         psym = symtab.lookup(plow) if symtab else None
         if psym is None:
             continue
-        if getattr(psym, 'is_common', False):
+        if getattr(psym, 'is_common', False) or plow in common_anchored:
+            # COMMON storage is compiler-extended to hold every alias;
+            # anchored arrays never overflow into a local buffer.
             continue
         ptype = declared.get(plow)
         if isinstance(ptype, CppTemplateType) and ptype.kind == KIND_COMMON_REF:
@@ -636,7 +678,8 @@ def _build_equiv_no_anchor_components(equiv_groups) -> Dict[str, set]:
     return _no_anchor_components
 
 def _detect_no_anchor_components(equiv_groups, symtab,
-                                 _buffer_redirect_primaries, aliased_names) -> None:
+                                 _buffer_redirect_primaries, aliased_names,
+                                 common_anchored) -> None:
     """Detect no-anchor equiv components (all-local-array groups) needing a buffer."""
     # ── No-anchor component detection ──
     # Anchor policy (single source of truth): a variable "owns" its memory
@@ -652,7 +695,8 @@ def _detect_no_anchor_components(equiv_groups, symtab,
     # the only correct carrier.
     _no_anchor_components = _build_equiv_no_anchor_components(equiv_groups)
     for _comp in _no_anchor_components.values():
-        _any_owns = any(_sym_owns_memory(symtab, _m) for _m in _comp)
+        _any_owns = any(_sym_owns_memory(symtab, _m) or _m in common_anchored
+                        for _m in _comp)
         if _any_owns:
             continue
         for _m in _comp:
@@ -661,7 +705,8 @@ def _detect_no_anchor_components(equiv_groups, symtab,
                 aliased_names.add(_m)
 
 def _propagate_buffer_redirects(equiv_groups, symtab,
-                                _buffer_redirect_primaries, aliased_names) -> None:
+                                _buffer_redirect_primaries, aliased_names,
+                                common_anchored) -> None:
     """Propagate buffer redirect through bridge primaries."""
     # Propagate buffer redirect through bridge variables:
     # When a bridge variable (member of Group A, primary of Group B) needs
@@ -683,7 +728,7 @@ def _propagate_buffer_redirects(equiv_groups, symtab,
             for _member in _group[1:]:
                 _mn = _member.get("name", "").lower() if isinstance(_member, dict) else ""
                 if _mn == _br_primary and _gp not in _buffer_redirect_primaries:
-                    if _sym_owns_memory(symtab, _gp):
+                    if _sym_owns_memory(symtab, _gp) or _gp in common_anchored:
                         continue  # anchor — never redirect it into a buffer
                     _buffer_redirect_primaries.add(_gp)
                     aliased_names.add(_gp)
@@ -771,7 +816,8 @@ def _detect_char_equiv_groups(equiv_groups, declared, aliased_names) -> set:
     return char_equiv_groups
 
 def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
-                              int_width, bridge_primaries, aliased_names):
+                              int_width, bridge_primaries, aliased_names,
+                              common_anchored):
     """Compute buffer-redirect primaries and CHARACTER-equiv groups.
 
     Runs the pre-scan (alias-larger-than-primary overflow), the no-anchor
@@ -779,13 +825,21 @@ def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
     bridge propagation, the COMMON-connection filter, and the
     different-length CHARACTER detection.  Mutates *aliased_names* in place
     (adds every name whose CppVarDecl must be removed).
+
+    Names anchored in COMMON storage (transitive closure over the
+    EQUIVALENCE groups) are excluded from every buffer-redirect decision:
+    their storage is the compiler-extended COMMON block, so no local buffer
+    is ever needed for them.
     """
     _buffer_redirect_primaries = _scan_buffer_overflow_redirects(
-        equiv_groups, declared, symtab, int_width, bridge_primaries, aliased_names)
+        equiv_groups, declared, symtab, int_width, bridge_primaries,
+        aliased_names, common_anchored)
     _detect_no_anchor_components(equiv_groups, symtab,
-                                 _buffer_redirect_primaries, aliased_names)
+                                 _buffer_redirect_primaries, aliased_names,
+                                 common_anchored)
     _propagate_buffer_redirects(equiv_groups, symtab,
-                                _buffer_redirect_primaries, aliased_names)
+                                _buffer_redirect_primaries, aliased_names,
+                                common_anchored)
     _filter_common_connected_redirects(equiv_groups, symtab, bridge_primaries,
                                        _buffer_redirect_primaries)
     char_equiv_groups = _detect_char_equiv_groups(equiv_groups, declared,
@@ -901,6 +955,7 @@ class _EquivEmit:
     # ── Computed by the setup phase ──
     aliased_names: set = field(default_factory=set)
     bridge_primaries: set = field(default_factory=set)
+    common_anchored: set = field(default_factory=set)
     buffer_redirect_primaries: set = field(default_factory=set)
     char_equiv_groups: set = field(default_factory=set)
     insert_pos: int = 0
@@ -948,12 +1003,15 @@ def _setup_equiv_emit(em: _EquivEmit) -> None:
     em.equiv_groups, em.aliased_names, em.bridge_primaries = \
         _prepare_equiv_groups(em.equiv_groups, em.symtab)
 
-    # Compute buffer-redirect primaries (overflow / no-anchor / bridge /
-    # CHARACTER) — aliased_names is mutated in place inside the helper.
+    # Compute COMMON-anchored closure once (single source for every
+    # buffer-redirect decision in this unit), then buffer-redirect primaries
+    # (overflow / no-anchor / bridge / CHARACTER) — aliased_names is mutated
+    # in place inside the helper.
+    em.common_anchored = _common_anchored_names(em.equiv_groups, em.symtab)
     em.buffer_redirect_primaries, em.char_equiv_groups = \
         _compute_equiv_buffer_redirects(
             em.equiv_groups, em.declared, em.symtab, em.int_width,
-            em.bridge_primaries, em.aliased_names)
+            em.bridge_primaries, em.aliased_names, em.common_anchored)
     # Remove CppVarDecl for aliased names (they become reference aliases).
     # IMPORTANT: aliased_names uses original Fortran names (e.g. "count") but
     # CppVarDecl names use the resolved cpp_name (e.g. "count_" for an
@@ -1958,6 +2016,7 @@ def _array_view_buf_addr(em: _EquivEmit, group: list, member: dict,
     buffer created here.
     """
     if not (prim_is_arr and not prim_is_common_ref and not prim_is_common
+            and primary_low not in em.common_anchored
             and alias_total > 0):
         return addr_prim, alias_off
     res = _array_view_buf_needed(em, group, member, prim_type, alias_type,

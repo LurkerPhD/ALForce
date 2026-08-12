@@ -584,6 +584,83 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     return fortran_e_format(val, width, decimals, 'E');
 }
 
+// ── Format a value with a custom Fortran marker spec ─────────────
+// fortran_format_to_printf encodes E/D/G/Z formats as control-char
+// markers ("\x01E12.4,0", "\x01G12.4", "\x01Z8.2", ...) because they
+// have no printf equivalent.  This helper turns one marker plus a value
+// into the formatted text, and is the SINGLE source of truth for marker
+// formatting: both the external-WRITE path (write_builder::write_one_fmt)
+// and the internal-WRITE path (sprintf_builder::operator,) dispatch here.
+// Non-numeric values written with a numeric format produce a blank field
+// of width w (Fortran: writing a non-numeric to a numeric format).
+template<typename T>
+inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T& val) {
+    // Custom Fortran G format marker: \x01G<w>.<d>
+    if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
+        int w = 0, d = 0;
+        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        if (w == 0) w = 12; if (d == 0) d = 6;
+        if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
+                      std::is_same_v<std::decay_t<T>, f2c_real> ||
+                      std::is_same_v<std::decay_t<T>, f2c_double>) {
+            return fortran_g_format((double)val, w, d);
+        } else {
+            return std::string(w, ' ');
+        }
+    }
+    // Custom Fortran Z format marker (hex output): \x01Z<w>.<d>
+    if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
+        int w = 0, d = 0;
+        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        if (w == 0) w = 1;
+        std::string hex_fmt = "%" + std::to_string(w);
+        if (d > 0) hex_fmt += "." + std::to_string(d);
+        hex_fmt += "X";
+        if constexpr (std::is_integral_v<std::decay_t<T>> ||
+                      std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                      std::is_same_v<std::decay_t<T>, f2c_i4> ||
+                      std::is_same_v<std::decay_t<T>, f2c_i8>) {
+            std::string hex_str(64, '\0');
+            std::snprintf(&hex_str[0], hex_str.size(), "%llX", (unsigned long long)(int64_t)val);
+            hex_str.resize(strlen(hex_str.c_str()));
+            int hex_len = (int)hex_str.size();
+            int min_digits = (d > hex_len) ? d : hex_len;
+            if (min_digits > w && w > 0) {
+                return std::string(w, '*');
+            } else {
+                // snprintf into a dynamic buffer: width w may exceed any
+                // fixed stack buffer (Fortran allows Z200 etc.)
+                std::string out(w + 1, '\0');
+                std::snprintf(&out[0], out.size(), hex_fmt.c_str(), (unsigned long long)(int64_t)val);
+                out.resize(strlen(out.c_str()));
+                return out;
+            }
+        } else {
+            return std::string(w, ' ');
+        }
+    }
+    // Custom Fortran E/D/ES/EN format marker:
+    //   \x01E<w>.<d>,<scale>  \x01D<w>.<d>,<scale>
+    //   \x01S<w>.<d>,0        (ES — mantissa in [1,10))
+    //   \x01N<w>.<d>,0        (EN — engineering notation)
+    if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 &&
+        (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
+        int w = 0, d = 0, scale = 0;
+        sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
+        if (w == 0) w = 12; if (d == 0) d = 6;
+        if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
+                      std::is_same_v<std::decay_t<T>, f2c_real> ||
+                      std::is_same_v<std::decay_t<T>, f2c_double>) {
+            int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+            char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';
+            return fortran_e_format((double)val, w, d, exp_char, eff_scale);
+        } else {
+            return std::string(w, ' ');
+        }
+    }
+    return std::string();
+}
+
 // Detect a top-level '$' control in a Fortran FORMAT string.
 // The legacy F77 '$' extension suppresses the trailing newline ONLY when it
 // appears at the top level of the format (outside quoted character literals
@@ -1624,68 +1701,14 @@ struct write_builder {
             }
             auto fmt_spec = specs[item_index];
 
-            // Custom Fortran G format marker
-            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
-                int w = 0, d = 0;
-                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
-                if (w == 0) w = 12; if (d == 0) d = 6;
-                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
-                    std::string s = fortran_g_format((double)val, w, d);
-                    fprintf(fp, "%s", s.c_str());
-                } else {
-                    fprintf(fp, "%*s", w, "");
-                }
-                item_index++;
-                return;
-            }
-            // Custom Fortran Z format marker (hex output)
-            // Format: \x01Z<w>.<d> where w=width, d=minimum digits (precision)
-            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
-                int w = 0, d = 0;
-                sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
-                if (w == 0) w = 1;
-                // Build printf-style hex format string
-                std::string hex_fmt = "%" + std::to_string(w);
-                if (d > 0) hex_fmt += "." + std::to_string(d);
-                hex_fmt += "X";
-                if constexpr (std::is_integral_v<std::decay_t<T>> ||
-                              std::is_same_v<std::decay_t<T>, f2c_integer> ||
-                              std::is_same_v<std::decay_t<T>, f2c_i4> ||
-                              std::is_same_v<std::decay_t<T>, f2c_i8>) {
-                    // Check overflow: hex representation might exceed width
-                    std::string hex_str(64, '\0');
-                    std::snprintf(&hex_str[0], hex_str.size(), "%llX", (unsigned long long)(int64_t)val);
-                    hex_str.resize(strlen(hex_str.c_str()));
-                    int hex_len = (int)hex_str.size();
-                    int min_digits = (d > hex_len) ? d : hex_len;
-                    if (min_digits > w && w > 0) {
-                        for (int _i = 0; _i < w; _i++) fputc('*', fp);
-                    } else {
-                        fprintf(fp, hex_fmt.c_str(), (unsigned long long)(int64_t)val);
-                    }
-                } else {
-                    fprintf(fp, "%*s", w, "");
-                }
-                item_index++;
-                return;
-            }
-            // Custom Fortran E/D/ES/EN format marker
-            // Format: \x01E<w>.<d>,<scale>  or  \x01D<w>.<d>,<scale>
-            //         \x01S<w>.<d>,0        (ES format — scientific notation, mantissa in [1,10))
-            //         \x01N<w>.<d>,0        (EN format — engineering notation)
-            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
-                int w = 0, d = 0, scale = 0;
-                sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
-                if (w == 0) w = 12; if (d == 0) d = 6;
-                if constexpr (std::is_floating_point_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, f2c_real> || std::is_same_v<std::decay_t<T>, f2c_double>) {
-                    // ES/EN format ignores P scale factor: use scale=1 for scientific notation (mantissa in [1,10))
-                    int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
-                    char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';  // D format uses 'D', everything else uses 'E'
-                    std::string s = fortran_e_format((double)val, w, d, exp_char, eff_scale);
-                    fprintf(fp, "%s", s.c_str());
-                } else {
-                    fprintf(fp, "%*s", w, "");
-                }
+            // Custom Fortran G / Z / E / D / ES / EN format markers:
+            // dispatch to the shared marker formatter (single source of
+            // truth shared with the internal-WRITE sprintf_builder path).
+            if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 &&
+                (fmt_spec[1] == 'G' || fmt_spec[1] == 'Z' || fmt_spec[1] == 'E' ||
+                 fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
+                std::string s = fortran_marker_to_string(fmt_spec, val);
+                fprintf(fp, "%s", s.c_str());
                 item_index++;
                 return;
             }
@@ -2764,12 +2787,13 @@ struct sprintf_builder {
         std::string pf = fortran_format_to_printf(fmt);
         while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
             pf.pop_back();
-        // Split into individual format specifiers (starting with %)
-        // Preserve literal text before/between specifiers
+        // Split into individual format specifiers (printf %-specs and
+        // custom \x01 E/D/G/Z markers, mirroring write_one_fmt).
+        // Preserve literal text before/between specifiers.
         const char* s = pf.c_str();
-        // First, collect any literal prefix before the first %
+        // First, collect any literal prefix before the first specifier
         std::string prefix;
-        while (*s && *s != '%') { prefix += *s; s++; }
+        while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
         while (*s) {
             if (*s == '%') {
                 const char* start = s;
@@ -2781,7 +2805,29 @@ struct sprintf_builder {
                 nspec++;
                 prefix.clear();
                 // Collect any literal text after this spec
-                while (*s && *s != '%') { prefix += *s; s++; }
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+            } else if (static_cast<unsigned char>(*s) == 0x01) {
+                // Custom Fortran E/D/G/Z marker: \x01<type><w>.<d>[,<scale>]
+                const char* start = s;
+                s++; // skip \x01
+                char spec_type = *s++; // E, D, S, N, G, or Z
+                // Read width.digits[,scale] (scale is optional for E/D)
+                while (*s && (*s == '.' || (*s >= '0' && *s <= '9'))) s++;
+                if (*s == ',') {
+                    s++;
+                    if (*s == '-') s++;
+                    while (*s && *s >= '0' && *s <= '9') s++;
+                }
+                // Combine prefix with marker spec (marker keeps its \x01
+                // prefix so operator,() can dispatch it to the marker path)
+                specs.push_back(prefix + std::string(start, s - start));
+                nspec++;
+                prefix.clear();
+                // Collect any literal text after this spec
+                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+            } else {
+                prefix += *s;
+                s++;
             }
         }
         // Trailing literal text after the last specifier must be emitted
@@ -2797,6 +2843,10 @@ struct sprintf_builder {
     sprintf_builder& operator,(const T& val) {
         if (!fmt) return *this;
         parse_format();
+        // No data-edit descriptors (e.g. format "(1X)"): Fortran ignores
+        // surplus I/O list items — consume and drop the value instead of
+        // reading specs[0] out of bounds.
+        if (nspec == 0) return *this;
         char part[128];
         const char* spec = nullptr;
         if (spec_idx < nspec) {
@@ -2806,6 +2856,26 @@ struct sprintf_builder {
             spec_idx = 0;
             spec = specs[0].c_str();
             spec_idx = 1;
+        }
+        // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]",
+        // possibly with a literal prefix (e.g. " \x01E12.4,0" from 1X+E12.4).
+        // Dispatch the marker to the shared formatter (same semantics as the
+        // external-WRITE path); emit any prefix text first.
+        const char* marker = std::strchr(spec, '\x01');
+        if (marker) {
+            if (marker > spec) {
+                size_t plen = static_cast<size_t>(marker - spec);
+                if (plen > sizeof(_buf) - _pos - 1) plen = sizeof(_buf) - _pos - 1;
+                std::memcpy(_buf + _pos, spec, plen);
+                _pos += plen;
+            }
+            std::string s = fortran_marker_to_string(marker, val);
+            size_t clen = s.size();
+            if (clen > sizeof(_buf) - _pos - 1) clen = sizeof(_buf) - _pos - 1;
+            std::memcpy(_buf + _pos, s.c_str(), clen);
+            _pos += clen;
+            _buf[_pos] = '\0';
+            return *this;
         }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
@@ -2893,6 +2963,60 @@ struct sprintf_builder {
         memcpy(_buf + _pos, part, clen);
         _pos += clen;
         _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── C-string literal: treat as a single value (A format / %s) ──
+    // Must shadow the generic array overload, otherwise a string literal
+    // would be expanded character-by-character (one spec per char).
+    template<size_t M>
+    sprintf_builder& operator,(const char (&val)[M]) {
+        (*this), static_cast<const char*>(val);
+        return *this;
+    }
+
+    // ── Array write (Fortran DIMENSION) ──
+    template<typename T, size_t M>
+    sprintf_builder& operator,(const T (&arr)[M]) {
+        for (size_t _i = 0; _i < M; ++_i) {
+            (*this), arr[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for std::vector (allocatable arrays) ──
+    template<typename T>
+    sprintf_builder& operator,(const std::vector<T>& vec) {
+        for (size_t _i = 0; _i < vec.size(); ++_i) {
+            (*this), vec[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::arr (unified Eigen-based array type) ──
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::arr<T, D>& arr) {
+        for (int _i = 0; _i < arr.capacity(); ++_i) {
+            (*this), arr[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
+    template<typename T>
+    sprintf_builder& operator,(const f2c::ptr_array<T>& parr) {
+        for (size_t _i = 0; _i < parr.size(); ++_i) {
+            (*this), parr[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::scalar_ptr (F90 scalar POINTER) ──
+    // Auto-dereference to the underlying value for write.
+    template<typename T>
+    sprintf_builder& operator,(const f2c::scalar_ptr<T>& ptr) {
+        const T& val = *static_cast<const T*>(ptr.data());
+        (*this), val;
         return *this;
     }
 

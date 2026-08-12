@@ -838,6 +838,12 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
+            // Zero-size array: Fortran treats a zero-sized array as an input
+            // item with no effect — the READ succeeds (IOSTAT=0, no ERR=).
+            // fread(ptr, size, 0) always returns 0, which would be misread
+            // as "record does not exist" (_direct_record_oob).  Short-circuit
+            // the request before calling fread.
+            if (N == 0) return *this;
             size_t _got = fread(arr, sizeof(T), N, fp);
             if (_got == 0) _direct_record_oob();
             else if (_got < N) _direct_record_short();
@@ -857,6 +863,8 @@ struct read_builder {
             _unformatted_read_marker();
             _seek_to_record();
             size_t _want = static_cast<size_t>(arr.capacity());
+            // Zero-size array: no-op success (see the T(&)[N] branch above).
+            if (_want == 0) return *this;
             size_t _got = fread(arr.data(), sizeof(T), _want, fp);
             if (_got == 0) _direct_record_oob();
             else if (_got < _want) _direct_record_short();

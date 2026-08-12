@@ -687,6 +687,12 @@ class FortranParser(_ExprMixin):
                 self.advance()
                 self.advance()
                 self.skip_to_eol()
+                return True
+            if next_val == "=":
+                # END = expr — END is a statement keyword, not a reserved
+                # word, so it can be used as a variable name.  This is an
+                # assignment inside the DO body, not a loop terminator.
+                return False
             # Else: this is the enclosing program unit END — leave it.
             return True
         return False

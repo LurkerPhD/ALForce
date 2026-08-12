@@ -719,6 +719,17 @@ inline std::string fortran_format_to_printf(const char* fmt) {
     int current_scale = 0; // P scale factor for E/D format
     int current_depth = 0; // group nesting depth
 
+    // Fortran ignores blank characters inside a format specification
+    // (e.g. "E1 2. 4" is the same as "E12.4").  Blank-embedded numeric
+    // fields arise naturally when a runtime format string is assembled
+    // from I2/A1 pieces (gap_varfmt_internal_write builds "(1P 3E12. 4)").
+    // Skip blanks while scanning a numeric field so they never truncate
+    // the field.
+    auto skip_blanks = [](const char* q) {
+        while (*q == ' ' || *q == '\t') ++q;
+        return q;
+    };
+
     // Skip leading '(' and trailing ')'
     if (*p == '(') p++;
 
@@ -820,8 +831,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 switch (c) {
                     case 'I': case 'i': {
                         int w = 0, d = -1;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; d = 0; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         for (int r = 0; r < repeat; r++) {
                             if (w == 0) {
                                 // I0: minimum width - just enough digits with no padding
@@ -836,8 +849,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'F': case 'f': {
                         int w = 0, d = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
                         for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "f";
                         break;
@@ -849,8 +864,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         char spec_type = 'E';
                         if (*p && toupper((unsigned char)*p) == 'S') { spec_type = 'S'; p++; }
                         else if (*p && toupper((unsigned char)*p) == 'N') { spec_type = 'N'; p++; }
+                        p = skip_blanks(p);
                         while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
                         for (int r = 0; r < repeat; r++) {
                             // ES/EN format is not affected by P scale factor: always use scale=0
@@ -861,8 +878,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'D': case 'd': {
                         int w = 0, d = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 23; if (d == 0) d = 10;
                         for (int r = 0; r < repeat; r++) {
                             result += "\x01" "D" + std::to_string(w) + "." + std::to_string(d) + "," + std::to_string(current_scale);
@@ -871,7 +890,8 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'A': case 'a': {
                         int w = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (w == 0) {
                             for (int r = 0; r < repeat; r++) result += "%s";
                         } else {
@@ -881,7 +901,8 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'L': case 'l': {
                         int w = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                         if (w == 0) {
 #ifdef F2C_COMPILER_IFORT
                             w = 2;
@@ -915,8 +936,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'Z': case 'z': {
                         int w = 0, d = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 1;
                         for (int r = 0; r < repeat; r++) {
                             result += "\x01Z" + std::to_string(w) + "." + std::to_string(d);
@@ -925,8 +948,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                     }
                     case 'G': case 'g': {
                         int w = 0, d = 0;
-                        p++; while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
-                        if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
+                        p++; p = skip_blanks(p);
+                        while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+                        p = skip_blanks(p);
+                        if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
                         for (int r = 0; r < repeat; r++) {
                             // Use custom \x01G marker for Fortran G format

@@ -398,11 +398,16 @@ struct read_builder {
     iostat_var iostat_ptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
     bool end_of_file = false;            // set when fp is null (triggers end=)
-    // Direct-access read of a record beyond the end of file.  This is an
-    // I/O error (ERR= branch) with a compiler-specific positive IOSTAT
-    // (gfortran 5002 / ifort 36) — NOT an end-of-file condition, which is
-    // what feof() alone would suggest after a failed direct read.
-    bool direct_record_error = false;
+    // Direct-access record read failure kind.  A direct READ that cannot
+    // satisfy the requested data is an I/O error (ERR= branch) with a
+    // compiler-specific positive IOSTAT — NOT an end-of-file condition,
+    // which is what feof() alone would suggest after a failed direct read.
+    //   DIRECT_READ_OOB:   requested record lies beyond EOF
+    //                      (gfortran 5002 / ifort 36)
+    //   DIRECT_READ_SHORT: record exists but is shorter than the requested
+    //                      data (gfortran 5016 / ifort 36)
+    enum direct_read_err : int { DIRECT_READ_OK = 0, DIRECT_READ_OOB = 1, DIRECT_READ_SHORT = 2 };
+    direct_read_err direct_record_error = DIRECT_READ_OK;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
 
@@ -796,7 +801,7 @@ struct read_builder {
         }
     }
 
-    // ── Direct-access record out of range ──
+    // ── Direct-access record read failures ──
     // A READ of a record number beyond the end of the file is an I/O error,
     // not an end-of-file condition: Fortran transfers control to the ERR=
     // branch and sets a positive compiler-specific IOSTAT (gfortran 5002,
@@ -806,7 +811,18 @@ struct read_builder {
         if (rec_num == 0) return;
         read_error = true;
         end_of_file = false;
-        direct_record_error = true;
+        direct_record_error = DIRECT_READ_OOB;
+    }
+    // A record that exists but is shorter than the requested data items is
+    // likewise an I/O error (ERR= branch): gfortran sets IOSTAT 5016
+    // (ERROR_READ_SHORT), distinct from OOB's 5002.  fread() returning a
+    // positive count below the requested item count means the record ended
+    // mid-read.
+    void _direct_record_short() {
+        if (rec_num == 0) return;
+        read_error = true;
+        end_of_file = false;
+        direct_record_error = DIRECT_READ_SHORT;
     }
 
     // ── Comma operator: read each item ──
@@ -822,8 +838,9 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            if (fread(arr, sizeof(T), N, fp) == 0)
-                _direct_record_oob();
+            size_t _got = fread(arr, sizeof(T), N, fp);
+            if (_got == 0) _direct_record_oob();
+            else if (_got < N) _direct_record_short();
         } else {
             for (size_t _i = 0; _i < N; ++_i) {
                 (*this), arr[_i];
@@ -839,8 +856,10 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            if (fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp) == 0)
-                _direct_record_oob();
+            size_t _want = static_cast<size_t>(arr.capacity());
+            size_t _got = fread(arr.data(), sizeof(T), _want, fp);
+            if (_got == 0) _direct_record_oob();
+            else if (_got < _want) _direct_record_short();
         } else {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
                 (*this), arr[_i];
@@ -1391,13 +1410,15 @@ struct read_builder {
                 }
             }
 
-            if (direct_record_error) {
-                // Direct-access record out of range: compiler-specific
-                // positive IOSTAT (gfortran 5002, ifort 36).
+            if (direct_record_error != DIRECT_READ_OK) {
+                // Direct-access record read failure: compiler-specific
+                // positive IOSTAT.  OOB (record beyond EOF): gfortran 5002,
+                // ifort 36.  Short read (record shorter than requested):
+                // gfortran 5016, ifort 36 (generic direct-read error).
 #ifdef F2C_COMPILER_IFORT
                 iostat_ptr.assign(36);
 #else
-                iostat_ptr.assign(5002);
+                iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
 #endif
             } else if (read_error) {
                 // Format mismatch or field parse failure: iostat > 0

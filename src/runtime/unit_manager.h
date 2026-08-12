@@ -285,12 +285,19 @@ public:
         if (_gfortran_st_open) {
             F2cGfcStParameterOpen op;
             memset(&op, 0, sizeof(op));
-            op.common.flags = F2C_IOPARM_OPEN_HAS_RECL_IN
-                            | F2C_IOPARM_OPEN_HAS_FILE
+            op.common.flags = F2C_IOPARM_OPEN_HAS_FILE
                             | F2C_IOPARM_OPEN_HAS_STATUS
                             | F2C_IOPARM_OPEN_HAS_ACCESS
                             | F2C_IOPARM_OPEN_HAS_FORM
                             | F2C_IOPARM_HAS_IOSTAT;
+            // RECL_IN mirrors what the Fortran compiler emits: the bit is
+            // set only when the OPEN statement carries RECL=.  gfortran's
+            // new_unit rejects recl=0 with IOSTAT=5002 when RECL_IN is set,
+            // which leaves the unit unconnected — a later Fortran READ on
+            // it then falls back to fort.<unit> and hits EOF (mixed build,
+            // gap_open_fortran_read).  ifort's for_open tolerates recl=0,
+            // so only the gfortran bridge needs the guard.
+            if (recl > 0) op.common.flags |= F2C_IOPARM_OPEN_HAS_RECL_IN;
             op.common.unit = unit;
             int32_t iostat = 0;
             op.common.iostat = &iostat;

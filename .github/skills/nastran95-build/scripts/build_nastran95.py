@@ -215,7 +215,7 @@ def _symlink_or_copy(src: Path, dst: Path) -> None:
 # Mixed-mode helpers (from build_nastran95_cpp.py)
 # ═══════════════════════════════════════════════════════════════
 
-def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
+def _pch_rule_make(build_dir: Path, default_goal: str = 'all', cxxflags: str = '') -> str:
     """Return Makefile rules for precompiled header (PCH).
 
     The PCH covers ``runtime/common.h`` and all its transitive includes
@@ -223,14 +223,25 @@ def _pch_rule_make(build_dir: Path, default_goal: str = 'all') -> str:
     tree at ``$(BUILD_DIR)/pch/runtime → src/runtime`` is created by
     ``_setup_build_dir``; ``-I$(BUILD_DIR)/pch`` is the first include
     path so that GCC finds the header (and its .gch) there first.
+
+    The PCH must be built with EXACTLY the preprocessor state the consuming
+    translation units have at their ``#include "runtime/common.h"`` point:
+    every generated ``.cpp`` defines ``F2C_COMPILER_GFORTRAN`` /
+    ``F2C_ABI_GFORTRAN`` / ``F2C_FC_GFORTRAN`` before the include, and the
+    mis/mds/bd TUs compile WITHOUT ``-fPIC``.  Building the .gch with the
+    root CXXFLAGS — which carry ``-fPIC`` for libfcom.so — makes GCC silently
+    reject the PCH for every TU ("created and used with different settings
+    of -fpie"), forcing a full 6.7MB-Eigen re-parse per translation unit.
+    ``PCHFLAGS`` = base flags + the F2C_* defines, no ``-fPIC``.
     """
     return f"""# ── Precompiled header (covers runtime/common.h + Eigen + all runtime) ──
 .DEFAULT_GOAL := {default_goal}
 PCH = $(BUILD_DIR)/pch/runtime/common.h.gch
 PCH_D = $(PCH:.gch=.d)
+PCHFLAGS = {cxxflags} -DF2C_COMPILER_GFORTRAN= -DF2C_ABI_GFORTRAN= -DF2C_FC_GFORTRAN= -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime
 
 $(PCH): $(BUILD_DIR)/pch/runtime/common.h
-\t$(CXX) $(CXXFLAGS) -x c++-header -c $< -o $@
+\t$(CXX) $(PCHFLAGS) -x c++-header -c $< -o $@
 
 -include $(PCH_D)
 
@@ -240,7 +251,7 @@ $(PCH): $(BUILD_DIR)/pch/runtime/common.h
 def _gen_root_makefile(build_dir: Path, cxxflags: str) -> str:
     """Root Makefile: build libfcom.so from common_blocks.cpp (if available)."""
     bin_dir = build_dir / 'bin'
-    pch = _pch_rule_make(build_dir, default_goal='all')
+    pch = _pch_rule_make(build_dir, default_goal='all', cxxflags=cxxflags)
 
     has_cb = (build_dir / 'common_blocks.cpp').exists()
     if not has_cb:
@@ -322,7 +333,7 @@ def _gen_mis_makefile(build_mis: Path, converted: set[str], fflags: str, cxxflag
         for c, o in zip(cpp_list, cpp_objs)
     ) if cpp_list else '# (no C++ sources)'
 
-    pch_rule = _pch_rule_make(build_mis.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_mis.parent, default_goal='default', cxxflags=cxxflags)
 
     return f"""# MIS Library Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -379,7 +390,7 @@ def _gen_bd_makefile(build_bd: Path, converted: set[str], fflags: str, cxxflags:
 
     all_objs = [f'{s}.o' for s in all_stems]
 
-    pch_rule = _pch_rule_make(build_bd.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_bd.parent, default_goal='default', cxxflags=cxxflags)
 
     return f"""# BD Archive Makefile — mixed Fortran / C++
 DELETE = rm -f
@@ -470,7 +481,7 @@ def _gen_mds_makefile(build_mds: Path, build_bd: Path, build_mis: Path,
     all_bd_objs = ' '.join(bd_objs + bd_cpp_objs)
     lib_path = (build_mis / 'libnastran.a').as_posix()
 
-    pch_rule = _pch_rule_make(build_mds.parent, default_goal='default')
+    pch_rule = _pch_rule_make(build_mds.parent, default_goal='default', cxxflags=cxxflags)
 
     has_cxx = bool(converted)
     ldflags = '-lstdc++' if has_cxx else ''
@@ -624,10 +635,15 @@ def _setup_build_dir(build_dir: Path, cpp_candidates_dir: Path | None = None) ->
 
 
 def _setup_pch_dir(build_dir: Path) -> None:
-    """Create ``build_dir/pch/runtime → src/runtime`` symlink for PCH.
+    """Create ``build_dir/pch/runtime`` with per-entry symlinks into src/runtime.
 
-    If symlink creation fails (e.g. filesystem doesn't support symlinks),
-    falls back to copying the entire runtime tree.
+    The PCH (``common.h.gch``) is produced next to ``common.h`` by make.  A
+    directory symlink ``pch/runtime → src/runtime`` would route that write
+    through the link into the source tree (polluting
+    ``src/runtime/common.h.gch``) and let make reuse a stale .gch forever.
+    Per-file symlinks keep the .gch as a real file in the build directory
+    while ``#include "runtime/common.h"`` still resolves via
+    ``-I$(BUILD_DIR)/pch``.
     """
     pch_dir = build_dir / 'pch'
     pch_dir.mkdir(parents=True, exist_ok=True)
@@ -640,11 +656,16 @@ def _setup_pch_dir(build_dir: Path) -> None:
     elif pch_runtime.exists():
         shutil.rmtree(str(pch_runtime))
 
-    try:
-        pch_runtime.symlink_to(src_runtime, target_is_directory=True)
-    except OSError:
-        # Fallback: copy the runtime tree (slower but always works)
-        shutil.copytree(str(src_runtime), str(pch_runtime), symlinks=True)
+    pch_runtime.mkdir(parents=True, exist_ok=True)
+    for item in src_runtime.iterdir():
+        dst = pch_runtime / item.name
+        try:
+            if item.is_dir():
+                dst.symlink_to(item.resolve(), target_is_directory=True)
+            else:
+                dst.symlink_to(item.resolve())
+        except OSError:
+            shutil.copy2(str(item), str(dst))
 
 
 def _clean_objects(build_dir: Path) -> None:

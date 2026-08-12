@@ -527,13 +527,21 @@ def _primary_byte_extent(ptype) -> int:
     return prim_extent * _elem_byte_size(ptype)
 
 def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
-                           declared, symtab, int_width) -> bool:
+                           declared, symtab, int_width,
+                           scalar_check: bool = True) -> bool:
     """Return True when a member array in *group* overflows primary storage.
 
     Also detects a scalar member whose type is wider than a scalar primary:
     EQUIVALENCE(REAL X, DOUBLE PRECISION DX) makes DX an 8-byte write over
     X's 4-byte storage, overrunning the adjacent variable unless the group
     is backed by a shared buffer (detgbs.f EQUIVALENCE(XMIN,DXMIN)).
+
+    ``scalar_check=False`` restricts the scan to ARRAY members: a
+    CHARACTER scalar primary whose different-length CHARACTER *scalar*
+    members overflow is handled by the dedicated char-buffer path (see
+    ``_detect_char_equiv_groups``), so only a CHARACTER *array* alias that
+    outgrows the scalar's bytes (e.g. EQUIVALENCE (TEMP, T(1)) with
+    CHARACTER*1 T(24)) routes the group into the component-buffer path.
     """
     prim_elem_size = _elem_byte_size(ptype)
     for member in group[1:]:
@@ -549,6 +557,10 @@ def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
         # Scalar members have no indices; do NOT require midx here (the
         # array-overflow path below still does).
         if not (msym.is_array and msym.dimensions):
+            if not scalar_check:
+                # CHARACTER-scalar mismatch groups belong to the char-buffer
+                # path; only array aliases count as overflow here.
+                continue
             # Only for scalar primaries: an array primary's extent covers all
             # members via the byte-offset logic below (and a scalar member of
             # an array primary cannot overflow its own element cell there).
@@ -654,11 +666,25 @@ def _scan_buffer_overflow_redirects(equiv_groups, declared, symtab, int_width,
         ptype = declared.get(plow)
         if isinstance(ptype, CppTemplateType) and ptype.kind == KIND_COMMON_REF:
             continue
-        if isinstance(ptype, CppStringType):
-            # Different-length CHARACTER groups are handled by the char
-            # buffer path below; never double-bind them into _chain_buffers.
-            continue
         prim_byte_extent = _primary_byte_extent(ptype)
+        if isinstance(ptype, CppStringType):
+            # Different-length CHARACTER SCALAR groups are handled by the char
+            # buffer path below (char_equiv_groups) — never double-bind them
+            # into _chain_buffers.  But a CHARACTER ARRAY alias (fstring
+            # elements, e.g. EQUIVALENCE (TEMP, T(1)) with CHARACTER*1
+            # T(24)) overflows the scalar's bytes in a way the char path
+            # cannot size: it only registers alias members that are
+            # themselves CppStringType, so the alias would bind a view past
+            # the 12-byte scalar storage.  Route such groups through the
+            # component-buffer (overflow) path instead.
+            if not _group_alias_overflows(
+                    group, primary, pidx, ptype, prim_byte_extent,
+                    declared, symtab, int_width, scalar_check=False):
+                continue
+            if plow not in bridge_primaries:
+                _buffer_redirect_primaries.add(plow)
+                aliased_names.add(plow)
+            continue
         if prim_byte_extent == 0:
             continue
         if _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
@@ -807,7 +833,8 @@ def _filter_common_connected_redirects(equiv_groups, symtab, bridge_primaries,
                         break
                 break
 
-def _detect_char_equiv_groups(equiv_groups, declared, aliased_names) -> set:
+def _detect_char_equiv_groups(equiv_groups, declared, aliased_names,
+                              _buffer_redirect_primaries) -> set:
     """Detect different-length CHARACTER equiv groups needing a char buffer."""
     # Detect EQUIVALENCE groups where CHARACTER variables of different
     # sizes share storage.
@@ -827,6 +854,12 @@ def _detect_char_equiv_groups(equiv_groups, declared, aliased_names) -> set:
             alias_type = declared.get(mlow)
             if (isinstance(prim_type, CppStringType) and isinstance(alias_type, CppStringType)
                     and prim_type.length != alias_type.length):
+                if primary_low in _buffer_redirect_primaries:
+                    # The component (overflow) path already carries this
+                    # group's storage (e.g. a CHARACTER array member
+                    # outgrew the scalar); a separate char buffer would
+                    # split the component and re-declare the primary.
+                    continue
                 char_equiv_groups.add((primary_low, mlow))
                 # Only remove the primary's declaration when it has no indices.
                 # The char_equiv re-declaration path handles cases without indices
@@ -841,6 +874,62 @@ def _detect_char_equiv_groups(equiv_groups, declared, aliased_names) -> set:
                 if not primary_idx:
                     aliased_names.add(primary_low)
     return char_equiv_groups
+
+def _propagate_char_bridge_redirects(equiv_groups, bridge_primaries,
+                                     _buffer_redirect_primaries,
+                                     aliased_names, declared) -> None:
+    """Bind bridge primaries of CHARACTER-overflow components into the buffer.
+
+    A bridge primary (member of one group, primary of another, e.g. NEXT in
+    EQUIVALENCE (TEMP,T(1)), (NEXT,T(13))) shares one storage extent with
+    the component's backing primary (TEMP).  When that backing was
+    redirected to a shared component buffer, the bridge primary must bind
+    into the buffer itself — otherwise it would anchor to the backing
+    VIEW's address (correct only by indirection) or split the component
+    across two storages.  The redirect is propagated only when the backing
+    primary is already a buffer redirect, so a group whose backing still
+    owns its own storage keeps the existing bridge-alias behavior.
+    """
+    _propagated = True
+    while _propagated:
+        _propagated = False
+        for _g in equiv_groups:
+            if len(_g) < 2:
+                continue
+            _gp = _g[0].get("name", "").lower() \
+                if isinstance(_g[0], dict) else ""
+            if not _gp or _gp not in bridge_primaries \
+                    or _gp in _buffer_redirect_primaries:
+                continue
+            for _m in _g[1:]:
+                _mn = _m.get("name", "").lower() \
+                    if isinstance(_m, dict) else ""
+                if not _mn:
+                    continue
+                for _g2 in equiv_groups:
+                    if len(_g2) < 2:
+                        continue
+                    _p2 = _g2[0].get("name", "").lower() \
+                        if isinstance(_g2[0], dict) else ""
+                    if not _p2 or _p2 == _gp \
+                            or _p2 not in _buffer_redirect_primaries:
+                        continue
+                    if not isinstance(declared.get(_p2), CppStringType):
+                        # Non-CHARACTER bridge redirects are governed by the
+                        # existing bridge-alias path, not this propagation.
+                        continue
+                    for _m2 in _g2[1:]:
+                        if (_m2.get("name", "").lower()
+                                if isinstance(_m2, dict) else "") == _mn:
+                            _buffer_redirect_primaries.add(_gp)
+                            aliased_names.add(_gp)
+                            _propagated = True
+                            break
+                    if _propagated:
+                        break
+                if _propagated:
+                    break
+
 
 def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
                               int_width, bridge_primaries, aliased_names,
@@ -861,6 +950,9 @@ def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
     _buffer_redirect_primaries = _scan_buffer_overflow_redirects(
         equiv_groups, declared, symtab, int_width, bridge_primaries,
         aliased_names, common_anchored)
+    _propagate_char_bridge_redirects(equiv_groups, bridge_primaries,
+                                     _buffer_redirect_primaries,
+                                     aliased_names, declared)
     _detect_no_anchor_components(equiv_groups, symtab,
                                  _buffer_redirect_primaries, aliased_names,
                                  common_anchored)
@@ -870,7 +962,8 @@ def _compute_equiv_buffer_redirects(equiv_groups, declared, symtab,
     _filter_common_connected_redirects(equiv_groups, symtab, bridge_primaries,
                                        _buffer_redirect_primaries)
     char_equiv_groups = _detect_char_equiv_groups(equiv_groups, declared,
-                                                  aliased_names)
+                                                  aliased_names,
+                                                  _buffer_redirect_primaries)
     return _buffer_redirect_primaries, char_equiv_groups
 
 def _emit_transitive_aliases(equiv_groups, aliased_names, symtab, declared,

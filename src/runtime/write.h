@@ -2796,6 +2796,14 @@ struct sprintf_builder {
     int nspec = 0;
     int spec_idx = 0;
     std::vector<std::string> specs;
+    // Literal text before each specifier, and after the last one.  Kept
+    // separate from the spec itself (mirroring write_builder::write_one_fmt)
+    // so a spec is always a pure printf conversion / \x01 marker — the
+    // A-format dispatch checks spec.front()=='%', which a glued literal
+    // prefix (e.g. "(" in "(%2s") would defeat and fall back to a
+    // NUL-terminated %s read of a non-NUL-terminated fstring.
+    std::vector<std::string> spec_prefixes;
+    std::string trailing;
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
@@ -2825,8 +2833,10 @@ struct sprintf_builder {
                 s++;
                 while (*s && !std::isalpha((unsigned char)*s)) s++;
                 if (*s) s++;
-                // Combine prefix with specifier
-                specs.push_back(prefix + std::string(start, s - start));
+                // Keep the literal prefix separate from the spec so the
+                // spec stays a pure printf conversion (see member docs).
+                spec_prefixes.push_back(prefix);
+                specs.push_back(std::string(start, s - start));
                 nspec++;
                 prefix.clear();
                 // Collect any literal text after this spec
@@ -2843,9 +2853,11 @@ struct sprintf_builder {
                     if (*s == '-') s++;
                     while (*s && *s >= '0' && *s <= '9') s++;
                 }
-                // Combine prefix with marker spec (marker keeps its \x01
-                // prefix so operator,() can dispatch it to the marker path)
-                specs.push_back(prefix + std::string(start, s - start));
+                // Keep the literal prefix separate from the marker spec
+                // (the marker keeps its \x01 prefix so operator,() can
+                // dispatch it to the marker path)
+                spec_prefixes.push_back(prefix);
+                specs.push_back(std::string(start, s - start));
                 nspec++;
                 prefix.clear();
                 // Collect any literal text after this spec
@@ -2857,10 +2869,9 @@ struct sprintf_builder {
         }
         // Trailing literal text after the last specifier must be emitted
         // after the final formatted value (e.g. ('A',I4,'B') → "A%d B").
-        // Attach it to the last spec so it is not silently dropped.
-        if (nspec > 0 && !prefix.empty()) {
-            specs[nspec - 1] += prefix;
-        }
+        // It is attached to the record end (destructor) rather than to the
+        // last spec so the spec itself stays a pure printf conversion.
+        trailing = prefix;
     }
 
     // ── Format a single value (consumes one specifier) ──
@@ -2874,7 +2885,9 @@ struct sprintf_builder {
         if (nspec == 0) return *this;
         char part[128];
         const char* spec = nullptr;
+        int used_idx = 0;
         if (spec_idx < nspec) {
+            used_idx = spec_idx;
             spec = specs[spec_idx].c_str();
             spec_idx++;
         } else {
@@ -2882,18 +2895,23 @@ struct sprintf_builder {
             spec = specs[0].c_str();
             spec_idx = 1;
         }
-        // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]",
-        // possibly with a literal prefix (e.g. " \x01E12.4,0" from 1X+E12.4).
+        // Emit the literal prefix that precedes this specifier.  Prefixes are
+        // kept out of the spec itself (see parse_format) so the spec-based
+        // dispatch below always sees a pure conversion / marker.
+        if (used_idx < (int)spec_prefixes.size() && !spec_prefixes[used_idx].empty()) {
+            const std::string& pre = spec_prefixes[used_idx];
+            size_t plen = pre.size();
+            if (plen > sizeof(_buf) - _pos - 1) plen = sizeof(_buf) - _pos - 1;
+            std::memcpy(_buf + _pos, pre.data(), plen);
+            _pos += plen;
+            _buf[_pos] = '\0';
+        }
+        // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]".
         // Dispatch the marker to the shared formatter (same semantics as the
-        // external-WRITE path); emit any prefix text first.
+        // external-WRITE path).  The marker is the whole spec — any literal
+        // prefix has already been emitted above.
         const char* marker = std::strchr(spec, '\x01');
         if (marker) {
-            if (marker > spec) {
-                size_t plen = static_cast<size_t>(marker - spec);
-                if (plen > sizeof(_buf) - _pos - 1) plen = sizeof(_buf) - _pos - 1;
-                std::memcpy(_buf + _pos, spec, plen);
-                _pos += plen;
-            }
             std::string s = fortran_marker_to_string(marker, val);
             size_t clen = s.size();
             if (clen > sizeof(_buf) - _pos - 1) clen = sizeof(_buf) - _pos - 1;
@@ -3063,8 +3081,19 @@ struct sprintf_builder {
         return *this;
     }
 
-    // ── Destructor: copy to target ──
+    // ── Destructor: emit trailing literal, copy to target ──
     ~sprintf_builder() {
+        // Trailing literal after the last data-edit descriptor (e.g. ")" in
+        // ('A',I4,')') is emitted once at record end.  It must not be glued
+        // to the last spec (that would break the spec dispatch), so it is
+        // appended here after all values have been formatted.
+        if (!trailing.empty()) {
+            size_t tlen = trailing.size();
+            if (tlen > sizeof(_buf) - _pos - 1) tlen = sizeof(_buf) - _pos - 1;
+            std::memcpy(_buf + _pos, trailing.data(), tlen);
+            _pos += tlen;
+            _buf[_pos] = '\0';
+        }
         if (is_range) {
             // Substring mode: only overwrite target[_range_lo.._range_hi]
             target.write_substr(_range_lo, _range_hi, _buf, _pos);

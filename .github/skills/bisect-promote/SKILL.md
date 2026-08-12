@@ -1,0 +1,56 @@
+---
+name: bisect-promote
+description: 'Promote find_bad_apples bisect results (clean/suspect/bad) into f2c_state.json, overwriting it. clean→PASS, bad→F2C_FAIL, suspect→TODO. Trigger words: bisect promote, promote bisect, promote bad apples, 提升 bisect 结果, 覆盖 f2c_state, 生成 f2c_state.'
+argument-hint: '[--ckpt PATH] [--state PATH] [--bad-state STATE] — promote bisect results to f2c_state.json'
+user-invocable: true
+---
+
+# Bisect Promote — bisect_ckpt.json → f2c_state.json
+
+> After a `find_bad_apples.py` bisect, promote its verified results into
+> the project state file — **overwriting** the previous `f2c_state.json`.
+
+## When to Use
+
+- A `find_bad_apples.py` run has finished (or reached a good checkpoint)
+  and you want the mixed build to follow the bisect verdicts.
+- You want to quarantine the known bad apples (keep them on `.f`) and mark
+  the rest as PASS / TODO in one step.
+- ⚠️ **Overwrite, not merge**: the previous `stem_status` is discarded.
+
+## Usage
+
+```bash
+# Default: build_nastran/bisect_ckpt.json -> build_nastran/f2c_state.json
+python3 .github/skills/bisect-promote/scripts/bisect_promote.py
+
+# Custom paths
+python3 .github/skills/bisect-promote/scripts/bisect_promote.py \
+    --ckpt build_nastran/bisect_ckpt.json \
+    --state build_nastran/f2c_state.json
+
+# Choose a different state for the bad apples
+python3 .github/skills/bisect-promote/scripts/bisect_promote.py --bad-state BUILD_FAIL
+```
+
+## Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--ckpt PATH` | `build_nastran/bisect_ckpt.json` | Bisect checkpoint to read |
+| `--state PATH` | `build_nastran/f2c_state.json` | Target state file (overwritten) |
+| `--bad-state STATE` | `F2C_FAIL` | State assigned to bad apples |
+
+## Mapping
+
+| bisect set | f2c_state | Meaning |
+|-----------|-----------|---------|
+| `clean` | `PASS` | verified — build + benchmark clean |
+| `bad` | `F2C_FAIL` (default) | known failing stem — keep off `.cpp` |
+| `suspect` | `TODO` | not yet isolated |
+
+## Safety
+
+- Aborts on overlapping sets (would silently lose stems).
+- Aborts if the checkpoint is missing or lacks `clean`/`suspect`/`bad`.
+- Reports a summary (`clean` / `bad` / `suspect` / `total`) after writing.

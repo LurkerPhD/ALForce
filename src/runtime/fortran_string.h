@@ -1120,14 +1120,24 @@ inline void date_and_time(void* date_val, void* time_val, void* zone_val, void* 
 }
 
 // IDATE — g77 extension, returns day/month/year as INTEGER(3)
-// CALL IDATE(m)  →  m = [day, month, year mod 100]
+// CALL IDATE(m)  →  m = [day, month, year]
+// Year semantics differ by compiler: gfortran fills the FULL year
+// (4 digits, e.g. 2026 — "The year has four significant digits" per
+// the GNU Fortran manual), while ifort's g77-compatible library
+// returns the 2-digit year.  Generated code defines F2C_COMPILER_*,
+// so branch on it exactly like io.h / stop.h do for other compiler
+// differences.
 inline void idate(void* m) {
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
     auto* arr = static_cast<f2c_integer*>(m);
     arr[0] = static_cast<f2c_integer>(tm->tm_mday);       // day (1-31)
     arr[1] = static_cast<f2c_integer>(tm->tm_mon + 1);   // month (1-12)
+#ifdef F2C_COMPILER_GFORTRAN
+    arr[2] = static_cast<f2c_integer>(tm->tm_year + 1900); // year (full, 4 digits)
+#else
     arr[2] = static_cast<f2c_integer>((tm->tm_year + 1900) % 100); // year (2-digit)
+#endif
 }
 
 // ITIME — g77 extension, returns hour/minute/second as INTEGER(3)

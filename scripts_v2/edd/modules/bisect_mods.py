@@ -21,6 +21,7 @@ import json
 import shutil
 
 
+from .. import bench
 from .. import build
 from .. import count
 from .. import state as st
@@ -257,9 +258,62 @@ def bisect_report(ctx) -> str:
 
 
 # ── flow factory ──────────────────────────────────────────────
+@register
+def bisect_ensure_origin(ctx) -> str:
+    """Ensure the benchmark baseline (origin) exists before bisecting.
+
+    Every batch build runs the benchmark against --baseline; without it
+    benchmark.py exits with 'ERROR: baseline directory not found' and every
+    batch is misjudged a failure.  Generate the origin from the original
+    build once up front, like the EDD loop does.
+    """
+    if not bench.ensure_origin(ctx, mode=getattr(ctx.args, 'mode', 'debug'),
+                               timeout=1800):
+        return ABORT
+    return NEXT
+
+
+@register
+def bisect_baseline(ctx) -> str:
+    """Build + benchmark the current clean set as ONE version before any
+    N-way split (resume only).
+
+    On --resume the clean set is the already-PASS foundation restored from
+    the checkpoint; if it does not hold together as a single build, the
+    split results are meaningless — every batch inherits the broken base.
+    A fresh (non-resume) run has an empty clean set (pure-Fortran start) and
+    never reaches this step.  Aborts on a failing baseline.
+    """
+    saved_status = dict(ctx.stem_status)
+    for k in ctx.stem_status:
+        ctx.stem_status[k] = st.STATE_TODO
+    for k in ctx.clean:
+        if k in ctx.stem_status:
+            ctx.stem_status[k] = st.STATE_PASS
+    try:
+        ok, output, fail_details, _elapsed = build.build_and_bench(ctx)
+    finally:
+        ctx.stem_status = saved_status
+    bc = count.BenchCounts.parse(output)
+    passed = ok and bc.crash == 0 and bc.timeout == 0 and bc.diff == 0 \
+        and not fail_details
+    if passed:
+        log.ok(f"baseline clean-set build+bench OK "
+              f"({len(ctx.clean)} stems)")
+        return NEXT
+    log.error(f"baseline clean-set FAILED: "
+              f"{fail_details or 'build failed'} — aborting bisect")
+    return ABORT
+
+
 def bisect_flow(ctx) -> list:
     return [
+        'bisect_ensure_origin',
         'bisect_prepare',
+        {'branch': 'baseline',
+         'selector': lambda c: 'resume' if getattr(c.args, 'resume', False)
+                               else 'fresh',
+         'cases': {'resume': ['bisect_baseline'], 'fresh': []}},
         {'loop': 'bisect_loop',
          'cond': bisect_has_batch,
          'body': [

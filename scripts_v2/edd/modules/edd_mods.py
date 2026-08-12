@@ -122,14 +122,17 @@ def bl_build_bench(ctx) -> str:
             ctx.build_curr, ctx.args.jobs, ctx.fflags, clean=True)
         if ctx.bl_ok:
             exe = ctx.build_curr / 'bin' / ctx.builder.BINARY_NAME
-            bench_out, _ = bench.run_benchmark_suite(exe, timeout=1800,
-                                                     cfg=ctx.cfg,
-                                                     origin_dir=ctx.origin_dir)
+            bench_out, bench_ok = bench.run_benchmark_suite(
+                exe, timeout=1800, cfg=ctx.cfg, origin_dir=ctx.origin_dir)
             ctx.bl_output = fort_out + '\n' + bench_out
+            ctx.bl_fail_details = bench.extract_fail_details(bench_out,
+                                                             bench_ok)
         else:
             ctx.bl_output = fort_out
+            ctx.bl_fail_details = ''
     else:
-        ctx.bl_ok, ctx.bl_output, _f, _b = build.build_and_bench(ctx)
+        ctx.bl_ok, ctx.bl_output, ctx.bl_fail_details, _b = \
+            build.build_and_bench(ctx)
     log.write_log(ctx.log_dir / 'baseline.log', ctx.bl_output)
     return NEXT
 
@@ -138,16 +141,13 @@ def bl_build_bench(ctx) -> str:
 def bl_classify(ctx) -> str:
     bc = count.BenchCounts.parse(ctx.bl_output)
     ctx.bl_bc = bc
-    if not ctx.bl_ok:
-        ctx.bl_status = st.STATE_BUILD
-    elif bc.crash > 0:
-        ctx.bl_status = st.STATE_CRASHED
-    elif bc.timeout > 0:
-        ctx.bl_status = st.STATE_TIMEOUT
-    elif bc.diff > 0:
-        ctx.bl_status = st.STATE_DIFF
-    else:
-        ctx.bl_status = st.STATE_PASS
+    # Classify from fail_details + build status, NOT from counting markers in
+    # the output text: a benchmark that errored out (e.g. missing baseline →
+    # "ERROR: baseline directory not found" with no FAIL/CRASH/TIMEOUT lines)
+    # would otherwise parse to all-zero counts and be judged PASS.  A baseline
+    # that never really ran must not gate the loop as green.
+    ctx.bl_status = decision.classify(ctx.bl_ok,
+                                      getattr(ctx, 'bl_fail_details', ''), bc)
     bench_tag = bc.format(ctx.bl_status)
     log.info(f"baseline {st.color_status(ctx.bl_status)}")
     if ctx.bl_status != st.STATE_BUILD:

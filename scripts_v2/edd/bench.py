@@ -119,15 +119,27 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
         log.error(f"origin build failed — cannot run EDD loop")
         return False
     exe_path = build_dir / 'bin' / builder.BINARY_NAME
-    # Run the FULL suite on the original.  origin_dir doesn't exist yet, so
-    # no golden is compared; -k keeps going so every test's .out is captured.
-    bench_output, _ = run_benchmark_suite(exe_path, timeout=timeout, cfg=ctx.cfg,
-                                          origin_dir=origin_dir, keep_going=True)
+    # The origin dir IS the --baseline this run is generating.  benchmark.py
+    # hard-errors (exit 1) on a missing baseline dir, so it must exist (as an
+    # empty dir) BEFORE the suite runs — otherwise every test errors out, no
+    # .out is captured, and origin comes out empty.  With an empty baseline
+    # every test has output_golden=None → runtime-only PASS → .out saved.
+    origin_dir.mkdir(parents=True, exist_ok=True)
+    # Run the FULL suite on the original.  No golden is compared; -k keeps
+    # going so every test's .out is captured.
+    bench_output, bench_ok = run_benchmark_suite(
+        exe_path, timeout=timeout, cfg=ctx.cfg,
+        origin_dir=origin_dir, keep_going=True)
     bc = count.BenchCounts.parse(bench_output)
     if bc.crash > 0 or bc.timeout > 0:
         log.error(f"origin run failed "
               f"({bc.crash} crash, {bc.timeout} timeout) — cannot proceed")
         return False
     n = save_origin(build_dir / 'benchmark_results', origin_dir)
+    if n == 0:
+        log.error(f"origin run produced no .out files "
+                  f"(bench_ok={bench_ok}, {n} captured) — aborting; "
+                  f"see {build_dir / 'benchmark_results'}")
+        return False
     log.info(f"origin generated: {origin_dir} ({n} .out files)")
     return True

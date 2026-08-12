@@ -27,10 +27,10 @@ def select_next_stem(stem_status: dict[str, str]) -> str | None:
     return build_fail_key or None
 
 
-def classify(build_ok: bool, fail_details: str, bc: dict) -> str:
+def classify(build_ok: bool, fail_details: str, bc) -> str:
     """Decide the stem status from build/benchmark results.
 
-    *bc* is the benchmark count dict from :func:`bench.parse_bench_counts`.
+    *bc* is a :class:`edd.count.BenchCounts` instance.
     """
     if not build_ok:
         return st.STATE_BUILD
@@ -39,7 +39,7 @@ def classify(build_ok: bool, fail_details: str, bc: dict) -> str:
     return st.STATE_PASS
 
 
-def _parse_error_tag(fail_details: str, bc: dict) -> str:
+def _parse_error_tag(fail_details: str, bc) -> str:
     """Map benchmark failure lines to a canonical state name."""
     if st.STATE_TIMEOUT in fail_details:
         return st.STATE_TIMEOUT

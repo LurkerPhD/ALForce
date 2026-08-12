@@ -35,8 +35,8 @@ def main() -> None:
         description='find_bad_apples — bisect to locate problem stems')
     ap.add_argument('--config', '-c', default='f2c_nastran95.json',
                     help='Path to project JSON config')
-    ap.add_argument('--batches', type=int, default=4,
-                    help='Batches per level (default 4)')
+    ap.add_argument('--batches', type=int, default=3,
+                    help='Batches per level (default 3)')
     ap.add_argument('--suspect', nargs='*', default=None,
                     help='Suspect stem keys (default: stems whose state is '
                          'in --target)')
@@ -51,7 +51,7 @@ def main() -> None:
                     help='Breadth-first bisect (default: depth-first)')
     ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
-                    default='debug')
+                    default='release')
     args = ap.parse_args()
 
     cfg = config.load_config(Path(args.config))

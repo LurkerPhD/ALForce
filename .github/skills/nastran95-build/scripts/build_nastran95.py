@@ -211,6 +211,23 @@ def _symlink_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(str(src), str(dst))
 
 
+def _is_valid_link(dst: Path, src: Path) -> bool:
+    """True when *dst* already resolves to *src* (symlink or copy).
+
+    Lets callers skip re-linking unchanged artifacts so their mtime stays
+    older than the built .o — re-linking refreshes the symlink mtime and
+    makes make rebuild the object every iteration.
+    """
+    if not dst.exists():
+        return False
+    try:
+        if dst.is_symlink():
+            return dst.resolve() == src.resolve()
+        return dst.stat().st_size == src.stat().st_size
+    except OSError:
+        return False
+
+
 # ═══════════════════════════════════════════════════════════════
 # Mixed-mode helpers (from build_nastran95_cpp.py)
 # ═══════════════════════════════════════════════════════════════
@@ -650,15 +667,21 @@ def _setup_pch_dir(build_dir: Path) -> None:
     pch_runtime = pch_dir / 'runtime'
     src_runtime = (RUNTIME_DIR / 'runtime').resolve()
 
-    # Remove stale link or directory
+    # Reset only when the layout is wrong (directory symlink from before the
+    # per-file scheme, or a plain copy).  Rebuilding per-file symlinks every
+    # iteration refreshes common.h's mtime, which makes make rebuild the PCH
+    # and therefore every .o (the .o rules depend on $(PCH)) — full rebuild.
     if pch_runtime.is_symlink():
         pch_runtime.unlink()
-    elif pch_runtime.exists():
-        shutil.rmtree(str(pch_runtime))
+        pch_runtime.mkdir(parents=True, exist_ok=True)
+    elif not pch_runtime.is_dir():
+        pch_runtime.mkdir(parents=True, exist_ok=True)
 
     pch_runtime.mkdir(parents=True, exist_ok=True)
     for item in src_runtime.iterdir():
         dst = pch_runtime / item.name
+        if _is_valid_link(dst, item):
+            continue
         try:
             if item.is_dir():
                 dst.symlink_to(item.resolve(), target_is_directory=True)
@@ -1061,16 +1084,24 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     cpp_candidates = cpp_candidates_dir or (build_dir / 'cpp_candidates')
 
     # ── Copy .cpp/.h for PASS+WIP, remove for others ──
+    # Only remove .cpp/.h that are no longer part of pass_wip (or whose
+    # target changed).  A PASS stem's .cpp symlink is left untouched so its
+    # mtime stays older than the .o — re-linking every iteration refreshes
+    # the symlink mtime and forces make to rebuild ALL .cpp each stem, which
+    # defeats the incremental build.
+    pass_stems = {Path(fname).stem for _, fname in
+                  (s.split('/', 1) for s in pass_wip)}
     for sub in ('mis', 'mds', 'bd'):
         d = build_dir / sub
         d.mkdir(parents=True, exist_ok=True)
         for cpp in list(d.glob('*.cpp')):
-            stem = cpp.stem
-            cpp.unlink(missing_ok=True)
-            # Also remove stale .d — it references the now-deleted .cpp
-            (d / f'{stem}.d').unlink(missing_ok=True)
+            if cpp.stem not in pass_stems:
+                cpp.unlink(missing_ok=True)
+                # Also remove stale .d — it references the now-deleted .cpp
+                (d / f'{cpp.stem}.d').unlink(missing_ok=True)
         for h in list(d.glob('*.h')):
-            h.unlink(missing_ok=True)
+            if h.stem not in pass_stems:
+                h.unlink(missing_ok=True)
 
     for s in pass_wip:
         subdir, fname = s.split('/', 1)
@@ -1084,6 +1115,8 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                 src = alt
             if src.exists():
                 dst = build_dir / subdir / f'{stem}{ext}'
+                if _is_valid_link(dst, src):
+                    continue
                 _symlink_or_copy(src, dst)
 
     # ── Incremental: remove only WIP .o files ──

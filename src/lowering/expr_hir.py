@@ -63,6 +63,7 @@ class LowerContext:
 
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
+    equiv_groups: list = field(default_factory=list)  # current unit's EQUIVALENCE groups
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str)

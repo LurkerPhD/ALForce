@@ -139,7 +139,7 @@ class LowerToCppIRPass(Pass):
         "param_def_source", "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
     }
-    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits"}
+    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits"}
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
@@ -225,6 +225,7 @@ class LowerToCppIRPass(Pass):
             real_width=ctx_pass.real_width,
             fortran_compiler=ctx_pass.fortran_compiler,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
+            equiv_groups=self._current_unit_equiv_groups(ctx_pass),
             param_globals=ctx_pass.param_globals or [],
             assigned_targets=assigned_targets,
             assign_label_codes=assign_label_codes,
@@ -238,6 +239,22 @@ class LowerToCppIRPass(Pass):
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
         )
+
+    def _current_unit_equiv_groups(self, ctx_pass) -> list:
+        """EQUIVALENCE groups of the unit currently being lowered.
+
+        ``ctx.equiv_groups`` is keyed by ``(file_id, unit_name)`` with the
+        ORIGINAL case (EquivAnalyzerPass stores ``hu.name`` verbatim), while
+        ``_current_unit_name`` is lowercased — match case-insensitively,
+        mirroring ``_lower_file_unit``.
+        """
+        eq_map = ctx_pass.equiv_groups or {}
+        file_id = getattr(self, '_current_file_id', '')
+        uname = (getattr(self, '_current_unit_name', '') or '').lower()
+        for (fid, un), groups in eq_map.items():
+            if fid == file_id and str(un).lower() == uname:
+                return groups
+        return []
 
     # ── Analysis: survey HIR units before lowering ────────────────────
 
@@ -807,7 +824,8 @@ class LowerToCppIRPass(Pass):
         from src.lowering.equiv_hir import emit_equiv_aliases, \
             _common_anchored_names
         emit_equiv_aliases(body, equiv_groups, declared,
-                           symtab=ctx.global_symbols, int_width=ctx.int_width)
+                           symtab=ctx.global_symbols, int_width=ctx.int_width,
+                           equiv_data_inits=ctx._equiv_data_inits)
         # Hoist the equivalence BUFFER to file scope when any member is SAVE'd
         # (e.g. DATA-initialized) or when the unit has ENTRY points.  In both
         # cases the buffer provides shared static storage; local arr aliases
@@ -1120,6 +1138,7 @@ class LowerToCppIRPass(Pass):
         """
         # ── Clear per-unit DATA init mapping ──
         ctx._local_data_inits = {}
+        ctx._equiv_data_inits = {}
 
         # ── Pre-populate function params → don't re-declare them ──
         for hp in hu.params:
@@ -1903,6 +1922,7 @@ class LowerToCppIRPass(Pass):
     def _collect_data_stmt(self, stmt, hu, ctx: PassContext) -> None:
         """Classify DATA pairs and collect COMMON/local DATA per the Pass."""
         from src.hir.nodes import HirUnitKind
+        from src.lowering.equiv_hir import is_equiv_group_member
         gs = ctx.global_symbols
         # A statement is "mixed" when it initializes both a COMMON variable
         # and at least one local variable; gfortran's effective COMMON value
@@ -1931,6 +1951,18 @@ class LowerToCppIRPass(Pass):
                     lctx = self._build_lower_ctx()
                     val_cpp = lower_expr(pair.value, lctx)
                     if val_cpp is not None:
+                        # EQUIVALENCE group member: the DATA value is ALSO
+                        # collected for the shared _f2c_equiv_* buffer
+                        # (equiv_data_inits), where emit_equiv_aliases may
+                        # apply it as a compile-time static initializer.
+                        # Static init keeps the value present even when only
+                        # an ENTRY of the unit is called — the parent body
+                        # carrying the runtime assignment never runs then.
+                        if is_equiv_group_member(
+                                self._current_unit_equiv_groups(ctx),
+                                target_base):
+                            ctx._equiv_data_inits[target_base] = \
+                                val_cpp.render()
                         data_key = tsym.cpp_name if tsym and tsym.cpp_name \
                             else target_base
                         ctx._local_data_inits[data_key] = val_cpp.render()

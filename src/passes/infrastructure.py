@@ -184,6 +184,11 @@ class PassContext:
     _external_fwd_decls: Dict[str, list] = field(default_factory=dict)
     _common_data_init: Any = None
     _local_data_inits: Dict[str, Any] = field(default_factory=dict)
+    # DATA init for EQUIVALENCE group members (lowercased Fortran name →
+    # rendered C++ value).  These initialize the shared ``_f2c_equiv_*``
+    # storage buffer statically instead of as a runtime assignment, so the
+    # value is present even when only an ENTRY point of the unit is called.
+    _equiv_data_inits: Dict[str, Any] = field(default_factory=dict)
     # Array DATA initializer values, grouped per unit (unit name →
     # array name → {0-based flat storage position: rendered C++ value}).
     # Populated by LowerToCppIRPass from HIR DATA statements so SAVE-hoisted

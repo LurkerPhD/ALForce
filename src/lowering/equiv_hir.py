@@ -875,6 +875,26 @@ def _detect_char_equiv_groups(equiv_groups, declared, aliased_names,
                     aliased_names.add(primary_low)
     return char_equiv_groups
 
+def is_equiv_group_member(equiv_groups, target_base: str) -> bool:
+    """Whether *target_base* is a member of any EQUIVALENCE group.
+
+    This is the single semantic authority for "this variable's DATA init is
+    collected for the EQUIVALENCE storage path" (``ctx._equiv_data_inits``).
+    The layout decision — whether the DATA value can statically initialize
+    the shared ``_f2c_equiv_*`` buffer — belongs to ``emit_equiv_aliases``
+    (lowering), which computes the buffer/offset layout.  Callers here only
+    answer the symbol-level question "is this name EQUIVALENCE'd".
+    """
+    if not equiv_groups or not target_base:
+        return False
+    for group in equiv_groups:
+        for m in group:
+            if isinstance(m, dict) \
+                    and m.get("name", "").lower() == target_base:
+                return True
+    return False
+
+
 def _propagate_char_bridge_redirects(equiv_groups, bridge_primaries,
                                      _buffer_redirect_primaries,
                                      aliased_names, declared) -> None:
@@ -1088,6 +1108,9 @@ class _EquivEmit:
     # ── CHARACTER group buffer phase ──
     char_buf_info: Dict[str, tuple] = field(default_factory=dict)
     char_buf_decls: Dict[str, CppVarDecl] = field(default_factory=dict)
+    # DATA-init values for group members (lowercased Fortran name → rendered
+    # C++ value) — applied to the char buffer as a compile-time initializer.
+    equiv_data_inits: dict = field(default_factory=dict)
 
     # ── Group alias emission phase ──
     alias_stmts: List[CppStatement] = field(default_factory=list)
@@ -1351,6 +1374,63 @@ def _register_component_buffers(em: _EquivEmit, comp: list, root: str,
             em.equiv_var_offsets[v] = p - buf_low
 
 
+def _member_byte_len(em: _EquivEmit, var_low: str) -> int:
+    """Byte length of a variable's storage (scalar or array) in the buffer."""
+    mt = em.declared.get(var_low)
+    if mt is None:
+        return 0
+    if isinstance(mt, CppStringType):
+        return mt.length
+    sz = _elem_byte_size(mt)
+    if isinstance(mt, CppArrayType):
+        total = 1
+        for ds in (getattr(mt, 'extents', None) or []):
+            dv = _try_int(ds)
+            if dv is None:
+                return 0
+            total *= dv
+        return total * sz
+    return sz
+
+
+def _apply_component_buffer_data_init(em: _EquivEmit, buf_name: str,
+                                      buf_decl: CppVarDecl) -> None:
+    """Apply a DATA value to a component buffer as a static char[] init.
+
+    When exactly one member of the buffer starts at byte offset 0 and holds
+    a string-literal DATA value that fits (chars + NUL <= buffer size), the
+    buffer declaration gets ``= "..."`` — space-padding to the member's byte
+    length (Fortran CHARACTER assignment semantics) with the remaining bytes
+    zero.  Any other shape keeps the runtime body assignment.
+    """
+    if not em.equiv_data_inits:
+        return
+    zero_members = [p for p, bname in em.chain_buffers.items()
+                    if bname[0] == buf_name
+                    and em.equiv_var_offsets.get(p) == 0]
+    data_members = [p for p in zero_members
+                    if em.equiv_data_inits.get(p) is not None]
+    if len(data_members) != 1:
+        return
+    var_low = data_members[0]
+    val = em.equiv_data_inits.get(var_low)
+    if not (isinstance(val, str) and val.startswith('"')
+            and val.endswith('"')):
+        return  # non-literal (e.g. hollerith) — keep body assignment
+    chars = val[1:-1]
+    if "\\" in chars:
+        return  # escaped chars make length/position arithmetic unsafe
+    byte_len = _member_byte_len(em, var_low)
+    buf_size = _try_int(getattr(buf_decl.type, 'extents', ["0"])[0])
+    if buf_size is None or byte_len <= 0 or byte_len > buf_size:
+        return
+    if len(chars) > byte_len or len(chars) + 1 > buf_size:
+        return
+    from src.cpp_ir.expressions import CppLiteral as _CppLit
+    buf_decl.init_expr = _CppLit(value='"' + chars.ljust(byte_len, ' ') + '"',
+                                 lit_type="CHARACTER")
+
+
 def _emit_component_buffer(em: _EquivEmit, buf_name: str,
                            extent_str: str) -> None:
     """Append a raw alignas char[] buffer declaration for the component."""
@@ -1360,9 +1440,11 @@ def _emit_component_buffer(em: _EquivEmit, buf_name: str,
         element_type=CppFundamentalType("char", 1),
         extents=[extent_str],
         is_c_array=True)
-    em.redirect_decls.append(CppVarDecl(
+    buf_decl = CppVarDecl(
         name=buf_name, type=buf_type, alignas=str(ALIGNAS_CHAR_BUF),
-        init="{}"))
+        init="{}")
+    _apply_component_buffer_data_init(em, buf_name, buf_decl)
+    em.redirect_decls.append(buf_decl)
 
 
 def _emit_root_view(em: _EquivEmit, root: str, buf_name: str) -> None:
@@ -1569,6 +1651,50 @@ def _char_group_entries(em: _EquivEmit, group: list, primary_low: str,
     return entries, has_substr, p_start
 
 
+def _apply_char_buffer_data_init(em: _EquivEmit, entries: list, max_off: int,
+                                 buf_size: int, has_substr: bool,
+                                 buf_decl: CppVarDecl) -> None:
+    """Apply DATA-init values to the shared char buffer as a static init.
+
+    The buffer is a plain ``char[]`` (is_c_array).  When exactly one member
+    has a static string-literal DATA value and that member starts at buffer
+    offset 0, the value can be emitted as a string-literal initializer
+    (space-padded to the member's byte length — Fortran CHARACTER assignment
+    semantics; the remaining buffer bytes stay zero-initialized).  Any other
+    shape (multiple DATA members, non-zero member offset, escaped or
+    function-call values) falls back to the runtime body assignment — the
+    buffer keeps its zero init and the DATA statement keeps its assignment.
+    """
+    if has_substr or not em.equiv_data_inits:
+        return
+    data_members = []
+    for var_low, byte_len, off in entries:
+        val = em.equiv_data_inits.get(var_low)
+        if val is None:
+            continue
+        if not (isinstance(val, str) and val.startswith('"')
+                and val.endswith('"')):
+            return  # non-literal (e.g. hollerith) — keep body assignment
+        data_members.append((var_low, byte_len, off, val))
+    if len(data_members) != 1:
+        return
+    var_low, byte_len, off, val = data_members[0]
+    if max_off - off != 0:
+        return  # member not at buffer start — keep body assignment
+    if byte_len > buf_size:
+        return
+    chars = val[1:-1]
+    if "\\" in chars:
+        return  # escaped chars make length/position arithmetic unsafe
+    if len(chars) > byte_len:
+        return
+    if byte_len + 1 > buf_size:
+        return  # no room for the implicit NUL — keep body assignment
+    from src.cpp_ir.expressions import CppLiteral as _CppLit
+    buf_decl.init_expr = _CppLit(value='"' + chars.ljust(byte_len, ' ') + '"',
+                                 lit_type="CHARACTER")
+
+
 def _emit_char_group_buffer(em: _EquivEmit, group: list, primary_low: str,
                             prim_type, entries: list, has_substr: bool,
                             p_start: int) -> None:
@@ -1591,6 +1717,8 @@ def _emit_char_group_buffer(em: _EquivEmit, group: list, primary_low: str,
             is_c_array=True),
         alignas=str(ALIGNAS_CHAR_BUF),
         init="{}")
+    _apply_char_buffer_data_init(em, entries, max_off, buf_size, has_substr,
+                                 buf_decl)
     em.char_buf_decls[buf_name] = buf_decl
     em.alias_stmts.insert(0, buf_decl)
     buf_data = buf_name
@@ -2767,7 +2895,8 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                        symtab=None,
                        int_width: int = 4,
                        common_member_dims: dict = None,
-                       diagnostics=None) -> bool:
+                       diagnostics=None,
+                       equiv_data_inits: dict = None) -> bool:
     """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
     For each equivalence group, the first variable is the "primary"
@@ -2783,13 +2912,18 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         int_width: Integer width in bytes.
         common_member_dims: Dict of COMMON member dimension info.
         diagnostics: DiagnosticCollector for error reporting.
+        equiv_data_inits: DATA-init values for group members (lowercased
+            Fortran name → rendered C++ value).  Applied to the shared char
+            buffer as a compile-time initializer so the value exists even
+            when only an ENTRY point of the unit is called.
     """
     if common_member_dims is None:
         common_member_dims = {}
     em = _EquivEmit(
         body_stmts=body_stmts, equiv_groups=equiv_groups, declared=declared,
         symtab=symtab, int_width=int_width,
-        common_member_dims=common_member_dims)
+        common_member_dims=common_member_dims,
+        equiv_data_inits=equiv_data_inits or {})
     _setup_equiv_emit(em)
     _build_component_buffers(em)
     _build_char_buffers(em)

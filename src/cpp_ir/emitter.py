@@ -1201,9 +1201,14 @@ def _emit_global_var(gv, lines: List[str]) -> None:
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
         dim_args = ", ".join(gv_type.extents)
         if gv_type.is_c_array:
+            init_suffix = ""
+            if gv.init and gv.init != "{0}":
+                # Raw C array with a string-literal DATA initializer (e.g.
+                # an EQUIVALENCE char buffer carrying a member's DATA value).
+                init_suffix = f" = {gv.init}"
             lines.append(
                 f"{prefix}{emit_type(gv_type.element_type)} "
-                f"{gv.name}[{dim_args}];")
+                f"{gv.name}[{dim_args}]{init_suffix};")
             return
         if gv.init and gv.init != "{0}":
             if gv.init.startswith('{'):

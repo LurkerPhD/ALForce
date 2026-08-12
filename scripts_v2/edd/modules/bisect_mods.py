@@ -26,7 +26,7 @@ from .. import count
 from .. import state as st
 from .. import log
 from ..log import C
-from ..mod import NEXT, register
+from ..mod import NEXT, ABORT, register
 
 CKPT_NAME = 'bisect_ckpt.json'
 LOG_DIR = 'bisect_logs'
@@ -82,6 +82,16 @@ def bisect_prepare(ctx) -> str:
     if getattr(ctx.args, 'resume', False):
         ckpt = ctx.target_dir / CKPT_NAME
         if ckpt.exists():
+            # --target is ignored on resume (suspect comes from the
+            # checkpoint).  Reject a non-default target explicitly instead
+            # of silently bisecting the wrong state set.
+            target = getattr(ctx.args, 'target', None)
+            if target and _normalize_states(target) != {st.STATE_PASS}:
+                log.error(f"--resume ignores --target; the checkpoint "
+                          f"already records the suspect set.  Re-run "
+                          f"without --target (or delete {CKPT_NAME} to "
+                          f"restart).")
+                return ABORT
             data = json.loads(ckpt.read_text())
             ctx.clean = set(data['clean'])
             ctx.suspect = list(data['suspect'])

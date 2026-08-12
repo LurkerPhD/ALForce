@@ -45,7 +45,8 @@ def main() -> None:
                          'TODO BUILD_FAIL DIFF to target all stems in those '
                          'states.  Overridden by --suspect.')
     ap.add_argument('--resume', action='store_true',
-                    help='Resume from the last checkpoint')
+                    help='Resume from the last checkpoint (incompatible with '
+                         'a non-default --target)')
     ap.add_argument('--bfs', action='store_true',
                     help='Breadth-first bisect (default: depth-first)')
     ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())

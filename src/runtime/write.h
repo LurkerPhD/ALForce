@@ -1513,7 +1513,8 @@ struct write_builder {
             if (ms) {
                 _real_fp = fp; fp = ms; _batched = true;
                 active_batched_write = this;
-                _batch_base_pos = ftell(_real_fp);  // -1 when not seekable (pipe)
+                _batch_base_pos = -1;  // captured lazily only if a variable-width
+                                       // value needs absolute col_pos (rare)
             }
         }
     }
@@ -2341,6 +2342,12 @@ struct write_builder {
                 // stream is not seekable (stdout pipe: ftell == -1) the
                 // pre-batching code left col_pos unchanged — emulate that too.
                 if (_batched) {
+                    // Capture the real fp position lazily (one lseek per
+                    // statement that actually needs it).  -1 also covers a
+                    // non-seekable stream (stdout pipe), where the
+                    // pre-batching code left col_pos unchanged.
+                    if (_real_fp && _batch_base_pos < 0)
+                        _batch_base_pos = ftell(_real_fp);
                     if (_real_fp && _batch_base_pos >= 0)
                         col_pos = static_cast<int>(ftell(fp) + _batch_base_pos);
                 } else {

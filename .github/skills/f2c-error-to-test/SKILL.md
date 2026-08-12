@@ -98,6 +98,59 @@ python3 scripts_v2/test.py run --filter <name> 2>&1 | grep -E 'FAIL|DIFF'
 If the suite shows PASS (or an irreproducible DIFF), re-check the markers
 before concluding the case is invalid.
 
+### 4-Config Fortran Baseline (mandatory for e2e)
+
+A legal e2e case's Fortran reference must behave identically under **all 4
+suite configs** (gfortran/ifort × i4/i8): compile + run cleanly, exit 0,
+self-check prints PASS, and **stderr must be empty** (no compiler-runtime
+diagnostics such as gfortran's `Note: ... IEEE_DENORMAL`). The suite diff
+harness (`scripts_v2/util/f2c_diff.py`) appends stderr to the reference
+output, so any stderr noise becomes a permanent 1-line DIFF that no `src/`
+fix can remove.
+
+Verify with the suite's exact flags (`tests/cmake/deepf2c_test.cmake`
+`FORT_BASE`, plus marker flags and `-i8`/`-fdefault-integer-8`):
+
+```bash
+source /opt/intel/oneapi/setvars.sh 2>/dev/null  # ifort 环境
+GF="-std=legacy -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE"
+IF="-zero -fpscomp:general -assume:byterecl -w -fPIE"
+# 按 marker 追加：NEEDS_FNO_AUTOMATIC → gfortran -fno-automatic / ifort -save
+for cfg in "gfortran $GF -fno-automatic" "gfortran $GF -fno-automatic -fdefault-integer-8" \
+           "ifort $IF -save" "ifort $IF -save -i8"; do
+    set -- $cfg; fc=$1; shift
+    $fc "$@" tests/<name>.f -o /tmp/t_$fc 2>/tmp/build.log || { echo "BUILD FAIL: $cfg"; exit 1; }
+    /tmp/t_$fc >/tmp/run.out 2>/tmp/run.err
+    grep -q "PASS" /tmp/run.out || { echo "SELF-CHECK FAIL: $cfg"; exit 1; }
+    [ -s /tmp/run.err ] && { echo "STDERR NOISE: $cfg — $(cat /tmp/run.err)"; exit 1; }
+done
+```
+
+All 4 must pass. If one compiler family fails while the other passes, the
+difference is **compiler float/runtime behavior, not deepf2c** — redesign the
+case to be compiler-independent (see below), or (only for a **real-source**
+compiler divergence, never a self-inflicted one) record it in
+`tests/blacklist.json`.
+
+### Compiler float-environment traps (self-inflicted DIFFs)
+
+Do **not** build a case whose verification depends on compiler float
+environment quirks:
+
+- **Denormal values**: gfortran prints `Note: ... IEEE_DENORMAL` on stderr at
+  exit (permanent harness DIFF); ifort `-O3` flushes denormals to zero (FTZ),
+  flipping comparisons like `B .NE. 0.0` from true to false. A bit-pattern
+  reinterpretation check (`EQUIVALENCE (I,XI)` then compare `B=XI` against 0)
+  is compiler-dependent and thus **not a legal case**.
+- **Use compiler-independent assertions** for the same semantics: e.g. verify
+  storage sharing with two INTEGER members of one EQUIVALENCE group
+  (`EQUIVALENCE (I,J)`, write `I`, check `J`) — stable on both compilers,
+  both integer widths, no stderr.
+
+The rule: **a legal e2e case must prove the deepf2c bug, not the compiler's
+float environment.** If the case cannot be made compiler-independent, it is
+not a deepf2c gap.
+
 ## What Is a Legal Minimal Test Case
 
 Validity criteria are **format-specific**. Pick the format per the ladder above,
@@ -107,7 +160,7 @@ then satisfy that format's criteria.
 
 | # | Criterion | Check |
 |---|-----------|-------|
-| 1 | Fortran compiles and runs | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` exits 0 |
+| 1 | Fortran compiles and runs under **all 4 suite configs** | `gfortran`/`ifort` × `i4`/`i8` each compile+run: exit 0, self-check PASS, **empty stderr** (see [4-Config Fortran Baseline](#4-config-fortran-baseline-mandatory-for-e2e)) |
 | 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print a pass/fail indicator (e.g. `"OK"`/`"FAIL"`) or the actual value alongside the reference. A human reading the output must immediately know whether the feature works. |
 | 3 | deepf2c fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |

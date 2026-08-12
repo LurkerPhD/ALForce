@@ -398,12 +398,16 @@ include(../cmake/deepf2c_test.cmake)
 ### 步骤 5 — 验证并提交
 
 ```bash
-# 1. Fortran 编译与执行
-gfortran tests/e2e_single/gap_<原因描述>.f -o /tmp/t && /tmp/t
-
+# 1. Fortran 在全部 4 个套件配置下编译+运行（exit 0、自检 PASS、stderr 为空）
+#    命令模板见 f2c-error-to-test 的 4-Config Fortran Baseline；任一配置失败 → 案例不合法
 # 2. deepf2c 流水线——必须 FAIL（测试套件入口，非 verify_gap.sh）
 python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|DIFF'
 ```
+
+只有步骤 1 的 **4 个配置全部通过** 且步骤 2 的 deepf2c 失败，案例才合法。
+任一 Fortran 配置编译失败 / 自检 FAIL / stderr 有噪音（如 gfortran
+`IEEE_DENORMAL`）→ 案例不合法，重新设计（用编译器无关的断言表达同一语义，
+绝不以编译器浮点环境差异作为验证手段）。
 
 如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），交由脚本验证并提交
 （edd --fix 的 et_verify_* / et_commit 模块处理；agent 不做 git 操作）：
@@ -426,7 +430,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 
 | # | 标准 | 检查方法 |
 |---|------|---------|
-| 1 | Fortran 编译并运行 | `gfortran tests/<name>.f -o /tmp/t && /tmp/t` 退出码为 0 |
+| 1 | Fortran 在 **全部 4 个套件配置**（gfortran/ifort × i4/i8）下编译并运行 | 每个配置编译+运行：exit 0、自检 PASS、**stderr 为空**（命令见 [`f2c-error-to-test` 的 4-Config Fortran Baseline](../f2c-error-to-test/SKILL.md#4-config-fortran-baseline-mandatory-for-e2e)） |
 | 2 | 输出包含自检 | stdout 包含通过/失败指示或参考值 |
 | 3 | deepf2c 在某处失败 | `python3 scripts_v2/test.py run --filter <name>` 显示 FAIL 或 DIFF |
 | 4 | 独立或连贯的多文件 | 单个带 `PROGRAM` 的 `.f`，或带 CMakeLists.txt 的目录 |

@@ -150,3 +150,103 @@ def test_resume_no_checkpoint_with_target_ok(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f']
+
+
+# ── origin/baseline requirement ───────────────────────────────
+def test_bisect_ensure_origin_ok(tmp_path, monkeypatch):
+    """find_bad_apples must have a benchmark baseline; origin present → NEXT."""
+    class Args:
+        mode = 'debug'
+
+    class Ctx:
+        args = Args()
+        origin_dir = tmp_path / 'origin'
+
+    called = {}
+    monkeypatch.setattr(bm, 'bench', type('FakeBench', (), {
+        'ensure_origin': lambda self, ctx, **kw: called.setdefault(
+            'args', (kw['mode'], kw['timeout'])) or True})())
+
+    ctx = Ctx()
+    assert bm.bisect_ensure_origin(ctx) == NEXT
+    assert called['args'] == ('debug', 1800)
+
+
+def test_bisect_ensure_origin_aborts_when_missing(tmp_path, monkeypatch):
+    """No baseline → abort (benchmark would misjudge every batch a failure)."""
+    class Args:
+        mode = 'debug'
+
+    class Ctx:
+        args = Args()
+        origin_dir = tmp_path / 'origin'
+
+    monkeypatch.setattr(bm, 'bench', type('FakeBench', (), {
+        'ensure_origin': lambda self, ctx, mode, timeout: False})())
+
+    ctx = Ctx()
+    assert bm.bisect_ensure_origin(ctx) == ABORT
+
+
+def test_bisect_flow_starts_with_ensure_origin():
+    flow = bm.bisect_flow(None)
+    assert flow[0] == 'bisect_ensure_origin'
+    assert 'bisect_prepare' in flow
+
+
+# ── baseline: clean set as one version before N-way split (resume only) ──
+class _BlCtx:
+    def __init__(self, clean):
+        self.clean = set(clean)
+        self.stem_status = {k: 'PASS' for k in clean}
+        self.stem_status.update({f'x{i}.f': 'TODO' for i in range(3)})
+
+
+def test_bisect_baseline_pass(tmp_path, monkeypatch):
+    """A green clean-set baseline → NEXT (proceed to bisect)."""
+    ctx = _BlCtx(['a.f', 'b.f'])
+    monkeypatch.setattr(
+        bm.build, 'build_and_bench',
+        lambda ctx, **kw: (True, 'PASS: 130', '', 1.0))
+    assert bm.bisect_baseline(ctx) == NEXT
+    # status restored (clean back to PASS)
+    assert ctx.stem_status['a.f'] == 'PASS'
+
+
+def test_bisect_baseline_fail_aborts(tmp_path, monkeypatch):
+    """A failing clean-set baseline (DIFF/CRASH) → ABORT: bisecting on a
+    broken foundation would misjudge every batch."""
+    ctx = _BlCtx(['a.f', 'b.f'])
+    monkeypatch.setattr(
+        bm.build, 'build_and_bench',
+        lambda ctx, **kw: (True, 'FAIL some_test', 'FAIL some_test', 1.0))
+    assert bm.bisect_baseline(ctx) == ABORT
+
+
+def test_bisect_baseline_build_fail_aborts(tmp_path, monkeypatch):
+    """Clean set fails to build → ABORT."""
+    ctx = _BlCtx(['a.f', 'b.f'])
+    monkeypatch.setattr(
+        bm.build, 'build_and_bench',
+        lambda ctx, **kw: (False, 'build error', '', 0.0))
+    assert bm.bisect_baseline(ctx) == ABORT
+
+
+def test_bisect_flow_resume_runs_baseline():
+    """Resume flow includes the baseline step after prepare."""
+    class Args:
+        resume = True
+    flow = bm.bisect_flow(type('C', (), {'args': Args()})())
+    branch = next(i for i in flow if isinstance(i, dict) and 'branch' in i)
+    assert branch['branch'] == 'baseline'
+    assert branch['cases']['resume'] == ['bisect_baseline']
+    assert branch['cases']['fresh'] == []
+
+
+def test_bisect_flow_fresh_skips_baseline():
+    """Fresh (non-resume) flow never runs the baseline step."""
+    class Args:
+        resume = False
+    flow = bm.bisect_flow(type('C', (), {'args': Args()})())
+    branch = next(i for i in flow if isinstance(i, dict) and 'branch' in i)
+    assert branch['cases']['fresh'] == []  # baseline omitted entirely

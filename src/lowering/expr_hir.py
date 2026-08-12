@@ -256,7 +256,11 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
             rw = ctx.real_width if ctx else 4
             if rw <= 4:
                 v += "f"
-        return CppLiteral(value=v, lit_type="REAL")
+        # Keep the DOUBLE/DEFAULT distinction on the CppLiteral so the ABI
+        # argument wrapper (CppF2CArg) can size its temporary to f2c_double
+        # (16 bytes under gfortran -r8) instead of a plain C++ double.
+        return CppLiteral(value=v, lit_type="DOUBLE" if lit_type == "DOUBLE"
+                          else "REAL")
 
     if lit_type == "LOGICAL":
         if isinstance(value, (int, float)):

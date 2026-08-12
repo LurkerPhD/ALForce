@@ -1984,23 +1984,26 @@ class LowerToCppIRPass(Pass):
                                  cpp_type) -> Optional[dict]:
         """Collect one array-DATA pair as {0-based flat position: value}.
 
-        Only 1-D arrays with compile-time-known extent are eligible — the
-        C++ ``f2c::arr`` initializer-list constructor derives its shape from
-        the list length, which is exact only for a flat 1-D array.
+        Works for any rank: the ``f2c::arr`` dims+initializer-list
+        constructor (runtime/array_v2.h) fills the flat column-major
+        storage from the value list, so multi-dim arrays are exactly
+        represented as a compile-time static initializer.
 
         Returns None when the array cannot be expressed as a compile-time
-        static initializer (multi-dim / symbolic extent / function-call
-        values like Hollerith) — the caller then keeps the entry-time
-        element assignments unchanged.
+        static initializer (symbolic extent / function-call values like
+        Hollerith) — the caller then keeps the entry-time element
+        assignments unchanged.
         """
-        if len(cpp_type.extents) != 1:
+        if not cpp_type.extents:
             return None
-        if _try_int(cpp_type.extents[0]) is None:
-            return None  # symbolic extent — no compile-time known size
+        for e in cpp_type.extents:
+            if _try_int(e) is None:
+                return None  # symbolic extent — no compile-time known size
         lctx = self._build_lower_ctx()
         out: Dict[int, str] = {}
         if pair.array_values:
-            # Consecutive values fill the array from its lower bound.
+            # Consecutive values fill the array from its lower bound, in
+            # column-major storage order (Fortran DATA semantics).
             for i, av in enumerate(pair.array_values):
                 if av is None:
                     continue
@@ -2011,7 +2014,7 @@ class LowerToCppIRPass(Pass):
                     return None  # function-call value — keep body assignment
                 out[i] = val_cpp.render()
             return out
-        # Discrete element target: "arr(k)".
+        # Discrete element target: "arr(k)" or "arr(i,j)".
         if '(' not in pair.target or pair.value is None:
             return None
         inner = pair.target[pair.target.index('(') + 1:
@@ -2030,18 +2033,48 @@ class LowerToCppIRPass(Pass):
 
     @staticmethod
     def _data_flat_pos(idx_strs, cpp_type) -> Optional[int]:
-        """0-based storage position of a 1-D DATA element target ``arr(k)``."""
-        if len(idx_strs) != 1:
+        """0-based storage position of a DATA element target.
+
+        Two forms are accepted:
+          - single index ``arr(k)``: flat storage access (the runtime
+            ``operator()(int)`` treats a 1-arg call as flat for any rank),
+          - full multi-dim index ``arr(i,j,...)``: column-major flat
+            position ``(i-lb0) + dim0*(j-lb1) + ...``.
+        """
+        n = len(idx_strs)
+        if n == 0:
             return None
-        k = _try_int(idx_strs[0])
-        if k is None:
+        # Flat access: arr(k) — valid for any rank.
+        if n == 1:
+            k = _try_int(idx_strs[0])
+            if k is None:
+                return None
+            lb = 1
+            if cpp_type.lower_bounds:
+                lbi = _try_int(cpp_type.lower_bounds[0])
+                if lbi is not None:
+                    lb = lbi
+            return k - lb
+        # Full multi-dim index.
+        if n != len(cpp_type.extents):
             return None
-        lb = 1
-        if cpp_type.lower_bounds:
-            lbi = _try_int(cpp_type.lower_bounds[0])
-            if lbi is not None:
-                lb = lbi
-        return k - lb
+        flat = 0
+        stride = 1
+        for d in range(n):
+            k = _try_int(idx_strs[d])
+            if k is None:
+                return None
+            lb = 1
+            if cpp_type.lower_bounds and d < len(cpp_type.lower_bounds):
+                lbi = _try_int(cpp_type.lower_bounds[d])
+                if lbi is not None:
+                    lb = lbi
+            flat += (k - lb) * stride
+            ext = _try_int(cpp_type.extents[d])
+            if ext is None:
+                return None
+            stride *= ext
+        return flat
 
     @classmethod
     def _data_flat_pos_from_call(cls, fcall, cpp_type) -> Optional[int]:
@@ -2071,9 +2104,12 @@ class LowerToCppIRPass(Pass):
         initializes to NUL-filled storage (Fortran's static zero-init for
         CHARACTER, distinct from the space-padding applied on assignment).
         """
-        total = _try_int(cpp_type.extents[0])
-        if total is None:
-            return None
+        total = 1
+        for e in cpp_type.extents:
+            t = _try_int(e)
+            if t is None:
+                return None
+            total *= t
         m = array_data_inits.get(name, {})
         from src.cpp_ir.cpp_types import CppStringType as _CppStrT
         if isinstance(cpp_type.element_type, _CppStrT):

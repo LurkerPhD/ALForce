@@ -13,6 +13,7 @@ from src.abi.names import (
     F2C_ARG_WRAPPER,
     F2C_INTEGER_CTOR,
     F2C_REAL_CTOR,
+    F2C_DOUBLE_CTOR,
     F2C_LOGICAL_CTOR,
 )
 
@@ -110,6 +111,13 @@ class CppF2CArg(CppExpression):
         # storage — otherwise the callee reads uninitialized high bytes.
         if self._is_logical_literal_expr(self.inner):
             return f"{F2C_ARG_WRAPPER}({F2C_LOGICAL_CTOR}({inner_str}))"
+        # DOUBLE PRECISION literals lower to a bare C++ double literal;
+        # widen to f2c_double so the ABI temporary matches the Fortran
+        # DOUBLE PRECISION dummy's storage (16 bytes under gfortran -r8,
+        # where f2c_double is long double — a double temporary would make
+        # the callee read 8 uninitialized high bytes).
+        if self._is_double_literal_expr(self.inner):
+            return f"{F2C_ARG_WRAPPER}({F2C_DOUBLE_CTOR}({inner_str}))"
         if self._is_float_literal(inner_str):
             return f"{F2C_ARG_WRAPPER}({F2C_REAL_CTOR}({inner_str}))"
         return f"{F2C_ARG_WRAPPER}({inner_str})"
@@ -171,6 +179,12 @@ class CppF2CArg(CppExpression):
         """Check if a string is a bare float literal (e.g. 5.0f, 1.5e-10f)."""
         import re
         return bool(re.match(r'^-?\d+\.\d+([eE][+-]?\d+)?f$', s.strip()))
+
+    @staticmethod
+    def _is_double_literal_expr(e) -> bool:
+        """True if e is a bare DOUBLE PRECISION literal (CppLiteral with
+        lit_type "DOUBLE", e.g. 0.5D0 → CppLiteral("0.5", lit_type="DOUBLE"))."""
+        return isinstance(e, CppLiteral) and e.lit_type == "DOUBLE"
 
 
 _CPP_BINOP_PRECEDENCE = {

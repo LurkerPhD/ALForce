@@ -1061,7 +1061,15 @@ def _emit_header_global_vars(tu, lines) -> None:
             dim_args = ", ".join(gv_type.extents)
             if gv.init and gv.init != "{0}":
                 if gv.init.startswith('{'):
-                    init = f" = {gv.init}"
+                    # Same syntax as _emit_global_var: 1-D arr uses its
+                    # initializer-list ctor, multi-dim arr the
+                    # dims+initializer-list ctor.
+                    if len(gv_type.extents) == 1:
+                        init = f" = {gv.init}"
+                    else:
+                        init = (
+                            f"(std::array<int, {len(gv_type.extents)}>"
+                            f"{{{dim_args}}}, {gv.init})")
                 elif len(gv_type.extents) == 1:
                     init = f"({dim_args}, {gv.init})"
                 else:
@@ -1212,7 +1220,15 @@ def _emit_global_var(gv, lines: List[str]) -> None:
             return
         if gv.init and gv.init != "{0}":
             if gv.init.startswith('{'):
-                init_str = f" = {gv.init}"
+                # Brace init: 1-D arr uses its initializer-list ctor (dims
+                # derived from list length); multi-dim arr uses the
+                # dims+initializer-list ctor (column-major fill).
+                if len(gv_type.extents) == 1:
+                    init_str = f" = {gv.init}"
+                else:
+                    init_str = (
+                        f"(std::array<int, {len(gv_type.extents)}>"
+                        f"{{{dim_args}}}, {gv.init})")
             elif len(gv_type.extents) == 1:
                 init_str = f"({dim_args}, {gv.init})"
             else:

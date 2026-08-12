@@ -138,6 +138,19 @@ struct arr {
         std::copy(il.begin(), il.end(), _data.data());
     }
 
+    // Owning: dims + flat initializer list (column-major), zero-filling any
+    // elements beyond the list — Fortran DATA compile-time static-init
+    // semantics for multi-dim arrays (a DATA value list fills the array in
+    // column-major storage order, and unmentioned elements stay zero).
+    arr(std::array<int, N> dims, std::initializer_list<T> il) : _dims(dims) {
+        _lb.fill(1);
+        int s = 1; for (auto d : dims) s *= d;
+        _data.resize(s);
+        if constexpr (_is_arithmetic_elem) _data.setZero();
+        else std::fill(_data.begin(), _data.end(), T{});
+        std::copy(il.begin(), il.end(), _data.data());
+    }
+
     // Owning: construct from const pointer + dims (copies data)
     arr(const T* src, std::array<int, N> dims) : _dims(dims) {
         int s = 1; for (auto d : dims) s *= d;

@@ -204,6 +204,24 @@ static_assert(offsetof(F2cGfcStParameterInquire, opened) == 56,
 static_assert(offsetof(F2cGfcStParameterInquire, name) == 232,
               "gfortran inquire.name offset mismatch");
 
+// ── UNFORMATTED RECL unit conversion ──
+// The RECL= specifier unit for UNFORMATTED connections is
+// compiler-defined: gfortran counts bytes, ifort counts 4-byte words
+// (docs/compatibility.md §5).  The UnitManager stores recl internally
+// in BYTES so every seek/length computation is byte-based; the value
+// handed to the Fortran runtime via register_with_fortran_runtime is
+// the ORIGINAL user value, which each runtime converts with its own
+// unit.  INQUIRE(RECL=) divides back to the original unit.  Single
+// source of truth for the conversion factor (1 consumer for storage,
+// 2 for INQUIRE output).
+inline int f2c_unformatted_recl_unit() {
+#ifdef F2C_COMPILER_IFORT
+    return 4;
+#else
+    return 1;
+#endif
+}
+
 struct UnitInfo {
     FILE* fp = nullptr;
     std::string filename;
@@ -315,6 +333,37 @@ public:
         }
     }
 
+    // ── Sync the Fortran runtime connection after C++-side writes ──
+    // In a mixed build the gfortran runtime keeps its own cached file
+    // size (unix_stream.file_length, captured once at OPEN via fstat).
+    // When the converted C++ side writes records to a DIRECT file behind
+    // that connection, the cache goes stale: INQUIRE(SIZE=) answers the
+    // OPEN-time size (0 for a freshly created file) and READ checks
+    // "(rec-1)*recl >= ssize(u->s)" → "Non-existing record number"
+    // (IOSTAT=5002), even though the bytes exist on disk.  gfortran has
+    // no public API to refresh the cached size (st_flush only flushes
+    // its own dirty buffer and returns early when ndirty==0), so the
+    // only correct sync is close + reopen the runtime connection:
+    // _gfortran_st_open re-fstats the file and picks up the real size.
+    // DIRECT files carry no position state, so reopening is side-effect
+    // free; ifort does not cache (it stats the physical file), so the
+    // weak-symbol gate naturally limits this to gfortran builds.
+    void sync_fortran_runtime_connection(int unit) {
+        if (!_gfortran_st_close || !_gfortran_st_open) return;  // pure-C++ / ifort
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        const UnitInfo& info = it->second;
+        F2cGfcStParameterClose cl;
+        memset(&cl, 0, sizeof(cl));
+        cl.common.unit = unit;
+        _gfortran_st_close(&cl);
+        // Re-register with the same parameters (register_with_fortran_runtime
+        // maps NEW→UNKNOWN so the already-created file is accepted).
+        register_with_fortran_runtime(unit, info.filename.c_str(),
+                                      info.access.c_str(), info.form.c_str(),
+                                      info.status.c_str(), info.recl);
+    }
+
     bool open_unit(int unit, const char* filename,
                    const char* access = "SEQUENTIAL",
                    const char* form = "FORMATTED",
@@ -342,7 +391,13 @@ public:
         info.status = status;
         if (blank) info.blank = blank;
         if (position) info.position = position;
-        info.recl = recl;
+        // UNFORMATTED connections: normalize RECL to bytes so all seek /
+        // record-padding math below is byte-based.  The ORIGINAL user
+        // value is what gets registered with the Fortran runtime (each
+        // runtime applies its own RECL unit); FORMATTED RECL is always
+        // in characters and is stored as-is.
+        info.recl = recl * (strcasecmp(form, "UNFORMATTED") == 0
+                                ? f2c_unformatted_recl_unit() : 1);
         if (action) info.action = action;
         if (delim) info.delim = delim;
         if (pad) info.pad = pad;
@@ -448,10 +503,12 @@ public:
         // Mixed build: register the connection with the Fortran runtime so
         // later Fortran I/O statements on this unit succeed.  Only after
         // the C++ side owns its FILE*; registration failures are not
-        // fatal (the C++ side still works standalone).
+        // fatal (the C++ side still works standalone).  Pass the ORIGINAL
+        // RECL (not the byte-normalized info.recl): each Fortran runtime
+        // converts RECL with its own unit.
         register_with_fortran_runtime(unit, info.filename.c_str(),
                                       info.access.c_str(), info.form.c_str(),
-                                      info.status.c_str(), info.recl);
+                                      info.status.c_str(), recl);
         return true;
     }
 

@@ -1629,7 +1629,12 @@ struct inquire_unit_builder {
             _inq_copy(blank_, blank_len, "NULL");
         if (recl_) {
             auto& info2 = units().get_info(unit);
-            *recl_ = info2.recl;
+            // info.recl is stored byte-normalized only for UNFORMATTED
+            // connections (× RECL unit); FORMATTED RECL is in characters
+            // (== bytes) and stored as-is.  INQUIRE(RECL=) must answer in
+            // the user's original unit.
+            bool _unf = (strcasecmp(info2.form.c_str(), "UNFORMATTED") == 0);
+            *recl_ = info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
             if (*recl_ <= 0) *recl_ = 40;  // default from test case
         }
         if (nextrec_) {
@@ -1784,7 +1789,12 @@ struct inquire_file_builder {
         }
         if (unit_num > 0) {
             auto& info = units().get_info(unit_num);
-            if (recl_)   *recl_   = info.recl;
+            // info.recl is byte-normalized only for UNFORMATTED connections
+            // (× RECL unit); FORMATTED RECL is in characters (== bytes) and
+            // stored as-is.  INQUIRE(RECL=) must answer in the user's
+            // original unit.
+            bool _unf = (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0);
+            if (recl_)   *recl_   = info.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
             if (nextrec_)*nextrec_ = 0;
             // Derive access/sequential/direct from info.access
             std::string acc = info.access;

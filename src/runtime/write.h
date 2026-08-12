@@ -2424,6 +2424,33 @@ struct write_builder {
                     try { units().get_info(unit_num).unformatted_rec_end = _file_end; } catch (...) {}
                 }
             } else {
+                // DIRECT access (rec_num != 0): pad the current record out
+                // to RECL bytes so the physical file layout matches what the
+                // Fortran runtime writes — fixed-length records, gfortran
+                // pads the tail with zero bytes.  Without this, a mixed
+                // build's Fortran READ of the same file mis-seeks and
+                // INQUIRE(SIZE=) reports the unpadded data size.
+                if (rec_num != 0) {
+                    long _pos = ftell(fp);
+                    if (_pos >= 0) {
+                        try {
+                            auto& _info = units().get_info(unit_num);
+                            if (_info.recl > 0) {
+                                long _rec_start = (long)(rec_num - 1) * _info.recl;
+                                long _need = _rec_start + _info.recl - _pos;
+                                if (_need > 0) {
+                                    static const char _zero[128] = {0};
+                                    while (_need > 0) {
+                                        long _w = _need > (long)sizeof(_zero)
+                                                      ? (long)sizeof(_zero) : _need;
+                                        fwrite(_zero, 1, (size_t)_w, fp);
+                                        _need -= _w;
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                }
                 // No data written or direct access: just record position
                 long _pos = ftell(fp);
                 if (_pos >= 0) {
@@ -2432,6 +2459,12 @@ struct write_builder {
             }
             iostat_ptr.assign(0);
             fflush(fp);
+            // Mixed build: C++ DIRECT writes behind a gfortran runtime
+            // connection leave its cached file size stale (INQUIRE SIZE=0,
+            // READ "Non-existing record number").  Re-register the
+            // connection so a subsequent Fortran INQUIRE/READ sees the real
+            // file size.  Weak-symbol gated; no-op for pure-C++/ifort.
+            if (rec_num != 0) units().sync_fortran_runtime_connection(unit_num);
             return;
         }
         if (rec_num != 0) {

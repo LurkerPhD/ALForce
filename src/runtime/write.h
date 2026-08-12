@@ -43,6 +43,16 @@ constexpr int F2C_SIGD_R8 = 15;
 // depth would leak (nested WRITEs get spuriously suppressed).
 inline thread_local int f2c_write_depth = 0;
 
+struct write_builder;  // forward decl for active_batched_write
+
+// The write_builder currently accumulating a batched statement on this
+// thread.  When a NESTED write starts (I/O inside a function called from
+// a WRITE), the outer batch must be flushed BEFORE the inner write runs —
+// otherwise the inner record reaches the file ahead of the outer
+// statement's earlier values (write_stmt_1 regression).  Null when no
+// batched write is active.
+inline thread_local write_builder* active_batched_write = nullptr;
+
 // ── Nested-write detection for record advance ──
 
 
@@ -1355,6 +1365,11 @@ inline int utf8_char_count(const char* s) {
 
 struct write_builder {
     FILE* fp;
+    FILE* _real_fp = nullptr;   // pre-batching fp (memstream flush target)
+    char* _ms_buf = nullptr;    // open_memstream buffer (updated in place on flush)
+    size_t _ms_size = 0;
+    bool _batched = false;      // fp currently points at an open_memstream stream
+    long _batch_base_pos = 0;   // real fp offset at batch start (col_pos emulation)
     int unit_num = 0;
     const char* fmt = nullptr;          // nullptr → list-directed
     const char* advance_val = "YES";
@@ -1426,6 +1441,51 @@ struct write_builder {
         catch (...) { return false; }
     }
 
+    // ── Per-statement output batching (open_memstream) ──
+    // Formatted sequential WRITEs accumulate into a memory stream and are
+    // flushed to the real fp in ONE fwrite at statement end.  The unit
+    // stream itself stays unbuffered — its file offset is shared with the
+    // gfortran runtime (see _sync_fortran_stdout), so buffering the FILE*
+    // would let a later Fortran write hit disk before earlier C++ output.
+    // Batching the whole statement keeps the write order exact while
+    // replacing N per-value write() syscalls with one per statement.
+    // Unformatted / direct-access builders disable batching (they need
+    // live fseek/ftell on the real file).
+    void _maybe_start_batching() {
+        if (fp && !_batched && !write_error && !_suppressed &&
+            !active_batched_write) {
+            FILE* ms = open_memstream(&_ms_buf, &_ms_size);
+            if (ms) {
+                _real_fp = fp; fp = ms; _batched = true;
+                active_batched_write = this;
+                _batch_base_pos = ftell(_real_fp);  // -1 when not seekable (pipe)
+            }
+        }
+    }
+    void _flush_batched() {
+        if (_batched) {
+            fflush(fp);   // updates _ms_buf/_ms_size to the final buffer
+            if (_real_fp && _ms_buf && _ms_size > 0)
+                fwrite(_ms_buf, 1, _ms_size, _real_fp);
+            fclose(fp);   // frees _ms_buf
+            fp = _real_fp; _real_fp = nullptr; _ms_buf = nullptr; _ms_size = 0;
+            _batched = false;
+            if (active_batched_write == this) active_batched_write = nullptr;
+        }
+    }
+    void _discard_batching() {
+        if (_batched) {
+            fclose(fp);   // discard buffered data, free _ms_buf
+            fp = _real_fp; _real_fp = nullptr; _ms_buf = nullptr; _ms_size = 0;
+            _batched = false;
+            if (active_batched_write == this) active_batched_write = nullptr;
+        }
+    }
+    FILE* _take_fp() {
+        if (_batched) _flush_batched();
+        return fp;
+    }
+
     // ── Formatted constructor ──
     write_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) {
         // Check if the format contains a TOP-LEVEL $ (the legacy F77
@@ -1443,6 +1503,11 @@ struct write_builder {
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
         }
+        // Nested write: flush the outer batched statement first so records
+        // reach the file in program order (write_stmt_1 nested-write case).
+        if (_suppressed && active_batched_write && active_batched_write != this)
+            active_batched_write->_flush_batched();
+        _maybe_start_batching();
     }
 
     // ── List-directed constructor ──
@@ -1453,6 +1518,9 @@ struct write_builder {
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
         }
+        if (_suppressed && active_batched_write && active_batched_write != this)
+            active_batched_write->_flush_batched();
+        _maybe_start_batching();
     }
 
     // ── List-directed constructor (with unformatted flag) ──
@@ -1463,6 +1531,9 @@ struct write_builder {
         if (f && u > 0 && !units().can_write(u)) {
             write_error = true;
         }
+        if (_suppressed && active_batched_write && active_batched_write != this)
+            active_batched_write->_flush_batched();
+        if (!uf) _maybe_start_batching();
     }
 
     write_builder(const write_builder&) = delete;
@@ -1470,7 +1541,7 @@ struct write_builder {
 
     // ── Move constructor ──
     write_builder(write_builder&& other) noexcept
-        : fp(other.fp), unit_num(other.unit_num), fmt(other.fmt),
+        : fp(other._take_fp()), unit_num(other.unit_num), fmt(other.fmt),
           advance_val(other.advance_val), is_unformatted(other.is_unformatted),
           fmt_parsed(other.fmt_parsed),
           first(other.first), prev_char(other.prev_char),
@@ -1512,10 +1583,10 @@ struct write_builder {
 
     // ── Chainable options ──
     write_builder& advance(const char* v) { advance_val = v; return *this; }
-    write_builder& unformatted()          { is_unformatted = true; return *this; }
+    write_builder& unformatted()          { _discard_batching(); is_unformatted = true; return *this; }
     template<typename T>
     write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
-    write_builder& rec(int r)             { rec_num = r; return *this; }
+    write_builder& rec(int r)             { _discard_batching(); rec_num = r; return *this; }
 
     // ── Begin an unformatted record: write header marker (4-byte length placeholder) ──
     void _unformatted_begin_record() {
@@ -2187,8 +2258,19 @@ struct write_builder {
                 // or write_default_nospace_fp prints "%c" (1 char, no leading space)
                 col_pos += _wrote_char_nospace ? 1 : 2;
             } else {
-                long cur = ftell(fp);
-                if (cur >= 0) col_pos = static_cast<int>(cur);
+                // Variable-width types: track the absolute stream position.
+                // With batching fp is a memstream (statement-relative offset);
+                // reproduce the pre-batching ftell(real fp) value by adding
+                // the real position captured at batch start.  When the real
+                // stream is not seekable (stdout pipe: ftell == -1) the
+                // pre-batching code left col_pos unchanged — emulate that too.
+                if (_batched) {
+                    if (_real_fp && _batch_base_pos >= 0)
+                        col_pos = static_cast<int>(ftell(fp) + _batch_base_pos);
+                } else {
+                    long cur = ftell(fp);
+                    if (cur >= 0) col_pos = static_cast<int>(cur);
+                }
             }
         }
     }
@@ -2443,6 +2525,7 @@ struct write_builder {
             } else if (fp) {
                 fprintf(fp, "\n");
             }
+            _flush_batched();
             if (fp) fflush(fp);
             return;
         }
@@ -2456,6 +2539,7 @@ struct write_builder {
 #else
             iostat_ptr.assign(5007);
 #endif
+            _discard_batching();
             return;  // silently skip writes to read-only units
         }
         if (is_unformatted) {
@@ -2647,6 +2731,9 @@ struct write_builder {
                 fprintf(fp, "\n");
             }
         }
+        // Flush the batched statement output to the real fp (one fwrite), then
+        // the rest of the finalization operates on the real stream.
+        _flush_batched();
         if (fflush(fp) != 0) {
             write_error = true;
             iostat_ptr.assign(5007);

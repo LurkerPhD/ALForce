@@ -558,8 +558,13 @@ def _group_alias_overflows(group, primary, pidx, ptype, prim_byte_extent,
                 if member_sz > prim_elem_size:
                     return True
             continue
-        if not midx:
-            continue
+        # Unindexed array members share the group's starting byte with the
+        # primary, so their full byte extent must still fit inside the
+        # primary's storage — e.g. EQUIVALENCE (CFMT, FMT) with
+        # CHARACTER*1 CFMT(300) and INTEGER FMT(300): FMT spans 1200 bytes
+        # over CFMT's 300-byte storage regardless of SAVE.  `_byte_in_var`
+        # resolves a missing index to offset 0, and the index checks below
+        # default missing indices to 1, so no midx gate is needed here.
         alias_total, is_symbolic = _try_eval_dimensions(msym.dimensions)
         _p0v = _try_int(_expr_val(pidx[0])) if pidx else 1
         _m0v = _try_int(_expr_val(midx[0])) if midx else 1
@@ -2551,6 +2556,19 @@ def _emit_member_unindexed(em: _EquivEmit, group: list, member: dict,
         dim_strs = [_dim_to_str(d) for d in alias_dims]
         rank = len(dim_strs)
         if prim_is_arr:
+            if primary_low in em.chain_buffers:
+                # Buffer-redirected primary (a wider unindexed member
+                # overflows its storage — e.g. EQUIVALENCE (CFMT, FMT) with
+                # CHARACTER*1 CFMT(300) vs INTEGER FMT(300)): bind this
+                # member directly into the shared _f2c_equiv_* buffer at its
+                # resolved byte position, mirroring EQUIVALENCE's
+                # shared-storage semantics instead of pointing into the
+                # narrower primary's storage.
+                buf_name, _cn, _ex, _lo = em.chain_buffers[primary_low]
+                buf_off = em.equiv_var_offsets.get(mlow, 0)
+                _emit_char_aliased_view(em, safe_mlow, cpp_name, buf_name,
+                                        buf_off, rank, dim_strs)
+                return
             _emit_unindexed_prim_arr_view(em, safe_mlow, cpp_name,
                                           safe_primary_name, dim_strs)
         elif primary_low in em.aliased_names:

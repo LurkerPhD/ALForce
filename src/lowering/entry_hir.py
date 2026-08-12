@@ -526,10 +526,23 @@ def _assemble_entry_body(b: _EntryBuild) -> None:
 
 
 def _dedup_init_entry_body(b: _EntryBuild) -> None:
-    """Deduplicate CppVarDecls and apply DATA initializers."""
+    """Deduplicate CppVarDecls and apply DATA initializers.
+
+    Seed the dedup set with the file-scope static names (``static_names``):
+    an ENTRY shares the parent unit's SAVE/static storage, so any
+    function-local declaration that collides with a hoisted static carrier
+    (e.g. a DO loop variable that is also an EQUIVALENCE member, or any
+    ``--fno-automatic`` local) must be dropped — otherwise it shadows the
+    shared storage and all references inside the entry body bind to the
+    local instead (gap_entry_equiv_shadow).  This mirrors the main-unit
+    path ``_finish_unit_body`` seeding ``dedup_cpp_var_decls`` with
+    ``shared_var_names``: Fortran has no block scoping, every reference
+    must bind to the single function/file-scoped variable.
+    """
     from src.cpp_ir.transform import (dedup_cpp_var_decls,
                                       apply_data_inits as _apply_data_inits)
-    b.entry_body = dedup_cpp_var_decls(b.entry_body)
+    b.entry_body = dedup_cpp_var_decls(
+        b.entry_body, {n.lower() for n in (b.static_names or ())})
     _local_data_inits = b.ctx._local_data_inits or {}
     if _local_data_inits:
         b.entry_body = _apply_data_inits(b.entry_body, _local_data_inits)

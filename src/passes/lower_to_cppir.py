@@ -2031,13 +2031,25 @@ class LowerToCppIRPass(Pass):
         ``array_data_inits`` is the per-unit map (array name →
         {flat position: value}).  DATA positions that were never mentioned
         stay zero-initialized, matching Fortran's static-initialization
-        rule for arrays.
+        rule for arrays.  The zero expression is element-type dependent:
+        arithmetic elements use ``0``; CHARACTER elements (``f2c::fstring<N>``)
+        must use the default ctor — an int ``0`` literal is ambiguous between
+        ``fstring(char)`` and ``fstring(const char*)`` (int → null pointer
+        constant) and fails to compile, while ``fstring<N>()`` value-
+        initializes to NUL-filled storage (Fortran's static zero-init for
+        CHARACTER, distinct from the space-padding applied on assignment).
         """
         total = _try_int(cpp_type.extents[0])
         if total is None:
             return None
         m = array_data_inits.get(name, {})
-        vals = [m.get(pos, "0") for pos in range(total)]
+        from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+        if isinstance(cpp_type.element_type, _CppStrT):
+            from src.abi.types import type_to_string as _emit_type
+            hole_zero = f"{_emit_type(cpp_type.element_type)}()"
+        else:
+            hole_zero = "0"
+        vals = [m.get(pos, hole_zero) for pos in range(total)]
         return "{" + ", ".join(vals) + "}"
 
     def _lower_hir_assign(self, stmt, ctx) -> Any:

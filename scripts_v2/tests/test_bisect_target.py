@@ -12,17 +12,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd.modules import bisect_mods as bm  # noqa: E402
-from edd.mod import NEXT  # noqa: E402
+from edd.mod import ABORT, NEXT  # noqa: E402
 
 
-def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False):
+def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
+         resume=False):
     class Args:
         def __init__(self):
             self.target = states
             self.suspect = suspect
             self.bfs = bfs
             self.batches = 4
-            self.resume = False
+            self.resume = resume
 
     class Ctx:
         target_dir = tmp_path
@@ -107,3 +108,45 @@ def test_target_unknown_ignored(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path, monkeypatch, states=['NOPE'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['a.f']
+
+
+# ── --resume × --target conflict ──────────────────────────────
+def test_resume_with_nondefault_target_aborts(tmp_path, monkeypatch):
+    """--resume restores suspect from the checkpoint; a non-default --target
+    would be silently ignored, so it must be rejected explicitly."""
+    from edd import state as st
+    import json
+    (tmp_path / 'f2c_state.json').write_text(json.dumps(
+        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    (tmp_path / 'bisect_ckpt.json').write_text(json.dumps(
+        {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
+         'log_seq': 3, 'pending': []}))
+    ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
+    assert bm.bisect_prepare(ctx) == ABORT
+
+
+def test_resume_with_default_target_ok(tmp_path, monkeypatch):
+    """--resume with default --target (PASS) is not a conflict: it matches
+    what the checkpoint was bisecting."""
+    from edd import state as st
+    import json
+    (tmp_path / 'f2c_state.json').write_text(json.dumps(
+        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    (tmp_path / 'bisect_ckpt.json').write_text(json.dumps(
+        {'clean': ['a.f'], 'suspect': ['b.f'], 'bad': [],
+         'log_seq': 3, 'pending': []}))
+    ctx = _ctx(tmp_path, monkeypatch, states=['PASS'], resume=True)
+    assert bm.bisect_prepare(ctx) == NEXT
+    assert ctx.suspect == ['b.f']
+
+
+def test_resume_no_checkpoint_with_target_ok(tmp_path, monkeypatch):
+    """--resume with a non-default --target and NO checkpoint is fine: there
+    is nothing to resume, so the normal target filter applies."""
+    from edd import state as st
+    import json
+    (tmp_path / 'f2c_state.json').write_text(json.dumps(
+        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
+    ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
+    assert bm.bisect_prepare(ctx) == NEXT
+    assert sorted(ctx.suspect) == ['b.f']

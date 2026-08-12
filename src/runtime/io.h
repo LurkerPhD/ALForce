@@ -398,6 +398,11 @@ struct read_builder {
     iostat_var iostat_ptr;
     bool read_error = false;             // set when fscanf fails (triggers err=)
     bool end_of_file = false;            // set when fp is null (triggers end=)
+    // Direct-access read of a record beyond the end of file.  This is an
+    // I/O error (ERR= branch) with a compiler-specific positive IOSTAT
+    // (gfortran 5002 / ifort 36) — NOT an end-of-file condition, which is
+    // what feof() alone would suggest after a failed direct read.
+    bool direct_record_error = false;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
 
@@ -451,6 +456,7 @@ struct read_builder {
           is_unformatted(other.is_unformatted), end_label(other.end_label),
           err_label(other.err_label), iostat_ptr(other.iostat_ptr), read_error(other.read_error),
           end_of_file(other.end_of_file), rec_num(other.rec_num), unit_num(other.unit_num),
+          direct_record_error(other.direct_record_error),
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
           _record_offset(other._record_offset), _record_len(other._record_len),
           _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
@@ -481,6 +487,7 @@ struct read_builder {
             end_of_file = other.end_of_file;
             rec_num = other.rec_num;
             unit_num = other.unit_num;
+            direct_record_error = other.direct_record_error;
             item_index = other.item_index; n_specs = other.n_specs;
             specs_parsed = other.specs_parsed;
             _record_offset = other._record_offset;
@@ -789,6 +796,19 @@ struct read_builder {
         }
     }
 
+    // ── Direct-access record out of range ──
+    // A READ of a record number beyond the end of the file is an I/O error,
+    // not an end-of-file condition: Fortran transfers control to the ERR=
+    // branch and sets a positive compiler-specific IOSTAT (gfortran 5002,
+    // ifort 36).  fread() returning 0 right after _seek_to_record() means
+    // the requested record does not exist.
+    void _direct_record_oob() {
+        if (rec_num == 0) return;
+        read_error = true;
+        end_of_file = false;
+        direct_record_error = true;
+    }
+
     // ── Comma operator: read each item ──
     // ── Array read (Fortran DIMENSION) ──
     template<typename T, size_t N>
@@ -802,7 +822,8 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            fread(arr, sizeof(T), N, fp);
+            if (fread(arr, sizeof(T), N, fp) == 0)
+                _direct_record_oob();
         } else {
             for (size_t _i = 0; _i < N; ++_i) {
                 (*this), arr[_i];
@@ -818,7 +839,8 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+            if (fread(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp) == 0)
+                _direct_record_oob();
         } else {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
                 (*this), arr[_i];
@@ -860,7 +882,8 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            auto _ = fread(&val, sizeof(T), 1, fp);
+            if (fread(&val, sizeof(T), 1, fp) == 0)
+                _direct_record_oob();
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
             // (one fgets line = one Fortran formatted record)
@@ -1368,7 +1391,15 @@ struct read_builder {
                 }
             }
 
-            if (read_error) {
+            if (direct_record_error) {
+                // Direct-access record out of range: compiler-specific
+                // positive IOSTAT (gfortran 5002, ifort 36).
+#ifdef F2C_COMPILER_IFORT
+                iostat_ptr.assign(36);
+#else
+                iostat_ptr.assign(5002);
+#endif
+            } else if (read_error) {
                 // Format mismatch or field parse failure: iostat > 0
                 iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
             } else if (end_of_file || was_eof) {

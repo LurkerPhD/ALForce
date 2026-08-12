@@ -14,6 +14,8 @@
 #include <type_traits>
 #include <functional>
 #include <algorithm>
+#include <unordered_map>
+#include <mutex>
 #include <unistd.h>
 #include "f2c_data.h"
 
@@ -1363,6 +1365,59 @@ inline int utf8_char_count(const char* s) {
     return count;
 }
 
+// ── Parsed-format cache ──
+// WRITE statements with the same literal format repeat constantly
+// (measured: ~130k fortran_format_to_printf calls, 53 unique formats in a
+// NASTRAN run).  The full per-statement parse — printf conversion plus the
+// spec-vector splitting — is memoized keyed by the format text.  The parse
+// is a pure function of the string, so the cached result is byte-identical
+// to a fresh parse.  Bounded so generated/dynamic formats cannot grow it
+// without limit.
+struct ParsedFmt {
+    std::string pf_full;
+    std::vector<std::string> specs;
+    std::vector<std::string> spec_prefixes;
+    std::string trailing;
+    std::string _outer_prefix;
+    std::string iter_trailing;
+    int nspec = 0;
+    int group_break_spec = -1;
+    int group_size = 0;
+    int group_start_spec = -1;
+    int colon_spec = -1;
+    int data_spec_start = 0;
+    bool has_repeat_group = false;
+};
+
+namespace detail {
+    inline std::mutex& fmt_cache_mutex() { static std::mutex m; return m; }
+    inline std::unordered_map<std::string, ParsedFmt>& fmt_cache() {
+        static std::unordered_map<std::string, ParsedFmt> c; return c;
+    }
+    // The write_builder and sprintf_builder parses differ for group markers
+    // (\x02-\x07: write_builder treats them as group boundaries, sprintf
+    // as literal text), so the cache key carries the parse mode.
+    inline std::string fmt_cache_key(int mode, const char* fmt) {
+        std::string k; k.reserve(24);
+        k += char('0' + mode); k += '\n'; k += fmt ? fmt : "";
+        return k;
+    }
+}
+inline bool fmt_parse_cache_try_get(int mode, const char* fmt, ParsedFmt& out) {
+    if (!fmt) return false;
+    std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
+    auto it = detail::fmt_cache().find(detail::fmt_cache_key(mode, fmt));
+    if (it == detail::fmt_cache().end()) return false;
+    out = it->second;
+    return true;
+}
+inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in) {
+    if (!fmt) return;
+    std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
+    if (detail::fmt_cache().size() < 4096)
+        detail::fmt_cache().emplace(detail::fmt_cache_key(mode, fmt), in);
+}
+
 struct write_builder {
     FILE* fp;
     FILE* _real_fp = nullptr;   // pre-batching fp (memstream flush target)
@@ -1675,9 +1730,25 @@ struct write_builder {
             }
             return;
         }
-        // Parse format once
+        // Parse format once (memoized by format text — see fmt_parse_cache_*)
         if (!fmt_parsed) {
             fmt_parsed = true;
+            ParsedFmt _pf;
+            if (fmt_parse_cache_try_get(0, fmt, _pf)) {
+                pf_full = std::move(_pf.pf_full);
+                specs = std::move(_pf.specs);
+                spec_prefixes = std::move(_pf.spec_prefixes);
+                trailing = std::move(_pf.trailing);
+                _outer_prefix = std::move(_pf._outer_prefix);
+                iter_trailing = std::move(_pf.iter_trailing);
+                nspec = _pf.nspec;
+                group_break_spec = _pf.group_break_spec;
+                group_size = _pf.group_size;
+                group_start_spec = _pf.group_start_spec;
+                colon_spec = _pf.colon_spec;
+                data_spec_start = _pf.data_spec_start;
+                has_repeat_group = _pf.has_repeat_group;
+            } else {
             pf_full = fortran_format_to_printf(fmt);
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
                 pf_full.pop_back();
@@ -1778,6 +1849,11 @@ struct write_builder {
                 data_spec_start = group_break_spec;
             } else {
                 data_spec_start = 0;
+            }
+            fmt_parse_cache_store(0, fmt, ParsedFmt{
+                pf_full, specs, spec_prefixes, trailing, _outer_prefix,
+                iter_trailing, nspec, group_break_spec, group_size,
+                group_start_spec, colon_spec, data_spec_start, has_repeat_group});
             }
         }
 
@@ -2914,6 +2990,14 @@ struct sprintf_builder {
     void parse_format() {
         if (parsed) return;
         parsed = true;
+        ParsedFmt _pf;
+        if (fmt_parse_cache_try_get(1, fmt, _pf)) {
+            specs = std::move(_pf.specs);
+            spec_prefixes = std::move(_pf.spec_prefixes);
+            nspec = _pf.nspec;
+            trailing = std::move(_pf.trailing);
+            return;
+        }
         std::string pf = fortran_format_to_printf(fmt);
         while (!pf.empty() && (pf.back() == '\n' || pf.back() == '\r'))
             pf.pop_back();
@@ -2969,6 +3053,9 @@ struct sprintf_builder {
         // It is attached to the record end (destructor) rather than to the
         // last spec so the spec itself stays a pure printf conversion.
         trailing = prefix;
+        fmt_parse_cache_store(1, fmt, ParsedFmt{
+            pf, specs, spec_prefixes, trailing, "", "", nspec,
+            -1, 0, -1, -1, 0, false});
     }
 
     // ── Format a single value (consumes one specifier) ──

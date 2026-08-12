@@ -264,6 +264,9 @@ def main():
         # PASS: persist the verified Fortran reference.  Writing only here
         # guarantees a cache file always holds output that matched the C++
         # translation — a poisoned/erroneous reference can never be cached.
+        # The cache dir may have been removed wholesale (rm -rf tests/cache);
+        # recreate it so a fresh run can persist its first references.
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         with open(cache_path, "w") as f:
             f.write(out_f)
         print(f"PASS: {args.name}")

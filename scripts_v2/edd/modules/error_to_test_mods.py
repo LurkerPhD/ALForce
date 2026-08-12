@@ -149,18 +149,24 @@ def et_verify_a(ctx) -> str:
                      + t['deleted']['tests']['all'])
     ok &= gverify(not old_test_mods,
                   f'Agent modified existing test files: {old_test_mods}',
-                  root, 'tests')
+                  root, 'tests',
+                  ok_msg='Agent did not modify existing test files')
     src_mods = t['modified']['src']['all'] + t['untracked']['src']['all']
-    ok &= gverify(not src_mods, f'Agent modified src/: {src_mods}', root, 'src')
+    ok &= gverify(not src_mods, f'Agent modified src/: {src_mods}', root, 'src',
+                  ok_msg='Agent did not modify src/')
     nastran_mods = t['modified']['nastran'] + t['untracked']['nastran']
     ok &= gverify(not nastran_mods,
                   f'Agent modified NASTRAN source: {nastran_mods}',
-                  root, 'benchmarks/NASTRAN-95/source')
+                  root, 'benchmarks/NASTRAN-95/source',
+                  ok_msg='Agent did not modify NASTRAN source')
     bd_mods = t['modified']['build_nastran'] + t['untracked']['build_nastran']
-    ok &= gverify(not bd_mods, f'Agent modified build_nastran/: {bd_mods}', root)
+    ok &= gverify(not bd_mods, f'Agent modified build_nastran/: {bd_mods}', root,
+                  ok_msg='Agent did not modify build_nastran/')
     src_bad = t['deleted']['src']['all'] + t['staged']['src']['all']
-    ok &= gverify(not src_bad, f'Agent changed src/ (deleted/staged): {src_bad}',
-                  root, 'src')
+    ok &= gverify(not src_bad,
+                  f'Agent changed src/ (deleted/staged): {src_bad}',
+                  root, 'src',
+                  ok_msg='Agent did not change src/ (deleted/staged)')
     if not ok:
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(root)['by_type']['untracked']['tests']['all']))
@@ -244,13 +250,16 @@ def et_verify_fails(ctx) -> str:
             else:
                 fails = verify.verify_test_fails(tn)
             if not gverify(fails, f'{fmt} test {tn} does not FAIL — '
-                           f'invalid test case', PROJECT_ROOT):
+                           f'invalid test case', PROJECT_ROOT,
+                           ok_msg=f'{fmt} test {tn} FAILs on deepf2c '
+                                  f'(expected) — valid gap test'):
                 ok = False
                 break
             if fmt in ('e2e_single', 'e2e_multi') \
                     and not gverify(verify.verify_test_passes_fortran(tn),
                                     f'Fortran binary not found for {tn}',
-                                    PROJECT_ROOT):
+                                    PROJECT_ROOT,
+                                    ok_msg=f'Fortran binary found for {tn}'):
                 ok = False
                 break
         if not ok:
@@ -345,7 +354,8 @@ def et_verify_tdd(ctx) -> str:
                    + gs['by_type']['untracked']['tests']['all']
                    + gs['by_type']['deleted']['tests']['all'])
     if not gverify(not tests_dirty, f'tdd_loop modified tests/: {tests_dirty[:10]}',
-                   root, 'tests'):
+                   root, 'tests',
+                   ok_msg='tdd_loop did not modify tests/'):
         ctx.fix_outcome = 'retry'
         return RETRY
     try:
@@ -355,7 +365,9 @@ def et_verify_tdd(ctx) -> str:
     except todo_v2.TodoFormatError:
         done = False
     if not gverify(done, f'todo entry {ctx.et_entry_id} not marked done '
-                   f'after tdd', root):
+                   f'after tdd', root,
+                   ok_msg=f'todo entry {ctx.et_entry_id} marked done '
+                          f'after tdd'):
         ctx.fix_outcome = 'retry'
         return RETRY
     return NEXT

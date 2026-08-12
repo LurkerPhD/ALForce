@@ -36,6 +36,23 @@ def test_verify_ok_and_fail(tmp_path, capsys):
     assert '[OK] fine' in plain and '[FAIL] broken' in plain
 
 
+def test_verify_ok_msg_overrides_on_success(tmp_path, capsys):
+    """A positive ok_msg must be printed on success, the negative fail_msg
+    on failure — the guard's message must match the actual outcome, not
+    echo the failure wording with an [OK] prefix."""
+    import re
+    assert gitguard.verify(True, 'does not FAIL — invalid test case',
+                           tmp_path, ok_msg='FAILs (expected) — valid')
+    assert not gitguard.verify(False, 'Fortran binary not found for x',
+                               tmp_path, ok_msg='Fortran binary found for x')
+    out = capsys.readouterr().out
+    plain = re.sub(r'\x1b\[[0-9;]*m', '', out)
+    assert '[OK] FAILs (expected) — valid' in plain
+    assert '[FAIL] Fortran binary not found for x' in plain
+    # the negative wording must not appear on the success line
+    assert 'does not FAIL' not in plain.split('[OK]')[1]
+
+
 def test_check_critical_clean_detects_src(tmp_project):
     (tmp_project / 'src').mkdir()
     (tmp_project / 'src' / 'a.py').write_text('x')

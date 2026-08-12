@@ -82,13 +82,18 @@ def check_critical_clean(root: Path) -> list[str]:
 
 
 def verify(condition: bool, fail_msg: str, root: Path,
-           rollback_dir: str = '') -> bool:
-    """Check a guard condition; on failure print + optionally rollback."""
+           rollback_dir: str = '', ok_msg: str | None = None) -> bool:
+    """Check a guard condition; on failure print + optionally rollback.
+
+    *ok_msg* is printed on success.  When omitted it falls back to
+    *fail_msg*, so existing callers that only pass a failure description
+    keep their (possibly negative-phrased) message.
+    """
     if not condition:
         log.fail(f"{fail_msg}")
         if rollback_dir:
             log.warn(f"git checkout -- {rollback_dir}/ ...")
             git_checkout(root, [rollback_dir + '/'])
         return False
-    log.ok(f"{fail_msg}")
+    log.ok(f"{ok_msg or fail_msg}")
     return True

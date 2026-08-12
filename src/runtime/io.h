@@ -1407,6 +1407,15 @@ inline read_builder read(int unit, const char* fmt) {
 }
 
 inline read_builder read(int unit) {
+    // Mixed build: a Fortran WRITE/READ on this unit may still hold data in
+    // the gfortran runtime's own stdio buffer (DIRECT UNFORMATTED writes
+    // are buffered and only flushed to disk on FLUSH/CLOSE/overflow —
+    // NASTRAN dsopff→dswrit→dsread).  The C++ UnitManager owns an
+    // independent FILE*, so buffered Fortran data would be invisible
+    // (EOF → IOSTAT=-1).  Flush the gfortran connection first, mirroring
+    // the C++-write-side f2c_flush_fortran_unit() in write.h.  Weak
+    // symbol: pure-C++ programs (no gfortran runtime) skip the flush.
+    f2c::f2c_flush_fortran_unit(unit);
     auto r = read_builder(units().get_fp(unit), unit);
     // Auto-detect unformatted mode from unit info
     try {

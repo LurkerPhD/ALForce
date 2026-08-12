@@ -1,10 +1,11 @@
 """Bisect flow modules (find_bad_apples): quickly locate which stems'
 .cpp files break a large converted set.
 
-Intuition: start with suspect = all PASS stems; split into batches; build
-+ benchmark each batch as the PASS set; a passing batch joins `clean`,
-failing batches keep splitting until single stems are isolated (bad
-apples).  Checkpoint per batch so the run can resume.
+Intuition: start with suspect = stems in the --target states (default all
+PASS); split into batches; build + benchmark each batch as the PASS set; a
+passing batch joins `clean`, failing batches keep splitting until single
+stems are isolated (bad apples).  Checkpoint per batch so the run can
+resume.
 
 Two traversal modes (default depth-first; --bfs for breadth-first):
   - DFS: a failing batch is split and re-tested immediately (stack).
@@ -42,12 +43,33 @@ def _split(keys, n_batches):
     return [keys[i:i + size] for i in range(0, len(keys), size)]
 
 
+def _normalize_states(states) -> set[str]:
+    """Normalize CLI state names (case/underscore-insensitive) to canonical
+    state constants; unknown names are dropped with a warning.
+
+    State VALUES are the canonical spellings (e.g. 'BUILD_FAIL', 'DIFF'),
+    which may differ from the constant names (STATE_BUILD → 'BUILD_FAIL'),
+    so the alias table is keyed by value.
+    """
+    aliases = {getattr(st, name): getattr(st, name)
+               for name in dir(st) if name.startswith('STATE_')}
+    aliases.update({'FAIL': st.STATE_BUILD})  # legacy alias
+    out = set()
+    for s in (states or [st.STATE_PASS]):
+        key = str(s).upper().replace('-', '_')
+        if key in aliases:
+            out.add(aliases[key])
+        else:
+            log.warn(f"unknown --target value {s!r} — ignored")
+    return out or {st.STATE_PASS}
+
+
 # ── modules ───────────────────────────────────────────────────
 @register
 def bisect_prepare(ctx) -> str:
     """Build the full stem set (scan sources), then the initial suspect set
-    from f2c_state.json PASS stems or --suspect; checkpoint resume when
-    --resume given."""
+    from f2c_state.json stems whose state is in --target (default PASS) or
+    --suspect keys; checkpoint resume when --resume given."""
     import convert_project
     ctx.stem_status = st.load_state(ctx.state_path)
     all_sources = convert_project.scan_sources(ctx.cfg['source_dirs'])
@@ -85,8 +107,9 @@ def bisect_prepare(ctx) -> str:
             log.info(f"{C['yellow']}WARN:{C['reset']} unknown suspect "
                   f"keys: {missing}")
     else:
+        states = _normalize_states(getattr(ctx.args, 'target', ['PASS']))
         ctx.suspect = [k for k, v in ctx.stem_status.items()
-                       if v == st.STATE_PASS]
+                       if v in states]
     ctx.clean = set()
     ctx.bad = set()
     ctx.bisect_log_seq = 0
@@ -97,8 +120,10 @@ def bisect_prepare(ctx) -> str:
         ctx.suspect, getattr(ctx.args, 'batches', 4)))]
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
+    states = getattr(ctx.args, 'target', None) or ['PASS']
     log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
-          f"bisect: {len(ctx.suspect)} suspect stems, "
+          f"bisect: {len(ctx.suspect)} suspect stems "
+          f"(target states: {', '.join(map(str, states))}), "
           f"{getattr(ctx.args, 'batches', 4)} batches per level")
     return NEXT
 

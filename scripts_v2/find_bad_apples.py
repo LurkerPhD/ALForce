@@ -38,7 +38,12 @@ def main() -> None:
     ap.add_argument('--batches', type=int, default=4,
                     help='Batches per level (default 4)')
     ap.add_argument('--suspect', nargs='*', default=None,
-                    help='Suspect stem keys (default: all PASS stems)')
+                    help='Suspect stem keys (default: stems whose state is '
+                         'in --target)')
+    ap.add_argument('--target', '-t', nargs='*', default=['PASS'],
+                    help='Stem states to bisect (default: PASS).  Use e.g. '
+                         'TODO BUILD_FAIL DIFF to target all stems in those '
+                         'states.  Overridden by --suspect.')
     ap.add_argument('--resume', action='store_true',
                     help='Resume from the last checkpoint')
     ap.add_argument('--bfs', action='store_true',

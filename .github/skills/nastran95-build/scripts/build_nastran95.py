@@ -140,7 +140,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fno-code-hoisting', '-fno-tree-pre',
         ])
         cxxflags = ' '.join([
-            '-std=c++17', '-O2', '-fcf-protection=none', '-fno-inline', '-MMD', '-MP',
+            '-std=c++17', '-O2', '-fcf-protection=none', '-MMD', '-MP',
         ])
     else:  # debug
         fflags = ' '.join([

@@ -613,15 +613,22 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         int w = 0, d = 0;
         sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
         if (w == 0) w = 1;
-        std::string hex_fmt = "%" + std::to_string(w);
-        if (d > 0) hex_fmt += "." + std::to_string(d);
-        hex_fmt += "X";
         if constexpr (std::is_integral_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_integer> ||
                       std::is_same_v<std::decay_t<T>, f2c_i4> ||
                       std::is_same_v<std::decay_t<T>, f2c_i8>) {
+            // Fortran Z output is the value's stored bit pattern, whose width
+            // is set by the value's own type — never sign-extend to 64 bits:
+            // i4 int32 -1 → "FFFFFFFF" (Z8 fits), while i8 int64 -1 needs 16
+            // hex digits and overflows Z8 → asterisks.  sizeof(T) selects the
+            // matching unsigned width (same pattern as write_default_fp).
+            unsigned long long uval;
+            if constexpr (sizeof(std::decay_t<T>) >= 8)      uval = (unsigned long long)(uint64_t)val;
+            else if constexpr (sizeof(std::decay_t<T>) >= 4) uval = (unsigned long long)(uint32_t)val;
+            else if constexpr (sizeof(std::decay_t<T>) >= 2) uval = (unsigned long long)(uint16_t)val;
+            else                                             uval = (unsigned long long)(uint8_t)val;
             std::string hex_str(64, '\0');
-            std::snprintf(&hex_str[0], hex_str.size(), "%llX", (unsigned long long)(int64_t)val);
+            std::snprintf(&hex_str[0], hex_str.size(), "%llX", uval);
             hex_str.resize(strlen(hex_str.c_str()));
             int hex_len = (int)hex_str.size();
             int min_digits = (d > hex_len) ? d : hex_len;
@@ -630,8 +637,11 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
             } else {
                 // snprintf into a dynamic buffer: width w may exceed any
                 // fixed stack buffer (Fortran allows Z200 etc.)
+                std::string hex_fmt = "%" + std::to_string(w);
+                if (d > 0) hex_fmt += "." + std::to_string(d);
+                hex_fmt += "llX";
                 std::string out(w + 1, '\0');
-                std::snprintf(&out[0], out.size(), hex_fmt.c_str(), (unsigned long long)(int64_t)val);
+                std::snprintf(&out[0], out.size(), hex_fmt.c_str(), uval);
                 out.resize(strlen(out.c_str()));
                 return out;
             }

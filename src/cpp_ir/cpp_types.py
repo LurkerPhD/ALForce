@@ -42,6 +42,17 @@ def is_char_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "char"
 
 
+def is_auto_cpp_type(t) -> bool:
+    """Check if a CppType is the ``auto`` placeholder type.
+
+    EQUIVALENCE view aliases are declared as ``auto x = f2c::arr<...>(ptr,
+    dims)`` — the actual view type is inferred from the initializer, so the
+    declaration carries the ``auto`` fundamental placeholder.  Structural
+    predicate so lowering never compares rendered type-name text.
+    """
+    return isinstance(t, CppFundamentalType) and t.name == "auto"
+
+
 def is_i8_cpp_type(t) -> bool:
     """Check if a CppType is the explicit INTEGER*8 fundamental (``f2c_i8``).
 

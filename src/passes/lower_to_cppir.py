@@ -27,11 +27,11 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
-    CppTemplateType, KIND_COMMON_REF)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind
+    CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type)
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
-from src.type_mapping import arr_type_name
+from src.type_mapping import arr_type_name, ARR_TEMPLATE
 
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
@@ -111,6 +111,25 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
         for sd in file_defs:
             result[sd.name] = [m.name for m in sd.members]
     return result
+
+
+def _is_equiv_view_alias(s) -> bool:
+    """True for an EQUIVALENCE view alias declaration.
+
+    View aliases are emitted as ``auto x = f2c::arr<T, N>(ptr, dims)`` — a
+    non-owning wrapper over another variable's storage (``auto`` placeholder
+    type, initializer a ``f2c::arr`` template instantiation).  Unlike owning
+    ``CppArrayType`` declarations they hold no storage of their own, so they
+    are never SAVE storage carriers and must not be hoisted to file scope
+    (their anchor expression may reference function-local names).
+    """
+    if not isinstance(s, CppVarDecl):
+        return False
+    if not is_auto_cpp_type(s.type):
+        return False
+    init = s.init_expr
+    return (isinstance(init, CppTemplateInstantiation)
+            and init.template_name == ARR_TEMPLATE)
 
 
 class LowerToCppIRPass(Pass):
@@ -930,6 +949,18 @@ class LowerToCppIRPass(Pass):
                         for _s2 in body)
                     if _has_carrier:
                         continue
+                    _new_body.append(_s)
+                    continue
+                # View aliases (auto + f2c::arr pointer-view init) hold no
+                # storage of their own — the shared buffer / anchor variable
+                # owns the memory.  Their anchor expression may reference a
+                # function-local name (e.g. `&iflag` on a buffer-redirect
+                # reference alias), so hoisting them to file scope would
+                # reference that local out of scope (compile error).  Keep
+                # them in the body, like reference aliases: the view is
+                # rebuilt each call, pointing at the (SAVE'd) static storage,
+                # which is semantically identical.
+                if _is_equiv_view_alias(_s):
                     _new_body.append(_s)
                     continue
                 # Multiple declarations of the same name in body (parent +

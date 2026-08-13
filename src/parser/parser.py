@@ -1837,6 +1837,21 @@ class FortranParser(_ExprMixin):
         if after_keyword.kind == TokenKind.OPERATOR \
                 and after_keyword.value == "=":
             return True
+        # DO<digits> as an assignment target: the lexer splits a fixed-form
+        # "DO2" into DO + label digits ("DO150 I = ..."), but when the digits
+        # are immediately followed by '=' or '(' they are the tail of a
+        # variable name ("DO2 = ..." / "DO2(i) = ..."), not a DO-loop label.
+        if value == "DO" and after_keyword.kind == TokenKind.INTEGER_LIT:
+            after_digits = (self.tokens[saved + 2]
+                            if saved + 2 < len(self.tokens) else None)
+            if after_digits is not None:
+                if (after_digits.kind == TokenKind.OPERATOR
+                        and after_digits.value == "="):
+                    return True
+                if (after_digits.kind == TokenKind.DELIMITER
+                        and after_digits.value == "("):
+                    return True
+            return False
         if after_keyword.kind != TokenKind.DELIMITER \
                 or after_keyword.value != "(":
             return False

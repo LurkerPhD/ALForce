@@ -1,22 +1,31 @@
 ---
 name: mystran-benchmark
-description: 'Run the MYSTRAN verification test suite (623 decks, 3189 cases) and report PASS/FAIL — individual-value and bulk .F06 comparison with tolerance, KNOWNFAIL inversion. Trigger words: mystran benchmark, 跑 MYSTRAN 验证, benchmark_mystran.'
-argument-hint: '-x <mystran_exe> [--deck-dir DIR] [-v] — Run MYSTRAN verification benchmark'
+description: 'Run MYSTRAN verification decks and compare generated .F06 output against an origin baseline — one deck at a time, with a PASS/FAIL summary compatible with the EDD loop. Trigger words: mystran benchmark, 跑 MYSTRAN 验证, benchmark_mystran.'
+argument-hint: '-x <mystran_exe> [--baseline DIR] [--deck-dir DIR] [-k] [-v] — Run MYSTRAN verification benchmark'
 user-invocable: true
 ---
 
 # MYSTRAN Benchmark Skill
 
-Runs the MYSTRAN verification test suite and reports results.
+Runs every deck referenced by `benchmarks/MYSTRAN_Validation/cases.txt` through
+the MYSTRAN binary and compares the generated `.F06` against a baseline
+directory of golden `.out` files.  This is the same origin/golden model used
+by the NASTRAN-95 EDD benchmark: the pure-Fortran build generates
+`build_mystran/origin/`, and mixed builds compare against it.
 
 ## Usage
 
 ```bash
-# Full test suite
+# Full suite — compare against generated origin
+pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py \
+  -x path/to/mystran --baseline build_mystran/origin
+
+# Runtime-only run — saves every generated .F06 as .out (origin generation)
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/mystran
 
 # Single deck directory
-pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/mystran --deck-dir vic/01
+pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py \
+  -x path/to/mystran --deck-dir vic/12 --baseline build_mystran/origin
 
 # Verbose output
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/mystran -v
@@ -24,24 +33,22 @@ pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/m
 
 ## Test Structure
 
-Validation suite from `MYSTRAN_Validation/`:
+Validation suite from `benchmarks/MYSTRAN_Validation/`:
 
 | Component | Count |
 |-----------|-------|
-| Test decks | 623 `.bdf` / `.DAT` files |
-| Reference outputs | 424 `.F06` files |
-| Test definitions | 3189 test cases |
-| Known failures | 28 (LANCZOS, CHEXA) |
-| Real baseline failures | ~6 (CELAS stress, CBAR bug) |
+| Unique decks run | 470 `.bdf` / `.DAT` files |
+| Generated goldens | 470 `.out` files in `build_mystran/origin` |
 
-## Test Types
-
-- **Individual values**: compare specific f06 field values with tolerance
-- **Bulk comparison**: compare entire f06 output files
-- **KNOWNFAIL**: expected failures (inverted — must fail to count as PASS)
+Comparison strips MYSTRAN version, run-id, timestamp, CPU-time, and absolute
+input-path lines, then performs a line-by-line fuzzy numeric diff.
 
 ## Output Format
 
 ```
 PASS: N, FAIL: M, TOTAL: T
 ```
+
+`--keep-going`/`-k` continues after a failing deck (used during origin
+generation); `--timeout` is the per-deck timeout (the EDD harness always
+passes it, and the script enforces a 60-second floor for slower decks).

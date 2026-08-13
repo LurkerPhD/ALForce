@@ -237,28 +237,40 @@ def _ensure_overlay(build_dir: Path,
         'include_directories("${CMAKE_SOURCE_DIR}/INCLUDE")',
         f'include_directories("${{CMAKE_SOURCE_DIR}}/INCLUDE")\n'
         f'include_directories("{runtime_include}")\n'
-        f'include_directories("${{CMAKE_SOURCE_DIR}}/cpp_candidates")')
+        f'include_directories("${{PROJECT_SOURCE_DIR}}/cpp_candidates")')
     cmake_path.write_text(cmake_text)
 
     return overlay_dir
+
+
+def _find_source_path(overlay_dir: Path, stem: str) -> Path | None:
+    """Locate a Fortran source file in the overlay by its basename.
+
+    MYSTRAN source directories are nested (e.g. ``LK1/L1A/foo.f90``) while
+    f2c_state keys use only the immediate parent directory (``L1A/foo.f90``).
+    Stems are globally unique, so basename lookup is unambiguous and keeps
+    both the pipeline state and the CMake overlay independent of directory
+    depth.
+    """
+    stem_p = Path(stem)
+    source_root = overlay_dir / "Source"
+    direct = source_root / stem_p
+    if direct.exists():
+        return direct
+    for candidate in source_root.rglob(stem_p.name):
+        if candidate.stem == stem_p.stem and _is_fortran_src(candidate):
+            return candidate
+    return None
 
 
 def _apply_cpp_replacement(overlay_dir: Path, stem: str,
                             cpp_candidates: Path) -> None:
     """Replace one .f/.f90 file with .cpp in the overlay."""
     stem_p = Path(stem)
-    f_path = overlay_dir / "Source" / stem
-    if not f_path.exists():
-        found = False
-        for ext in ('.f90', '.f95', '.f03', '.f08', '.F90', '.F03', '.f', '.for'):
-            alt = f_path.with_suffix(ext)
-            if alt.exists():
-                f_path = alt
-                found = True
-                break
-        if not found:
-            _warn(f"source not found: {stem}")
-            return
+    f_path = _find_source_path(overlay_dir, stem)
+    if f_path is None:
+        _warn(f"source not found: {stem}")
+        return
 
     cpp_src = cpp_candidates / stem_p.parent / (stem_p.stem + '.cpp')
     if not cpp_src.exists():
@@ -271,6 +283,22 @@ def _apply_cpp_replacement(overlay_dir: Path, stem: str,
     h_src = cpp_src.with_suffix('.h')
     if h_src.exists():
         shutil.copy2(h_src, cpp_dst.with_suffix('.h'))
+
+
+def _find_cpp_destination(overlay_dir: Path, stem: str) -> Path | None:
+    """Return the overlay path that should hold *stem*'s .cpp output.
+
+    For already-converted stems the original Fortran file is gone, so
+    :func:`_find_source_path` returns ``None``.  CMake's glob still sees the
+    existing ``<stem>.cpp`` — locate it so the mixed-build loop doesn't try to
+    re-apply (and warn about) a replacement that is already in place.
+    """
+    stem_p = Path(stem)
+    source_root = overlay_dir / "Source"
+    for candidate in source_root.rglob(stem_p.stem + ".cpp"):
+        if candidate.stem == stem_p.stem:
+            return candidate
+    return None
 
 
 def _restore_overlay_from_source(overlay_dir: Path) -> None:
@@ -381,7 +409,8 @@ def _regenerate_makefiles(build_dir: Path, converted: set[str],
 def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  fflags: str, cxxflags: str,
                  clean: bool, incremental: bool,
-                 cpp_candidates_dir: Path | None = None) -> tuple[bool, str]:
+                 cpp_candidates_dir: Path | None = None,
+                 prev_converted: set[str] | None = None) -> tuple[bool, str]:
     """Mixed Fortran/C++ build with incremental overlay updates."""
     stem_status = f2c_state.get('stem_status', {})
     pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
@@ -405,8 +434,11 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     need_reconfigure = False
 
     for stem in pass_wip:
-        cpp_dst = overlay_dir / "Source" / Path(stem).with_suffix('.cpp')
-        if not cpp_dst.exists():
+        f_path = _find_source_path(overlay_dir, stem)
+        cpp_dst = f_path.with_suffix('.cpp') if f_path is not None else None
+        if cpp_dst is None:
+            cpp_dst = _find_cpp_destination(overlay_dir, stem)
+        if cpp_dst is None or not cpp_dst.exists():
             _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
             need_reconfigure = True
 

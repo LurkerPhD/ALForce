@@ -78,18 +78,21 @@ def setup() -> bool:
             return False
         print(f"  ✅ MYSTRAN 源码就绪")
 
-        # ── Step 1b: 子模块（SuperLU, METIS, LAPACK）──
-        submod_dir = MYSTRAN_DIR / "submodules"
-        submod_dir.mkdir(parents=True, exist_ok=True)
-        for name, (owner_repo, url) in SUBMODULE_URLS.items():
-            target = submod_dir / name
-            if target.exists():
-                print(f"  ✅ submodule {name} 已存在，跳过")
-                continue
-            if not _download_and_extract(url, submod_dir):
-                print(f"  ⚠ submodule {name} 下载失败")
-                continue
-        print(f"  ✅ 子模块就绪")
+    # ── Step 1b: 子模块（SuperLU, METIS, LAPACK）──
+    submod_dir = MYSTRAN_DIR / "submodules"
+    submod_dir.mkdir(parents=True, exist_ok=True)
+    for name, (owner_repo, url) in SUBMODULE_URLS.items():
+        target = submod_dir / name
+        if target.exists() and any(target.iterdir()):
+            print(f"  ✅ submodule {name} 已存在，跳过")
+            continue
+        if target.exists():
+            shutil.rmtree(target)
+        target.mkdir(parents=True, exist_ok=True)
+        if not _download_and_extract(url, target):
+            print(f"  ⚠ submodule {name} 下载失败")
+            continue
+    print(f"  ✅ 子模块就绪")
 
     # ── Step 2: MYSTRAN_Validation ──
     if VALIDATION_DIR.exists() and any(VALIDATION_DIR.iterdir()):

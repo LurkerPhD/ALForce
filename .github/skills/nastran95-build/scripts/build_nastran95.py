@@ -141,6 +141,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
         ])
         cxxflags = ' '.join([
             '-std=c++17', '-O2', '-fcf-protection=none', '-MMD', '-MP',
+            '-fno-strict-aliasing',
         ])
     else:  # debug
         fflags = ' '.join([
@@ -152,6 +153,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
         ])
         cxxflags = ' '.join([
             '-std=c++17', '-O0', '-fcf-protection=none', '-MMD', '-MP',
+            '-fno-strict-aliasing',
         ])
     fflags += ' -g'
     cxxflags += ' -g'

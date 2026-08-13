@@ -117,10 +117,10 @@ def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags)."""
     if mode == "release":
         fflags = '-O2 -w -fno-range-check -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz'
-        cxxflags = '-std=c++17 -O2 -fcf-protection=none'
+        cxxflags = '-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing'
     else:
         fflags = '-O0 -g -w -fno-range-check -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz'
-        cxxflags = '-std=c++17 -O0 -g -fcf-protection=none'
+        cxxflags = '-std=c++17 -O0 -g -fcf-protection=none -fno-strict-aliasing'
     return fflags, cxxflags
 
 

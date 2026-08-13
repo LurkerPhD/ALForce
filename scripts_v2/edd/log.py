@@ -12,6 +12,7 @@ code may pass indent=0.
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -48,11 +49,31 @@ class _Tee:
 
 
 def install_tee(log_path: Path) -> None:
-    """Redirect sys.stdout/stderr to *log_path* (tee)."""
+    """Tee stdout/stderr to *log_path* — including subprocess output.
+
+    Replacing only ``sys.stdout``/``sys.stderr`` (the Python objects) is
+    not enough: child processes (the ``tdd_loop`` subprocess spawned by
+    ``edd_loop``) inherit the real fds 1/2, so their output bypasses the
+    tee and is lost — the "FAIL line missing from the log" bug.  Redirect
+    the underlying fds to the log file too, keeping a duplicate of the
+    originals as the tee's console leg so the operator still sees output.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lf = log_path.open('w', encoding='utf-8', buffering=1)
-    sys.stdout = _Tee(sys.stdout, lf)
-    sys.stderr = _Tee(sys.stderr, lf)
+
+    # Console leg: duplicate the real fds BEFORE they are redirected, so
+    # the tee can still write to the terminal.
+    console_out = os.fdopen(os.dup(sys.stdout.fileno()), 'w',
+                            encoding='utf-8', errors='replace', buffering=1)
+    console_err = os.fdopen(os.dup(sys.stderr.fileno()), 'w',
+                            encoding='utf-8', errors='replace', buffering=1)
+
+    # Point fds 1/2 at the log file so subprocess output lands there too.
+    os.dup2(lf.fileno(), sys.stdout.fileno())
+    os.dup2(lf.fileno(), sys.stderr.fileno())
+
+    sys.stdout = _Tee(console_out, lf)
+    sys.stderr = _Tee(console_err, lf)
 
 
 # ── Timestamps / elapsed ──────────────────────────────────────

@@ -127,8 +127,26 @@ def agent_tdd_task(ctx) -> str:
                        continue_session=False)
     if rc != 0:
         log.fail(f"agent exited rc={rc} — entry stays open, retrying")
-        return RETRY   # loop back; the entry is still open in todo_v2
+        return _retry_reopen(ctx)
     return NEXT
+
+
+def _retry_reopen(ctx) -> str:
+    """Return RETRY after forcing the current entry back to ``open``.
+
+    The agent is allowed to run ``test.py`` while fixing, and that run's
+    incremental sync can flip the entry to ``done`` before the flow's own
+    full-regression gate runs.  If a pre-gate check then fails and we
+    return RETRY, the outer loop re-reads the table, sees the entry
+    already ``done``, and EXITs — skipping ``commit_src`` and leaving
+    src/ dirty.  Re-opening the entry guarantees the retry re-selects it
+    and the flow reaches ``commit_src``.
+    """
+    try:
+        todo_v2.mark_reopen(ctx.todo_path, ctx.entry.id)
+    except todo_v2.TodoFormatError:
+        pass  # entry no longer in the table — nothing to reopen
+    return RETRY
 
 
 @register
@@ -138,11 +156,11 @@ def check_report_contract(ctx) -> str:
     if errs:
         for e in errs:
             log.fail(f"{e}")
-        return RETRY   # no valid report — entry stays open, retry
+        return _retry_reopen(ctx)   # no valid report — entry stays open, retry
     if rep['conclusion'] != 'fixed':
         log.warn(f"conclusion={rep['conclusion']} "
               f"— not fixed, entry stays open")
-        return RETRY
+        return _retry_reopen(ctx)
     ctx.report = rep
     return NEXT
 
@@ -162,7 +180,7 @@ def check_git_guard(ctx) -> str:
             git_checkout(ctx.root, ['tests/'])
             from ..gap import cleanup_invalid_tests
             cleanup_invalid_tests(set(tests_dirty))
-        return RETRY   # guard failure — entry stays open, retry
+        return _retry_reopen(ctx)   # guard failure — entry stays open, retry
     return NEXT
 
 
@@ -176,7 +194,7 @@ def unit_pytest(ctx) -> str:
     test_file = ctx.root / 'tests' / 'unit' / f'{ctx.entry.test or ctx.entry.id}.py'
     still_fails = verify.verify_unit_test_fails(test_file)
     if still_fails:
-        return RETRY
+        return _retry_reopen(ctx)
     log.ok(f"unit test {ctx.entry.id} now PASSES")
     return NEXT
 
@@ -185,7 +203,7 @@ def unit_pytest(ctx) -> str:
 def verify_regression(ctx) -> str:
     ok = verify.verify_regression(ctx.entry,
                                   jobs=getattr(ctx.args, 'jobs', 16))
-    return NEXT if ok else RETRY
+    return NEXT if ok else _retry_reopen(ctx)
 
 
 @register

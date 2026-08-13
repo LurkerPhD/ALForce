@@ -415,3 +415,41 @@ def test_build_task_uses_config_template(tmp_path):
     task = tdd_mod.build_task(entry, tmp_path)
     assert '处理问题: gap_x [BUILD_FAIL: i4_gfortran]' in task
     assert '"schema_version": 1' in task  # contract from the template
+
+
+def test_missing_report_polluted_entry_still_commits(flow_env, monkeypatch):
+    """A pre-gate check failure must re-open an entry the agent's own
+    ``test.py`` run flipped to ``done``.
+
+    The agent is allowed to run test.py while fixing; that run's
+    incremental sync can mark the entry done before the flow's
+    full-regression gate.  If a pre-gate check (here: the report
+    contract) then fails and the flow returns RETRY without re-opening,
+    the loop re-reads the table, sees the entry already done, and EXITs —
+    skipping commit_src and leaving src/ dirty (the bmgtns incident).
+    Re-opening forces the retry to re-select the entry so the flow reaches
+    commit_src.
+    """
+    ctx, root = flow_env
+    calls = {'n': 0}
+
+    def fake(prompt, label, root_, agent=None, continue_session=False):
+        calls['n'] += 1
+        (root / 'src' / 'passes' / 'a.py').write_text('fixed')
+        # Side effect of the agent running test.py: incremental sync
+        # flips the entry to done.
+        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        if calls['n'] >= 2:
+            _write_report(root, 'gap_demo')   # only the 2nd pass reports
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT
+    # The fix must have been committed; otherwise src/ stays dirty.
+    out = subprocess.run(['git', '-C', str(root), 'log', '--oneline'],
+                         capture_output=True, text=True).stdout
+    assert 'fix: gap_demo' in out
+    status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
+                            capture_output=True, text=True).stdout
+    assert not any(l.strip().startswith('src/') for l in status.splitlines())

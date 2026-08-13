@@ -30,7 +30,17 @@ def report_path(root: Path, entry_id: str) -> Path:
     prefixed = sorted(
         (root / REPORT_DIR).glob(f'*_{entry_id}_report.json'),
         key=lambda p: p.stat().st_mtime, reverse=True)
-    return prefixed[0] if prefixed else exact
+    if prefixed:
+        return prefixed[0]
+    # Unit tests carry a ``test_`` prefix in their entry id; an agent may
+    # omit it in the report filename (``test_gap_foo`` → ``gap_foo``).
+    # Accept that variant so a merely mis-stamped report doesn't force a
+    # fresh (expensive) agent retry.
+    if entry_id.startswith('test_'):
+        stripped = root / REPORT_DIR / f'{entry_id[len("test_"):]}_report.json'
+        if stripped.exists():
+            return stripped
+    return exact
 
 
 def load_report(path: Path) -> tuple[dict | None, list[str]]:
@@ -53,10 +63,17 @@ def validate_report(report: dict, entry_id: str) -> list[str]:
     if report.get('schema_version') != SCHEMA_VERSION:
         errors.append(f"schema_version must be {SCHEMA_VERSION}, "
                       f"got {report.get('schema_version')!r}")
-    if report.get('id') != entry_id and not (
-            isinstance(report.get('id'), str)
-            and report['id'].endswith('_' + entry_id)):
-        errors.append(f"report id {report.get('id')!r} does not match entry '{entry_id}'")
+    rid = report.get('id')
+    id_ok = rid == entry_id or (
+        isinstance(rid, str) and rid.endswith('_' + entry_id))
+    if not id_ok and isinstance(entry_id, str) \
+            and entry_id.startswith('test_') \
+            and rid == entry_id[len('test_'):]:
+        # Unit tests carry a test_ prefix in their entry id; an agent may
+        # omit it when stamping the report id (test_gap_foo → gap_foo).
+        id_ok = True
+    if not id_ok:
+        errors.append(f"report id {rid!r} does not match entry '{entry_id}'")
 
     conclusion = report.get('conclusion')
     if conclusion not in CONCLUSIONS:

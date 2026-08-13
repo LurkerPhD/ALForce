@@ -91,7 +91,9 @@ def edd_load_state(ctx) -> str:
     elif ctx.args.retry:
         n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
         log.info(f"--retry: reset {n} stems → TODO")
-    all_sources = convert_project.scan_sources(ctx.cfg['source_dirs'])
+    scan_sources = getattr(convert_project, 'scan_sources_for_config',
+                           convert_project.scan_sources)
+    all_sources = scan_sources(ctx.cfg)
     stem_to_subdir = convert_project.build_stem_map(
         all_sources, ctx.cfg['source_dirs'])
     for src in all_sources:

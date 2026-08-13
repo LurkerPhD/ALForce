@@ -1696,18 +1696,15 @@ struct write_builder {
             while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
             if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
-        if (w <= 0) {
-            fprintf(fp, fmt_spec, val);
-            return;
-        }
         // Build type-safe format using %lld to avoid UB from %d with int64_t
-        std::string _fmt_buf = "%" + std::to_string(w);
+        std::string _fmt_buf = "%";
+        if (w > 0) _fmt_buf += std::to_string(w);
         if (d >= 0) _fmt_buf += "." + std::to_string(d);
         _fmt_buf += "lld";
         char _buf[128];
         std::snprintf(_buf, sizeof(_buf), _fmt_buf.c_str(), (long long)val);
         int _n = (int)std::strlen(_buf);
-        if (_n > w) {
+        if (w > 0 && _n > w) {
             for (int _i = 0; _i < w; _i++) fputc('*', fp);
         } else {
             fputs(_buf, fp);

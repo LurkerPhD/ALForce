@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 from src.diagnostics import DiagnosticCollector, Diagnostic
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.symbol_table import ScopedSymbolTable
+from src.compile_commands import FileCompileFlags
 
 
 def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
@@ -119,6 +120,9 @@ class PassContext:
     fortran_compiler: str = "gfortran"
     name_suffix: str = "_"
     fno_automatic: bool = False
+    # Per-file compiler flags (``compile_commands.json``).  Key is file_id.
+    # Empty means the global flags above apply to every file.
+    file_flags: Dict[str, FileCompileFlags] = field(default_factory=dict)
 
     # ── Working directory ──
     work_dir: str = ".f2c_work"
@@ -230,6 +234,26 @@ class PassContext:
             fortran_compiler=config.get("fortran_compiler", "gfortran"),
             name_suffix=config.get("name_suffix", "_"),
             fno_automatic=config.get("saveall", False),
+        )
+
+    def flags_for_file(self, file_id: str) -> FileCompileFlags:
+        """Return effective conversion flags for one parse-result file."""
+        f = self.file_flags.get(file_id)
+        if f is None:
+            return FileCompileFlags(
+                compiler=self.fortran_compiler,
+                int_width=self.int_width,
+                real_width=self.real_width,
+                fno_automatic=self.fno_automatic,
+            )
+        # fill unspecified values from the global fallback
+        return FileCompileFlags(
+            compiler=f.compiler or self.fortran_compiler,
+            int_width=f.int_width or self.int_width,
+            real_width=f.real_width or self.real_width,
+            fno_automatic=f.fno_automatic,
+            fixed_format=f.fixed_format,
+            include_dirs=list(f.include_dirs),
         )
 
 

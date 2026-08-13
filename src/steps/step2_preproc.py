@@ -9,6 +9,7 @@ import sys, os
 import argparse
 from typing import List, Optional, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging
+from src.compile_commands import FileCompileFlags
 
 
 _FIXED_FORM_COL_WIDTH = 72  # F77 fixed-format code field width (columns 1-72)
@@ -617,9 +618,16 @@ def main() -> None:
             print(f"WARNING: File not found: {filepath}", file=sys.stderr)
             continue
 
-        result = preprocess_file(filepath, include_dirs=args.include_dir, fc=args.fc)
+        flags = FileCompileFlags.from_dict(finfo.get("flags", {}))
+        include_dirs = list(args.include_dir)
+        for d in flags.include_dirs:
+            if d not in include_dirs:
+                include_dirs.append(d)
+        result = preprocess_file(filepath, include_dirs=include_dirs,
+                                 fc=flags.compiler)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
+        result["flags"] = finfo.get("flags", {})
         preproc["files"].append(result)
 
     write_json(args.work_dir, "preproc.json", preproc)

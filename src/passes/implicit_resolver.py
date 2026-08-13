@@ -51,12 +51,6 @@ class ImplicitResolverPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
-        flags = TypeMappingFlags(
-            int_width=ctx.int_width,
-            real_width=ctx.real_width,
-            name_suffix=ctx.name_suffix,
-            compiler=ctx.fortran_compiler,
-        )
         cray_ptr_names = self._collect_cray_ptr_names(ctx)
 
         implicit_types: Dict[tuple, Dict[str, CppType]] = {}
@@ -70,6 +64,13 @@ class ImplicitResolverPass(Pass):
         # alongside the implicit types (see the write-back loop below).
         external_names_by_unit: Dict[tuple, Set[str]] = {}
         for hu in h_units:
+            file_flags = ctx.flags_for_file(hu.file_id)
+            flags = TypeMappingFlags(
+                int_width=file_flags.int_width,
+                real_width=file_flags.real_width,
+                name_suffix=ctx.name_suffix,
+                compiler=file_flags.compiler,
+            )
             self._resolve_hir_unit(hu, implicit_types, func_call_types, flags,
                                    cray_ptr_names, external_names_by_unit)
 
@@ -84,7 +85,7 @@ class ImplicitResolverPass(Pass):
         gs.set_current_unit(None)
 
         # ── Resolve function return types using IMPLICIT rules ──
-        self._resolve_function_return_types(h_units, flags)
+        self._resolve_function_return_types(h_units, ctx)
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
@@ -168,12 +169,19 @@ class ImplicitResolverPass(Pass):
                     sym.cpp_type = cpp_type
 
     @staticmethod
-    def _resolve_function_return_types(h_units, flags) -> None:
+    def _resolve_function_return_types(h_units, ctx) -> None:
         """Resolve FUNCTION return types using IMPLICIT rules (I-N etc.)."""
         for hu in h_units:
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None \
                     or not hu.name:
                 continue
+            file_flags = ctx.flags_for_file(hu.file_id)
+            flags = TypeMappingFlags(
+                int_width=file_flags.int_width,
+                real_width=file_flags.real_width,
+                name_suffix=ctx.name_suffix,
+                compiler=file_flags.compiler,
+            )
             first = hu.name[0].lower()
             ft = _DEFAULT_IMPLICIT.get(first, "REAL")
             if ft == "INTEGER":

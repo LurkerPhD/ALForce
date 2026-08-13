@@ -95,14 +95,14 @@ class SymbolCollectorPass(Pass):
         self._cray_pointer_map = {}
         self._dc = DiagnosticCollector()
 
-        flags = TypeMappingFlags(
-            int_width=ctx.int_width,
-            real_width=ctx.real_width,
-            name_suffix=ctx.name_suffix,
-            compiler=ctx.fortran_compiler,
-        )
-
         for hu in ctx.hir_units:
+            file_flags = ctx.flags_for_file(hu.file_id)
+            flags = TypeMappingFlags(
+                int_width=file_flags.int_width,
+                real_width=file_flags.real_width,
+                name_suffix=ctx.name_suffix,
+                compiler=file_flags.compiler,
+            )
             self._collect_from_hir_unit(hu, flags)
 
         # ── Phase 2: annotate per-unit usage ──

@@ -73,6 +73,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
              fc: str = "gfortran", include_dirs: list = None,
+             compile_commands: str = None,
              quiet: bool = False, inplace: bool = False,
              stop_after: str = None, pass_filter: str = None,
              bisect_limit: int = None,
@@ -105,7 +106,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
 
     cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
                           output_dir, include_dirs, fc, int8, real8,
-                          fno_automatic, inplace, force)
+                          fno_automatic, inplace, force, compile_commands)
 
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(cmd[1])}")
@@ -126,7 +127,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
 
 def _build_step_cmd(step_name, script, work_dir, paths, config_path,
                     output_dir, include_dirs, fc, int8, real8,
-                    fno_automatic, inplace, force) -> list:
+                    fno_automatic, inplace, force,
+                    compile_commands=None) -> list:
     """Build the subprocess command for an external pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -134,6 +136,8 @@ def _build_step_cmd(step_name, script, work_dir, paths, config_path,
         cmd.extend(["--paths"] + paths)
     if config_path:
         cmd.extend(["--config", config_path])
+    if step_name == "discover" and compile_commands:
+        cmd.extend(["--compile-commands", compile_commands])
     if step_name == "preproc":
         for d in include_dirs or []:
             cmd.extend(["--include-dir", d])
@@ -234,6 +238,8 @@ Examples:
                         help="Generate .cpp/.h next to original .f source files")
     parser.add_argument("--include-dir", action="append", default=[],
                         help="Additional directory to search for INCLUDE files (may be repeated)")
+    parser.add_argument("--compile-commands", default=None,
+                        help="compile_commands.json with per-file compiler flags")
     parser.add_argument("--stop-after", default=None,
                         help="Transpile: run the pipeline up to and including this pass name, then stop")
     parser.add_argument("--pass-filter", default=None,
@@ -294,6 +300,11 @@ def _resolve_input_paths(args):
             raise ConfigError(f"Single file not found: {single_path}")
         paths = [os.path.abspath(single_path)]
 
+    if getattr(args, 'compile_commands', None) and not paths:
+        from src.compile_commands import parse_compile_commands
+        paths = [str(c.file) for c in parse_compile_commands(
+            Path(args.compile_commands))]
+
     # Load config if specified (only if no paths from project/manifest)
     config = {}
     if args.config and not paths:
@@ -333,6 +344,7 @@ def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
                 fno_automatic=args.fno_automatic,
                 fc=args.fc,
                 include_dirs=args.include_dir,
+                compile_commands=args.compile_commands,
                 quiet=args.quiet,
                 inplace=args.inplace,
                 stop_after=args.stop_after,

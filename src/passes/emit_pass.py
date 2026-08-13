@@ -34,14 +34,19 @@ class EmitPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         cpp_units = ctx._cpp_units
         emitted = {}
+        file_id_by_source = {
+            hu.source_file: hu.file_id
+            for hu in getattr(ctx, 'hir_units', [])
+        }
 
         for tu in cpp_units:
             sp = tu.source_path
+            file_flags = ctx.flags_for_file(file_id_by_source.get(sp, ''))
             cpp_src = emit_translation_unit(
                 tu,
-                compiler=ctx.fortran_compiler,
-                int_width=ctx.int_width,
-                real_width=ctx.real_width,
+                compiler=file_flags.compiler,
+                int_width=file_flags.int_width,
+                real_width=file_flags.real_width,
             )
             emitted[sp] = {
                 "cpp": cpp_src,

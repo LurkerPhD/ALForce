@@ -78,6 +78,8 @@ def load_config(config_path: Path) -> dict:
     resolve = lambda p: str(cfg['_config_dir'] / p) if not Path(p).is_absolute() else p
     cfg['source_dirs'] = [resolve(d) for d in cfg.get('source_dirs', [])]
     cfg['include_dirs'] = [resolve(d) for d in cfg.get('include_dirs', [])]
+    if cfg.get('compile_commands'):
+        cfg['compile_commands'] = resolve(cfg['compile_commands'])
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
     return cfg

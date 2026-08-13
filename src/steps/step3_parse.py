@@ -150,6 +150,7 @@ def _parse_file_worker(finfo: dict) -> dict:
     result = parse_file(text, source_path, is_free)
     result["id"] = finfo["id"]
     result["source_path"] = source_path
+    result["flags"] = finfo.get("flags", {})
     return result
 
 

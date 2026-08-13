@@ -31,6 +31,10 @@ import threading
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from src.compile_commands import parse_compile_commands
+
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
 STATE_FILE = 'f2c_state.json'
 
@@ -124,6 +128,10 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
         for d in cfg.get('include_dirs', [])
     ]
     cfg.setdefault('pipeline_args', [])
+    if cfg.get('compile_commands'):
+        cc = Path(cfg['compile_commands'])
+        cfg['compile_commands'] = str(
+            project_dir / cc if not cc.is_absolute() else cc)
     return cfg, project_dir
 
     # Resolve source_dirs: relative paths → absolute (from project_dir)
@@ -156,6 +164,14 @@ def scan_sources(source_dirs: list[str]) -> list[Path]:
             for f in sorted(dp.glob(pat)):
                 sources.append(f)
     return sources
+
+
+def scan_sources_for_config(cfg: dict) -> list[Path]:
+    """Scan from ``compile_commands`` when present, else from ``source_dirs``."""
+    cc = cfg.get('compile_commands')
+    if cc:
+        return [c.file for c in parse_compile_commands(Path(cc))]
+    return scan_sources(cfg.get('source_dirs', []))
 
 
 def build_stem_map(sources: list[Path], source_dirs: list[str]) -> dict[str, str]:
@@ -255,6 +271,8 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         cmd += ['--include-dir', inc]
     for arg in cfg.get('pipeline_args', []):
         cmd.append(arg)
+    if cfg.get('compile_commands'):
+        cmd += ['--compile-commands', cfg['compile_commands']]
     cmd += [str(s) for s in sources]
 
     log_path = output_dir.parent / 'pipeline.log'
@@ -379,7 +397,7 @@ def main() -> None:
 
     # ── Scan ──
     print(f"{_ts()} Scanning source tree ...")
-    all_sources = scan_sources(source_dirs)
+    all_sources = scan_sources_for_config(cfg)
     stem_to_subdir = build_stem_map(all_sources, source_dirs)
     per_dir = {}
     for s in all_sources:

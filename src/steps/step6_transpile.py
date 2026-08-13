@@ -176,6 +176,7 @@ def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
     from src.diagnostics import SourceMap
+    from src.compile_commands import FileCompileFlags
     config = {
         "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,
         "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
@@ -183,6 +184,11 @@ def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
     ctx = PassContext.from_config(config)
     ctx.work_dir = work_dir
     ctx.output_dir = output_dir
+    ctx.file_flags = {
+        fi.get("id"): FileCompileFlags.from_dict(fi.get("flags", {}))
+        for fi in parse_result.get("files", [])
+        if fi.get("flags")
+    }
     pipeline = create_full_pipeline()
     pipeline.stop_after = stop_after
     pipeline.pass_filter = pass_filter

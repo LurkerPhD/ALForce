@@ -130,7 +130,7 @@ class SaveParamPass(Pass):
 
     def _mark_fno_automatic_save(self, hu, ctx) -> None:
         """-fno-automatic: mark THIS unit's own locals SAVE'd."""
-        if not ctx.fno_automatic:
+        if not ctx.flags_for_file(hu.file_id).fno_automatic:
             return
         if hu.kind not in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             return

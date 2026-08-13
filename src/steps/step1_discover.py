@@ -13,6 +13,7 @@ from src.pipeline_utils import (
     collect_fortran_files, is_free_format, file_sha256,
     ConfigError,
 )
+from src.compile_commands import compile_command_map
 
 
 def main() -> None:
@@ -20,6 +21,8 @@ def main() -> None:
     parser.add_argument("--work-dir", default=".f2c_work", help="Working directory")
     parser.add_argument("--paths", nargs="*", default=[], help="Input paths")
     parser.add_argument("--config", default=None, help="JSON config file path")
+    parser.add_argument("--compile-commands", default=None,
+                        help="compile_commands.json with per-file compiler flags")
     parser.add_argument("--force", action="store_true", help="Force re-run")
     args = parser.parse_args()
 
@@ -70,14 +73,18 @@ def _build_manifest(paths, args, files) -> dict:
         "skipped": [],
     }
     for i, fpath in enumerate(files):
-        manifest["files"].append({
+        entry = {
             "id": f"f{i+1:03d}",
             "path": fpath,
             "abs_path": os.path.abspath(fpath),
             "format": "free" if is_free_format(fpath) else "fixed",
             "size_bytes": os.path.getsize(fpath),
             "sha256": file_sha256(fpath),
-        })
+        }
+        if args.compile_commands:
+            flags = compile_command_map(Path(args.compile_commands))
+            entry["flags"] = flags.get(os.path.abspath(fpath), {}).as_dict()
+        manifest["files"].append(entry)
     return manifest
 
 

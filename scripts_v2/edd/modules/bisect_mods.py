@@ -73,7 +73,9 @@ def bisect_prepare(ctx) -> str:
     --suspect keys; checkpoint resume when --resume given."""
     import convert_project
     ctx.stem_status = st.load_state(ctx.state_path)
-    all_sources = convert_project.scan_sources(ctx.cfg['source_dirs'])
+    scan_sources = getattr(convert_project, 'scan_sources_for_config',
+                           convert_project.scan_sources)
+    all_sources = scan_sources(ctx.cfg)
     stem_to_subdir = convert_project.build_stem_map(
         all_sources, ctx.cfg['source_dirs'])
     for src in all_sources:

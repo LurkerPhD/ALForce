@@ -183,6 +183,7 @@ class FortranASTToHIRPass(Pass):
             file_id = finfo.get("id", "")
             units = finfo.get("units", [])
             for unit_dict in units:
+                self._current_file_id = file_id
                 try:
                     hir_unit = self._convert_unit(unit_dict, source_path, file_id)
                 except PipelineError as e:
@@ -1492,10 +1493,11 @@ class FortranASTToHIRPass(Pass):
             return None
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         from src.ast_nodes import FortranType
+        file_flags = self._ctx.flags_for_file(getattr(self, '_current_file_id', ''))
         flags = TypeMappingFlags(
-            int_width=self._ctx.int_width,
-            real_width=self._ctx.real_width,
-            compiler=self._ctx.fortran_compiler,
+            int_width=file_flags.int_width,
+            real_width=file_flags.real_width,
+            compiler=file_flags.compiler,
         )
         kind = node.get("kind", 0) or vi.get("kind", 0)
         raw_length = node.get("length", 0)

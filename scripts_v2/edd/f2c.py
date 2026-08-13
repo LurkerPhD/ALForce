@@ -33,7 +33,7 @@ def run(ctx, reset: bool = False, force: bool = False,
 
     # Scan
     log.info(f"Scanning source tree ...")
-    all_sources = convert_project.scan_sources(source_dirs)
+    all_sources = convert_project.scan_sources_for_config(cfg)
     stem_to_subdir = convert_project.build_stem_map(all_sources, source_dirs)
     per_dir = {}
     for s in all_sources:

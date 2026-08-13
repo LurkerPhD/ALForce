@@ -34,13 +34,15 @@ class TypeDeclPass(Pass):
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
-        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
-                                 compiler=ctx.fortran_compiler)
         type_decls: Dict[tuple, Dict[str, CppType]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
 
         for hu in ctx.hir_units:
+            file_flags = ctx.flags_for_file(hu.file_id)
+            flags = TypeMappingFlags(int_width=file_flags.int_width,
+                                     real_width=file_flags.real_width,
+                                     compiler=file_flags.compiler)
             key = (hu.file_id, hu.name)
             declared = self._scan_hir_unit_decls(hu, flags)
 

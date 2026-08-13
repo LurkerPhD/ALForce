@@ -711,12 +711,25 @@ def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
     # Always declare it OUTSIDE the for-loop (function-scoped) so it's
     # accessible and holds the correct final value after loop termination.
     # The CppVarDecl is deduplicated later against implicit/explicit decls.
-    decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
+    #
+    # EXCEPTION — COMMON-member loop variable: in Fortran the DO control
+    # variable IS the COMMON member (shared storage), so a subroutine called
+    # from the loop body reads the current index through the COMMON block.
+    # Emitting a local ``f2c_integer`` declaration would shadow the
+    # ``common_ref`` already bound by the COMMON lowering and the loop body
+    # would observe a stale (initial-zero) value.  Reuse the bound
+    # ``common_ref`` as the loop variable (its operator=/operator++/implicit
+    # conversion write & read the COMMON storage transparently) and skip the
+    # local decl — mirroring the Fortran structure 1:1.
+    is_common_loop_var = bool(var_sym is not None and var_sym.is_common)
     loop_cond = CppBinaryOp(
         left=CppVariableRef(name=var), op=comp_op,
         right=end_expr if end_expr is not None else CppLiteral(value="1"))
     loop = CppFor(init=f"{var} = {start_s}", cond_obj=loop_cond,
                   incr=incr, body=body)
+    if is_common_loop_var:
+        return _wrap_construct_name_for([loop], stmt.construct_name)
+    decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
     return _wrap_construct_name_for([decl, loop], stmt.construct_name)
 
 

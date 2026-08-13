@@ -17,7 +17,7 @@ from .. import f2c as f2c_mod
 from .. import log
 from .. import reconcile
 from .. import state as st
-from ..config import PROJECT_ROOT
+from ..config import PROJECT_ROOT, run_setup_if_needed
 from ..gitguard import check_critical_clean, git_status_all
 from ..log import C
 from ..mod import NEXT, EXIT, ABORT, register
@@ -56,6 +56,19 @@ def edd_git_critical(ctx) -> str:
 def edd_prepare(ctx) -> str:
     ctx.clean_log_dir()
     ctx.purge_build_test_dirs()
+    return NEXT
+
+
+@register
+def edd_setup_sources(ctx) -> str:
+    """Run the project ``setup_script`` when its source dirs are absent.
+
+    This restores v1's auto-setup behavior in the module flow: NASTRAN-95 and
+    MYSTRAN both declare ``setup_script`` in their JSON config.  It must run
+    before candidate conversion/state loading, so a fresh clone can start
+    with the benchmark sources downloaded.
+    """
+    run_setup_if_needed(ctx.cfg)
     return NEXT
 
 
@@ -331,6 +344,7 @@ def edd_flow(ctx) -> list:
     return [
         'edd_git_critical',
         'edd_prepare',
+        'edd_setup_sources',
         'edd_ensure_candidates',
         'edd_load_state',
         'edd_ensure_origin',

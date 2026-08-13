@@ -270,6 +270,13 @@ class LowerToCppIRPass(Pass):
         ORIGINAL case (EquivAnalyzerPass stores ``hu.name`` verbatim), while
         ``_current_unit_name`` is lowercased — match case-insensitively,
         mirroring ``_lower_file_unit``.
+
+        An ENTRY body lowers under the ENTRY's own name, but EQUIVALENCE
+        groups belong to the parent HIR unit — fall back to
+        ``_current_parent_unit_name`` (the parent unit, set by
+        entry_hir._lower_entry_body) so an ENTRY body sees the parent's
+        groups (e.g. DATA init of an EQUIVALENCE member only reached through
+        an ENTRY call).
         """
         eq_map = ctx_pass.equiv_groups or {}
         file_id = getattr(self, '_current_file_id', '')
@@ -277,6 +284,11 @@ class LowerToCppIRPass(Pass):
         for (fid, un), groups in eq_map.items():
             if fid == file_id and str(un).lower() == uname:
                 return groups
+        pname = (getattr(self, '_current_parent_unit_name', '') or '').lower()
+        if pname and pname != uname:
+            for (fid, un), groups in eq_map.items():
+                if fid == file_id and str(un).lower() == pname:
+                    return groups
         return []
 
     # ── Analysis: survey HIR units before lowering ────────────────────

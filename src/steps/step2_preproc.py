@@ -623,8 +623,11 @@ def main() -> None:
         for d in flags.include_dirs:
             if d not in include_dirs:
                 include_dirs.append(d)
+        # Per-file compile_commands flags win when present; otherwise the
+        # global --fc compiler identity applies (mirrors PassContext.flags_for_file).
+        fc = flags.compiler if finfo.get("flags") else args.fc
         result = preprocess_file(filepath, include_dirs=include_dirs,
-                                 fc=flags.compiler)
+                                 fc=fc)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         result["flags"] = finfo.get("flags", {})

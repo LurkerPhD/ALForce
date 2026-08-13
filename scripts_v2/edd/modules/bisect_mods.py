@@ -111,7 +111,13 @@ def bisect_prepare(ctx) -> str:
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
-    if getattr(ctx.args, 'suspect', None):
+    if getattr(ctx.args, 'all_cpp', False):
+        # Legacy v1 ``--all-cpp``: the suspect set is the entire stem
+        # population, not just stems whose current state is in --target.
+        # The full-C++ probe runs after this module; if it fails, bisect
+        # splits every stem, exactly like v1's all-PASS start.
+        ctx.suspect = list(ctx.stem_status)
+    elif getattr(ctx.args, 'suspect', None):
         ctx.suspect = [k for k in ctx.args.suspect if k in ctx.stem_status]
         missing = [k for k in ctx.args.suspect if k not in ctx.stem_status]
         if missing:
@@ -132,10 +138,57 @@ def bisect_prepare(ctx) -> str:
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
     states = getattr(ctx.args, 'target', None) or ['PASS']
-    log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
-          f"bisect: {len(ctx.suspect)} suspect stems "
-          f"(target states: {', '.join(map(str, states))}), "
-          f"{getattr(ctx.args, 'batches', 4)} batches per level")
+    if getattr(ctx.args, 'all_cpp', False):
+        log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
+              f"all-cpp bisect: {len(ctx.suspect)} stems (all stems as C++), "
+              f"{getattr(ctx.args, 'batches', 4)} batches per level")
+    else:
+        log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
+              f"bisect: {len(ctx.suspect)} suspect stems "
+              f"(target states: {', '.join(map(str, states))}), "
+              f"{getattr(ctx.args, 'batches', 4)} batches per level")
+    return NEXT
+
+
+@register
+def bisect_all_cpp_probe(ctx) -> str:
+    """Run one full-C++ build+benchmark before bisecting (``--all-cpp``).
+
+    v1 ``--all-cpp`` started by testing every stem as C++.  A green full-C++
+    build exits immediately (no need to bisect); a failing one lets the
+    normal bisect loop split the all-stem suspect set.  The full-C++ status
+    is temporary: ``f2c_state.json`` is left untouched, matching the v2
+    bisect contract.
+    """
+    if not getattr(ctx.args, 'all_cpp', False):
+        return NEXT
+    saved_status = dict(ctx.stem_status)
+    for k in ctx.stem_status:
+        ctx.stem_status[k] = st.STATE_PASS
+    try:
+        ctx.build_ok, ctx.output, ctx.fail_details, ctx.bench_elapsed = \
+            build.build_and_bench(ctx, clean=False,
+                                  prev_converted=None,
+                                  incremental_override=False)
+    finally:
+        ctx.stem_status = saved_status
+    ctx.bisect_log_seq += 1
+    log_path = ctx.bisect_log_dir / \
+        f'{ctx.bisect_log_seq:03d}_all_cpp.log'
+    log.write_log(log_path, ctx.output)
+    bc = count.BenchCounts.parse(ctx.output)
+    passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
+        and bc.diff == 0
+    if passed:
+        ctx.clean = set(ctx.stem_status)
+        ctx.suspect = []
+        ctx.bad = set()
+        ctx.batch_queue = []
+        log.ok(f"All {len(ctx.clean)} stems PASS as C++ — nothing to bisect")
+        return NEXT
+    log.warn(f"Full C++ has failures "
+          f"({bc.diff} diff, {bc.crash} crash, {bc.timeout} timeout) — "
+          f"bisecting all {len(ctx.suspect)} stems")
     return NEXT
 
 
@@ -310,6 +363,7 @@ def bisect_flow(ctx) -> list:
     return [
         'bisect_ensure_origin',
         'bisect_prepare',
+        'bisect_all_cpp_probe',
         {'branch': 'baseline',
          'selector': lambda c: 'resume' if getattr(c.args, 'resume', False)
                                else 'fresh',

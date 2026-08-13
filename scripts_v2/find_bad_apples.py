@@ -44,6 +44,9 @@ def main() -> None:
                     help='Stem states to bisect (default: PASS).  Use e.g. '
                          'TODO BUILD_FAIL DIFF to target all stems in those '
                          'states.  Overridden by --suspect.')
+    ap.add_argument('--all-cpp', action='store_true',
+                    help='Start by testing ALL stems as C++, then bisect on '
+                         'failure.  Overrides --target; ignored with --resume.')
     ap.add_argument('--resume', action='store_true',
                     help='Resume from the last checkpoint (incompatible with '
                          'a non-default --target)')

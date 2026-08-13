@@ -416,8 +416,17 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
 
     // Handle zero
     if (absv == 0.0) {
-        // Build "0.D+00" style with proper decimal count
-        std::snprintf(buf, sizeof(buf), "0.%0*d%c+00", decimals, 0, exp_char);
+        // Build "0.D+00" style with proper decimal count.
+        // gfortran (-fsign-zero default) preserves the sign bit of negative
+        // zero in E/D formatted output ("-0.00000000D+00"); ifort drops it.
+        // fabs()==0.0 cannot distinguish -0.0 from +0.0, so check signbit.
+#if defined(F2C_FC_GFORTRAN)
+        bool neg_zero = std::signbit(val);
+#else
+        bool neg_zero = false;
+#endif
+        std::snprintf(buf, sizeof(buf), "%s0.%0*d%c+00",
+                      neg_zero ? "-" : "", decimals, 0, exp_char);
         std::string s(buf);
         if (static_cast<int>(s.size()) <= width) {
             int pad = width - static_cast<int>(s.size());
@@ -426,7 +435,8 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         }
         // Standard format overflows. Try compact format without leading zero.
         if (decimals > 0) {
-            std::snprintf(buf, sizeof(buf), ".%0*d%c+00", decimals, 0, exp_char);
+            std::snprintf(buf, sizeof(buf), "%s.%0*d%c+00",
+                          neg_zero ? "-" : "", decimals, 0, exp_char);
             std::string cs(buf);
             if (static_cast<int>(cs.size()) <= width) {
                 int pad = width - static_cast<int>(cs.size());

@@ -1,0 +1,8 @@
+{
+  "comment": "Test project: file list and per-file flags come from compile_commands.json.",
+  "source_dirs": [],
+  "include_dirs": [],
+  "fc": "gfortran",
+  "compile_commands": "compile_commands.json",
+  "pipeline_args": []
+}

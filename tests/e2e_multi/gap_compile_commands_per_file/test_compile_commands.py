@@ -1,57 +1,89 @@
 #!/usr/bin/env python3
-"""Custom test: per-file Fortran flags come from compile_commands.json.
+"""Custom test: per-file conversion flags come from compile_commands.json.
 
-The Fortran reference is compiled from the command lines recorded in
-compile_commands.json (worker_i4.f90 has no integer-size flag, worker_i8.f90
-has -fdefault-integer-8).  deepf2c must read the same file and convert each
-source with its own flags.  The two workers print ``huge(0)`` for their
-default INTEGER kind, so the output lines differ when per-file flags are
-honoured.
+The test project declares an entry JSON (f2c_project.json) whose
+``compile_commands`` points at a standard compile_commands.json.  Each source
+file gets its own command line, and deepf2c must honour the flags that affect
+its conversion:
+
+  * -fdefault-integer-8 / -fdefault-integer-4
+  * -fdefault-real-8    / -fdefault-real-4
+  * -fno-automatic      (local SAVE semantics)
+  * -I <dir>            (per-file INCLUDE resolution)
+  * -ffixed-form        (format override)
+
+The Fortran reference is built from the same compile_commands.json, so the
+screen output proves both integer/real widths and the SAVE difference.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 
 def parse_commands(test_dir: Path) -> list[dict]:
+    """Parse and normalize the checked-in compile_commands.json."""
     raw = json.loads((test_dir / "compile_commands.json").read_text())
-    commands = []
+    commands: list[dict] = []
     for entry in raw:
         directory = Path(entry.get("directory", "."))
         if not directory.is_absolute():
             directory = test_dir / directory
+        directory = directory.resolve()
+
         file = Path(entry.get("file"))
         if not file.is_absolute():
             file = directory / file
+        file = file.resolve()
+
         args = entry.get("arguments")
         if args is None and entry.get("command"):
-            import shlex
             args = shlex.split(entry["command"])
-        commands.append({
-            "file": file.resolve(),
-            "args": list(args or []),
-        })
+        args = list(args or [])
+
+        # Resolve -I paths against the command's directory.
+        normalized: list[str] = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-I" and i + 1 < len(args):
+                i += 1
+                inc = Path(args[i])
+                normalized.append(
+                    "-I" + (str(inc) if inc.is_absolute()
+                            else str((directory / inc).resolve())))
+            elif arg.startswith("-I") and len(arg) > 2:
+                inc = Path(arg[2:])
+                normalized.append(
+                    "-I" + (str(inc) if inc.is_absolute()
+                            else str((directory / inc).resolve())))
+            else:
+                normalized.append(arg)
+            i += 1
+
+        commands.append({"file": file, "args": normalized})
     return commands
 
 
 def gfortran_flag_to_fc(arg: str, fc: str) -> str:
     if fc == "gfortran":
         return arg
-    # The checked-in compile_commands.json is gfortran-centric.  Translate
-    # the one flag this test cares about for the Intel reference build.
-    if arg == "-fdefault-integer-8":
-        return "-i8"
-    if arg == "-fdefault-integer-4":
-        return "-i4"
-    return arg
+    return {
+        "-fdefault-integer-8": "-i8",
+        "-fdefault-integer-4": "-i4",
+        "-fdefault-real-8": "-r8",
+        "-fdefault-real-4": "-r4",
+        "-fno-automatic": "-save",
+        "-ffixed-form": "-fixed",
+        "-ffree-form": "-free",
+        "-finit-local-zero": "-zero",
+    }.get(arg, arg)
 
 
 def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
@@ -60,11 +92,12 @@ def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
         shutil.rmtree(work)
     work.mkdir(parents=True)
 
-    objects = []
+    objects: list[Path] = []
     for cmd in parse_commands(test_dir):
         obj = work / f"{cmd['file'].stem}.o"
         objects.append(obj)
-        flags = []
+
+        flags: list[str] = []
         skip_next = False
         for a in cmd["args"][1:]:
             if skip_next:
@@ -78,6 +111,7 @@ def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
             if Path(a).resolve() == cmd["file"]:
                 continue
             flags.append(gfortran_flag_to_fc(a, fc))
+
         subprocess.run(
             [fc, *flags, str(cmd["file"]), "-o", str(obj)],
             check=True, cwd=work,
@@ -98,22 +132,23 @@ def run_exe(exe: Path) -> str:
     return proc.stdout
 
 
-def convert_with_deepf2c(test_dir: Path, build_dir: Path, fc: str,
+def convert_with_deepf2c(test_dir: Path, build_dir: Path,
                          proj_root: Path) -> Path:
+    """Convert through the checked-in entry JSON."""
     work = build_dir / "f2c_gap_compile_commands_per_file"
-    output = work / "cpp"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
 
+    project_copy = work / "project"
+    shutil.copytree(test_dir, project_copy, dirs_exist_ok=True)
+
     cmd = [
-        sys.executable, str(proj_root / "scripts_v2" / "run_pipeline.py"),
-        "--to-step", "transpile",
-        "--fc", fc,
-        "--output-dir", str(output),
-        "--work-dir", str(work / ".f2c_work"),
-        "--compile-commands", str(test_dir / "compile_commands.json"),
-        "--force",
+        sys.executable,
+        str(proj_root / ".github" / "skills" / "convert"
+            / "scripts" / "convert_project.py"),
+        "-p", str(project_copy / "f2c_project.json"),
+        "--init", "--force",
     ]
     proc = subprocess.run(
         cmd, cwd=proj_root,
@@ -121,18 +156,20 @@ def convert_with_deepf2c(test_dir: Path, build_dir: Path, fc: str,
     if proc.returncode != 0:
         raise RuntimeError(
             "deepf2c conversion failed:\n"
-            + "\n".join(proc.stdout.splitlines()[-20:]))
-    return output
+            + "\n".join(proc.stdout.splitlines()[-30:]))
+    return project_copy / "cpp_candidates"
 
 
 def build_cpp(output: Path, build_dir: Path, proj_root: Path) -> Path:
-    cpp_sources = sorted(output.glob("*.cpp"))
+    cpp_sources = sorted(output.rglob("*.cpp"))
     if not cpp_sources:
-        raise RuntimeError("no generated .cpp files")
+        raise RuntimeError(f"no generated .cpp files under {output}")
     exe = build_dir / "cpp_gap_compile_commands_per_file"
+    include_args = [f"-I{output}", f"-I{proj_root / 'src'}"]
+    include_args += [f"-I{p.parent}" for p in cpp_sources]
     subprocess.run(
         ["g++", "-std=c++17", "-g",
-         f"-I{output}", f"-I{proj_root / 'src'}",
+         *include_args,
          *[str(p) for p in cpp_sources], "-lm", "-o", str(exe)],
         check=True, cwd=build_dir,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -153,7 +190,7 @@ def main() -> None:
     try:
         ref = build_reference(test_dir, build_dir, args.fc)
         expected = run_exe(ref)
-        output = convert_with_deepf2c(test_dir, build_dir, args.fc, proj_root)
+        output = convert_with_deepf2c(test_dir, build_dir, proj_root)
         cpp = build_cpp(output, build_dir, proj_root)
         actual = run_exe(cpp)
     except Exception as e:

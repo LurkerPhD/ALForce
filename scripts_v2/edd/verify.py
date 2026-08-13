@@ -83,6 +83,23 @@ def verify_unit_test_fails(test_file: Path) -> bool:
     return False
 
 
+def verify_unit_test_passes(test_file: Path) -> bool:
+    """True if ``pytest <test_file>`` PASSES (post-fix regression gate)."""
+    log.info(f"pytest {test_file.name} ...")
+    vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
+                         '-q', '-p', 'no:cacheprovider', '--no-cov'],
+                        capture_output=True, text=True, cwd=PROJECT_ROOT,
+                        timeout=180)
+    vout = (vr.stdout or '') + (vr.stderr or '')
+    for line in vout.splitlines()[-12:]:
+        log.raw(f"      | {line}")
+    if vr.returncode == 0:
+        log.ok(f"unit test {test_file.name} PASSES")
+        return True
+    log.fail(f"unit test {test_file.name} still FAILS — fix incomplete")
+    return False
+
+
 def verify_test_passes_fortran(test_name: str) -> bool:
     """True if the Fortran reference executable exists, or a cached .txt
     proves Fortran already built and ran successfully.

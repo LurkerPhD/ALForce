@@ -28,7 +28,7 @@ def flow_env(tmp_project, fake_args, monkeypatch):
     moves it to done and the loop exits, exactly like production."""
     monkeypatch.setattr(agent_mod, 'run', lambda *a, **k: 0)
     monkeypatch.setattr(verify, 'verify_regression', lambda *a, **k: True)
-    monkeypatch.setattr(verify, 'verify_unit_test_fails', lambda *a, **k: False)
+    monkeypatch.setattr(verify, 'verify_unit_test_passes', lambda *a, **k: True)
 
     from edd import runner as runner_mod
     monkeypatch.setattr(runner_mod, 'run_all', lambda *a, **k: [
@@ -258,8 +258,8 @@ def test_unit_pytest_dispatches_by_test_not_id(flow_env, monkeypatch):
     real = root / 'tests' / 'unit' / 'test_gap_abc.py'
     real.write_text('assert False')
     seen = []
-    monkeypatch.setattr(verify, 'verify_unit_test_fails',
-                        lambda path: (seen.append(path), False)[1])
+    monkeypatch.setattr(verify, 'verify_unit_test_passes',
+                        lambda path: (seen.append(path), True)[1])
     ctx.entry = entries[0]
     sig = tdd_mods.unit_pytest(ctx)
     assert sig == NEXT            # verified against the real file → passes

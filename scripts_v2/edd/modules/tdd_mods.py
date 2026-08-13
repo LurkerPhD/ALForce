@@ -192,8 +192,8 @@ def unit_pytest(ctx) -> str:
     # run pytest on a nonexistent tests/unit/<id>.py and never pass (same
     # class of bug as verify_regression, fixed for e2e).
     test_file = ctx.root / 'tests' / 'unit' / f'{ctx.entry.test or ctx.entry.id}.py'
-    still_fails = verify.verify_unit_test_fails(test_file)
-    if still_fails:
+    passes = verify.verify_unit_test_passes(test_file)
+    if not passes:
         return _retry_reopen(ctx)
     log.ok(f"unit test {ctx.entry.id} now PASSES")
     return NEXT

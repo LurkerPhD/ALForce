@@ -101,8 +101,15 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
 
     # Parse
     parser = FortranParser(tokens, source_file, diagnostics=dc)
-    units = parser.parse()
-    errors = parser.errors if hasattr(parser, 'errors') else []
+    try:
+        units = parser.parse()
+        errors = parser.errors if hasattr(parser, 'errors') else []
+    except ParseError as e:
+        # A single unparseable file must not abort the whole batch.  Treat
+        # it as a per-file parse failure so run_parse prints ``[FAIL]`` and
+        # ``parse_pipeline_failures`` can mark the stem F2C_FAIL.
+        units = []
+        errors = [str(e)]
 
     # Collect parser diagnostics
     parse_diags = dc.to_json()

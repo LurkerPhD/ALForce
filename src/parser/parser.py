@@ -3711,10 +3711,18 @@ class FortranParser(_ExprMixin):
     def _parse_if_statement(self, stmt_list) -> None:
         """Parse one statement into ``stmt_list`` with its statement label."""
         _bl = self._consume_stmt_label()
+        construct_name = self._try_parse_construct_name()
         stmt = self.parse_statement()
-        if stmt:
-            self._attach_label(stmt, _bl)
+        if stmt is not None:
+            self._attach_label_and_name(stmt, _bl, construct_name, stmt_list)
             stmt_list.append(stmt)
+        else:
+            # Unknown/construct-name-prefixed statement: consume the rest of
+            # the line.  Without this, a ``name: DO`` inside an IF body
+            # (``_try_parse_construct_name`` consumes ``name:`` only, while
+            # ``parse_statement`` may refuse the next token) leaves the
+            # parser on the same token forever.
+            self.skip_to_eol()
 
     def _parse_if_else_body(self, if_block) -> None:
         """Parse the ELSE branch of a block IF."""
@@ -3834,7 +3842,9 @@ class FortranParser(_ExprMixin):
         # CASE can be KEYWORD or IDENTIFIER (soft keyword)
         tok = self.peek()
         if not tok or tok.value.upper() != "CASE":
-            self.error(f"Expected 'CASE' after SELECT, got '{tok.value if tok else 'EOF'}'")
+            msg = f"Expected 'CASE' after SELECT, got '{tok.value if tok else 'EOF'}'"
+            self._emit_parse_error(msg, tok)
+            raise ParseError(msg, tok)
         self.advance()
         self.expect(TokenKind.DELIMITER, "(")
         expr = self.parse_expression()

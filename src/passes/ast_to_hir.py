@@ -16,6 +16,7 @@ from typing import Dict, List, Set, Any, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.pipeline_utils import PipelineError
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirSymbol, HirParam, HirEntry, HirDim,
     HirStmt, HirAssignment, HirCall, HirCallArg, HirIf, HirElseIf,
@@ -182,7 +183,13 @@ class FortranASTToHIRPass(Pass):
             file_id = finfo.get("id", "")
             units = finfo.get("units", [])
             for unit_dict in units:
-                hir_unit = self._convert_unit(unit_dict, source_path, file_id)
+                try:
+                    hir_unit = self._convert_unit(unit_dict, source_path, file_id)
+                except PipelineError as e:
+                    self._dc.error(
+                        "E013",
+                        f"{source_path}: {e}")
+                    hir_unit = None
                 if hir_unit is not None:
                     all_units.append(hir_unit)
 

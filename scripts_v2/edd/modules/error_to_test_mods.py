@@ -95,6 +95,7 @@ def et_ctx_prepare(ctx) -> str:
                                 fromlist=['snapshot_mtimes']).snapshot_mtimes(
         PROJECT_ROOT, 'src')
     ctx.et_done = False
+    ctx.verify_attempt = 0
     ctx.fix_outcome = 'retry'
     ctx.fail_summary = ctx.fail_details if ctx.fail_details else ctx.fail_status
     ctx.src_file = _find_src_file(ctx.cfg, ctx.stem) if not ctx.baseline else ''

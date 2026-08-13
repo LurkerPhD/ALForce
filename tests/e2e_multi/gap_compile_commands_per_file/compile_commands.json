@@ -1,0 +1,36 @@
+[
+  {
+    "directory": ".",
+    "file": "main.f90",
+    "arguments": [
+      "gfortran",
+      "-c",
+      "main.f90",
+      "-o",
+      "main.o"
+    ]
+  },
+  {
+    "directory": ".",
+    "file": "worker_i4.f90",
+    "arguments": [
+      "gfortran",
+      "-c",
+      "worker_i4.f90",
+      "-o",
+      "worker_i4.o"
+    ]
+  },
+  {
+    "directory": ".",
+    "file": "worker_i8.f90",
+    "arguments": [
+      "gfortran",
+      "-c",
+      "-fdefault-integer-8",
+      "worker_i8.f90",
+      "-o",
+      "worker_i8.o"
+    ]
+  }
+]

@@ -900,7 +900,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
     # value.  A bare C++ integer literal is always int (4 bytes), even under
     # F2C_INTEGER_IS_I8; wrap it in f2c_integer() so HUGE(0) / KIND(0) /
     # SIZEOF(0) report the file's default INTEGER kind.
-    if c_name in ("f2c::huge", "f2c::kind", "f2c::size_of"):
+    if expr.name.upper() in ("HUGE", "KIND", "SIZEOF"):
         args_exprs = [
             CppFunctionCall(name=F2C_INTEGER_CTOR, args=[a])
             if isinstance(a, CppLiteral) and a.lit_type == "INTEGER" else a

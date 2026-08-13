@@ -595,7 +595,10 @@ constexpr T hollerith(const char (&s)[N]) {
 
 template<typename T, int N, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
 inline T hollerith(const char (&s)[N]) {
-    T val = T{0};
+    // Pad remaining bytes with spaces (0x20) to match Fortran's Hollerith
+    // convention, mirroring the integral specialization above.
+    T val;
+    std::memset(&val, 0x20, sizeof(T));
     size_t n = (N - 1 < sizeof(T)) ? N - 1 : sizeof(T);
     std::memcpy(&val, s, n);
     return val;

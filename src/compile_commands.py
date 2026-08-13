@@ -117,10 +117,14 @@ def parse_compile_commands(path: Path) -> list[CompileCommand]:
             elif arg in ('-ffree-form', '-free'):
                 flags.fixed_format = False
             elif arg.startswith('-I') and len(arg) > 2:
-                flags.include_dirs.append(arg[2:])
+                inc = Path(arg[2:])
+                flags.include_dirs.append(
+                    str(inc if inc.is_absolute() else directory / inc))
             elif arg == '-I' and i + 1 < len(args):
                 i += 1
-                flags.include_dirs.append(args[i])
+                inc = Path(args[i])
+                flags.include_dirs.append(
+                    str(inc if inc.is_absolute() else directory / inc))
             i += 1
 
         commands.append(CompileCommand(file=file.resolve(),

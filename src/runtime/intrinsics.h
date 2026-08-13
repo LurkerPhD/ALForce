@@ -816,6 +816,7 @@ inline void date_and_time(char* date, char* time, char* zone, f2c_integer* value
 inline f2c_integer kind(float) { return 4; }
 inline f2c_integer kind(double) { return 8; }
 inline f2c_integer kind(int) { return 4; }
+inline f2c_integer kind(long) { return 8; }
 inline f2c_integer kind(long long) { return 8; }
 inline f2c_integer kind(const char *) { return 1; }
 

@@ -73,17 +73,25 @@ def _build_manifest(paths, args, files) -> dict:
         "skipped": [],
     }
     for i, fpath in enumerate(files):
+        flags = {}
+        if args.compile_commands:
+            flags = compile_command_map(Path(args.compile_commands)).get(
+                os.path.abspath(fpath), {})
+        flags_dict = flags.as_dict() if hasattr(flags, 'as_dict') else {}
+        fixed = flags_dict.get('fixed_format')
+        fmt = "fixed" if fixed is True else (
+            "free" if fixed is False else
+            ("free" if is_free_format(fpath) else "fixed"))
         entry = {
             "id": f"f{i+1:03d}",
             "path": fpath,
             "abs_path": os.path.abspath(fpath),
-            "format": "free" if is_free_format(fpath) else "fixed",
+            "format": fmt,
             "size_bytes": os.path.getsize(fpath),
             "sha256": file_sha256(fpath),
         }
-        if args.compile_commands:
-            flags = compile_command_map(Path(args.compile_commands))
-            entry["flags"] = flags.get(os.path.abspath(fpath), {}).as_dict()
+        if flags_dict:
+            entry["flags"] = flags_dict
         manifest["files"].append(entry)
     return manifest
 

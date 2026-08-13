@@ -499,7 +499,8 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
 
 
 def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
-                     fc: str = "gfortran") -> dict:
+                     fc: str = "gfortran",
+                     fixed_format: Optional[bool] = None) -> dict:
     """Preprocess a single Fortran file.
     
     *fc*: Fortran compiler name.  Controls column-72 padding in fixed-format
@@ -520,7 +521,9 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
 
     # 2. For fixed-format files, join continuation lines into logical lines
     #    (so string literals spanning multiple continuation lines are complete)
-    if _is_fixed_format(filepath):
+    is_fixed = (_is_fixed_format(filepath) if fixed_format is None
+                else fixed_format)
+    if is_fixed:
         joined = _join_fixed_format(lines, fc=fc, fpp=fpp)
         text = "".join(joined)
 
@@ -547,7 +550,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
         "encoding": encoding,
         "included_files": included_files,
         "warnings": [],
-        "format": "fixed" if _is_fixed_format(filepath) else "free",
+        "format": "fixed" if is_fixed else "free",
     }
 
 
@@ -627,7 +630,7 @@ def main() -> None:
         # global --fc compiler identity applies (mirrors flags_for_file).
         fc = flags.compiler if finfo.get("flags") else args.fc
         result = preprocess_file(filepath, include_dirs=include_dirs,
-                                 fc=fc)
+                                 fc=fc, fixed_format=flags.fixed_format)
         result["id"] = finfo["id"]
         result["source_path"] = filepath
         result["flags"] = finfo.get("flags", {})

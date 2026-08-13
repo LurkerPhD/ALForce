@@ -18,7 +18,9 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Any, Set
 import sys, os, re
 
-from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.passes.infrastructure import (
+    Pass, PassContext, PassResult, is_void_cpp_type, flags_for_file,
+)
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
@@ -225,6 +227,8 @@ class LowerToCppIRPass(Pass):
 
         fmt_labels = self._current_format_labels(ctx_pass, cur_unit)
 
+        file_flags = flags_for_file(ctx_pass, cur_file_id)
+
         return LowerContext(
             unit_name=cur_unit,
             file_id=cur_file_id,
@@ -240,9 +244,9 @@ class LowerToCppIRPass(Pass):
             cray_pointee_names=ctx_pass.cray_pointee_names,
             cray_ptr_to_pointees=ctx_pass.cray_ptr_to_pointees,
             call_arg_counts=ctx_pass.call_arg_counts,
-            int_width=ctx_pass.int_width,
-            real_width=ctx_pass.real_width,
-            fortran_compiler=ctx_pass.fortran_compiler,
+            int_width=file_flags.int_width,
+            real_width=file_flags.real_width,
+            fortran_compiler=file_flags.compiler,
             has_alt_return=getattr(self, '_current_has_alt_return', False),
             equiv_groups=self._current_unit_equiv_groups(ctx_pass),
             param_globals=ctx_pass.param_globals or [],

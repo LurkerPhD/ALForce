@@ -9,6 +9,7 @@ git commits and todo_v2.md mutations are done by the script, never the agent.
 
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from .config import PROJECT_ROOT
@@ -58,8 +59,28 @@ def _run_tdd(ctx) -> int:
     loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
     if ctx.args.agent:
         loop_cmd += ['--agent', ctx.args.agent]
+    # Stream the child's output through sys.stdout instead of inheriting
+    # fds 1/2.  install_tee (edd_loop.py) has already dup2'd fds 1/2 onto
+    # edd_loop.log, so a plain subprocess.run would hand the tdd agent's
+    # output straight to the log file and nothing would reach the screen.
+    # Reading the child's stdout PIPE and re-emitting it via sys.stdout (a
+    # _Tee) sends each line to both the console and the log without
+    # double-writing the log.
+    proc = subprocess.Popen(loop_cmd, cwd=PROJECT_ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+
+    def _pump() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    pump = threading.Thread(target=_pump, daemon=True)
+    pump.start()
     try:
-        return subprocess.run(loop_cmd, cwd=PROJECT_ROOT, timeout=7200).returncode
+        return proc.wait(timeout=7200)
     except subprocess.TimeoutExpired:
+        proc.kill()
         log.raw(f"    [{C['red']}TIMEOUT{C['reset']}] tdd_loop.py timed out after 7200s")
         return -1

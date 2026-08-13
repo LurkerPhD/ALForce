@@ -430,7 +430,15 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
 
     build_dir.mkdir(parents=True, exist_ok=True)
     _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
+    overlay_existed = (build_dir / 'src_overlay').exists()
     overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
+    if overlay_existed:
+        # find_bad_apples changes the temporary PASS set between builds, but
+        # this builder must make the overlay match the CURRENT pass_wip set,
+        # not just add new .cpp files.  Without restoring the source tree
+        # first, a .cpp applied by a previous batch stays behind and
+        # contaminates every later build (the SB-HEXA all-cpp bisect bug).
+        _restore_overlay_from_source(overlay_dir)
     need_reconfigure = False
 
     for stem in pass_wip:

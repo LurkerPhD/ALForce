@@ -8,7 +8,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 from __future__ import annotations
 from typing import Dict, List
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppTemplateType, KIND_PTR_ARRAY,
@@ -39,7 +39,7 @@ class TypeDeclPass(Pass):
         interface_map: Dict[str, List[str]] = {}
 
         for hu in ctx.hir_units:
-            file_flags = ctx.flags_for_file(hu.file_id)
+            file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(int_width=file_flags.int_width,
                                      real_width=file_flags.real_width,
                                      compiler=file_flags.compiler)

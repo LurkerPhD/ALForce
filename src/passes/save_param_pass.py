@@ -8,7 +8,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 
 from __future__ import annotations
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt
 
 
@@ -130,7 +130,7 @@ class SaveParamPass(Pass):
 
     def _mark_fno_automatic_save(self, hu, ctx) -> None:
         """-fno-automatic: mark THIS unit's own locals SAVE'd."""
-        if not ctx.flags_for_file(hu.file_id).fno_automatic:
+        if not flags_for_file(ctx, hu.file_id).fno_automatic:
             return
         if hu.kind not in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             return

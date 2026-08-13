@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Dict, List, Any, Optional, Set
 from dataclasses import dataclass, field
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppStringType,
@@ -64,7 +64,7 @@ class ImplicitResolverPass(Pass):
         # alongside the implicit types (see the write-back loop below).
         external_names_by_unit: Dict[tuple, Set[str]] = {}
         for hu in h_units:
-            file_flags = ctx.flags_for_file(hu.file_id)
+            file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(
                 int_width=file_flags.int_width,
                 real_width=file_flags.real_width,
@@ -175,7 +175,7 @@ class ImplicitResolverPass(Pass):
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None \
                     or not hu.name:
                 continue
-            file_flags = ctx.flags_for_file(hu.file_id)
+            file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(
                 int_width=file_flags.int_width,
                 real_width=file_flags.real_width,

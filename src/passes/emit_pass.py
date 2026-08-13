@@ -9,7 +9,7 @@ Previously this logic lived outside the pipeline in step6 (now step6_transpile.p
 
 from __future__ import annotations
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.emitter import emit_translation_unit, emit_header, extract_line_map
 
 
@@ -41,7 +41,7 @@ class EmitPass(Pass):
 
         for tu in cpp_units:
             sp = tu.source_path
-            file_flags = ctx.flags_for_file(file_id_by_source.get(sp, ''))
+            file_flags = flags_for_file(ctx, file_id_by_source.get(sp, ''))
             cpp_src = emit_translation_unit(
                 tu,
                 compiler=file_flags.compiler,

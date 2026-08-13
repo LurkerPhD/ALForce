@@ -624,7 +624,7 @@ def main() -> None:
             if d not in include_dirs:
                 include_dirs.append(d)
         # Per-file compile_commands flags win when present; otherwise the
-        # global --fc compiler identity applies (mirrors PassContext.flags_for_file).
+        # global --fc compiler identity applies (mirrors flags_for_file).
         fc = flags.compiler if finfo.get("flags") else args.fc
         result = preprocess_file(filepath, include_dirs=include_dirs,
                                  fc=fc)

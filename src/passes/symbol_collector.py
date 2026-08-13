@@ -8,7 +8,7 @@ global symbol table.  No longer reads the raw AST dict.
 from __future__ import annotations
 from typing import Dict, Set
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirSymbol, HirDim,
@@ -96,7 +96,7 @@ class SymbolCollectorPass(Pass):
         self._dc = DiagnosticCollector()
 
         for hu in ctx.hir_units:
-            file_flags = ctx.flags_for_file(hu.file_id)
+            file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(
                 int_width=file_flags.int_width,
                 real_width=file_flags.real_width,

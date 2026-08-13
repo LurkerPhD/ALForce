@@ -14,7 +14,7 @@ subsequent passes that consume the typed HIR.
 from __future__ import annotations
 from typing import Dict, List, Set, Any, Optional
 
-from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.pipeline_utils import PipelineError
 from src.hir.nodes import (
@@ -1493,7 +1493,7 @@ class FortranASTToHIRPass(Pass):
             return None
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
         from src.ast_nodes import FortranType
-        file_flags = self._ctx.flags_for_file(getattr(self, '_current_file_id', ''))
+        file_flags = flags_for_file(self._ctx, getattr(self, '_current_file_id', ''))
         flags = TypeMappingFlags(
             int_width=file_flags.int_width,
             real_width=file_flags.real_width,

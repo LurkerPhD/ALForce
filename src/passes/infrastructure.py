@@ -236,25 +236,37 @@ class PassContext:
             fno_automatic=config.get("saveall", False),
         )
 
-    def flags_for_file(self, file_id: str) -> FileCompileFlags:
-        """Return effective conversion flags for one parse-result file."""
-        f = self.file_flags.get(file_id)
-        if f is None:
-            return FileCompileFlags(
-                compiler=self.fortran_compiler,
-                int_width=self.int_width,
-                real_width=self.real_width,
-                fno_automatic=self.fno_automatic,
-            )
-        # fill unspecified values from the global fallback
+
+def flags_for_file(ctx: PassContext, file_id: str) -> FileCompileFlags:
+    """Return effective conversion flags for one parse-result file.
+
+    Resolves the per-file ``ctx.file_flags`` entry (populated from
+    ``compile_commands.json``) against the global compiler flags, filling
+    any unspecified value from the global fallback.
+
+    Lives as a module-level pure function rather than a ``PassContext``
+    method so the shared context stays a data container: passes declare
+    *data-field* dependencies through ``requires`` / ``produces``, while
+    *configuration* resolution (compiler identity, integer/real widths,
+    SAVE semantics) sits outside that contract.
+    """
+    f = ctx.file_flags.get(file_id)
+    if f is None:
         return FileCompileFlags(
-            compiler=f.compiler or self.fortran_compiler,
-            int_width=f.int_width or self.int_width,
-            real_width=f.real_width or self.real_width,
-            fno_automatic=f.fno_automatic,
-            fixed_format=f.fixed_format,
-            include_dirs=list(f.include_dirs),
+            compiler=ctx.fortran_compiler,
+            int_width=ctx.int_width,
+            real_width=ctx.real_width,
+            fno_automatic=ctx.fno_automatic,
         )
+    # fill unspecified values from the global fallback
+    return FileCompileFlags(
+        compiler=f.compiler or ctx.fortran_compiler,
+        int_width=f.int_width or ctx.int_width,
+        real_width=f.real_width or ctx.real_width,
+        fno_automatic=f.fno_automatic,
+        fixed_format=f.fixed_format,
+        include_dirs=list(f.include_dirs),
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════

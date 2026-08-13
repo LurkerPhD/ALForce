@@ -1757,6 +1757,11 @@ class LowerToCppIRPass(Pass):
                 return isinstance(t, CppTemplateType) and t.kind == KIND_COMMON_REF
             body = apply_data_inits(body, local_data_inits, _is_commontype,
                                     static_data_inited=equiv_static_inited)
+        # EQUIV array members whose DATA was baked into the shared storage
+        # carrier's static initializer: drop the entry-time element
+        # assignments — otherwise they reset the SAVE state on every call.
+        body = self._strip_equiv_array_data_assignments(
+            ctx, body, equiv_static_inited)
         # Apply DATA initializers to SAVE static variables (hoisted to
         # file_static_vars).  For array types with non-trivial inits (function
         # calls like f2c::hollerith), don't set file-scope init — let the body
@@ -1788,6 +1793,57 @@ class LowerToCppIRPass(Pass):
                         continue
                     fsv.init = dinit
         return body
+
+    def _strip_equiv_array_data_assignments(self, ctx, body,
+                                            equiv_static_inited) -> list:
+        """Drop EQUIV array-member DATA assignments already static-inited.
+
+        ``_apply_array_primary_data_inits`` bakes an array member's DATA
+        values into the shared storage carrier's compile-time initializer and
+        records the member name in ``equiv_static_inited``.  The entry-time
+        element assignments (``frlast(1) = ...; frlast(2) = ...``) must then
+        be dropped — they would otherwise reset the SAVE state on every call.
+        Mirrors the SAVE-array dedup in ``_strip_save_assignments``, but keyed
+        on the EQUIV member set instead of the SAVE-hoist set.  Only
+        assignments whose right side still equals the collected DATA value
+        are removed, so genuine runtime writes (e.g. inside an IF block) are
+        never touched.
+        """
+        if not equiv_static_inited:
+            return body
+        array_data_inits = (ctx._array_data_inits or {}) \
+            .get(self._current_unit_name, {})
+        if not array_data_inits:
+            return body
+        from src.cpp_ir.expressions import CppLiteral
+        from src.cpp_ir.transform import _ASSIGN_OP
+        written: set = set()
+        new_body = []
+        for s in body:
+            eo = getattr(s, 'expr_obj', None)
+            if (isinstance(s, CppExprStmt)
+                    and isinstance(eo, CppBinaryOp)
+                    and eo.op == _ASSIGN_OP
+                    and isinstance(getattr(eo, 'left', None), CppFunctionCall)):
+                _aname = eo.left.name.lower()
+                if (_aname in equiv_static_inited
+                        and _aname in array_data_inits
+                        and _aname not in written):
+                    _gs_sym = ctx.global_symbols.get(_aname)
+                    _cpp_t = _gs_sym.cpp_type if _gs_sym else None
+                    _rhs = eo.right
+                    if _cpp_t is not None:
+                        _pos = self._data_flat_pos_from_call(eo.left, _cpp_t)
+                        if (_pos is not None
+                                and isinstance(_rhs, CppLiteral)
+                                and _rhs.render().strip()
+                                    == array_data_inits[_aname].get(_pos)):
+                            continue  # static init already sets this element
+                    written.add(_aname)
+                new_body.append(s)
+            else:
+                new_body.append(s)
+        return new_body
 
     def _apply_array_result_view(self, body, is_array_ret) -> list:
         """Array-valued function: replace result var with a hidden-param view."""
@@ -2030,6 +2086,18 @@ class LowerToCppIRPass(Pass):
                         ctx._array_data_inits.setdefault(
                             self._current_unit_name, {}
                         ).setdefault(target_base, {}).update(collected)
+                        # EQUIVALENCE member: also collect the value list for
+                        # the shared-storage static-init path, so a cross-type
+                        # member (e.g. REAL array aliasing an INTEGER primary)
+                        # initializes the storage carrier once instead of as a
+                        # per-call write that resets the implicit SAVE state.
+                        if (pair.array_values
+                                and is_equiv_group_member(
+                                    self._current_unit_equiv_groups(ctx),
+                                    target_base)):
+                            ctx._equiv_data_inits[target_base] = [
+                                collected[i] for i in sorted(collected)
+                            ]
 
     def _collect_array_data_pair(self, pair, target_base,
                                  cpp_type) -> Optional[dict]:

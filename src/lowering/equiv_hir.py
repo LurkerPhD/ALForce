@@ -2843,17 +2843,42 @@ def _emit_group_aliases(em: _EquivEmit) -> None:
                                safe_primary_name, pre_emitted_bridge)
 
 
-def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
-    """Apply scalar DATA inits of EQUIV members to a plain array primary.
+def _equiv_data_elem_value(v, cross_type: bool, prim_elem_name: str,
+                           melem_name: str):
+    """Render one member DATA value as a primary-element initializer.
 
-    When a scalar EQUIV member with a DATA init aliases into a plain
-    ``f2c::arr`` primary (no shared char/component buffer), the value must
-    initialize the primary's storage ONCE (Fortran DATA is a compile-time
+    Returns None when the value cannot be a compile-time initializer
+    (function-call values like ``f2c::hollerith``).  When the member's
+    element type differs from the primary's (e.g. a REAL member aliasing an
+    INTEGER primary), the value is bit-preserved via ``f2c::transfer`` — a
+    plain value conversion would truncate/reinterpret the real bit pattern.
+    The literal is cast to the member's element type first: a bare integer
+    literal is C++ ``int`` (4 bytes) regardless of ``-i8``, and
+    ``f2c::transfer`` copies ``min(sizeof(T), sizeof(U))`` bytes, so the cast
+    is required to make the source exactly member-element-width.
+    """
+    if not isinstance(v, str) or '(' in v.lstrip():
+        return None  # function-call init (hollerith) — keep runtime
+    if cross_type:
+        from src.intrinsics import runtime_name as _runtime_name
+        # TRANSFER intrinsic → f2c::transfer (bit-preserving reinterpret),
+        # resolved through the intrinsic table (single source of truth).
+        return (f"{_runtime_name('transfer')}("
+                f"static_cast<{melem_name}>({v}), {prim_elem_name}{{0}})")
+    return v
+
+
+def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
+    """Apply DATA inits of EQUIV members to a plain array primary.
+
+    When a scalar or array EQUIV member with a DATA init aliases into a
+    plain ``f2c::arr`` primary (no shared char/component buffer), the values
+    must initialize the primary's storage ONCE (Fortran DATA is a compile-time
     initialization), not via a per-call runtime write through the alias.
     Setting the primary's declaration ``init_expr`` lets the SAVE-hoisting
-    pass carry the value into the file-scope static storage, so the value
-    persists across calls.  Mirrors the char/component buffer static-init
-    paths (``_apply_char_buffer_data_init`` / ``_apply_component_buffer_data_init``).
+    pass carry the values into the file-scope static storage, so they persist
+    across calls.  Mirrors the char/component buffer static-init paths
+    (``_apply_char_buffer_data_init`` / ``_apply_component_buffer_data_init``).
     """
     if not em.equiv_data_inits:
         return
@@ -2898,6 +2923,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
         if total <= 0:
             continue
         prim_elem_size = _elem_byte_size(ptype)
+        prim_elem_name = _cpp_type_name(ptype) or "f2c_integer"
         p0i = _try_int(_expr_val(primary_idx[0]))
         if p0i is None:
             continue
@@ -2908,19 +2934,51 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
             mlow = mname.lower()
             if not mlow or mlow not in em.equiv_data_inits:
                 continue
-            if member_idx:
-                continue  # subscripted member → complex layout, keep runtime
             val = em.equiv_data_inits.get(mlow)
-            if not isinstance(val, str) or '(' in val.lstrip():
-                continue  # function-call init (hollerith) — keep runtime
             mtype = _member_mtype(em, mlow)
             if _elem_byte_size(mtype) != prim_elem_size:
                 continue  # mixed element sizes — can't map to one element
-            flat = p0i - 1
-            if flat < 0 or flat >= total:
-                continue
-            inits.setdefault(primary_low, {})[flat] = val
-            consumed.add(_cpp_decl_name(mlow, em.symtab).lower())
+            # Cross-type overlap (e.g. REAL member over an INTEGER primary)
+            # must preserve the member's bit pattern, not its numeric value.
+            melem_name = _cpp_type_name(mtype) or "f2c_integer"
+            cross_type = melem_name != prim_elem_name
+            if isinstance(val, list):
+                # Array member: the DATA value list fills the member array
+                # from its first element.  member[m0] shares its start byte
+                # with primary[p0], so member element (1+i) maps to primary
+                # flat position (p0 - m0 + i).
+                m0 = 1
+                if member_idx:
+                    m0i = _try_int(_expr_val(member_idx[0]))
+                    if m0i is None:
+                        continue
+                    m0 = m0i
+                elems: Dict[int, str] = {}
+                ok = True
+                for i, v in enumerate(val):
+                    flat = (p0i - m0) + i
+                    wv = _equiv_data_elem_value(
+                        v, cross_type, prim_elem_name, melem_name)
+                    if wv is None or flat < 0 or flat >= total:
+                        ok = False  # any unmap-able element → keep runtime
+                        break
+                    elems[flat] = wv
+                if not ok:
+                    continue
+                inits.setdefault(primary_low, {}).update(elems)
+                consumed.add(_cpp_decl_name(mlow, em.symtab).lower())
+            else:
+                if member_idx:
+                    continue  # subscripted scalar → complex layout, keep runtime
+                flat = p0i - 1
+                if flat < 0 or flat >= total:
+                    continue
+                wv = _equiv_data_elem_value(
+                    val, cross_type, prim_elem_name, melem_name)
+                if wv is None:
+                    continue
+                inits.setdefault(primary_low, {})[flat] = wv
+                consumed.add(_cpp_decl_name(mlow, em.symtab).lower())
 
     for primary_low, pos_vals in inits.items():
         prim_cpp_name = _cpp_decl_name(primary_low, em.symtab)

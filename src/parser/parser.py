@@ -807,8 +807,11 @@ class FortranParser(_ExprMixin):
                 alt_returns += 1
                 params.append({"type": "alt_return", "index": alt_returns})
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                # Fortran ignores spaces inside names ("A OR B" == "AORB");
+                # merge the spaced dummy-argument name like every other
+                # identifier-semantics path (parse_call, declarations).
                 params.append({"type": "variable",
-                               "name": self.advance().value})
+                               "name": self._read_spaced_name()})
             elif self.match(TokenKind.DELIMITER, ","):
                 self.advance()
                 continue
@@ -974,7 +977,7 @@ class FortranParser(_ExprMixin):
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                     params.append({"type": "variable",
-                                   "name": self.advance().value})
+                                   "name": self._read_spaced_name()})
                 elif self.match(TokenKind.DELIMITER, ","):
                     self.advance()
                 else:
@@ -2959,7 +2962,7 @@ class FortranParser(_ExprMixin):
                 params.append({"type": "alt_return", "name": ""})
                 self.advance()
             elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                params.append({"type": "param", "name": self.advance().value})
+                params.append({"type": "param", "name": self._read_spaced_name()})
             elif self.peek().value == ",":
                 self.advance()
             else:

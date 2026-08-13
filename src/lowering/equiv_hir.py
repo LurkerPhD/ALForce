@@ -1111,6 +1111,11 @@ class _EquivEmit:
     # DATA-init values for group members (lowercased Fortran name → rendered
     # C++ value) — applied to the char buffer as a compile-time initializer.
     equiv_data_inits: dict = field(default_factory=dict)
+    # Lowercased C++ declaration names whose DATA init was applied as a
+    # compile-time static initializer of the shared storage carrier (array
+    # primary) — the runtime write-through assignment for these aliases must
+    # be suppressed (matches apply_data_inits' decl-name lookup).
+    static_data_inited: set = field(default_factory=set)
 
     # ── Group alias emission phase ──
     alias_stmts: List[CppStatement] = field(default_factory=list)
@@ -2838,6 +2843,100 @@ def _emit_group_aliases(em: _EquivEmit) -> None:
                                safe_primary_name, pre_emitted_bridge)
 
 
+def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
+    """Apply scalar DATA inits of EQUIV members to a plain array primary.
+
+    When a scalar EQUIV member with a DATA init aliases into a plain
+    ``f2c::arr`` primary (no shared char/component buffer), the value must
+    initialize the primary's storage ONCE (Fortran DATA is a compile-time
+    initialization), not via a per-call runtime write through the alias.
+    Setting the primary's declaration ``init_expr`` lets the SAVE-hoisting
+    pass carry the value into the file-scope static storage, so the value
+    persists across calls.  Mirrors the char/component buffer static-init
+    paths (``_apply_char_buffer_data_init`` / ``_apply_component_buffer_data_init``).
+    """
+    if not em.equiv_data_inits:
+        return
+    # primary_low -> {0-based flat position: rendered value}
+    inits: Dict[str, Dict[int, str]] = {}
+    consumed: set = set()
+    for group in em.equiv_groups:
+        if len(group) < 2:
+            continue
+        primary = group[0].get("name", "") if isinstance(group[0], dict) else ""
+        primary_idx = group[0].get("indices", []) \
+            if isinstance(group[0], dict) else []
+        primary_low = primary.lower()
+        if not primary_low or not primary_idx:
+            continue  # unindexed primary → scalar storage, not an array here
+        prim_sym2 = em.symtab.lookup(primary_low) if em.symtab else None
+        if prim_sym2 is None or not prim_sym2.is_array:
+            continue
+        if primary_low in em.common_anchored \
+                or getattr(prim_sym2, 'is_common', False):
+            continue  # COMMON storage is initialized by the COMMON path
+        ptype = prim_sym2.cpp_type
+        if not isinstance(ptype, CppArrayType) or not ptype.extents:
+            continue
+        # The primary's declaration must still be a plain local array decl
+        # (it becomes the hoisted storage carrier).  Buffer-redirected and
+        # view primaries are handled by the buffer static-init paths.
+        prim_cpp_name = _cpp_decl_name(primary_low, em.symtab)
+        prim_decl = next((s for s in em.body_stmts
+                          if isinstance(s, CppVarDecl)
+                          and s.name.lower() == prim_cpp_name.lower()), None)
+        if prim_decl is None or not isinstance(prim_decl.type, CppArrayType):
+            continue
+        # Compile-time extent required for a static initializer.
+        total = 1
+        for e in ptype.extents:
+            ev = _try_int(e)
+            if ev is None:
+                total = 0
+                break
+            total *= ev
+        if total <= 0:
+            continue
+        prim_elem_size = _elem_byte_size(ptype)
+        p0i = _try_int(_expr_val(primary_idx[0]))
+        if p0i is None:
+            continue
+        for member in group[1:]:
+            mname = member.get("name", "") if isinstance(member, dict) else ""
+            member_idx = member.get("indices", []) \
+                if isinstance(member, dict) else []
+            mlow = mname.lower()
+            if not mlow or mlow not in em.equiv_data_inits:
+                continue
+            if member_idx:
+                continue  # subscripted member → complex layout, keep runtime
+            val = em.equiv_data_inits.get(mlow)
+            if not isinstance(val, str) or '(' in val.lstrip():
+                continue  # function-call init (hollerith) — keep runtime
+            mtype = _member_mtype(em, mlow)
+            if _elem_byte_size(mtype) != prim_elem_size:
+                continue  # mixed element sizes — can't map to one element
+            flat = p0i - 1
+            if flat < 0 or flat >= total:
+                continue
+            inits.setdefault(primary_low, {})[flat] = val
+            consumed.add(_cpp_decl_name(mlow, em.symtab).lower())
+
+    for primary_low, pos_vals in inits.items():
+        prim_cpp_name = _cpp_decl_name(primary_low, em.symtab)
+        prim_decl = next((s for s in em.body_stmts
+                          if isinstance(s, CppVarDecl)
+                          and s.name.lower() == prim_cpp_name.lower()), None)
+        if prim_decl is None or not isinstance(prim_decl.type, CppArrayType):
+            continue
+        from src.cpp_ir.transform import build_array_static_init_list
+        init_str = build_array_static_init_list(prim_decl.type, pos_vals)
+        if init_str is None:
+            continue
+        prim_decl.init_expr = CppLiteral(value=init_str)
+    em.static_data_inited.update(consumed)
+
+
 def _emit_equiv_member(em: _EquivEmit, group: list, member: dict,
                        primary_low: str, primary_idx: list,
                        safe_primary_name: str,
@@ -2928,6 +3027,7 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
     _build_component_buffers(em)
     _build_char_buffers(em)
     _emit_group_aliases(em)
+    _apply_array_primary_data_inits(em)
     _emit_transitive_aliases(em.equiv_groups, em.aliased_names, em.symtab,
                              em.declared, em.int_width, em.alias_stmts,
                              em.buffer_redirect_primaries)
@@ -2936,5 +3036,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         em.body_stmts.insert(em.insert_pos + i, s)
     # Return the buffer-redirect primary names so callers (ENTRY lowering)
     # know which declarations were replaced by shared-buffer views and must
-    # NOT re-declare them.
-    return em.buffer_redirect_primaries
+    # NOT re-declare them; and the member names whose DATA init was applied
+    # as a static initializer (the caller suppresses the runtime write).
+    return em.buffer_redirect_primaries, em.static_data_inited

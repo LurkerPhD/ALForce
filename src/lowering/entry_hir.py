@@ -665,11 +665,12 @@ def _emit_entry_equiv_aliases(b: _EntryBuild) -> None:
         return
     _seed_entry_equiv_bases(b)
     from src.lowering.equiv_hir import emit_equiv_aliases
-    _redirected = emit_equiv_aliases(b.entry_body, b.equiv_groups,
-                                     b.entry_declared,
-                                     symtab=b.ctx.global_symbols,
-                                     int_width=b.ctx.int_width,
-                                     equiv_data_inits=b.ctx._equiv_data_inits)
+    _redirected, _static_inited = emit_equiv_aliases(
+        b.entry_body, b.equiv_groups,
+        b.entry_declared,
+        symtab=b.ctx.global_symbols,
+        int_width=b.ctx.int_width,
+        equiv_data_inits=b.ctx._equiv_data_inits)
     # Remove the raw pre-declared CppVarDecls for buffer-redirected names —
     # emit_equiv_aliases already re-declared them as buffer views, and both
     # would collide.

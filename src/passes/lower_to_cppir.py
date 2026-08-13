@@ -855,32 +855,34 @@ class LowerToCppIRPass(Pass):
                                   declared, ctx):
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope."""
         if not equiv_groups:
-            return body
+            return body, set()
         from src.lowering.equiv_hir import emit_equiv_aliases, \
             _common_anchored_names
-        emit_equiv_aliases(body, equiv_groups, declared,
-                           symtab=ctx.global_symbols, int_width=ctx.int_width,
-                           equiv_data_inits=ctx._equiv_data_inits)
+        _, static_data_inited = emit_equiv_aliases(
+            body, equiv_groups, declared,
+            symtab=ctx.global_symbols, int_width=ctx.int_width,
+            equiv_data_inits=ctx._equiv_data_inits)
         # Hoist the equivalence BUFFER to file scope when any member is SAVE'd
         # (e.g. DATA-initialized) or when the unit has ENTRY points.  In both
         # cases the buffer provides shared static storage; local arr aliases
         # point into it.  Individual SAVE'd members are NOT hoisted here (the
         # SAVE path handles them; equiv_var_names check prevents duplication).
         if not equiv_var_names:
-            return body
+            return body, static_data_inited
         _any_equiv_save = any(
             ctx.global_symbols.get(vn) is not None and
             getattr(ctx.global_symbols[vn], 'is_save', False)
             for vn in equiv_var_names
         )
         if not (_any_equiv_save or hu.entries):
-            return body
+            return body, static_data_inited
         _common_anchored = _common_anchored_names(
             equiv_groups, ctx.global_symbols)
         _save_primaries = self._save_equiv_primaries(
             equiv_groups, ctx.global_symbols, _common_anchored)
         return self._hoist_equiv_decls(
-            body, file_static_vars, _save_primaries, shared_var_names)
+            body, file_static_vars, _save_primaries, shared_var_names), \
+            static_data_inited
 
     @staticmethod
     def _save_equiv_primaries(equiv_groups, gs, common_anchored) -> set:
@@ -1437,7 +1439,7 @@ class LowerToCppIRPass(Pass):
             hu, ctx, declared, body_init_values, equiv_var_names,
             file_static_vars, param_names, entry_param_names)
         body = self._strip_save_assignments(ctx, body, shared_var_names)
-        body = self._hoist_equiv_save_storage(
+        body, equiv_static_inited = self._hoist_equiv_save_storage(
             body, equiv_groups, equiv_var_names, hu, file_static_vars,
             shared_var_names, declared, ctx)
         unit_common_member_names, exclude_vars = self._unit_common_exclusions(
@@ -1446,7 +1448,8 @@ class LowerToCppIRPass(Pass):
             hu, ctx, body, common_blocks, param_names,
             unit_common_member_names, exclude_vars)
         body = self._finish_unit_body(
-            ctx, body, shared_var_names, f2c_assign_vars, file_static_vars)
+            ctx, body, shared_var_names, f2c_assign_vars, file_static_vars,
+            equiv_static_inited)
         body = self._apply_array_result_view(body, is_array_ret)
         return body, early_decls
 
@@ -1706,7 +1709,7 @@ class LowerToCppIRPass(Pass):
         return _remaining, early_decls
 
     def _finish_unit_body(self, ctx, body, shared_var_names, f2c_assign_vars,
-                          file_static_vars) -> list:
+                          file_static_vars, equiv_static_inited=None) -> list:
         """Deduplicate, add ASSIGN tracking vars, and apply DATA inits."""
         from src.cpp_ir.transform import (dedup_cpp_var_decls, apply_data_inits,
                                           insert_assign_tracking_var)
@@ -1752,7 +1755,8 @@ class LowerToCppIRPass(Pass):
         if local_data_inits:
             def _is_commontype(t) -> bool:
                 return isinstance(t, CppTemplateType) and t.kind == KIND_COMMON_REF
-            body = apply_data_inits(body, local_data_inits, _is_commontype)
+            body = apply_data_inits(body, local_data_inits, _is_commontype,
+                                    static_data_inited=equiv_static_inited)
         # Apply DATA initializers to SAVE static variables (hoisted to
         # file_static_vars).  For array types with non-trivial inits (function
         # calls like f2c::hollerith), don't set file-scope init — let the body
@@ -2141,31 +2145,14 @@ class LowerToCppIRPass(Pass):
         """Full initializer-list string for a SAVE array's static init.
 
         ``array_data_inits`` is the per-unit map (array name →
-        {flat position: value}).  DATA positions that were never mentioned
-        stay zero-initialized, matching Fortran's static-initialization
-        rule for arrays.  The zero expression is element-type dependent:
-        arithmetic elements use ``0``; CHARACTER elements (``f2c::fstring<N>``)
-        must use the default ctor — an int ``0`` literal is ambiguous between
-        ``fstring(char)`` and ``fstring(const char*)`` (int → null pointer
-        constant) and fails to compile, while ``fstring<N>()`` value-
-        initializes to NUL-filled storage (Fortran's static zero-init for
-        CHARACTER, distinct from the space-padding applied on assignment).
+        {flat position: value}).  Delegates to the shared CppIR helper
+        (``src/cpp_ir/transform.build_array_static_init_list``) so the
+        SAVE-array path and the EQUIVALENCE member path build identical
+        initializers.
         """
-        total = 1
-        for e in cpp_type.extents:
-            t = _try_int(e)
-            if t is None:
-                return None
-            total *= t
-        m = array_data_inits.get(name, {})
-        from src.cpp_ir.cpp_types import CppStringType as _CppStrT
-        if isinstance(cpp_type.element_type, _CppStrT):
-            from src.abi.types import type_to_string as _emit_type
-            hole_zero = f"{_emit_type(cpp_type.element_type)}()"
-        else:
-            hole_zero = "0"
-        vals = [m.get(pos, hole_zero) for pos in range(total)]
-        return "{" + ", ".join(vals) + "}"
+        from src.cpp_ir.transform import build_array_static_init_list
+        return build_array_static_init_list(
+            cpp_type, array_data_inits.get(name, {}))
 
     def _lower_hir_assign(self, stmt, ctx) -> Any:
         """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""

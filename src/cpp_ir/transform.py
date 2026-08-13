@@ -16,6 +16,7 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 
 from __future__ import annotations
 import itertools
+import re as _re
 from typing import Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
@@ -280,10 +281,55 @@ def dedup_cpp_var_decls(body: List[CppStatement],
     return result
 
 
+_INT_RE = _re.compile(r"^[+-]?\d+$")
+
+
+def _try_int(s) -> Optional[int]:
+    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
+    if isinstance(s, bool):
+        return None
+    if isinstance(s, int):
+        return s
+    if isinstance(s, str) and _INT_RE.match(s.strip()):
+        return int(s)
+    return None
+
+
+def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:
+    """Full initializer-list string for a static array's compile-time init.
+
+    ``pos_vals`` maps 0-based flat storage positions to rendered C++ values.
+    Unmentioned positions are zero-initialized, matching Fortran's static
+    array-initialization rule.  The zero expression is element-type
+    dependent: arithmetic elements use ``0``; CHARACTER elements
+    (``f2c::fstring<N>``) must value-initialize via the default ctor — an
+    int ``0`` literal is ambiguous between ``fstring(char)`` and
+    ``fstring(const char*)`` and fails to compile.
+
+    Returns None when the extent is symbolic (no compile-time known size).
+    """
+    if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
+        return None
+    total = 1
+    for e in cpp_type.extents:
+        t = _try_int(e)
+        if t is None:
+            return None
+        total *= t
+    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+    if isinstance(cpp_type.element_type, _CppStrT):
+        hole_zero = f"{type_to_string(cpp_type.element_type)}()"
+    else:
+        hole_zero = "0"
+    vals = [pos_vals.get(pos, hole_zero) for pos in range(total)]
+    return "{" + ", ".join(vals) + "}"
+
+
 def apply_data_inits(
     body: List[CppStatement],
     local_data_inits: Dict[str, str],
     is_commontype_fn=None,
+    static_data_inited: Optional[set] = None,
 ) -> List[CppStatement]:
     """Apply DATA initializer values to local variable declarations.
 
@@ -301,11 +347,19 @@ def apply_data_inits(
 
     ``is_commontype_fn`` is a callable ``(cpp_type) -> bool`` that returns
     True if the type is a COMMON reference type.  Defaults to always False.
+
+    ``static_data_inited`` is a set of lowercased C++ declaration names whose
+    DATA value was already applied as a compile-time static initializer of
+    the EQUIVALENCE storage carrier — for those, the reference alias must
+    NOT emit a runtime write-through assignment (it would reset the SAVE
+    state on every call).
     """
     if is_commontype_fn is None:
         is_commontype_fn = lambda _: False
     if not local_data_inits:
         return body
+    if static_data_inited is None:
+        static_data_inited = set()
 
     new_body: List[CppStatement] = []
     written: Set[str] = set()  # DATA vars written by an executable statement
@@ -315,7 +369,8 @@ def apply_data_inits(
             # are initialization, not runtime writes — appended directly and
             # excluded from the dedup/written tracking below.
             new_body.extend(_apply_data_init_to_decl(
-                s, local_data_inits[s.name.lower()], is_commontype_fn))
+                s, local_data_inits[s.name.lower()], is_commontype_fn,
+                static_data_inited))
         elif isinstance(s, CppExprStmt):
             eo = s.expr_obj
             if (isinstance(eo, CppBinaryOp) and eo.op == _ASSIGN_OP
@@ -365,7 +420,8 @@ def apply_data_inits(
     return new_body
 
 
-def _apply_data_init_to_decl(s, dv, is_commontype_fn) -> list:
+def _apply_data_init_to_decl(s, dv, is_commontype_fn,
+                             static_data_inited: Optional[set] = None) -> list:
     """Apply one DATA init value to a declaration (decl + optional assign)."""
     if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
         # For array types with function-call DATA inits (f2c::hollerith),
@@ -380,7 +436,11 @@ def _apply_data_init_to_decl(s, dv, is_commontype_fn) -> list:
         # EQUIVALENCE alias (reference): the declaration binds the alias to
         # shared storage; DATA initialization must write through the alias
         # into that storage.  Replacing the alias init would bind a reference
-        # to an rvalue (ill-formed).
+        # to an rvalue (ill-formed).  When the storage carrier already got a
+        # compile-time static initializer, no write-through is emitted — the
+        # runtime assignment would reset the SAVE state on every call.
+        if static_data_inited and s.name.lower() in static_data_inited:
+            return [s]
         if '(' in dv.lstrip():
             return [s]  # keep original body assignment (function-call init)
         return [s, CppExprStmt(expr_obj=CppBinaryOp(

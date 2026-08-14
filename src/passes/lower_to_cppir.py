@@ -650,8 +650,14 @@ class LowerToCppIRPass(Pass):
         file_constructors = (ctx.blockdata_constructors or {}).get(
             os.path.normpath(source_path), [])
         if not extern_blocks and not file_constructors:
-            errors.append((source_path, "HIR lowering produced no functions"))
-            return None
+            # A legal compilation unit may contain only declarations that
+            # lower to no callable functions: an empty INTERFACE block, an
+            # empty USE_IFs module, etc.  It still needs a C++ translation
+            # unit so full-project conversion can replace the Fortran object.
+            return self._build_translation_unit(
+                source_path, base, includes, cpp_includes, extern_blocks,
+                global_vars, common_refs, forward_decls, struct_defs,
+                file_constructors, errors)
 
         # Build forward declarations from all generated functions
         seen_fwd, seen_fwd_names = self._collect_generated_fwd_decls(

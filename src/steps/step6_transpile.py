@@ -1,5 +1,5 @@
 """
-Step 6: TRANSPILE — Run the full 38-pass pipeline: parse.json → HIR → CppIR → .cpp/.h.
+Step 6: TRANSPILE — Run the full 40-pass pipeline: parse.json → HIR → CppIR → .cpp/.h.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """

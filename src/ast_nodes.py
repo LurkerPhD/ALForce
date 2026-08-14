@@ -274,6 +274,9 @@ class Declaration(ASTNode):
     """Variable/type declaration."""
     var_type: str = ""       # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
     kind: int = 0            # KIND value (0 = default)
+    kind_name: str = ""      # KIND selector symbol when the kind could not be
+                             # resolved at parse time (e.g. a USE-imported
+                             # PARAMETER named constant like REAL(DOUBLE)).
     length: int = 0          # CHARACTER length
     variables: list = field(default_factory=list)  # list of VariableInfo
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.

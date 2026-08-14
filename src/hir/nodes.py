@@ -305,6 +305,8 @@ class HirDeclaration(HirStmt):
     """
     var_type: str = ""                     # Fortran type keyword
     kind: int = 0                          # e.g. INTEGER*8 → kind=8
+    kind_name: str = ""                    # unresolved kind-selector symbol name
+                                           # (USE-imported PARAMETER constant)
     length: int = 0                        # e.g. CHARACTER*10 → length=10
     # True when var_type is an attribute/statement keyword, NOT a Fortran
     # type (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL / NAMELIST /

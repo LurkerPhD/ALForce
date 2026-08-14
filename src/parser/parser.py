@@ -2015,11 +2015,39 @@ class FortranParser(_ExprMixin):
             return char_len if isinstance(char_len, int) else -1
         return 0
 
-    def _parse_type_kind(self, var_type) -> int:
-        """Parse a ``*kind`` or ``type(kind=N)`` suffix; returns the kind."""
+    def _parse_kind_selector(self) -> tuple:
+        """Parse a kind selector value (``8`` or ``DOUBLE``); returns ``(kind, kind_name)``.
+
+        A literal resolves to its integer value.  A symbol resolves through the
+        unit's local PARAMETER table when known; otherwise the symbol name is
+        returned in ``kind_name`` so a later semantic pass can resolve it
+        (e.g. a USE-imported named constant) instead of silently dropping it.
+
+        KIND selector symbols are frequently lexed as KEYWORD (``DOUBLE``,
+        ``LONG``, ``SHORT``, ``BYTE`` are Fortran type keywords), so both
+        IDENTIFIER and KEYWORD tokens are accepted.
+        """
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            return int(self.advance().value), ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            ident = self.advance().value
+            if ident.lower() in self._param_values:
+                return self._param_values[ident.lower()], ""
+            return 0, ident
+        return 0, ""
+
+    def _parse_type_kind(self, var_type) -> tuple:
+        """Parse a ``*kind`` / ``type(kind=N)`` / ``type(N)`` suffix.
+
+        Returns ``(kind, kind_name)``.  ``kind`` is the resolved integer kind
+        (0 = default); ``kind_name`` is the unresolved kind-selector symbol
+        name (empty when the kind resolved or was absent).
+        """
         # Handle *kind: INTEGER*4, REAL*8, etc.
         kind = 0
-        # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc.
+        kind_name = ""
+        # Handle type(kind=N): REAL(kind=4), INTEGER(kind=8), etc., and the
+        # positional shorthand type(N): REAL(8), REAL(DOUBLE).
         # Skip for TYPE(name) — already consumed the (name) part above
         if not var_type.startswith("TYPE(") and self.match(TokenKind.DELIMITER, "("):
             self.advance()  # consume '('
@@ -2027,13 +2055,10 @@ class FortranParser(_ExprMixin):
                 self.advance()  # KIND
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()  # =
-                if self.peek().kind == TokenKind.INTEGER_LIT:
-                    kind = int(self.advance().value)
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    ident = self.advance().value
-                    if ident.lower() in self._param_values:
-                        kind = self._param_values[ident.lower()]
-                    # else: leave kind=0 (unresolved)
+                kind, kind_name = self._parse_kind_selector()
+            else:
+                # Positional kind-selector: type(expr) == type(kind=expr).
+                kind, kind_name = self._parse_kind_selector()
             # Skip to ')'
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
@@ -2049,7 +2074,7 @@ class FortranParser(_ExprMixin):
                 # (e.g., COMPLEX*8 = 8 total bytes = 2 × 4-byte components → kind=4)
                 if var_type == "COMPLEX":
                     kind = kind // 2
-        return kind
+        return kind, kind_name
 
     def _capture_intent_attribute(self) -> str:
         """Capture an INTENT(IN/OUT/INOUT) qualifier string."""
@@ -2203,9 +2228,10 @@ class FortranParser(_ExprMixin):
         if var_type == "CHARACTER":
             length = self._parse_character_length(var_type)
 
-        kind = self._parse_type_kind(var_type)
+        kind, kind_name = self._parse_type_kind(var_type)
 
-        decl = Declaration(var_type=var_type, kind=kind, length=length)
+        decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
+                           length=length)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)

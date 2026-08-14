@@ -6,7 +6,7 @@ Eliminates duplicate pipeline definitions.
 
 Pipeline::
 
-    Fortran AST (dict) → [39 passes] → C++ source text (ctx._emitted)
+    Fortran AST (dict) → [40 passes] → C++ source text (ctx._emitted)
 
     Adding a new pass?  Add it ONCE here and all consumers pick it up.
 """
@@ -48,6 +48,7 @@ from src.passes.save_param_pass import SaveParamPass
 from src.passes.param_collect_pass import ParamCollectPass
 from src.passes.blockdata_gen_pass import BlockDataGenPass
 from src.passes.module_use_pass import ModuleUsePass
+from src.passes.kind_resolution import KindResolutionPass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.char_to_hollerith import CharToHollerithPass
 from src.passes.hollerith_resolve_pass import HollerithResolvePass
@@ -58,15 +59,15 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 39-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 40-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-7   = AST→HIR  (8 analysis passes)
-      2: passes 8-21  = cross-unit analysis (14 passes)
-      3: passes 22-28 = flow & ABI + pre-lowering HIR gate (7 passes)
-      4: passes 29-34 = storage & lowering (6 passes)
-      5: passes 35-37 = post-lowering fixups (3 passes)
-      6: pass  38     = emission (1 pass)
+      2: passes 8-22  = cross-unit analysis (15 passes)
+      3: passes 23-29 = flow & ABI + pre-lowering HIR gate (7 passes)
+      4: passes 30-35 = storage & lowering (6 passes)
+      5: passes 36-38 = post-lowering fixups (3 passes)
+      6: pass  39     = emission (1 pass)
 
     After all Phase 2+ passes are migrated from raw AST to HIR,
     the AST is automatically purged after Phase 1 (pass index 7)
@@ -99,53 +100,54 @@ _PHASE1_PASSES = [
 
 # ── Phase 2: Cross-unit analysis (14 passes) ──
 _PHASE2_PASSES = [
-    CommonLayoutPass(),            # 8  COMMON byte offsets and member types
-    EquivAnalyzerPass(),           # 9  EQUIVALENCE group collection
-    CommonLoweringPass(),          # 10 COMMON → CppIR nodes (after equiv)
-    BlockDataPass(),               # 11 BlockData DATA init
-    TypeDeclPass(),                # 12 type declaration collection
-    DeclResolutionPass(),          # 13 resolve all decls → HirSymbol.cpp_type
-    ParamTypeResolutionPass(),     # 14 resolve param types (void* deref)
-    FormatCollectorPass(),         # 15 FORMAT label → format string mapping
-    NamelistResolvePass(),         # 16 NAMELIST group → variable list resolution
-    CrossFileMapPass(),            # 17 function → defining file mapping
-    CharLenPass(),                 # 18 CHARACTER*(*) detection + HirSymbol
-    ArrayResultPass(),             # 19 array-valued function result detection
-    CallArgCountPass(),            # 20 max args per callee
-    CalleeSignaturePass(),         # 21 pre-compute callee parameter types
+    KindResolutionPass(),          # 8  resolve USE-imported kind-selector names
+    CommonLayoutPass(),            # 9  COMMON byte offsets and member types
+    EquivAnalyzerPass(),           # 10 EQUIVALENCE group collection
+    CommonLoweringPass(),          # 11 COMMON → CppIR nodes (after equiv)
+    BlockDataPass(),               # 12 BlockData DATA init
+    TypeDeclPass(),                # 13 type declaration collection
+    DeclResolutionPass(),          # 14 resolve all decls → HirSymbol.cpp_type
+    ParamTypeResolutionPass(),     # 15 resolve param types (void* deref)
+    FormatCollectorPass(),         # 16 FORMAT label → format string mapping
+    NamelistResolvePass(),         # 17 NAMELIST group → variable list resolution
+    CrossFileMapPass(),            # 18 function → defining file mapping
+    CharLenPass(),                 # 19 CHARACTER*(*) detection + HirSymbol
+    ArrayResultPass(),             # 20 array-valued function result detection
+    CallArgCountPass(),            # 21 max args per callee
+    CalleeSignaturePass(),         # 22 pre-compute callee parameter types
 ]
 
 # ── Phase 3: Flow & ABI analysis (6 passes) ──
 _PHASE3_PASSES = [
-    OperatorOverloadResolvePass(), # 22 resolve operator/assignment overloads
-    FlowAnalysisPass(),            # 23 DO loop flow analysis
-    CallABIClassifierPass(),       # 24 classify call arg ABI → HirCallArg
-    GenericInterfaceResolvePass(), # 25 resolve generic interface calls
-    ForwardDeclPass(),             # 26 cross-file forward declarations
-    CrossFileIncludePass(),        # 27 cross-file #include directives
-    HIRValidationPass(),           # 28 pre-lowering HIR structural gate (audit C4)
+    OperatorOverloadResolvePass(), # 23 resolve operator/assignment overloads
+    FlowAnalysisPass(),            # 24 DO loop flow analysis
+    CallABIClassifierPass(),       # 25 classify call arg ABI → HirCallArg
+    GenericInterfaceResolvePass(), # 26 resolve generic interface calls
+    ForwardDeclPass(),             # 27 cross-file forward declarations
+    CrossFileIncludePass(),        # 28 cross-file #include directives
+    HIRValidationPass(),           # 29 pre-lowering HIR structural gate (audit C4)
 ]
 
 # ── Phase 4: Storage & lowering (6 passes) ──
 _PHASE4_PASSES = [
-    SaveParamPass(),               # 29 SAVE/PARAMETER symtab registration
-    ParamCollectPass(),            # 30 PARAMETER constant collection
-    BlockDataGenPass(),            # 31 BlockData constructor generation
-    CharToHollerithPass(),         # 32 CHARACTER→INTEGER → Hollerith
-    HollerithResolvePass(),        # 33 HOLLERITH→CHARACTER for CHARACTER targets
-    LowerToCppIRPass(),            # 34 Fortran → CppIR lowering
+    SaveParamPass(),               # 30 SAVE/PARAMETER symtab registration
+    ParamCollectPass(),            # 31 PARAMETER constant collection
+    BlockDataGenPass(),            # 32 BlockData constructor generation
+    CharToHollerithPass(),         # 33 CHARACTER→INTEGER → Hollerith
+    HollerithResolvePass(),        # 34 HOLLERITH→CHARACTER for CHARACTER targets
+    LowerToCppIRPass(),            # 35 Fortran → CppIR lowering
 ]
 
 # ── Phase 5: Post-lowering fixups (3 passes) ──
 _PHASE5_PASSES = [
-    CrayPointerFixupPass(),        # 35 Cray pointer fixup (post-lowering)
-    CommonDataInitPass(),          # 36 COMMON data initialization
-    WriteFuncHoistPass(),          # 37 hoist func calls from single-item WRITE
+    CrayPointerFixupPass(),        # 36 Cray pointer fixup (post-lowering)
+    CommonDataInitPass(),          # 37 COMMON data initialization
+    WriteFuncHoistPass(),          # 38 hoist func calls from single-item WRITE
 ]
 
 # ── Phase 6: Emission (1 pass) ──
 _PHASE6_PASSES = [
-    EmitPass(),                    # 38 CppIR → .cpp/.h source text
+    EmitPass(),                    # 39 CppIR → .cpp/.h source text
 ]
 
 _PIPELINE_PASSES = (_PHASE1_PASSES + _PHASE2_PASSES + _PHASE3_PASSES

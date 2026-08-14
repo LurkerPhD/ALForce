@@ -204,11 +204,19 @@ def _lower_external_array_whole_assign(
     flat fill loop (element i ← val), preserving Fortran whole-array
     assignment semantics.
     """
-    if not isinstance(stmt.target, HirSubstringRef):
+    # A whole-array assignment target is either a bare variable reference
+    # (``me = val`` → HirVariable) or a whole-array slice (``me(:,:) = val`` →
+    # HirSubstringRef with no start/end).  Both name the same external-module
+    # array and must lower to a fill; a subscript (HirArrayRef) or a ranged
+    # slice is handled by the slice paths.
+    if isinstance(stmt.target, HirVariable):
+        tname = stmt.target.name.lower()
+    elif isinstance(stmt.target, HirSubstringRef):
+        if stmt.target.start is not None or stmt.target.end is not None:
+            return None  # ranged substring/slice → handled by slice paths
+        tname = stmt.target.name.lower()
+    else:
         return None
-    if stmt.target.start is not None or stmt.target.end is not None:
-        return None  # ranged substring/slice → handled by slice paths
-    tname = stmt.target.name.lower()
     info = external_module_var_info(
         tname, ctx.external_module_use, ctx.file_id, ctx.unit_name)
     if info is None or not isinstance(info.get("cpp_type"), CppArrayType):

@@ -213,15 +213,24 @@ class ModuleUsePass(Pass):
         if stmt.only_flag and rename_pairs:
             local_to_orig = dict(rename_pairs)
             only_names = set(local_to_orig.values())
-            for mv in mod_vars:
-                if not _is_public(mv["name"]):
-                    continue
-                if mv["name"] in only_names:
-                    imported.append(mv["name"])
-                for local_n, orig_n in local_to_orig.items():
-                    if orig_n == mv["name"] and local_n not in imported:
-                        imported.append(local_n)
             rename_updates = local_to_orig
+            if not mod_vars:
+                # The defining module is external (not among the converted
+                # HIR units), so its variable list and PRIVATE visibility are
+                # unavailable.  The ONLY-list itself is the authoritative
+                # statement of what this unit imports: record every local name
+                # so lowering can emit an extern declaration instead of a bare
+                # reference.
+                imported = list(local_to_orig.keys())
+            else:
+                for mv in mod_vars:
+                    if not _is_public(mv["name"]):
+                        continue
+                    if mv["name"] in only_names:
+                        imported.append(mv["name"])
+                    for local_n, orig_n in local_to_orig.items():
+                        if orig_n == mv["name"] and local_n not in imported:
+                            imported.append(local_n)
         elif rename_pairs:
             imported = [mv["name"] for mv in mod_vars
                         if _is_public(mv["name"])]

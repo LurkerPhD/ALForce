@@ -751,9 +751,16 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
         # to lower to the SAME C++ type for template deduction) must not apply.
         if sym.is_common or sym.is_cray_pointee:
             return None
+        # A bare array name in an expression is a whole-array reference, not a
+        # scalar: element-wise array arithmetic (arr <op> arr / arr <op> scalar)
+        # lowers through the runtime arr operators, never through the scalar
+        # wrap-around helpers.  Resolving it to the element type here would
+        # make `B + 10` emit `f2c::iadd(arr, scalar)` — a template-deduction
+        # failure — instead of the arr operator.  Only scalar variables carry a
+        # scalar C++ type to resolve.
+        if sym.is_array:
+            return None
         t = sym.cpp_type
-        if isinstance(t, _CAT):  # array name → element type
-            t = t.element_type
         return t if isinstance(t, CppFundamentalType) else None
     if isinstance(expr, HirArrayRef):
         sym = ctx.global_symbols.get(expr.name.lower())

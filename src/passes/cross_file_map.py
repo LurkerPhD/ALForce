@@ -3,8 +3,11 @@ CrossFileMapPass — Build function → defining file mapping for cross-file inc
 
 Populates:
   - ``ctx.func_def_file``  — {func_name_lower: file_id}
-  - ``ctx.file_id_to_header`` — {file_id: "<relpath>/stem.h"} (relative to the
-    common source root; e.g. "mis/na12if.h")
+  - ``ctx.file_id_to_header`` — {file_id: "<immediate-parent>/stem.h"} (the
+    callee's immediate parent directory, matching the incremental build's
+    ``cpp_candidates`` layout where ``stem_to_subdir = src.parent.name``;
+    e.g. "mis/na12if.h", or "EMG1/callee.h" for a nested ``EMG/EMG1`` callee).
+    A file at the common source root itself gets a bare ``stem.h``.
 
 Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
@@ -32,10 +35,17 @@ class CrossFileMapPass(Pass):
         file_id_to_header: Dict[str, str] = {}
         seen_files: Dict[str, str] = {}  # file_id → source_path, for header derivation
 
-        # Common directory prefix of all sources — headers are referenced
-        # relative to this root so a callee in a subdirectory gets a
-        # subdir-qualified include (e.g. "mis/na12if.h"), which resolves via
-        # the -I<cpp_candidates> search path in incremental builds.
+        # Common directory prefix of all sources.  Headers are referenced
+        # relative to this root, but only ever by the callee's IMMEDIATE
+        # parent directory — the incremental build places each header at
+        # ``cpp_candidates/<src.parent.name>/<stem>.h`` (see
+        # ``build_stem_map``/``organize_pipeline_output``) and resolves it via
+        # ``-I<cpp_candidates>``.  The full path relative to the common root
+        # is therefore wrong whenever ``source_dirs`` nest (e.g. both ``EMG``
+        # and ``EMG/EMG1`` are listed, collapsing the common root to ``Source``
+        # and yielding the multi-level ``EMG/EMG1/<stem>.h`` instead of
+        # ``EMG1/<stem>.h``).  A file at the common root itself has no parent
+        # component and keeps a bare ``<stem>.h`` (flat e2e layouts).
         source_dirs = [os.path.dirname(os.path.abspath(hu.source_file))
                        for hu in ctx.hir_units if hu.source_file]
         common_root = os.path.commonpath(source_dirs) if source_dirs else ""
@@ -46,10 +56,13 @@ class CrossFileMapPass(Pass):
                 seen_files[fid] = hu.source_file
                 if common_root:
                     rel = os.path.relpath(os.path.abspath(hu.source_file), common_root)
+                    rel_dir = os.path.dirname(rel)
+                    parent = os.path.basename(rel_dir) if rel_dir else ""
                 else:
-                    rel = os.path.basename(hu.source_file)
-                base = os.path.splitext(rel)[0].replace(os.sep, "/")
-                file_id_to_header[fid] = f"{base}.h"
+                    parent = ""
+                base = os.path.splitext(os.path.basename(hu.source_file))[0]
+                header = f"{parent}/{base}.h" if parent else f"{base}.h"
+                file_id_to_header[fid] = header
 
             # Register unit name
             if hu.kind in (HirUnitKind.PROGRAM, HirUnitKind.SUBROUTINE,

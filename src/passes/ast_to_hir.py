@@ -1486,13 +1486,6 @@ class FortranASTToHIRPass(Pass):
                                node: dict, vi: dict):
         """Resolve the CppType for one declared variable."""
         vt_upper = var_type.upper()
-        if vt_upper == "CHARACTER":
-            cl = vi.get("char_len", 0) or node.get("length", 0)
-            if cl == 0:
-                cl = 1  # bare CHARACTER → character*1
-            if cl > 0:
-                return CppStringType(length=cl)
-            return None
         if vt_upper.startswith("TYPE(") and vt_upper.endswith(")"):
             # Derived-type reference: the C++ struct is emitted with a
             # lowercase name (see the HirStructureDef conversion below), so
@@ -1511,6 +1504,17 @@ class FortranASTToHIRPass(Pass):
         )
         kind = node.get("kind", 0) or vi.get("kind", 0)
         raw_length = node.get("length", 0)
+        if vt_upper == "CHARACTER":
+            # Variable-level char_len is authoritative (CHARACTER s*8 /
+            # CHARACTER*8 s).  Assumed-length (char_len < 0) has no concrete
+            # cpp_type here — downstream passes resolve it.  Route through the
+            # shared fortran_to_cpp_type mapping (never hand-build CppStringType)
+            # so a CHARACTER array keeps its rank/extents — the same authority
+            # INTEGER/REAL arrays use (gap_module_char_array_index).
+            cl = vi.get("char_len", 0) or node.get("length", 0)
+            if cl < 0:
+                return None
+            raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
         ft_obj = FortranType.from_decl(var_type, kind, raw_length,
                                        vi.get("dimension", []))
         return fortran_to_cpp_type(ft_obj, flags)

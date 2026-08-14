@@ -1,0 +1,7 @@
+# Both files are passed to the pipeline so the module symbol table is
+# populated (mirrors MODEL_STUF.f03 + ELMDAT1.f90 being converted together).
+# In the mixed build mod.f90 stays native Fortran (see CMakeLists.txt), so
+# sub.cpp's mis-emitted `F2C_ABI_PROC(elmtyp)(...)` references an undeclared
+# `elmtyp_` symbol → BUILD_FAIL.
+mod.f90
+sub.f90

@@ -59,6 +59,7 @@ class CppVariableRef(CppExpression):
     """
     name: str = ""
     safe_name: str = ""
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -66,6 +67,8 @@ class CppVariableRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
+        if self.module_name:
+            return f"F2C_ABI_MODULE({self.module_name}, {self.name})"
         return self.safe_name
 
 

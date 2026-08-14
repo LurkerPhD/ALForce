@@ -16,12 +16,16 @@ Populates:
 """
 
 from __future__ import annotations
+import os
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppFundamentalType, is_void_cpp_type
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirUseStmt
+from src.ast_nodes import FortranType
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.pipeline_utils import is_fortran_file, is_free_format
 
 
 class ModuleUsePass(Pass):
@@ -33,7 +37,8 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
-                          "module_rename_map", "module_visibility", "global_symbols"}
+                          "module_rename_map", "module_visibility", "global_symbols",
+                          "external_module_use"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -45,14 +50,26 @@ class ModuleUsePass(Pass):
         # ── Phase 2: Scan HIR bodies for USE statements ──
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
         module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
+        external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = {}
+        # Names of modules converted in this run — anything a USE references
+        # outside this set is an external (native-Fortran) module.
+        converted_modules = {hu.name.lower() for hu in h_units
+                             if hu.kind == HirUnitKind.MODULE}
+        # Variable types of modules that are referenced via USE but NOT
+        # converted (they stay native Fortran): read from their own source.
+        external_module_vars = self._collect_external_module_vars(
+            ctx, converted_modules)
 
         for hu in h_units:
             self._scan_hir_use(hu, module_use_map, module_rename_map,
-                               module_vars, module_visibility)
+                               module_vars, module_visibility,
+                               external_module_vars, external_module_use,
+                               converted_modules)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
         ctx.module_rename_map = module_rename_map
+        ctx.external_module_use = external_module_use
 
         # ── Phase 3 (part 1): USE dependency cycle detection ──
         # A module that USEs itself (directly or transitively) is ill-formed
@@ -163,7 +180,10 @@ class ModuleUsePass(Pass):
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
                        module_vars: Dict[str, List[Dict]],
-                       module_visibility: Dict[str, Dict[str, str]] = None) -> None:
+                       module_visibility: Dict[str, Dict[str, str]] = None,
+                       external_module_vars: Dict[str, Dict[str, Any]] = None,
+                       external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = None,
+                       converted_modules: Set[str] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -175,6 +195,12 @@ class ModuleUsePass(Pass):
 
         if module_visibility is None:
             module_visibility = {}
+        if external_module_vars is None:
+            external_module_vars = {}
+        if external_module_use is None:
+            external_module_use = {}
+        if converted_modules is None:
+            converted_modules = set()
 
         for stmt in hu.body:
             if not isinstance(stmt, HirUseStmt):
@@ -196,10 +222,140 @@ class ModuleUsePass(Pass):
                     if vn not in module_use_map[key]:
                         module_use_map[key].append(vn)
 
+            # USE ... ONLY/rename of an external (unconverted) module: record
+            # the imported variable's type + defining module so lowering can
+            # emit a typed ``extern`` and mangle the reference.
+            if module_name not in converted_modules:
+                ext_vars = external_module_vars.get(module_name)
+                if ext_vars:
+                    self._record_external_module_imports(
+                        key, stmt, module_name, ext_vars, external_module_use)
+                elif stmt.rename_pairs:
+                    # Type resolution failed: the extern declaration cannot be
+                    # emitted, so the mangled reference would not link.  Surface
+                    # it instead of silently leaving a bare reference behind.
+                    self._dc.warning(
+                        "W041",
+                        f"USE of external module '{module_name}' imports "
+                        f"variables whose types could not be resolved "
+                        f"(module source not found or unparseable)")
+
         # Recurse into CONTAINS
         for child in getattr(hu, 'contains', []):
             self._scan_hir_use(child, module_use_map, module_rename_map,
-                               module_vars, module_visibility)
+                               module_vars, module_visibility,
+                               external_module_vars, external_module_use,
+                               converted_modules)
+
+    def _record_external_module_imports(self, key, stmt, module_name,
+                                        ext_vars, external_module_use) -> None:
+        """Record USE-imported variables of an external (unconverted) module.
+
+        The ONLY-list / rename-pairs are the authoritative statement of what
+        this unit imports; the external module's own declaration supplies the
+        C++ type.  Lowering uses this to emit ``extern T F2C_ABI_MODULE(...)``
+        and to reference the Fortran-mangled linker symbol.
+        """
+        for local, orig in stmt.rename_pairs:
+            local = (local or "").lower()
+            orig = (orig or "").lower()
+            cpp_type = ext_vars.get(orig)
+            if cpp_type is None or is_void_cpp_type(cpp_type):
+                continue
+            external_module_use.setdefault(key, {})[local] = {
+                "module": module_name,
+                "name": orig,
+                "cpp_type": cpp_type,
+            }
+
+    def _collect_external_module_vars(self, ctx, converted_modules: Set[str]) -> Dict[str, Dict[str, Any]]:
+        """Resolve variable types for modules referenced via USE but not converted.
+
+        The defining module stays native Fortran, so its members were never
+        collected into ``ctx.module_vars`` / ``ctx.global_symbols``.  Its own
+        declaration is the only authority for an imported variable's type, so
+        read it from the module's source file (a sibling of the converted
+        units in the same directory).  Missing modules degrade to no type info
+        (the historical behavior) rather than failing the pass.
+        """
+        converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
+        used_modules: Set[str] = set()
+
+        def _collect(unit) -> None:
+            for stmt in getattr(unit, 'body', []):
+                if isinstance(stmt, HirUseStmt) and stmt.module_name:
+                    used_modules.add(stmt.module_name)
+            for child in getattr(unit, 'contains', []):
+                _collect(child)
+
+        for hu in ctx.hir_units:
+            _collect(hu)
+
+        external_names = {m for m in used_modules if m not in converted_modules}
+        if not external_names:
+            return {}
+
+        result: Dict[str, Dict[str, Any]] = {}
+        scan_dirs = {os.path.dirname(hu.source_file)
+                     for hu in ctx.hir_units if hu.source_file}
+        for d in sorted(scan_dirs):
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
+                path = os.path.join(d, fn)
+                if not is_fortran_file(path) or path in converted_paths:
+                    continue
+                for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
+                    if mname in external_names and mname not in result:
+                        result[mname] = vars_
+        return result
+
+    def _scan_module_vars_in_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
+        """Parse one unconverted Fortran file; return ``{module → {var → CppType}}``."""
+        from src.lexer.lexer import FortranLexer
+        from src.parser.parser import FortranParser
+        from src.ast_nodes import Module as _ASTModule, Declaration as _ASTDeclaration
+
+        result: Dict[str, Dict[str, Any]] = {}
+        try:
+            with open(path, 'r', errors='replace') as f:
+                text = f.read()
+        except OSError:
+            return result
+        flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
+                                 compiler=ctx.fortran_compiler)
+        try:
+            lexer = FortranLexer(text, path, free_format=is_free_format(path))
+            tokens = lexer.tokenize()
+            units = FortranParser(tokens, path).parse()
+        except Exception:
+            return result
+        for unit in units:
+            if not isinstance(unit, _ASTModule):
+                continue
+            mname = (getattr(unit, 'name', '') or '').lower()
+            if not mname:
+                continue
+            vars_: Dict[str, Any] = {}
+            for stmt in getattr(unit, 'body', []):
+                if not isinstance(stmt, _ASTDeclaration):
+                    continue
+                for vi in getattr(stmt, 'variables', []):
+                    vname = (getattr(vi, 'name', '') or '').lower()
+                    if not vname:
+                        continue
+                    dims = list(getattr(vi, 'dimension', []) or stmt.dimension or [])
+                    try:
+                        cpp_type = fortran_to_cpp_type(
+                            FortranType.from_decl(stmt.var_type, stmt.kind,
+                                                  stmt.length, dims), flags)
+                    except Exception:
+                        continue
+                    if cpp_type is not None and not is_void_cpp_type(cpp_type):
+                        vars_[vname] = cpp_type
+            if vars_:
+                result[mname] = vars_
+        return result
 
     def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
         """Compute imported names and rename updates for one USE statement."""

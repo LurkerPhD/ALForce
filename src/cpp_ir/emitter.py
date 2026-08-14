@@ -1051,6 +1051,13 @@ def _emit_struct_defs(tu, lines) -> None:
         lines.append("")
 
 
+def _global_var_name(gv) -> str:
+    """C++ identifier for a global variable — module-mangled when parent set."""
+    if gv.module_name:
+        return f"F2C_ABI_MODULE({gv.module_name}, {gv.name})"
+    return gv.name
+
+
 def _emit_header_global_vars(tu, lines) -> None:
     """Emit file-scope global variable declarations into the header."""
     for gv in tu.global_vars:
@@ -1064,7 +1071,7 @@ def _emit_header_global_vars(tu, lines) -> None:
             prefix = ""
         # Extern+init → extern declaration only (definition lives in .cpp).
         if gv.is_extern and gv.init:
-            lines.append(f"{prefix}{emit_type(gv.type)} {gv.name};")
+            lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
             continue
         gv_type = gv.type
         if isinstance(gv_type, CppArrayType) and gv_type.extents:
@@ -1088,7 +1095,7 @@ def _emit_header_global_vars(tu, lines) -> None:
                 init = f"({dim_args})"
         else:
             init = f" = {gv.init}" if gv.init else ""
-        lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init};")
+        lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)}{init};")
 
 
 def emit_common_blocks_header(common_blocks: list) -> str:
@@ -1226,7 +1233,7 @@ def _emit_global_var(gv, lines: List[str]) -> None:
                 init_suffix = f" = {gv.init}"
             lines.append(
                 f"{prefix}{emit_type(gv_type.element_type)} "
-                f"{gv.name}[{dim_args}]{init_suffix};")
+                f"{_global_var_name(gv)}[{dim_args}]{init_suffix};")
             return
         if gv.init and gv.init != "{0}":
             if gv.init.startswith('{'):
@@ -1247,7 +1254,7 @@ def _emit_global_var(gv, lines: List[str]) -> None:
             init_str = f"({dim_args})"
     else:
         init_str = f" = {gv.init}" if gv.init and gv.init != "{0}" else " = {}"
-    lines.append(f"{prefix}{emit_type(gv.type)} {gv.name}{init_str};")
+    lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)}{init_str};")
 
 
 def _split_program_funcs(tu) -> tuple:

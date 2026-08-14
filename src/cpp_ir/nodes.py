@@ -276,6 +276,7 @@ class CppGlobalVar:
     is_static: bool = False  # file-scope static (for entry shared locals)
     is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     init: Optional[str] = None
 
 

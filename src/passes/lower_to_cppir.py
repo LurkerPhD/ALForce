@@ -153,6 +153,7 @@ class LowerToCppIRPass(Pass):
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
         "module_proc_map", "module_rename_map",
+        "external_module_use",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
@@ -256,6 +257,7 @@ class LowerToCppIRPass(Pass):
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
+            external_module_use=ctx_pass.external_module_use or {},
             implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
@@ -606,6 +608,33 @@ class LowerToCppIRPass(Pass):
             ))
         return global_vars
 
+    def _build_external_module_var_globals(self, ctx, units, source_path
+                                           ) -> List[CppGlobalVar]:
+        """Extern declarations for USE-imported variables of external modules.
+
+        The defining module stays native Fortran, so the linker resolves these
+        symbols in the Fortran object.  Emit ``extern T F2C_ABI_MODULE(mod, var)``
+        (the module's Fortran-mangled symbol) so the body's mangled references
+        resolve.  Definition lives in the Fortran object — never in this .cpp.
+        """
+        global_vars: List[CppGlobalVar] = []
+        seen: Set[tuple] = set()
+        for hu in units:
+            key = (hu.file_id, hu.name.lower() if hu.name else "")
+            for local, info in ((ctx.external_module_use or {}).get(key, {})).items():
+                name = info["name"]
+                module = info["module"]
+                cpp_type = info["cpp_type"]
+                if is_void_cpp_type(cpp_type):
+                    continue
+                if (module, name) in seen:
+                    continue
+                seen.add((module, name))
+                global_vars.append(CppGlobalVar(
+                    name=name, module_name=module, type=cpp_type,
+                    is_extern=True, init=None))
+        return global_vars
+
     def _build_translation_unit(self, source_path, base, includes, cpp_includes,
                                 extern_blocks, global_vars, common_refs,
                                 forward_decls, struct_defs, file_constructors,
@@ -668,6 +697,10 @@ class LowerToCppIRPass(Pass):
 
         # ── PARAMETER constants → file-scope globals ──
         global_vars = self._build_param_globals(ctx, units, source_path)
+
+        # ── USE-imported variables of external modules → extern decls ──
+        global_vars.extend(self._build_external_module_var_globals(
+            ctx, units, source_path))
 
         # ENTRY shared statics (PARAMETERs emitted locally, not globally)
         global_vars.extend(file_level_static_vars)

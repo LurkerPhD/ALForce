@@ -100,6 +100,10 @@ class LowerContext:
     file_id: str = ""  # current unit's file_id for rename map lookup
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)
 
+    # ── External-module variables (USE-imported from an unconverted module) ──
+    # (file_id, unit_name) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
+    external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = field(default_factory=dict)
+
     # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
     implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
 
@@ -326,6 +330,14 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     ret = _ret_var_name(name, ctx)
     if ret is not None:
         return CppVariableRef(name=ret)
+
+    # USE-imported variable from an external (unconverted) module: reference
+    # its Fortran-mangled linker symbol (F2C_ABI_MODULE) instead of a bare name.
+    ext_imports = (ctx.external_module_use or {}).get(
+        (ctx.file_id, ctx.unit_name), {})
+    if name in ext_imports:
+        info = ext_imports[name]
+        return CppVariableRef(name=info["name"], module_name=info["module"])
 
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).

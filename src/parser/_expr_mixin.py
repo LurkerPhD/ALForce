@@ -236,17 +236,36 @@ class _ExprMixin:
         """Parse a parenthesized primary: call, array ref, or section range."""
         if self.match(TokenKind.DELIMITER, ":"):
             self.advance()  # consume ':'
-            # Fortran section shorthand: B(:j1) / B(:) / B(::stride).
-            # Always a range pair [lo, hi{, stride}] for slice handling.
-            range_pair = [Literal(value=1, lit_type="INTEGER")]  # lo=1
+            # Fortran section shorthand: B(:j1) / B(:) / B(::stride),
+            # and multi-dim sections like B(:,2) / B(:,:,1).
+            indices = [[Literal(value=1, lit_type="INTEGER")]]  # lo=1
             second = self.parse_expression()
-            range_pair.append(second if second is not None else None)
+            indices[0].append(second if second is not None else None)
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
                 third = self.parse_expression()
-                range_pair.append(third if third is not None else None)
+                if third is not None:
+                    indices[0].append(third)
+            while self.match(TokenKind.DELIMITER, ","):
+                self.advance()
+                dim_lo = self.parse_expression()
+                if self.match(TokenKind.DELIMITER, ":"):
+                    self.advance()
+                    dim_hi = self.parse_expression()
+                    dim_range = [dim_lo if dim_lo is not None
+                                 else Literal(value=1, lit_type="INTEGER")]
+                    dim_range.append(dim_hi if dim_hi is not None else None)
+                    if self.match(TokenKind.DELIMITER, ":"):
+                        self.advance()
+                        step = self.parse_expression()
+                        if step is not None:
+                            dim_range.append(step)
+                    indices.append(dim_range)
+                else:
+                    indices.append(dim_lo if dim_lo is not None
+                                   else Literal(value=1, lit_type="INTEGER"))
             self.expect(TokenKind.DELIMITER, ")")
-            return ArrayRef(name=name, indices=[range_pair])
+            return ArrayRef(name=name, indices=indices)
         first = self.parse_expression()
         if first is None:
             self.expect(TokenKind.DELIMITER, ")")

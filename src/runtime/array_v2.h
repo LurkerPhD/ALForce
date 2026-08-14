@@ -447,6 +447,11 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
             return *this;
         }
+        // Scalar assignment: a(1,:) = val → broadcasts scalar to all elements
+        row_proxy& operator=(T val) {
+            for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _row_start; }
@@ -461,6 +466,11 @@ struct arr {
         col_proxy& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
             std::copy(il.begin(), il.begin() + n, _col_start);
+            return *this;
+        }
+        // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements
+        col_proxy& operator=(T val) {
+            for (int i = 0; i < _count; i++) _col_start[i] = val;
             return *this;
         }
         int size() const { return _count; }

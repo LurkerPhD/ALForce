@@ -414,6 +414,9 @@ inline bool present_(const void* p) { return p != nullptr; }
 #include "f2c_scalar_ptr.h"
 #include "intrinsics.h"
 
+// ── Native-Fortran array descriptor binding (ALLOCATABLE module vars) ──
+#include "fortran_descriptor.h"
+
 // ── Column-major array access ──
 #define F2C_IDX2(i, j, d1) (((j)-1)*(d1) + ((i)-1))
 #define F2C_IDX3(i, j, k, d1, d2) (((k)-1)*(d1)*(d2) + ((j)-1)*(d1) + ((i)-1))

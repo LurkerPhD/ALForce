@@ -20,7 +20,7 @@ import os
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import CppFundamentalType, is_void_cpp_type
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, is_void_cpp_type
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirUseStmt
 from src.ast_nodes import FortranType
@@ -151,12 +151,35 @@ class ModuleUsePass(Pass):
         gs = ctx.global_symbols
         gs_sym = gs.lookup_global(vname)
         cpp_type = None
-        if gs_sym and gs_sym.cpp_type:
+        # The module's own declaration is the semantic authority for a module
+        # variable's type.  A same-named symbol in the global scope may be a
+        # COMMON member of a *different* program unit (e.g. a BLOCK DATA's
+        # ``INTEGER ME`` vs ``real(8), allocatable :: me(:,:)``) — its scalar
+        # type must not pollute this module variable (gap_common_var_pollutes_
+        # module_array).  Only a non-COMMON global symbol (a previously
+        # registered module variable / EXTERNAL / procedure) may contribute.
+        if gs_sym and gs_sym.cpp_type and not gs_sym.is_common:
             cpp_type = gs_sym.cpp_type
         elif sym.cpp_type:
             cpp_type = sym.cpp_type
         if cpp_type is None:
             return
+        # Deferred-shape (``:`` bounds) module variables are ALLOCATABLE/POINTER
+        # arrays: the native-Fortran linker symbol is a descriptor, not flat
+        # storage.  Mark that shape on the recorded cpp_type — decl_resolution
+        # sets it later on global_symbols, but this pass snapshots the type
+        # first, and lowering/emitter read it from ``module_vars`` /
+        # ``external_module_use`` (gap_common_var_pollutes_module_array).
+        if (isinstance(cpp_type, CppArrayType)
+                and any(getattr(d, 'dim_expr', '') == ':' for d in sym.dimensions)
+                and not cpp_type.is_assumed_shape):
+            cpp_type = CppArrayType(
+                element_type=cpp_type.element_type, extents=list(cpp_type.extents),
+                lower_bounds=list(cpp_type.lower_bounds),
+                is_c_array=cpp_type.is_c_array,
+                is_assumed_size=cpp_type.is_assumed_size,
+                is_assumed_shape=True,
+                view_base=cpp_type.view_base)
         is_param = sym.is_parameter or "PARAMETER" in stmt.attributes
         info_list.append({
             "name": vname,
@@ -417,6 +440,22 @@ class ModuleUsePass(Pass):
                     except Exception:
                         continue
                     if cpp_type is not None and not is_void_cpp_type(cpp_type):
+                        # Deferred-shape (``:`` bounds) module variables are
+                        # ALLOCATABLE/POINTER arrays → native-Fortran descriptor.
+                        deferred = any(
+                            (isinstance(d, str) and d.strip() == ':')
+                            or (isinstance(d, (list, tuple)) and ':' in d)
+                            for d in dims)
+                        if (deferred and isinstance(cpp_type, CppArrayType)
+                                and not cpp_type.is_assumed_shape):
+                            cpp_type = CppArrayType(
+                                element_type=cpp_type.element_type,
+                                extents=list(cpp_type.extents),
+                                lower_bounds=list(cpp_type.lower_bounds),
+                                is_c_array=cpp_type.is_c_array,
+                                is_assumed_size=cpp_type.is_assumed_size,
+                                is_assumed_shape=True,
+                                view_base=cpp_type.view_base)
                         vars_[vname] = cpp_type
             if vars_:
                 result[mname] = vars_

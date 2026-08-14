@@ -314,6 +314,23 @@ class CppMemberAccess(CppExpression):
 
 
 @dataclass
+class CppMethodCall(CppExpression):
+    """Method call on an object expression: obj.method(args).
+
+    Used for descriptor whole-array assignment (``me.fill(val)``) where the
+    callee is a mangled module-variable reference, not a bare identifier.
+    """
+    target: CppExpression = None
+    method: str = ""
+    args: List[CppExpression] = field(default_factory=list)
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        t = self.target.render(emit_type) if self.target else "/* ? */"
+        rendered = [a.render(emit_type) for a in self.args]
+        return f"{t}.{self.method}({', '.join(rendered)})"
+
+
+@dataclass
 class CppSubstringRef(CppExpression):
     """Character substring: s.substr(lo, hi) or s.substr_from(lo).
 
@@ -543,6 +560,7 @@ class CppFortranArrayRef(CppExpression):
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     indices: List[CppExpression] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -552,7 +570,9 @@ class CppFortranArrayRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx_strs = [i.render(emit_type) for i in self.indices]
-        return f"{self.safe_name}({', '.join(idx_strs)})"
+        base = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+                if self.module_name else self.safe_name)
+        return f"{base}({', '.join(idx_strs)})"
 
 
 @dataclass

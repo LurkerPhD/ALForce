@@ -1074,6 +1074,21 @@ def _emit_header_global_vars(tu, lines) -> None:
             lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
             continue
         gv_type = gv.type
+        # External-module ALLOCATABLE (deferred-shape) array (module_name set
+        # → the defining module stays native Fortran): the symbol is a Fortran
+        # array descriptor, not flat storage.  Declare it as the descriptor
+        # view type so the mangled F2C_ABI_MODULE symbol aliases the exact
+        # object the native module defines.
+        if (isinstance(gv_type, CppArrayType)
+                and gv_type.is_assumed_shape
+                and gv.module_name):
+            from src.type_mapping import fortran_descriptor_type_name
+            elem = emit_type(gv_type.element_type)
+            rank = len(gv_type.extents)
+            lines.append(
+                f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
+                f"{_global_var_name(gv)};")
+            continue
         # External-module array (module_name set → the defining module stays
         # native Fortran): its storage is flat column-major data, not an
         # f2c::arr object.  Declare it as a raw C array of the element type so

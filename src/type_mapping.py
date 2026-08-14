@@ -221,6 +221,16 @@ def arr_type_name(elem_name: str, ndim: int,
     return f"{prefix}<{elem_name}, {ndim}>"
 
 
+def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
+    """C++ runtime type name for a native-Fortran array descriptor view.
+
+    Used for USE-imported ALLOCATABLE (deferred-shape) module variables whose
+    defining module stays native Fortran: the linker symbol is a compiler-
+    specific descriptor object, referenced through ``f2c::fortran_array``.
+    """
+    return f"f2c::fortran_array<{elem_name}, {rank}>"
+
+
 def common_ref_type_name(inner_name: str) -> str:
     """C++ runtime type name for a COMMON block reference member."""
     return f"f2c::common_ref<{inner_name}>"

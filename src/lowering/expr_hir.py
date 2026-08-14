@@ -628,6 +628,14 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         cat = ext_info["cpp_type"]
+        # ALLOCATABLE (deferred-shape) module array: the symbol is a Fortran
+        # array descriptor, not flat storage.  Reference it through the
+        # descriptor's Fortran-style operator() (``F2C_ABI_MODULE(mod, me)(i, j)``)
+        # with the original 1-based indices — no flat-index flattening.
+        if cat.is_assumed_shape:
+            return CppFortranArrayRef(
+                name=ext_info["name"], module_name=ext_info["module"],
+                indices=indices)
         lbs = cat.lower_bounds or (["1"] * len(cat.extents))
         adj = [CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
                for k, idx in enumerate(indices)]

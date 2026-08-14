@@ -21,7 +21,7 @@ from src.cpp_ir.expressions import (
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
     CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
-    CppArrayRef,
+    CppArrayRef, CppMethodCall,
 )
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType,
@@ -217,6 +217,14 @@ def _lower_external_array_whole_assign(
     if val is None:
         return None
     cat = info["cpp_type"]
+    # ALLOCATABLE (deferred-shape) module array: the symbol is a Fortran
+    # array descriptor.  Whole-array assignment → the descriptor's own
+    # contiguous fill (``F2C_ABI_MODULE(mod, me).fill(val)``), which reads the
+    # runtime extents/strides — the compile-time "0" extents must not size it.
+    if cat.is_assumed_shape:
+        target = CppVariableRef(name=info["name"], module_name=info["module"])
+        call = CppMethodCall(target=target, method="fill", args=[val])
+        return [CppExprStmt(expr_obj=call)]
     total = _flat_size_expr(cat.extents)
     loop_var = "_f2c_wi"
     target = CppArrayRef(

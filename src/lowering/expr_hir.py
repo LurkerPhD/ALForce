@@ -619,6 +619,22 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         else:
             indices.append(s)
 
+    # ── USE-imported external-module array ──
+    # The defining module stays native Fortran, so its array is flat
+    # column-major storage, not an f2c::arr wrapper.  Reference it as a
+    # C-style flat subscript over the mangled F2C_ABI_MODULE symbol — the
+    # same authority _lower_variable uses for scalar external-module vars.
+    ext_info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+    if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
+        cat = ext_info["cpp_type"]
+        lbs = cat.lower_bounds or (["1"] * len(cat.extents))
+        adj = [CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
+               for k, idx in enumerate(indices)]
+        flat = _flatten_adj(adj, cat.extents)
+        return CppArrayRef(
+            name=ext_info["name"], module_name=ext_info["module"], indices=flat)
+
     # ── Vector subscript ──
     # a(idx) where idx is itself an array variable → f2c::vector_subscript(a, idx)
     from src.hir.nodes import HirVariable as _HirVar
@@ -691,33 +707,56 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     hi_s = hi.render() if hi and hasattr(hi, 'render') else "1"
 
     gs = ctx.global_symbols
-    sym = gs.get(expr.name.lower())
+    name = expr.name.lower()
+    sym = gs.get(name)
+    # USE-imported external-module variable: its cpp_type (recorded by
+    # ModuleUsePass from the defining module's declaration) is the authority
+    # for substring shape when the symbol is absent from global_symbols.
+    ext_info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+    ext_cpp_type = ext_info.get("cpp_type") if ext_info else None
+
     is_char = bool(sym and sym.is_assumed_char)
     if not is_char and sym and sym.cpp_type:
         is_char = isinstance(sym.cpp_type, CppStringType) and not sym.is_array
+    if not is_char and isinstance(ext_cpp_type, CppStringType):
+        is_char = True
     is_char_arr = _sym_is_char_array(sym)
+    if not is_char_arr and isinstance(ext_cpp_type, _CAT) \
+            and isinstance(ext_cpp_type.element_type, CppStringType):
+        is_char_arr = True
 
     # Lower array indices for arr(i)(start:end)
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
     indices = [i for i in indices if i is not None]
 
-    # Use cpp_name from DeclResolutionPass if available
-    sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(expr.name.lower())
+    # Use cpp_name from DeclResolutionPass if available; external-module vars
+    # keep their defining-module name + mangling via module_name.
+    if ext_info is not None:
+        sname = ext_info["name"]
+        module_name = ext_info["module"]
+    else:
+        sname = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+        module_name = ""
 
     if is_char or (is_char_arr and indices):
         # Character (or character-element array) substring with an array
         # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi).  The array index
         # selects the element, then the substring range applies to it.
-        return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=False, indices=indices)
+        return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
+                               hi=hi, step=step, is_char_array=False,
+                               indices=indices)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].
         if _char_array_is_assumed_size(sym, ctx, sname):
             idx = CppLiteral(value=f"({lo_s} - 1)")
-            return CppArrayRef(name=sname, indices=[idx])
-        return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=True)
+            return CppArrayRef(name=sname, module_name=module_name, indices=[idx])
+        return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
+                               hi=hi, step=step, is_char_array=True)
     # Array slice (no indices for slices)
-    return CppSubstringRef(name=sname, lo=lo, hi=hi, step=step, is_char_array=True)
+    return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
+                           hi=hi, step=step, is_char_array=True)
 
 
 # ═══════════════════════════════════════════════════════════════════

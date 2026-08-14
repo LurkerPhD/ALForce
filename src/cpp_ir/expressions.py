@@ -271,15 +271,23 @@ class CppF2CAbiCall(CppExpression):
 
 @dataclass
 class CppArrayRef(CppExpression):
-    """Array element reference: name[index]."""
+    """Array element reference: name[index].
+
+    ``module_name`` set → the base renders as the Fortran-mangled module
+    symbol ``F2C_ABI_MODULE(mod, name)`` (external-module array stored as
+    native-Fortran flat data), matching ``CppVariableRef``'s mangling.
+    """
     name: str = ""
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     indices: List[CppExpression] = field(default_factory=list)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx_strs = [i.render(emit_type) for i in self.indices]
         # Flatten colon indices: [lo, hi] → "lo, hi" for multi-dim
         # See transformer._transform_array_ref for Fortran→C index logic
-        return f"{self.name}[{', '.join(idx_strs)}]"
+        base = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+                if self.module_name else self.name)
+        return f"{base}[{', '.join(idx_strs)}]"
 
 
 @dataclass
@@ -314,6 +322,7 @@ class CppSubstringRef(CppExpression):
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     lo: Optional[CppExpression] = None   # 1-based start index
     hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
     step: Optional[CppExpression] = None  # stride for array section slices
@@ -326,7 +335,8 @@ class CppSubstringRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        sn = self.safe_name
+        sn = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+              if self.module_name else self.safe_name)
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
         step_s = self.step.render(emit_type) if self.step else None

@@ -36,7 +36,10 @@ from src.hir.nodes import (
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall,
 )
-from src.lowering.expr_hir import lower_expr, expr_to_str, LowerContext, _safe_array_name
+from src.lowering.expr_hir import (
+    lower_expr, expr_to_str, LowerContext, _safe_array_name,
+    external_module_var_info,
+)
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
@@ -135,6 +138,13 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if _is_slice_assign(stmt):
         return _lower_hir_slice_assign(stmt, ctx)
 
+    # USE-imported external-module array whole-array assignment
+    # (``me = val`` where ``me`` is a native-Fortran flat array): lower to a
+    # flat fill loop over the mangled F2C_ABI_MODULE symbol.
+    whole = _lower_external_array_whole_assign(stmt, ctx)
+    if whole is not None:
+        return whole
+
     # Statement function definition
     if getattr(stmt, 'is_stmt_func', False):
         return _lower_hir_stmt_func(stmt, ctx)
@@ -176,6 +186,51 @@ def _is_slice_assign(stmt) -> bool:
     if isinstance(stmt.target, HirSubstringRef):
         return stmt.target.start is not None or stmt.target.end is not None
     return False
+
+
+def _flat_size_expr(extents) -> str:
+    """Total element count expression from per-dimension extents."""
+    parts = [e for e in extents if e]
+    return " * ".join(parts) if parts else "1"
+
+
+def _lower_external_array_whole_assign(
+        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower ``me = val`` for a USE-imported external-module array.
+
+    The defining module stays native Fortran, so ``me`` is flat column-major
+    storage referenced through ``F2C_ABI_MODULE(mod, name)`` — there is no
+    ``f2c::arr`` wrapper to broadcast a scalar through.  Lower to an explicit
+    flat fill loop (element i ← val), preserving Fortran whole-array
+    assignment semantics.
+    """
+    if not isinstance(stmt.target, HirSubstringRef):
+        return None
+    if stmt.target.start is not None or stmt.target.end is not None:
+        return None  # ranged substring/slice → handled by slice paths
+    tname = stmt.target.name.lower()
+    info = external_module_var_info(
+        tname, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+    if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
+        return None
+    val = lower_expr(stmt.value, ctx)
+    if val is None:
+        return None
+    cat = info["cpp_type"]
+    total = _flat_size_expr(cat.extents)
+    loop_var = "_f2c_wi"
+    target = CppArrayRef(
+        name=info["name"], module_name=info["module"],
+        indices=[CppLiteral(value=loop_var)])
+    body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
+    return [CppFor(
+        init=f"f2c_integer {loop_var} = 0",
+        cond_obj=CppBinaryOp(
+            left=CppVariableRef(name=loop_var),
+            op=" < ",
+            right=CppLiteral(value=total)),
+        incr=f"++{loop_var}",
+        body=body)]
 
 
 def _lower_assign_stmt(stmt, ctx) -> Optional[List[CppStatement]]:

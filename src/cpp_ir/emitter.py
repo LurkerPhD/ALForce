@@ -1074,6 +1074,20 @@ def _emit_header_global_vars(tu, lines) -> None:
             lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
             continue
         gv_type = gv.type
+        # External-module array (module_name set → the defining module stays
+        # native Fortran): its storage is flat column-major data, not an
+        # f2c::arr object.  Declare it as a raw C array of the element type so
+        # the mangled F2C_ABI_MODULE symbol resolves against the Fortran
+        # object byte-identically.  Only when every extent is an integer
+        # literal can the flat size be written statically.
+        if (isinstance(gv_type, CppArrayType) and gv_type.extents
+                and gv.module_name
+                and all(str(e).strip().isdigit() for e in gv_type.extents)):
+            elem = emit_type(gv_type.element_type)
+            size_expr = " * ".join(gv_type.extents)
+            lines.append(
+                f"{prefix}{elem} {_global_var_name(gv)}[{size_expr}];")
+            continue
         if isinstance(gv_type, CppArrayType) and gv_type.extents:
             dim_args = ", ".join(gv_type.extents)
             if gv.init and gv.init != "{0}":

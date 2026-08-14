@@ -23,7 +23,9 @@ from typing import Dict, List, Tuple, Any, Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, is_void_cpp_type
 from src.diagnostics import DiagnosticCollector
-from src.hir.nodes import HirUnitKind, HirDeclaration, HirUseStmt
+from src.hir.nodes import (
+    HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
+)
 from src.ast_nodes import FortranType
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.pipeline_utils import is_fortran_file, is_free_format
@@ -281,17 +283,39 @@ class ModuleUsePass(Pass):
                 # object (mixed build, where the module's stem stays native).
                 # Either way the reference must be mangled + extern-declared,
                 # exactly like an external module; a bare identifier would fail
-                # to link against the native-Fortran object.  PARAMETERs are
-                # excluded — they lower to file-scope C++ constants (bare name,
-                # shared via the header), not to module-mangled storage.
-                cpp_type_map = {
-                    mv["name"]: mv["cpp_type"] for mv in mod_vars
-                    if mv.get("name") and mv.get("cpp_type") is not None
-                    and not mv.get("is_parameter")
-                }
-                if cpp_type_map:
+                # to link against the native-Fortran object.
+                #
+                # A PARAMETER constant is NOT module-mangled storage: Fortran
+                # inlines it at every use site and emits no link-time symbol.
+                # That holds whether the defining module is converted or stays
+                # native — module PARAMETER semantics do not depend on the
+                # conversion set.  So a cross-file PARAMETER must be inlined,
+                # exactly like an external-module PARAMETER (the historical
+                # file-scope-global path leaves the reference unresolved: a
+                # pure-data module lowers to an empty .cpp that never defines
+                # the symbol, and a native-Fortran module emits no symbol for a
+                # PARAMETER).
+                ext_var_entries = {}
+                for mv in mod_vars:
+                    vname = mv.get("name")
+                    if not vname or mv.get("cpp_type") is None:
+                        continue
+                    if mv.get("is_parameter"):
+                        init_str, lit_type = self._hir_param_init_to_cpp(
+                            mv.get("init_value"))
+                        if init_str is None:
+                            continue  # non-literal initializer: legacy path
+                        ext_var_entries[vname] = {
+                            "cpp_type": mv["cpp_type"],
+                            "is_parameter": True,
+                            "init_value": init_str,
+                            "lit_type": lit_type,
+                        }
+                    else:
+                        ext_var_entries[vname] = mv["cpp_type"]
+                if ext_var_entries:
                     self._record_external_module_imports(
-                        key, stmt, module_name, cpp_type_map, external_module_use)
+                        key, stmt, module_name, ext_var_entries, external_module_use)
 
         # Recurse into CONTAINS
         for child in getattr(hu, 'contains', []):
@@ -522,8 +546,44 @@ class ModuleUsePass(Pass):
             return "-" + inner_str, lit_type
         if not isinstance(init_node, _ASTLiteral):
             return None, ""
-        lit_type = (init_node.lit_type or "").upper()
-        value = init_node.value
+        return self._param_init_literal_to_cpp(
+            init_node.lit_type, init_node.value)
+
+    def _hir_param_init_to_cpp(self, init_expr) -> Tuple[Optional[str], str]:
+        """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
+
+        HIR mirror of ``_ast_param_init_to_cpp`` for converted modules, whose
+        PARAMETER initializers are already typed HIR expressions (rather than
+        the raw AST a re-parsed external module yields).  Same inline scope:
+        scalar literals and simple unary negation only; anything more complex
+        returns ``(None, "")`` so the caller keeps the historical file-scope
+        path instead of emitting a wrong constant.
+        """
+        if init_expr is None:
+            return None, ""
+        if isinstance(init_expr, HirUnaryOp):
+            if (init_expr.op or "").strip() != "-":
+                return None, ""
+            inner_str, lit_type = self._hir_param_init_to_cpp(init_expr.operand)
+            if inner_str is None or inner_str.startswith("-"):
+                return None, ""
+            return "-" + inner_str, lit_type
+        if not isinstance(init_expr, HirLiteral):
+            return None, ""
+        return self._param_init_literal_to_cpp(
+            init_expr.lit_type, init_expr.value)
+
+    @staticmethod
+    def _param_init_literal_to_cpp(lit_type: str, value: Any
+                                   ) -> Tuple[Optional[str], str]:
+        """Render one PARAMETER literal ``(value, lit_type)`` to a C++ literal.
+
+        Shared core for ``_ast_param_init_to_cpp`` (external module, re-parsed
+        AST) and ``_hir_param_init_to_cpp`` (converted module, typed HIR) — the
+        literal rendering is identical once the node's ``lit_type``/``value``
+        are extracted, so it must not be duplicated.
+        """
+        lit_type = (lit_type or "").upper()
         if lit_type == "INTEGER":
             return str(value), "INTEGER"
         if lit_type in ("REAL", "DOUBLE"):

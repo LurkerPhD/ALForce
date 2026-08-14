@@ -13,8 +13,9 @@
       "9. 记录修改的内容、原因、审计等信息，用中文写在tdd_log/下的日志中，日志文件名为tdd_(timestamp)_(stem).log",
       "",
       "## 报告契约",
-      "修复结果必须写入 tdd_log/<条目ID>_report.json,内容为以下 JSON(schema_version=1):",
-      "{{\"schema_version\": 1, \"id\": \"<条目ID>\", \"conclusion\": \"fixed | not_fixed | need_help\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"src/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}",
+      "修复结果必须写入 tdd_log/{entry_id}_report.json,内容为以下 JSON(schema_version=1):",
+      "{{\"schema_version\": 1, \"id\": \"{entry_id}\", \"conclusion\": \"fixed | not_fixed | need_help\", \"root_cause\": \"根因分析(必填)\", \"files_changed\": [\"src/...\", ...], \"verification\": [{{\"command\": \"实际运行的验证命令\", \"result\": \"pass | fail\", \"note\": \"说明\"}}]}}",
+      "【硬性】{entry_id} 是本次要修复的条目 ID（见 first_todo 里的完整 ID）。文件名与 JSON 的 id 字段必须逐字符原样写入 {entry_id}，包括 test_/gap_ 前缀，禁止剥离前缀、禁止改名、禁止省略任何字符。",
       "## 完成标准",
       "conclusion=fixed 且 files_changed 全部在 src/ 下,verification 如实记录。外部脚本会做最终回归验证与提交,你不需要也不允许做 git 修改操作。"
     ],

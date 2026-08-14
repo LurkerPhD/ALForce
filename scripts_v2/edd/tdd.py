@@ -33,7 +33,8 @@ def build_task(entry: todo_v2.Entry, root: Path) -> str:
     first_todo = f"{entry.id} [{entry.fail_type}: {', '.join(entry.configs)}]" \
         if entry.configs else entry.id
     return '\n'.join(_load_prompt('tdd', root)).format(
-        first_todo=first_todo)
+        first_todo=first_todo,
+        entry_id=entry.id)
 
 
 

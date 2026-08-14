@@ -86,6 +86,8 @@ _VOLATILE_PATTERNS = [
     re.compile(r"MYSTRAN END\s"),
     re.compile(r"Total CPU time\s*="),
     re.compile(r"The input file is\s"),
+    re.compile(r"MAXIMUM DIAGONAL TERM IN MATRIX"),
+    re.compile(r"MINIMUM DIAGONAL TERM IN MATRIX"),
 ]
 
 _FLOAT_RE = re.compile(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?|[-+]?\d*\.?\d+")

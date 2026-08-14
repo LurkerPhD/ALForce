@@ -11,21 +11,22 @@ Runs every deck referenced by `benchmarks/MYSTRAN_Validation/cases.txt` through
 the MYSTRAN binary and compares the generated `.F06` against a baseline
 directory of golden `.out` files.  This is the same origin/golden model used
 by the NASTRAN-95 EDD benchmark: the pure-Fortran build generates
-`build_mystran/origin/`, and mixed builds compare against it.
+`build_mystran/origin_<mode>/` (for example `origin_debug` or
+`origin_release`), and mixed builds compare against the matching mode.
 
 ## Usage
 
 ```bash
 # Full suite — compare against generated origin
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py \
-  -x path/to/mystran --baseline build_mystran/origin
+  -x path/to/mystran --baseline build_mystran/origin_release
 
 # Runtime-only run — saves every generated .F06 as .out (origin generation)
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/mystran
 
 # Single deck directory
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py \
-  -x path/to/mystran --deck-dir vic/12 --baseline build_mystran/origin
+  -x path/to/mystran --deck-dir vic/12 --baseline build_mystran/origin_release
 
 # Verbose output
 pypy3 .github/skills/mystran-benchmark/scripts/benchmark_mystran.py -x path/to/mystran -v
@@ -38,7 +39,7 @@ Validation suite from `benchmarks/MYSTRAN_Validation/`:
 | Component | Count |
 |-----------|-------|
 | Unique decks run | 470 `.bdf` / `.DAT` files |
-| Generated goldens | 470 `.out` files in `build_mystran/origin` |
+| Generated goldens | 470 `.out` files in `build_mystran/origin_<mode>` |
 
 Comparison strips MYSTRAN version, run-id, timestamp, CPU-time, and absolute
 input-path lines, then performs a line-by-line fuzzy numeric diff.

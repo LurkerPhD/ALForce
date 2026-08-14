@@ -30,7 +30,8 @@ class EddContext:
         self.build_latest = self.target_dir / 'latest'
         self.log_dir = self.target_dir / 'f2c_log'
         self.state_path = self.target_dir / st.STATE_FILE
-        self.origin_dir = self.target_dir / 'origin'
+        mode = getattr(args, 'mode', 'debug')
+        self.origin_dir = self.target_dir / f'origin_{mode}'
 
         # Tuning + builder
         self.tuning = cfg_mod.Tuning.load()

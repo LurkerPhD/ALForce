@@ -359,7 +359,10 @@ class CppSubstringWrite(CppExpression):
 
     The correct way to assign to a substring range (unlike CppSubstringRef
     which is read-only).  Renders as: name.write_substr(lo, hi, value).
-    With array indices: arr[i-1].write_substr(lo, hi, value).
+    With array indices: arr[i-1].write_substr(lo, hi, value) for a 1D
+    character array element, or arr(i, j).write_substr(lo, hi, value) for a
+    multi-dim element (the runtime ``arr<T,N>`` wrapper only supports
+    ``operator()`` for N >= 2).
     """
     name: str = ""
     safe_name: str = ""
@@ -380,8 +383,13 @@ class CppSubstringWrite(CppExpression):
         prefix = self.safe_name
         if self.indices:
             idx_strs = [idx.render(emit_type) for idx in self.indices]
-            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
-            prefix = prefix + "".join(f"[{ci}]" for ci in c_indices)
+            if len(self.indices) == 1:
+                # 1D character array element: flat 0-based `[]` access.
+                prefix = f"{prefix}[({idx_strs[0]}) - 1]"
+            else:
+                # Multi-dim character array element: the runtime `arr<T,N>`
+                # wrapper only supports `operator()` for N >= 2 (1-based).
+                prefix = f"{prefix}({', '.join(idx_strs)})"
         return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
 
 

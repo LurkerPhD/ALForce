@@ -1,0 +1,3 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors EXPAND_MASS_DOFS.f90 converted while MODEL_STUF stays .f03).
+sub.f90

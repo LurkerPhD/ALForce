@@ -400,8 +400,9 @@ class FortranParser(_ExprMixin):
         save = self.pos
         self.advance()  # skip TYPE
         has_dcolon = (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":")
+        has_name = self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
         self.pos = save
-        if has_dcolon:
+        if has_dcolon or has_name:
             unit = self._try_parse_unit(self.parse_type_block)
             if unit:
                 units.append(unit)
@@ -621,8 +622,9 @@ class FortranParser(_ExprMixin):
             return False
         saved_pos = self.pos
         self.advance()  # consume TYPE
-        if self.peek().kind == TokenKind.DELIMITER \
-                and self.peek().value == ":":
+        if (self.peek().kind == TokenKind.DELIMITER
+                and self.peek().value == ":") \
+                or self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             self.pos = saved_pos
             body.append(self.parse_type_block())
             return True

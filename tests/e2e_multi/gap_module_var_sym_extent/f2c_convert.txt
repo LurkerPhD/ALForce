@@ -1,0 +1,4 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors ELMDAT1.f90 converted while PARAMS / DEBUG_PARAMETERS /
+# MODEL_STUF stay native Fortran).
+sub.f90

@@ -1165,7 +1165,8 @@ class FortranParser(_ExprMixin):
             self.peek().value.upper() == "TYPE"):
             saved_pos = self.pos
             self.advance()  # consume TYPE
-            if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":"):
+            if (self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":") \
+                    or self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 self.pos = saved_pos
                 tdecl = self.parse_type_block()
                 body.append(tdecl)

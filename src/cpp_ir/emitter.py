@@ -34,6 +34,15 @@ from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.pipeline_utils import PipelineError
 
 
+def _render_iostat_arg(value) -> str:
+    """Render an IOSTAT target, which is either a plain variable name or a CppExpression."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return value.render()
+
+
 # `emit_type` (type_to_string) is imported lazily inside each use site:
 # abi.types imports cpp_ir types, so a module-level import here would
 # create a cycle when `src.abi.types` is imported directly (the emitter
@@ -412,7 +421,7 @@ def _write_chain_str(stmt, unit, fmt) -> str:
     if stmt.rec:
         chain += f".rec({stmt.rec})"
     if stmt.iostat_var:
-        chain += f".iostat({stmt.iostat_var})"
+        chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     if stmt.advance and stmt.advance.upper() == "NO":
         chain += '.advance("NO")'
     return chain
@@ -421,6 +430,7 @@ def _write_chain_str(stmt, unit, fmt) -> str:
 def _emit_write_label_handling(stmt, chain, item_renders, lines, I) -> None:
     """Emit a WRITE with ERR/END label branches (iostat-aware)."""
     if stmt.iostat_var:
+        iostat_arg = _render_iostat_arg(stmt.iostat_var)
         # With IOSTAT the destructor sets iostat_var at the end of the full
         # expression; use the chain inline (iostat_var is set after `;`).
         if item_renders:
@@ -429,10 +439,10 @@ def _emit_write_label_handling(stmt, chain, item_renders, lines, I) -> None:
             lines.append(I + f"{chain};")
         if stmt.end_label:
             lines.append(
-                I + f"if ({stmt.iostat_var} < 0) goto label_{stmt.end_label};")
+                I + f"if ({iostat_arg} < 0) goto label_{stmt.end_label};")
         if stmt.err_label:
             lines.append(
-                I + f"if ({stmt.iostat_var} != 0) goto label_{stmt.err_label};")
+                I + f"if ({iostat_arg} != 0) goto label_{stmt.err_label};")
     else:
         # No IOSTAT: hold the builder via universal ref to extend lifetime,
         # check ok() after writing.  Block scope so multiple such statements
@@ -465,7 +475,7 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
         for vn in stmt.namelist_vars:
             nml_parts.append(f'.add("{vn}", {vn})')
         if stmt.iostat_var:
-            nml_parts.append(f".iostat({stmt.iostat_var})")
+            nml_parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
         lines.append(I + "".join(nml_parts) + ";")
         return
 
@@ -494,7 +504,7 @@ def _emit_internal_read(stmt, fmt, lines, I) -> None:
     else:
         chain = f"{_RN('_SSCANF')}({stmt.internal_file}, {fmt})"
     if stmt.iostat_var:
-        chain += f".iostat({stmt.iostat_var})"
+        chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     item_renders = [item.render(emit_type)
                     for item in stmt.items if item is not None]
     if stmt.err_label or stmt.end_label:
@@ -530,7 +540,7 @@ def _read_chain_str(stmt, unit, fmt) -> str:
     if stmt.pos:
         chain += f".pos({stmt.pos})"
     if stmt.iostat_var:
-        chain += f".iostat({stmt.iostat_var})"
+        chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     return chain
 
 
@@ -584,7 +594,7 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
     if stmt.blank:
         parts.append(f'.blank("{stmt.blank}")')
     if stmt.iostat_var:
-        parts.append(f".iostat({stmt.iostat_var})")
+        parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")
 
     if stmt.err_label:
         # ERR= branch: execute the OPEN eagerly via exec() so the result can
@@ -638,7 +648,7 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:
             chain += f".{spec_key}({var}.data(), {var}.capacity())"
 
     if stmt.iostat_var:
-        chain += f".iostat({stmt.iostat_var})"
+        chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     if stmt.err_label:
         lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     else:
@@ -654,10 +664,10 @@ def _emit_rewind(stmt: CppRewindStmt, lines: List[str], indent: int) -> None:
         # Use builder with exec() so goto can check result in caller scope
         chain = f"{_RN('rewind')}({stmt.unit})"
         if has_iostat:
-            chain += f".iostat({stmt.iostat_var})"
+            chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
         lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(I + f"{_RN('rewind')}({stmt.unit}).iostat({stmt.iostat_var});")
+        lines.append(I + f"{_RN('rewind')}({stmt.unit}).iostat({_render_iostat_arg(stmt.iostat_var)});")
     else:
         lines.append(I + f"{_RN('rewind')}({stmt.unit});")
 
@@ -671,10 +681,10 @@ def _emit_backspace(stmt: CppBackspaceStmt, lines: List[str], indent: int) -> No
         # Use builder with exec() so goto can check result in caller scope
         chain = f"{_RN('backspace')}({stmt.unit})"
         if has_iostat:
-            chain += f".iostat({stmt.iostat_var})"
+            chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
         lines.append(I + f"if (!{chain}.exec()) goto label_{stmt.err_label};")
     elif has_iostat:
-        lines.append(I + f"{_RN('backspace')}({stmt.unit}).iostat({stmt.iostat_var});")
+        lines.append(I + f"{_RN('backspace')}({stmt.unit}).iostat({_render_iostat_arg(stmt.iostat_var)});")
     else:
         lines.append(I + f"{_RN('backspace')}({stmt.unit});")
 

@@ -162,6 +162,20 @@ def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
     return name.lower()
 
 
+def _lower_iostat_spec(value, ctx: Optional[LowerContext]) -> Union[str, CppExpression]:
+    """Lower an IOSTAT specifier to a C++ variable name or expression.
+
+    The AST→HIR bridge converts ``IOSTAT=ios(1)`` into a typed
+    ``HirArrayRef``; scalar ``IOSTAT=ios`` remains the existing plain
+    string form so the common case stays unchanged.
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        return _cpp_var_name(value, ctx)
+    return lower_expr(value, ctx) or ""
+
+
 def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
     """Resolve I/O unit to a C++ string."""
     if unit is None:
@@ -404,7 +418,7 @@ def _extract_io_specifiers(stmt, ctx):
         else:
             rec_str = str(rec_raw)
 
-    iostat_var = _cpp_var_name(stmt.iostat_var or "", ctx)
+    iostat_var = _lower_iostat_spec(stmt.iostat_var or "", ctx)
     err_label = stmt.err_label or 0
     end_label = stmt.end_label or 0
     advance = getattr(stmt, 'advance', '') or ""
@@ -602,7 +616,7 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
         delim=getattr(stmt, 'delim', '') or '',
         pad=getattr(stmt, 'pad', '') or '',
         blank=getattr(stmt, 'blank', '') or '',
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
         newunit_var=_cpp_var_name(getattr(stmt, 'newunit', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,
     )]
@@ -617,7 +631,7 @@ def _lower_close(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[Cp
     return [CppCloseStmt(
         unit=unit,
         status=getattr(stmt, 'status', '') or '',
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,
     )]
 
@@ -661,7 +675,7 @@ def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStateme
         formatted_var=_var_name(getattr(stmt, 'formatted_var', None)),
         form_var=_var_name(getattr(stmt, 'form_var', None)),
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
@@ -673,7 +687,7 @@ def _lower_rewind(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[C
     return [CppRewindStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
@@ -681,7 +695,7 @@ def _lower_backspace(stmt, unit: str, ctx: Optional[LowerContext] = None) -> Lis
     return [CppBackspaceStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]
 
 
@@ -689,5 +703,5 @@ def _lower_endfile(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[
     return [CppEndfileStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
-        iostat_var=_cpp_var_name(getattr(stmt, 'iostat_var', '') or '', ctx),
+        iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]

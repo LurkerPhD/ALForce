@@ -353,7 +353,7 @@ class CppWriteStmt(CppStatement):
     fmt: str = "*"
     fmt_expr: Optional['CppExpression'] = None
     items: List['CppExpression'] = field(default_factory=list)
-    iostat_var: Optional[str] = None
+    iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
     advance: str = ""
@@ -387,7 +387,7 @@ class CppReadStmt(CppStatement):
     unit: str = ""
     fmt: str = "*"
     items: List['CppExpression'] = field(default_factory=list)
-    iostat_var: Optional[str] = None
+    iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
     rec: Optional[str] = None
@@ -420,7 +420,7 @@ class CppOpenStmt(CppStatement):
     delim: str = ""
     pad: str = ""
     blank: str = ""
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
     newunit_var: str = ""
     err_label: Optional[int] = None
 
@@ -430,7 +430,7 @@ class CppCloseStmt(CppStatement):
     """CLOSE statement."""
     unit: str = ""
     status: str = ""
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
     err_label: Optional[int] = None
 
 
@@ -463,7 +463,7 @@ class CppInquireStmt(CppStatement):
     formatted_var: str = ""
     form_var: str = ""
     err_label: Optional[int] = None
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
 
 
 @dataclass
@@ -471,7 +471,7 @@ class CppRewindStmt(CppStatement):
     """REWIND statement."""
     unit: str = ""
     err_label: Optional[int] = None
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
 
 
 @dataclass
@@ -479,7 +479,7 @@ class CppBackspaceStmt(CppStatement):
     """BACKSPACE statement."""
     unit: str = ""
     err_label: Optional[int] = None
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
 
 
 @dataclass
@@ -487,7 +487,7 @@ class CppEndfileStmt(CppStatement):
     """ENDFILE statement."""
     unit: str = ""
     err_label: Optional[int] = None
-    iostat_var: str = ""
+    iostat_var: Union[str, 'CppExpression'] = ""
 
 
 # ═══════════════════════════════════════════════════════════════════

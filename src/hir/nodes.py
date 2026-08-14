@@ -417,7 +417,7 @@ class HirIoStmt(HirStmt):
     # ── Error handling ──
     err_label: int = 0
     end_label: int = 0
-    iostat_var: str = ""
+    iostat_var: Any = ""
     # ── INQUIRE-specific specifiers (propagated from IoStatement) ──
     exist_var: Any = None
     opened_var: Any = None

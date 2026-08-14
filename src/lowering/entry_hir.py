@@ -92,7 +92,7 @@ def _collect_io_string_refs(node, out: Set[str]) -> None:
     # for an array-element target — strip indices.
     for f in ("internal_file", "iostat_var", "unit", "rec", "pos"):
         v = getattr(node, f, None)
-        if v:
+        if isinstance(v, str) and v:
             _name = str(v).split("(")[0].strip()
             if _name:
                 out.add(_name.lower())

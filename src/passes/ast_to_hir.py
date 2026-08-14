@@ -602,6 +602,9 @@ class FortranASTToHIRPass(Pass):
 
         fmt_expr_raw = node.get("fmt_expr")
         fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
+        raw_iostat_var = node.get("iostat_var", "")
+        iostat_var = self._convert_expr(raw_iostat_var) \
+            if isinstance(raw_iostat_var, dict) else raw_iostat_var
         return HirIoStmt(
             io_type=node.get("io_type", ""),
             unit=raw_unit,
@@ -627,7 +630,7 @@ class FortranASTToHIRPass(Pass):
             **_io_inquire_specs(node),
             err_label=node.get("err_label", 0),
             end_label=node.get("end_label", 0),
-            iostat_var=node.get("iostat_var", ""),
+            iostat_var=iostat_var,
             newunit=node.get("newunit", "") or "",
             advance=node.get("advance", "") or "",
             nml_group=node.get("nml_group", "") or "",

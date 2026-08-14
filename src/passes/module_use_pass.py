@@ -274,9 +274,11 @@ class ModuleUsePass(Pass):
         The defining module stays native Fortran, so its members were never
         collected into ``ctx.module_vars`` / ``ctx.global_symbols``.  Its own
         declaration is the only authority for an imported variable's type, so
-        read it from the module's source file (a sibling of the converted
-        units in the same directory).  Missing modules degrade to no type info
-        (the historical behavior) rather than failing the pass.
+        read it from the module's source file.  Sources are located by
+        searching each converted unit's own directory tree recursively, so a
+        module defined in a subdirectory of the converted unit is still found.
+        Missing modules degrade to no type info (the historical behavior)
+        rather than failing the pass.
         """
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
@@ -296,18 +298,28 @@ class ModuleUsePass(Pass):
             return {}
 
         result: Dict[str, Dict[str, Any]] = {}
-        scan_dirs = {os.path.dirname(hu.source_file)
+        remaining = set(external_names)
+        unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
-        for d in sorted(scan_dirs):
-            if not os.path.isdir(d):
-                continue
-            for fn in sorted(os.listdir(d)):
-                path = os.path.join(d, fn)
-                if not is_fortran_file(path) or path in converted_paths:
-                    continue
-                for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
-                    if mname in external_names and mname not in result:
-                        result[mname] = vars_
+
+        # Recurse each converted unit's own directory tree: a module defined in
+        # a subdirectory of the converted unit is still part of its project
+        # tree and must be discoverable (the cross-directory variant).
+        # ``dirs.sort()`` keeps the walk deterministic (sorted filenames alone
+        # do not order the subdirectory descent).
+        for d in sorted(unit_dirs):
+            for root, dirs, filenames in os.walk(d):
+                dirs.sort()
+                for fn in sorted(filenames):
+                    path = os.path.join(root, fn)
+                    if not is_fortran_file(path) or path in converted_paths:
+                        continue
+                    for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
+                        if mname in remaining:
+                            result[mname] = vars_
+                            remaining.discard(mname)
+            if not remaining:
+                break
         return result
 
     def _scan_module_vars_in_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:

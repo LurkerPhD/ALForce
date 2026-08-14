@@ -1,0 +1,7 @@
+# Only sub.f90 is converted to C++; kind_mod.f90, mod.f90 and driver.f90 stay
+# native Fortran.  kind_mod.f90 and mod.f90 are passed to the pipeline so
+# ModuleUsePass can re-parse gap_model_mod's source and resolve ME's type
+# (mirrors MODEL_STUF staying .f03 while EXPAND_MASS_DOFS.f90 is converted).
+kind_mod.f90
+mod.f90
+sub.f90

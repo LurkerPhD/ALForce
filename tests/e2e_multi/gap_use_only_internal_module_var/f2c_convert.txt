@@ -1,0 +1,7 @@
+# Both mod.f90 and sub.f90 are converted — the module is present in the
+# pipeline input (internal), mirroring SCONTR / IOUNT1 / PARAMS / MODEL_STUF
+# being passed to run_pipeline.py.  In the mixed build the module stays
+# native Fortran (see CMakeLists.txt), so sub.cpp's bare unmangled
+# `fatal_err` reference has no extern declaration → BUILD_FAIL.
+mod.f90
+sub.f90

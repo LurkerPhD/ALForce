@@ -1,0 +1,4 @@
+# Only sub/sub.f90 is converted to C++; mod/sibling_mod.f90 and driver.f90
+# stay native Fortran (mirrors ARPACK_INFO_MSG.f90 converted while SCONTR /
+# IOUNT1 / PARAMS / MODEL_STUF stay native in a SIBLING directory).
+sub.f90

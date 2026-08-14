@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; mod.f90 (defining the allocatable arrays
+# DT, PRESS) and driver.f90 stay native Fortran, mirroring ELMDAT2.f90 being
+# converted while MODEL_STUF stays a native .f03 stem in the MYSTRAN mixed
+# build.
+sub.f90

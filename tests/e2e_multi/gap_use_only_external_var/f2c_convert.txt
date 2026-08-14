@@ -1,0 +1,3 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors ARPACK_INFO_MSG.f90 converted while SCONTR stays .f03).
+sub.f90

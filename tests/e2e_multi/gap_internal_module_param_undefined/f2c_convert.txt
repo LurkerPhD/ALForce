@@ -1,0 +1,7 @@
+# Both mod.f90 and sub.f90 are converted — the module is present in the
+# pipeline input (internal), mirroring CONSTANTS_1 being passed to
+# run_pipeline.py.  In the mixed build the module stays native Fortran (see
+# CMakeLists.txt), so sub.cpp's `extern f2c_r8 zero_` has no matching
+# definition (CONSTANTS_1.cpp is an empty pure-data module) → BUILD_FAIL.
+mod.f90
+sub.f90

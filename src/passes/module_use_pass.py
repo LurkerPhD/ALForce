@@ -55,6 +55,13 @@ class ModuleUsePass(Pass):
         # outside this set is an external (native-Fortran) module.
         converted_modules = {hu.name.lower() for hu in h_units
                              if hu.kind == HirUnitKind.MODULE}
+        # Module name → file_id, to distinguish a USE that references a module
+        # lowered into the SAME translation unit (same file_id → the variable
+        # definition and reference share one .cpp) from a cross-file USE (the
+        # variable's symbol is provided by another object — native Fortran in a
+        # mixed build, or the module's own .cpp in full conversion).
+        module_file_map = {hu.name.lower(): hu.file_id for hu in h_units
+                           if hu.kind == HirUnitKind.MODULE}
         # Variable types of modules that are referenced via USE but NOT
         # converted (they stay native Fortran): read from their own source.
         external_module_vars = self._collect_external_module_vars(
@@ -64,7 +71,7 @@ class ModuleUsePass(Pass):
             self._scan_hir_use(hu, module_use_map, module_rename_map,
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
-                               converted_modules)
+                               converted_modules, module_file_map)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -183,7 +190,8 @@ class ModuleUsePass(Pass):
                        module_visibility: Dict[str, Dict[str, str]] = None,
                        external_module_vars: Dict[str, Dict[str, Any]] = None,
                        external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = None,
-                       converted_modules: Set[str] = None) -> None:
+                       converted_modules: Set[str] = None,
+                       module_file_map: Dict[str, str] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -201,6 +209,8 @@ class ModuleUsePass(Pass):
             external_module_use = {}
         if converted_modules is None:
             converted_modules = set()
+        if module_file_map is None:
+            module_file_map = {}
 
         for stmt in hu.body:
             if not isinstance(stmt, HirUseStmt):
@@ -239,22 +249,44 @@ class ModuleUsePass(Pass):
                         f"USE of external module '{module_name}' imports "
                         f"variables whose types could not be resolved "
                         f"(module source not found or unparseable)")
+            elif module_file_map.get(module_name) != hu.file_id:
+                # USE of a module that IS converted, but lowered into a DIFFERENT
+                # translation unit (cross-file).  Its variable's linker symbol is
+                # the Fortran-mangled module symbol — provided either by the
+                # module's own .cpp (full conversion) or by the native Fortran
+                # object (mixed build, where the module's stem stays native).
+                # Either way the reference must be mangled + extern-declared,
+                # exactly like an external module; a bare identifier would fail
+                # to link against the native-Fortran object.  PARAMETERs are
+                # excluded — they lower to file-scope C++ constants (bare name,
+                # shared via the header), not to module-mangled storage.
+                cpp_type_map = {
+                    mv["name"]: mv["cpp_type"] for mv in mod_vars
+                    if mv.get("name") and mv.get("cpp_type") is not None
+                    and not mv.get("is_parameter")
+                }
+                if cpp_type_map:
+                    self._record_external_module_imports(
+                        key, stmt, module_name, cpp_type_map, external_module_use)
 
         # Recurse into CONTAINS
         for child in getattr(hu, 'contains', []):
             self._scan_hir_use(child, module_use_map, module_rename_map,
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
-                               converted_modules)
+                               converted_modules, module_file_map)
 
     def _record_external_module_imports(self, key, stmt, module_name,
                                         ext_vars, external_module_use) -> None:
-        """Record USE-imported variables of an external (unconverted) module.
+        """Record USE-imported variables whose symbol lives in another TU.
 
-        The ONLY-list / rename-pairs are the authoritative statement of what
-        this unit imports; the external module's own declaration supplies the
-        C++ type.  Lowering uses this to emit ``extern T F2C_ABI_MODULE(...)``
-        and to reference the Fortran-mangled linker symbol.
+        Applies to (a) external (unconverted) modules and (b) converted modules
+        that lower into a different translation unit than the using unit.  The
+        ONLY-list / rename-pairs are the authoritative statement of what this
+        unit imports; ``ext_vars`` maps original-name → C++ type (from the
+        module's own declaration).  Lowering uses this to emit
+        ``extern T F2C_ABI_MODULE(...)`` and to reference the Fortran-mangled
+        linker symbol.
         """
         for local, orig in stmt.rename_pairs:
             local = (local or "").lower()

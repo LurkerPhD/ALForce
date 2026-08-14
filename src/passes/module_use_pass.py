@@ -275,10 +275,13 @@ class ModuleUsePass(Pass):
         collected into ``ctx.module_vars`` / ``ctx.global_symbols``.  Its own
         declaration is the only authority for an imported variable's type, so
         read it from the module's source file.  Sources are located by
-        searching each converted unit's own directory tree recursively, so a
-        module defined in a subdirectory of the converted unit is still found.
-        Missing modules degrade to no type info (the historical behavior)
-        rather than failing the pass.
+        searching, in decreasing order of specificity: (1) each converted
+        unit's own directory tree recursively, so a module defined in the same
+        directory or a subdirectory of the converted unit is found; and, if a
+        referenced module is still unresolved, (2) the parent directory tree of
+        each converted unit, so a module defined in a SIBLING directory (same
+        parent, different child) is found.  Missing modules degrade to no type
+        info (the historical behavior) rather than failing the pass.
         """
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
@@ -302,24 +305,42 @@ class ModuleUsePass(Pass):
         unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
 
-        # Recurse each converted unit's own directory tree: a module defined in
-        # a subdirectory of the converted unit is still part of its project
-        # tree and must be discoverable (the cross-directory variant).
-        # ``dirs.sort()`` keeps the walk deterministic (sorted filenames alone
-        # do not order the subdirectory descent).
-        for d in sorted(unit_dirs):
-            for root, dirs, filenames in os.walk(d):
-                dirs.sort()
-                for fn in sorted(filenames):
-                    path = os.path.join(root, fn)
-                    if not is_fortran_file(path) or path in converted_paths:
-                        continue
-                    for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
-                        if mname in remaining:
-                            result[mname] = vars_
-                            remaining.discard(mname)
-            if not remaining:
-                break
+        def _scan_roots(roots) -> None:
+            """Walk each root recursively, matching module names as found.
+
+            ``dirs.sort()`` keeps the walk deterministic (sorted filenames
+            alone do not order the subdirectory descent).  Stops early once
+            every referenced external module has been resolved.
+            """
+            for d in sorted(roots):
+                if not d or not os.path.isdir(d):
+                    continue
+                for root, dirs, filenames in os.walk(d):
+                    dirs.sort()
+                    for fn in sorted(filenames):
+                        path = os.path.join(root, fn)
+                        if not is_fortran_file(path) or path in converted_paths:
+                            continue
+                        for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
+                            if mname in remaining:
+                                result[mname] = vars_
+                                remaining.discard(mname)
+                if not remaining:
+                    break
+
+        # Tier 1 — each converted unit's own directory tree: a module defined
+        # in the unit's own directory or a subdirectory of it lives here (the
+        # same-directory and cross-directory variants).
+        _scan_roots(unit_dirs)
+
+        # Tier 2 — the enclosing project tree: a module defined in a SIBLING
+        # directory of a converted unit shares the unit's parent directory and
+        # is unreachable from the unit's own tree.  Escalate to the parent
+        # directories only when tier 1 left some modules unresolved, so the
+        # tightly-scoped tier-1 search (and its name-collision safety) is
+        # preserved for the common cases.
+        if remaining:
+            _scan_roots({os.path.dirname(d) for d in unit_dirs})
         return result
 
     def _scan_module_vars_in_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:

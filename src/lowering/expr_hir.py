@@ -23,9 +23,10 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
+    is_integer_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
-from src.intrinsics import runtime_name as _rn
+from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
 
 
@@ -695,6 +696,70 @@ _SUBSTR_COMPARE_RUNTIME = {
     ">": "STR_GT", ">=": "STR_GE", "/=": "STR_NE",
 }
 
+# Fortran integer + - * wrap around (two's-complement); C++ signed overflow
+# is UB.  These ops are routed through the runtime helpers when both operands
+# resolve to the SAME integer kind — mixed-kind operands keep C++'s usual
+# arithmetic conversions (and its kind-promotion semantics) instead.
+_INT_WRAP_OPS = ("+", "-", "*")
+_INT_WRAP_RUNTIME = {"+": F2C_IADD, "-": F2C_ISUB, "*": F2C_IMUL}
+
+
+def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
+    """Best-effort scalar C++ type of a HIR expression.
+
+    Returns the element type for array references and the operand type for
+    binary/unary arithmetic.  Returns ``None`` when the type cannot be
+    resolved — callers then fall back to plain C++ operators (no wrap).
+    Types come from the symbol table (the semantic authority), never from
+    re-deriving them off the HIR.
+    """
+    from src.hir.nodes import (
+        HirVariable, HirArrayRef, HirLiteral, HirBinaryOp, HirUnaryOp,
+    )
+    if expr is None:
+        return None
+    if isinstance(expr, HirLiteral):
+        if getattr(expr, "lit_type", "") == "INTEGER":
+            return CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
+        return None
+    if isinstance(expr, HirVariable):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None or sym.cpp_type is None:
+            return None
+        # COMMON scalar members lower to common_ref<T> (not the logical T)
+        # and Cray pointees to a dereferenced pointer — their actual C++ type
+        # differs from sym.cpp_type, so wrap-around (which needs both operands
+        # to lower to the SAME C++ type for template deduction) must not apply.
+        if sym.is_common or sym.is_cray_pointee:
+            return None
+        t = sym.cpp_type
+        if isinstance(t, _CAT):  # array name → element type
+            t = t.element_type
+        return t if isinstance(t, CppFundamentalType) else None
+    if isinstance(expr, HirArrayRef):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None or sym.cpp_type is None:
+            return None
+        if sym.is_cray_pointee:
+            return None
+        t = sym.cpp_type
+        if isinstance(t, _CAT):  # CppArrayType → element type
+            t = t.element_type
+        return t if isinstance(t, CppFundamentalType) else None
+    if isinstance(expr, HirBinaryOp):
+        if expr.op in ("+", "-", "*", "/", "**"):
+            lt = _hir_expr_cpp_type(expr.left, ctx)
+            rt = _hir_expr_cpp_type(expr.right, ctx)
+            # Same-kind arithmetic keeps the kind; otherwise unknown.
+            if lt is not None and lt == rt:
+                return lt
+        return None
+    if isinstance(expr, HirUnaryOp):
+        if expr.op == "-":
+            return _hir_expr_cpp_type(expr.operand, ctx)
+        return None
+    return None
+
 
 def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
@@ -735,6 +800,23 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
             args=[left, right],
             is_intrinsic=True,
         )
+
+    # Fortran integer + - * wrap around (two's-complement).  C++ signed
+    # overflow is UB, so route same-kind integer arithmetic through the
+    # runtime helpers — this keeps overflow from being optimized away
+    # (e.g. `a - b < 0` → `a < b` under -O2/-O3), which changes the branch
+    # taken by an arithmetic IF.  Only when both operands resolve to the
+    # SAME integer kind; mixed-kind / unresolved operands keep the plain
+    # C++ operator (usual arithmetic conversions).
+    if op in _INT_WRAP_OPS:
+        lt = _hir_expr_cpp_type(expr.left, ctx)
+        rt = _hir_expr_cpp_type(expr.right, ctx)
+        if (lt is not None and rt is not None
+                and is_integer_cpp_type(lt) and lt == rt):
+            return CppFunctionCall(
+                name=_INT_WRAP_RUNTIME[op],
+                args=[left, right],
+            )
 
     cpp_op = _FORTRAN_OP_MAP.get(op)
     if cpp_op is None:

@@ -64,6 +64,26 @@ def is_i8_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "f2c_i8"
 
 
+# Fortran integer kinds: default ``f2c_integer`` plus every explicit
+# INTEGER*N fundamental (N = 1/2/4/8/16).  The rendered names are the
+# authoritative mapping from src/type_mapping.py; pinning them here (same
+# layer as ``is_i8_cpp_type``) keeps integer-kind identity a structural
+# predicate instead of a rendered-name substring judgment.
+_INTEGER_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_integer", "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8", "f2c_i16",
+})
+
+
+def is_integer_cpp_type(t) -> bool:
+    """Check if a CppType is a Fortran integer fundamental type.
+
+    Covers the default-kind ``f2c_integer`` and every explicit integer kind.
+    Structural predicate (sibling of ``is_char_cpp_type`` / ``is_i8_cpp_type``)
+    so lowering never compares rendered type-name text to decide integer-ness.
+    """
+    return isinstance(t, CppFundamentalType) and t.name in _INTEGER_FUNDAMENTAL_NAMES
+
+
 # ── Fundamental types ───────────────────────────────────────────────
 
 @dataclass

@@ -204,6 +204,18 @@ FORTRAN_INTRINSIC_TO_C = {
     "_INQUIRE":        "f2c::inquire",
 }
 
+# ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
+# Fortran integer + - * follow two's-complement wrap-around semantics, while
+# C++ signed overflow is UB.  Lowering (src/lowering/expr_hir.py) routes
+# same-kind integer + - * through these runtime helpers (defined in
+# src/runtime/common.h) to preserve Fortran semantics at every optimization
+# level.  Kept out of FORTRAN_INTRINSIC_TO_C on purpose: these are operator
+# semantics, not intrinsic names, so a user function literally named
+# IADD/ISUB/IMUL must still resolve as a user function via runtime_name().
+F2C_IADD = "f2c::iadd"
+F2C_ISUB = "f2c::isub"
+F2C_IMUL = "f2c::imul"
+
 # ── Complete set of Fortran intrinsic names handled by deepf2c ────
 # This is the union of:
 #   - FORTRAN_INTRINSIC_TO_C keys (mapped to runtime C++ functions)

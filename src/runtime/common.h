@@ -571,6 +571,29 @@ constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
     return i;
 }
 
+// ── Fortran integer arithmetic (wrap-around) ──────────────────────
+// Fortran integer + - * are two's-complement wrap-around, but C++ signed
+// overflow is undefined behaviour — under -O2/-O3 the compiler may rewrite
+// `a - b < 0` into `a < b` (valid only when overflow cannot happen), which
+// changes the branch taken (e.g. arithmetic IF).  Lowering routes same-kind
+// integer + - * through these helpers: they compute in the unsigned domain
+// and cast back, which is well-defined and matches Fortran semantics.
+template <typename T>
+constexpr T iadd(T a, T b) {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
+}
+template <typename T>
+constexpr T isub(T a, T b) {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
+}
+template <typename T>
+constexpr T imul(T a, T b) {
+    using U = typename std::make_unsigned<T>::type;
+    return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
+}
+
 // ── Hollerith constant helper ──────────────────────────────
 // Packs characters from a string literal into the target type,
 // preserving the bit pattern (as Fortran does).

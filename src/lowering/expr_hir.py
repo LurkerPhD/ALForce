@@ -704,6 +704,25 @@ _INT_WRAP_OPS = ("+", "-", "*")
 _INT_WRAP_RUNTIME = {"+": F2C_IADD, "-": F2C_ISUB, "*": F2C_IMUL}
 
 
+def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
+    """Wrap a pure integer-literal expression in ``f2c_integer(...)``.
+
+    A bare C++ integer literal is ``int`` (4 bytes) even under
+    ``F2C_INTEGER_IS_I8``, whereas a Fortran integer literal has the file's
+    default INTEGER kind (``f2c_integer``, 8 bytes there).  The wrap-around
+    helpers ``f2c::iadd/isub/imul`` are single-kind templates
+    (``template <typename T> T iadd(T, T)``), so a bare literal would make
+    template deduction fail against an ``f2c_integer`` operand — the widened
+    literal keeps the emitted expression's C++ type consistent with the kind
+    that ``_hir_expr_cpp_type`` assigned to it.
+    """
+    if e is None:
+        return None
+    if CppF2CArg._is_integer_literal_expr(e):
+        return CppFunctionCall(name=F2C_INTEGER_CTOR, args=[e])
+    return e
+
+
 def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
     """Best-effort scalar C++ type of a HIR expression.
 
@@ -815,7 +834,7 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
                 and is_integer_cpp_type(lt) and lt == rt):
             return CppFunctionCall(
                 name=_INT_WRAP_RUNTIME[op],
-                args=[left, right],
+                args=[_widen_int_literal(left), _widen_int_literal(right)],
             )
 
     cpp_op = _FORTRAN_OP_MAP.get(op)

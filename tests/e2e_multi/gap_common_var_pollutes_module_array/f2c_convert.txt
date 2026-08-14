@@ -1,0 +1,9 @@
+# All three files are passed to the pipeline (internal), mirroring
+# BANDIT_BLOCK_DATA.f90 (COMMON INTEGER ME), MODEL_STUF.f03 (REAL ALLOCATABLE
+# ME), and EXPAND_MASS_DOFS.f90 (USE MODEL_STUF, ONLY: ME) all being passed to
+# run_pipeline.py.  In the mixed build mod.f90 stays native Fortran (see
+# CMakeLists.txt), so sub.cpp's bare `me` reference has no extern declaration
+# → BUILD_FAIL.
+common.f90
+mod.f90
+sub.f90

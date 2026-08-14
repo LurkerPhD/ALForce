@@ -289,14 +289,14 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     base = ft.base.upper()
 
     # TYPE(name) → CppNamedType
-    # Fortran is case-insensitive: the derived-type name must be normalized to
-    # lowercase so it matches the struct name produced by ast_to_hir /
-    # symbol_collector (both `.lower()`), otherwise a TYPE(XXX) reference whose
-    # name contains uppercase letters would emit `XXX` against `struct xxx`.
+    # This is a pure syntactic mapping: the derived-type name is preserved
+    # verbatim (case and all).  Case-folding to the lowercase C++ struct name
+    # is a name-resolution concern, performed by the declaration/HIR layers
+    # (ast_to_hir / symbol_collector / type_decl_pass), never here.
     if base.startswith("TYPE("):
         m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base
-        return CppNamedType(name=name.lower())
+        return CppNamedType(name=name)
 
     # CHARACTER / CHARACTER*N → CppStringType (or CppArrayType if is_array)
     if base == "CHARACTER" or base.startswith("CHARACTER*"):

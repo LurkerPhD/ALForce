@@ -1493,6 +1493,12 @@ class FortranASTToHIRPass(Pass):
             if cl > 0:
                 return CppStringType(length=cl)
             return None
+        if vt_upper.startswith("TYPE(") and vt_upper.endswith(")"):
+            # Derived-type reference: the C++ struct is emitted with a
+            # lowercase name (see the HirStructureDef conversion below), so
+            # normalize the reference to match — Fortran type names are
+            # case-insensitive.
+            return CppNamedType(name=var_type[5:-1].strip().lower())
         if not vt_upper or is_meta:
             return None
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags

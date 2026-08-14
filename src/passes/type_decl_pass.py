@@ -11,7 +11,7 @@ from typing import Dict, List
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
-    CppTemplateType, KIND_PTR_ARRAY,
+    CppTemplateType, CppNamedType, KIND_PTR_ARRAY,
 )
 from src.cpp_ir.nodes import CppStructDef, CppStructMember
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, ptr_array_type_name
@@ -118,6 +118,10 @@ class TypeDeclPass(Pass):
             if isinstance(char_len, int) and char_len > 0:
                 return CppStringType(length=char_len)
             return CppStringType(length=0)
+        if ft.upper().startswith("TYPE(") and ft.upper().endswith(")"):
+            # Derived-type reference: normalize to the lowercase C++ struct
+            # name (matching the HirStructureDef name emitted for the type).
+            return CppNamedType(name=ft[5:-1].strip().lower())
         ft_obj = FortranType.from_decl(ft, kind, length if not cl else -1)
         return fortran_to_cpp_type(ft_obj, flags)
 
@@ -176,8 +180,15 @@ class TypeDeclPass(Pass):
                 continue
             members = []
             for m in stmt.members:
-                ft = FortranType.from_decl(m.var_type, m.kind, m.char_len)
-                cpp_elem = fortran_to_cpp_type(ft, flags)
+                if (m.var_type.upper().startswith("TYPE(")
+                        and m.var_type.upper().endswith(")")):
+                    # Nested derived-type member: normalize to the lowercase
+                    # C++ struct name so it matches the referenced struct.
+                    cpp_elem = CppNamedType(
+                        name=m.var_type[5:-1].strip().lower())
+                else:
+                    ft = FortranType.from_decl(m.var_type, m.kind, m.char_len)
+                    cpp_elem = fortran_to_cpp_type(ft, flags)
                 extents = []
                 for d in m.dimension:
                     if isinstance(d, list) and len(d) >= 2:

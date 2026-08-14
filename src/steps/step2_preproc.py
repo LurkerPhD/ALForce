@@ -32,6 +32,8 @@ def _is_fixed_format(filepath: str) -> bool:
         # as the keyword COMPLEX rather than as a comment marker.
         _FORT_C_KEYWORDS = {'CONTAINS', 'CALL', 'COMMON', 'COMPLEX', 'CHARACTER',
                             'CYCLE', 'CLOSE', 'CONTINUE', 'CASE'}
+        _FORT_C_CONSTRUCTS = {'DO', 'IF', 'SELECT', 'WHERE', 'FORALL',
+                              'INTERFACE', 'BLOCK', 'ASSOCIATE', 'TYPE'}
         try:
             with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
                 for line in f:
@@ -42,6 +44,21 @@ def _is_fixed_format(filepath: str) -> bool:
                         # ``COMPLEX(KIND=8),`` is reduced to ``COMPLEX``.
                         stem = re.match(r'[A-Z_]+', word)
                         keyword = stem.group(0) if stem else word
+                        # ``name:DO`` / ``name:IF`` with no whitespace is a
+                        # free-form construct label, not a fixed-format
+                        # comment whose leading C happens to be a construct
+                        # name (``check:DO`` → word == 'check:DO').
+                        if ':' in word:
+                            tail = word.split(':', 1)[1]
+                            if tail and tail.split('(', 1)[0] in _FORT_C_CONSTRUCTS:
+                                continue
+                        # ``check: do`` — the construct keyword is the NEXT
+                        # whitespace-separated token.
+                        tokens = stripped.split()
+                        if len(tokens) >= 2 and tokens[0].endswith(':'):
+                            next_tok = tokens[1].split('(', 1)[0].upper()
+                            if next_tok in _FORT_C_CONSTRUCTS:
+                                continue
                         if keyword not in _FORT_C_KEYWORDS:
                             return True
         except OSError:

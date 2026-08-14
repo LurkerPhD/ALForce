@@ -338,8 +338,10 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     mangled linker symbol ``F2C_ABI_MODULE(mod, name)`` (via ``CppVariableRef``
     with ``module_name`` set) instead of a bare identifier.
 
-    Returns a ``CppVariableRef`` carrying the mangled symbol, or ``None`` when
-    *name* is not a USE-imported external-module variable in the current unit.
+    Returns a ``CppVariableRef`` carrying the mangled symbol, a ``CppLiteral``
+    when *name* is a USE-imported PARAMETER constant (inlined — Fortran emits
+    no link symbol for named constants), or ``None`` when *name* is not a
+    USE-imported external-module variable in the current unit.
     """
     if ctx is None:
         return None
@@ -347,6 +349,10 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
     if info is None:
         return None
+    # PARAMETER constants are inlined at every use site (no link symbol).
+    if info.get("is_parameter") and info.get("init_value") is not None:
+        return CppLiteral(
+            value=info["init_value"], lit_type=info.get("lit_type", ""))
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 

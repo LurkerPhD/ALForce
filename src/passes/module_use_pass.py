@@ -17,6 +17,7 @@ Populates:
 
 from __future__ import annotations
 import os
+import re
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -307,20 +308,37 @@ class ModuleUsePass(Pass):
         that lower into a different translation unit than the using unit.  The
         ONLY-list / rename-pairs are the authoritative statement of what this
         unit imports; ``ext_vars`` maps original-name → C++ type (from the
-        module's own declaration).  Lowering uses this to emit
-        ``extern T F2C_ABI_MODULE(...)`` and to reference the Fortran-mangled
-        linker symbol.
+        module's own declaration) or, for external modules, an info dict
+        ``{cpp_type, is_parameter, init_value, lit_type}``.  Lowering uses this
+        to emit ``extern T F2C_ABI_MODULE(...)`` and to reference the
+        Fortran-mangled linker symbol; a PARAMETER constant is inlined at its
+        use sites instead (no link symbol exists).
         """
         for local, orig in stmt.rename_pairs:
             local = (local or "").lower()
             orig = (orig or "").lower()
-            cpp_type = ext_vars.get(orig)
+            entry = ext_vars.get(orig)
+            if entry is None:
+                continue
+            if isinstance(entry, dict):
+                cpp_type = entry.get("cpp_type")
+                is_param = entry.get("is_parameter", False)
+                init_value = entry.get("init_value")
+                lit_type = entry.get("lit_type", "")
+            else:
+                cpp_type = entry
+                is_param = False
+                init_value = None
+                lit_type = ""
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
             external_module_use.setdefault(key, {})[local] = {
                 "module": module_name,
                 "name": orig,
                 "cpp_type": cpp_type,
+                "is_parameter": is_param,
+                "init_value": init_value,
+                "lit_type": lit_type,
             }
 
     def _collect_external_module_vars(self, ctx, converted_modules: Set[str]) -> Dict[str, Dict[str, Any]]:
@@ -399,7 +417,12 @@ class ModuleUsePass(Pass):
         return result
 
     def _scan_module_vars_in_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
-        """Parse one unconverted Fortran file; return ``{module → {var → CppType}}``."""
+        """Parse one unconverted Fortran file; return ``{module → {var → info}}``.
+
+        Each ``info`` is ``{cpp_type, is_parameter, init_value, lit_type}``;
+        for PARAMETER constants ``init_value`` holds the inlined C++ literal
+        (``None`` when the initializer is not a scalar literal).
+        """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
         from src.ast_nodes import Module as _ASTModule, Declaration as _ASTDeclaration
@@ -428,6 +451,7 @@ class ModuleUsePass(Pass):
             for stmt in getattr(unit, 'body', []):
                 if not isinstance(stmt, _ASTDeclaration):
                     continue
+                stmt_attrs = [a.upper() for a in getattr(stmt, 'attributes', []) or []]
                 for vi in getattr(stmt, 'variables', []):
                     vname = (getattr(vi, 'name', '') or '').lower()
                     if not vname:
@@ -439,27 +463,86 @@ class ModuleUsePass(Pass):
                                                   stmt.length, dims), flags)
                     except Exception:
                         continue
-                    if cpp_type is not None and not is_void_cpp_type(cpp_type):
-                        # Deferred-shape (``:`` bounds) module variables are
-                        # ALLOCATABLE/POINTER arrays → native-Fortran descriptor.
-                        deferred = any(
-                            (isinstance(d, str) and d.strip() == ':')
-                            or (isinstance(d, (list, tuple)) and ':' in d)
-                            for d in dims)
-                        if (deferred and isinstance(cpp_type, CppArrayType)
-                                and not cpp_type.is_assumed_shape):
-                            cpp_type = CppArrayType(
-                                element_type=cpp_type.element_type,
-                                extents=list(cpp_type.extents),
-                                lower_bounds=list(cpp_type.lower_bounds),
-                                is_c_array=cpp_type.is_c_array,
-                                is_assumed_size=cpp_type.is_assumed_size,
-                                is_assumed_shape=True,
-                                view_base=cpp_type.view_base)
-                        vars_[vname] = cpp_type
+                    if cpp_type is None or is_void_cpp_type(cpp_type):
+                        continue
+                    # Deferred-shape (``:`` bounds) module variables are
+                    # ALLOCATABLE/POINTER arrays → native-Fortran descriptor.
+                    deferred = any(
+                        (isinstance(d, str) and d.strip() == ':')
+                        or (isinstance(d, (list, tuple)) and ':' in d)
+                        for d in dims)
+                    if (deferred and isinstance(cpp_type, CppArrayType)
+                            and not cpp_type.is_assumed_shape):
+                        cpp_type = CppArrayType(
+                            element_type=cpp_type.element_type,
+                            extents=list(cpp_type.extents),
+                            lower_bounds=list(cpp_type.lower_bounds),
+                            is_c_array=cpp_type.is_c_array,
+                            is_assumed_size=cpp_type.is_assumed_size,
+                            is_assumed_shape=True,
+                            view_base=cpp_type.view_base)
+                    # A PARAMETER (compile-time) constant emits no link-time
+                    # symbol — Fortran inlines it at every use site.  Record
+                    # its literal value so lowering can inline it instead of
+                    # emitting an extern reference (which would be unresolved).
+                    is_param = (getattr(stmt, 'var_type', '') or '').upper() == "PARAMETER" \
+                        or "PARAMETER" in stmt_attrs
+                    init_str = None
+                    lit_type = ""
+                    if is_param:
+                        init_str, lit_type = self._ast_param_init_to_cpp(
+                            getattr(vi, 'initial_value', None))
+                    vars_[vname] = {
+                        "cpp_type": cpp_type,
+                        "is_parameter": is_param,
+                        "init_value": init_str,
+                        "lit_type": lit_type,
+                    }
             if vars_:
                 result[mname] = vars_
         return result
+
+    def _ast_param_init_to_cpp(self, init_node) -> Tuple[Optional[str], str]:
+        """Render a PARAMETER initializer (AST) to ``(C++ literal, lit_type)``.
+
+        Only scalar literals and simple unary negation are inlined — anything
+        more complex (binary expressions, intrinsic calls, array constructors)
+        returns ``(None, "")`` so the caller keeps the historical extern path
+        (a loud link failure) instead of emitting a wrong constant.
+        """
+        from src.ast_nodes import Literal as _ASTLiteral, UnaryOp as _ASTUnaryOp
+        if init_node is None:
+            return None, ""
+        if isinstance(init_node, _ASTUnaryOp):
+            if (init_node.op or "").strip() != "-":
+                return None, ""
+            inner_str, lit_type = self._ast_param_init_to_cpp(init_node.operand)
+            if inner_str is None or inner_str.startswith("-"):
+                return None, ""
+            return "-" + inner_str, lit_type
+        if not isinstance(init_node, _ASTLiteral):
+            return None, ""
+        lit_type = (init_node.lit_type or "").upper()
+        value = init_node.value
+        if lit_type == "INTEGER":
+            return str(value), "INTEGER"
+        if lit_type in ("REAL", "DOUBLE"):
+            v = re.sub(r'_[a-zA-Z_]\w*$', '', str(value))  # strip KIND suffix
+            if "." not in v and "e" not in v.lower():
+                v += ".0"
+            return v, lit_type
+        if lit_type == "LOGICAL":
+            sv = str(value).upper()
+            return ("true" if sv in (".TRUE.", ".T.", "TRUE") else "false"), "LOGICAL"
+        if lit_type == "CHARACTER":
+            s = str(value)
+            if (s.startswith("'") and s.endswith("'")) \
+                    or (s.startswith('"') and s.endswith('"')):
+                q = s[0]
+                s = s[1:-1].replace(q * 2, q)
+            s = s.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{s}"', "CHARACTER"
+        return None, ""
 
     def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
         """Compute imported names and rename updates for one USE statement."""

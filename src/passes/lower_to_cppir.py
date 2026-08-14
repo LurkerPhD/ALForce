@@ -625,6 +625,11 @@ class LowerToCppIRPass(Pass):
                 name = info["name"]
                 module = info["module"]
                 cpp_type = info["cpp_type"]
+                # A PARAMETER constant inlines at its use sites and emits no
+                # link-time symbol, so it must NOT get an extern declaration
+                # (that would be an unresolved reference at link time).
+                if info.get("is_parameter") and info.get("init_value") is not None:
+                    continue
                 if is_void_cpp_type(cpp_type):
                     continue
                 if (module, name) in seen:

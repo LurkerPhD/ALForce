@@ -1398,6 +1398,26 @@ def _lower_implied_do_ref(expr, start, end, step) -> CppExpression:
                            is_intrinsic=True)
 
 
+def _implied_do_var_type(var_name: str, ctx: LowerContext) -> str:
+    """C++ type of an implied-DO loop variable.
+
+    The loop variable is a Fortran INTEGER scalar (explicit or implicit),
+    whose C++ type is ``f2c_integer`` — 8 bytes under ``-i8``.  Emitting the
+    lambda parameter as a bare ``int`` mismatches that kind, so a body that
+    uses the variable in same-kind integer arithmetic (``4*I`` →
+    ``f2c::imul(f2c_integer(4), i)``) fails template deduction against the
+    int parameter.  Read the type from the symbol table — the semantic
+    authority — rather than hard-coding ``int``.
+    """
+    sym = ctx.global_symbols.get(var_name)
+    if sym is None:
+        return "int"
+    t = sym.cpp_type
+    if isinstance(t, CppFundamentalType):
+        return t.name
+    return "int"
+
+
 def _implied_do_lambda(body_exprs, expr, ctx) -> CppLambdaExpr:
     """Build the f2c::ido lambda for an implied-DO.
 
@@ -1413,9 +1433,11 @@ def _implied_do_lambda(body_exprs, expr, ctx) -> CppLambdaExpr:
         tuple_fn = "std::forward_as_tuple" if ctx.is_read_context \
             else "std::make_tuple"
         body_inner = CppLiteral(value=f"{tuple_fn}({args})")
+    var_name = expr.var.lower()
+    var_type = _implied_do_var_type(var_name, ctx)
     return CppLambdaExpr(
         capture="&" if ctx.is_read_context else "=",
-        params=[f"int {expr.var.lower()}"],
+        params=[f"{var_type} {var_name}"],
         body=body_inner,
         return_type="decltype(auto)" if ctx.is_read_context else "",
     )

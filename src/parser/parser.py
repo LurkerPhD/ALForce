@@ -1880,7 +1880,22 @@ class FortranParser(_ExprMixin):
             return (scan < len(self.tokens)
                     and self.tokens[scan].kind == TokenKind.OPERATOR
                     and self.tokens[scan].value == "=")
-        return False
+        # Other keywords usable as variable names followed by an array
+        # subscript (e.g. SELECT(j) = .false., FORMAT(3) = '(i1)') are
+        # assignments only when `=` follows the closing paren.
+        depth = 1
+        scan = self.pos + 2
+        while depth > 0 and scan < len(self.tokens):
+            t = self.tokens[scan]
+            if t.kind == TokenKind.DELIMITER:
+                if t.value == "(":
+                    depth += 1
+                elif t.value == ")":
+                    depth -= 1
+            scan += 1
+        return (scan < len(self.tokens)
+                and self.tokens[scan].kind == TokenKind.OPERATOR
+                and self.tokens[scan].value == "=")
 
     # ── Declarations ───────────────────────────────────────────
 

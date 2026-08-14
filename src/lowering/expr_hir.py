@@ -309,6 +309,24 @@ def resolve_rename(name: str, ctx: LowerContext) -> str:
 # Variable reference
 # ═══════════════════════════════════════════════════════════════════
 
+def external_module_var_info(name: str, external_module_use, file_id: str,
+                             unit_name: str) -> Optional[Dict]:
+    """Look up a USE-imported external-module variable's ``{module, name}`` info.
+
+    Returns ``None`` when *name* is not a USE-imported external-module variable
+    in unit ``(file_id, unit_name)``.  This is the single source of truth for the
+    *lookup* half of external-module variable references; the *render* half is
+    ``CppVariableRef`` (``module_name`` set → ``F2C_ABI_MODULE(mod, name)``).
+    Expression lowering, I/O lowering, and the array-extent mangling in
+    ``src/lowering/unit_hir.py`` all consult this helper, so the paths can never
+    diverge on whether/how an imported variable is referenced.
+    """
+    if not external_module_use or not name:
+        return None
+    ext_imports = external_module_use.get((file_id, unit_name), {})
+    return ext_imports.get((name or "").lower())
+
+
 def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
     """Resolve a USE-imported external-module variable to its mangled reference.
 
@@ -325,10 +343,8 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     """
     if ctx is None:
         return None
-    name = (name or "").lower()
-    ext_imports = (ctx.external_module_use or {}).get(
-        (ctx.file_id, ctx.unit_name), {})
-    info = ext_imports.get(name)
+    info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
     if info is None:
         return None
     return CppVariableRef(name=info["name"], module_name=info["module"])

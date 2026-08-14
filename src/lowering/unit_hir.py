@@ -14,16 +14,55 @@ from typing import Any, Dict, List, Optional
 
 from src.cpp_ir.nodes import CppParam, CppReturn
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
+    CppType, CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
 )
 from src.cpp_ir.emitter import emit_abi_func_name
+from src.cpp_ir.expressions import CppVariableRef
 from src.abi.mangle import safe_ident
+from src.lowering.expr_hir import external_module_var_info
 
 
 def is_assumed_char_return(hu, is_func) -> bool:
     """True when the function returns an assumed-length CHARACTER."""
     return (is_func and isinstance(hu.return_type, CppStringType)
             and hu.return_type.length == -1)
+
+
+def _mangle_external_module_extents(cpp_type: CppType, hu, ctx) -> CppType:
+    """Rewrite CppArrayType extents referencing USE-imported external-module vars.
+
+    Dummy-argument explicit-shape extents are captured as raw identifier strings
+    during type resolution (``CppArrayType.extents``).  When the defining module
+    stays native Fortran, the array-view prologue (``abi/calling._emit_array_derefs``)
+    renders those extents verbatim, so a USE-imported variable (e.g. ``n``) becomes
+    a bare identifier that is never declared in the generated TU → BUILD_FAIL.
+
+    Rewrite each bare-identifier extent to the Fortran-mangled linker symbol
+    ``F2C_ABI_MODULE(mod, name)`` — the same authority expression lowering uses
+    (``expr_hir.external_module_var_info`` + ``CppVariableRef.render``), so the
+    extent path and the expression path can never diverge.
+    """
+    if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
+        return cpp_type
+    new_extents = []
+    changed = False
+    for e in cpp_type.extents:
+        if isinstance(e, str) and e.isidentifier() and not e.isdigit():
+            info = external_module_var_info(
+                e, ctx.external_module_use, hu.file_id, hu.name.lower())
+            if info is not None:
+                new_extents.append(CppVariableRef(
+                    name=info["name"], module_name=info["module"]).render())
+                changed = True
+                continue
+        new_extents.append(e)
+    if not changed:
+        return cpp_type
+    return CppArrayType(
+        element_type=cpp_type.element_type, extents=new_extents,
+        lower_bounds=cpp_type.lower_bounds,
+        is_assumed_size=cpp_type.is_assumed_size,
+        is_assumed_shape=cpp_type.is_assumed_shape)
 
 
 def build_unit_params(hu, ctx, has_alt_return) -> list:
@@ -37,7 +76,8 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
     for hp in hu.params:
         if has_alt_return and (not hp.name or hp.is_alternate_return):
             continue  # alt returns use return value, not void* params
-        cpp_type = hp.cpp_type or CppFundamentalType("void", 0)
+        cpp_type = _mangle_external_module_extents(
+            hp.cpp_type or CppFundamentalType("void", 0), hu, ctx)
         is_ac = hp.is_assumed_char
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the

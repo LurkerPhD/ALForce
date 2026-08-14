@@ -604,6 +604,31 @@ def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
             offset="(" + ", ".join(a.render() for a in adj_indices) + ")"))
 
 
+def _lower_external_module_array(ext_info: Dict, indices: List[CppExpression]) -> CppExpression:
+    """Lower a USE-imported external-module array subscript to a mangled ref.
+
+    Shared by the ``HirArrayRef`` path (``_lower_array_ref``) and the
+    array-as-call path (``_lower_function_call``): the defining module stays
+    native Fortran, so the array is referenced through its Fortran-mangled
+    symbol ``F2C_ABI_MODULE(mod, name)`` — never a bare identifier.
+    Assumed-shape (ALLOCATABLE/POINTER) arrays are native descriptors
+    addressed via ``operator()`` with the original 1-based indices;
+    explicit-shape arrays are flat column-major storage addressed via C-style
+    ``[]`` (0-based, lower-bound-adjusted).
+    """
+    cat = ext_info["cpp_type"]
+    if cat.is_assumed_shape:
+        return CppFortranArrayRef(
+            name=ext_info["name"], module_name=ext_info["module"],
+            indices=indices)
+    lbs = cat.lower_bounds or (["1"] * len(cat.extents))
+    adj = [CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
+           for k, idx in enumerate(indices)]
+    flat = _flatten_adj(adj, cat.extents)
+    return CppArrayRef(
+        name=ext_info["name"], module_name=ext_info["module"], indices=flat)
+
+
 def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     """Convert HirArrayRef to CppFortranArrayRef or CppSliceRef."""
     indices: List[CppExpression] = []
@@ -626,28 +651,13 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
             indices.append(s)
 
     # ── USE-imported external-module array ──
-    # The defining module stays native Fortran, so its array is flat
-    # column-major storage, not an f2c::arr wrapper.  Reference it as a
-    # C-style flat subscript over the mangled F2C_ABI_MODULE symbol — the
-    # same authority _lower_variable uses for scalar external-module vars.
+    # The defining module stays native Fortran, so its array is referenced
+    # through the mangled F2C_ABI_MODULE symbol — the same authority
+    # _lower_variable uses for scalar external-module vars.
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
-        cat = ext_info["cpp_type"]
-        # ALLOCATABLE (deferred-shape) module array: the symbol is a Fortran
-        # array descriptor, not flat storage.  Reference it through the
-        # descriptor's Fortran-style operator() (``F2C_ABI_MODULE(mod, me)(i, j)``)
-        # with the original 1-based indices — no flat-index flattening.
-        if cat.is_assumed_shape:
-            return CppFortranArrayRef(
-                name=ext_info["name"], module_name=ext_info["module"],
-                indices=indices)
-        lbs = cat.lower_bounds or (["1"] * len(cat.extents))
-        adj = [CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
-               for k, idx in enumerate(indices)]
-        flat = _flatten_adj(adj, cat.extents)
-        return CppArrayRef(
-            name=ext_info["name"], module_name=ext_info["module"], indices=flat)
+        return _lower_external_module_array(ext_info, indices)
 
     # ── Vector subscript ──
     # a(idx) where idx is itself an array variable → f2c::vector_subscript(a, idx)
@@ -1001,6 +1011,17 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     # ── Array access disguised as function call ──
     if sym and sym.is_array:
         return _lower_array_as_call(name, raw_args, ctx)
+
+    # ── USE-imported external-module array accessed as name(expr) ──
+    # The defining module stays native Fortran, so its symbol is not in
+    # global_symbols; ctx.external_module_use (the same authority
+    # _lower_array_ref consults) records its type.  Unwrap to an array
+    # reference (F2C_ABI_MODULE) instead of a user call (F2C_ABI_PROC).
+    ext_info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+    if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
+        args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
+        return _lower_external_module_array(ext_info, args_exprs)
 
     # ── Elemental function with array arguments ──
     if sym and sym.is_elemental and _has_array_arg(raw_args, ctx):

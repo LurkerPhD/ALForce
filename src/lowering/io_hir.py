@@ -22,7 +22,7 @@ from src.cpp_ir.expressions import (
     CppVariableRef, CppDataRef, CppAddrOf,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
-from src.lowering.expr_hir import lower_expr, LowerContext
+from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 
 
 # ── Fortran format string → C++ string literal conversion ─────────
@@ -185,9 +185,17 @@ def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
     if isinstance(unit, str) and unit == "*":
         return "6"          # * → stdout (unit 6 in gfortran)
     if hasattr(unit, 'name'):
+        # USE-imported external-module variable: reference its Fortran-mangled
+        # linker symbol (F2C_ABI_MODULE) — same authority as expression lowering.
+        ext_ref = external_module_var_ref(unit.name, ctx)
+        if ext_ref is not None:
+            return ext_ref.render()
         return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
         # Variable name as unit — resolve via symbol table cpp_name
+        ext_ref = external_module_var_ref(unit, ctx)
+        if ext_ref is not None:
+            return ext_ref.render()
         return _cpp_var_name(unit, ctx)
     return str(unit)
 

@@ -309,6 +309,31 @@ def resolve_rename(name: str, ctx: LowerContext) -> str:
 # Variable reference
 # ═══════════════════════════════════════════════════════════════════
 
+def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
+    """Resolve a USE-imported external-module variable to its mangled reference.
+
+    Single source of truth for external-module variable references.  Both
+    expression lowering (``_lower_variable``) and I/O lowering (WRITE/READ
+    unit-number, ``io_hir._unit_str``) consult this helper, so the two paths
+    can never diverge on how an imported variable is referenced.  The defining
+    module stays native Fortran, so the C++ side must reference the Fortran-
+    mangled linker symbol ``F2C_ABI_MODULE(mod, name)`` (via ``CppVariableRef``
+    with ``module_name`` set) instead of a bare identifier.
+
+    Returns a ``CppVariableRef`` carrying the mangled symbol, or ``None`` when
+    *name* is not a USE-imported external-module variable in the current unit.
+    """
+    if ctx is None:
+        return None
+    name = (name or "").lower()
+    ext_imports = (ctx.external_module_use or {}).get(
+        (ctx.file_id, ctx.unit_name), {})
+    info = ext_imports.get(name)
+    if info is None:
+        return None
+    return CppVariableRef(name=info["name"], module_name=info["module"])
+
+
 def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     """Convert HirVariable to CppVariableRef with name mangling.
 
@@ -333,11 +358,9 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
 
     # USE-imported variable from an external (unconverted) module: reference
     # its Fortran-mangled linker symbol (F2C_ABI_MODULE) instead of a bare name.
-    ext_imports = (ctx.external_module_use or {}).get(
-        (ctx.file_id, ctx.unit_name), {})
-    if name in ext_imports:
-        info = ext_imports[name]
-        return CppVariableRef(name=info["name"], module_name=info["module"])
+    ext_ref = external_module_var_ref(name, ctx)
+    if ext_ref is not None:
+        return ext_ref
 
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).

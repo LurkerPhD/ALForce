@@ -349,15 +349,21 @@ class ModuleUsePass(Pass):
                 is_param = entry.get("is_parameter", False)
                 init_value = entry.get("init_value")
                 lit_type = entry.get("lit_type", "")
+                # A re-exported variable's mangled linker symbol is keyed by
+                # its OWNING module (the one that declares it), not by the
+                # module this USE statement names.  ``_collect_external_module_vars``
+                # stamps each resolved external variable with its owner.
+                owner = entry.get("owner", module_name)
             else:
                 cpp_type = entry
                 is_param = False
                 init_value = None
                 lit_type = ""
+                owner = module_name
             if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
             external_module_use.setdefault(key, {})[local] = {
-                "module": module_name,
+                "module": owner,
                 "name": orig,
                 "cpp_type": cpp_type,
                 "is_parameter": is_param,
@@ -397,18 +403,18 @@ class ModuleUsePass(Pass):
         if not external_names:
             return {}
 
-        result: Dict[str, Dict[str, Any]] = {}
-        remaining = set(external_names)
         unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
 
-        def _scan_roots(roots) -> None:
-            """Walk each root recursively, matching module names as found.
+        # ── Index every module name → its source file (tier 1 + tier 2) ──
+        # Transitive USE resolution must be able to find the OWNING module of
+        # a re-exported variable (a_mod does ``use b_mod, only: x`` and a
+        # using unit does ``use a_mod, only: x`` → the owner is b_mod).  Walk
+        # the same two tiers as the historical search, but record a full
+        # module→path map instead of stopping at the first external name hit.
+        module_sources: Dict[str, str] = {}
 
-            ``dirs.sort()`` keeps the walk deterministic (sorted filenames
-            alone do not order the subdirectory descent).  Stops early once
-            every referenced external module has been resolved.
-            """
+        def _index_roots(roots) -> None:
             for d in sorted(roots):
                 if not d or not os.path.isdir(d):
                     continue
@@ -418,38 +424,70 @@ class ModuleUsePass(Pass):
                         path = os.path.join(root, fn)
                         if not is_fortran_file(path) or path in converted_paths:
                             continue
-                        for mname, vars_ in self._scan_module_vars_in_file(path, ctx).items():
-                            if mname in remaining:
-                                result[mname] = vars_
-                                remaining.discard(mname)
-                if not remaining:
-                    break
+                        for mname in self._scan_module_file(path, ctx).keys():
+                            if mname not in module_sources:
+                                module_sources[mname] = path
 
-        # Tier 1 — each converted unit's own directory tree: a module defined
-        # in the unit's own directory or a subdirectory of it lives here (the
-        # same-directory and cross-directory variants).
-        _scan_roots(unit_dirs)
+        _index_roots(unit_dirs)
+        _index_roots({os.path.dirname(d) for d in unit_dirs})
 
-        # Tier 2 — the enclosing project tree: a module defined in a SIBLING
-        # directory of a converted unit shares the unit's parent directory and
-        # is unreachable from the unit's own tree.  Escalate to the parent
-        # directories only when tier 1 left some modules unresolved, so the
-        # tightly-scoped tier-1 search (and its name-collision safety) is
-        # preserved for the common cases.
-        if remaining:
-            _scan_roots({os.path.dirname(d) for d in unit_dirs})
+        # ── Recursively resolve each external module's exports ──
+        # A module's exported-variable set is its OWN declarations PLUS every
+        # variable it re-exports via USE.  Each resolved variable carries its
+        # ``owner`` (the module that actually DECLARES it), so the mangled
+        # linker symbol is always ``F2C_ABI_MODULE(owner, name)`` regardless of
+        # how many intermediate modules the USE chain passes through.
+        result: Dict[str, Dict[str, Any]] = {}
+        memo: Dict[str, Dict[str, Any]] = {}
+
+        def _resolve(mname: str, stack: frozenset) -> Dict[str, Any]:
+            if mname in memo:
+                return memo[mname]
+            if mname in stack:
+                memo[mname] = {}
+                return {}
+            path = module_sources.get(mname)
+            if not path:
+                memo[mname] = {}
+                return {}
+            mod_info = self._scan_module_file(path, ctx).get(mname, {})
+            exports: Dict[str, Any] = {}
+            for var, info in (mod_info.get("vars") or {}).items():
+                info = dict(info)
+                info["owner"] = mname
+                exports[var] = info
+            stack = stack | {mname}
+            for use in mod_info.get("uses") or []:
+                target = (getattr(use, 'module_name', '') or '').lower()
+                if not target:
+                    continue
+                for var, info in _resolve(target, stack).items():
+                    if self._use_imports_name(use, var):
+                        # ``info`` already carries the owner resolved at the
+                        # target — never overwrite it with this intermediate
+                        # module's name.
+                        exports.setdefault(var, info)
+            memo[mname] = exports
+            return exports
+
+        for mname in external_names:
+            result[mname] = _resolve(mname, frozenset())
         return result
 
-    def _scan_module_vars_in_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
-        """Parse one unconverted Fortran file; return ``{module → {var → info}}``.
+    def _scan_module_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
+        """Parse one unconverted Fortran file; return ``{module → module_info}``.
 
+        Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...]}``.
         Each ``info`` is ``{cpp_type, is_parameter, init_value, lit_type}``;
         for PARAMETER constants ``init_value`` holds the inlined C++ literal
-        (``None`` when the initializer is not a scalar literal).
+        (``None`` when the initializer is not a scalar literal).  The ``uses``
+        list is the module's own USE statements, used by the caller to resolve
+        transitive re-exports down to their owning module.
         """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
         from src.ast_nodes import Module as _ASTModule, Declaration as _ASTDeclaration
+        from src.ast_nodes import UseStmt as _ASTUse
 
         result: Dict[str, Dict[str, Any]] = {}
         try:
@@ -472,7 +510,11 @@ class ModuleUsePass(Pass):
             if not mname:
                 continue
             vars_: Dict[str, Any] = {}
+            uses: List[Any] = []
             for stmt in getattr(unit, 'body', []):
+                if isinstance(stmt, _ASTUse):
+                    uses.append(stmt)
+                    continue
                 if not isinstance(stmt, _ASTDeclaration):
                     continue
                 stmt_attrs = [a.upper() for a in getattr(stmt, 'attributes', []) or []]
@@ -522,9 +564,23 @@ class ModuleUsePass(Pass):
                         "init_value": init_str,
                         "lit_type": lit_type,
                     }
-            if vars_:
-                result[mname] = vars_
+            result[mname] = {"vars": vars_, "uses": uses}
         return result
+
+    @staticmethod
+    def _use_imports_name(use, var: str) -> bool:
+        """True when a USE statement makes ``var`` accessible in the using unit.
+
+        For an ``ONLY:`` list only the listed/renamed original names are
+        imported; without ``ONLY`` every public name is imported (external
+        modules do not track per-name PRIVATE visibility, matching the
+        historical external-module resolution).
+        """
+        rename_pairs = getattr(use, 'rename_pairs', []) or []
+        only_flag = getattr(use, 'only_flag', False)
+        if only_flag:
+            return var in {orig.lower() for (_local, orig) in rename_pairs}
+        return True
 
     def _ast_param_init_to_cpp(self, init_node) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (AST) to ``(C++ literal, lit_type)``.

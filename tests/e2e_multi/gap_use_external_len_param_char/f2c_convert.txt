@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; mod.f90 (defining the CHARACTER
+# PARAMETER BLNK_SUB_NAM) and driver.f90 stay native Fortran, mirroring
+# ELMGM1.f90 converted while SCONTR stays a native .f03 stem in the mixed
+# build.
+sub.f90

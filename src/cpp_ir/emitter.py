@@ -30,6 +30,7 @@ from src.cpp_ir.nodes import (
 from src.cpp_ir.expressions import CppExpression, CppLiteral
 from src.abi.names import F2C_INTEGER_CTOR
 from src.abi.mangle import compiler_header_macros
+from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
 from src.pipeline_utils import PipelineError
 
@@ -983,12 +984,8 @@ def _emit_function_name(func) -> str:
     if func.is_bind_c:
         return func.name  # bare C symbol — no module prefix/underscore
     if func.module_name:
-        base = func.name[:-1] if func.name.endswith('_') \
-            and len(func.name) > 1 else func.name
-        return f"F2C_ABI_MODULE({func.module_name}, {base})"
-    if func.name.endswith('_') and len(func.name) > 1:
-        return f"F2C_ABI_PROC({func.name[:-1]})"
-    return func.name
+        return DEFAULT_TARGET.module_symbol(func.module_name, func.name)
+    return DEFAULT_TARGET.proc_symbol(func.name)
 
 
 # ── Header emission ─────────────────────────────────────────────
@@ -1054,7 +1051,7 @@ def _emit_struct_defs(tu, lines) -> None:
 def _global_var_name(gv) -> str:
     """C++ identifier for a global variable — module-mangled when parent set."""
     if gv.module_name:
-        return f"F2C_ABI_MODULE({gv.module_name}, {gv.name})"
+        return DEFAULT_TARGET.module_symbol(gv.module_name, gv.name)
     return gv.name
 
 
@@ -1380,7 +1377,7 @@ def emit_abi_fwd_decl(ret: str, name: str, n_args: int) -> str:
     Produces: ``ret F2C_ABI_PROC(name)(void*, void*, ...);``
     """
     args = ", ".join(["void*"] * n_args)
-    return f"{ret} F2C_ABI_PROC({name})({args});"
+    return f"{ret} {DEFAULT_TARGET.proc_symbol(name)}({args});"
 
 
 def _fmt_fwd_param(p, used_names, param_void_ptr_name, is_bind_c) -> str:
@@ -1419,11 +1416,8 @@ def _abi_fwd_decl_name(func) -> str:
     if func.is_bind_c:
         return func.name  # bare C symbol name
     if func.module_name:
-        base = func.name[:-1] if func.name.endswith('_') and len(func.name) > 1 else func.name
-        return f"F2C_ABI_MODULE({func.module_name}, {base})"
-    if func.name.endswith('_') and len(func.name) > 1:
-        return f"F2C_ABI_PROC({func.name[:-1]})"
-    return func.name
+        return DEFAULT_TARGET.module_symbol(func.module_name, func.name)
+    return DEFAULT_TARGET.proc_symbol(func.name)
 
 
 def emit_fwd_decl(func, param_void_ptr_name) -> str:

@@ -390,6 +390,27 @@ class AbiTarget:
             name.upper() if self.name_case == "upper" else name)
         return n + self.name_suffix
 
+    def proc_symbol(self, name: str) -> str:
+        """C++ source-level symbol expression for a plain (non-module) procedure.
+
+        Returns the macro invocation ``F2C_ABI_PROC(name)``; the runtime header
+        ``abi_mangle.h`` expands it to the compiler-specific linker symbol
+        (``name_`` for gfortran/ifort on Linux).  This is the emitted-C++ source
+        counterpart of ``mangle()``: ``mangle`` yields the final linker symbol
+        textually, while generated code delegates the mangling to the
+        preprocessor macro so one source compiles for every target compiler.
+        """
+        return f"F2C_ABI_PROC({name})"
+
+    def module_symbol(self, module: str, name: str) -> str:
+        """C++ source-level symbol expression for a module-contained symbol.
+
+        Returns the macro invocation ``F2C_ABI_MODULE(module, name)``;
+        ``abi_mangle.h`` expands it to ``__module_MOD_name`` (gfortran) or
+        ``module_mp_name_`` (ifort).
+        """
+        return f"F2C_ABI_MODULE({module}, {name})"
+
     def safe_ident(self, name: str) -> str:
         """Escape a C++ identifier if it collides with a reserved keyword
         or a C standard library global function name.

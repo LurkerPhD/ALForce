@@ -16,6 +16,7 @@ from src.abi.names import (
     F2C_DOUBLE_CTOR,
     F2C_LOGICAL_CTOR,
 )
+from src.abi.target import DEFAULT_TARGET
 
 
 if TYPE_CHECKING:
@@ -68,7 +69,7 @@ class CppVariableRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         if self.module_name:
-            return f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+            return DEFAULT_TARGET.module_symbol(self.module_name, self.name)
         return self.safe_name
 
 
@@ -265,8 +266,8 @@ class CppF2CAbiCall(CppExpression):
     def render(self, emit_type: EmitTypeFn = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
         if self.mod_name:
-            return f"F2C_ABI_MODULE({self.mod_name}, {self.name})({', '.join(rendered_args)})"
-        return f"F2C_ABI_PROC({self.name})({', '.join(rendered_args)})"
+            return f"{DEFAULT_TARGET.module_symbol(self.mod_name, self.name)}({', '.join(rendered_args)})"
+        return f"{DEFAULT_TARGET.proc_symbol(self.name)}({', '.join(rendered_args)})"
 
 
 @dataclass
@@ -285,7 +286,7 @@ class CppArrayRef(CppExpression):
         idx_strs = [i.render(emit_type) for i in self.indices]
         # Flatten colon indices: [lo, hi] → "lo, hi" for multi-dim
         # See transformer._transform_array_ref for Fortran→C index logic
-        base = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
                 if self.module_name else self.name)
         return f"{base}[{', '.join(idx_strs)}]"
 
@@ -352,7 +353,7 @@ class CppSubstringRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        sn = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+        sn = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
               if self.module_name else self.safe_name)
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
@@ -570,7 +571,7 @@ class CppFortranArrayRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx_strs = [i.render(emit_type) for i in self.indices]
-        base = (f"F2C_ABI_MODULE({self.module_name}, {self.name})"
+        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
                 if self.module_name else self.safe_name)
         return f"{base}({', '.join(idx_strs)})"
 

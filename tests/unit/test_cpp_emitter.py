@@ -47,7 +47,7 @@ def _tu(**kw):
     return CppTranslationUnit(**defaults)
 
 
-def _func(name="sub_", params=None, body=None, **kw):
+def _func(name="sub", params=None, body=None, **kw):
     defaults = dict(name=name, return_type=_void(), params=params or [],
                     body=body or [])
     defaults.update(kw)
@@ -148,7 +148,7 @@ class TestGlobalVars:
 class TestFunctions:
     def test_extern_c_wrapping(self):
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(
-            functions=[_func("sub_")])]))
+            functions=[_func("sub")])]))
         assert 'extern "C" {' in cpp
 
     def test_program_function_outside_extern_c(self):
@@ -162,7 +162,7 @@ class TestFunctions:
         body = [CppExprStmt(expr_obj=CppBinaryOp(
             left=CppVariableRef(name="a"), op=" = ", right=CppVariableRef(name="b")))]
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(
-            functions=[_func("sub_", params=[_vp("a"), _vp("b")], body=body)])]))
+            functions=[_func("sub", params=[_vp("a"), _vp("b")], body=body)])]))
         assert "a = b" in cpp
 
 
@@ -176,7 +176,7 @@ class TestControlFlow:
         body2 = [CppReturn(value_expr=CppLiteral(value="2"))]
         outer = CppIf(cond_obj=cond1, then_body=body1,
                       else_body=[CppIf(cond_obj=cond2, then_body=body2)])
-        func = _func("f_", body=[outer])
+        func = _func("f", body=[outer])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "if (x) {" in cpp
         assert "} else if (y) {" in cpp
@@ -184,14 +184,14 @@ class TestControlFlow:
     def test_for_loop(self):
         loop = CppFor(init="f2c_integer i = 1", cond_obj=CppVariableRef(name="i"),
                       incr="i++", body=[CppContinue()])
-        func = _func("f_", body=[loop])
+        func = _func("f", body=[loop])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "for (f2c_integer i = 1; i; i++)" in cpp
         assert "continue;" in cpp
 
     def test_while_loop(self):
         loop = CppWhile(cond_obj=CppVariableRef(name="flag"), body=[CppBreak()])
-        func = _func("f_", body=[loop])
+        func = _func("f", body=[loop])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "while (flag) {" in cpp
         assert "break;" in cpp
@@ -200,7 +200,7 @@ class TestControlFlow:
         sw = CppSwitch(expr_obj=CppVariableRef(name="x"),
                        cases=[CppCase(value="1", body=[CppBreak()]),
                               CppCase(value="", body=[CppBreak()], is_default=True)])
-        func = _func("f_", body=[sw])
+        func = _func("f", body=[sw])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "switch (x) {" in cpp
         assert "case 1:" in cpp
@@ -208,7 +208,7 @@ class TestControlFlow:
 
     def test_goto_and_label(self):
         body = [CppGoto(label=100), CppLabel(label=100)]
-        func = _func("f_", body=body)
+        func = _func("f", body=body)
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "goto label_100;" in cpp
         assert "label_100:;" in cpp
@@ -219,19 +219,19 @@ class TestControlFlow:
 class TestIO:
     def test_write_stmt(self):
         w = CppWriteStmt(unit="6", fmt="*", items=[CppVariableRef(name="x")])
-        func = _func("f_", body=[w])
+        func = _func("f", body=[w])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "x" in cpp  # item appears in output
 
     def test_read_stmt(self):
         r = CppReadStmt(unit="5", items=[CppVariableRef(name="x")])
-        func = _func("f_", body=[r])
+        func = _func("f", body=[r])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "x" in cpp
 
     def test_open_stmt(self):
         o = CppOpenStmt(unit="10", file='"data.txt"', status='"old"')
-        func = _func("f_", body=[o])
+        func = _func("f", body=[o])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
         assert "data.txt" in cpp
 
@@ -246,22 +246,22 @@ class TestAbiHelpers:
         assert emit_abi_fwd_decl("void", "sub", 2) == "void F2C_ABI_PROC(sub)(void*, void*);"
 
     def test_emit_fwd_decl_void_ptr_params(self):
-        func = _func("sub_", params=[_vp("a"), _vp("b")])
+        func = _func("sub", params=[_vp("a"), _vp("b")])
         fwd = emit_fwd_decl(func, param_void_ptr_name)
         assert fwd == "void F2C_ABI_PROC(sub)(void* _p_a, void* _p_b);"
 
     def test_emit_fwd_decl_typed_param(self):
-        func = _func("sub_", params=[CppParam(name="n", type=_int32(), is_void_ptr=False)])
+        func = _func("sub", params=[CppParam(name="n", type=_int32(), is_void_ptr=False)])
         fwd = emit_fwd_decl(func, param_void_ptr_name)
         assert "f2c_integer n" in fwd
 
     def test_emit_fwd_decl_module(self):
-        func = _func("sub_", params=[], module_name="mod")
+        func = _func("sub", params=[], module_name="mod")
         fwd = emit_fwd_decl(func, param_void_ptr_name)
         assert "F2C_ABI_MODULE(mod, sub)" in fwd
 
     def test_emit_fwd_decl_returns_int(self):
-        func = CppFunction(name="fun_", return_type=_int32(), params=[], body=[])
+        func = CppFunction(name="fun", return_type=_int32(), params=[], body=[])
         fwd = emit_fwd_decl(func, param_void_ptr_name)
         assert fwd.startswith("f2c_integer")
 

@@ -23,7 +23,6 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppReferenceType,
     is_void_cpp_type,
 )
-from src.cpp_ir.emitter import emit_abi_func_name
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
 from src.lowering.stmt_hir import _lower_hir_decl
@@ -792,7 +791,9 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
     if b.hu.is_bind_c:
         func_name = b.ename
     else:
-        func_name = emit_abi_func_name(b.ename)
+        # Raw (lowercased) name; the emitter renders the ABI-mangled symbol
+        # via AbiTarget.proc_symbol/module_symbol (single mangling authority).
+        func_name = b.ename
     if b.has_alt_return:
         b.ret_type = CppFundamentalType("f2c_integer", b.ctx.int_width)
     return CppFunction(

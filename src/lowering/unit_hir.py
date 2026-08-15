@@ -16,7 +16,6 @@ from src.cpp_ir.nodes import CppParam, CppReturn
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
 )
-from src.cpp_ir.emitter import emit_abi_func_name
 from src.cpp_ir.expressions import CppVariableRef
 from src.abi.mangle import safe_ident
 from src.lowering.expr_hir import external_module_var_info
@@ -180,12 +179,21 @@ def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
     if is_assumed_char_ret or is_array_ret:
         ret_type = CppFundamentalType("void", 0)
     if is_prog:
-        func_name = "main"
+        # Store the raw unit name (not the C entry "main"): the emitter maps
+        # is_program → "main" via _emit_function_name.  Keeping the raw name
+        # here avoids a name clash with a user subroutine literally named
+        # ``main`` (whose symbol is F2C_ABI_PROC(main) = main_), which the
+        # old "main" literal collided with in IR validation.
+        func_name = name
     elif hu.is_bind_c:
         # BIND(C): bare C symbol — no underscore, no module prefix.
         func_name = name.lower()
     else:
-        func_name = emit_abi_func_name(name)
+        # Store the raw (lowercased) Fortran name; the emitter renders the
+        # ABI-mangled symbol via AbiTarget.proc_symbol/module_symbol (the
+        # single mangling authority) rather than pre-mangling here and
+        # reverse-slicing the trailing '_' in the emitter.
+        func_name = name
     if is_prog:
         ret_type = CppFundamentalType("int", 4)
     return ret_type, func_name

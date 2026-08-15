@@ -1926,13 +1926,20 @@ class FortranParser(_ExprMixin):
             return "DOUBLE COMPLEX"
         return var_type
 
-    def _parse_character_length(self, var_type: str) -> int:
-        """Parse a CHARACTER length suffix (*N / (LEN=...) / (*)); returns length."""
+    def _parse_character_length(self, var_type: str) -> tuple:
+        """Parse a CHARACTER length suffix (*N / (LEN=...) / (*)).
+
+        Returns ``(length, length_name, length_inquiry)``.  A length that
+        cannot be folded at parse time (a USE-imported named constant, or a
+        ``LEN(sym)`` inquiry) is carried forward in ``length_name`` /
+        ``length_inquiry`` for CharLenResolutionPass — never silently turned
+        into an assumed-length (``-1``) marker.
+        """
         star_len = self._parse_star_length()
         if star_len is not None:
-            return star_len
+            return star_len, "", False
         paren_len = self._parse_paren_length()
-        return paren_len if paren_len is not None else 0
+        return paren_len if paren_len is not None else (0, "", False)
 
     def _parse_star_length(self) -> Optional[int]:
         """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix; None when absent."""
@@ -1968,41 +1975,67 @@ class FortranParser(_ExprMixin):
             self.advance()
         return length
 
-    def _parse_paren_length(self) -> Optional[int]:
-        """Parse a ``(LEN=..., KIND=...)`` suffix; None when absent."""
+    def _parse_paren_length(self) -> Optional[tuple]:
+        """Parse a ``(LEN=..., KIND=...)`` suffix.
+
+        Returns ``(char_len, length_name, length_inquiry)``:
+          - ``char_len``        — resolved integer length (0 = unresolved/absent)
+          - ``length_name``     — symbol the length depends on ("" when literal)
+          - ``length_inquiry``  — True when the specifier is ``LEN(sym)`` (the
+                                  CHARACTER length of *sym*), False when *sym*
+                                  is an integer named constant used as length.
+
+        ``None`` when there is no ``(`` suffix.  A length that cannot be
+        folded at parse time is carried forward as ``length_name`` instead of
+        being dropped to an assumed-length (``-1``) marker.
+        """
         if not self.match(TokenKind.DELIMITER, "("):
             return None
         self.advance()  # consume (
-        char_len = None
+        char_len = 0
+        length_name = ""
+        length_inquiry = False
         # Parse kind/len specifiers in any order, separated by commas.
         while not self.match(TokenKind.DELIMITER, ")"):
             if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
                 break
-            if self.peek().value.upper() in ("KIND", "LEN"):
-                spec_name = self.advance().value.upper()
+            tok = self.peek()
+            if tok.value.upper() == "KIND":
+                self.advance()  # consume KIND
                 if self.match(TokenKind.OPERATOR, "="):
-                    self.advance()  # consume =
+                    self.advance()
+                # KIND value: integer literal, '*' or a named constant.  The
+                # value itself is not a CHARACTER length, so just consume it.
                 if self.peek().kind == TokenKind.INTEGER_LIT:
-                    val = int(self.advance().value)
+                    self.advance()
                 elif self.peek().kind == TokenKind.OPERATOR \
                         and self.peek().value == '*':
-                    self.advance()  # consume *
-                    val = -1  # assumed length: LEN=*
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    ident = self.advance().value
-                    val = self._param_values[ident.lower()] \
-                        if ident.lower() in self._param_values \
-                        else ident  # keep as string for later resolution
+                    self.advance()
+                elif self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                    self.advance()
                 else:
-                    val = 0
-                if spec_name != "KIND":
-                    char_len = val
-            elif self.peek().kind == TokenKind.INTEGER_LIT:
+                    self.advance()
+            elif tok.value.upper() == "LEN":
+                self.advance()  # consume LEN
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()
+                    val, ln, li = self._parse_len_value()
+                    char_len, length_name, length_inquiry = val, ln, li
+                elif self.match(TokenKind.DELIMITER, "("):
+                    # Bare ``(LEN(sym))`` — the LEN inquiry IS the length.
+                    self.advance()  # consume (
+                    ln, li = self._parse_len_call_arg()
+                    char_len, length_name, length_inquiry = 0, ln, li
+                else:
+                    self.advance()
+            elif tok.kind == TokenKind.INTEGER_LIT:
                 char_len = int(self.advance().value)  # CHARACTER(N) shorthand
-            elif self.peek().kind == TokenKind.IDENTIFIER:
+            elif tok.kind == TokenKind.IDENTIFIER:
                 ident = self.advance().value
-                char_len = self._param_values[ident.lower()] \
-                    if ident.lower() in self._param_values else -1
+                if ident.lower() in self._param_values:
+                    char_len = self._param_values[ident.lower()]
+                else:
+                    char_len, length_name = 0, ident
             else:
                 self.advance()  # skip unexpected token
             if self.match(TokenKind.DELIMITER, ","):
@@ -2011,9 +2044,46 @@ class FortranParser(_ExprMixin):
                 break
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        if char_len is not None:
-            return char_len if isinstance(char_len, int) else -1
-        return 0
+        return char_len, length_name, length_inquiry
+
+    def _parse_len_value(self) -> tuple:
+        """Parse a ``LEN=`` value: literal / '*' / named constant / LEN(sym).
+
+        Returns ``(char_len, length_name, length_inquiry)``.
+        """
+        if self.peek().kind == TokenKind.INTEGER_LIT:
+            return int(self.advance().value), "", False
+        if self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
+            self.advance()  # assumed length
+            return -1, "", False
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "LEN":
+            # LEN(sym) — the CHARACTER length of sym.
+            self.advance()  # consume LEN
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+            return (0,) + self._parse_len_call_arg()
+        if self.peek().kind == TokenKind.IDENTIFIER:
+            ident = self.advance().value
+            if ident.lower() in self._param_values:
+                return self._param_values[ident.lower()], "", False
+            return 0, ident, False
+        return 0, "", False
+
+    def _parse_len_call_arg(self) -> tuple:
+        """After ``LEN(``, parse the argument name up to the matching ``)``.
+
+        Returns ``(length_name, True)``.
+        """
+        ident = ""
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            ident = self.advance().value
+        while not self.match(TokenKind.DELIMITER, ")") \
+                and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return ident, True
 
     def _parse_kind_selector(self) -> tuple:
         """Parse a kind selector value (``8`` or ``DOUBLE``); returns ``(kind, kind_name)``.
@@ -2225,13 +2295,16 @@ class FortranParser(_ExprMixin):
 
         # Handle CHARACTER*n or CHARACTER(LEN=N, KIND=N, ...)
         length = 0
+        length_name = ""
+        length_inquiry = False
         if var_type == "CHARACTER":
-            length = self._parse_character_length(var_type)
+            length, length_name, length_inquiry = self._parse_character_length(var_type)
 
         kind, kind_name = self._parse_type_kind(var_type)
 
         decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
-                           length=length)
+                           length=length, length_name=length_name,
+                           length_inquiry=length_inquiry)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)

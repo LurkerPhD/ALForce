@@ -1372,6 +1372,8 @@ class FortranASTToHIRPass(Pass):
             kind=node.get("kind", 0),
             kind_name=node.get("kind_name", ""),
             length=raw_length,
+            length_name=node.get("length_name", ""),
+            length_inquiry=bool(node.get("length_inquiry", False)),
             common_name=node.get("common_name", ""),
             implicit_rules=dict(node.get("implicit_rules", {})),
             attributes=list(node.get("attributes", [])),

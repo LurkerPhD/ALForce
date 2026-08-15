@@ -278,6 +278,14 @@ class Declaration(ASTNode):
                              # resolved at parse time (e.g. a USE-imported
                              # PARAMETER named constant like REAL(DOUBLE)).
     length: int = 0          # CHARACTER length
+    length_name: str = ""    # CHARACTER length specifier symbol when the length
+                             # cannot be folded at parse time (a USE-imported
+                             # named constant, or the target of a LEN() inquiry).
+                             # Resolved by CharLenResolutionPass, mirroring
+                             # ``kind_name``.
+    length_inquiry: bool = False  # True when the length is ``LEN(<length_name>)``
+                             # (the CHARACTER length of *length_name*), False when
+                             # *length_name* is an integer named constant.
     variables: list = field(default_factory=list)  # list of VariableInfo
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block

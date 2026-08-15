@@ -308,6 +308,11 @@ class HirDeclaration(HirStmt):
     kind_name: str = ""                    # unresolved kind-selector symbol name
                                            # (USE-imported PARAMETER constant)
     length: int = 0                        # e.g. CHARACTER*10 → length=10
+    length_name: str = ""                  # unresolved CHARACTER length-specifier
+                                           # symbol (USE-imported named constant
+                                           # or LEN() inquiry target) — resolved
+                                           # by CharLenResolutionPass.
+    length_inquiry: bool = False           # True when length is LEN(length_name).
     # True when var_type is an attribute/statement keyword, NOT a Fortran
     # type (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL / NAMELIST /
     # IMPLICIT).  Computed once at AST→HIR time (the single Fortran-keyword

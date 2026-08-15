@@ -49,6 +49,7 @@ from src.passes.param_collect_pass import ParamCollectPass
 from src.passes.blockdata_gen_pass import BlockDataGenPass
 from src.passes.module_use_pass import ModuleUsePass
 from src.passes.kind_resolution import KindResolutionPass
+from src.passes.char_len_resolution import CharLenResolutionPass
 from src.passes.lower_to_cppir import LowerToCppIRPass
 from src.passes.char_to_hollerith import CharToHollerithPass
 from src.passes.hollerith_resolve_pass import HollerithResolvePass
@@ -101,20 +102,21 @@ _PHASE1_PASSES = [
 # ── Phase 2: Cross-unit analysis (14 passes) ──
 _PHASE2_PASSES = [
     KindResolutionPass(),          # 8  resolve USE-imported kind-selector names
-    CommonLayoutPass(),            # 9  COMMON byte offsets and member types
-    EquivAnalyzerPass(),           # 10 EQUIVALENCE group collection
-    CommonLoweringPass(),          # 11 COMMON → CppIR nodes (after equiv)
-    BlockDataPass(),               # 12 BlockData DATA init
-    TypeDeclPass(),                # 13 type declaration collection
-    DeclResolutionPass(),          # 14 resolve all decls → HirSymbol.cpp_type
-    ParamTypeResolutionPass(),     # 15 resolve param types (void* deref)
-    FormatCollectorPass(),         # 16 FORMAT label → format string mapping
-    NamelistResolvePass(),         # 17 NAMELIST group → variable list resolution
-    CrossFileMapPass(),            # 18 function → defining file mapping
-    CharLenPass(),                 # 19 CHARACTER*(*) detection + HirSymbol
-    ArrayResultPass(),             # 20 array-valued function result detection
-    CallArgCountPass(),            # 21 max args per callee
-    CalleeSignaturePass(),         # 22 pre-compute callee parameter types
+    CharLenResolutionPass(),       # 9  resolve USE-imported CHARACTER length specs
+    CommonLayoutPass(),            # 10 COMMON byte offsets and member types
+    EquivAnalyzerPass(),           # 11 EQUIVALENCE group collection
+    CommonLoweringPass(),          # 12 COMMON → CppIR nodes (after equiv)
+    BlockDataPass(),               # 13 BlockData DATA init
+    TypeDeclPass(),                # 14 type declaration collection
+    DeclResolutionPass(),          # 15 resolve all decls → HirSymbol.cpp_type
+    ParamTypeResolutionPass(),     # 16 resolve param types (void* deref)
+    FormatCollectorPass(),         # 17 FORMAT label → format string mapping
+    NamelistResolvePass(),         # 18 NAMELIST group → variable list resolution
+    CrossFileMapPass(),            # 19 function → defining file mapping
+    CharLenPass(),                 # 20 CHARACTER*(*) detection + HirSymbol
+    ArrayResultPass(),             # 21 array-valued function result detection
+    CallArgCountPass(),            # 22 max args per callee
+    CalleeSignaturePass(),         # 23 pre-compute callee parameter types
 ]
 
 # ── Phase 3: Flow & ABI analysis (6 passes) ──

@@ -1,0 +1,8 @@
+# Both mod.f90 (pure-data module defining slu_info / slu_factors) and sub.f90
+# (subroutine using them) are converted.  This mirrors the SuperLU_STUF cycle:
+# the MODULE stem is converted to C++, while the units that USE its variables
+# reference the Fortran-mangled symbols __m2_MOD_slu_info / __m2_MOD_slu_factors.
+# The bug drops the module's variable definitions, so the mixed link fails with
+# undefined reference to those symbols.
+mod.f90
+sub.f90

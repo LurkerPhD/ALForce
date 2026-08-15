@@ -136,25 +136,29 @@ class DeclResolutionPass(Pass):
         # types in CppArrayType using raw dimension expression strings.  After
         # cpp_name resolution above, replace any extent that matches a renamed
         # variable with its cpp_name (e.g. "dim" → "dim_" for intrinsic collision).
-        # Must copy the CppArrayType to avoid mutating types shared by reference
-        # with HirDeclaration's HirSymbol.
-        for _sym in gs.values():
+        #
+        # Iterate each scope separately (same pattern as ``_set_cpp_names`` /
+        # ``_wrap_array_types``): the extent name is a unit-scoped symbol
+        # (PARAMETER / local / dummy), so it must resolve against the array
+        # symbol's own program unit.  d548ee7b made ``global_symbols`` a
+        # ScopedSymbolTable — the pre-refactor flat ``gs.get`` here silently
+        # stopped resolving unit-local extents (no current unit was ever set),
+        # regressing ``strings_size_dim`` to an undeclared ``dim`` identifier.
+        #
+        # Rewrite IN PLACE on the shared CppArrayType object: SymbolCollectorPass
+        # assigns the gs symbol's cpp_type the very same object as the
+        # HirDeclaration's HirSymbol.cpp_type, so a copy-and-replace would orphan
+        # the HirDeclaration side (lowering reads that side) and keep emitting
+        # the raw extent name.  ``_resolve_dim_expr`` performs the scoped lookup.
+        for _unit, _vname, _sym in gs.items_each_scope():
+            gs.set_current_unit(_unit or None)
             _ct = getattr(_sym, 'cpp_type', None)
             if isinstance(_ct, CppArrayType) and _ct.extents:
-                _changed = False
-                _new_extents = list(_ct.extents)
-                for i, _ext in enumerate(_new_extents):
-                    _repl = gs.get(_ext.lower()) if _ext else None
-                    if _repl and _repl.cpp_name and _repl.cpp_name != _ext:
-                        _new_extents[i] = _repl.cpp_name
-                        _changed = True
-                if _changed:
-                    _sym.cpp_type = CppArrayType(
-                        element_type=_ct.element_type, extents=_new_extents,
-                        lower_bounds=list(_ct.lower_bounds),
-                        is_assumed_size=_ct.is_assumed_size,
-                        is_assumed_shape=_ct.is_assumed_shape,
-                    )
+                for i, _ext in enumerate(_ct.extents):
+                    _resolved = _resolve_dim_expr(_ext, gs)
+                    if _resolved != _ext:
+                        _ct.extents[i] = _resolved
+        gs.set_current_unit(None)
 
     def _wrap_array_types(self, gs) -> None:
         """Wrap is_array+dimensions symbols whose cpp_type is not CppArrayType."""

@@ -640,6 +640,30 @@ class LowerToCppIRPass(Pass):
                     is_extern=True, init=None))
         return global_vars
 
+    def _build_file_storage(self, ctx, units, source_path, file_level_static_vars,
+                            local_commons_all, common_refs) -> List[CppGlobalVar]:
+        """Build the file-scope storage declarations for one source file.
+
+        Single authority for a file's non-function storage: PARAMETER
+        constants, USE-imported extern decls, module globals, and COMMON refs.
+        Called on both the function-bearing and the declaration-only path so a
+        pure-data MODULE (no CONTAINS) still emits its variable definitions.
+        """
+        # ── PARAMETER constants → file-scope globals ──
+        global_vars = self._build_param_globals(ctx, units, source_path)
+
+        # ── USE-imported variables of external modules → extern decls ──
+        global_vars.extend(self._build_external_module_var_globals(
+            ctx, units, source_path))
+
+        # Module globals + ENTRY shared statics (PARAMETERs emitted locally)
+        global_vars.extend(file_level_static_vars)
+
+        # COMMON block refs
+        for cb in local_commons_all:
+            common_refs.append(cb)
+        return global_vars
+
     def _build_translation_unit(self, source_path, base, includes, cpp_includes,
                                 extern_blocks, global_vars, common_refs,
                                 forward_decls, struct_defs, file_constructors,
@@ -670,7 +694,6 @@ class LowerToCppIRPass(Pass):
         file_id = self._file_id_for_source(ctx, source_path)
 
         extern_blocks = []
-        global_vars = []
         common_refs = []
         includes = []  # header includes are structural (hardcoded in emitter)
         (cpp_includes, forward_decls, file_common_blocks, local_commons_all,
@@ -683,11 +706,22 @@ class LowerToCppIRPass(Pass):
 
         file_constructors = (ctx.blockdata_constructors or {}).get(
             os.path.normpath(source_path), [])
+
+        # ── File-scope storage ──
+        # Built whether or not the file lowers to callable functions: a
+        # pure-data MODULE (no CONTAINS) contributes its module variables and
+        # PARAMETER constants here, and those definitions must reach the .cpp
+        # even when ``extern_blocks`` is empty.
+        global_vars = self._build_file_storage(
+            ctx, units, source_path, file_level_static_vars,
+            local_commons_all, common_refs)
+
         if not extern_blocks and not file_constructors:
             # A legal compilation unit may contain only declarations that
             # lower to no callable functions: an empty INTERFACE block, an
-            # empty USE_IFs module, etc.  It still needs a C++ translation
-            # unit so full-project conversion can replace the Fortran object.
+            # empty USE_IFs module, a pure-data MODULE, etc.  It still needs a
+            # C++ translation unit (now carrying its file-scope storage) so
+            # full-project conversion can replace the Fortran object.
             return self._build_translation_unit(
                 source_path, base, includes, cpp_includes, extern_blocks,
                 global_vars, common_refs, forward_decls, struct_defs,
@@ -699,20 +733,6 @@ class LowerToCppIRPass(Pass):
         # Pre-computed external/cross-file forward decls (from ForwardDeclPass)
         self._merge_external_fwd_decls(ctx, source_path, forward_decls,
                                        seen_fwd, seen_fwd_names, includes)
-
-        # ── PARAMETER constants → file-scope globals ──
-        global_vars = self._build_param_globals(ctx, units, source_path)
-
-        # ── USE-imported variables of external modules → extern decls ──
-        global_vars.extend(self._build_external_module_var_globals(
-            ctx, units, source_path))
-
-        # ENTRY shared statics (PARAMETERs emitted locally, not globally)
-        global_vars.extend(file_level_static_vars)
-
-        # COMMON block refs
-        for cb in local_commons_all:
-            common_refs.append(cb)
 
         return self._build_translation_unit(
             source_path, base, includes, cpp_includes, extern_blocks, global_vars,
@@ -737,6 +757,28 @@ class LowerToCppIRPass(Pass):
 
         return cpp_units, errors
 
+    @staticmethod
+    def _cross_tu_module_vars(ctx, module_name: str) -> Set[str]:
+        """Names of a module's variables referenced from a different TU.
+
+        ModuleUsePass records a cross-file USE (or an external-module USE) into
+        ``ctx.external_module_use`` with each variable's OWNING module.  A
+        variable whose owner is ``module_name`` is referenced from another
+        translation unit, so this module's own .cpp must define it under the
+        Fortran-mangled symbol (``F2C_ABI_MODULE``) rather than a bare
+        identifier.  PARAMETER constants are inlined at their use sites (no
+        link-time symbol), so they never need a mangled definition.
+        """
+        names: Set[str] = set()
+        for entries in (ctx.external_module_use or {}).values():
+            for info in entries.values():
+                if info["module"].lower() != module_name:
+                    continue
+                if info.get("is_parameter"):
+                    continue
+                names.add(info["name"].lower())
+        return names
+
     def _lower_module_body(self, hu, ctx: PassContext,
                            file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
         """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
@@ -752,6 +794,13 @@ class LowerToCppIRPass(Pass):
 
         data_inits = self._collect_module_data_inits(hu)
 
+        # Variables referenced from a DIFFERENT translation unit (cross-file
+        # USE) must be defined under the Fortran-mangled module symbol, matching
+        # the extern declaration + mangled reference the using unit emits.  A
+        # variable only referenced within this file keeps a bare C++ identifier
+        # (its definition and references share one .cpp).
+        cross_tu_vars = self._cross_tu_module_vars(ctx, name)
+
         # Second pass: emit globals with DATA inits
         for mv_info in mv_list:
             vname = mv_info["name"]
@@ -764,13 +813,16 @@ class LowerToCppIRPass(Pass):
             cpp_type = mv_info["cpp_type"]
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname)
+            mangled = name if vname in cross_tu_vars else ""
             if init_str:
                 cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
                 file_static_vars.append(CppGlobalVar(
-                    name=vname, type=cpp_type, is_static=False, init=cpp_init))
+                    name=vname, type=cpp_type, is_static=False,
+                    module_name=mangled, init=cpp_init))
             else:
                 file_static_vars.append(CppGlobalVar(
-                    name=vname, type=cpp_type, is_static=False, init="{0}"))
+                    name=vname, type=cpp_type, is_static=False,
+                    module_name=mangled, init="{0}"))
             declared[vname] = cpp_type
 
         for child_hu in hu.contains:

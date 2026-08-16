@@ -53,3 +53,7 @@ pypy3 .github/skills/mystran-build/scripts/build_mystran.py --clean
 3. Modify CMakeLists.txt to enable CXX language
 4. CMake + Ninja build
 5. Binary at `bin/mystran`
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

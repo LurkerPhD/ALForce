@@ -370,3 +370,7 @@ for f in sorted(pathlib.Path('src').rglob('*.py')):
 - **AGENTS.md** — 编码行为准则 + 架构参考 + 脚本索引（顶层）
 - **code-review SKILL.md** — 编码规范铁律 + 检测命令（本文档）
 - 铁律是两者的交集：AGENTS.md 引用铁律，code-review 逐条检查铁律
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

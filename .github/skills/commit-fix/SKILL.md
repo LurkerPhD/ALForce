@@ -46,3 +46,9 @@ user-invocable: true
 - **Do not stage or commit anything outside `paths`.**
 - **Do not run `git push`.**
 - **Commit message in English only** (subject and body).
+- **Temp-file constraint** — any temporary file (scripts, logs, debug output,
+  intermediates) may only be written under `.gitignore`-covered directories
+  (e.g. `/tmp/opencode`, `build_*/`, `tests/cache/`); never under a directory
+  that `.gitignore` does not cover.
+- **No `.mod` artifacts** — never stage or commit `.mod` files (Fortran compiler
+  artifacts). Confirm `git status` shows none in the staged set before committing.

@@ -54,3 +54,7 @@ python3 .github/skills/bisect-promote/scripts/bisect_promote.py --bad-state BUIL
 - Aborts on overlapping sets (would silently lose stems).
 - Aborts if the checkpoint is missing or lacks `clean`/`suspect`/`bad`.
 - Reports a summary (`clean` / `bad` / `suspect` / `total`) after writing.
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

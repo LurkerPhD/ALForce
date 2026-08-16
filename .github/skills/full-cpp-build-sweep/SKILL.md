@@ -69,3 +69,7 @@ python3 scripts_v2/full_cpp_sweep.py --all-pass \
 - **edd-error-to-test / deepf2c-tdd** — 提取测试案例与修复的流程
   （`full_cpp_sweep.py` 内部串联）
 - **edd-loop** — 正常逐个替换流程；本方法是其"快速全量预检"变体
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

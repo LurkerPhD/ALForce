@@ -62,3 +62,7 @@ the state's verdicts, not a resume of prior bisect progress.
   stems at all.
 - Never modifies `f2c_state.json` — it is read-only here. (`f2c_state.json`
   is still owned exclusively by `edd_loop.py`.)
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

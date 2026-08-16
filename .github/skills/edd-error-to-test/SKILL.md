@@ -538,3 +538,27 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | [`edd-loop`](../edd-loop/SKILL.md) | 在 FAIL 时调用此技能的外层循环 |
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | 用于检测 DIFF 的基准测试套件 |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | 构建 NASTRAN-95（纯 Fortran 或混合模式） |
+
+## Module .mod pollution guard
+
+涉及 `module ... end module` 的测试案例，编译验证 Fortran 时编译器会在**当前
+工作目录**（即测试源目录）生成 `.mod` 编译产物。这些 `.mod` **绝不允许留在
+测试源目录，更不能被提交**（`.gitignore` 的 `*.mod` 只挡未跟踪文件，一旦被
+`git add` 跟踪后即失效）：
+
+- **编译验证显式隔离 `.mod` 输出**：gfortran / ifort 都用 `-J <临时目录>`
+  把 `.mod` 写到独立目录，与测试源目录隔离（命令模板见
+  [`f2c-error-to-test` 的 Module .mod 约束](../f2c-error-to-test/SKILL.md#module-mod-pollution-guard)）。
+- **验证后清理**：删除临时 `.mod` 目录，确认测试源目录下无任何 `.mod` 残留
+  （`git status` 不应出现 `.mod`）。
+- **提交排除 `.mod`**：`git add` 只加 `.f`/`.f90`/`CMakeLists.txt`/
+  `f2c_convert.txt`；目录式 `git add <dir>` 前先 `git status` 确认目录内无 `.mod`
+  （et_commit 模块同样适用）。
+
+> 反面案例：`gap_module_use_derived_type_transitive` 误提交 gfortran i4 的
+> `types_mod.mod`/`desc_mod.mod`，陈旧 `.mod` 被 `-I` 优先拾取，导致派生类型
+> LOGICAL 4↔8 字节布局错位，gfortran i8 配置永久 DIFF。
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

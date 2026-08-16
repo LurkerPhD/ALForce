@@ -53,3 +53,7 @@ PASS: N, FAIL: M, TOTAL: T
 `--keep-going`/`-k` continues after a failing deck (used during origin
 generation); `--timeout` is the per-deck timeout (the EDD harness always
 passes it, and the script enforces a 60-second floor for slower decks).
+
+## 临时文件约束 (Temp-file constraint)
+
+任何临时文件（临时脚本、日志、调试输出、中间产物）只允许写入被 `.gitignore` 覆盖的目录（如 `/tmp/opencode`、`build_*/`、`tests/cache/` 等）；严禁写入任何未被 `.gitignore` 覆盖的目录。

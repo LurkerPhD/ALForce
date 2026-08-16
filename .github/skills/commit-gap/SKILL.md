@@ -82,3 +82,12 @@ git commit -m "gap: bar — <failure reason>"
 - **Do not stage or commit anything outside the given test paths.**
 - **Do not run `git push`.**
 - **Commit message in English only** (subject and body).
+- **Temp-file constraint** — any temporary file (scripts, logs, debug output,
+  intermediates) may only be written under `.gitignore`-covered directories
+  (e.g. `/tmp/opencode`, `build_*/`, `tests/cache/`); never under a directory
+  that `.gitignore` does not cover.
+- **No `.mod` artifacts** — `.mod` files are Fortran compiler artifacts, never
+  part of a test case. Confirm `git status` shows no `.mod` under the staged
+  paths; if a `.mod` is tracked, untrack it with `git rm --cached -- <path>`
+  and delete the working copy. Never `git add` a `.mod` file (directory-style
+  `git add <dir>` silently pulls them in — check first).

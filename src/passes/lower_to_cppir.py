@@ -1254,8 +1254,14 @@ class LowerToCppIRPass(Pass):
             saved_contained_names = self._current_contained_names
             saved_result_name = self._current_result_name
             saved_unit_param_names = self._current_unit_param_names
+            saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
             saved_ret_type = ret_type
             for child_hu in hu.contains:
+                # Host association: the child lambda's parent unit is the host
+                # unit, so its LowerContext carries the correct parent_unit_name
+                # (used to resolve USE-imported variables the child sees through
+                # the host's scope).
+                self._current_parent_unit_name = saved_unit_name
                 c_name, lambda_node = self._lower_one_contained(child_hu, ctx)
                 contains_lambdas.append(lambda_node)
             # Restore parent naming context
@@ -1266,6 +1272,7 @@ class LowerToCppIRPass(Pass):
             self._current_contained_names = saved_contained_names
             self._current_result_name = saved_result_name
             self._current_unit_param_names = saved_unit_param_names
+            self._current_parent_unit_name = saved_parent_unit_name
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,

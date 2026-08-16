@@ -310,7 +310,7 @@ def resolve_rename(name: str, ctx: LowerContext) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def external_module_var_info(name: str, external_module_use, file_id: str,
-                             unit_name: str) -> Optional[Dict]:
+                             unit_name: str, parent_unit_name: str = "") -> Optional[Dict]:
     """Look up a USE-imported external-module variable's ``{module, name}`` info.
 
     Returns ``None`` when *name* is not a USE-imported external-module variable
@@ -320,11 +320,24 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
     Expression lowering, I/O lowering, and the array-extent mangling in
     ``src/lowering/unit_hir.py`` all consult this helper, so the paths can never
     diverge on whether/how an imported variable is referenced.
+
+    An internal procedure (CONTAINS) sees its host unit's USE imports via host
+    association (F2018 8.4.2).  Those imports are keyed by the host unit's name,
+    not the child's, so when the current unit has no import of its own the
+    lookup falls back to ``parent_unit_name``.  The child's own USE imports are
+    consulted first so they shadow the host's, matching Fortran scoping rules.
     """
     if not external_module_use or not name:
         return None
-    ext_imports = external_module_use.get((file_id, unit_name), {})
-    return ext_imports.get((name or "").lower())
+    lname = (name or "").lower()
+    for uname in (unit_name, parent_unit_name):
+        if not uname:
+            continue
+        ext_imports = external_module_use.get((file_id, uname), {})
+        info = ext_imports.get(lname)
+        if info is not None:
+            return info
+    return None
 
 
 def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
@@ -346,7 +359,8 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     if ctx is None:
         return None
     info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
     if info is None:
         return None
     # PARAMETER constants are inlined at every use site (no link symbol).
@@ -655,7 +669,8 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     # through the mangled F2C_ABI_MODULE symbol — the same authority
     # _lower_variable uses for scalar external-module vars.
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         return _lower_external_module_array(ext_info, indices)
 
@@ -737,7 +752,8 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # ModuleUsePass from the defining module's declaration) is the authority
     # for substring shape when the symbol is absent from global_symbols.
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
     ext_cpp_type = ext_info.get("cpp_type") if ext_info else None
 
     is_char = bool(sym and sym.is_assumed_char)
@@ -1018,7 +1034,8 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     # _lower_array_ref consults) records its type.  Unwrap to an array
     # reference (F2C_ABI_MODULE) instead of a user call (F2C_ABI_PROC).
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
         return _lower_external_module_array(ext_info, args_exprs)

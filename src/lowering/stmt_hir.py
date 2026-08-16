@@ -218,7 +218,8 @@ def _lower_external_array_whole_assign(
     else:
         return None
     info = external_module_var_info(
-        tname, ctx.external_module_use, ctx.file_id, ctx.unit_name)
+        tname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
     if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
         return None
     val = lower_expr(stmt.value, ctx)

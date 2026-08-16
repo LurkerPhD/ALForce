@@ -615,9 +615,21 @@ class ModuleUsePass(Pass):
                     if not vname:
                         continue
                     dims = list(getattr(vi, 'dimension', []) or stmt.dimension or [])
+                    # Derived-type names are case-insensitive in Fortran, but
+                    # the re-emitted C++ struct is lower-cased (see
+                    # _ast_struct_def_to_cpp), so normalize the reference here —
+                    # the external-module name-resolution analogue of the
+                    # case-folding ast_to_hir / symbol_collector / type_decl_pass
+                    # do for converted modules.  Without this the extern
+                    # declaration names an UPPER-CASE spelling that no struct
+                    # defines (gap_derived_type_case_mismatch).
+                    var_type = stmt.var_type or ""
+                    if var_type.upper().startswith("TYPE(") \
+                            and var_type.upper().endswith(")"):
+                        var_type = f"TYPE({var_type[5:-1].strip().lower()})"
                     try:
                         cpp_type = fortran_to_cpp_type(
-                            FortranType.from_decl(stmt.var_type, stmt.kind,
+                            FortranType.from_decl(var_type, stmt.kind,
                                                   stmt.length, dims), flags)
                     except Exception:
                         continue

@@ -5,13 +5,13 @@ After a large batch conversion, quickly find which stems' .cpp files break
 the build or benchmark: split the PASS set into batches, build+benchmark
 each batch, failing batches split until single stems are isolated.
 
-Default is depth-first (failing batches split immediately).  Pass --bfs
-for breadth-first (failing batches accumulate a level, then re-split).
+Suspect stems are first partitioned into MODULE/USE dependency layers,
+then each layer is bisected depth-first.
 
 Usage:
   python3 scripts_v2/find_bad_apples.py [-c f2c_nastran95.json]
       [--batches N] [--suspect mis/a.f mis/b.f ...] [--resume]
-      [--bfs] [-j N] [-m debug|release]
+      [--fix] [--agent PROFILE] [-j N] [-m debug|release]
 """
 
 
@@ -28,6 +28,7 @@ from edd import config, log  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
+from agent_runner import list_agent_names  # noqa: E402
 
 
 def main() -> None:
@@ -50,8 +51,12 @@ def main() -> None:
     ap.add_argument('--resume', action='store_true',
                     help='Resume from the last checkpoint (incompatible with '
                          'a non-default --target)')
-    ap.add_argument('--bfs', action='store_true',
-                    help='Breadth-first bisect (default: depth-first)')
+    ap.add_argument('--fix', action='store_true',
+                    help='Auto-fix isolated bad apples by running the same '
+                         'error-to-test → tdd → reconvert flow as edd_loop')
+    agent_choices = list_agent_names()
+    ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
+                    help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--jobs', '-j', type=int, default=os.cpu_count())
     ap.add_argument('--mode', '-m', choices=['debug', 'release'],
                     default='release')

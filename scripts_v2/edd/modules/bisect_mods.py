@@ -1,19 +1,18 @@
 """Bisect flow modules (find_bad_apples): quickly locate which stems'
 .cpp files break a large converted set.
 
-Intuition: start with suspect = stems in the --target states (default all
-PASS); split into batches; build + benchmark each batch as the PASS set; a
-passing batch joins `clean`, failing batches keep splitting until single
-stems are isolated (bad apples).  Checkpoint per batch so the run can
-resume.
+Suspect stems are first partitioned into MODULE/USE dependency layers
+(consumers before producers).  Each layer is then bisected depth-first:
+split into batches; build + benchmark each batch as the temporary PASS set;
+a passing batch joins `clean`, failing batches keep splitting until single
+stems are isolated (bad apples).  Producers whose consumers are not all
+clean stay deferred in the suspect set.
 
-Two traversal modes (default depth-first; --bfs for breadth-first):
-  - DFS: a failing batch is split and re-tested immediately (stack).
-  - BFS: failing batches accumulate a `pending` level, promoted to fresh
-    batches only after the current level is exhausted.
+Checkpoint per batch so the run can resume.
 
-Unlike v1, the temporary PASS set lives in memory (ctx.stem_status) —
-f2c_state.json is never touched.
+Unlike v1, the temporary PASS set used for a single build stays in memory,
+but confirmed clean/bad/fix outcomes are synced back to f2c_state.json as
+the bisect progresses.
 """
 
 
@@ -24,10 +23,11 @@ import shutil
 from .. import bench
 from .. import build
 from .. import count
+from .. import decision
 from .. import state as st
 from .. import log
 from ..log import C
-from ..mod import NEXT, ABORT, register
+from ..mod import NEXT, ABORT, register, run_flow
 
 CKPT_NAME = 'bisect_ckpt.json'
 LOG_DIR = 'bisect_logs'
@@ -35,13 +35,43 @@ LOG_DIR = 'bisect_logs'
 
 def bisect_has_batch(ctx) -> bool:
     return bool(getattr(ctx, 'batch_queue', [])) or \
-        bool(getattr(ctx, 'pending', []))
+        bool(getattr(ctx, 'layer_queue', []))
 
 
 def _split(keys, n_batches):
     """Split *keys* into contiguous batches."""
     size = max(1, (len(keys) + n_batches - 1) // n_batches)
     return [keys[i:i + size] for i in range(0, len(keys), size)]
+
+
+def _effective_statuses(ctx) -> dict[str, str]:
+    """Build the status map used by dependency gating during bisection.
+
+    Only *clean* stems count as PASS.  Everything else (including the current
+    suspect batch and bad apples) is still a Fortran consumer for the purpose
+    of blocking a producer.
+    """
+    return {k: (st.STATE_PASS if k in ctx.clean else st.STATE_TODO)
+            for k in ctx.stem_status}
+
+
+def _save_state(ctx) -> None:
+    """Persist the current in-memory stem status when a save hook exists."""
+    save = getattr(ctx, 'save', None)
+    if save is not None:
+        save()
+
+
+def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:
+    """Group the current suspect set into dependency-ordered DFS layers."""
+    _, groups = ctx.deps.conversion_layers()
+    suspect = {k for k in ctx.suspect if k in ctx.stem_status}
+    queue = []
+    for layer_idx, keys in enumerate(groups):
+        layer_keys = [k for k in keys if k in suspect]
+        if layer_keys:
+            queue.append((layer_idx, layer_keys))
+    return queue
 
 
 def _normalize_states(states) -> set[str]:
@@ -71,16 +101,23 @@ def bisect_prepare(ctx) -> str:
     """Build the full stem set (scan sources), then the initial suspect set
     from f2c_state.json stems whose state is in --target (default PASS) or
     --suspect keys; checkpoint resume when --resume given."""
-    import convert_project
     ctx.stem_status = st.load_state(ctx.state_path)
-    scan_sources = getattr(convert_project, 'scan_sources_for_config',
-                           convert_project.scan_sources)
-    all_sources = scan_sources(ctx.cfg)
-    stem_to_subdir = convert_project.build_stem_map(
-        all_sources, ctx.cfg['source_dirs'])
+    from . import edd_mods
+    try:
+        all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
+    except ValueError as exc:
+        log.error(f"module dependency analysis failed: {exc}")
+        return ABORT
     for src in all_sources:
         ctx.stem_status.setdefault(f"{stem_to_subdir[src.stem]}/{src.name}",
                                    st.STATE_TODO)
+    # Rebuild after newly-discovered stems were appended; the helper is the
+    # same dependency-indexing code used by the EDD loop.
+    try:
+        edd_mods.build_dependency_index(ctx)
+    except ValueError as exc:
+        log.error(f"module dependency analysis failed: {exc}")
+        return ABORT
     ctx.bisect_log_dir = ctx.target_dir / LOG_DIR
     if getattr(ctx.args, 'resume', False):
         ckpt = ctx.target_dir / CKPT_NAME
@@ -108,8 +145,10 @@ def bisect_prepare(ctx) -> str:
             # prev_converted=None makes the first build a full clean;
             # incremental object cleanup resumes from iteration 2 on.
             ctx.cur_converted = None
-            ctx.batch_queue = [(b, 1) for b in reversed(_split(
-                ctx.suspect, getattr(ctx.args, 'batches', 4)))]
+            ctx.batch_queue = []
+            ctx.layer_queue = _build_layer_queue(ctx)
+            ctx.all_cpp_probe_passed = False
+            _save_state(ctx)
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
@@ -133,22 +172,21 @@ def bisect_prepare(ctx) -> str:
     ctx.bad = set()
     ctx.bisect_log_seq = 0
     ctx.pending = []
-    # reversed so pop() (stack top) yields batches in lexical order:
-    # a42a8..conm2s first, not ifs2p..mred2f.
-    ctx.batch_queue = [(b, 1) for b in reversed(_split(
-        ctx.suspect, getattr(ctx.args, 'batches', 4)))]
+    ctx.all_cpp_probe_passed = False
+    ctx.batch_queue = []
+    ctx.layer_queue = _build_layer_queue(ctx)
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
     states = getattr(ctx.args, 'target', None) or ['PASS']
     if getattr(ctx.args, 'all_cpp', False):
-        log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
-              f"all-cpp bisect: {len(ctx.suspect)} stems (all stems as C++), "
+        log.info(f"layered DFS all-cpp bisect: {len(ctx.suspect)} stems "
+              f"(all stems as C++), "
               f"{getattr(ctx.args, 'batches', 4)} batches per level")
     else:
-        log.info(f"{'BFS' if getattr(ctx.args, 'bfs', False) else 'DFS'} "
-              f"bisect: {len(ctx.suspect)} suspect stems "
+        log.info(f"layered DFS bisect: {len(ctx.suspect)} suspect stems "
               f"(target states: {', '.join(map(str, states))}), "
               f"{getattr(ctx.args, 'batches', 4)} batches per level")
+    _save_state(ctx)
     return NEXT
 
 
@@ -158,9 +196,10 @@ def bisect_all_cpp_probe(ctx) -> str:
 
     v1 ``--all-cpp`` started by testing every stem as C++.  A green full-C++
     build exits immediately (no need to bisect); a failing one lets the
-    normal bisect loop split the all-stem suspect set.  The full-C++ status
-    is temporary: ``f2c_state.json`` is left untouched, matching the v2
-    bisect contract.
+    normal bisect loop split the all-stem suspect set.  If the probe passes,
+    the result is authoritative and synced back to ``f2c_state.json`` (all
+    stems PASS).  A failing probe restores the in-memory status and leaves
+    the state file for the subsequent bisect to update stem by stem.
     """
     if not getattr(ctx.args, 'all_cpp', False):
         return NEXT
@@ -180,12 +219,17 @@ def bisect_all_cpp_probe(ctx) -> str:
     log.write_log(log_path, ctx.output)
     bc = count.BenchCounts.parse(ctx.output)
     passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
-        and bc.diff == 0
+        and bc.diff == 0 and not ctx.fail_details
     if passed:
         ctx.clean = set(ctx.stem_status)
         ctx.suspect = []
         ctx.bad = set()
         ctx.batch_queue = []
+        ctx.layer_queue = []
+        ctx.all_cpp_probe_passed = True
+        for key in ctx.stem_status:
+            ctx.stem_status[key] = st.STATE_PASS
+        _save_state(ctx)
         log.ok(f"All {len(ctx.clean)} stems PASS as C++ — nothing to bisect")
         return NEXT
     log.warn(f"Full C++ has failures "
@@ -233,7 +277,42 @@ def bisect_batch_build(ctx) -> str:
     ctx.bisect_log_seq += 1
     log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
     log.write_log(log_path, ctx.output)
+    ctx.log_path = log_path
     return NEXT
+
+
+def _fix_bad_stem(ctx, key: str) -> str:
+    """Run the EDD fix flow for one confirmed bad apple.
+
+    Mirrors ``full_cpp_sweep._run_baseline_fix`` / ``stem_apply_fail``:
+    the stem gets the same ``ctx.key``/``ctx.stem``/``ctx.baseline`` context
+    that ``edd_loop --fix`` builds before invoking ``fix_flow``.  That flow
+    owns error-to-test extraction, tdd repair, and reconvert-if-src-changed
+    (``edd_reconvert``), so re-running f2c follows EDD exactly.
+    """
+    from ..modules.error_to_test_mods import fix_flow
+
+    ctx.baseline = False
+    ctx.key = key
+    ctx.stem = Path(key.split('/', 1)[1]).stem
+    ctx.fix_outcome = 'retry'
+    ctx.fail_status = decision.classify(
+        ctx.build_ok, ctx.fail_details, count.BenchCounts.parse(ctx.output)
+    )
+    ctx.fail_details = ctx.fail_details or ctx.fail_status
+    sig = run_flow(ctx, fix_flow(ctx))
+    if sig == ABORT:
+        ctx.fix_outcome = 'giveup'
+    # The fix flow may have modified src/ and re-run f2c (``edd_reconvert``),
+    # invalidating both the dependency graph and the consumer-before-producer
+    # order.  Rebuild them from the fresh parse.json, reusing the EDD indexer.
+    try:
+        from . import edd_mods
+        edd_mods.build_dependency_index(ctx)
+    except ValueError as exc:
+        log.error(f"module dependency analysis failed after fix: {exc}")
+        ctx.fix_outcome = 'giveup'
+    return ctx.fix_outcome
 
 
 @register
@@ -242,24 +321,45 @@ def bisect_batch_classify(ctx) -> str:
     bc = count.BenchCounts.parse(ctx.output)
     batch = ctx.batch
     passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
-        and bc.diff == 0
+        and bc.diff == 0 and not ctx.fail_details
     if passed:
         ctx.clean |= set(batch)
         ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
+        for key in batch:
+            ctx.stem_status[key] = st.STATE_PASS
+        _save_state(ctx)
         log.ok(f"— {len(batch)} stems "
               f"→ clean (clean={len(ctx.clean)}, "
               f"suspect={len(ctx.suspect)})")
     else:
         if len(batch) == 1:
+            key = batch[0]
+            if getattr(ctx.args, 'fix', False):
+                log.info(f"{key} confirmed bad — running EDD fix flow ...")
+                outcome = _fix_bad_stem(ctx, key)
+                if outcome == 'done':
+                    # The fix flow left the stem as WIP and may have
+                    # reconverted after modifying src/.  Put it back into
+                    # the suspect population so this bisect re-tests it
+                    # with the repaired source.
+                    if key not in ctx.suspect:
+                        ctx.suspect.append(key)
+                    ctx.layer_queue = _build_layer_queue(ctx)
+                    log.ok(f"{key} fix done — re-queued for verification")
+                    return NEXT
+                if outcome == 'retry':
+                    log.warn(f"{key} fix needs retry — keeping suspect")
+                    if key not in ctx.suspect:
+                        ctx.suspect.append(key)
+                    ctx.layer_queue = _build_layer_queue(ctx)
+                    return NEXT
+                log.fail(f"{key} fix gave up")
             ctx.bad |= set(batch)
             ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
+            for bad_key in batch:
+                ctx.stem_status[bad_key] = st.STATE_F2C_FAIL
+            _save_state(ctx)
             log.fail(f"{batch[0]}")
-        elif getattr(ctx.args, 'bfs', False):
-            # Breadth-first: accumulate the failing batch, re-split it
-            # only after the current level's batches are all tested.
-            ctx.pending.extend(batch)
-            log.warn(f"— {len(batch)} "
-                  f"stems stay suspect (BFS level)")
         else:
             # Depth-first: split this batch and push sub-batches onto the
             # stack so the next build digs into this failure immediately.
@@ -273,16 +373,32 @@ def bisect_batch_classify(ctx) -> str:
 
 
 @register
-def bisect_refill(ctx) -> str:
-    """BFS: promote the pending level into fresh batches for the next level.
-    No-op under DFS (pending stays empty)."""
-    if getattr(ctx.args, 'bfs', False) and not ctx.batch_queue and ctx.pending:
-        ctx.bfs_level = getattr(ctx, 'bfs_level', 1) + 1
-        ctx.batch_queue = [(b, ctx.bfs_level) for b in reversed(_split(
-            ctx.pending, getattr(ctx.args, 'batches', 4)))]
-        ctx.pending = []
-        log.info(f"level: {ctx.bfs_level} — {len(ctx.batch_queue)} batches "
-              f"(size ≤ {max(len(b) for b, _ in ctx.batch_queue)})")
+def bisect_layer_start(ctx) -> str:
+    """Promote the next dependency layer into DFS batches."""
+    if ctx.batch_queue:
+        return NEXT
+
+    while ctx.layer_queue and not ctx.batch_queue:
+        layer_idx, keys = ctx.layer_queue.pop(0)
+        statuses = _effective_statuses(ctx)
+        ready = [k for k in keys if ctx.deps.producer_ready(k, statuses)]
+        deferred = [k for k in keys if k not in ready]
+        if deferred:
+            log.warn(f"layer {layer_idx}: {len(deferred)} producer stem(s) "
+                     f"deferred (consumers not all clean)")
+            for key in deferred:
+                ctx.stem_status[key] = st.STATE_TODO
+            _save_state(ctx)
+        if not ready:
+            continue
+
+        batches = _split(ready, getattr(ctx.args, 'batches', 4))
+        # reversed so pop() yields batches in the layer's dependency order.
+        ctx.batch_queue = [
+            (b, layer_idx + 1) for b in reversed(batches)
+        ]
+        log.info(f"layer {layer_idx}: {len(ready)} ready stems → "
+                 f"{len(batches)} batch(es)")
     return NEXT
 
 
@@ -309,6 +425,49 @@ def bisect_report(ctx) -> str:
                indent=0)
     log.info(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
              f"bad={len(ctx.bad)}")
+    return NEXT
+
+
+@register
+def bisect_final_probe(ctx) -> str:
+    """Run one authoritative full-C++ probe after ``--all-cpp`` bisection.
+
+    Bisecting a full-C++ failure isolates individual bad apples, but it does
+    not prove that the repaired set as a whole builds and benchmarks.  This
+    final probe closes that gap: it temporarily promotes every stem to PASS
+    and runs the full build + benchmark once more.  A green result marks the
+    state all-PASS; a red result aborts instead of reporting a false success.
+    """
+    if not getattr(ctx.args, 'all_cpp', False) or \
+            getattr(ctx, 'all_cpp_probe_passed', False):
+        return NEXT
+
+    saved_status = dict(ctx.stem_status)
+    for k in ctx.stem_status:
+        ctx.stem_status[k] = st.STATE_PASS
+    try:
+        build_ok, output, fail_details, _elapsed = build.build_and_bench(
+            ctx, clean=False, prev_converted=None, incremental_override=False)
+    finally:
+        ctx.stem_status = saved_status
+
+    ctx.bisect_log_seq += 1
+    log_path = ctx.bisect_log_dir / \
+        f'{ctx.bisect_log_seq:03d}_final_all_cpp.log'
+    log.write_log(log_path, output)
+    bc = count.BenchCounts.parse(output)
+    passed = build_ok and bc.crash == 0 and bc.timeout == 0 and bc.diff == 0 \
+        and not fail_details
+    if not passed:
+        log.error(f"final all-C++ probe FAILED "
+                  f"({bc.diff} diff, {bc.crash} crash, {bc.timeout} timeout) — "
+                  f"log: {log_path}")
+        return ABORT
+
+    for key in ctx.stem_status:
+        ctx.stem_status[key] = st.STATE_PASS
+    _save_state(ctx)
+    log.ok(f"final all-C++ probe PASS — {len(ctx.stem_status)} stems PASS")
     return NEXT
 
 
@@ -373,10 +532,11 @@ def bisect_flow(ctx) -> list:
         {'loop': 'bisect_loop',
          'cond': bisect_has_batch,
          'body': [
+             'bisect_layer_start',
              'bisect_batch_build',
              'bisect_batch_classify',
              'bisect_checkpoint',
-             'bisect_refill',
          ]},
         'bisect_report',
+        'bisect_final_probe',
     ]

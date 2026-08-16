@@ -30,6 +30,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT / 'scripts_v2') not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / 'scripts_v2'))
 
 DEFAULT_CKPT = PROJECT_ROOT / 'build_nastran' / 'bisect_ckpt.json'
 DEFAULT_STATE = PROJECT_ROOT / 'build_nastran' / 'f2c_state.json'
@@ -99,16 +101,53 @@ def main() -> None:
     stem_status.update({k: args.bad_state for k in bad})
     stem_status.update({k: 'TODO' for k in suspect})
 
+    # A MODULE producer may only stay PASS when every project-internal
+    # consumer is PASS.  ``find_bad_apples`` can mark a producer clean in an
+    # incremental build while stale .mod files mask the still-Fortran
+    # consumers; promote must re-check the dependency authority before the
+    # clean build removes those stale artifacts.
+    try:
+        from edd import dependency
+        deps = dependency.build_index(
+            args.state.parent / 'cpp_candidates',
+            stem_status,
+            all_sources=[],
+            stem_to_subdir={},
+        )
+    except ValueError as exc:
+        print(f"{_ts()} [ERROR] module dependency analysis failed: {exc}",
+              file=sys.stderr)
+        sys.exit(1)
+
+    demoted = {
+        k for k in clean
+        if deps.is_producer(k) and not deps.producer_ready(k, stem_status)
+    }
+    for key in demoted:
+        stem_status[key] = 'TODO'
+    if demoted:
+        print(f"{_ts()} demoted {len(demoted)} producer stem(s) to TODO "
+              f"because not all USE consumers are PASS")
+
+    if deps.order:
+        ordered = {k: stem_status[k] for k in deps.order if k in stem_status}
+        for k, v in stem_status.items():
+            if k not in ordered:
+                ordered[k] = v
+        stem_status = ordered
+
     out = {
-        'stem_status': dict(sorted(stem_status.items())),
+        'stem_status': stem_status,
         'updated': now_str(),
     }
     args.state.write_text(json.dumps(out, indent=2) + '\n')
 
+    from collections import Counter
+    counts = Counter(stem_status.values())
     print(f"{_ts()} overwrote {args.state}")
-    print(f"{_ts()}   clean={len(clean)} -> PASS, "
-          f"bad={len(bad)} -> {args.bad_state}, "
-          f"suspect={len(suspect)} -> TODO")
+    print(f"{_ts()}   PASS={counts.get('PASS', 0)}, "
+          f"{args.bad_state}={counts.get(args.bad_state, 0)}, "
+          f"TODO={counts.get('TODO', 0)}")
     print(f"{_ts()}   total={len(out['stem_status'])} stems")
 
 

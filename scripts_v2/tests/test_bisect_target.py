@@ -5,6 +5,7 @@ The suspect set is selected from f2c_state.json stems whose state is in the
 keys still override --target entirely.
 """
 import sys
+import json
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd.modules import bisect_mods as bm  # noqa: E402
 from edd.mod import ABORT, NEXT  # noqa: E402
+from edd import dependency  # noqa: E402
 
 
 def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
@@ -150,6 +152,76 @@ def test_resume_no_checkpoint_with_target_ok(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path, monkeypatch, states=['TODO'], resume=True)
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f']
+
+
+def test_bisect_layer_start_defers_blocked_producer(tmp_path):
+    """A producer stays suspect until every consumer is clean."""
+    cpp = tmp_path / 'cpp_candidates'
+    work = cpp / '.f2c_work'
+    work.mkdir(parents=True)
+    (work / 'parse.json').write_text(json.dumps({'files': [
+        {'source_path': str(tmp_path / 'consumer' / 'a.f'),
+         'units': [{'__type__': 'Subroutine', 'name': 's', 'body': [
+             {'__type__': 'UseStmt', 'module_name': 'B'}]}]},
+        {'source_path': str(tmp_path / 'producer' / 'b.f90'),
+         'units': [{'__type__': 'Module', 'name': 'B', 'body': []}]},
+    ]}))
+    status = {'consumer/a.f': 'TODO', 'producer/b.f90': 'TODO'}
+    deps = dependency.build_index(cpp, status, [], {})
+
+    class Args:
+        batches = 2
+
+    class Ctx:
+        pass
+
+    ctx = Ctx()
+    ctx.deps = deps
+    ctx.stem_status = dict(status)
+    ctx.clean = set()
+    ctx.suspect = ['consumer/a.f', 'producer/b.f90']
+    ctx.batch_queue = []
+    ctx.layer_queue = [(0, ['consumer/a.f']), (1, ['producer/b.f90'])]
+    ctx.args = Args()
+    assert bm.bisect_layer_start(ctx) == NEXT
+    assert ctx.batch_queue == [(['consumer/a.f'], 1)]
+
+    ctx.batch_queue = []
+    assert bm.bisect_layer_start(ctx) == NEXT
+    assert ctx.batch_queue == []
+    assert 'producer/b.f90' in ctx.suspect
+
+
+def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
+    """With --fix, an isolated bad apple runs the EDD fix flow and is
+    re-queued for verification instead of being reported as bad."""
+    status = {'mis/a.f': 'TODO'}
+    deps = dependency.ModuleDependencies(order=list(status))
+
+    class Args:
+        fix = True
+        batches = 2
+
+    class Ctx:
+        pass
+
+    ctx = Ctx()
+    ctx.batch = ['mis/a.f']
+    ctx.build_ok = False
+    ctx.output = 'build failed'
+    ctx.fail_details = ''
+    ctx.suspect = ['mis/a.f']
+    ctx.clean = set()
+    ctx.bad = set()
+    ctx.stem_status = dict(status)
+    ctx.deps = deps
+    ctx.args = Args()
+    ctx.log_path = tmp_path / 'bad.log'
+
+    monkeypatch.setattr(bm, '_fix_bad_stem', lambda c, k: 'done')
+    assert bm.bisect_batch_classify(ctx) == NEXT
+    assert 'mis/a.f' in ctx.suspect
+    assert 'mis/a.f' not in ctx.bad
 
 
 # ── origin/baseline requirement ───────────────────────────────

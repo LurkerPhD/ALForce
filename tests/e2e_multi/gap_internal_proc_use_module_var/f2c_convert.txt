@@ -1,0 +1,3 @@
+# Only sub_foo.f90 is converted to C++; mymod.f90 and driver.f90 stay native
+# Fortran (mirrors EIG_LANCZOS_ARPACK.f03 converted while SCONTR.f03 stays .f03).
+sub_foo.f90

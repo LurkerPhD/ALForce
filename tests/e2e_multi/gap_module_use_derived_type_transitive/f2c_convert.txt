@@ -1,0 +1,9 @@
+# types_mod (derived-type definition), desc_mod (module var of that type) and
+# cc_elfo (using unit) are all converted, mirroring DERIVED_DATA_TYPES /
+# CC_OUTPUT_DESCRIBERS / CC_ELFO all being passed to run_pipeline.py.  In the
+# mixed build the modules stay native Fortran (see CMakeLists.txt), so sub.h's
+# `extern output_targets F2C_ABI_MODULE(desc_mod, forc_out)` has no struct
+# definition → BUILD_FAIL.
+types.f90
+mod.f90
+sub.f90

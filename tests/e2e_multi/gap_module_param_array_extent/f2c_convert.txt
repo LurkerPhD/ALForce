@@ -1,0 +1,3 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors MAXREQ_OGEL.f90 converted while SCONTR stays native).
+sub.f90

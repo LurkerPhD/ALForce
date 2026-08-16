@@ -41,7 +41,7 @@ def check_and_reconcile(ctx) -> bool:
     if py_stale:
         log.raw(f"    {log.C['yellow']}.py newer than cpp_candidates → purging & reconverting{log.C['reset']}")
         shutil.rmtree(cpp_candidates)
-        f2c.run(ctx, reset=False, force=False, timeout=7200, explicit=False)
+        f2c.run(ctx, reset=False, force=False, explicit=False)
         pass_wip = ctx.pass_wip_set()
         ctx.builder._regenerate_makefiles(ctx.build_curr, pass_wip,
                                           ctx.fflags, ctx.cxxflags)

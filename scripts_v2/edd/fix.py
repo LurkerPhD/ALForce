@@ -78,9 +78,4 @@ def _run_tdd(ctx) -> int:
 
     pump = threading.Thread(target=_pump, daemon=True)
     pump.start()
-    try:
-        return proc.wait(timeout=7200)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        log.raw(f"    [{C['red']}TIMEOUT{C['reset']}] tdd_loop.py timed out after 7200s")
-        return -1
+    return proc.wait()

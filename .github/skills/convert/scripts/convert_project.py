@@ -226,7 +226,7 @@ def generate_state(sources: list[Path], stem_to_subdir: dict[str, str],
 # Pipeline
 # ═══════════════════════════════════════════════════════════════
 
-def _stream_subprocess(cmd: list[str], logf, timeout: int) -> int:
+def _stream_subprocess(cmd: list[str], logf, timeout: int | None) -> int:
     """Run *cmd*, streaming stdout+stderr to *logf* in real time
     (no capture-then-flush).  Returns the exit code.  The pipeline's raw
     output goes ONLY to *logf* — the console stays clean and consistent
@@ -241,21 +241,24 @@ def _stream_subprocess(cmd: list[str], logf, timeout: int) -> int:
 
     t = threading.Thread(target=_drain, daemon=True)
     t.start()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        t.join()
-        logf.write(f"# TIMEOUT after {timeout}s — killed\n")
-        logf.flush()
-        print(f"{_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
-        return -1
+    if timeout is None:
+        proc.wait()
+    else:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            t.join()
+            logf.write(f"# TIMEOUT after {timeout}s — killed\n")
+            logf.flush()
+            print(f"{_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
+            return -1
     t.join()
     return proc.returncode
 
 
 def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
-                 timeout: int = 1800) -> Path:
+                 timeout: int | None = None) -> Path:
     """Convert ALL source files via run_pipeline.py. Streams output to
     pipeline.log in real time (tee). Returns log path."""
     output_dir.mkdir(parents=True, exist_ok=True)

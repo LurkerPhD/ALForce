@@ -19,7 +19,7 @@ RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
 
 def run(ctx, reset: bool = False, force: bool = False,
         targets: list[str] | None = None,
-        timeout: int = 1800, explicit: bool = False) -> None:
+        timeout: int | None = None, explicit: bool = False) -> None:
     """Scan sources, generate f2c_state.json, run the deepf2c pipeline.
 
     When *explicit* is True (user passed the f2c action), the pipeline

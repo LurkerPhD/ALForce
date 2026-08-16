@@ -114,7 +114,7 @@ def edd_ensure_candidates(ctx) -> str:
             or not list(ctx.cpp_candidates.rglob('*.cpp')):
         log.info(f"cpp_candidates not found — auto-running f2c pipeline ...")
         f2c_mod.run(ctx, reset=(not ctx.args.resume), force=False,
-                    timeout=7200, explicit=False)
+                    explicit=False)
     return NEXT
 
 

@@ -82,7 +82,7 @@ def _ensure_cpp_candidates(ctx) -> None:
                          or (cpp / '_pipeline_done').exists()):
         return
     log.info("cpp_candidates missing/empty — running f2c conversion ...")
-    f2c.run(ctx, reset=False, force=False, timeout=7200, explicit=False)
+    f2c.run(ctx, reset=False, force=False, explicit=False)
 
 
 def _build_all_cpp(ctx, stem_status: dict[str, str]) -> tuple[bool, str]:

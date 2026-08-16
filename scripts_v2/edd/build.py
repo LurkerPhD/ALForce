@@ -12,6 +12,38 @@ from . import bench
 from . import log
 
 
+def _purge_stale_module_files(ctx) -> None:
+    """Remove stale Fortran ``.mod`` files for C++-mode module producers.
+
+    Fortran consumers resolve ``USE`` through a compiler-generated module file.
+    When a MODULE producer is converted to C++, no valid ``.mod`` may remain:
+    a stale file from an earlier Fortran build would let a still-Fortran
+    consumer compile (and make ``find_bad_apples`` report a false clean).
+
+    The module output locations are project-specific, so the project config
+    declares them in ``module_dirs`` relative to ``ctx.build_curr``.
+    """
+    deps = getattr(ctx, 'deps', None)
+    if deps is None:
+        return
+
+    module_names = set()
+    for key in ctx.pass_wip_set():
+        module_names.update(deps.module_defs.get(key, ()))
+    if not module_names:
+        return
+
+    for rel_dir in getattr(ctx, 'module_dirs', []):
+        mod_dir = ctx.build_curr / rel_dir
+        if not mod_dir.is_dir():
+            continue
+        for mod_path in mod_dir.glob('*.mod'):
+            if mod_path.stem.lower() in module_names:
+                mod_path.unlink()
+                log.raw(f"    purged stale module file: "
+                        f"{mod_path.relative_to(ctx.build_curr)}")
+
+
 def build_and_bench(ctx, clean: bool = False, prev_converted=None,
                     incremental_override=None) -> tuple[bool, str, str, float]:
     """Build the current mixed tree and run the benchmark suite.
@@ -29,6 +61,8 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     """
     builder = ctx.builder
     state = {'stem_status': ctx.stem_status}
+
+    _purge_stale_module_files(ctx)
 
     incremental = (not clean) and (
         incremental_override if incremental_override is not None else ctx.incr)

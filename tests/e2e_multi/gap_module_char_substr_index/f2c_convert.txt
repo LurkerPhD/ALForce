@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; mod.f90 (defining the ALLOCATABLE
+# CHARACTER array ETYPE) and driver.f90 stay native Fortran, mirroring
+# OFP3_STRN_NO_PCOMP.f90 being converted while MODEL_STUF stays a native
+# .f03 stem in the MYSTRAN mixed build.
+sub.f90

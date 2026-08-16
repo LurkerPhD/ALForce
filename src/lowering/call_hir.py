@@ -75,6 +75,19 @@ def _call_arg_is_raw_ptr(ea, ctx: LowerContext) -> bool:
             return True
     return False
 
+def _call_arg_is_descriptor_view(ea, ctx: LowerContext) -> bool:
+    """True when *ea* is a whole-array reference to a cross-file module
+    ALLOCATABLE/POINTER (deferred-shape) array (``f2c::fortran_array``).
+
+    Delegates to the shared authority in expr_hir (external_module_use →
+    ``is_assumed_shape``) — the same discriminator stmt_hir uses for
+    ``.fill()`` and _lower_array_ref for ``operator()``.
+    """
+    if not hasattr(ea, 'name'):
+        return False
+    from src.lowering.expr_hir import external_module_var_is_descriptor
+    return external_module_var_is_descriptor(ea.name.lower(), ctx)
+
 def _callee_is_assumed_char(callee_params, i, a) -> bool:
     """True when the callee declares argument *i* as CHARACTER*(*)."""
     if callee_params and i < len(callee_params):
@@ -105,10 +118,12 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         abi = getattr(a, 'arg_abi', '') or "scalar"
         chl = getattr(a, 'char_len', 0)
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
+        is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
         callee_is_ac = _callee_is_assumed_char(callee_params, i, a)
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,
+            is_descriptor_view=is_descriptor_view,
             callee_is_assumed_char=callee_is_ac)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)

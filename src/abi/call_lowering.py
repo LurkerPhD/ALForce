@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
-    CppFunctionCall,
+    CppFunctionCall, CppMethodCall,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
@@ -27,14 +27,16 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   temp_counter: int = 0,
                   char_len: int = 0,
                   is_raw_ptr: bool = False,
+                  is_descriptor_view: bool = False,
                   callee_is_assumed_char: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
     *abi*: scalar / array / char_star / char_star_null / literal /
     external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
-    an already-raw T* pointer (pass through); *callee_is_assumed_char* adds
-    an explicit hidden length.  Returns
+    an already-raw T* pointer (pass through); *is_descriptor_view* marks a
+    native-Fortran array descriptor (whole-array → ``.base()``);
+    *callee_is_assumed_char* adds an explicit hidden length.  Returns
     ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)`` where
     *second_arg* is the char_star length (``CppLiteral`` or ``.size()``).
     """
@@ -50,7 +52,14 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # Raw T* pointer (assumed-size array param) passes through directly.
-        wrapped = arg_expr if is_raw_ptr else CppDataRef(inner=arg_expr)
+        if is_raw_ptr:
+            wrapped = arg_expr
+        # Native-Fortran array descriptor (cross-file ALLOCATABLE/POINTER
+        # module array): its raw-pointer accessor is .base(), not .data().
+        elif is_descriptor_view:
+            wrapped = CppMethodCall(target=arg_expr, method="base", args=[])
+        else:
+            wrapped = CppDataRef(inner=arg_expr)
         return wrapped, extra_stmts, tc, None
     if abi == "external_func":
         return _wrap_external_func(ea), extra_stmts, tc, None

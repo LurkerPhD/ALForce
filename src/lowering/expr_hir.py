@@ -18,7 +18,7 @@ from src.cpp_ir.expressions import (
     CppMemberAccess, CppSubstringRef, CppSliceRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
-    CppCommaExpr, CppLambdaExpr, CppPtrDeref,
+    CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
 )
 from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
@@ -368,6 +368,25 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
         return CppLiteral(
             value=info["init_value"], lit_type=info.get("lit_type", ""))
     return CppVariableRef(name=info["name"], module_name=info["module"])
+
+
+def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
+    """True when *name* is a USE-imported cross-file module ALLOCATABLE/POINTER
+    (deferred-shape) array.
+
+    Such a variable's linker symbol is a native-Fortran array descriptor
+    (``f2c::fortran_array``) — its raw-pointer accessor is ``.base()``, not
+    ``.data()``.  ``external_module_use`` is the authority for the deferred-
+    shape flag (``is_assumed_shape``), matching the descriptor paths in
+    stmt_hir (``.fill()``) and _lower_array_ref (``operator()``).
+    """
+    info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    if info is None:
+        return False
+    cat = info.get("cpp_type")
+    return isinstance(cat, _CAT) and cat.is_assumed_shape
 
 
 def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
@@ -1245,9 +1264,13 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
             if a_gs and a_gs.is_array:
                 from src.hir.nodes import HirVariable as _HirVar
                 if isinstance(a, _HirVar):
-                    # Whole array variable → pass data pointer (.data())
+                    # Whole array variable → pass raw data pointer
                     if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
                         args_with_len.append(arg_expr)
+                    elif external_module_var_is_descriptor(a.name.lower(), ctx):
+                        # Native-Fortran descriptor → .base(), not .data()
+                        args_with_len.append(CppMethodCall(
+                            target=arg_expr, method="base", args=[]))
                     else:
                         args_with_len.append(CppDataRef(inner=arg_expr))
                 else:

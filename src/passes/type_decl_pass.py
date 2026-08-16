@@ -11,14 +11,15 @@ from typing import Dict, List
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
-    CppTemplateType, CppNamedType, KIND_PTR_ARRAY,
+    CppNamedType,
 )
-from src.cpp_ir.nodes import CppStructDef, CppStructMember
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, ptr_array_type_name
+from src.cpp_ir.nodes import CppStructDef
+from src.type_mapping import (
+    fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
+)
 from src.ast_nodes import FortranType
-from src.abi.types import type_to_string
 from src.hir.nodes import (
-    HirDeclaration, HirStructureDef, HirStructureMember,
+    HirDeclaration, HirStructureDef,
     HirInterfaceBlock, HirUnitKind,
 )
 
@@ -178,42 +179,10 @@ class TypeDeclPass(Pass):
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
                 continue
-            members = []
-            for m in stmt.members:
-                if (m.var_type.upper().startswith("TYPE(")
-                        and m.var_type.upper().endswith(")")):
-                    # Nested derived-type member: normalize to the lowercase
-                    # C++ struct name so it matches the referenced struct.
-                    cpp_elem = CppNamedType(
-                        name=m.var_type[5:-1].strip().lower())
-                else:
-                    ft = FortranType.from_decl(m.var_type, m.kind, m.char_len)
-                    cpp_elem = fortran_to_cpp_type(ft, flags)
-                extents = []
-                for d in m.dimension:
-                    if isinstance(d, list) and len(d) >= 2:
-                        lo, hi = d[0], d[-1]
-                        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-                            extents.append(str(int(hi) - int(lo) + 1))
-                    elif isinstance(d, list) and len(d) == 1:
-                        extents.append(str(d[0]))
-                    elif isinstance(d, (int, float)):
-                        extents.append(str(int(d)))
-
-                if m.is_pointer and extents:
-                    elem_name = type_to_string(cpp_elem)
-                    ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
-                                               name=ptr_array_type_name(elem_name))
-                    members.append(CppStructMember(
-                        name=m.name, type=ptr_type, array_extents=[], init=None,
-                    ))
-                    continue
-
-                init_str = self._init_value_to_str(m.initial_value)
-                members.append(CppStructMember(
-                    name=m.name, type=cpp_elem,
-                    array_extents=extents, init=init_str,
-                ))
+            members = [
+                derived_type_member_to_cpp_member(m, flags)
+                for m in stmt.members
+            ]
             result.append(CppStructDef(name=stmt.name, members=members))
 
         for child in getattr(hu, 'contains', []):
@@ -229,30 +198,3 @@ class TypeDeclPass(Pass):
                 result[stmt.name] = stmt.procedures
         for child in getattr(hu, 'contains', []):
             self._collect_hir_interfaces(child, result)
-
-    @staticmethod
-    def _init_value_to_str(minit) -> str | None:
-        """Convert a TypeMember initial_value to a C++ initializer string."""
-        if not minit or not isinstance(minit, dict):
-            return None
-        tt = minit.get("__type__", "")
-        if tt == "Literal":
-            val = minit.get("value")
-            lit_type = minit.get("lit_type", "")
-            if lit_type == "LOGICAL":
-                return str(val).lower()
-            return str(val)
-        elif tt == "ArrayConstructor":
-            values = minit.get("values", [])
-            parts = []
-            for v in values:
-                if isinstance(v, dict) and v.get("__type__") == "Literal":
-                    pv = v.get("value")
-                    lt = v.get("lit_type", "")
-                    if lt == "LOGICAL":
-                        parts.append(str(pv).lower())
-                    else:
-                        parts.append(str(pv))
-            if parts:
-                return "{" + ", ".join(parts) + "}"
-        return None

@@ -11,7 +11,7 @@ Usage::
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 import re
 
 from src.ast_nodes import FortranType, ScalarType, ArrayType, CharacterType, DerivedType
@@ -422,3 +422,85 @@ def _cpp_type_to_name(t: CppType) -> str:
     raise PipelineError(
         f"type_mapping: cannot render unknown CppType {type(t).__name__} "
         "to a C++ type name — refusing to emit f2c_integer")
+
+
+def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
+    """Map one derived-type member to a ``CppStructMember``.
+
+    ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
+    parser) and ``HirStructureMember`` (HIR): ``name``, ``var_type``,
+    ``kind``, ``char_len``, ``dimension``, ``initial_value``, ``is_pointer``.
+    The mapping is identical for both representations, so it lives here in the
+    type-mapping authority instead of being duplicated in ``TypeDeclPass``
+    (converted modules) and ``ModuleUsePass`` (external modules whose
+    derived-type definition stays native Fortran).
+
+    The member name is lower-cased on output so a native-Fortran ``TYPE``
+    block and a converted ``TYPE`` block emit byte-identical ``struct`` field
+    names (Fortran names are case-insensitive).
+    """
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY
+    from src.cpp_ir.nodes import CppStructMember
+
+    var_type = (member.var_type or "").upper()
+    if var_type.startswith("TYPE(") and var_type.endswith(")"):
+        # Nested derived-type member: normalize to the lowercase C++ struct
+        # name so it matches the referenced struct definition.
+        cpp_elem = CppNamedType(name=member.var_type[5:-1].strip().lower())
+    else:
+        ft = FortranType.from_decl(member.var_type, member.kind, member.char_len)
+        cpp_elem = fortran_to_cpp_type(ft, flags)
+
+    extents: List[str] = []
+    for d in (member.dimension or []):
+        if isinstance(d, list) and len(d) >= 2:
+            lo, hi = d[0], d[-1]
+            if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                extents.append(str(int(hi) - int(lo) + 1))
+        elif isinstance(d, list) and len(d) == 1:
+            extents.append(str(d[0]))
+        elif isinstance(d, (int, float)):
+            extents.append(str(int(d)))
+
+    if member.is_pointer and extents:
+        from src.abi.types import type_to_string
+        elem_name = type_to_string(cpp_elem)
+        ptr_type = CppTemplateType(kind=KIND_PTR_ARRAY,
+                                   name=ptr_array_type_name(elem_name))
+        return CppStructMember(name=member.name.lower(), type=ptr_type,
+                               array_extents=[], init=None)
+
+    init_str = _derived_member_init_to_str(member.initial_value)
+    return CppStructMember(name=member.name.lower(), type=cpp_elem,
+                           array_extents=extents, init=init_str)
+
+
+def _derived_member_init_to_str(minit) -> Optional[str]:
+    """Render a derived-type member initializer to a C++ initializer string.
+
+    Shared by ``derived_type_member_to_cpp_member``; the literal rendering is
+    representation-independent once the member's ``initial_value`` is read.
+    """
+    if not minit or not isinstance(minit, dict):
+        return None
+    tt = minit.get("__type__", "")
+    if tt == "Literal":
+        val = minit.get("value")
+        lit_type = minit.get("lit_type", "")
+        if lit_type == "LOGICAL":
+            return str(val).lower()
+        return str(val)
+    if tt == "ArrayConstructor":
+        values = minit.get("values", [])
+        parts = []
+        for v in values:
+            if isinstance(v, dict) and v.get("__type__") == "Literal":
+                pv = v.get("value")
+                lt = v.get("lit_type", "")
+                if lt == "LOGICAL":
+                    parts.append(str(pv).lower())
+                else:
+                    parts.append(str(pv))
+        if parts:
+            return "{" + ", ".join(parts) + "}"
+    return None

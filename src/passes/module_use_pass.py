@@ -21,13 +21,18 @@ import re
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, is_void_cpp_type
+from src.cpp_ir.cpp_types import (
+    CppFundamentalType, CppArrayType, CppNamedType, is_void_cpp_type,
+)
+from src.cpp_ir.nodes import CppStructDef
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
 )
 from src.ast_nodes import FortranType
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.type_mapping import (
+    fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
+)
 from src.pipeline_utils import is_fortran_file, is_free_format
 
 
@@ -41,7 +46,7 @@ class ModuleUsePass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
                           "module_rename_map", "module_visibility", "global_symbols",
-                          "external_module_use"}
+                          "external_module_use", "external_struct_defs"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
@@ -67,7 +72,7 @@ class ModuleUsePass(Pass):
                            if hu.kind == HirUnitKind.MODULE}
         # Variable types of modules that are referenced via USE but NOT
         # converted (they stay native Fortran): read from their own source.
-        external_module_vars = self._collect_external_module_vars(
+        external_module_vars, external_structs = self._collect_external_module_vars(
             ctx, converted_modules)
 
         for hu in h_units:
@@ -80,6 +85,11 @@ class ModuleUsePass(Pass):
         ctx.module_use_map = module_use_map
         ctx.module_rename_map = module_rename_map
         ctx.external_module_use = external_module_use
+        # Derived-type struct definitions the using units need in their own
+        # .h — the defining module stays native Fortran and never emits a
+        # header, so the struct body must be re-emitted where it is used.
+        ctx.external_struct_defs = self._collect_external_struct_defs(
+            external_module_use, external_structs)
 
         # ── Phase 3 (part 1): USE dependency cycle detection ──
         # A module that USEs itself (directly or transitively) is ill-formed
@@ -371,8 +381,11 @@ class ModuleUsePass(Pass):
                 "lit_type": lit_type,
             }
 
-    def _collect_external_module_vars(self, ctx, converted_modules: Set[str]) -> Dict[str, Dict[str, Any]]:
-        """Resolve variable types for modules referenced via USE but not converted.
+    def _collect_external_module_vars(
+            self, ctx, converted_modules: Set[str]
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef]]:
+        """Resolve variables + derived-type structs for modules referenced via
+        USE but not converted.
 
         The defining module stays native Fortran, so its members were never
         collected into ``ctx.module_vars`` / ``ctx.global_symbols``.  Its own
@@ -385,6 +398,12 @@ class ModuleUsePass(Pass):
         each converted unit, so a module defined in a SIBLING directory (same
         parent, different child) is found.  Missing modules degrade to no type
         info (the historical behavior) rather than failing the pass.
+
+        Returns ``(module_vars, structs)`` where ``module_vars`` maps module →
+        {var → info} and ``structs`` maps lowercase derived-type name →
+        ``CppStructDef`` for every derived type transitively visible from an
+        external module (so a using unit can re-emit the ``struct`` body its
+        ``extern`` declaration references).
         """
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
@@ -401,7 +420,7 @@ class ModuleUsePass(Pass):
 
         external_names = {m for m in used_modules if m not in converted_modules}
         if not external_names:
-            return {}
+            return {}, {}
 
         unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
@@ -436,22 +455,29 @@ class ModuleUsePass(Pass):
         # variable it re-exports via USE.  Each resolved variable carries its
         # ``owner`` (the module that actually DECLARES it), so the mangled
         # linker symbol is always ``F2C_ABI_MODULE(owner, name)`` regardless of
-        # how many intermediate modules the USE chain passes through.
+        # how many intermediate modules the USE chain passes through.  The
+        # struct set follows the same transitive rule (a module re-exports the
+        # derived types its USE'd modules define) so a using unit can obtain a
+        # struct body defined in an arbitrary transitively-USEd module.
         result: Dict[str, Dict[str, Any]] = {}
-        memo: Dict[str, Dict[str, Any]] = {}
+        all_structs: Dict[str, CppStructDef] = {}
+        memo: Dict[str, tuple] = {}
 
-        def _resolve(mname: str, stack: frozenset) -> Dict[str, Any]:
+        def _resolve(mname: str, stack: frozenset) -> tuple:
             if mname in memo:
                 return memo[mname]
             if mname in stack:
-                memo[mname] = {}
-                return {}
+                memo[mname] = ({}, {})
+                return ({}, {})
             path = module_sources.get(mname)
             if not path:
-                memo[mname] = {}
-                return {}
+                memo[mname] = ({}, {})
+                return ({}, {})
             mod_info = self._scan_module_file(path, ctx).get(mname, {})
             exports: Dict[str, Any] = {}
+            structs: Dict[str, CppStructDef] = {}
+            for sname, sdef in (mod_info.get("structs") or {}).items():
+                structs[sname] = sdef
             for var, info in (mod_info.get("vars") or {}).items():
                 info = dict(info)
                 info["owner"] = mname
@@ -461,18 +487,68 @@ class ModuleUsePass(Pass):
                 target = (getattr(use, 'module_name', '') or '').lower()
                 if not target:
                     continue
-                for var, info in _resolve(target, stack).items():
+                t_exports, t_structs = _resolve(target, stack)
+                for sname, sdef in t_structs.items():
+                    structs.setdefault(sname, sdef)
+                for var, info in t_exports.items():
                     if self._use_imports_name(use, var):
                         # ``info`` already carries the owner resolved at the
                         # target — never overwrite it with this intermediate
                         # module's name.
                         exports.setdefault(var, info)
-            memo[mname] = exports
-            return exports
+            memo[mname] = (exports, structs)
+            return (exports, structs)
 
         for mname in external_names:
-            result[mname] = _resolve(mname, frozenset())
-        return result
+            exports, structs = _resolve(mname, frozenset())
+            result[mname] = exports
+            for sname, sdef in structs.items():
+                all_structs.setdefault(sname, sdef)
+        return result, all_structs
+
+    @staticmethod
+    def _collect_external_struct_defs(external_module_use, all_structs) -> Dict[str, list]:
+        """Collect the derived-type struct bodies each using unit must re-emit.
+
+        ``external_module_use`` maps ``(file_id, unit) → {local → info}``; an
+        ``info``'s ``cpp_type`` may be a ``CppNamedType`` naming a derived type
+        whose defining module stays native Fortran.  The using unit's ``.h``
+        declares ``extern <type> F2C_ABI_MODULE(...)``, so it must also carry
+        the ``struct`` body (and, transitively, the bodies of any nested
+        derived-type members) — the native module emits no header to include.
+        """
+        per_file: Dict[str, Dict[str, CppStructDef]] = {}
+
+        def _collect_member_structs(member_type, into, visiting) -> None:
+            if isinstance(member_type, CppNamedType):
+                _collect(member_type.name, into, visiting)
+            elif isinstance(member_type, CppArrayType):
+                _collect_member_structs(member_type.element_type, into, visiting)
+
+        def _collect(struct_name: str, into, visiting) -> None:
+            struct_name = struct_name.lower()
+            if struct_name in into or struct_name in visiting:
+                return
+            sdef = all_structs.get(struct_name)
+            if sdef is None:
+                return
+            # Emit nested derived-type members FIRST: C++ requires a member's
+            # struct to be complete before the containing struct references it.
+            visiting.add(struct_name)
+            for member in sdef.members:
+                _collect_member_structs(member.type, into, visiting)
+            visiting.discard(struct_name)
+            into[struct_name] = sdef
+
+        for (file_id, _uname), vars_map in external_module_use.items():
+            into = per_file.setdefault(file_id, {})
+            visiting: Set[str] = set()
+            for info in vars_map.values():
+                ct = info.get("cpp_type")
+                if isinstance(ct, CppNamedType):
+                    _collect(ct.name, into, visiting)
+
+        return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
     def _scan_module_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
         """Parse one unconverted Fortran file; return ``{module → module_info}``.
@@ -488,6 +564,9 @@ class ModuleUsePass(Pass):
         from src.parser.parser import FortranParser
         from src.ast_nodes import Module as _ASTModule, Declaration as _ASTDeclaration
         from src.ast_nodes import UseStmt as _ASTUse
+        from src.ast_nodes import (
+            TypeDeclaration as _ASTType, StructureDeclaration as _ASTStructure,
+        )
 
         result: Dict[str, Dict[str, Any]] = {}
         try:
@@ -511,9 +590,22 @@ class ModuleUsePass(Pass):
                 continue
             vars_: Dict[str, Any] = {}
             uses: List[Any] = []
+            structs: Dict[str, CppStructDef] = {}
             for stmt in getattr(unit, 'body', []):
                 if isinstance(stmt, _ASTUse):
                     uses.append(stmt)
+                    continue
+                if isinstance(stmt, (_ASTType, _ASTStructure)):
+                    try:
+                        sdef = self._ast_struct_def_to_cpp(stmt, flags)
+                    except Exception:
+                        # Same best-effort contract as the variable loop below:
+                        # an unmappable member degrades to "no struct" — the
+                        # extern declaration then references a bare type name
+                        # and fails loudly at C++ compile time, never silently.
+                        sdef = None
+                    if sdef is not None:
+                        structs[sdef.name.lower()] = sdef
                     continue
                 if not isinstance(stmt, _ASTDeclaration):
                     continue
@@ -564,8 +656,26 @@ class ModuleUsePass(Pass):
                         "init_value": init_str,
                         "lit_type": lit_type,
                     }
-            result[mname] = {"vars": vars_, "uses": uses}
+            result[mname] = {"vars": vars_, "uses": uses, "structs": structs}
         return result
+
+    @staticmethod
+    def _ast_struct_def_to_cpp(tdecl, flags) -> Optional[CppStructDef]:
+        """Map an AST ``TYPE``/``STRUCTURE`` block to a ``CppStructDef``.
+
+        The member mapping is shared with ``TypeDeclPass`` (converted modules)
+        via ``derived_type_member_to_cpp_member``: a ``TypeMember`` and a
+        ``HirStructureMember`` carry the same fields, so the native-Fortran and
+        converted representations of a derived type lower byte-identically.
+        """
+        name = (getattr(tdecl, 'name', '') or '').lower()
+        if not name:
+            return None
+        members = [
+            derived_type_member_to_cpp_member(m, flags)
+            for m in (getattr(tdecl, 'members', []) or [])
+        ]
+        return CppStructDef(name=name, members=members)
 
     @staticmethod
     def _use_imports_name(use, var: str) -> bool:

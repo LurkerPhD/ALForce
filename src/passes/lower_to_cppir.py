@@ -153,7 +153,7 @@ class LowerToCppIRPass(Pass):
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
         "module_proc_map", "module_rename_map",
-        "external_module_use",
+        "external_module_use", "external_struct_defs",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
@@ -471,6 +471,10 @@ class LowerToCppIRPass(Pass):
         if local_commons_all and '"common_blocks.h"' not in cpp_includes:
             cpp_includes.append('"common_blocks.h"')
         struct_defs = list(ctx.struct_defs.get(file_id, []))
+        # Derived-type struct bodies whose defining module stays native
+        # Fortran: the using unit's .h must re-emit them (there is no native
+        # module header to include).
+        struct_defs.extend(ctx.external_struct_defs.get(file_id, []))
         return (cpp_includes, forward_decls, file_common_blocks,
                 local_commons_all, struct_defs)
 

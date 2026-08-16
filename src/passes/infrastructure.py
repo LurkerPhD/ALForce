@@ -174,6 +174,9 @@ class PassContext:
     # USE-imported variables whose defining module stays native Fortran:
     # (file_id, unit) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
     external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = field(default_factory=dict)
+    # file_id → [CppStructDef] derived-type struct bodies a using unit must
+    # re-emit in its own .h because the defining module stays native Fortran.
+    external_struct_defs: Dict[str, list] = field(default_factory=dict)
     callee_signatures: Dict[str, Any] = field(default_factory=dict)  # callee_name_lower → {params, ...}
     entry_names: Set[str] = field(default_factory=set)  # subroutine ENTRY point names
 

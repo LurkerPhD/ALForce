@@ -157,29 +157,35 @@ class KindResolutionPass(Pass):
             self._sync_module_type_snapshots(
                 ctx, unit_name, sym.name.lower(), new_scalar)
 
-    def _sync_module_type_snapshots(self, ctx: PassContext, module_name: str,
+    @staticmethod
+    def _sync_module_type_snapshots(ctx: PassContext, module_name: str,
                                     var_name: str, new_scalar: CppType) -> None:
         """Refresh ModuleUsePass type snapshots for one resolved symbol.
 
         ``ctx.module_vars`` and ``ctx.external_module_use`` are produced by
-        ModuleUsePass (Phase 1) before kind resolution runs, so a module
-        variable whose kind selector is a USE-imported named constant is
-        snapshotted with the default element type.  Swap in the resolved
-        scalar element type while preserving each snapshot's own array shape
-        (assumed-shape flag, extents, lower bounds, ...) — that shape already
-        reflects the module's own declaration and is not what kind resolution
-        changes.
+        ModuleUsePass (Phase 1) before later type-resolution passes run, so a
+        module variable whose kind selector / CHARACTER length is a
+        USE-imported symbol is snapshotted with the placeholder element type.
+        Swap in the resolved scalar element type while preserving each
+        snapshot's own array shape (assumed-shape flag, extents, lower
+        bounds, ...) — that shape already reflects the module's own
+        declaration and is not what kind/length resolution changes.
+
+        Shared by KindResolutionPass and CharLenResolutionPass — both resolve
+        a declaration's cpp_type AFTER ModuleUsePass snapshotted it, and both
+        must refresh the snapshots lowering reads to emit module globals and
+        cross-file ``extern`` declarations.
         """
         var_name = (var_name or "").lower()
         for entry in (ctx.module_vars or {}).get(module_name, []):
             if entry.get("name") == var_name:
-                entry["cpp_type"] = self._apply_array_shape(
+                entry["cpp_type"] = KindResolutionPass._apply_array_shape(
                     entry.get("cpp_type"), new_scalar)
         for _key, info_map in (ctx.external_module_use or {}).items():
             for _local, info in info_map.items():
                 if info.get("module") == module_name \
                         and info.get("name") == var_name:
-                    info["cpp_type"] = self._apply_array_shape(
+                    info["cpp_type"] = KindResolutionPass._apply_array_shape(
                         info.get("cpp_type"), new_scalar)
 
     @staticmethod

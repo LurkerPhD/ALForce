@@ -30,7 +30,7 @@ from __future__ import annotations
 from typing import Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.kind_resolution import _eval_kind_constant
+from src.passes.kind_resolution import _eval_kind_constant, KindResolutionPass
 from src.hir.nodes import HirDeclaration
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
@@ -42,8 +42,10 @@ class CharLenResolutionPass(Pass):
     description = "Resolve CHARACTER length-specifier named constants / LEN() inquiries to integer lengths"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols", "external_module_use"}
-    produces: Set[str] = {"hir_units", "global_symbols"}
+    requires: Set[str] = {"hir_units", "global_symbols", "module_vars",
+                          "external_module_use"}
+    produces: Set[str] = {"hir_units", "global_symbols", "module_vars",
+                          "external_module_use"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         for hu in ctx.hir_units:
@@ -64,7 +66,7 @@ class CharLenResolutionPass(Pass):
             stmt.length = length
             stmt.length_name = ""  # resolved — clear the marker
             for sym in stmt.variables:
-                self._retype_symbol(sym, length, ctx)
+                self._retype_symbol(sym, length, ctx, hu.name.lower())
 
     def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
                         ) -> Optional[int]:
@@ -115,7 +117,8 @@ class CharLenResolutionPass(Pass):
         except (ValueError, TypeError):
             return None
 
-    def _retype_symbol(self, sym, length: int, ctx: PassContext) -> None:
+    def _retype_symbol(self, sym, length: int, ctx: PassContext,
+                       module_name: str = "") -> None:
         """Rewrite one declared symbol's cpp_type for the resolved length."""
         new_scalar = CppStringType(length=length)
         existing = getattr(sym, 'cpp_type', None)
@@ -138,3 +141,12 @@ class CharLenResolutionPass(Pass):
         gsym = gs.get(sym.name.lower())
         if gsym is not None:
             gsym.cpp_type = new_type
+        # ModuleUsePass snapshots each module variable's type BEFORE this pass
+        # resolves the LEN()/named-constant length, so its ``module_vars`` /
+        # ``external_module_use`` entries still carry the placeholder length.
+        # Lowering reads those snapshots to emit the module global and the
+        # cross-file ``extern`` declaration, so they must be refreshed to the
+        # resolved length (shape preserved) — the same snapshot sync
+        # KindResolutionPass performs for kind selectors.
+        KindResolutionPass._sync_module_type_snapshots(
+            ctx, module_name, sym.name.lower(), new_scalar)

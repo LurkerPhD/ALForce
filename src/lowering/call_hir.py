@@ -120,11 +120,21 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
         callee_is_ac = _callee_is_assumed_char(callee_params, i, a)
+        # INTENT(IN) dummies are restored by the ABI deref block as const T&
+        # aliases; forwarding one through the void* ABI needs the
+        # const-safe f2c_arg adapter (see wrap_call_arg is_const_lvalue).
+        is_const_lvalue = False
+        if abi == "scalar" and hasattr(ea, 'name'):
+            _a_sym = ctx.global_symbols.get(ea.name.lower())
+            if _a_sym is not None \
+                    and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
+                is_const_lvalue = True
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,
             is_descriptor_view=is_descriptor_view,
-            callee_is_assumed_char=callee_is_ac)
+            callee_is_assumed_char=callee_is_ac,
+            is_const_lvalue=is_const_lvalue)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1

@@ -29,6 +29,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   is_raw_ptr: bool = False,
                   is_descriptor_view: bool = False,
                   callee_is_assumed_char: bool = False,
+                  is_const_lvalue: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -36,9 +37,13 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
     an already-raw T* pointer (pass through); *is_descriptor_view* marks a
     native-Fortran array descriptor (whole-array → ``.base()``);
-    *callee_is_assumed_char* adds an explicit hidden length.  Returns
-    ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)`` where
-    *second_arg* is the char_star length (``CppLiteral`` or ``.size()``).
+    *callee_is_assumed_char* adds an explicit hidden length;
+    *is_const_lvalue* marks a scalar actual that is a ``const T&`` alias
+    (an INTENT(IN) dummy restored by the ABI deref block): ``&x`` would be
+    ``const T*``, which cannot convert to the callee's ``void*`` parameter.
+    Returns ``(wrapped_expr, extra_stmts, new_temp_counter, second_arg)``
+    where *second_arg* is the char_star length (``CppLiteral`` or
+    ``.size()``).
     """
     extra_stmts: List[CppStatement] = []
     tc = temp_counter
@@ -49,6 +54,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
+        # The Fortran ABI (void*) has no const: INTENT(IN) is a C++ static
+        # contract that must be dropped exactly at the ABI boundary when a
+        # const-aliased dummy is forwarded to another procedure.  f2c_arg is
+        # the runtime's const-safe void* adapter (it strips cv-qualifiers),
+        # and Fortran permits forwarding an INTENT(IN) dummy to a callee
+        # that may modify it (flang Aliasing doc — INTENT(IN) is necessary
+        # but not sufficient for non-modification).
+        if is_const_lvalue:
+            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # Raw T* pointer (assumed-size array param) passes through directly.

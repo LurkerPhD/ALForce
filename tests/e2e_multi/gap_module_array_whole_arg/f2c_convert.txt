@@ -1,0 +1,7 @@
+# mod.f90 is listed so the pipeline collects gap_arr_mod's variables (IV
+# becomes an is_array global → whole-array arg lowers to .data()).  In the
+# mixed build mod.f90 stays native Fortran (its linker symbol is a Fortran
+# descriptor), mirroring Modules/SPARSE_MATRICES.f90 being in the MYSTRAN
+# conversion set while its stem stays native.
+mod.f90
+sub.f90

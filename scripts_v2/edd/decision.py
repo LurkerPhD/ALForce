@@ -10,21 +10,35 @@ from pathlib import Path
 from . import state as st
 
 
-def select_next_stem(stem_status: dict[str, str]) -> str | None:
-    """Pick the next stem: TODO/WIP first, BUILD_FAIL only as fallback.
-
-    F2C_FAIL stems are never auto-retried by the loop.
-    """
+def _eligible_key(stem_status: dict[str, str], dep_order, deps,
+                  include_wip: bool, allow_fallback: bool) -> str | None:
+    """Core dependency-aware stem selection."""
+    ordered = list(dep_order) if dep_order is not None else list(stem_status)
     build_fail_key = ''
-    for s in stem_status:
-        st_ = stem_status[s]
+    for s in ordered:
+        st_ = stem_status.get(s)
         if st_ == st.STATE_F2C_FAIL:
             continue
-        if st_ in (st.STATE_TODO, st.STATE_WIP):
-            return s
-        if st_ == st.STATE_BUILD and not build_fail_key:
-            build_fail_key = s
+        if st_ == st.STATE_TODO or (include_wip and st_ == st.STATE_WIP):
+            if deps is None or deps.producer_ready(s, stem_status):
+                return s
+            continue
+        if allow_fallback and st_ == st.STATE_BUILD and not build_fail_key:
+            if deps is None or deps.producer_ready(s, stem_status):
+                build_fail_key = s
     return build_fail_key or None
+
+
+def select_next_stem(stem_status: dict[str, str], dep_order=None,
+                     deps=None) -> str | None:
+    """Pick the next stem: TODO/WIP first, BUILD_FAIL only as fallback.
+
+    F2C_FAIL stems are never auto-retried by the loop.  When *deps* is
+    supplied, a MODULE producer is skipped until all of its consumers are
+    PASS.
+    """
+    return _eligible_key(stem_status, dep_order, deps,
+                         include_wip=True, allow_fallback=True)
 
 
 def classify(build_ok: bool, fail_details: str, bc) -> str:
@@ -54,12 +68,14 @@ def _parse_error_tag(fail_details: str, bc) -> str:
     return st.STATE_DIFF
 
 
-def advance_next(stem_status: dict[str, str], build_curr: Path) -> str | None:
-    """Mark the first TODO stem as WIP, delete its stale .o, return key."""
-    for k in stem_status:
-        if stem_status[k] == st.STATE_TODO:
-            stem_status[k] = st.STATE_WIP
-            sd, fn = k.split('/', 1)
-            (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
-            return k
-    return None
+def advance_next(stem_status: dict[str, str], build_curr: Path,
+                 dep_order=None, deps=None) -> str | None:
+    """Mark the first ready TODO stem as WIP, delete stale .o, return key."""
+    key = _eligible_key(stem_status, dep_order, deps,
+                        include_wip=False, allow_fallback=False)
+    if key is None:
+        return None
+    stem_status[key] = st.STATE_WIP
+    sd, fn = key.split('/', 1)
+    (build_curr / sd / f'{Path(fn).stem}.o').unlink(missing_ok=True)
+    return key

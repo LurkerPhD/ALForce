@@ -11,6 +11,7 @@ from pathlib import Path
 import convert_project  # noqa: F401  (sys.path set by edd/__init__)
 
 from .. import bench, count
+from .. import dependency
 from .. import build
 from .. import decision
 from .. import f2c as f2c_mod
@@ -22,6 +23,41 @@ from ..gitguard import check_critical_clean, git_status_all
 from ..log import C
 from ..mod import NEXT, EXIT, ABORT, register
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
+
+
+def build_dependency_index(ctx):
+    """Scan sources and (re)build ``ctx.deps`` / ``ctx.dep_order``.
+
+    This is the single MODULE/USE indexing entry point shared by the EDD
+    loop and ``find_bad_apples``.  The dependency authority is the pipeline
+    ``parse.json``; the function returns ``(all_sources, stem_to_subdir)`` so
+    callers that need the scan result can reuse it instead of rescanning.
+    """
+    scan_sources = getattr(convert_project, 'scan_sources_for_config',
+                           convert_project.scan_sources)
+    all_sources = scan_sources(ctx.cfg)
+    stem_to_subdir = convert_project.build_stem_map(
+        all_sources, ctx.cfg['source_dirs'])
+
+    cpp_candidates = getattr(ctx, 'cpp_candidates', None)
+    if cpp_candidates is None:
+        ctx.deps = dependency.ModuleDependencies(
+            order=list(ctx.stem_status))
+    else:
+        ctx.deps = dependency.build_index(
+            cpp_candidates, ctx.stem_status, all_sources, stem_to_subdir)
+    ctx.dep_order = ctx.deps.order
+
+    if ctx.dep_order:
+        ordered = {
+            key: ctx.stem_status[key] for key in ctx.dep_order
+            if key in ctx.stem_status
+        }
+        for key, value in ctx.stem_status.items():
+            if key not in ordered:
+                ordered[key] = value
+        ctx.stem_status = ordered
+    return all_sources, stem_to_subdir
 
 
 def is_baseline(ctx) -> str:
@@ -91,14 +127,21 @@ def edd_load_state(ctx) -> str:
     elif ctx.args.retry:
         n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
         log.info(f"--retry: reset {n} stems → TODO")
-    scan_sources = getattr(convert_project, 'scan_sources_for_config',
-                           convert_project.scan_sources)
-    all_sources = scan_sources(ctx.cfg)
-    stem_to_subdir = convert_project.build_stem_map(
-        all_sources, ctx.cfg['source_dirs'])
+    try:
+        all_sources, stem_to_subdir = build_dependency_index(ctx)
+    except ValueError as exc:
+        log.error(f"module dependency analysis failed: {exc}")
+        return ABORT
     for src in all_sources:
         key = f"{stem_to_subdir[src.stem]}/{src.name}"
         ctx.stem_status.setdefault(key, st.STATE_TODO)
+    # build_dependency_index used the state before newly-discovered stems
+    # were appended, so refresh the index once after the append.
+    try:
+        build_dependency_index(ctx)
+    except ValueError as exc:
+        log.error(f"module dependency analysis failed: {exc}")
+        return ABORT
     ctx.save()
     log.info(f"EDD — {len(ctx.stem_status)} stems, "
           f"strategy={ctx.strategy}")
@@ -188,7 +231,11 @@ def bl_apply(ctx) -> str:
     if ctx.advance == 0:
         log.info(f"--advance=0 — baseline done, exiting")
         return EXIT
-    if not decision.advance_next(ctx.stem_status, ctx.build_curr):
+    if not decision.advance_next(
+        ctx.stem_status, ctx.build_curr,
+        dep_order=getattr(ctx, 'dep_order', None),
+        deps=getattr(ctx, 'deps', None),
+    ):
         log.info(f"All stems processed — exiting")
         ctx.save()
         return EXIT
@@ -216,7 +263,11 @@ def stem_select(ctx) -> str:
         log.info(f"--advance={ctx.advance} — processed "
               f"{ctx.n_processed} stems, exiting")
         return EXIT
-    key = decision.select_next_stem(ctx.stem_status)
+    key = decision.select_next_stem(
+        ctx.stem_status,
+        dep_order=getattr(ctx, 'dep_order', None),
+        deps=getattr(ctx, 'deps', None),
+    )
     if key is None:
         return EXIT
     ctx.key = key
@@ -283,7 +334,11 @@ def stem_classify(ctx) -> str:
 @register
 def stem_apply_pass(ctx) -> str:
     ctx.stem_status[ctx.key] = st.STATE_PASS
-    decision.advance_next(ctx.stem_status, ctx.build_curr)
+    decision.advance_next(
+        ctx.stem_status, ctx.build_curr,
+        dep_order=getattr(ctx, 'dep_order', None),
+        deps=getattr(ctx, 'deps', None),
+    )
     ctx.save()
     log.raw(f"    {ctx.stats_line()}")  # stats after landing
     if ctx.use_latest:
@@ -308,13 +363,21 @@ def stem_apply_fail(ctx) -> str:
         _run_fix(ctx)
         if ctx.fix_outcome == 'giveup':
             log.raw(f"    {ctx.key} stays {st.color_status(status)}")
-            decision.advance_next(ctx.stem_status, ctx.build_curr)
+            decision.advance_next(
+                ctx.stem_status, ctx.build_curr,
+                dep_order=getattr(ctx, 'dep_order', None),
+                deps=getattr(ctx, 'deps', None),
+            )
             ctx.save()
         elif ctx.fix_outcome == 'retry':
             ctx.stem_retry = True  # outer loop re-runs this stem
         # 'done' → stem kept WIP, outer loop re-runs it
     else:
-        decision.advance_next(ctx.stem_status, ctx.build_curr)
+        decision.advance_next(
+            ctx.stem_status, ctx.build_curr,
+            dep_order=getattr(ctx, 'dep_order', None),
+            deps=getattr(ctx, 'deps', None),
+        )
         ctx.save()
     return NEXT
 

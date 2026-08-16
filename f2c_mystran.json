@@ -46,6 +46,9 @@
     "benchmarks/MYSTRAN/Source/Modules"
   ],
   "fc": "gfortran",
+  "module_dirs": [
+    "src_overlay/Binaries/mod"
+  ],
   "target_dir": "build_mystran",
   "pipeline_args": [
     "--fc", "gfortran",

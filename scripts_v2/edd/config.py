@@ -82,6 +82,7 @@ def load_config(config_path: Path) -> dict:
         cfg['compile_commands'] = resolve(cfg['compile_commands'])
     cfg.setdefault('fc', 'gfortran')
     cfg.setdefault('pipeline_args', [])
+    cfg.setdefault('module_dirs', [])
     return cfg
 
 

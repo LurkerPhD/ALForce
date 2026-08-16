@@ -30,6 +30,8 @@ class EddContext:
         self.build_latest = self.target_dir / 'latest'
         self.log_dir = self.target_dir / 'f2c_log'
         self.state_path = self.target_dir / st.STATE_FILE
+        # Project-declared Fortran module output dirs, relative to build_curr.
+        self.module_dirs = [Path(p) for p in cfg.get('module_dirs', [])]
         mode = getattr(args, 'mode', 'debug')
         self.origin_dir = self.target_dir / f'origin_{mode}'
 
@@ -50,6 +52,9 @@ class EddContext:
         self.stem_status: dict[str, str] = {}
         self.fix_attempts: dict[str, int] = {}
         self.n_processed = 0
+        # MODULE/USE dependency index, built after f2c_state is loaded.
+        self.deps = None
+        self.dep_order = None
 
     # ── Convenience wrappers ──────────────────────────────────
     def save(self) -> None:

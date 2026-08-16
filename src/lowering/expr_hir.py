@@ -340,6 +340,24 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
     return None
 
 
+def _external_module_param_literal(info: Optional[Dict]) -> Optional[str]:
+    """Inline literal for a USE-imported external-module PARAMETER constant.
+
+    Fortran emits no link symbol for a named constant, so a USE-imported
+    PARAMETER must be inlined at every use site.  This helper is the single
+    authority for that decision: expression lowering (``external_module_var_ref``)
+    and array-extent mangling (``mangle_external_module_extents``) both consult
+    it, so the two paths can never diverge on inline-vs-reference.
+
+    Returns the inlined C++ literal string, or ``None`` for a plain variable
+    (which must reference the mangled ``F2C_ABI_MODULE`` linker symbol instead).
+    """
+    if info is not None and info.get("is_parameter") \
+            and info.get("init_value") is not None:
+        return info["init_value"]
+    return None
+
+
 def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
     """Resolve a USE-imported external-module variable to its mangled reference.
 
@@ -364,9 +382,9 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     if info is None:
         return None
     # PARAMETER constants are inlined at every use site (no link symbol).
-    if info.get("is_parameter") and info.get("init_value") is not None:
-        return CppLiteral(
-            value=info["init_value"], lit_type=info.get("lit_type", ""))
+    lit = _external_module_param_literal(info)
+    if lit is not None:
+        return CppLiteral(value=lit, lit_type=info.get("lit_type", ""))
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
@@ -416,8 +434,17 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
             info = external_module_var_info(
                 e, external_module_use, file_id, unit_name, parent_unit_name)
             if info is not None:
-                new_extents.append(CppVariableRef(
-                    name=info["name"], module_name=info["module"]).render())
+                # A USE-imported PARAMETER constant is inlined at every use
+                # site (Fortran emits no link symbol for a named constant) —
+                # the same inline-vs-reference authority as expression
+                # lowering (``_external_module_param_literal``).  Rendering a
+                # mangled ``F2C_ABI_MODULE`` reference here would be unresolved.
+                lit = _external_module_param_literal(info)
+                if lit is not None:
+                    new_extents.append(lit)
+                else:
+                    new_extents.append(CppVariableRef(
+                        name=info["name"], module_name=info["module"]).render())
                 changed = True
                 continue
         new_extents.append(e)

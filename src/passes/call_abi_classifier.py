@@ -113,8 +113,10 @@ class CallABIClassifierPass(Pass):
                                      current_name, all_params, ac_index,
                                      char_index, entry_names, local_var_refs)
 
-        # Recurse into children
-        for attr in ('body', 'then_body', 'else_body'):
+        # Recurse into children (including ELSE IF chains: each HirElseIf
+        # carries its own `body`, so descending into `else_if_blocks` reaches
+        # CALL statements nested inside an ELSE IF branch).
+        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
             for s in getattr(node, attr, []) or []:
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,

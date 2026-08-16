@@ -1,0 +1,297 @@
+"""End-to-end flow tests using a synthetic 200-file Fortran project.
+
+These tests intentionally exercise the real EDD control flow (config loading,
+``EddContext`` construction, dependency indexing, ``find_bad_apples`` flow,
+mixed build orchestration, benchmark subprocess, final all-C++ probe, and
+``f2c_state.json`` synchronization).  Only the *runtime* behavior is stubbed:
+
+* ``dummy_build.py`` returns instantly,
+* ``dummy_benchmark.py`` returns ``PASS`` instantly,
+* the bad-stem fix step is faked by the tests (no external agent runs).
+
+This makes the flow checks deterministic and fast while keeping every
+orchestration boundary identical to the real NASTRAN/MYSTRAN runs.
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from edd import build  # noqa: E402
+from edd import config  # noqa: E402
+from edd import state as st  # noqa: E402
+from edd.context import EddContext  # noqa: E402
+from edd.mod import ABORT, EXIT, NEXT, run_flow  # noqa: E402
+from edd.modules import bisect_mods as bm  # noqa: E402
+from edd.modules import edd_mods  # noqa: E402
+
+from dummy_project import generate_dummy_project  # noqa: E402
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SEED_SCRIPT = PROJECT_ROOT / '.github' / 'skills' / 'bisect-seed' / 'scripts' / \
+    'bisect_seed.py'
+PROMOTE_SCRIPT = PROJECT_ROOT / '.github' / 'skills' / 'bisect-promote' / \
+    'scripts' / 'bisect_promote.py'
+
+
+class _Args:
+    all_cpp = True
+    fix = False
+    resume = False
+    reset = False
+    retry = False
+    target = ["PASS"]
+    suspect = None
+    batches = 4
+    jobs = 1
+    mode = "release"
+    agent = "dummy"
+    incremental = False
+    strategy = "overwrite"
+    keep_going = False
+    advance = None
+
+
+def _ctx(root: Path):
+    cfg = config.load_config(root / "dummy.json")
+    return EddContext(cfg, _Args())
+
+
+def _state(root: Path) -> dict[str, str]:
+    return json.loads((root / "f2c_state.json").read_text())["stem_status"]
+
+
+def test_find_bad_apples_all_cpp_isolates_bad_stems(tmp_path):
+    root = tmp_path / "dummy"
+    bad = [
+        "Source/f020.f90",
+        "Source/f021.f90",
+        "Source/f022.f90",
+    ]
+    generate_dummy_project(root, n_files=200, bad_stems=bad)
+
+    ctx = _ctx(root)
+    sig = run_flow(ctx, bm.bisect_flow(ctx))
+
+    # The final full-C++ probe is authoritative and must fail while any bad
+    # stem remains.
+    assert sig == ABORT
+    state = _state(root)
+    for key in bad:
+        assert state[key] == "F2C_FAIL"
+    assert sum(1 for v in state.values() if v == "PASS") == 197
+
+
+def test_find_bad_apples_fix_then_final_probe_passes(tmp_path, monkeypatch):
+    root = tmp_path / "dummy"
+    bad = ["Source/f020.f90", "Source/f021.f90"]
+    generate_dummy_project(root, n_files=200, bad_stems=bad)
+
+    ctx = _ctx(root)
+    ctx.args.fix = True
+
+    def fake_fix(c, key):
+        faults_path = root / "dummy_faults.json"
+        data = json.loads(faults_path.read_text())
+        data["bad"] = [s for s in data.get("bad", []) if s != key]
+        faults_path.write_text(json.dumps(data))
+        c.stem_status[key] = "WIP"
+        return "done"
+
+    monkeypatch.setattr(bm, "_fix_bad_stem", fake_fix)
+    sig = run_flow(ctx, bm.bisect_flow(ctx))
+
+    assert sig == NEXT
+    state = _state(root)
+    assert len(state) == 200
+    assert all(v == "PASS" for v in state.values())
+
+
+def test_find_bad_apples_syncs_state_as_it_progresses(tmp_path):
+    root = tmp_path / "dummy"
+    bad = ["Source/f020.f90"]
+    generate_dummy_project(root, n_files=200, bad_stems=bad)
+
+    ctx = _ctx(root)
+    sig = run_flow(ctx, bm.bisect_flow(ctx))
+
+    assert sig == ABORT
+    state = _state(root)
+    assert state["Source/f020.f90"] == "F2C_FAIL"
+    # Everything else was proven clean during the layered DFS and must have
+    # been synced to PASS.
+    assert sum(1 for v in state.values() if v == "PASS") == 199
+
+
+def test_stale_module_purge_is_invoked_by_flow(tmp_path, monkeypatch):
+    root = tmp_path / "dummy"
+    generate_dummy_project(root, n_files=200)
+
+    ctx = _ctx(root)
+    calls = []
+
+    def spy_purge(c):
+        calls.append(1)
+
+    monkeypatch.setattr(build, "_purge_stale_module_files", spy_purge)
+    run_flow(ctx, bm.bisect_flow(ctx))
+
+    # The first all-C++ probe plus the final probe both go through
+    # build_and_bench, which owns stale-.mod purging.
+    assert calls
+
+
+def test_dependency_gate_blocks_producer_until_consumers_pass(tmp_path):
+    # A small hand-built dependency graph is clearer than deriving one from
+    # the generated fixture.  The production indexer is still exercised.
+    from edd import dependency
+
+    cpp = tmp_path / "cpp_candidates"
+    parse_json = cpp / ".f2c_work" / "parse.json"
+    parse_json.parent.mkdir(parents=True)
+    parse_json.write_text(json.dumps({"files": [
+        {
+            "source_path": str(tmp_path / "consumer" / "a.f"),
+            "units": [{
+                "__type__": "Subroutine",
+                "name": "a",
+                "body": [{"__type__": "UseStmt", "module_name": "B"}],
+            }],
+        },
+        {
+            "source_path": str(tmp_path / "producer" / "b.f90"),
+            "units": [{"__type__": "Module", "name": "B", "body": []}],
+        },
+    ]}))
+
+    statuses = {"consumer/a.f": "TODO", "producer/b.f90": "TODO"}
+    deps = dependency.build_index(cpp, statuses, [], {})
+    assert not deps.producer_ready("producer/b.f90", statuses)
+
+    statuses["consumer/a.f"] = "PASS"
+    assert deps.producer_ready("producer/b.f90", statuses)
+
+
+def test_bisect_seed_promote_roundtrip_respects_module_dependencies(tmp_path):
+    """Seed/promote round-trip with a producer that is not dependency-closed.
+
+    ``bisect_seed`` must treat the producer as clean, but ``bisect_promote``
+    must demote it to TODO because one of its Fortran consumers is still
+    suspect.  This exercises both CLI scripts and the shared dependency
+    authority end-to-end.
+    """
+    root = tmp_path / "dummy"
+    generate_dummy_project(root, n_files=40)
+
+    producer = "Source/f000.f90"
+    consumer = "Source/f005.f90"
+    plain = "Source/f006.f90"
+    state = {
+        "stem_status": {
+            producer: "PASS",
+            consumer: "TODO",
+            plain: "PASS",
+        },
+        "updated": "dummy",
+    }
+    (root / "f2c_state.json").write_text(json.dumps(state, indent=2))
+
+    ckpt = root / "bisect_ckpt.json"
+    seed = subprocess.run(
+        [sys.executable, str(SEED_SCRIPT),
+         "--state", str(root / "f2c_state.json"),
+         "--ckpt", str(ckpt)],
+        capture_output=True, text=True, cwd=PROJECT_ROOT,
+    )
+    assert seed.returncode == 0, seed.stderr
+    seeded = json.loads(ckpt.read_text())
+    assert set(seeded["clean"]) == {plain, producer}
+    assert set(seeded["suspect"]) == {consumer}
+
+    out_state = root / "promoted_state.json"
+    promoted = subprocess.run(
+        [sys.executable, str(PROMOTE_SCRIPT),
+         "--ckpt", str(ckpt),
+         "--state", str(out_state)],
+        capture_output=True, text=True, cwd=PROJECT_ROOT,
+    )
+    assert promoted.returncode == 0, promoted.stderr
+    final = json.loads(out_state.read_text())["stem_status"]
+    assert final[plain] == "PASS"
+    assert final[consumer] == "TODO"
+    assert final[producer] == "TODO"
+
+
+def test_full_cpp_sweep_repairs_bad_stems_with_dummy_fix(tmp_path, monkeypatch):
+    """Run ``full_cpp_sweep.main`` against the dummy project.
+
+    The real sweep loop, backup/sync logic, and dummy mixed build all run.
+    Only the external agent fix is replaced by a deterministic dummy fix that
+    removes one bad stem per sweep round.
+    """
+    root = tmp_path / "dummy"
+    bad = ["Source/f020.f90", "Source/f021.f90"]
+    generate_dummy_project(root, n_files=40, bad_stems=bad)
+
+    import full_cpp_sweep as sweep
+
+    monkeypatch.setattr(sweep.log, "install_tee", lambda p: None)
+    monkeypatch.setattr(
+        sweep.reconcile, "check_and_reconcile", lambda ctx: False)
+
+    def dummy_fix(ctx, build_output, fail_status):
+        faults_path = root / "dummy_faults.json"
+        data = json.loads(faults_path.read_text())
+        remaining = data.get("bad", [])
+        if remaining:
+            data["bad"] = remaining[1:]
+            faults_path.write_text(json.dumps(data))
+        return "done" if data["bad"] else "retry"
+
+    monkeypatch.setattr(sweep, "_run_baseline_fix", dummy_fix)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["full_cpp_sweep.py", "-c", str(root / "dummy.json"),
+         "--all-pass", "--max-iterations", "10"],
+    )
+    assert sweep.main() == 0
+
+    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    assert all(v == "PASS" for v in state.values())
+    assert (root / sweep.BACKUP_SUFFIX).exists()
+
+
+def test_edd_loop_advances_dependency_ready_stem_first(tmp_path, monkeypatch):
+    """Run the EDD flow with the dummy project.
+
+    The only external side effects stubbed are git critical-path validation,
+    log/build-test-dir cleanup, and cpp_candidates staleness reconciliation.
+    Everything else (state load, dependency ordering, baseline build,
+    benchmark, WIP selection, mixed build, PASS application) is the real
+    control flow.
+    """
+    root = tmp_path / "dummy"
+    generate_dummy_project(root, n_files=40)
+    ctx = _ctx(root)
+    ctx.args.advance = 1
+
+    monkeypatch.setattr(edd_mods, "edd_git_critical", lambda c: NEXT)
+    monkeypatch.setattr(edd_mods, "edd_prepare", lambda c: NEXT)
+    monkeypatch.setattr(
+        edd_mods.reconcile, "check_and_reconcile", lambda c: False)
+
+    sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+    assert sig == EXIT
+
+    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    passed = {k for k, v in state.items() if v == st.STATE_PASS}
+    assert len(passed) == 1
+    producers = {
+        "Source/f000.f90", "Source/f001.f90", "Source/f002.f90",
+        "Source/f003.f90", "Source/f004.f90",
+    }
+    assert not (passed & producers)

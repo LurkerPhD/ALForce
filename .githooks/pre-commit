@@ -10,6 +10,14 @@ if ! echo "$(git diff --cached --name-only)" | grep -q '^scripts_v2/'; then
     exit 0
 fi
 
+echo "[pre-commit] running synthetic flow E2E tests..."
+if ! python3 -m pytest scripts_v2/tests/test_flow_e2e.py \
+    -q -p no:cacheprovider --no-cov; then
+    echo "[pre-commit] FAILED: synthetic flow E2E tests must pass."
+    echo "[pre-commit] (override with: git commit --no-verify)"
+    exit 1
+fi
+
 echo "[pre-commit] scripts_v2/ changed — running scripts_v2 test suite..."
 if ! python3 -m pytest scripts_v2/tests/ -q -p no:cacheprovider --no-cov; then
     echo "[pre-commit] FAILED: scripts_v2 tests must pass."

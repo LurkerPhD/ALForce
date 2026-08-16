@@ -115,6 +115,23 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     return result
 
 
+def _collect_named_types(cpp_type, into: Set[str]) -> None:
+    """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
+
+    A header-scope global's type may be a derived type directly
+    (``extern output_targets F2C_ABI_MODULE(...)``) or an array thereof
+    (``type(output_targets), dimension(:) :: x``), so the array's element type
+    must be descended into.  Mirrors ModuleUsePass._collect_external_struct_defs'
+    member recursion (CppNamedType + CppArrayType only): fundamental, string,
+    pointer and template types carry no derived-type dependency here.
+    """
+    if isinstance(cpp_type, CppNamedType):
+        if cpp_type.name:
+            into.add(cpp_type.name.lower())
+    elif isinstance(cpp_type, CppArrayType):
+        _collect_named_types(cpp_type.element_type, into)
+
+
 def _is_equiv_view_alias(s) -> bool:
     """True for an EQUIVALENCE view alias declaration.
 
@@ -478,6 +495,47 @@ class LowerToCppIRPass(Pass):
         return (cpp_includes, forward_decls, file_common_blocks,
                 local_commons_all, struct_defs)
 
+    def _header_struct_includes(self, ctx, file_id, global_vars) -> List[str]:
+        """Header ``#include`` directives for derived-type structs defined in
+        another CONVERTED file.
+
+        A header that declares ``extern output_targets F2C_ABI_MODULE(...)``
+        (or a module variable whose type is a USE-imported derived type) must
+        be able to name that struct.  When the struct's defining module is
+        CONVERTED, its body lives in that module's own header — the using
+        header must include it (a converted module emits a header, unlike a
+        native-Fortran module whose struct body is re-emitted in place via
+        ``external_struct_defs``).  This is the transitive-USE counterpart of
+        ``external_struct_defs``: same authority (``ctx.struct_defs`` keyed by
+        file_id), different emission (include vs re-emit), so the two paths are
+        complementary — never both fired for the same struct.
+        """
+        struct_defs = ctx.struct_defs or {}
+        # struct name → defining file_id (first definition wins).
+        defining_file: Dict[str, str] = {}
+        for fid, defs in struct_defs.items():
+            for sd in defs:
+                name = (sd.name or "").lower()
+                if name and name not in defining_file:
+                    defining_file[name] = fid
+        if not defining_file:
+            return []
+        file_id_to_header = ctx.file_id_to_header or {}
+        referenced: Set[str] = set()
+        for gv in global_vars:
+            _collect_named_types(gv.type, referenced)
+        includes: List[str] = []
+        for name in sorted(referenced):
+            def_fid = defining_file.get(name)
+            if not def_fid or def_fid == file_id:
+                continue
+            hdr = file_id_to_header.get(def_fid)
+            if hdr:
+                inc = f'"{hdr}"'
+                if inc not in includes:
+                    includes.append(inc)
+        return includes
+
     def _lower_file_unit(self, ctx, hu, file_id, source_path, file_common_blocks,
                          file_level_static_vars):
         """Lower one HIR unit into extern blocks; None when the unit is skipped."""
@@ -719,6 +777,11 @@ class LowerToCppIRPass(Pass):
         global_vars = self._build_file_storage(
             ctx, units, source_path, file_level_static_vars,
             local_commons_all, common_refs)
+
+        # Derived-type structs referenced by this file's header-scope globals
+        # but defined in another CONVERTED file: include that file's header so
+        # ``extern output_targets F2C_ABI_MODULE(...)`` can name the type.
+        includes = self._header_struct_includes(ctx, file_id, global_vars)
 
         if not extern_blocks and not file_constructors:
             # A legal compilation unit may contain only declarations that

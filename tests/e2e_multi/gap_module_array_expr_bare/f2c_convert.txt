@@ -1,0 +1,6 @@
+# 两个文件都传入 pipeline，使 module 的符号表被填充（复现 MODEL_STUF.f03 +
+# OFP3_STRE_NO_PCOMP.f90 同时被转换）。mixed build 中 mod.f90 保持 native
+# Fortran（见 CMakeLists.txt），sub.cpp 里的 bare name `elmtyp(i)` 引用未声明
+# 的 `elmtyp` → BUILD_FAIL。
+mod.f90
+sub.f90

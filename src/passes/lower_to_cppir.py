@@ -81,6 +81,41 @@ def _try_int(s) -> Optional[int]:
     return None
 
 
+def _order_contains_by_dependency(
+        contains: List[Any]) -> List[Any]:
+    """Order CONTAINS subprograms so callee lambdas are declared first.
+
+    Sibling internal subprograms see each other via host association and may
+    call one another.  Each is lowered to a C++ lambda, and a lambda body
+    resolves sibling names at its own declaration point — so a callee lambda
+    must be declared before its callers.  Returns the subprograms in
+    topological order (callees first); members of a call cycle keep their
+    source order.
+    """
+    from src.passes.hir_utils import collect_func_calls as _collect_calls
+    pending = [c for c in contains if c.name]
+    callees_of = {c.name.lower(): set() for c in pending}
+    for c in pending:
+        cname = c.name.lower()
+        calls: Set[str] = set()
+        for s in c.body:
+            _collect_calls(s, calls)
+        callees_of[cname] = calls & set(callees_of)
+    ordered: List[Any] = []
+    while pending:
+        ready = [c for c in pending if not callees_of[c.name.lower()]]
+        if not ready:
+            break  # remaining nodes form a call cycle
+        for c in ready:
+            ordered.append(c)
+            pending.remove(c)
+        done = {c.name.lower() for c in ordered}
+        callees_of = {n: cs - done for n, cs in callees_of.items()
+                      if n not in done}
+    ordered.extend(pending)  # cycle members: keep source order
+    return ordered
+
+
 def _fortran_to_cpp_string(s: str) -> str:
     """Convert a Fortran character literal to a C++ string literal.
 
@@ -1232,8 +1267,10 @@ class LowerToCppIRPass(Pass):
             if _c_rsym and _c_rsym.is_array:
                 _c_result_name = ''
         self._current_result_name = _c_result_name
-        # Children have no own contained functions (nested CONTAINS unsupported).
-        self._current_contained_names = set()
+        # Sibling CONTAINS subprograms see each other via host association, so
+        # the child keeps the host's contained-name set: a call to a sibling
+        # must lower to the direct lambda call, not an external ABI symbol.
+        # (Nested CONTAINS is unsupported, so there are no own children to add.)
         self._invalidate_lctx()  # context switched to child
 
     def _child_lambda_params(self, child_hu, ctx) -> list:
@@ -1265,7 +1302,10 @@ class LowerToCppIRPass(Pass):
             saved_unit_param_names = self._current_unit_param_names
             saved_parent_unit_name = getattr(self, '_current_parent_unit_name', '')
             saved_ret_type = ret_type
-            for child_hu in hu.contains:
+            # Sibling internal subprograms may call each other (host
+            # association): emit callee lambdas before their callers.
+            ordered_contains = _order_contains_by_dependency(hu.contains)
+            for child_hu in ordered_contains:
                 # Host association: the child lambda's parent unit is the host
                 # unit, so its LowerContext carries the correct parent_unit_name
                 # (used to resolve USE-imported variables the child sees through

@@ -47,6 +47,7 @@ class EmitPass(Pass):
                 compiler=file_flags.compiler,
                 int_width=file_flags.int_width,
                 real_width=file_flags.real_width,
+                source_map=ctx.source_map,
             )
             emitted[sp] = {
                 "cpp": cpp_src,

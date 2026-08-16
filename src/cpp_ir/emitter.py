@@ -61,9 +61,11 @@ class _LineBuffer(list):
     ``last_loc`` tracks the most recent ``#line`` source position so the
     stateless emitter can dedupe consecutive directives without any
     module-level mutable state (each emit call owns its own buffer).
+    ``source_map`` gates ``#line`` directive emission (opt-in).
     """
 
     last_loc: Optional[tuple] = None
+    source_map: bool = False
 
 
 _LINE_DIRECTIVE_RE = re.compile(
@@ -96,7 +98,12 @@ def _emit_source_line_directive(stmt, lines: List[str]) -> None:
     reported ``__FILE__``/``__LINE__`` for the remainder of the TU without
     affecting the generated program's behavior, giving debuggers and error
     messages the originating Fortran position.
+
+    Gated on the buffer's ``source_map`` flag — directives are only emitted
+    when source mapping is explicitly requested (``--source-map``).
     """
+    if not getattr(lines, 'source_map', False):
+        return
     loc = getattr(stmt, 'source_loc', None)
     if loc is None:
         return
@@ -1318,9 +1325,16 @@ def _emit_fwd_decls_for_funcs(cblock_funcs, fwd_seen: Set[str]) -> List[str]:
 
 
 def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
-                          int_width: int = 4, real_width: int = 4) -> str:
-    """Emit the full ``.cpp`` file."""
+                          int_width: int = 4, real_width: int = 4,
+                          source_map: bool = False) -> str:
+    """Emit the full ``.cpp`` file.
+
+    ``source_map`` enables ``#line`` source-mapping directives (opt-in);
+    they are off by default so generated output stays clean unless
+    debugging support is requested.
+    """
     lines: List[str] = _LineBuffer()
+    lines.source_map = source_map
     _emit_translation_header(tu, compiler, int_width, real_width, lines)
 
     # Global vars: definitions in .cpp (extern+init or static)
@@ -1448,8 +1462,9 @@ class CppEmitter:
     call the module-level functions directly.
     """
 
-    def emit_translation_unit(self, tu, compiler="gfortran", int_width=4, real_width=4) -> str:
-        return emit_translation_unit(tu, compiler, int_width, real_width)
+    def emit_translation_unit(self, tu, compiler="gfortran", int_width=4, real_width=4,
+                              source_map=False) -> str:
+        return emit_translation_unit(tu, compiler, int_width, real_width, source_map)
 
     def emit_header(self, tu) -> str:
         return emit_header(tu)

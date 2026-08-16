@@ -77,7 +77,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              quiet: bool = False, inplace: bool = False,
              stop_after: str = None, pass_filter: str = None,
              bisect_limit: int = None,
-             debug_pipeline: bool = False) -> Optional[dict]:
+             debug_pipeline: bool = False,
+             source_map: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -95,6 +96,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             kwargs["pass_filter"] = pass_filter
             kwargs["bisect_limit"] = bisect_limit
             kwargs["debug_pipeline"] = debug_pipeline
+            kwargs["source_map"] = source_map
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
         result = step_fn(**kwargs)
@@ -106,7 +108,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
 
     cmd = _build_step_cmd(step_name, script, work_dir, paths, config_path,
                           output_dir, include_dirs, fc, int8, real8,
-                          fno_automatic, inplace, force, compile_commands)
+                          fno_automatic, inplace, force, compile_commands,
+                          source_map)
 
     if not quiet:
         print(f"[RUN ] {step_name} — {os.path.basename(cmd[1])}")
@@ -128,7 +131,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
 def _build_step_cmd(step_name, script, work_dir, paths, config_path,
                     output_dir, include_dirs, fc, int8, real8,
                     fno_automatic, inplace, force,
-                    compile_commands=None) -> list:
+                    compile_commands=None, source_map=False) -> list:
     """Build the subprocess command for an external pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -153,6 +156,8 @@ def _build_step_cmd(step_name, script, work_dir, paths, config_path,
             cmd.append("--fno-automatic")
         if inplace:
             cmd.append("--inplace")
+        if source_map:
+            cmd.append("--source-map")
     if step_name in ("fallback", "package"):
         cmd.extend(["--output-dir", output_dir])
     if force:
@@ -248,6 +253,8 @@ Examples:
                         help="Transpile: stop after this many executed passes (opt-bisect style)")
     parser.add_argument("--debug-pipeline", action="store_true",
                         help="Transpile: write a per-pass JSON snapshot (HIR/CppIR repr) into <output-dir>/pass_dumps/")
+    parser.add_argument("--source-map", action="store_true",
+                        help="Transpile: emit #line source-mapping directives in generated C++")
     parser.add_argument("--quiet", "-q", action="store_true",
                         help="Suppress all stdout output")
     return parser
@@ -350,7 +357,8 @@ def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
                 stop_after=args.stop_after,
                 pass_filter=args.pass_filter,
                 bisect_limit=args.bisect_limit,
-                debug_pipeline=args.debug_pipeline)
+                debug_pipeline=args.debug_pipeline,
+                source_map=args.source_map)
 
     if not args.quiet:
         print()

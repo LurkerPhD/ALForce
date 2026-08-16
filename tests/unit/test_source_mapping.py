@@ -41,11 +41,11 @@ def _func(body):
     return CppFunction(name="sub_", return_type=_void(), params=[], body=body)
 
 
-def _emit_funcs(body):
+def _emit_funcs(body, source_map=True):
     """Emit a TU containing one extern-C function with the given body."""
     tu = _tu()
     tu.extern_c_blocks = [CppExternBlock(functions=[_func(body)])]
-    return emit_translation_unit(tu)
+    return emit_translation_unit(tu, source_map=source_map)
 
 
 class TestLineDirectiveEmission:
@@ -54,6 +54,12 @@ class TestLineDirectiveEmission:
         stmt.source_loc = _loc()
         cpp = _emit_funcs([stmt])
         assert '#line 7 "t.f"' in cpp
+
+    def test_line_directive_omitted_by_default(self):
+        stmt = CppExprStmt(expr_obj=CppLiteral(value="1"))
+        stmt.source_loc = _loc()
+        cpp = _emit_funcs([stmt], source_map=False)
+        assert '#line' not in cpp
 
     def test_consecutive_same_loc_deduped(self):
         s1 = CppExprStmt(expr_obj=CppLiteral(value="1"))
@@ -139,6 +145,7 @@ class TestEmitPassMap:
         tu = _tu()
         tu.extern_c_blocks = [CppExternBlock(functions=[_func([stmt])])]
         ctx = PassContext()
+        ctx.source_map = True
         ctx._cpp_units = [tu]
         result = EmitPass().run(ctx, {})
         assert result.ok

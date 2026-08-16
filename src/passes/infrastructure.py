@@ -120,6 +120,7 @@ class PassContext:
     fortran_compiler: str = "gfortran"
     name_suffix: str = "_"
     fno_automatic: bool = False
+    source_map: bool = False
     # Per-file compiler flags (``compile_commands.json``).  Key is file_id.
     # Empty means the global flags above apply to every file.
     file_flags: Dict[str, FileCompileFlags] = field(default_factory=dict)
@@ -240,6 +241,7 @@ class PassContext:
             fortran_compiler=config.get("fortran_compiler", "gfortran"),
             name_suffix=config.get("name_suffix", "_"),
             fno_automatic=config.get("saveall", False),
+            source_map=config.get("source_map", False),
         )
 
 

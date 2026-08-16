@@ -171,7 +171,8 @@ def _write_module_stubs(module_stubs, output_dir, outputs):
 def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
                              int8, real8, fc, fno_automatic,
                              stop_after=None, pass_filter=None,
-                             bisect_limit=None, debug_pipeline=False):
+                             bisect_limit=None, debug_pipeline=False,
+                             source_map=False):
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
@@ -180,6 +181,7 @@ def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
     config = {
         "int_width": 8 if int8 else 4, "real_width": 8 if real8 else 4,
         "name_suffix": "_", "fortran_compiler": fc, "saveall": fno_automatic,
+        "source_map": source_map,
     }
     ctx = PassContext.from_config(config)
     ctx.work_dir = work_dir
@@ -254,7 +256,8 @@ def run_transpile(work_dir, output_dir,
                  int8=False, real8=False,
                  fno_automatic=False, fc="gfortran",
                  inplace=False, stop_after=None, pass_filter=None,
-                 bisect_limit=None, debug_pipeline=False) -> dict:
+                 bisect_limit=None, debug_pipeline=False,
+                 source_map=False) -> dict:
     if not hasattr(run_transpile, "_log_setup"):
         setup_logging(work_dir, "step6_transpile")
         run_transpile._log_setup = True
@@ -269,7 +272,8 @@ def run_transpile(work_dir, output_dir,
     ctx, dc = _run_pipeline_and_report(
         work_dir, output_dir, parse_result, source_paths, int8, real8, fc,
         fno_automatic, stop_after=stop_after, pass_filter=pass_filter,
-        bisect_limit=bisect_limit, debug_pipeline=debug_pipeline)
+        bisect_limit=bisect_limit, debug_pipeline=debug_pipeline,
+        source_map=source_map)
 
     # ── Emitted source text (already produced by EmitPass in pipeline) ──
     emitted, shared, errors = _collect_emitted_and_errors(
@@ -308,11 +312,14 @@ def main() -> None:
     p.add_argument("--int8", action="store_true")
     p.add_argument("--real8", action="store_true")
     p.add_argument("--fno-automatic", action="store_true")
+    p.add_argument("--source-map", action="store_true",
+                   help="Emit #line source-mapping directives in generated C++")
     p.add_argument("--fc", default="gfortran")
     args = p.parse_args()
     run_transpile(work_dir=args.work_dir, output_dir=args.output_dir,
         int8=args.int8, real8=args.real8,
-        fno_automatic=args.fno_automatic, fc=args.fc, inplace=args.inplace)
+        fno_automatic=args.fno_automatic, fc=args.fc, inplace=args.inplace,
+        source_map=args.source_map)
 
 
 if __name__ == "__main__":

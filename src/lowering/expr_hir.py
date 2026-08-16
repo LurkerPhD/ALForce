@@ -1086,21 +1086,26 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     if expr.is_intrinsic:
         return _lower_intrinsic_call(name, expr, raw_args, ctx)
 
-    # ── Array access disguised as function call ──
-    if sym and sym.is_array:
-        return _lower_array_as_call(name, raw_args, ctx)
-
     # ── USE-imported external-module array accessed as name(expr) ──
     # The defining module stays native Fortran, so its symbol is not in
     # global_symbols; ctx.external_module_use (the same authority
     # _lower_array_ref consults) records its type.  Unwrap to an array
     # reference (F2C_ABI_MODULE) instead of a user call (F2C_ABI_PROC).
+    # This check must precede the ``sym.is_array`` array-as-call branch: a
+    # converted module's array variable is registered in the global scope with
+    # is_array=True, so a using unit's ``name(expr)`` would otherwise hit the
+    # local-array branch and emit a bare identifier instead of the mangled
+    # F2C_ABI_MODULE reference (gap_module_array_expr_bare).
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
         return _lower_external_module_array(ext_info, args_exprs)
+
+    # ── Array access disguised as function call ──
+    if sym and sym.is_array:
+        return _lower_array_as_call(name, raw_args, ctx)
 
     # ── Elemental function with array arguments ──
     if sym and sym.is_elemental and _has_array_arg(raw_args, ctx):

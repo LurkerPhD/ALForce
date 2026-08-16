@@ -1,0 +1,4 @@
+# Only sub_check.f90 is converted to C++; mod_a.f90, mod_b.f90 and driver.f90
+# stay native Fortran (mirrors SHELL_STRESS_OUTPUTS.f90 converted while
+# CC_OUTPUT_DESCRIBERS.f90 / SCONTR.f03 stay native).
+sub_check.f90

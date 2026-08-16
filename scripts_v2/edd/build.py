@@ -33,6 +33,7 @@ def _purge_stale_module_files(ctx) -> None:
     if not module_names:
         return
 
+    purged = 0
     for rel_dir in getattr(ctx, 'module_dirs', []):
         mod_dir = ctx.build_curr / rel_dir
         if not mod_dir.is_dir():
@@ -40,8 +41,9 @@ def _purge_stale_module_files(ctx) -> None:
         for mod_path in mod_dir.glob('*.mod'):
             if mod_path.stem.lower() in module_names:
                 mod_path.unlink()
-                log.raw(f"    purged stale module file: "
-                        f"{mod_path.relative_to(ctx.build_curr)}")
+                purged += 1
+    if purged:
+        log.warn(f"purged {purged} stale module file(s)")
 
 
 def build_and_bench(ctx, clean: bool = False, prev_converted=None,

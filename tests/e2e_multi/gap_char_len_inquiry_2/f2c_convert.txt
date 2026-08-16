@@ -1,0 +1,7 @@
+# All files converted to C++ — mirrors the MYSTRAN full-project conversion,
+# where SCONTR.f03 / CC_OUTPUT_DESCRIBERS.f90 / SOLID_STRESS_OUTPUTS.f90 are
+# all converted together and the cross-file converted-module USE path applies.
+driver.f90
+sub_check.f90
+mod_a.f90
+mod_b.f90

@@ -176,6 +176,7 @@ def test_bisect_layer_start_defers_blocked_producer(tmp_path):
         pass
 
     ctx = Ctx()
+    ctx.target_dir = tmp_path
     ctx.deps = deps
     ctx.stem_status = dict(status)
     ctx.clean = set()
@@ -184,7 +185,7 @@ def test_bisect_layer_start_defers_blocked_producer(tmp_path):
     ctx.layer_queue = [(0, ['consumer/a.f']), (1, ['producer/b.f90'])]
     ctx.args = Args()
     assert bm.bisect_layer_start(ctx) == NEXT
-    assert ctx.batch_queue == [(['consumer/a.f'], 1)]
+    assert ctx.batch_queue == [(['consumer/a.f'], 1, None)]
 
     ctx.batch_queue = []
     assert bm.bisect_layer_start(ctx) == NEXT
@@ -206,6 +207,7 @@ def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
         pass
 
     ctx = Ctx()
+    ctx.target_dir = tmp_path
     ctx.batch = ['mis/a.f']
     ctx.build_ok = False
     ctx.output = 'build failed'

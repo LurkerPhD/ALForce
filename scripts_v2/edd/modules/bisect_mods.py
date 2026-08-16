@@ -18,6 +18,7 @@ the bisect progresses.
 
 import json
 import shutil
+from pathlib import Path
 
 
 from .. import bench
@@ -31,6 +32,10 @@ from ..mod import NEXT, ABORT, register, run_flow
 
 CKPT_NAME = 'bisect_ckpt.json'
 LOG_DIR = 'bisect_logs'
+EVENTS_NAME = 'bisect_events.jsonl'
+GRAPH_NAME = 'bisect_graph.json'
+HTML_NAME = 'bisect_progress.html'
+HTML_SRC = Path(__file__).resolve().parent.parent / 'static' / HTML_NAME
 
 
 def bisect_has_batch(ctx) -> bool:
@@ -60,6 +65,60 @@ def _save_state(ctx) -> None:
     save = getattr(ctx, 'save', None)
     if save is not None:
         save()
+
+
+# ── web progress artifacts ─────────────────────────────────────
+def _emit_event(ctx, event: dict) -> None:
+    """Append one JSON event to the bisect event stream (append-only)."""
+    event['ts'] = log.now_str()
+    path = ctx.target_dir / EVENTS_NAME
+    with path.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps(event) + '\n')
+
+
+def _init_events(ctx) -> None:
+    """(Re)create the event stream and write the initial snapshot event."""
+    (ctx.target_dir / EVENTS_NAME).write_text('')
+    _emit_event(ctx, {
+        'type': 'init',
+        'total': len(ctx.stem_status),
+        'mode': 'all_cpp' if getattr(ctx.args, 'all_cpp', False) else 'target',
+        'suspect': sorted(ctx.suspect),
+        'clean': sorted(ctx.clean),
+        'bad': sorted(ctx.bad),
+    })
+
+
+def _write_graph(ctx) -> None:
+    """Write the static MODULE/USE graph (layers, producers, edges)."""
+    _, groups = ctx.deps.conversion_layers()
+    edges = []
+    for consumer, used in ctx.deps.module_uses.items():
+        for module_name in used:
+            producer = ctx.deps.module_to_stem.get(module_name)
+            if producer is not None and producer != consumer:
+                edges.append([consumer, producer])
+    graph = {
+        'total': len(ctx.stem_status),
+        'mode': 'all_cpp' if getattr(ctx.args, 'all_cpp', False) else 'target',
+        'layers': groups,
+        'producers': {k: sorted(v) for k, v in ctx.deps.module_defs.items()},
+        'edges': edges,
+    }
+    (ctx.target_dir / GRAPH_NAME).write_text(json.dumps(graph, indent=2))
+
+
+def _publish_html(ctx) -> None:
+    """Copy the progress page template into the target dir."""
+    if HTML_SRC.exists():
+        shutil.copy(HTML_SRC, ctx.target_dir / HTML_NAME)
+
+
+def _publish_web(ctx) -> None:
+    """Write every web-progress artifact (graph, events, page)."""
+    _write_graph(ctx)
+    _init_events(ctx)
+    _publish_html(ctx)
 
 
 def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:
@@ -149,6 +208,7 @@ def bisect_prepare(ctx) -> str:
             ctx.layer_queue = _build_layer_queue(ctx)
             ctx.all_cpp_probe_passed = False
             _save_state(ctx)
+            _publish_web(ctx)
             log.info(f"resumed: clean={len(ctx.clean)}, "
                   f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}")
             return NEXT
@@ -187,6 +247,7 @@ def bisect_prepare(ctx) -> str:
               f"(target states: {', '.join(map(str, states))}), "
               f"{getattr(ctx.args, 'batches', 4)} batches per level")
     _save_state(ctx)
+    _publish_web(ctx)
     return NEXT
 
 
@@ -230,8 +291,12 @@ def bisect_all_cpp_probe(ctx) -> str:
         for key in ctx.stem_status:
             ctx.stem_status[key] = st.STATE_PASS
         _save_state(ctx)
+        _emit_event(ctx, {'type': 'probe', 'outcome': 'clean'})
         log.ok(f"All {len(ctx.clean)} stems PASS as C++ — nothing to bisect")
         return NEXT
+    _emit_event(ctx, {'type': 'probe', 'outcome': 'fail',
+                      'diff': bc.diff, 'crash': bc.crash,
+                      'timeout': bc.timeout})
     log.warn(f"Full C++ has failures "
           f"({bc.diff} diff, {bc.crash} crash, {bc.timeout} timeout) — "
           f"bisecting all {len(ctx.suspect)} stems")
@@ -250,9 +315,10 @@ def bisect_batch_build(ctx) -> str:
     Full build+bench output is written to bisect_logs/{seq:03d}.log for
     later diagnosis.
     """
-    batch, level = ctx.batch_queue.pop()
+    batch, level, parent_seq = ctx.batch_queue.pop()
     ctx.batch = batch
     ctx.batch_level = level
+    ctx.cur_parent = parent_seq
     log.raw(f"  {'─' * 50}")
     log.raw(f"  batch ({len(batch)} stems | {level} level): "
           f"{batch[0]} .. {batch[-1]}")
@@ -275,6 +341,7 @@ def bisect_batch_build(ctx) -> str:
     finally:
         ctx.stem_status = saved_status
     ctx.bisect_log_seq += 1
+    ctx.cur_seq = ctx.bisect_log_seq
     log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
     log.write_log(log_path, ctx.output)
     ctx.log_path = log_path
@@ -322,12 +389,27 @@ def bisect_batch_classify(ctx) -> str:
     batch = ctx.batch
     passed = ctx.build_ok and bc.crash == 0 and bc.timeout == 0 \
         and bc.diff == 0 and not ctx.fail_details
+
+    def _batch_event(outcome, **extra):
+        event = {
+            'type': 'batch',
+            'seq': getattr(ctx, 'cur_seq', None),
+            'layer': getattr(ctx, 'cur_layer', None),
+            'level': ctx.batch_level,
+            'parent': getattr(ctx, 'cur_parent', None),
+            'stems': sorted(batch),
+            'outcome': outcome,
+        }
+        event.update(extra)
+        return event
+
     if passed:
         ctx.clean |= set(batch)
         ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
         for key in batch:
             ctx.stem_status[key] = st.STATE_PASS
         _save_state(ctx)
+        _emit_event(ctx, _batch_event('clean'))
         log.ok(f"— {len(batch)} stems "
               f"→ clean (clean={len(ctx.clean)}, "
               f"suspect={len(ctx.suspect)})")
@@ -337,6 +419,8 @@ def bisect_batch_classify(ctx) -> str:
             if getattr(ctx.args, 'fix', False):
                 log.info(f"{key} confirmed bad — running EDD fix flow ...")
                 outcome = _fix_bad_stem(ctx, key)
+                _emit_event(ctx, {'type': 'fix', 'stem': key,
+                                  'outcome': outcome})
                 if outcome == 'done':
                     # The fix flow left the stem as WIP and may have
                     # reconverted after modifying src/.  Put it back into
@@ -359,13 +443,19 @@ def bisect_batch_classify(ctx) -> str:
             for bad_key in batch:
                 ctx.stem_status[bad_key] = st.STATE_F2C_FAIL
             _save_state(ctx)
+            _emit_event(ctx, _batch_event(
+                'bad',
+                detail=ctx.fail_details or 'build/benchmark failed',
+                log=f"{LOG_DIR}/{getattr(ctx, 'cur_seq', 0):03d}.log"))
             log.fail(f"{batch[0]}")
         else:
             # Depth-first: split this batch and push sub-batches onto the
             # stack so the next build digs into this failure immediately.
             sub_batches = _split(batch, getattr(ctx.args, 'batches', 4))
             ctx.batch_queue.extend(
-                (sb, ctx.batch_level + 1) for sb in reversed(sub_batches))
+                (sb, ctx.batch_level + 1, getattr(ctx, 'cur_seq', None))
+                for sb in reversed(sub_batches))
+            _emit_event(ctx, _batch_event('split', sub=len(sub_batches)))
             log.warn(f"— {len(batch)} "
                   f"stems → {len(sub_batches)} sub-batches "
                   f"(depth-first, level {ctx.batch_level + 1})")
@@ -380,6 +470,7 @@ def bisect_layer_start(ctx) -> str:
 
     while ctx.layer_queue and not ctx.batch_queue:
         layer_idx, keys = ctx.layer_queue.pop(0)
+        ctx.cur_layer = layer_idx
         statuses = _effective_statuses(ctx)
         ready = [k for k in keys if ctx.deps.producer_ready(k, statuses)]
         deferred = [k for k in keys if k not in ready]
@@ -390,13 +481,18 @@ def bisect_layer_start(ctx) -> str:
                 ctx.stem_status[key] = st.STATE_TODO
             _save_state(ctx)
         if not ready:
+            _emit_event(ctx, {'type': 'layer', 'layer': layer_idx,
+                              'ready': [], 'deferred': sorted(deferred)})
             continue
 
         batches = _split(ready, getattr(ctx.args, 'batches', 4))
         # reversed so pop() yields batches in the layer's dependency order.
         ctx.batch_queue = [
-            (b, layer_idx + 1) for b in reversed(batches)
+            (b, layer_idx + 1, None) for b in reversed(batches)
         ]
+        _emit_event(ctx, {'type': 'layer', 'layer': layer_idx,
+                          'ready': sorted(ready),
+                          'deferred': sorted(deferred)})
         log.info(f"layer {layer_idx}: {len(ready)} ready stems → "
                  f"{len(batches)} batch(es)")
     return NEXT
@@ -425,6 +521,10 @@ def bisect_report(ctx) -> str:
                indent=0)
     log.info(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
              f"bad={len(ctx.bad)}")
+    _emit_event(ctx, {'type': 'report',
+                      'clean': len(ctx.clean),
+                      'suspect': len(ctx.suspect),
+                      'bad': sorted(ctx.bad)})
     return NEXT
 
 
@@ -459,6 +559,9 @@ def bisect_final_probe(ctx) -> str:
     passed = build_ok and bc.crash == 0 and bc.timeout == 0 and bc.diff == 0 \
         and not fail_details
     if not passed:
+        _emit_event(ctx, {'type': 'final_probe', 'outcome': 'fail',
+                          'diff': bc.diff, 'crash': bc.crash,
+                          'timeout': bc.timeout})
         log.error(f"final all-C++ probe FAILED "
                   f"({bc.diff} diff, {bc.crash} crash, {bc.timeout} timeout) — "
                   f"log: {log_path}")
@@ -467,6 +570,7 @@ def bisect_final_probe(ctx) -> str:
     for key in ctx.stem_status:
         ctx.stem_status[key] = st.STATE_PASS
     _save_state(ctx)
+    _emit_event(ctx, {'type': 'final_probe', 'outcome': 'pass'})
     log.ok(f"final all-C++ probe PASS — {len(ctx.stem_status)} stems PASS")
     return NEXT
 

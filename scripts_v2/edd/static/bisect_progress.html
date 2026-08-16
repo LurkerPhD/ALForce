@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>find_bad_apples — layered DFS bisect</title>
+<style>
+  :root {
+    --clean: #2e7d32;
+    --bad: #c62828;
+    --suspect: #f9a825;
+    --other: #cfd8dc;
+    --bg: #fafafa;
+    --border: #ddd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--bg); color: #222;
+  }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  #status {
+    display: flex; gap: 18px; align-items: center; flex-wrap: wrap;
+    padding: 10px 12px; background: #fff; border: 1px solid var(--border);
+    border-radius: 6px; margin-bottom: 12px;
+  }
+  #status .count { font-weight: 700; }
+  #status .c-clean { color: var(--clean); }
+  #status .c-bad { color: var(--bad); }
+  #status .c-suspect { color: var(--suspect); }
+  #progress { flex: 1 1 200px; height: 14px; background: #eceff1;
+    border-radius: 7px; overflow: hidden; }
+  #progress > div { height: 100%; background: var(--clean);
+    transition: width .5s; }
+  #meta { color: #666; font-size: 11px; }
+  .card { background: #fff; border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+  .card h2 { font-size: 13px; margin: 0 0 8px; color: #444; }
+  .legend { display: flex; gap: 14px; margin-bottom: 10px; font-size: 12px; }
+  .legend .sw { display: inline-block; width: 11px; height: 11px;
+    border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  .sw-clean { background: var(--clean); }
+  .sw-bad { background: var(--bad); }
+  .sw-suspect { background: var(--suspect); }
+  .sw-other { background: var(--other); }
+  .layer { margin-bottom: 10px; }
+  .layer-label { font-weight: 700; margin-bottom: 4px; }
+  .layer-label .n { color: #888; font-weight: 400; }
+  .stemgrid { display: flex; flex-wrap: wrap; gap: 2px; }
+  .stem {
+    width: 12px; height: 12px; border-radius: 2px; cursor: default;
+    background: var(--other);
+  }
+  .stem.clean { background: var(--clean); }
+  .stem.bad { background: var(--bad); }
+  .stem.suspect { background: var(--suspect); }
+  .tree { margin: 0; padding-left: 0; list-style: none; }
+  .tree ul { list-style: none; padding-left: 18px; margin: 0;
+    border-left: 1px dotted #ccc; }
+  .tree li { padding: 1px 0; }
+  .node { white-space: nowrap; }
+  .node .tag { font-weight: 700; margin-right: 6px; }
+  .tag-clean { color: var(--clean); }
+  .tag-bad { color: var(--bad); }
+  .tag-split { color: var(--suspect); }
+  .node .range { color: #555; }
+  .node .meta { color: #999; }
+  .badrow { padding: 2px 0; }
+  .badrow .stem { color: var(--bad); font-weight: 700; }
+  .badrow .detail { color: #666; }
+  a { color: #1565c0; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  #updated { margin-left: auto; }
+</style>
+</head>
+<body>
+  <h1>find_bad_apples — layered DFS bisect</h1>
+
+  <div id="status">
+    <span class="count c-clean" id="n-clean">clean 0</span>
+    <span class="count c-bad" id="n-bad">bad 0</span>
+    <span class="count c-suspect" id="n-suspect">suspect 0</span>
+    <span class="count" id="n-total">total 0</span>
+    <div id="progress"><div style="width:0%"></div></div>
+    <span id="runstate">…</span>
+    <span id="meta"></span>
+    <span id="updated"></span>
+  </div>
+
+  <div class="card" id="layers-card">
+    <h2>Dependency layers (consumer → producer)</h2>
+    <div class="legend">
+      <span><span class="sw sw-clean"></span>clean</span>
+      <span><span class="sw sw-bad"></span>bad apple</span>
+      <span><span class="sw sw-suspect"></span>suspect</span>
+      <span><span class="sw sw-other"></span>not in scope</span>
+    </div>
+    <div id="layers"></div>
+  </div>
+
+  <div class="card">
+    <h2>Search tree (depth-first)</h2>
+    <ul class="tree" id="tree"></ul>
+  </div>
+
+  <div class="card">
+    <h2>Bad apples</h2>
+    <div id="badlist"></div>
+  </div>
+
+<script>
+const POLL_MS = 3000;
+
+function fmt(n) { return n.toLocaleString(); }
+
+async function loadJSON(name) {
+  const r = await fetch(name, {cache: 'no-store'});
+  if (!r.ok) throw new Error(name + ' -> ' + r.status);
+  return r.json();
+}
+
+async function loadEvents() {
+  try {
+    const r = await fetch('bisect_events.jsonl', {cache: 'no-store'});
+    if (!r.ok) return [];
+    const text = await r.text();
+    return text.split('\n').filter(l => l.trim())
+      .map(l => { try { return JSON.parse(l); } catch (e) { return null; } })
+      .filter(e => e);
+  } catch (e) { return []; }
+}
+
+function stemClass(stem, ckpt, inScope) {
+  if (ckpt.badSet.has(stem)) return 'bad';
+  if (ckpt.cleanSet.has(stem)) return 'clean';
+  if (ckpt.suspectSet.has(stem)) return 'suspect';
+  return inScope ? 'suspect' : 'other';
+}
+
+function renderLayers(graph, ckpt, events) {
+  const scope = new Set();
+  for (const e of events) {
+    if (e.type === 'init') { (e.suspect || []).forEach(s => scope.add(s));
+      (e.clean || []).forEach(s => scope.add(s)); (e.bad || []).forEach(s => scope.add(s)); }
+  }
+  const el = document.getElementById('layers');
+  el.innerHTML = '';
+  (graph.layers || []).forEach((stems, i) => {
+    const layer = document.createElement('div');
+    layer.className = 'layer';
+    const label = document.createElement('div');
+    label.className = 'layer-label';
+    const done = stems.filter(s => ckpt.cleanSet.has(s) || ckpt.badSet.has(s)).length;
+    label.innerHTML = 'L' + i + ' <span class="n">(' + stems.length +
+      ' stems, ' + done + ' resolved)</span>';
+    layer.appendChild(label);
+    const grid = document.createElement('div');
+    grid.className = 'stemgrid';
+    for (const s of stems) {
+      const cell = document.createElement('div');
+      cell.className = 'stem ' + stemClass(s, ckpt, scope.has(s));
+      cell.title = s + ' — ' + stemClass(s, ckpt, scope.has(s));
+      grid.appendChild(cell);
+    }
+    layer.appendChild(grid);
+    el.appendChild(layer);
+  });
+}
+
+function renderTree(events) {
+  const batches = events.filter(e => e.type === 'batch');
+  const nodes = new Map();
+  const roots = [];
+  for (const b of batches) {
+    const node = {seq: b.seq, parent: b.parent, level: b.level || 0,
+      layer: b.layer, stems: b.stems || [], outcome: b.outcome,
+      detail: b.detail, log: b.log, sub: b.sub, children: []};
+    nodes.set(b.seq, node);
+    if (b.parent != null && nodes.has(b.parent)) {
+      nodes.get(b.parent).children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  const el = document.getElementById('tree');
+  el.innerHTML = '';
+  function add(node) {
+    const li = document.createElement('li');
+    const div = document.createElement('div');
+    div.className = 'node';
+    const range = node.stems.length === 1
+      ? node.stems[0]
+      : (node.stems[0] + ' .. ' + node.stems[node.stems.length - 1]);
+    let tag = '', cls = '';
+    if (node.outcome === 'clean') { tag = '✓ PASS'; cls = 'tag-clean'; }
+    else if (node.outcome === 'bad') { tag = '● BAD'; cls = 'tag-bad'; }
+    else if (node.outcome === 'split') { tag = '✗ FAIL'; cls = 'tag-split'; }
+    div.innerHTML = '<span class="tag ' + cls + '">' + tag + '</span>' +
+      '<span class="range">' + range + '</span>' +
+      '<span class="meta"> [' + node.stems.length + ' stems' +
+      (node.layer != null ? ', L' + node.layer : '') +
+      (node.sub ? ', split ' + node.sub : '') + ']</span>';
+    if (node.outcome === 'bad' && node.log) {
+      div.innerHTML += ' <a href="' + node.log + '" target="_blank">' +
+        node.log + '</a>';
+      if (node.detail) div.innerHTML += ' <span class="detail">' +
+        node.detail + '</span>';
+    }
+    li.appendChild(div);
+    if (node.children.length) {
+      const ul = document.createElement('ul');
+      node.children.forEach(c => { const cli = add(c); ul.appendChild(cli); });
+      li.appendChild(ul);
+    }
+    return li;
+  }
+  roots.forEach(r => el.appendChild(add(r)));
+  if (!roots.length) el.innerHTML = '<li class="node">waiting for batches…</li>';
+}
+
+function renderBad(events) {
+  const bad = events.filter(e => e.type === 'batch' && e.outcome === 'bad');
+  const el = document.getElementById('badlist');
+  el.innerHTML = '';
+  if (!bad.length) { el.innerHTML = '<div class="node meta">none so far</div>'; return; }
+  for (const b of bad) {
+    const row = document.createElement('div');
+    row.className = 'badrow';
+    const stem = b.stems[0] || '?';
+    let html = '<span class="stem">' + stem + '</span>';
+    if (b.detail) html += ' <span class="detail">(' + b.detail + ')</span>';
+    if (b.log) html += ' <a href="' + b.log + '" target="_blank">' + b.log + '</a>';
+    row.innerHTML = html;
+    el.appendChild(row);
+  }
+}
+
+function renderStatus(graph, ckpt, events) {
+  document.getElementById('n-clean').textContent = 'clean ' + fmt(ckpt.clean.length);
+  document.getElementById('n-bad').textContent = 'bad ' + fmt(ckpt.bad.length);
+  document.getElementById('n-suspect').textContent = 'suspect ' + fmt(ckpt.suspect.length);
+  document.getElementById('n-total').textContent = 'total ' + fmt(graph.total || 0);
+  const resolved = ckpt.clean.length + ckpt.bad.length;
+  const pct = graph.total ? Math.round(100 * resolved / graph.total) : 0;
+  document.querySelector('#progress > div').style.width = pct + '%';
+  const last = events[events.length - 1];
+  const done = last && (last.type === 'report' || last.type === 'final_probe');
+  const rs = document.getElementById('runstate');
+  rs.textContent = done ? 'finished' : 'running';
+  rs.style.color = done ? '#2e7d32' : '#f9a825';
+  rs.style.fontWeight = '700';
+  document.getElementById('meta').textContent = 'mode: ' +
+    (graph.mode || '?') + ' · ' + events.length + ' events';
+  document.getElementById('updated').textContent =
+    'last update ' + new Date().toLocaleTimeString();
+}
+
+async function render() {
+  try {
+    const [graph, ckptRaw, events] = await Promise.all([
+      loadJSON('bisect_graph.json'),
+      loadJSON('bisect_ckpt.json').catch(() => ({clean: [], suspect: [], bad: []})),
+      loadEvents(),
+    ]);
+    const ckpt = {
+      clean: ckptRaw.clean || [],
+      suspect: ckptRaw.suspect || [],
+      bad: ckptRaw.bad || [],
+      cleanSet: new Set(ckptRaw.clean || []),
+      suspectSet: new Set(ckptRaw.suspect || []),
+      badSet: new Set(ckptRaw.bad || []),
+    };
+    renderStatus(graph, ckpt, events);
+    renderLayers(graph, ckpt, events);
+    renderTree(events);
+    renderBad(events);
+  } catch (e) {
+    document.getElementById('meta').textContent = 'load error: ' + e.message;
+  }
+}
+
+render();
+setInterval(render, POLL_MS);
+</script>
+</body>
+</html>

@@ -1179,6 +1179,15 @@ class LowerToCppIRPass(Pass):
                                           child_declared)
         if not child_body:
             child_body = []
+        # The child body is a full lowered subprogram body (emitted as a
+        # lambda instead of a top-level function).  Apply the same recursive
+        # CppVarDecl dedup the parent body gets in _finish_unit_body: Fortran
+        # has no block scoping, so a counted DO-loop induction variable that
+        # is also explicitly declared must bind to the single function-scoped
+        # declaration — never emit a shadowing block-local (g++ rejects the
+        # redeclaration).
+        from src.cpp_ir.transform import dedup_cpp_var_decls
+        child_body = dedup_cpp_var_decls(child_body)
 
         # Add return variable declaration for functions
         if is_child_func and child_ret and not is_void_cpp_type(child_ret):

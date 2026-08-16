@@ -537,6 +537,105 @@ public:
         return *this;
     }
 
+    // ── Comparison (Fortran space-padding semantics) ──
+    // Same as fstring<N>: the shorter operand is padded with spaces to the
+    // longer length.  Lengths of two views may differ and data_ is not
+    // guaranteed space-padded, so always use fortran_str_compare.
+
+    // Same-type comparison: fstring_view vs fstring_view
+    bool operator==(const fstring_view& other) const {
+        return fortran_str_compare(data_, len_, other.data_, other.len_) == 0;
+    }
+    bool operator!=(const fstring_view& other) const {
+        return !(*this == other);
+    }
+    bool operator<(const fstring_view& other) const {
+        return fortran_str_compare(data_, len_, other.data_, other.len_) < 0;
+    }
+    bool operator<=(const fstring_view& other) const {
+        return fortran_str_compare(data_, len_, other.data_, other.len_) <= 0;
+    }
+    bool operator>(const fstring_view& other) const {
+        return fortran_str_compare(data_, len_, other.data_, other.len_) > 0;
+    }
+    bool operator>=(const fstring_view& other) const {
+        return fortran_str_compare(data_, len_, other.data_, other.len_) >= 0;
+    }
+
+    // Compare with const char* (e.g. `IF (IHDR == 'Y')` → ihdr == "Y")
+    bool operator==(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_, len_, s, std::strlen(s)) == 0;
+    }
+    bool operator!=(const char* s) const {
+        return !(*this == s);
+    }
+    bool operator<(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_, len_, s, std::strlen(s)) < 0;
+    }
+    bool operator<=(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_, len_, s, std::strlen(s)) <= 0;
+    }
+    bool operator>(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_, len_, s, std::strlen(s)) > 0;
+    }
+    bool operator>=(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_, len_, s, std::strlen(s)) >= 0;
+    }
+
+    // Cross-type comparison with fixed-length fstring<M> (Fortran:
+    // CHARACTER*(*) vs CHARACTER*n).  Uses M directly — fstring<N>'s
+    // implicit conversion to const char* would otherwise be selected and
+    // strlen() over data_ (not null-terminated) is undefined behavior.
+    template<size_t M>
+    bool operator==(const fstring<M>& other) const {
+        return fortran_str_compare(data_, len_, other.data(), M) == 0;
+    }
+    template<size_t M>
+    bool operator!=(const fstring<M>& other) const {
+        return !(*this == other);
+    }
+    template<size_t M>
+    bool operator<(const fstring<M>& other) const {
+        return fortran_str_compare(data_, len_, other.data(), M) < 0;
+    }
+    template<size_t M>
+    bool operator<=(const fstring<M>& other) const {
+        return fortran_str_compare(data_, len_, other.data(), M) <= 0;
+    }
+    template<size_t M>
+    bool operator>(const fstring<M>& other) const {
+        return fortran_str_compare(data_, len_, other.data(), M) > 0;
+    }
+    template<size_t M>
+    bool operator>=(const fstring<M>& other) const {
+        return fortran_str_compare(data_, len_, other.data(), M) >= 0;
+    }
+
+    // Compare with single char (1-char string padded to len_ with spaces)
+    bool operator==(char c) const {
+        return fortran_str_compare(data_, len_, &c, 1) == 0;
+    }
+    bool operator!=(char c) const {
+        return !(*this == c);
+    }
+    bool operator<(char c) const {
+        return fortran_str_compare(data_, len_, &c, 1) < 0;
+    }
+    bool operator<=(char c) const {
+        return fortran_str_compare(data_, len_, &c, 1) <= 0;
+    }
+    bool operator>(char c) const {
+        return fortran_str_compare(data_, len_, &c, 1) > 0;
+    }
+    bool operator>=(char c) const {
+        return fortran_str_compare(data_, len_, &c, 1) >= 0;
+    }
+
     // ── Substring write: str(lo:hi) = value ──
 
     // write_substr(lo, hi, "literal", len) — char literal
@@ -1059,6 +1158,38 @@ inline bool operator> (char c, const fstring<N>& fs) { return fs <  c; }
 template<size_t N>
 inline bool operator>=(char c, const fstring<N>& fs) { return fs <= c; }
 
+// ── Free comparison operators: const char* <cmp> fstring_view ───
+inline bool operator==(const char* s, const fstring_view& v) { return v == s; }
+inline bool operator!=(const char* s, const fstring_view& v) { return v != s; }
+inline bool operator< (const char* s, const fstring_view& v) { return v >  s; }
+inline bool operator<=(const char* s, const fstring_view& v) { return v >= s; }
+inline bool operator> (const char* s, const fstring_view& v) { return v <  s; }
+inline bool operator>=(const char* s, const fstring_view& v) { return v <= s; }
+
+// ── Free comparison operators: char <cmp> fstring_view ──────────
+inline bool operator==(char c, const fstring_view& v) { return v == c; }
+inline bool operator!=(char c, const fstring_view& v) { return v != c; }
+inline bool operator< (char c, const fstring_view& v) { return v >  c; }
+inline bool operator<=(char c, const fstring_view& v) { return v >= c; }
+inline bool operator> (char c, const fstring_view& v) { return v <  c; }
+inline bool operator>=(char c, const fstring_view& v) { return v <= c; }
+
+// ── Free comparison operators: fstring<N> <cmp> fstring_view ───
+// (reverse of fstring_view::operator==(const fstring<M>&) — always uses
+// the known fixed length, never the implicit const char* conversion.)
+template<size_t N>
+inline bool operator==(const fstring<N>& fs, const fstring_view& v) { return v == fs; }
+template<size_t N>
+inline bool operator!=(const fstring<N>& fs, const fstring_view& v) { return v != fs; }
+template<size_t N>
+inline bool operator< (const fstring<N>& fs, const fstring_view& v) { return v >  fs; }
+template<size_t N>
+inline bool operator<=(const fstring<N>& fs, const fstring_view& v) { return v >= fs; }
+template<size_t N>
+inline bool operator> (const fstring<N>& fs, const fstring_view& v) { return v <  fs; }
+template<size_t N>
+inline bool operator>=(const fstring<N>& fs, const fstring_view& v) { return v <= fs; }
+
 // ── Fortran DATE/TIME intrinsic subroutines (fstring overloads) ──
 template<std::size_t N>
 inline void date(fstring<N>& d) {
@@ -1175,6 +1306,7 @@ inline str_buf as_str_buf(const std::string& s) { return {s.data(), s.size()}; }
 inline str_buf as_str_buf(const char* s) {
     return s ? str_buf{s, std::strlen(s)} : str_buf{"", 0};
 }
+inline str_buf as_str_buf(const fstring_view& s) { return {s.data(), s.len()}; }
 template<size_t N>
 inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }
 

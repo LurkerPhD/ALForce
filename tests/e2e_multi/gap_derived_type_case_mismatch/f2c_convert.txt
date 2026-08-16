@@ -1,0 +1,8 @@
+# Only sub.f90 (the using unit) is converted, mirroring the production EDD
+# cycle that converts a single stem (CC_STRN) while DERIVED_DATA_TYPES and
+# CC_OUTPUT_DESCRIBERS stay native Fortran.  types.f90 and mod.f90 are NOT in
+# this list, so ModuleUsePass treats desc_mod / types_mod as EXTERNAL modules.
+# sub.h's `extern OUTPUT_TARGETS F2C_ABI_MODULE(desc_mod, strn_out)` then names
+# the UPPER-CASE spelling while the re-emitted struct is lower-cased
+# `output_targets` → BUILD_FAIL.
+sub.f90

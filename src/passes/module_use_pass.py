@@ -22,7 +22,8 @@ from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppNamedType, is_void_cpp_type,
+    CppFundamentalType, CppArrayType, CppNamedType, CppStringType,
+    is_void_cpp_type,
 )
 from src.cpp_ir.nodes import CppStructDef
 from src.diagnostics import DiagnosticCollector
@@ -496,6 +497,7 @@ class ModuleUsePass(Pass):
                         # target — never overwrite it with this intermediate
                         # module's name.
                         exports.setdefault(var, info)
+            self._resolve_char_lengths(exports)
             memo[mname] = (exports, structs)
             return (exports, structs)
 
@@ -505,6 +507,59 @@ class ModuleUsePass(Pass):
             for sname, sdef in structs.items():
                 all_structs.setdefault(sname, sdef)
         return result, all_structs
+
+    @staticmethod
+    def _resolve_char_lengths(exports: Dict[str, Any]) -> None:
+        """Rewrite ``cpp_type`` of variables whose CHARACTER length is a symbol.
+
+        A native module may declare ``CHARACTER(LEN(x)) :: s`` where ``x`` is
+        another variable of the transitive export set (often imported via USE
+        from another external module).  The single-file scanner
+        (``_scan_module_file``) maps such a declaration to a default
+        ``CppStringType`` because it cannot see ``x``; here the full export
+        set is assembled, so the length symbol resolves the same way
+        ``CharLenResolutionPass`` resolves converted-module declarations:
+        a ``LEN(sym)`` inquiry yields *sym*'s CHARACTER length, a bare *sym*
+        yields *sym*'s value (an integer named constant).  Iterate because
+        length symbols may themselves depend on unresolved lengths.
+        """
+        changed = True
+        while changed:
+            changed = False
+            for info in exports.values():
+                ln = (info.get("length_name") or "")
+                if not ln:
+                    continue
+                if not isinstance(info.get("cpp_type"), CppStringType):
+                    continue  # only CHARACTER declarations carry a length spec
+                target = exports.get(ln)
+                if target is None:
+                    continue
+                new_len = None
+                if info.get("length_inquiry"):
+                    ttype = target.get("cpp_type")
+                    if isinstance(ttype, CppStringType):
+                        new_len = ttype.length
+                    elif isinstance(ttype, CppArrayType) \
+                            and isinstance(ttype.element_type, CppStringType):
+                        # LEN() of an array of CHARACTER: the element type
+                        # carries the length (mirrors _length_from_info).
+                        new_len = ttype.element_type.length
+                else:
+                    init = target.get("init_value")
+                    try:
+                        new_len = int(init) if init is not None else None
+                    except (ValueError, TypeError):
+                        new_len = None
+                if not new_len or new_len < 1:
+                    continue
+                if new_len == info["cpp_type"].length:
+                    # Length agrees — clear the marker to stop re-checking.
+                    info["length_name"] = ""
+                    continue
+                info["cpp_type"] = CppStringType(length=new_len)
+                info["length_name"] = ""  # resolved — clear the marker
+                changed = True
 
     @staticmethod
     def _collect_external_struct_defs(external_module_use, all_structs) -> Dict[str, list]:
@@ -662,11 +717,20 @@ class ModuleUsePass(Pass):
                     if is_param:
                         init_str, lit_type = self._ast_param_init_to_cpp(
                             getattr(vi, 'initial_value', None))
+                    # A CHARACTER length specifier the parser could not fold
+                    # (a USE-imported named constant, or the target of a
+                    # ``LEN()`` inquiry) is carried forward — the single-file
+                    # scanner cannot resolve it, but the caller assembles the
+                    # transitive export set and resolves it there (the
+                    # native-module analogue of CharLenResolutionPass).
+                    length_name = (getattr(stmt, 'length_name', '') or '').lower()
                     vars_[vname] = {
                         "cpp_type": cpp_type,
                         "is_parameter": is_param,
                         "init_value": init_str,
                         "lit_type": lit_type,
+                        "length_name": length_name,
+                        "length_inquiry": bool(getattr(stmt, 'length_inquiry', False)),
                     }
             result[mname] = {"vars": vars_, "uses": uses, "structs": structs}
         return result

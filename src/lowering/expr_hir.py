@@ -855,6 +855,17 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
             and isinstance(ext_cpp_type.element_type, CppStringType):
         is_char_arr = True
 
+    # A USE-imported ALLOCATABLE/POINTER module array is a native-Fortran
+    # descriptor (f2c::fortran_array) exposing only 1-based operator() — the
+    # same ``is_assumed_shape`` discriminator _lower_external_module_array
+    # uses for plain subscripts, so subscript+substring must not diverge into
+    # C-style ``[]`` (gap_module_char_substr_index).
+    fortran_style_indices = (
+        ext_info is not None
+        and isinstance(ext_cpp_type, _CAT)
+        and ext_cpp_type.is_assumed_shape
+    )
+
     # Lower array indices for arr(i)(start:end)
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
     indices = [i for i in indices if i is not None]
@@ -870,11 +881,13 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
 
     if is_char or (is_char_arr and indices):
         # Character (or character-element array) substring with an array
-        # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi).  The array index
-        # selects the element, then the substring range applies to it.
+        # index: arr(i)(lo:hi) → arr[i-1].substr(lo, hi) (or arr(i).substr
+        # for native-Fortran descriptor arrays).  The array index selects the
+        # element, then the substring range applies to it.
         return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                                hi=hi, step=step, is_char_array=False,
-                               indices=indices)
+                               indices=indices,
+                               fortran_style_indices=fortran_style_indices)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].

@@ -335,7 +335,10 @@ class CppMethodCall(CppExpression):
 class CppSubstringRef(CppExpression):
     """Character substring: s.substr(lo, hi) or s.substr_from(lo).
 
-    With indices: arr[i].substr(lo, hi) for character array element substring.
+    With indices: arr[i].substr(lo, hi) for character array element substring
+    (C-style 0-based ``[]``), or arr(i).substr(lo, hi) when
+    ``fortran_style_indices`` is set (native-Fortran descriptor arrays expose
+    only 1-based ``operator()``, see ``f2c::fortran_array``).
     For array slices: .slice({lo, hi}) or .slice({lo, hi, step}) with stride.
     """
     name: str = ""
@@ -346,6 +349,7 @@ class CppSubstringRef(CppExpression):
     step: Optional[CppExpression] = None  # stride for array section slices
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
+    fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -360,12 +364,18 @@ class CppSubstringRef(CppExpression):
         step_s = self.step.render(emit_type) if self.step else None
 
         # Build array index prefix: arr[i][j]... → prefix is "arr[i][j]"
+        # (C-style 0-based); fortran_style_indices → arr(i, j) 1-based
+        # operator(), matching CppFortranArrayRef for native-Fortran
+        # descriptor arrays (f2c::fortran_array has no operator[]).
         prefix = sn
         if self.indices:
             idx_strs = [idx.render(emit_type) for idx in self.indices]
-            # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
-            c_indices = [f"({s}) - 1" if s.isdigit() else f"({s}) - 1" for s in idx_strs]
-            prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
+            if self.fortran_style_indices:
+                prefix = f"{sn}({', '.join(idx_strs)})"
+            else:
+                # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
+                c_indices = [f"({s}) - 1" for s in idx_strs]
+                prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
 
         if self.is_char_array:
             if lo_s and hi_s:

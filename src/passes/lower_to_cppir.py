@@ -50,7 +50,6 @@ from src.lowering.unit_hir import (
     unit_trailing_return as _unit_trailing_return,
     finalize_params as _finalize_params,
 )
-from src.passes.hir_utils import collect_hir_var_names
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -666,6 +665,38 @@ class LowerToCppIRPass(Pass):
                 forward_decls.append(decl)
                 seen_fwd.add(decl)
 
+    def _file_references_parameter(self, ctx, units, pname: str) -> bool:
+        """Whether THIS file's units resolve *pname* as a PARAMETER constant.
+
+        Semantic authority: the scoped symbol table (AGENTS.md §8) — a unit
+        references the project-level PARAMETER only when its own scope
+        declares *pname* with the PARAMETER role (``is_parameter``).  A
+        same-named ordinary local variable — e.g. hoisted to file-scope
+        ``static`` under -fno-automatic — is a different symbol and must
+        not trigger the extern declaration, or the header's ``extern``
+        collides with the .cpp's ``static`` definition
+        (gap_param_save_static_conflict).
+        """
+        gs = ctx.global_symbols
+
+        def _unit_scope_has_parameter(u) -> bool:
+            uname = (u.name or "").lower()
+            if not uname:
+                return False
+            gs.set_current_unit(uname)
+            try:
+                sym = gs.lookup_current(pname)
+                return sym is not None and sym.is_parameter
+            finally:
+                gs.set_current_unit(None)
+
+        def _scan(u) -> bool:
+            if _unit_scope_has_parameter(u):
+                return True
+            return any(_scan(c) for c in getattr(u, 'contains', []))
+
+        return any(_scan(u) for u in units)
+
     def _build_param_globals(self, ctx, units, source_path) -> List[CppGlobalVar]:
         """Build file-scope PARAMETER globals referenced/defined by this file."""
         # ── PARAMETER constants → file-scope globals ──
@@ -677,22 +708,15 @@ class LowerToCppIRPass(Pass):
         global_vars = []
         param_globals = ctx.param_globals or []
         param_def_source = ctx.param_def_source or {}
-        # Which PARAMETER names does THIS file's units actually reference?
-        file_param_refs: Set[str] = set()
-        for _u in units:
-            file_param_refs |= collect_hir_var_names(getattr(_u, 'body', []))
-            for _e in getattr(_u, 'entries', []):
-                file_param_refs |= collect_hir_var_names(getattr(_e, 'body', []))
-            for _c in getattr(_u, 'contains', []):
-                file_param_refs |= collect_hir_var_names(getattr(_c, 'body', []))
         src_norm = os.path.normpath(source_path)
         for pname, ptype, pinit in param_globals:
             # Skip parameters with no init value
             if not pinit:
                 continue
             is_def_file = (os.path.normpath(param_def_source.get(pname, "")) == src_norm)
-            if not is_def_file and pname.lower() not in file_param_refs:
-                continue  # neither defines nor uses this PARAMETER
+            if not is_def_file and not self._file_references_parameter(
+                    ctx, units, pname.lower()):
+                continue  # neither defines nor resolves this PARAMETER
             # Use cpp_name from global_symbols (handles intrinsic name collisions)
             gs = getattr(ctx, 'global_symbols', {})
             gs_sym = gs.get(pname)

@@ -38,7 +38,7 @@ from src.hir.nodes import (
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
-    external_module_var_info,
+    external_module_var_info, mangle_external_module_extents,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -1913,6 +1913,9 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
         and cpp_type.kind == KIND_PTR_ARRAY
     if sym.is_array and sym.dimensions and not _is_ptr_array:
         arr_type = _decl_array_type(cpp_type, sym, gs_fallback)
+        arr_type = mangle_external_module_extents(
+            arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+            ctx.parent_unit_name)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
         declared[vname] = arr_type

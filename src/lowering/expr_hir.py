@@ -389,6 +389,49 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     return isinstance(cat, _CAT) and cat.is_assumed_shape
 
 
+def mangle_external_module_extents(cpp_type: CppType, external_module_use,
+                                   file_id: str, unit_name: str,
+                                   parent_unit_name: str = "") -> CppType:
+    """Rewrite CppArrayType extents referencing USE-imported external-module vars.
+
+    Array extents are captured as raw identifier strings during type resolution
+    (``CppArrayType.extents``).  When a defining module stays native Fortran, a
+    USE-imported variable used as an explicit-shape extent must reference the
+    Fortran-mangled linker symbol ``F2C_ABI_MODULE(mod, name)`` — a bare
+    identifier is never declared in the generated TU → BUILD_FAIL.
+
+    Single authority for array-extent mangling: the dummy-argument path
+    (``unit_hir.build_unit_params``) and the local automatic-array declaration
+    path (``stmt_hir._decl_emit_var``) both call this helper, so the two paths
+    can never diverge on how an imported variable is rendered.  Lookup and
+    render reuse the same authorities as expression lowering
+    (``external_module_var_info`` + ``CppVariableRef``), never a parallel rule.
+    """
+    if not isinstance(cpp_type, _CAT) or not cpp_type.extents:
+        return cpp_type
+    new_extents: List[str] = []
+    changed = False
+    for e in cpp_type.extents:
+        if isinstance(e, str) and e.isidentifier() and not e.isdigit():
+            info = external_module_var_info(
+                e, external_module_use, file_id, unit_name, parent_unit_name)
+            if info is not None:
+                new_extents.append(CppVariableRef(
+                    name=info["name"], module_name=info["module"]).render())
+                changed = True
+                continue
+        new_extents.append(e)
+    if not changed:
+        return cpp_type
+    return _CAT(
+        element_type=cpp_type.element_type, extents=new_extents,
+        lower_bounds=cpp_type.lower_bounds,
+        is_c_array=cpp_type.is_c_array,
+        is_assumed_size=cpp_type.is_assumed_size,
+        is_assumed_shape=cpp_type.is_assumed_shape,
+        view_base=cpp_type.view_base)
+
+
 def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     """Convert HirVariable to CppVariableRef with name mangling.
 

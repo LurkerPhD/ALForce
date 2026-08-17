@@ -248,7 +248,7 @@ class LowerToCppIRPass(Pass):
         "hir_units", "global_symbols", "common_blocks_ir", "file_common_blocks", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
-        "module_proc_map", "module_rename_map",
+        "module_proc_map", "module_rename_map", "module_visibility",
         "external_module_use", "external_struct_defs",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
@@ -941,6 +941,16 @@ class LowerToCppIRPass(Pass):
         mv_list = module_vars.get(name, [])
         module_global_names = set()
         param_global_names = {p[0].lower() for p in (ctx.param_globals or [])}
+        # Per-name PRIVATE/PUBLIC visibility — the single semantic authority
+        # (ModuleUsePass) also used to filter USE imports.  A PRIVATE module
+        # variable is inaccessible to USE association (F2018 8.4.1.2), so it
+        # must never surface in the module header as an extern declaration:
+        # a using unit's -fno-automatic local of the same name is hoisted to
+        # file-scope static and collides with the leaked extern
+        # (gap_module_private_extern_static).  File-scope ``static`` (internal
+        # linkage) is the C++ counterpart of module PRIVATE — the definition
+        # stays in the module's own .cpp, invisible to every other TU.
+        visibility = (ctx.module_visibility or {}).get(name, {})
 
         data_inits = self._collect_module_data_inits(hu)
 
@@ -964,14 +974,15 @@ class LowerToCppIRPass(Pass):
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname)
             mangled = name if vname in cross_tu_vars else ""
+            is_private = visibility.get(vname, "public") == "private"
             if init_str:
                 cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
                 file_static_vars.append(CppGlobalVar(
-                    name=vname, type=cpp_type, is_static=False,
+                    name=vname, type=cpp_type, is_static=is_private,
                     module_name=mangled, init=cpp_init))
             else:
                 file_static_vars.append(CppGlobalVar(
-                    name=vname, type=cpp_type, is_static=False,
+                    name=vname, type=cpp_type, is_static=is_private,
                     module_name=mangled, init="{0}"))
             declared[vname] = cpp_type
 

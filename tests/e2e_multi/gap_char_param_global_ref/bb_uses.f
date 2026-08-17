@@ -1,0 +1,8 @@
+      SUBROUTINE GAP_CR13_B
+      IMPLICIT NONE
+      CHARACTER, PARAMETER :: CR13 = CHAR(13)
+      WRITE (*,*) 'B_OK'
+      WRITE (*,12345,ADVANCE='NO') 'B=', CR13
+12345 FORMAT (A,A)
+      WRITE (*,*)
+      END

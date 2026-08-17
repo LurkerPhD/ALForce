@@ -11,7 +11,7 @@ from typing import Dict, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
-    HirSymbol, HirDim,
+    HirSymbol, HirDim, HirUseStmt,
     HirUnitKind, HirDeclaration, HirCrayPointerStmt,
 )
 from src.ast_nodes import FortranType
@@ -110,11 +110,41 @@ class SymbolCollectorPass(Pass):
         # registered, so the flat-lookup guard in _annotate_unit_usage sees
         # cross-unit symbols (a later file's SUBROUTINE, a host variable, ...)
         # and never mints a bogus is_external scope symbol for them.
-        def _annotate(hu) -> None:
+        def _use_imported_local_names(hu, inherited=None) -> Set[str]:
+            """Local names this unit imports via USE (host association included).
+
+            A USE statement's ``rename_pairs`` are the authoritative list of
+            names made available to the unit (``(local, original)``).  Names
+            imported from a cross-file module are defined by that module and
+            registered into the global scope by ModuleUsePass — which runs
+            AFTER this pass — so ``_annotate_unit_usage`` must not mint a
+            unit-scope symbol for a call-shaped reference to one (a module
+            array element reference is modeled as HirFunctionCall when the
+            array is declared in another file; the minted ``is_array=False``
+            symbol would shadow the module array symbol in ABI classification,
+            passing the descriptor address where the callee expects the data
+            pointer).  An internal procedure sees its host's USE imports via
+            host association, so ``inherited`` carries them down CONTAINS.
+
+            Note: only the local names are extracted here (no module-variable
+            resolution/visibility filtering — that is ModuleUsePass's
+            ``_use_imported_names``, which needs the module declarations this
+            pass does not resolve yet).
+            """
+            names = set(inherited or ())
+            for s in hu.body:
+                if isinstance(s, HirUseStmt):
+                    for local, _orig in s.rename_pairs:
+                        if local:
+                            names.add(local.lower())
+            return names
+
+        def _annotate(hu, inherited=None) -> None:
             self._symbols.set_current_unit(hu.name.lower() if hu.name else None)
-            self._annotate_unit_usage(hu)
+            imported = _use_imported_local_names(hu, inherited)
+            self._annotate_unit_usage(hu, imported)
             for child in getattr(hu, 'contains', []):
-                _annotate(child)
+                _annotate(child, imported)
         for hu in ctx.hir_units:
             _annotate(hu)
 
@@ -337,7 +367,7 @@ class SymbolCollectorPass(Pass):
         # ── Recurse into CONTAINS ──
         for child in getattr(hu, 'contains', []):
             self._collect_from_hir_unit(child, flags)
-    def _annotate_unit_usage(self, hu) -> None:
+    def _annotate_unit_usage(self, hu, use_imported: Set[str] = None) -> None:
         """Mark scope symbols with how this unit uses each name.
 
         ``used_as_function``: the name is called as a function/subroutine in
@@ -346,10 +376,15 @@ class SymbolCollectorPass(Pass):
         ``is_external`` scope symbol so it is recognized as a procedure.
         ``used_as_variable``: the name is referenced as a variable in this
         unit (assignment target, array ref, I/O item, ...).
+
+        *use_imported* are the local names this unit imports via USE (see
+        ``_use_imported_local_names`` in run()) — they are defined by their
+        module and must never be minted.
         """
         from src.passes.hir_utils import collect_func_calls, collect_hir_var_names
         from src.abi.mangle import safe_ident as _safe_ident
 
+        imported = set(use_imported or ())
         call_names: Set[str] = set()
         for s in hu.body:
             collect_func_calls(s, call_names)
@@ -363,6 +398,14 @@ class SymbolCollectorPass(Pass):
                 # Such a scope symbol would shadow the real definition in
                 # ``gs.get()`` flat fallback and break array lowering.
                 if self._symbols.get(cname) is not None:
+                    continue
+                # A USE-imported name is defined by its module (declared in
+                # another unit; ModuleUsePass registers it in the global scope
+                # right after this pass).  Minting a local shadow here would
+                # hide the module array symbol from call-ABI classification,
+                # passing the descriptor address where the callee expects the
+                # data pointer (gap_module_array_explicit_shape).
+                if cname in imported:
                     continue
                 # Implicit external call target: keep is_external=False —
                 # is_external is reserved for explicit EXTERNAL declarations

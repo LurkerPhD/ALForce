@@ -164,7 +164,6 @@ class PassContext:
 
     # ── Phase 4: Storage & lowering ──
     param_globals: List[tuple] = field(default_factory=list)
-    param_def_source: Dict[str, str] = field(default_factory=dict)
     blockdata_constructors: list = field(default_factory=list)
     stmt_func_names: set = field(default_factory=set)
     module_vars: Dict[str, Any] = field(default_factory=dict)

@@ -231,7 +231,7 @@ class LowerToCppIRPass(Pass):
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
         "array_result_functions", "file_id_to_header", "func_def_file",
-        "param_def_source", "assumed_char_returns", "cray_pointer_names",
+        "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits"}
@@ -450,11 +450,12 @@ class LowerToCppIRPass(Pass):
     def _fix_common_symbolic_sizes(ctx) -> None:
         """Fix COMMON block sizes for symbolic (PARAMETER-referenced) dims."""
         _cb_param_map = {}
-        for _pn, _pt, _pi in (ctx.param_globals or []):
+        for _pn, _pt, _pi, _psrc in (ctx.param_globals or []):
             if _pi:
                 _iv = _try_int(_pi)
                 if _iv is not None:
-                    _cb_param_map[_pn.lower()] = _iv
+                    if _pn.lower() not in _cb_param_map:
+                        _cb_param_map[_pn.lower()] = _iv
         if not _cb_param_map:
             return
         for _cb in (ctx.common_blocks_ir or []):
@@ -687,58 +688,35 @@ class LowerToCppIRPass(Pass):
                 forward_decls.append(decl)
                 seen_fwd.add(decl)
 
-    def _file_references_parameter(self, ctx, units, pname: str) -> bool:
-        """Whether THIS file's units resolve *pname* as a PARAMETER constant.
+    def _build_param_globals(self, ctx, source_path) -> List[CppGlobalVar]:
+        """Build THIS file's own file-scope PARAMETER constant definitions.
 
-        Semantic authority: the scoped symbol table (AGENTS.md §8) — a unit
-        references the project-level PARAMETER only when its own scope
-        declares *pname* with the PARAMETER role (``is_parameter``).  A
-        same-named ordinary local variable — e.g. hoisted to file-scope
-        ``static`` under -fno-automatic — is a different symbol and must
-        not trigger the extern declaration, or the header's ``extern``
-        collides with the .cpp's ``static`` definition
-        (gap_param_save_static_conflict).
+        A PARAMETER is a program-unit-scoped compile-time constant: Fortran
+        emits no link-time symbol for it (cross-unit module PARAMETERs are
+        inlined at their use sites — ModuleUsePass), so a same-named local
+        PARAMETER in another file is an independent entity.  Each entry of
+        ``ctx.param_globals`` carries the file that declared it; only entries
+        owned by this file get a definition, emitted as an internal-linkage
+        static — never an extern reference to another file's definition
+        (that would fail to link when the defining file is absent from the
+        link set; gap_char_param_global_ref).
         """
-        gs = ctx.global_symbols
-
-        def _unit_scope_has_parameter(u) -> bool:
-            uname = (u.name or "").lower()
-            if not uname:
-                return False
-            gs.set_current_unit(uname)
-            try:
-                sym = gs.lookup_current(pname)
-                return sym is not None and sym.is_parameter
-            finally:
-                gs.set_current_unit(None)
-
-        def _scan(u) -> bool:
-            if _unit_scope_has_parameter(u):
-                return True
-            return any(_scan(c) for c in getattr(u, 'contains', []))
-
-        return any(_scan(u) for u in units)
-
-    def _build_param_globals(self, ctx, units, source_path) -> List[CppGlobalVar]:
-        """Build file-scope PARAMETER globals referenced/defined by this file."""
-        # ── PARAMETER constants → file-scope globals ──
-        # Use extern globals (not constexpr) so &param yields non-const
-        # void* for Fortran ABI compatibility.  The definition goes in
-        # the .cpp file, the extern declaration in the .h file.
+        # ── PARAMETER constants → file-scope statics ──
+        # Use static globals (not constexpr) so &param yields non-const
+        # void* for Fortran ABI compatibility, while internal linkage keeps
+        # each file's copy independent (no multiple-definition, no
+        # undefined-reference on partial link sets).
         # Must come BEFORE SAVE statics that reference PARAMETER names
         # to avoid static initialization order fiasco.
         global_vars = []
         param_globals = ctx.param_globals or []
-        param_def_source = ctx.param_def_source or {}
         src_norm = os.path.normpath(source_path)
-        for pname, ptype, pinit in param_globals:
+        for pname, ptype, pinit, psrc in param_globals:
             # Skip parameters with no init value
             if not pinit:
                 continue
-            is_def_file = (os.path.normpath(param_def_source.get(pname, "")) == src_norm)
-            if not is_def_file and not self._file_references_parameter(
-                    ctx, units, pname.lower()):
-                continue  # neither defines nor resolves this PARAMETER
+            if os.path.normpath(psrc or "") != src_norm:
+                continue  # declared in a different file — independent entity
             # Use cpp_name from global_symbols (handles intrinsic name collisions)
             gs = getattr(ctx, 'global_symbols', {})
             gs_sym = gs.get(pname)
@@ -746,8 +724,8 @@ class LowerToCppIRPass(Pass):
             global_vars.append(CppGlobalVar(
                 name=resolved_name,
                 type=ptype,
-                is_extern=True,     # extern in header
-                init=pinit if is_def_file else None,  # definition only in defining file
+                is_static=True,     # internal linkage: this file's own copy
+                init=pinit,         # definition in this file's .cpp
             ))
         return global_vars
 
@@ -793,7 +771,7 @@ class LowerToCppIRPass(Pass):
         pure-data MODULE (no CONTAINS) still emits its variable definitions.
         """
         # ── PARAMETER constants → file-scope globals ──
-        global_vars = self._build_param_globals(ctx, units, source_path)
+        global_vars = self._build_param_globals(ctx, source_path)
 
         # ── USE-imported variables of external modules → extern decls ──
         global_vars.extend(self._build_external_module_var_globals(

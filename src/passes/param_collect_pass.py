@@ -1,12 +1,13 @@
 """
 ParamCollectPass — collect PARAMETER constants for file-scope emission.
 
-Populates ``ctx.param_globals``: List of (name, cpp_type, init_value) tuples.
-Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
+Populates ``ctx.param_globals``: List of (name, cpp_type, init_value,
+source_file) tuples.  Reads from ``ctx.hir_units`` (HIR) instead of the
+raw AST dict.
 """
 
 from __future__ import annotations
-from typing import List, Optional, Any
+from typing import Dict, List, Optional, Any
 import re
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -28,33 +29,42 @@ class ParamCollectPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"param_globals", "param_def_source"}
+    produces: Set[str] = {"param_globals"}
 
     def __init__(self) -> None:
         self._param_values = {}
-        self._param_def_source: Dict[str, str] = {}
         self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         result = []
-        seen = set()
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
         self._param_values = {}
 
+        # A PARAMETER is a program-unit-scoped compile-time constant: a
+        # same-named PARAMETER in a DIFFERENT file is an independent entity
+        # (Fortran emits no link-time symbol for a named constant; cross-unit
+        # module PARAMETERs are inlined at their use sites — ModuleUsePass).
+        # Deduplicate per source file only, so every file keeps its OWN
+        # declarations instead of merging them into one project-wide symbol
+        # (gap_char_param_global_ref).
+        seen_by_file: Dict[str, set] = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(hu.name.lower())
-            self._scan_hir_unit(hu, result, flags, ctx, seen)
+            self._scan_hir_unit(hu, result, flags, ctx, seen_by_file)
         ctx.global_symbols.set_current_unit(None)
 
         ctx.param_globals = result
-        ctx.param_def_source = self._param_def_source
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
-                        ctx: PassContext = None, seen: set = None) -> None:
-        if seen is None:
+                        ctx: PassContext = None,
+                        seen_by_file: dict = None) -> None:
+        src_file = getattr(hu, 'source_file', None) or "_unknown_"
+        if seen_by_file is not None:
+            seen = seen_by_file.setdefault(src_file, set())
+        else:
             seen = set()
         body = hu.body
 
@@ -76,7 +86,7 @@ class ParamCollectPass(Pass):
                     sym, stmt, hu, vname, init_expr, flags, ctx, result, seen)
 
         for child in getattr(hu, 'contains', []):
-            self._scan_hir_unit(child, result, flags, ctx, seen)
+            self._scan_hir_unit(child, result, flags, ctx, seen_by_file)
 
     def _collect_simple_int_params(self, body) -> None:
         """First pass: collect simple integer PARAMETER values."""
@@ -105,10 +115,11 @@ class ParamCollectPass(Pass):
         init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
         if init_str:
             self._param_values[vname] = init_str
-        result.append((vname, cpp_type, init_str))
+        # The entry carries its declaring file: PARAMETERs are per-file
+        # entities (a same-named PARAMETER in another file is independent),
+        # and file-scope emission must know which file owns which entry.
         src_file = getattr(hu, 'source_file', None)
-        if src_file and vname not in self._param_def_source:
-            self._param_def_source[vname] = src_file
+        result.append((vname, cpp_type, init_str, src_file))
 
     def _param_target_type(self, sym, stmt, vname, ctx, flags) -> CppType:
         """Resolve a PARAMETER's target CppType (symbol or declaration)."""

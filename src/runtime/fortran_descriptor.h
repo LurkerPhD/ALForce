@@ -28,6 +28,8 @@
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
+#include <cstdlib>
+#include <type_traits>
 
 namespace f2c {
 
@@ -105,6 +107,52 @@ struct fortran_array {
         for (ptrdiff_t i = 0; i < n; ++i) b[i] = v;
     }
 
+    // ── ALLOCATE / DEALLOCATE on a native-Fortran descriptor ──
+    // Generated C++ lowers ``ALLOCATE me(d1, ..., dn)`` (where the defining
+    // module stays native Fortran) to ``me.resize(d1, ..., dn)`` and
+    // ``DEALLOCATE me`` to ``me.deallocate()``.  The descriptor fields are
+    // written to match what the native compiler's own ALLOCATE produces
+    // (verified against gfortran 13 / ifx 2021 emitted objects and native
+    // ``allocated()`` + element access through the C++-built descriptor):
+    //   gfortran : {data; offset; dtype{elem_len,0,rank,type,0}; span;
+    //               {stride,1,ubound}[rank]}, dim[0].stride = 1 (column-major)
+    //   ifx      : {base_addr; elem_len; 0; flags; rank; type;
+    //               {extent,stride_bytes,1}[rank]}
+    // Return 0 on success, nonzero on failure — the ``STAT=`` slot of ALLOCATE.
+
+    // Rank-1 descriptor: resize(n).
+    int resize(ptrdiff_t n) {
+        return _resize_impl(&n, 1);
+    }
+    // Rank-2 descriptor: resize(d1, d2) (column-major).
+    int resize(ptrdiff_t d1, ptrdiff_t d2) {
+        ptrdiff_t dims[2] = {d1, d2};
+        return _resize_impl(dims, 2);
+    }
+    // Rank-3 descriptor: resize(d1, d2, d3).
+    int resize(ptrdiff_t d1, ptrdiff_t d2, ptrdiff_t d3) {
+        ptrdiff_t dims[3] = {d1, d2, d3};
+        return _resize_impl(dims, 3);
+    }
+
+    // DEALLOCATE me → me.deallocate(): release storage and reset to the
+    // unallocated state so native ``allocated()`` reports false.
+    void deallocate() {
+#ifdef F2C_ABI_IFORT
+        if (base_addr) std::free(base_addr);
+        base_addr = nullptr;
+        _flags = 0x40000080;      // unallocated marker (verified native value)
+        for (int k = 0; k < Rank; ++k) { dim[k].extent = 0; dim[k].stride_bytes = 0; dim[k].lower_bound = 0; }
+#else
+        if (data) std::free(data);
+        data = nullptr;
+        offset = 0;
+        dtype.elem_len = 0; dtype.version = 0; dtype.rank = 0; dtype.type = 0; dtype.attribute = 0;
+        span = 0;
+        for (int k = 0; k < Rank; ++k) { dim[k].stride = 0; dim[k].lbound = 0; dim[k].ubound = 0; }
+#endif
+    }
+
     // Fortran-style 1-based element access.
     T& operator()(int i1) {
         return base()[(i1 - _lbound(0)) * _stride_elems(0)];
@@ -171,6 +219,67 @@ struct fortran_array {
                     + (i4 - _lbound(3)) * _stride_elems(3)
                     + (i5 - _lbound(4)) * _stride_elems(4)
                     + (i6 - _lbound(5)) * _stride_elems(5)];
+    }
+
+private:
+    // Element kind → gfortran dtype.type code.  gfortran writes a type code
+    // into the descriptor's dtype.type slot on ALLOCATE (integer=1, logical=2,
+    // real=3, complex=4, derived=5, character=6 — verified empirically); native
+    // code reads it only for type-sensitive runtime checks.  allocated(),
+    // size(), element access and deallocate all use data/dims instead (verified
+    // with a type=0 descriptor), so an inexact code is benign for those paths.
+    // fstring<N> and derived structs are indistinguishable via traits here, so
+    // class types keep 0.  ifx does NOT use a type slot: _flags is the
+    // allocation marker (0x40000080 unallocated → 0x40000085 allocated,
+    // independent of element type) and _type stays 0 — both verified.
+    static ptrdiff_t _dtype_type_code() {
+        if constexpr (std::is_same<T, bool>::value) return 2;            // logical
+        else if constexpr (std::is_integral<T>::value) return 1;         // integer
+        else if constexpr (std::is_floating_point<T>::value) return 3;   // real
+        else return 0;                                                   // fstring/derived
+    }
+
+    // Shared ALLOCATE implementation: allocate Rank-dim column-major storage
+    // of extents *dims*, then write every descriptor field exactly as the
+    // native compiler's ALLOCATE would.  Returns 0 on success, 1 on failure
+    // (the ``STAT=`` slot of ALLOCATE).
+    int _resize_impl(const ptrdiff_t* dims, int rank) {
+        ptrdiff_t total = 1;
+        for (int k = 0; k < rank; ++k) total *= dims[k];
+        if (total <= 0) return 1;
+        void* mem = std::malloc(static_cast<size_t>(total) * sizeof(T));
+        if (!mem) return 1;
+#ifdef F2C_ABI_IFORT
+        base_addr = mem;
+        elem_len = sizeof(T);
+        _reserved0 = 0;
+        _flags = 0x40000085;              // allocated marker (type-independent)
+        _rank = rank;
+        _type = 0;                        // ifx leaves this slot unused
+        for (int k = 0; k < Rank; ++k) {
+            dim[k].extent = (k < rank) ? dims[k] : 0;
+            ptrdiff_t stride_elems = 1;
+            for (int j = 0; j < k; ++j) stride_elems *= dims[j];
+            dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(sizeof(T));
+            dim[k].lower_bound = 1;
+        }
+#else
+        data = mem;
+        offset = 0;
+        dtype.elem_len = sizeof(T);
+        dtype.version = 0;
+        dtype.rank = static_cast<signed char>(rank);
+        dtype.type = static_cast<signed char>(_dtype_type_code());
+        dtype.attribute = 0;
+        span = static_cast<ptrdiff_t>(sizeof(T));
+        for (int k = 0; k < Rank; ++k) {
+            dim[k].stride = (k == 0) ? 1
+                : dim[k - 1].stride * ((k - 1 < rank) ? dims[k - 1] : 1);
+            dim[k].lbound = 1;
+            dim[k].ubound = (k < rank) ? dims[k] : 0;
+        }
+#endif
+        return 0;
     }
 };
 

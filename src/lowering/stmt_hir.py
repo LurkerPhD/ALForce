@@ -38,7 +38,8 @@ from src.hir.nodes import (
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
-    external_module_var_info, mangle_external_module_extents,
+    external_module_var_info, external_module_var_ref,
+    mangle_external_module_extents,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -1166,6 +1167,17 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
     stmts = []
     for alloc in stmt.allocations:
         dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
+        # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
+        # array: the defining module stays native Fortran, so the ALLOCATE
+        # targets its Fortran array descriptor (f2c::fortran_array).  Lower to
+        # ``F2C_ABI_MODULE(mod, me).resize(...)`` through the same authority
+        # (external_module_var_ref) every other external-module reference uses
+        # — a bare identifier would be undeclared in the generated TU.
+        ext_ref = external_module_var_ref(alloc.name.lower(), ctx)
+        if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=ext_ref, method="resize", args=dim_exprs)))
+            continue
         # Replace Fortran % with C++ . for struct member access
         safe_name = alloc.name.lower().replace('%', '.')
         stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
@@ -1173,15 +1185,24 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
     return stmts if stmts else None
 
 
-def _lower_hir_deallocate(stmt) -> Optional[List[CppStatement]]:
+def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower HirDeallocate."""
-    if stmt.names:
-        # Replace Fortran % with C++ . for struct member access;
-        # use .deallocate() to properly free memory (ptr_array::deallocate)
-        safe_name = stmt.names[0].lower().replace('%', '.')
-        return [CppExprStmt(expr_obj=CppFunctionCall(
-            name=f"{safe_name}.deallocate", args=[]))]
-    return None
+    if not stmt.names:
+        return None
+    # Only the first name is lowered (historical single-statement behavior).
+    name = stmt.names[0]
+    # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
+    # array: DEALLOCATE targets its Fortran array descriptor — mangle the
+    # reference exactly like ALLOCATE (see _lower_hir_allocate).
+    ext_ref = external_module_var_ref(name.lower(), ctx)
+    if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
+        return [CppExprStmt(expr_obj=CppMethodCall(
+            target=ext_ref, method="deallocate", args=[]))]
+    # Replace Fortran % with C++ . for struct member access;
+    # use .deallocate() to properly free memory (ptr_array::deallocate)
+    safe_name = name.lower().replace('%', '.')
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=f"{safe_name}.deallocate", args=[]))]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1973,7 +1994,7 @@ _LOWER_DISPATCH.update({
     HirArithmeticIf: lambda s, hu, ctx, d, cl, fi: _lower_hir_arithmetic_if(s, ctx),
     HirSelectCase: lambda s, hu, ctx, d, cl, fi: _lower_hir_select_case(s, hu, ctx, d, cl, fi),
     HirAllocate: lambda s, hu, ctx, d, cl, fi: _lower_hir_allocate(s, ctx),
-    HirDeallocate: lambda s, hu, ctx, d, cl, fi: _lower_hir_deallocate(s),
+    HirDeallocate: lambda s, hu, ctx, d, cl, fi: _lower_hir_deallocate(s, ctx),
     HirWhere: lambda s, hu, ctx, d, cl, fi: _lower_hir_where(s, hu, ctx, d, cl, fi),
     HirForall: lambda s, hu, ctx, d, cl, fi: _lower_hir_forall(s, hu, ctx, d, cl, fi),
     HirPointerAssignment: lambda s, hu, ctx, d, cl, fi: _lower_hir_pointer_assign(s, ctx),

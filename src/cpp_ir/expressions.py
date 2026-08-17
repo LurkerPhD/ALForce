@@ -17,6 +17,7 @@ from src.abi.names import (
     F2C_LOGICAL_CTOR,
 )
 from src.abi.target import DEFAULT_TARGET
+from src.intrinsics import runtime_name as _runtime_name
 
 
 if TYPE_CHECKING:
@@ -305,12 +306,21 @@ class CppStringLiteral(CppExpression):
 
 @dataclass
 class CppMemberAccess(CppExpression):
-    """Member access: obj.member (Fortran derived type `%`)."""
+    """Member access: obj.member (Fortran derived type `%`).
+
+    ``indices`` (optional) holds array subscripts applied to the member
+    itself: ``obj.member(i, j)`` — the Fortran ``obj%member(i, j)`` form
+    (array member of a derived type, e.g. an ALLOCATABLE member array).
+    """
     target: CppExpression = None
     member: str = ""
+    indices: List[CppExpression] = field(default_factory=list)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         t = self.target.render(emit_type) if self.target else "/* ? */"
+        if self.indices:
+            idx_strs = [i.render(emit_type) for i in self.indices]
+            return f"{t}.{self.member}({', '.join(idx_strs)})"
         return f"{t}.{self.member}"
 
 
@@ -350,6 +360,9 @@ class CppSubstringRef(CppExpression):
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
     fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
+    raw_array_elem: str = ""             # fixed-size member slice: base is a raw
+                                         # C array ``T member[N]`` (no .slice()) —
+                                         # render f2c::raw_array_slice<T>(base, ...)
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -378,12 +391,22 @@ class CppSubstringRef(CppExpression):
                 prefix = sn + "".join(f"[{ci}]" for ci in c_indices)
 
         if self.is_char_array:
+            if self.raw_array_elem:
+                # Fixed-size derived-type member: raw C array, no .slice().
+                # Slice over the raw storage via the runtime helper.
+                _raw_slice = _runtime_name("raw_array_slice")
+                if lo_s and hi_s:
+                    if step_s and step_s != "1":
+                        return (f"{_raw_slice}<{self.raw_array_elem}>"
+                                f"({prefix}, {lo_s}, {hi_s}, {step_s})")
+                    return (f"{_raw_slice}<{self.raw_array_elem}>"
+                            f"({prefix}, {lo_s}, {hi_s})")
+                return prefix
             if lo_s and hi_s:
                 if step_s and step_s != "1":
                     return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
                 return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
             return prefix
-
         if lo_s and hi_s:
             return f"{prefix}.substr({lo_s}, {hi_s})"
         elif lo_s:

@@ -21,12 +21,13 @@ from src.cpp_ir.expressions import (
     CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
     CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
     CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
-    CppArrayRef, CppMethodCall,
+    CppArrayRef, CppMethodCall, CppTemplateInstantiation,
 )
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType,
     KIND_PTR_ARRAY, KIND_SCALAR_PTR, is_char_cpp_type,
 )
+from src.type_mapping import ARR_TEMPLATE
 from src.hir.nodes import (
     HirExpr, HirAssignment, HirCall, HirIf, HirDoLoop, HirGoto,
     HirReturn, HirStop, HirContinue, HirDeclaration, HirIoStmt,
@@ -39,7 +40,7 @@ from src.hir.nodes import (
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
-    mangle_external_module_extents,
+    mangle_external_module_extents, _member_array_info,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -472,6 +473,34 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         return None
     lo = lower_expr(tgt.start, ctx) if tgt.start is not None else CppLiteral(value="1")
     hi = lower_expr(tgt.end, ctx) if tgt.end is not None else lo
+
+    # Member-chain slice: arr(i)%member(lo:hi) = rhs
+    # → arr(i).member.slice({lo, hi}) = rhs  (the member is an ALLOCATABLE
+    # f2c::arr — lowered through the same expression path as reads;
+    # gap_allocatable_type_member).  A FIXED-size member (raw C array
+    # ``T member[N]``, no .slice()) becomes a non-owning view
+    # ``f2c::arr<T>(base + (lo - 1), cnt)`` whose operator= writes into the
+    # member's storage (broadcast / initializer-list / array assignment).
+    if tgt.target is not None and tgt.name:
+        val = lower_expr(stmt.value, ctx)
+        tgt_expr = lower_expr(tgt.target, ctx)
+        if val is not None and tgt_expr is not None:
+            base = f"{tgt_expr.render()}.{tgt.name}"
+            lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
+            hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+            minfo = _member_array_info(ctx, tgt.target, tgt.name)
+            if minfo is not None and minfo[1]:
+                elem, _ext = minfo
+                view = CppTemplateInstantiation(
+                    template_name=ARR_TEMPLATE,
+                    template_args=[elem],
+                    ctor_args=[CppLiteral(value=f"{base} + ({lo_s} - 1)"),
+                               CppLiteral(value=f"({hi_s}) - ({lo_s}) + 1")])
+                return [CppExprStmt(expr_obj=CppBinaryOp(
+                    left=view, op=" = ", right=val))]
+            slice_ref = CppSliceRef(name=base, slices=[f"{{{lo_s}, {hi_s}}}"])
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=slice_ref, op=" = ", right=val))]
 
     # Lower the VALUE to get the RHS expression (applying range substitution)
     # Build loop: for _lv = lo; _lv <= hi; ++_lv
@@ -1167,6 +1196,17 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
     stmts = []
     for alloc in stmt.allocations:
         dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
+        # ALLOCATE of a derived-type member chain (``eig_params(1)%eigen_val``):
+        # the allocation target is a member array, lowered through the same
+        # expression path as reads/writes so the generated C++ stays the
+        # closest structural mirror of the Fortran (``eig_params(1).eigen_val
+        # .resize(...)``).
+        if alloc.target is not None:
+            tgt = lower_expr(alloc.target, ctx)
+            if tgt is not None:
+                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=tgt, method="resize", args=dim_exprs)))
+                continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: the defining module stays native Fortran, so the ALLOCATE
         # targets its Fortran array descriptor (f2c::fortran_array).  Lower to

@@ -171,6 +171,29 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     return result
 
 
+def _build_struct_members(ctx_pass
+                         ) -> Dict[str, Dict[str, tuple]]:
+    """Build ``{struct_name: {member_name: (CppType, array_extents)}}``.
+
+    Derived-type array members split into two C++ forms: fixed-size members
+    are plain C arrays (``T member[N]`` — ``array_extents`` non-empty) and
+    ALLOCATABLE members are ``f2c::arr<T, N>`` (``array_extents`` empty).
+    Subscript lowering must know which form a member has (0-based ``[]`` vs
+    1-based ``()``), and member-chain resolution (``o%items(2)%flags``) needs
+    each member's full CppType to follow the chain — see
+    lowering._member_c_array_extents / _resolve_struct_name.
+    """
+    result: Dict[str, Dict[str, tuple]] = {}
+    sd_dict = ctx_pass.struct_defs or {}
+    for file_defs in sd_dict.values():
+        for sd in file_defs:
+            result[sd.name] = {
+                m.name: (m.type, list(m.array_extents) if m.array_extents else [])
+                for m in sd.members
+            }
+    return result
+
+
 def _collect_named_types(cpp_type, into: Set[str]) -> None:
     """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
 
@@ -327,6 +350,7 @@ class LowerToCppIRPass(Pass):
             assigned_targets=assigned_targets,
             assign_label_codes=assign_label_codes,
             struct_types=_build_struct_type_map(ctx_pass),
+            struct_members=_build_struct_members(ctx_pass),
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},

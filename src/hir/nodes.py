@@ -335,6 +335,7 @@ class HirStructureMember:
     dimension: list = field(default_factory=list)  # raw dimension specifiers
     initial_value: Any = None
     is_pointer: bool = False
+    is_allocatable: bool = False
 
 
 @dataclass
@@ -513,9 +514,16 @@ class HirAllocate(HirStmt):
 
 @dataclass
 class HirAllocation:
-    """A single allocation target."""
+    """A single allocation target.
+
+    ``target`` (optional) is the lowered expression the allocation applies
+    to — needed when the allocated object is not a bare name but a member
+    chain such as ``eig_params(1)%eigen_val`` (ALLOCATE of a derived-type
+    member array).  ``name`` remains the historical bare-name form.
+    """
     name: str = ""
     shape: List[HirExpr] = field(default_factory=list)
+    target: HirExpr = None
 
 
 @dataclass
@@ -620,6 +628,7 @@ class HirSubstringRef(HirExpr):
     end: Optional[HirExpr] = None
     step: Optional[HirExpr] = None   # stride for array section slices
     indices: List[HirExpr] = field(default_factory=list)  # array indices for arr(i)(start:end)
+    target: Optional[HirExpr] = None  # member chain for arr(i)%member(start:end)
 
 
 @dataclass
@@ -648,9 +657,17 @@ class HirFunctionCall(HirExpr):
 
 @dataclass
 class HirMemberAccess(HirExpr):
-    """Derived type member access: obj%member."""
+    """Derived type member access: obj%member.
+
+    ``indices`` (optional) holds array subscripts applied to the member
+    itself: ``obj%member(i, j)`` (an ALLOCATABLE/POINTER array member or a
+    fixed-size array member).  Semantically the member is indexed after the
+    access chain resolves — ``arr(i)%member(j)`` lowers to
+    ``arr(i).member(j)``.
+    """
     target: HirExpr = None
     member: str = ""
+    indices: List[HirExpr] = field(default_factory=list)
 
 
 @dataclass

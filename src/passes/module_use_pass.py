@@ -209,16 +209,28 @@ class ModuleUsePass(Pass):
         # sets it later on global_symbols, but this pass snapshots the type
         # first, and lowering/emitter read it from ``module_vars`` /
         # ``external_module_use`` (gap_common_var_pollutes_module_array).
-        if (isinstance(cpp_type, CppArrayType)
-                and any(getattr(d, 'dim_expr', '') == ':' for d in sym.dimensions)
-                and not cpp_type.is_assumed_shape):
-            cpp_type = CppArrayType(
-                element_type=cpp_type.element_type, extents=list(cpp_type.extents),
-                lower_bounds=list(cpp_type.lower_bounds),
-                is_c_array=cpp_type.is_c_array,
-                is_assumed_size=cpp_type.is_assumed_size,
-                is_assumed_shape=True,
-                view_base=cpp_type.view_base)
+        # A scalar cpp_type (e.g. a derived type) with deferred-shape
+        # dimensions — ``type(t), allocatable :: me(:)`` — is wrapped into
+        # the array form here the same way decl_resolution wraps
+        # global_symbols later (gap_allocatable_type_member).
+        if (any(getattr(d, 'dim_expr', '') == ':' for d in sym.dimensions)
+                and (not isinstance(cpp_type, CppArrayType)
+                     or not cpp_type.is_assumed_shape)):
+            if isinstance(cpp_type, CppArrayType):
+                cpp_type = CppArrayType(
+                    element_type=cpp_type.element_type,
+                    extents=list(cpp_type.extents),
+                    lower_bounds=list(cpp_type.lower_bounds),
+                    is_c_array=cpp_type.is_c_array,
+                    is_assumed_size=cpp_type.is_assumed_size,
+                    is_assumed_shape=True,
+                    view_base=cpp_type.view_base)
+            else:
+                cpp_type = CppArrayType(
+                    element_type=cpp_type,
+                    extents=["0"] * len(sym.dimensions),
+                    lower_bounds=["1"] * len(sym.dimensions),
+                    is_assumed_shape=True)
         is_param = sym.is_parameter or "PARAMETER" in stmt.attributes
         info_list.append({
             "name": vname,

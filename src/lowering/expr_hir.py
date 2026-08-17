@@ -86,6 +86,14 @@ class LowerContext:
     # ── Derived type info for struct constructors ──
     struct_types: Dict[str, List[str]] = field(default_factory=dict)  # struct_name → [member_name, ...]
 
+    # ── Derived type member types (from PassContext struct_defs) ──
+    # struct_name → member_name → (CppType, C-array extents).  Distinguishes
+    # plain C array members (``T member[N]``, 0-based ``[]`` subscripts) from
+    # f2c::arr members (ALLOCATABLE, 1-based ``()`` subscripts), and lets
+    # member-chain resolution (``o%items(2)%flags``) follow each member's
+    # CppType — see _lower_member_access / _member_c_array_extents.
+    struct_members: Dict[str, Dict[str, tuple]] = field(default_factory=dict)
+
     # ── FORMAT labels for current unit (subset from FormatCollectorPass) ──
     format_labels: Dict[int, str] = field(default_factory=dict)  # label → format string
 
@@ -895,6 +903,27 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     step = lower_expr(expr.step, ctx) if expr.step is not None else None
     lo_s = lo.render() if lo and hasattr(lo, 'render') else "1"
     hi_s = hi.render() if hi and hasattr(hi, 'render') else "1"
+
+    # Member-chain slice: ``arr(i)%items(1:2)`` / ``o%items(1:3)`` — the
+    # target is a member array access, and the range slices that member.
+    # Lower the target chain through the same expression path as reads and
+    # emit ``arr(i).items.slice({1, 2})`` — the closest structural mirror
+    # of the Fortran (gap_allocatable_type_member).  A FIXED-size member
+    # (raw C array ``T member[N]``, no .slice()) is marked on the ref so
+    # the emitter renders a runtime slice ``f2c::raw_array_slice<T>(...)``
+    # over the raw storage (and ``_lower_member_access`` can still project
+    # the slice through f2c::ido — ``o%items(1:3)%value``).
+    if expr.target is not None and expr.name:
+        tgt = lower_expr(expr.target, ctx)
+        if tgt is not None:
+            tgt_s = f"{tgt.render()}.{expr.name}"
+            minfo = _member_array_info(ctx, expr.target, expr.name)
+            raw_elem = ""
+            if minfo is not None and minfo[1]:
+                raw_elem = minfo[0]
+            return CppSubstringRef(name="", safe_name=tgt_s, lo=lo, hi=hi,
+                                   step=step, is_char_array=True,
+                                   raw_array_elem=raw_elem)
 
     gs = ctx.global_symbols
     name = expr.name.lower()
@@ -1763,6 +1792,83 @@ def _implied_do_lambda(body_exprs, expr, ctx) -> CppLambdaExpr:
     )
 
 
+def _symbol_struct_name(ctx, name: str) -> Optional[str]:
+    """Struct name a symbol (possibly an array of the derived type) refers to."""
+    sym = ctx.global_symbols.get(name)
+    t = getattr(sym, 'cpp_type', None) if sym else None
+    if isinstance(t, _CAT):
+        t = t.element_type
+    return t.name if isinstance(t, CppNamedType) else None
+
+
+def _resolve_struct_name(ctx, expr) -> Optional[str]:
+    """Resolve the struct name a member-access TARGET expression refers to,
+    following the member chain: ``o%items(2)%flags`` — the struct holding
+    ``flags`` is the one ``o%items(2)`` yields, i.e. ``inner`` for
+    ``type(inner) :: items(4)`` inside ``outer``."""
+    from src.hir.nodes import (HirVariable, HirArrayRef,
+                               HirMemberAccess)
+    if isinstance(expr, HirVariable):
+        return _symbol_struct_name(ctx, expr.name)
+    if isinstance(expr, HirArrayRef):
+        return _symbol_struct_name(ctx, expr.name)
+    if isinstance(expr, HirMemberAccess):
+        sname = _resolve_struct_name(ctx, expr.target)
+        if sname is None:
+            return None
+        info = (ctx.struct_members or {}).get(sname, {}).get(expr.member)
+        if info is None:
+            return None
+        t = info[0]  # member CppType
+        if isinstance(t, _CAT):
+            t = t.element_type
+        return t.name if isinstance(t, CppNamedType) else None
+    return None
+
+
+def _member_array_info(ctx, target_expr, member):
+    """Return ``(elem_cpp_type_str, extents)`` for a struct array member
+    ``<target_expr>%member``, or None when the member is not a known array
+    member of the resolved struct.
+
+    Derived-type array members split into two C++ forms: fixed-size members
+    are plain C arrays (``T member[N]`` — ``extents`` non-empty) and
+    ALLOCATABLE members are the runtime owning array ``f2c::arr<T, N>``
+    (``extents`` empty).  Subscript/slice lowering must know which form a
+    member has (0-based ``[]`` vs 1-based ``()``) — see
+    _lower_member_access / _lower_substring_ref / _lower_substring_assign.
+    """
+    sname = _resolve_struct_name(ctx, target_expr)
+    if sname is None:
+        return None
+    info = (ctx.struct_members or {}).get(sname, {}).get(member)
+    if info is None:
+        return None
+    mtype, extents = info
+    elem = mtype
+    if isinstance(mtype, _CAT):
+        elem = mtype.element_type
+    from src.abi.types import type_to_string as _tts
+    return _tts(elem), list(extents) if extents else []
+
+
+def _member_c_array_extents(ctx, target_expr, member: str
+                            ) -> Optional[list]:
+    """Return the C-array extents of ``<target_expr>%member`` when it is a
+    plain C array struct member (``T member[N]``), else None.
+
+    Fixed-size derived-type array members are emitted as raw C arrays
+    (``f2c_integer flags[3]``), while ALLOCATABLE members are the runtime
+    owning array ``f2c::arr<T, N>``.  Subscript rendering differs: C arrays
+    take 0-based ``[]``, f2c::arr takes 1-based ``()``.
+    """
+    info = _member_array_info(ctx, target_expr, member)
+    if info is None:
+        return None
+    _elem, extents = info
+    return list(extents) if extents else None
+
+
 def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
     """Convert HirMemberAccess to CppMemberAccess."""
     target = lower_expr(expr.target, ctx)
@@ -1776,10 +1882,11 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
     if isinstance(target, CppSubstringRef) and target.is_char_array:
         lo = target.lo.render() if target.lo else "1"
         hi = target.hi.render() if target.hi else None
-        if hi and "." in target.name:
+        slice_base = target.safe_name or target.name
+        if hi and "." in slice_base:
             body = CppMemberAccess(
                 target=CppArrayRef(
-                    name=target.name,
+                    name=slice_base,
                     indices=[CppLiteral(value=f"(_i - 1)", lit_type="INTEGER")],
                 ),
                 member=expr.member,
@@ -1802,6 +1909,39 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
                 # declaration could be crossed by a preceding GOTO.
                 is_intrinsic=True,
             )
+    # Member array subscript: obj%member(i, j) → obj.member(i, j).
+    # The member is itself an array (fixed-size or ALLOCATABLE); its
+    # subscripts ride on the member-access chain (HirMemberAccess.indices).
+    if expr.indices:
+        has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
+        if has_range:
+            # Multi-dimensional member slice: obj%member(1:n, 1:m)
+            # → obj.member.slice({1, n}, {1, m}) (runtime slice_proxy).
+            slices = []
+            for i in expr.indices:
+                if isinstance(i, (list, tuple)):
+                    lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
+                    hi = lower_expr(i[1], ctx) if len(i) > 1 and i[1] is not None else lo
+                    lo_s = lo.render() if lo else "1"
+                    hi_s = hi.render() if hi else "1"
+                    slices.append(f"{{{lo_s}, {hi_s}}}")
+                else:
+                    s = lower_expr(i, ctx)
+                    ss = s.render() if s else "1"
+                    slices.append(f"{{{ss}, {ss}}}")
+            if target is not None:
+                return CppSliceRef(
+                    name=f"{target.render()}.{expr.member}", slices=slices)
+        idxs = [lower_expr(i, ctx) for i in expr.indices]
+        if target is not None and all(i is not None for i in idxs):
+            if _member_c_array_extents(ctx, expr.target, expr.member):
+                # Plain C array member (``f2c_integer flags[3]``): 0-based
+                # ``[]`` subscript, matching the historical C-array path.
+                adj = [CppLiteral(value=f"({i.render()} - 1)") for i in idxs]
+                base = f"{target.render()}.{expr.member}"
+                return CppArrayRef(name=base, indices=adj)
+            return CppMemberAccess(target=target, member=expr.member,
+                                   indices=idxs)
     return CppMemberAccess(target=target, member=expr.member)
 
 

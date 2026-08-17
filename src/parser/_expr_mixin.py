@@ -127,19 +127,10 @@ class _ExprMixin:
             self.advance()
             indices = self._parse_expression_list()
             self.expect(TokenKind.DELIMITER, ")")
-            base_name = member_name
-            if isinstance(left, MemberAccess):
-                t = left.target
-                while isinstance(t, MemberAccess):
-                    t = t.target
-                if hasattr(t, 'name'):
-                    base_name = t.name
-            left = {
-                "__type__": "MemberArrayRef",
-                "member": member_name,
-                "indices": indices,
-                "target_name": base_name,
-            }
+            # Keep the FULL target chain so arr(i)%member(j) does not lose
+            # the outer subscript (a bare target_name cannot express it).
+            return self._make_member_array_ref(left.target, member_name,
+                                               indices)
         return left
 
     def parse_primary(self) -> Optional[ASTNode]:

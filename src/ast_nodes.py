@@ -681,6 +681,7 @@ class TypeMember:
     dimension: list = field(default_factory=list)
     initial_value: Any = None
     is_pointer: bool = False
+    is_allocatable: bool = False
 
 
 @dataclass

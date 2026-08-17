@@ -1004,6 +1004,8 @@ class FortranASTToHIRPass(Pass):
             allocs.append(HirAllocation(
                 name=a.get("name", ""),
                 shape=[self._convert_expr(s) for s in a.get("shape", [])],
+                target=self._convert_expr(a.get("target"))
+                if a.get("target") else None,
             ))
         return HirAllocate(allocations=allocs,
                            stat_var=node.get("stat_var", ""), label=label)
@@ -1307,6 +1309,7 @@ class FortranASTToHIRPass(Pass):
                         dimension=m.get("dimension", []),
                         initial_value=m.get("initial_value"),
                         is_pointer=m.get("is_pointer", False),
+                        is_allocatable=m.get("is_allocatable", False),
                     ))
             return HirStructureDef(name=name, members=members, label=label)
 
@@ -1689,35 +1692,43 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_member_array_ref(self, node) -> HirExpr:
         # Derived type member + array subscript: s%flags(1) → s.flags[0]
-        target_name = node.get("target_name", "").lower()
+        target_node = node.get("target")
         member = node.get("member", "").lower()
-        name = f"{target_name}.{member}"
         raw_indices = node.get("indices", [])
-        # Detect range/slice: indices[i] is a list → items(1:2) style
+        # The member's own subscripts stay on the member-access chain
+        # (``arr(i)%member(j)`` → HirMemberAccess(target=arr(i), member,
+        # indices=[j])).
+        conv_target = self._convert_expr(target_node) \
+            if isinstance(target_node, dict) else None
         if raw_indices and isinstance(raw_indices[0], list):
-            if len(raw_indices) == 1:
+            # A single 1-D range is a slice of the member array (kept as
+            # HirSubstringRef so reads/writes lower through the slice paths,
+            # including the f2c::ido member projection); multi-dimensional
+            # ranges stay on the member-access chain (HirMemberAccess.indices
+            # elements may be [lo, hi] pairs, lowered to .slice(...)).
+            if len(raw_indices) == 1 and all(
+                    isinstance(i, (list, tuple)) for i in raw_indices):
                 range_pair = raw_indices[0]
-                start = self._convert_expr(range_pair[0]) if len(range_pair) > 0 else None
-                end = self._convert_expr(range_pair[1]) if len(range_pair) > 1 else None
-                return HirSubstringRef(name=name, start=start, end=end)
-            conv_indices = []
-            for idx in raw_indices:
-                if isinstance(idx, list):
-                    conv_indices.append([self._convert_expr(i) for i in idx])
-                else:
-                    conv_indices.append(self._convert_expr(idx))
-            return HirArrayRef(name=name, indices=conv_indices)
-        has_any_range = any(isinstance(i, list) for i in raw_indices)
-        if has_any_range:
-            conv_indices = []
-            for idx in raw_indices:
-                if isinstance(idx, list):
-                    conv_indices.append([self._convert_expr(i) for i in idx])
-                else:
-                    conv_indices.append(self._convert_expr(idx))
-            return HirArrayRef(name=name, indices=conv_indices)
-        return HirArrayRef(
-            name=name,
+                start = self._convert_expr(range_pair[0]) \
+                    if len(range_pair) > 0 and isinstance(range_pair[0], dict) else None
+                end = self._convert_expr(range_pair[1]) \
+                    if len(range_pair) > 1 and isinstance(range_pair[1], dict) else None
+                return HirSubstringRef(
+                    name=member,
+                    start=start, end=end,
+                    indices=list(getattr(conv_target, 'indices', [])),
+                    target=conv_target,
+                )
+            return HirMemberAccess(
+                target=conv_target,
+                member=member,
+                indices=[self._convert_expr(i) if not isinstance(i, list)
+                         else [self._convert_expr(x) for x in i]
+                         for i in raw_indices],
+            )
+        return HirMemberAccess(
+            target=conv_target,
+            member=member,
             indices=[self._convert_expr(i) for i in raw_indices],
         )
 

@@ -200,6 +200,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "IDO":         "f2c::ido",
     "IDO_REF":     "f2c::ido_ref",
     "VECTOR_SUBSCRIPT": "f2c::vector_subscript",
+    "RAW_ARRAY_SLICE": "f2c::raw_array_slice",
     # ── I/O helper names (used by emitter, not direct intrinsic mapping) ──
     "_WRITE_NAMELIST": "f2c::write_namelist",
     "_READ_NAMELIST":  "f2c::read_namelist",

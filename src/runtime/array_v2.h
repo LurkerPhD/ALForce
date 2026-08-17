@@ -163,6 +163,13 @@ struct arr {
     arr(T* src, std::array<int, N> dims)
         : _view_ptr(src), _dims(dims) { _lb.fill(1); }
 
+    // Non-owning 1D view over a raw C array section: arr(base + lo - 1, cnt)
+    // — used for fixed-size derived-type member sections (Fortran
+    // ``member(lo:hi)`` where the member is ``T member[N]``, which has no
+    // .slice()).  Writes through the view land in the member's storage.
+    template<int M = N, std::enable_if_t<M == 1, int> = 0>
+    arr(T* src, int cnt) : _view_ptr(src), _dims{cnt} { _lb.fill(1); }
+
     // Non-owning: construct from pointer + dims + lower bounds (view, no copy)
     arr(T* src, std::array<int, N> dims, std::array<int, N> lb)
         : _view_ptr(src), _dims(dims), _lb(lb) {}
@@ -873,6 +880,25 @@ inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem, int 
 template<typename T>
 inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
     view.set_ptr(source.data() + (start_elem - 1));
+}
+
+// ── Slice of a raw C array (fixed-size derived-type member) ──
+// The fixed-size member ``T member[N]`` has no .slice(); a Fortran section
+// ``member(lo:hi)`` becomes a slice over the raw storage.  step == 1 wraps
+// a non-owning view (writes through it land in the member's memory);
+// strided sections copy into an owning 1D array (Fortran section value
+// semantics; a strided write target has no writable view).
+template<typename T>
+inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1) {
+    if (step == 1) {
+        return arr<T, 1>(base + (lo - 1), std::array<int, 1>{hi - lo + 1});
+    }
+    arr<T, 1> result((hi - lo) / step + 1);
+    int out = 0;
+    for (int i = lo; i <= hi; i += step) {
+        result(++out) = base[i - 1];
+    }
+    return result;
 }
 
 } // namespace f2c

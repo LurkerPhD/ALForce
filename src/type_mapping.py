@@ -470,6 +470,22 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
         return CppStructMember(name=member.name.lower(), type=ptr_type,
                                array_extents=[], init=None)
 
+    if member.is_allocatable and extents:
+        # ALLOCATABLE array member (deferred shape, ``member(:)``): the
+        # extent is unknown at compile time, so the member is the runtime
+        # owning array ``f2c::arr<T, N>`` (resizable via ``.resize(...)``,
+        # freed by its own storage).  A raw C array or ``T member[:]``
+        # would be ill-formed.  The unknown extent is recorded as ``"0"``
+        # and the struct member is emitted WITHOUT a C-array suffix
+        # (``array_extents=[]``) — the arr type itself carries the shape.
+        from src.abi.types import type_to_string
+        elem_name = type_to_string(cpp_elem)
+        arr_type = CppArrayType(
+            element_type=cpp_elem,
+            extents=["0"] * len(extents))
+        return CppStructMember(name=member.name.lower(), type=arr_type,
+                               array_extents=[], init=None)
+
     init_str = _derived_member_init_to_str(member.initial_value)
     return CppStructMember(name=member.name.lower(), type=cpp_elem,
                            array_extents=extents, init=init_str)

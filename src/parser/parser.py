@@ -3487,6 +3487,20 @@ class FortranParser(_ExprMixin):
             cur = MemberAccess(target=cur, member=m.lower())
         return cur
 
+    def _make_member_array_ref(self, target, member: str, indices) -> dict:
+        """Build a MemberArrayRef over an existing member-access chain.
+
+        The member array subscript ``obj%member(i)`` keeps the FULL target
+        expression (e.g. ``arr(i)%member(j)`` → target=``arr(i)``), because
+        flattening to a bare ``target_name`` loses the outer subscript.
+        """
+        return {
+            "__type__": "MemberArrayRef",
+            "target": target,
+            "member": (member or "").lower(),
+            "indices": indices,
+        }
+
     def _parse_indexed_target(self, name: str, target) -> ASTNode:
         """Parse ``target(...)`` array/substring access and any ``=`` assignment."""
         self.advance()  # consume (
@@ -3497,12 +3511,8 @@ class FortranParser(_ExprMixin):
         if isinstance(target, Identifier):
             target = ArrayRef(name=name, indices=indices)
         elif isinstance(target, MemberAccess):
-            target = {
-                "__type__": "MemberArrayRef",
-                "member": target.member,
-                "indices": indices,
-                "target_name": name,
-            }
+            target = self._make_member_array_ref(
+                target.target, target.member, indices)
 
         # %member or .member after array subscript: o%items(1)%value / pts(i).x
         while self.match(TokenKind.DELIMITER, "%") \
@@ -3511,19 +3521,41 @@ class FortranParser(_ExprMixin):
             m = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 m = self.advance().value
-            target = MemberAccess(target=target, member=m.lower())
+            # Member array subscript directly after the member: arr(i)%m(j)
+            if self.match(TokenKind.DELIMITER, "("):
+                self.advance()
+                mindices = self._parse_expression_list()
+                self.expect(TokenKind.DELIMITER, ")")
+                target = self._make_member_array_ref(target, m.lower(), mindices)
+            else:
+                target = MemberAccess(target=target, member=m.lower())
 
-        # Substring reference: name(indices)(start:end)
+        # Substring reference: name(indices)(start:end).
+        # Only a parenthesized range containing ':' is a substring; a bare
+        # ``(i)`` is an array subscript on the object (e.g. a member array
+        # ``arr(i)%member(j)``), never a Fortran substring (which requires
+        # ``s(i:j)``).
         if self.match(TokenKind.DELIMITER, "("):
+            saved_pos = self.pos
             self.advance()
             start = self.parse_expression()
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
                 end = self.parse_expression()
+                self.expect(TokenKind.DELIMITER, ")")
+                target = SubstringRef(target=target, start=start, end=end)
             else:
-                end = start  # single char: (i:i)
-            self.expect(TokenKind.DELIMITER, ")")
-            target = SubstringRef(target=target, start=start, end=end)
+                # Not a substring: rewind and parse as an object subscript.
+                self.pos = saved_pos
+                self.advance()
+                obj_indices = self._parse_expression_list()
+                self.expect(TokenKind.DELIMITER, ")")
+                if isinstance(target, MemberAccess):
+                    target = self._make_member_array_ref(
+                        target.target, target.member, obj_indices)
+                else:
+                    target = self._make_member_array_ref(
+                        target, "", obj_indices)
 
         if self.match(TokenKind.OPERATOR, "="):
             self.advance()
@@ -3598,7 +3630,8 @@ class FortranParser(_ExprMixin):
                 break
             item = self._parse_allocate_item()
             if item is not None:
-                allocations.append({"name": item[0], "shape": item[1]})
+                allocations.append({"name": item[0], "shape": item[1],
+                                    "target": item[2]})
             elif self._skip_allocate_unknown():
                 break
             else:
@@ -3610,18 +3643,105 @@ class FortranParser(_ExprMixin):
         return Allocate(allocations=allocations, stat_var=stat_var)
 
     def _parse_allocate_item(self) -> Optional[tuple]:
-        """Parse one ALLOCATE item (varname / varname(shape) / v%name(shape))."""
-        alloc_name = ""
-        alloc_shape = []
+        """Parse one ALLOCATE item (varname / varname(shape) / v%name(shape)).
+
+        Returns ``(name, shape, target_ast)`` where *target_ast* is the full
+        allocation target expression when it is a member chain
+        (``v%data`` / ``arr(i)%member``); *name* stays the historical flat
+        form for the bare-variable path (``arr`` / ``v%data``).
+        """
         if self.peek().kind not in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             return None
-        alloc_name = self.advance().value
-        # Handle member access: v%data.
-        while self.match(TokenKind.DELIMITER, "%"):
-            self.advance()
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                alloc_name += "%" + self.advance().value
+        alloc_name = self.advance().value.lower()
+        alloc_shape = []
+        target_ast = None
+
+        # Distinguish ``arr(shape)`` from ``arr(i)%member(shape)``: when the
+        # parentheses after the name are followed by ``%``/``.`` they are the
+        # outer array subscript of the allocation base, NOT the shape.
+        parens_are_index = False
         if self.match(TokenKind.DELIMITER, "("):
+            depth = 0
+            p = self.pos
+            while p < len(self.tokens) and depth >= 0:
+                t = self.tokens[p]
+                if t.kind == TokenKind.DELIMITER:
+                    if t.value == "(":
+                        depth += 1
+                    elif t.value == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                p += 1
+            parens_are_index = (
+                depth == 0 and p + 1 < len(self.tokens)
+                and self.tokens[p + 1].kind == TokenKind.DELIMITER
+                and self.tokens[p + 1].value in ("%", "."))
+
+        if parens_are_index:
+            # arr(i)%member(shape) / arr(i)%member%sub(shape)
+            self.advance()  # consume (
+            outer_idx = self._parse_expression_list()
+            self.expect(TokenKind.DELIMITER, ")")
+            base = ArrayRef(name=alloc_name, indices=outer_idx)
+            while self.match(TokenKind.DELIMITER, "%") \
+                    or self.match(TokenKind.DELIMITER, "."):
+                self.advance()
+                m = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER,
+                                        TokenKind.KEYWORD):
+                    m = self.advance().value
+                if self.match(TokenKind.DELIMITER, "("):
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        expr = self.parse_expression()
+                        if expr is not None:
+                            alloc_shape.append(expr)
+                        else:
+                            break
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                    target_ast = MemberAccess(target=base, member=m.lower())
+                    break
+                base = MemberAccess(target=base, member=m.lower())
+            if target_ast is None:
+                target_ast = base
+        elif self.match(TokenKind.DELIMITER, "%") \
+                or self.match(TokenKind.DELIMITER, "."):
+            # v%data(shape) / v%data — member chain on a scalar base.
+            base = Identifier(name=alloc_name)
+            while self.match(TokenKind.DELIMITER, "%") \
+                    or self.match(TokenKind.DELIMITER, "."):
+                self.advance()
+                m = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER,
+                                        TokenKind.KEYWORD):
+                    m = self.advance().value
+                if self.match(TokenKind.DELIMITER, "("):
+                    # Member shape: %member(shape...) — the allocation shape.
+                    self.advance()
+                    while not self.match(TokenKind.DELIMITER, ")"):
+                        if self.match(TokenKind.DELIMITER, ","):
+                            self.advance()
+                            continue
+                        expr = self.parse_expression()
+                        if expr is not None:
+                            alloc_shape.append(expr)
+                        else:
+                            break
+                    if self.match(TokenKind.DELIMITER, ")"):
+                        self.advance()
+                    target_ast = MemberAccess(target=base, member=m.lower())
+                    break
+                base = MemberAccess(target=base, member=m.lower())
+            if target_ast is None:
+                target_ast = base
+                alloc_name = self._flatten_alloc_name(base)
+        elif self.match(TokenKind.DELIMITER, "("):
+            # Bare array: arr(shape) — the parentheses are the shape.
             self.advance()
             while not self.match(TokenKind.DELIMITER, ")"):
                 if self.match(TokenKind.DELIMITER, ","):
@@ -3634,7 +3754,17 @@ class FortranParser(_ExprMixin):
                     break
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
-        return alloc_name, alloc_shape
+        return alloc_name, alloc_shape, target_ast
+
+    def _flatten_alloc_name(self, node) -> str:
+        """Flatten a member chain to the historical ``base%member`` string."""
+        parts = []
+        while isinstance(node, MemberAccess):
+            parts.append(node.member)
+            node = node.target
+        if isinstance(node, Identifier):
+            parts.append(node.name)
+        return "%".join(reversed(parts))
 
     def _skip_allocate_unknown(self) -> bool:
         """Skip an unrecognized ALLOCATE token to the next comma or ``)``."""
@@ -5122,6 +5252,7 @@ _TYPE_ASSIGNMENT_KEYWORDS = frozenset((
 
 def _append_type_members(tdecl, mem_decl, is_pointer: bool = False) -> None:
     """Append TypeMember entries from a member declaration to *tdecl*."""
+    is_allocatable = "ALLOCATABLE" in getattr(mem_decl, "attributes", [])
     for vi in getattr(mem_decl, "variables", []):
         tdecl.members.append(TypeMember(
             name=vi.name,
@@ -5131,4 +5262,5 @@ def _append_type_members(tdecl, mem_decl, is_pointer: bool = False) -> None:
             dimension=list(vi.dimension) if vi.dimension else [],
             initial_value=vi.initial_value,
             is_pointer=is_pointer,
+            is_allocatable=is_allocatable,
         ))

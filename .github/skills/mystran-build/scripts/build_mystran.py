@@ -166,18 +166,38 @@ def _clean_objects(build_dir: Path) -> None:
 
 # ── Overlay management ───────────────────────────────────────
 
+def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
+    """Point ``overlay/cpp_candidates`` at *cpp_candidates*, re-pointing a
+    stale symlink.
+
+    The overlay build's generated-header include path must always match the
+    pipeline output currently being converted.  A leftover symlink to an old
+    target_dir silently compiles every batch against stale headers after each
+    reconvert (observed: overlay link stuck on ``benchmarks/build_mystran``
+    for two days while reconverts wrote fresh output to ``build_mystran``).
+    """
+    if not cpp_candidates.exists():
+        return
+    link = overlay_dir / 'cpp_candidates'
+    if link.is_symlink():
+        if link.resolve() == cpp_candidates.resolve():
+            return  # already correct
+        link.unlink()
+    elif link.exists():
+        shutil.rmtree(link)
+    try:
+        link.symlink_to(cpp_candidates.resolve())
+    except OSError:
+        pass
+
+
 def _ensure_overlay(build_dir: Path,
                      cpp_candidates: Path | None = None) -> Path:
     """Create overlay dir under build_dir if it doesn't exist."""
     overlay_dir = build_dir / 'src_overlay'
     if overlay_dir.exists():
         if cpp_candidates:
-            overlay_cpp = overlay_dir / 'cpp_candidates'
-            if not overlay_cpp.exists() and cpp_candidates.exists():
-                try:
-                    overlay_cpp.symlink_to(cpp_candidates.resolve())
-                except OSError:
-                    pass
+            _link_cpp_candidates(overlay_dir, cpp_candidates)
         return overlay_dir
 
     _info("Creating source overlay (first time)...")
@@ -203,13 +223,8 @@ def _ensure_overlay(build_dir: Path,
             shutil.copy2(src, dst)
 
     # Symlink cpp_candidates into overlay root
-    if cpp_candidates and cpp_candidates.exists():
-        overlay_cpp = overlay_dir / 'cpp_candidates'
-        if not overlay_cpp.exists():
-            try:
-                overlay_cpp.symlink_to(cpp_candidates.resolve())
-            except OSError:
-                pass
+    if cpp_candidates:
+        _link_cpp_candidates(overlay_dir, cpp_candidates)
 
     # Modify CMakeLists.txt for C++ support
     cmake_path = overlay_dir / "CMakeLists.txt"
@@ -394,6 +409,7 @@ def _regenerate_makefiles(build_dir: Path, converted: set[str],
     if not overlay_dir.exists() or not cpp_candidates.exists():
         return
     _info(f"Regenerating overlay for {len(converted)} converted stems ...")
+    _link_cpp_candidates(overlay_dir, cpp_candidates)
     _restore_overlay_from_source(overlay_dir)
     for stem in converted:
         _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)

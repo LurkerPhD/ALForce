@@ -80,6 +80,28 @@ def _try_int(s) -> Optional[int]:
     return None
 
 
+def _extent_refs_names(extents, names) -> bool:
+    """True when any array extent expression references one of ``names``.
+
+    An explicit-shape array whose extent names a dummy/ENTRY argument
+    (an automatic array) can only be declared inside the function body,
+    because the argument is materialised there as ``const T& n = ...``.
+    A file-scope ``static`` hoist of such a declaration would reference an
+    out-of-scope identifier (gap_fno_automatic_dummy_extent_array).  The
+    names in ``names`` are the only per-call, function-scope-only symbols
+    (dummy args); PARAMETER constants and module variables are file-scope
+    globals and remain safe to reference from a hoisted declaration.
+    """
+    if not names or not extents:
+        return False
+    for e in extents:
+        e_l = str(e).lower()
+        for n in names:
+            if re.search(r'\b' + re.escape(n) + r'\b', e_l):
+                return True
+    return False
+
+
 def _order_contains_by_dependency(
         contains: List[Any]) -> List[Any]:
     """Order CONTAINS subprograms so callee lambdas are declared first.
@@ -1678,9 +1700,10 @@ class LowerToCppIRPass(Pass):
         entry_param_names = self._unit_entry_param_names(hu)
         body_init_values, equiv_var_names = self._save_body_inits(
             body, equiv_groups)
-        shared_var_names = self._hoist_unit_saves(
+        shared_var_names, local_static_names = self._hoist_unit_saves(
             hu, ctx, declared, body_init_values, equiv_var_names,
             file_static_vars, param_names, entry_param_names)
+        body = self._mark_local_static_saves(body, local_static_names)
         body = self._strip_save_assignments(ctx, body, shared_var_names)
         body, equiv_static_inited = self._hoist_equiv_save_storage(
             body, equiv_groups, equiv_var_names, hu, file_static_vars,
@@ -1732,9 +1755,19 @@ class LowerToCppIRPass(Pass):
 
     def _hoist_unit_saves(self, hu, ctx, declared, body_init_values,
                           equiv_var_names, file_static_vars, param_names,
-                          entry_param_names) -> set:
-        """Hoist SAVE'd variables to file scope with static storage."""
+                          entry_param_names) -> tuple:
+        """Hoist SAVE'd variables to file scope with static storage.
+
+        Returns ``(shared_var_names, local_static_names)``.  A SAVE'd local
+        whose declaration references a dummy/ENTRY argument (an automatic
+        array sized by a dummy) cannot be hoisted to file scope — the
+        referenced name exists only inside the function body.  Such locals
+        are reported in ``local_static_names`` so the caller marks the body
+        declaration ``static`` (one-time storage, extent from the first
+        entry — gfortran -fno-automatic semantics) instead of hoisting it.
+        """
         shared_var_names: set = set()
+        local_static_names: set = set()
         existing_fsv_names = {fsv.name.lower() for fsv in file_static_vars}
         for vname, cpp_type in declared.items():
             # Skip params / entry params / already-hoisted / EQUIVALENCE'd vars.
@@ -1761,6 +1794,14 @@ class LowerToCppIRPass(Pass):
             if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_size:
                 continue
             safe_vname = gs_sym.cpp_name if gs_sym.cpp_name else _safe_ident(vname)
+            # Automatic array whose extent names a dummy/ENTRY argument: keep
+            # it in the body (the argument is materialised there) and mark it
+            # ``static`` so -fno-automatic SAVE semantics still apply.
+            if isinstance(cpp_type, CppArrayType) and cpp_type.extents \
+                    and _extent_refs_names(
+                        cpp_type.extents, param_names | entry_param_names):
+                local_static_names.add(safe_vname.lower())
+                continue
             if safe_vname in shared_var_names:
                 continue  # already hoisted by an earlier scope/unit pass
             shared_var_names.add(safe_vname)
@@ -1770,7 +1811,27 @@ class LowerToCppIRPass(Pass):
                 is_static=True,
                 init=body_init_values.get(safe_vname.lower(), "{0}"),
             ))
-        return shared_var_names
+        return shared_var_names, local_static_names
+
+    @staticmethod
+    def _mark_local_static_saves(body, local_static_names) -> list:
+        """Mark SAVE'd locals that must stay in the body as ``static``.
+
+        These are automatic arrays whose extent names a dummy/ENTRY argument
+        (reported by ``_hoist_unit_saves``): their declaration cannot live at
+        file scope, but -fno-automatic SAVE semantics require persistent
+        storage.  A block-scope ``static f2c::arr<T> a(n);`` keeps the extent
+        expression in scope and initialises the storage once on first entry
+        (matching gfortran -fno-automatic, which freezes the extent at the
+        first call).  ``_strip_save_assignments`` leaves them untouched
+        because they are absent from ``shared_var_names``.
+        """
+        if not local_static_names:
+            return body
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in local_static_names:
+                s.is_static = True
+        return body
 
     def _strip_save_assignments(self, ctx, body, shared_var_names) -> list:
         """Remove SAVE-variable decls and redundant init assignments."""

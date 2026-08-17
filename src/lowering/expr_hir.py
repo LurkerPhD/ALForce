@@ -400,11 +400,14 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     """True when *name* is a USE-imported cross-file module ALLOCATABLE/POINTER
     (deferred-shape) array.
 
-    Such a variable's linker symbol is a native-Fortran array descriptor
+    Such a variable's linker symbol is a Fortran array descriptor
     (``f2c::fortran_array``) — its raw-pointer accessor is ``.base()``, not
     ``.data()``.  ``external_module_use`` is the authority for the deferred-
     shape flag (``is_assumed_shape``), matching the descriptor paths in
-    stmt_hir (``.fill()``) and _lower_array_ref (``operator()``).
+    stmt_hir (``.fill()``) and _lower_array_ref (``operator()``).  The
+    descriptor view holds whether the defining module is converted or stays
+    native: a module ALLOCATABLE array's linker symbol is a compiler
+    descriptor either way (gap_module_arr_decl_conflict).
     """
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,

@@ -265,7 +265,15 @@ private:
         }
 #else
         data = mem;
-        offset = 0;
+        // gfortran convention: data points at the array base, offset is the
+        // negative of (total element count - 1).  Native gfortran reads
+        // element (i,j) as data[(offset + (i-1)*stride0 + (j-1)*stride1) +
+        // 1] - 1 — i.e. the +1/-1 pair cancels and the effective address is
+        // data[offset + flat] — so offset MUST be -(total-1) for a native
+        // reader to see the same element the C++ side wrote (verified
+        // empirically against gfortran 13: ALLOCATE(g(2,2)) sets offset=-3;
+        // the descriptor-diff bug showed grid(1,1)=40 instead of 10).
+        offset = -static_cast<ptrdiff_t>(total - 1);
         dtype.elem_len = sizeof(T);
         dtype.version = 0;
         dtype.rank = static_cast<signed char>(rank);
@@ -282,5 +290,17 @@ private:
         return 0;
     }
 };
+
+// ── ALLOCATED intrinsic for a native-Fortran array descriptor ──
+// A descriptor is allocated exactly when its data pointer is non-null — the
+// state native ALLOCATE writes and DEALLOCATE resets (see deallocate()).
+template<typename T, int Rank>
+inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
+#ifdef F2C_ABI_IFORT
+    return f2c_logical(a.base_addr != nullptr ? -1 : 0);
+#else
+    return f2c_logical(a.data != nullptr ? -1 : 0);
+#endif
+}
 
 } // namespace f2c

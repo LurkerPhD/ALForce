@@ -872,6 +872,15 @@ inline f2c_logical associated(const arr<T, N>& a) {
     return f2c_logical(a.capacity() > 0 ? -1 : 0);
 }
 
+// ── ALLOCATED intrinsic for f2c::arr ──
+// Same storage test as ASSOCIATED: an owning arr is allocated exactly when it
+// holds elements (capacity > 0).  Mirrors Fortran ALLOCATED on an ALLOCATABLE
+// array: false right after declaration, true after ALLOCATE (.resize).
+template<typename T, int N>
+inline f2c_logical allocated(const arr<T, N>& a) {
+    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+}
+
 // ── EQUIVALENCE: wire a non-owning view into an owning array ──
 template<typename T>
 inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem, int count) {

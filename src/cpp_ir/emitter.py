@@ -1080,16 +1080,19 @@ def _emit_header_global_vars(tu, lines) -> None:
             prefix = "extern "
         else:
             prefix = ""
-        # Extern+init → extern declaration only (definition lives in .cpp).
-        if gv.is_extern and gv.init:
-            lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
-            continue
         gv_type = gv.type
-        # External-module ALLOCATABLE (deferred-shape) array (module_name set
-        # → the defining module stays native Fortran): the symbol is a Fortran
-        # array descriptor, not flat storage.  Declare it as the descriptor
-        # view type so the mangled F2C_ABI_MODULE symbol aliases the exact
-        # object the native module defines.
+        # Module ALLOCATABLE (deferred-shape) array (module_name set → the
+        # defining module provides the symbol): the linker symbol is a
+        # compiler array descriptor — the Fortran ABI for ALLOCATABLE module
+        # variables, whether the module is converted or stays native.  Declare
+        # it as the descriptor view type so the mangled F2C_ABI_MODULE symbol
+        # aliases the exact object the defining module provides.  This is the
+        # single view for a module ALLOCATABLE array; the module's own header
+        # and every using unit's extern declaration must match it
+        # (gap_module_arr_decl_conflict).  Checked before the generic
+        # extern+init branch: the module's own declaration carries a
+        # definition-side init marker but must still render as a plain
+        # descriptor extern (the definition lives in the module's .cpp).
         if (isinstance(gv_type, CppArrayType)
                 and gv_type.is_assumed_shape
                 and gv.module_name):
@@ -1099,6 +1102,10 @@ def _emit_header_global_vars(tu, lines) -> None:
             lines.append(
                 f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
                 f"{_global_var_name(gv)};")
+            continue
+        # Extern+init → extern declaration only (definition lives in .cpp).
+        if gv.is_extern and gv.init:
+            lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
             continue
         # External-module array (module_name set → the defining module stays
         # native Fortran): its storage is flat column-major data, not an
@@ -1268,6 +1275,22 @@ def _emit_global_var(gv, lines: List[str]) -> None:
     # Array types use (extent) constructor syntax (arr's initializer-list
     # ctor is explicit); raw C arrays use `T name[N]` — the name IS storage.
     gv_type = gv.type
+    # Module ALLOCATABLE (deferred-shape) array: the symbol is a compiler
+    # array descriptor — the Fortran ABI for ALLOCATABLE module variables,
+    # whether the defining module is converted or stays native.  A zero-
+    # initialized descriptor is the unallocated state (data pointer null);
+    # ALLOCATE/DEALLOCATE mutate it through .resize()/.deallocate().  This
+    # definition must match the descriptor extern declaration every using
+    # unit emits (gap_module_arr_decl_conflict).
+    if (isinstance(gv_type, CppArrayType) and gv_type.is_assumed_shape
+            and gv.module_name):
+        from src.type_mapping import fortran_descriptor_type_name
+        elem = emit_type(gv_type.element_type)
+        rank = len(gv_type.extents)
+        lines.append(
+            f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
+            f"{_global_var_name(gv)} = {{}};")
+        return
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
         dim_args = ", ".join(gv_type.extents)
         if gv_type.is_c_array:

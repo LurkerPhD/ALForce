@@ -401,12 +401,23 @@ class ModuleUsePass(Pass):
         Fortran-mangled linker symbol; a PARAMETER constant is inlined at its
         use sites instead (no link symbol exists).
         """
-        for local, orig in stmt.rename_pairs:
-            local = (local or "").lower()
-            orig = (orig or "").lower()
-            entry = ext_vars.get(orig)
-            if entry is None:
+        # Walk the module's export set through the SAME import predicate the
+        # converted-module path uses (``_use_imports_name``): an ONLY: list
+        # imports the listed/renamed names, while a bare ``USE`` (no ONLY
+        # clause) imports EVERY public entity — use association is transitive
+        # (F2018 8.4.1.2), so ``rename_pairs`` alone (empty for a bare USE)
+        # would drop every re-exported variable.  The rename mapping only
+        # rewrites the local spelling where the USE renames; otherwise the
+        # local name equals the original name.
+        for orig, entry in ext_vars.items():
+            if entry is None or not self._use_imports_name(stmt, orig):
                 continue
+            local = orig
+            for _local, _orig in stmt.rename_pairs:
+                if (_orig or "").lower() == orig:
+                    local = (_local or orig)
+                    break
+            local = local.lower()
             if isinstance(entry, dict):
                 cpp_type = entry.get("cpp_type")
                 is_param = entry.get("is_parameter", False)

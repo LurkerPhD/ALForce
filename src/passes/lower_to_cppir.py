@@ -1335,9 +1335,23 @@ class LowerToCppIRPass(Pass):
     def _child_lambda_params(self, child_hu, ctx) -> list:
         """Build the void*-ABI lambda parameter list for a CONTAINS child."""
         from src.abi.mangle import safe_ident as _si
+        from src.lowering.expr_hir import (
+            mangle_external_module_extents as _mangle_extents)
         child_params = []
         for hp in child_hu.params:
-            ptype = hp.cpp_type or CppFundamentalType("void", 0)
+            # CONTAINS child params go through the same external-module extent
+            # mangling as top-level unit params (unit_hir.build_unit_params):
+            # an explicit-shape extent referencing a USE-imported module
+            # variable / PARAMETER must render the mangled symbol or inlined
+            # literal — the lambda's void* deref block rebuilds the typed
+            # view straight from p.type.extents, so a bare identifier would
+            # never be declared in the generated TU.
+            ptype = _mangle_extents(
+                hp.cpp_type or CppFundamentalType("void", 0),
+                ctx.external_module_use,
+                self._current_file_id,
+                self._current_unit_name,
+                self._current_parent_unit_name)
             _cpname = _si(hp.name.lower())
             # Symbol table keys are the Fortran names (lowercased).
             _csym = ctx.global_symbols.get(hp.name.lower())

@@ -389,6 +389,18 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
             last_str = str(last).strip()
             if last_str in (":", "*"):
                 extents.append("0")  # unknown extent: allocatable needs resize
+            elif len(d) == 2:
+                # Explicit [lo, hi] range: extent = (hi) - (lo) + 1 — the
+                # array shape is the bound *difference plus one*, not the
+                # upper bound itself (F2018 8.5.8.3).  Bounds may be
+                # expression strings (e.g. "meldts-1"), so build the
+                # arithmetic expression textually; a default lower bound
+                # of 1 keeps the plain upper expression (hi - 1 + 1 = hi).
+                lo_str = str(d[0]).strip()
+                if lo_str == "1":
+                    extents.append(last_str.lower())
+                else:
+                    extents.append(f"({last_str.lower()})-({lo_str.lower()})+1")
             else:
                 # Lowercase so Fortran identifiers like N become n.
                 extents.append(last_str.lower() if len(d) <= 2

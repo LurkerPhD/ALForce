@@ -128,7 +128,14 @@ class TypeDeclPass(Pass):
 
     @staticmethod
     def _wrap_decl_dims(new_type, dims) -> CppType:
-        """Wrap a scalar CppType in a CppArrayType from dimension info."""
+        """Wrap a scalar CppType in a CppArrayType from dimension info.
+
+        ``d.dim_expr`` is the symbolic *upper-bound* expression when
+        ``d.upper`` is unset (e.g. ``A(0:meldts-1)`` → dim_expr ``meldts-1``);
+        the extent is the bound difference plus one, ``(upper)-(lower)+1``
+        (F2018 8.5.8.3), matching ``_array_layout`` in decl_resolution/
+        param_resolution — never the raw upper expression alone.
+        """
         ext_strs = []
         lb_strs = []
         is_assumed = False
@@ -136,7 +143,12 @@ class TypeDeclPass(Pass):
             ub = str(d.upper) if d.upper is not None \
                 else (d.dim_expr if d.dim_expr else "0")
             lb = str(d.lower) if d.lower is not None else "1"
-            ext_strs.append(ub.lower())
+            if d.upper is None and d.dim_expr and lb != "1":
+                # Symbolic upper expression with non-1 lower bound:
+                # extent = (upper_expr) - (lb) + 1.
+                ext_strs.append(f"({ub.lower()})-({lb})+1")
+            else:
+                ext_strs.append(ub.lower())
             lb_strs.append(lb)
             if d.upper is None and (not d.dim_expr or d.dim_expr == "*"):
                 is_assumed = True
@@ -159,6 +171,10 @@ class TypeDeclPass(Pass):
                     ub = str(d.upper) if d.upper is not None \
                         else (d.dim_expr if d.dim_expr else "0")
                     lb = str(d.lower) if d.lower is not None else "1"
+                    if d.upper is None and d.dim_expr and lb != "1":
+                        # Symbolic upper with non-1 lower: same
+                        # (upper)-(lower)+1 rule as _wrap_decl_dims.
+                        ub = f"({ub})-({lb})+1"
                     ext_info.append(
                         (ub.lower(), lb, d.upper is None and not d.dim_expr))
                 declared[vname] = CppArrayType(

@@ -80,6 +80,12 @@ def _eval_kind_constant(expr, gs, seen: Optional[set] = None) -> Optional[int]:
             return None  # circular reference
         seen.add(name)
         sym = gs.lookup_global(name)
+        if sym is None:
+            # ISO_FORTRAN_ENV kind parameters (REAL32, INT64, ...) are
+            # intrinsic-module entities, not symbols: their numeric value
+            # comes from the intrinsic tables.
+            from src.intrinsics import intrinsic_module_kind
+            return intrinsic_module_kind(name)
         return _eval_kind_constant(sym.init_value if sym else None, gs, seen)
     return None
 

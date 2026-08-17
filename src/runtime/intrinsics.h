@@ -824,4 +824,38 @@ inline f2c_integer selected_int_kind(f2c_integer n) {
     return (n <= 4) ? 4 : (n <= 9) ? 4 : 8;
 }
 
+// ── IEEE_ARITHMETIC (USE, INTRINSIC :: IEEE_ARITHMETIC) ─────────
+// IEEE_VALUE(X, CLASS) returns a value of X's type with the given IEEE
+// class; IEEE_IS_NAN(X) is .TRUE. iff X is a NaN.  The IEEE class named
+// constants (IEEE_QUIET_NAN, ...) are mirrored as f2c:: constants so the
+// generated code keeps the Fortran shape: `x = IEEE_VALUE(x, IEEE_QUIET_NAN)`
+// → `x = f2c::ieee_value(x, f2c::ieee_quiet_nan)`.
+enum class f2c_ieee_class : int {
+    quiet_nan = 0,
+    signaling_nan = 1,
+    positive_inf = 2,
+    negative_inf = 3,
+    other_value = 4,
+};
+constexpr f2c_ieee_class ieee_quiet_nan     = f2c_ieee_class::quiet_nan;
+constexpr f2c_ieee_class ieee_signaling_nan = f2c_ieee_class::signaling_nan;
+constexpr f2c_ieee_class ieee_positive_inf  = f2c_ieee_class::positive_inf;
+constexpr f2c_ieee_class ieee_negative_inf  = f2c_ieee_class::negative_inf;
+
+template<typename T>
+inline T ieee_value(T, f2c_ieee_class cls) {
+    switch (cls) {
+        case f2c_ieee_class::quiet_nan:     return std::numeric_limits<T>::quiet_NaN();
+        case f2c_ieee_class::signaling_nan: return std::numeric_limits<T>::signaling_NaN();
+        case f2c_ieee_class::positive_inf:  return std::numeric_limits<T>::infinity();
+        case f2c_ieee_class::negative_inf:  return -std::numeric_limits<T>::infinity();
+        default:                            return std::numeric_limits<T>::quiet_NaN();
+    }
+}
+
+template<typename T>
+inline f2c_logical ieee_is_nan(T x) {
+    return f2c_logical(std::isnan(x) ? -1 : 0);
+}
+
 } // namespace f2c

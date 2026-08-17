@@ -26,7 +26,7 @@ from src.cpp_ir.cpp_types import (
     is_integer_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
-from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL
+from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, intrinsic_module_constant_ref
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
 
 
@@ -486,6 +486,16 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     ext_ref = external_module_var_ref(name, ctx)
     if ext_ref is not None:
         return ext_ref
+
+    # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...): emit its
+    # C++ runtime reference (e.g. f2c::ieee_quiet_nan).  These are standard
+    # entities of the intrinsic modules — resolved from the intrinsic tables
+    # (src/intrinsics.py), never from the symbol table (they are not declared
+    # in Fortran source) and never from external-module linkage (no native
+    # symbol exists).
+    c_ref = intrinsic_module_constant_ref(name)
+    if c_ref is not None:
+        return CppVariableRef(name=c_ref)
 
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).

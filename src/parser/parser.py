@@ -1531,7 +1531,8 @@ class FortranParser(_ExprMixin):
             USE module_name
             USE module_name, rename_list
             USE module_name, ONLY: only_list
-        
+            USE [, INTRINSIC | NON_INTRINSIC] :: module_name [, ONLY: only_list]
+
         where rename_list/only_list items:
             name
             local_name => original_name
@@ -1540,11 +1541,31 @@ class FortranParser(_ExprMixin):
         self.skip_eol()
         
         module_name = ""
-        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            module_name = self.advance().value.upper()
-        
         only_flag = False
         rename_pairs = []
+        
+        # Optional ", INTRINSIC" / ", NON_INTRINSIC" module-nature clause
+        # (USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: ...).  Only a comma
+        # immediately followed by INTRINSIC/NON_INTRINSIC belongs to the
+        # module-nature form; any other comma starts the rename/ONLY list.
+        if self.match(TokenKind.DELIMITER, ","):
+            nk = self._peek_next_kind()
+            nv = self._peek_next_value()
+            if nk in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) \
+                    and (nv or "").upper() in ("INTRINSIC", "NON_INTRINSIC"):
+                self.advance()  # consume ','
+                self.advance()  # consume module-nature keyword
+                # Optional '::' separator (lexed as two ':' delimiter tokens).
+                if (self.match(TokenKind.DELIMITER, ":")
+                        and self._peek_next_kind() == TokenKind.DELIMITER
+                        and self._peek_next_value() == ":"):
+                    self.advance()  # consume ':'
+                    self.advance()  # consume ':'
+            else:
+                only_flag, rename_pairs = self._parse_use_rename_list()
+        
+        if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            module_name = self.advance().value.upper()
         
         # Check for comma-separated clauses
         if self.match(TokenKind.DELIMITER, ","):

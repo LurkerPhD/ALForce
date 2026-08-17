@@ -6,6 +6,8 @@ Extracted from ``src/ast_nodes.py`` to separate data from AST node definitions
 (architecture audit N-6).
 """
 
+from typing import Optional
+
 # ── Fortran intrinsic → C++ runtime function mapping ──────────────
 # Keys are UPPER CASE Fortran intrinsic names.
 # Values are the C++ runtime function (or expression) to call.
@@ -159,6 +161,9 @@ FORTRAN_INTRINSIC_TO_C = {
     "SIZEOF": "f2c::size_of",
     "HUGE":   "f2c::huge",
     "PRESENT": "present_",
+    # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──
+    "IEEE_VALUE":  "f2c::ieee_value",
+    "IEEE_IS_NAN": "f2c::ieee_is_nan",
     "SYSTEM":  "f2c::system",
     "IARGC":   "f2c::iargc",
     "RAND":    "f2c::rand",
@@ -252,6 +257,67 @@ BUILTIN_ARG_STRATEGY = {
     "idate":          "addr_for_scalar",
     "getarg":         "passthrough",
 }
+
+
+# ── Intrinsic-module entities (USE, INTRINSIC :: module) ─────────
+# Standard intrinsic modules (IEEE_ARITHMETIC, ISO_FORTRAN_ENV, ...) have no
+# Fortran source, so the transpiler must know their entities itself.  This is
+# the single authority for what those modules export:
+#   - procedure entities are plain intrinsics: they resolve through
+#     FORTRAN_INTRINSIC_TO_C (registered above) like any other intrinsic;
+#   - named constants lower to their C++ runtime reference (e.g.
+#     ``f2c::ieee_quiet_nan``), emitted as-is for a bare-name reference;
+#   - ISO_FORTRAN_ENV numeric kind parameters feed KIND resolution
+#     (``REAL(REAL32)`` → 4-byte real).
+# Module names are UPPER CASE, entity names UPPER CASE.
+INTRINSIC_MODULE_CONSTANTS = {
+    "IEEE_ARITHMETIC": {
+        "IEEE_QUIET_NAN":     "f2c::ieee_quiet_nan",
+        "IEEE_SIGNALING_NAN": "f2c::ieee_signaling_nan",
+        "IEEE_POSITIVE_INF":  "f2c::ieee_positive_inf",
+        "IEEE_NEGATIVE_INF":  "f2c::ieee_negative_inf",
+    },
+}
+
+INTRINSIC_MODULE_KINDS = {
+    "ISO_FORTRAN_ENV": {
+        "REAL32": 4, "REAL64": 8, "REAL128": 16,
+        "INT8": 1, "INT16": 2, "INT32": 4, "INT64": 8,
+        "CHARACTER_STORAGE_SIZE": 8, "NUMERIC_STORAGE_SIZE": 32,
+    },
+}
+
+INTRINSIC_MODULE_NAMES: frozenset = frozenset().union(
+    INTRINSIC_MODULE_CONSTANTS.keys(),
+    INTRINSIC_MODULE_KINDS.keys(),
+)
+
+
+def intrinsic_module_constant_ref(fortran_name: str) -> Optional[str]:
+    """C++ runtime reference for a USE-imported intrinsic-module named constant.
+
+    Returns e.g. ``"f2c::ieee_quiet_nan"`` for ``IEEE_QUIET_NAN``, or ``None``
+    when *fortran_name* is not an intrinsic-module constant.
+    """
+    for entities in INTRINSIC_MODULE_CONSTANTS.values():
+        ref = entities.get(fortran_name.upper())
+        if ref is not None:
+            return ref
+    return None
+
+
+def intrinsic_module_kind(fortran_name: str) -> Optional[int]:
+    """Numeric kind value of an ISO_FORTRAN_ENV kind parameter.
+
+    ``REAL32`` → 4, ``INT64`` → 8, ... — used by KIND-resolution when the
+    name is not in the symbol table (it never is: intrinsic-module entities
+    are not declared in Fortran source).
+    """
+    for kinds in INTRINSIC_MODULE_KINDS.values():
+        val = kinds.get(fortran_name.upper())
+        if val is not None:
+            return val
+    return None
 
 
 def runtime_name(fortran_name: str) -> str:

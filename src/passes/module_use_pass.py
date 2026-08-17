@@ -31,6 +31,7 @@ from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
 )
 from src.ast_nodes import FortranType
+from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
 )
@@ -261,6 +262,15 @@ class ModuleUsePass(Pass):
             if not isinstance(stmt, HirUseStmt):
                 continue
             module_name = stmt.module_name
+            # Standard intrinsic modules (USE, INTRINSIC :: IEEE_ARITHMETIC,
+            # ISO_FORTRAN_ENV, ...) have no Fortran source to scan and no
+            # native linker symbol to reference: their entities resolve
+            # through the intrinsic tables (src/intrinsics.py) during
+            # lowering.  Nothing to record here — in particular they must not
+            # fall into the external-module warning path (module source is
+            # intentionally absent, not missing).
+            if module_name.upper() in INTRINSIC_MODULE_NAMES:
+                continue
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
             imported, rename_updates = self._use_imported_names(

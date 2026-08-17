@@ -1,0 +1,5 @@
+# mod.f90 (module with derived-type var + explicit-shape arrays) and sub.f90
+# (using unit) are both passed to the pipeline.  In the mixed build the
+# module stays native Fortran, mirroring MODEL_STUF.f03 in MYSTRAN.
+mod.f90
+sub.f90

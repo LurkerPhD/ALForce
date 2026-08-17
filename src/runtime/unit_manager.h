@@ -13,12 +13,14 @@
 #include <cstdint>
 #include <cstddef>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #ifdef _WIN32
 #include <io.h>
 #else
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #endif
 
 namespace f2c {
@@ -86,6 +88,7 @@ struct F2cGfcStParameterInquire {
 // IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
 #define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
 #define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
+#define F2C_IOPARM_INQUIRE_HAS_POSITION (1 << 18)
 
 extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
 
@@ -619,6 +622,16 @@ public:
             }
             return it->second.fp;
         }
+        // Unit unknown to the C++ UnitManager: it may have been opened by
+        // the Fortran runtime (mixed build — Fortran main OPENs a unit,
+        // converted C++ code WRITE/READs it).  Adopt the real connection
+        // lazily, mirroring the unit 5/6 sync above, so a converted
+        // f2c::write(7, ...) reaches the same file the Fortran side owns.
+        // Returns nullptr when the unit is genuinely not connected.
+        _sync_fortran_unit(unit);
+        it = units_.find(unit);
+        if (it != units_.end() && it->second.is_open)
+            return it->second.fp;
         return nullptr;
     }
 
@@ -687,20 +700,7 @@ public:
             // the first READ(5).
             if (_unit5_sync_attempted) return;
             _unit5_sync_attempted = true;
-            std::string candidate;
-            for (int fd = 3; fd < 1024; ++fd) {
-                struct stat fst;
-                if (fstat(fd, &fst) != 0) continue;
-                if (!S_ISREG(fst.st_mode)) continue;
-                if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
-                char link[512];
-                ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(),
-                                     link, sizeof(link) - 1);
-                if (n <= 0) continue;
-                link[n] = '\0';
-                if (!candidate.empty()) return;  // ambiguous → keep stdin
-                candidate.assign(link, n);
-            }
+            std::string candidate = _scan_ifort_fortran_fd();
             if (!candidate.empty()) {
                 FILE* fp = _adopt_fortran_fd(candidate);
                 if (fp) {
@@ -721,6 +721,122 @@ public:
         if (!test_fp) return;
         fclose(test_fp);
         open_unit(5, nm.c_str(), "SEQUENTIAL", "FORMATTED", "UNKNOWN");
+    }
+
+    // ── Sync an arbitrary unit with the Fortran runtime ──
+    // Mixed build: the Fortran main may OPEN(UNIT=N, FILE=...) any unit;
+    // converted C++ code then WRITE/READs it (NASTRAN dsocff→dswrit,
+    // MYSTRAN EIG_LANCZOS F06/ERR pattern).  The C++ UnitManager does not
+    // know about those connections, so get_fp() would return nullptr and
+    // the converted I/O statement would silently drop the record.  Adopt
+    // the Fortran-runtime connection lazily on first access, mirroring
+    // _sync_fortran_stdin/_sync_fortran_stdout:
+    //   - gfortran: query the unit via the _gfortran_st_inquire bridge
+    //     (public ABI) and share the runtime's own fd by inode.
+    //   - ifort: no public unit→file query ABI; fall back to the same
+    //     conservative fd-table scan used for unit 5.  The scan is
+    //     unambiguous only when exactly one external file is owned by the
+    //     Fortran runtime at this moment; otherwise keep the unit unknown.
+    // Guarded by the weak-symbol checks so pure-C++ programs (no Fortran
+    // runtime linked) never adopt an unrelated file.
+    void _sync_fortran_unit(int unit) {
+        if (_sync_attempted_units.count(unit)) return;  // try once per unit
+        _sync_attempted_units.insert(unit);
+        std::string nm;
+        std::string position;  // Fortran logical position (REWIND/ASIS/APPEND)
+        if (_gfortran_st_inquire) {
+            char name_buf[512];
+            memset(name_buf, ' ', sizeof(name_buf));
+            int32_t opened = 0;
+            F2cGfcStParameterInquire iq;
+            memset(&iq, 0, sizeof(iq));
+            iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
+                            | F2C_IOPARM_INQUIRE_HAS_NAME
+                            | F2C_IOPARM_INQUIRE_HAS_POSITION;
+            iq.common.unit = unit;
+            iq.opened = &opened;
+            iq.name = name_buf;
+            iq.name_len = sizeof(name_buf);
+            char pos_buf[64];
+            memset(pos_buf, ' ', sizeof(pos_buf));
+            iq.position = pos_buf;
+            iq.position_len = sizeof(pos_buf);
+            _gfortran_st_inquire(&iq);
+            if (!opened) return;
+            size_t len = iq.name_len;
+            while (len > 0 && name_buf[len - 1] == ' ') --len;
+            nm.assign(name_buf, len);
+            len = iq.position_len;
+            while (len > 0 && pos_buf[len - 1] == ' ') --len;
+            position.assign(pos_buf, len);
+            // Preconnected standard units point at the console → nothing to
+            // adopt (stdin/stdout/stderr are already wired in init_defaults).
+            if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+        } else if (!_ifort_runtime_present()) {
+            return;  // pure-C++ program: no Fortran runtime to sync with
+        }
+#ifndef _WIN32
+        if (!nm.empty()) {
+            FILE* fp = _adopt_fortran_fd(nm);
+            if (fp) {
+                _restore_fortran_position(fp, position);
+                units_[unit] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
+                units_[unit].is_open = true;
+            }
+            return;
+        }
+        // ifort path: descriptor-table scan (same heuristics as unit 5).
+        std::string candidate = _scan_ifort_fortran_fd();
+        if (!candidate.empty()) {
+            FILE* fp = _adopt_fortran_fd(candidate);
+            if (fp) {
+                units_[unit] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
+                units_[unit].is_open = true;
+            }
+        }
+#endif
+    }
+
+    // Realign a shared (dup'd) stream's kernel file offset with the Fortran
+    // runtime's LOGICAL position.  The gfortran runtime keeps its own
+    // position state and only pushes it to the kernel on flush/read, so
+    // after REWIND the kernel offset still points past the flushed buffer
+    // while Fortran's logical position is 0.  A converted C++ WRITE on the
+    // adopted stream would then append at the wrong place.  POSITION=
+    // ('REWIND'/'APPEND'/'ASIS') is the only logical-position info the
+    // runtime exposes; for ASIS the flush in f2c_flush_fortran_unit has
+    // already made the kernel offset match the sequential write position.
+    static void _restore_fortran_position(FILE* fp, const std::string& position) {
+        if (!fp) return;
+        if (position == "REWIND") {
+            rewind(fp);
+        } else if (position == "APPEND") {
+            fseek(fp, 0, SEEK_END);
+        }
+        // ASIS: keep the kernel offset (already aligned after flush).
+    }
+
+    // Locate the one external file owned by the ifort runtime but not by
+    // the C++ UnitManager, by scanning the descriptor table.  Returns the
+    // filename when the fd table is unambiguous (exactly one candidate),
+    // empty otherwise — a later Fortran I/O statement still owns the real
+    // streams, so guessing would break the connection it relies on.
+    std::string _scan_ifort_fortran_fd() {
+        std::string candidate;
+        for (int fd = 3; fd < 1024; ++fd) {
+            struct stat fst;
+            if (fstat(fd, &fst) != 0) continue;
+            if (!S_ISREG(fst.st_mode)) continue;
+            if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
+            char link[512];
+            ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(),
+                                 link, sizeof(link) - 1);
+            if (n <= 0) continue;
+            link[n] = '\0';
+            if (!candidate.empty()) return "";  // ambiguous → keep unit unknown
+            candidate.assign(link, n);
+        }
+        return candidate;
     }
 
     // True when `fd` belongs to a file the C++ UnitManager already opened
@@ -745,6 +861,12 @@ public:
     // over a dup() of it.  Both runtimes then read through one kernel
     // file offset, so a C++ READ(5) advances the position a later
     // Fortran READ(5) continues from.  Returns nullptr when no match.
+    // The fdopen mode mirrors the descriptor's real access mode
+    // (O_RDONLY/O_WRONLY/O_RDWR): a converted WRITE on an adopted unit
+    // must actually reach the file (a hardcoded "r" would make glibc
+    // silently drop the output, and "w" would truncate an O_WRONLY
+    // descriptor).  fdopen never truncates — it only sets stream flags
+    // on the already-open fd.
     FILE* _adopt_fortran_fd(const std::string& nm) {
         struct stat st;
         if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
@@ -760,7 +882,11 @@ public:
             if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) {
                 int dupfd = dup(fd);
                 if (dupfd < 0) return nullptr;
-                FILE* fp = fdopen(dupfd, "r");
+                int acc = fcntl(fd, F_GETFL) & O_ACCMODE;
+                const char* mode = (acc == O_WRONLY) ? "w"
+                                 : (acc == O_RDWR)   ? "r+"
+                                                     : "r";
+                FILE* fp = fdopen(dupfd, mode);
                 if (!fp) { close(dupfd); return nullptr; }
                 setbuf(fp, NULL);  // no stdio pre-read: keep the shared offset exact
                 return fp;
@@ -952,6 +1078,11 @@ public:
 private:
     UnitManager() { init_defaults(); }
     std::unordered_map<int, UnitInfo> units_;
+    // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
+    // was already attempted, so a failed/ambiguous sync is not re-scanned
+    // on every get_fp() call.  A connection adopted later by C++ (open_unit)
+    // replaces the entry, so the cache stays consistent.
+    std::unordered_set<int> _sync_attempted_units;
     // Set after the first ifort unit-5 fd-table scan, so a failed/ambiguous
     // sync is not re-scanned on every READ(5).  The Fortran main opens
     // unit 5 before any converted subroutine reads it, so the fd table is

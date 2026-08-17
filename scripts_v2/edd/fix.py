@@ -7,6 +7,7 @@ git commits and todo_v2.md mutations are done by the script, never the agent.
 """
 
 
+import os
 import subprocess
 import sys
 import threading
@@ -59,6 +60,11 @@ def _run_tdd(ctx) -> int:
     loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
     if ctx.args.agent:
         loop_cmd += ['--agent', ctx.args.agent]
+    # Inherit the parent's elapsed clock so tdd_loop output (banner, agent
+    # start/result) aligns with the global timeline instead of restarting
+    # at 0; log.py falls back to its own start when the var is absent.
+    env = dict(os.environ)
+    env['EDD_ELAPSED'] = str(log.elapsed())
     # Stream the child's output through sys.stdout instead of inheriting
     # fds 1/2.  install_tee (edd_loop.py) has already dup2'd fds 1/2 onto
     # edd_loop.log, so a plain subprocess.run would hand the tdd agent's
@@ -68,7 +74,7 @@ def _run_tdd(ctx) -> int:
     # double-writing the log.
     proc = subprocess.Popen(loop_cmd, cwd=PROJECT_ROOT,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
+                            text=True, bufsize=1, env=env)
 
     def _pump() -> None:
         assert proc.stdout is not None

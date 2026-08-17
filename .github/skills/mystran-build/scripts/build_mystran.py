@@ -96,19 +96,19 @@ else:
 
 
 def _info(msg: str) -> None:
-    print(f"{_C['cyan']}{_ts()}{_C['reset']} {msg}")
+    print(f"    {_C['cyan']}{_ts()}{_C['reset']} {msg}")
 
 
 def _warn(msg: str) -> None:
-    print(f"{_C['yellow']}{_ts()}{_C['reset']} [WARN] {msg}", file=sys.stderr)
+    print(f"    {_C['yellow']}{_ts()}{_C['reset']} [WARN] {msg}", file=sys.stderr)
 
 
 def _ok(msg: str) -> None:
-    print(f"{_C['green']}{_ts()}{_C['reset']} {msg}")
+    print(f"    {_C['green']}{_ts()}{_C['reset']} {msg}")
 
 
 def _err(msg: str) -> None:
-    print(f"{_C['red']}{_ts()}{_C['reset']} ERROR: {msg}", file=sys.stderr)
+    print(f"    {_C['red']}{_ts()}{_C['reset']} ERROR: {msg}", file=sys.stderr)
 
 
 # ── Compiler flags ────────────────────────────────────────────

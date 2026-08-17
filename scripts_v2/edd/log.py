@@ -80,6 +80,22 @@ def install_tee(log_path: Path) -> None:
 _START_TS = time.monotonic()
 _STEP_TS = time.monotonic()
 
+# When spawned by an EDD run (edd_loop / find_bad_apples / full_cpp_sweep
+# set EDD_ELAPSED before forking tdd_loop), inherit the parent's elapsed
+# clock so the subprocess's output aligns with the global timeline; fall
+# back to this process's own start when the variable is absent.
+_env_elapsed = os.environ.get('EDD_ELAPSED')
+if _env_elapsed:
+    try:
+        _START_TS = time.monotonic() - float(_env_elapsed)
+    except ValueError:
+        pass
+
+
+def elapsed() -> float:
+    """Seconds since the start clock — for cross-process inheritance."""
+    return time.monotonic() - _START_TS
+
 
 def reset_ts() -> None:
     global _START_TS, _STEP_TS
@@ -170,7 +186,7 @@ def verify(ok_flag: bool, msg: str, indent: int = 1) -> None:
 
 
 def agent(label: str, indent: int = 1) -> None:
-    _emit('agent', 'cyan', label, indent)
+    _emit('agent', 'yellow', label, indent)
 
 
 def raw(msg: str) -> None:

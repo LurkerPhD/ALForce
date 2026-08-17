@@ -123,4 +123,4 @@ def run(ctx, reset: bool = False, force: bool = False,
     log.info(f"Converted: {n_ok} / {len(sources)} files have .cpp")
     if pipeline_failed:
         log.info(f"  (excluded {len(pipeline_failed)} pipeline [FAIL] files)")
-    log.ok("F2C COMPLETE", indent=0)
+    log.ok("F2C COMPLETE")

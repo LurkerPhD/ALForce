@@ -98,7 +98,7 @@ def todo_next_entry(ctx) -> str:
               f"需人工确认后标记 done{C['reset']}")
         return EXIT
     ctx.entry = entry
-    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id}\n{'=' * 60}")
+    print(f"\n{'=' * 60}\n    [{ts()}] TDD — {entry.id}\n{'=' * 60}")
     return NEXT
 
 
@@ -114,7 +114,7 @@ def todo_focus_entry(ctx) -> str:
         log.info(f"条目 {entry.id} 状态 = {entry.status},无需处理", indent=0)
         return EXIT
     ctx.entry = entry
-    print(f"\n{'=' * 60}\n[{ts()}] TDD — {entry.id}\n{'=' * 60}")
+    print(f"\n{'=' * 60}\n    [{ts()}] TDD — {entry.id}\n{'=' * 60}")
     return NEXT
 
 

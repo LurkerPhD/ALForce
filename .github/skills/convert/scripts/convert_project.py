@@ -251,7 +251,7 @@ def _stream_subprocess(cmd: list[str], logf, timeout: int | None) -> int:
             t.join()
             logf.write(f"# TIMEOUT after {timeout}s — killed\n")
             logf.flush()
-            print(f"{_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
+            print(f"    {_ts()} {_C['red']}Pipeline TIMEOUT after {timeout}s — killed{_C['reset']}")
             return -1
     t.join()
     return proc.returncode
@@ -262,7 +262,7 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
     """Convert ALL source files via run_pipeline.py. Streams output to
     pipeline.log in real time (tee). Returns log path."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"{_ts()} Running deepf2c pipeline on {len(sources)} source files ...")
+    print(f"    {_ts()} Running deepf2c pipeline on {len(sources)} source files ...")
     cmd = [
         sys.executable, str(RUN_PIPELINE),
         '--to-step', 'transpile',
@@ -289,9 +289,9 @@ def run_pipeline(sources: list[Path], output_dir: Path, cfg: dict,
         returncode = _stream_subprocess(cmd, logf, timeout)
         logf.write(f"# return code: {returncode}\n")
     if returncode != 0:
-        print(f"{_ts()} {_C['red']}Pipeline failed!{_C['reset']} Full output written to {log_path}")
+        print(f"    {_ts()} {_C['red']}Pipeline failed!{_C['reset']} Full output written to {log_path}")
         sys.exit(1)
-    print(f"{_ts()} Pipeline complete — log: {log_path}")
+    print(f"    {_ts()} Pipeline complete — log: {log_path}")
     return log_path
 
 
@@ -348,7 +348,7 @@ def write_failure_logs(project_dir: Path, pipeline_failed: set[str],
             f.write(f"# Total: {len(pipeline_failed)}\n")
             for stem in sorted(pipeline_failed):
                 f.write(f"#   {stem}\n")
-        print(f"{_ts()} Pipeline [FAIL]: {len(pipeline_failed)} files → {failed_log}")
+        print(f"    {_ts()} Pipeline [FAIL]: {len(pipeline_failed)} files → {failed_log}")
 
     if fallback_srcs:
         fb_log = log_dir / 'fallback_files.txt'
@@ -359,7 +359,7 @@ def write_failure_logs(project_dir: Path, pipeline_failed: set[str],
             marker = " [FAIL]" if src.stem in pipeline_failed else ""
             lines.append(f"#   {src.parent.name}/{src.name}{marker}\n")
         fb_log.write_text(''.join(lines))
-        print(f"{_ts()} Fallback: {len(fallback_srcs)} files → {fb_log}")
+        print(f"    {_ts()} Fallback: {len(fallback_srcs)} files → {fb_log}")
 
 
 # ═══════════════════════════════════════════════════════════════

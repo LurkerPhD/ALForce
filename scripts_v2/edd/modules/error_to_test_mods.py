@@ -106,6 +106,7 @@ def et_ctx_prepare(ctx) -> str:
 
 @register
 def et_agent(ctx) -> str:
+    print(f"\n{'=' * 60}\n    [{log.ts()}] error-to-test — {ctx.key}\n{'=' * 60}")
     ctx.verify_attempt = getattr(ctx, 'verify_attempt', 0) + 1
     prompt = et_task_prompt(
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],

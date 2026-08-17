@@ -123,11 +123,13 @@ def test_summary(results) -> str:
         (FORTRAN_BUILD_FAIL, 'FORTRAN_BUILD_FAIL', 'yellow'),
         (BUILD_FAIL, 'BUILD_FAIL', 'red'),
         (TIMEOUT, 'TIMEOUT', 'yellow'),
-        (SKIP, 'SKIP', ''),
+        (SKIP, 'SKIP', 'yellow'),
     ]
     parts = []
     for status, name, color_name in labels:
         n = c.get(status, 0)
         if n:
             parts.append(f"{log.color(f'{n}', color_name)} {name}")
-    return f"{len(results)} tests: " + ', '.join(parts)
+    prefix = log.color(f"{len(results)} tests: ", 'yellow')
+    sep = log.color(', ', 'yellow')
+    return prefix + sep.join(parts)

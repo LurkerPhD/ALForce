@@ -1,0 +1,11 @@
+# gap_contains_ext_proc_call — CALL to external LAPACK routine inside a
+# CONTAINS internal subroutine gets no forward declaration
+# Source: benchmarks/MYSTRAN/Source/LK4/EIG_LANCZOS_ARPACK.f03
+# Prod cycle: EIG_LANCZOS_ARPACK  Failure: BUILD_FAIL
+# Root cause: collect_func_calls / _count_call_args do not traverse the body
+# of CONTAINS internal subroutines (lowered to lambdas), so a CALL inside one
+# is invisible to ForwardDeclPass — no fallback extern declaration is emitted
+# and the generated C++ fails to compile ('dsbtrd_' was not declared).
+# main.f is converted; stubs.f stays Fortran (provides the DSBTRD_ symbol for
+# the Fortran reference and would-be C++ exe).
+main.f

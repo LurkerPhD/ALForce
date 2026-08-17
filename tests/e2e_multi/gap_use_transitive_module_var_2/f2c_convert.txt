@@ -1,0 +1,6 @@
+# Only sub.f90 is converted to C++; b_mod.f90, a_mod.f90 and driver.f90 stay
+# native Fortran — the transitive re-export chain (b_mod <- a_mod) lives
+# entirely in native Fortran while the using unit (sub.f90) is converted.
+# Unlike the sibling gap_use_transitive_module_var, sub.f90 uses a BARE
+# `use a_mod` (no only: list).
+sub.f90

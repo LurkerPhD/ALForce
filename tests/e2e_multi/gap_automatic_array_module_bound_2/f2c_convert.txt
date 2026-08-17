@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors EIG_LANCZOS_ARPACK.f03 converted while SCONTR stays
+# native).  sub.f90 declares a local automatic array whose extent is the
+# arithmetic expression n-1 over the USE-imported module variable n.
+sub.f90

@@ -1,0 +1,241 @@
+"""
+HIR constant-expression → C++ literal rendering (single authority).
+
+Renders a compile-time Fortran constant expression (a PARAMETER initializer,
+or any HIR expression that must fold to a C++ literal) to C++ literal text.
+Two passes previously owned divergent copies of this logic:
+
+* ``ParamCollectPass`` — full coverage (scalar literals, constant
+  binary/unary arithmetic, intrinsic calls via ``FORTRAN_INTRINSIC_TO_C``,
+  HOLLERITH) — used for file-scope PARAMETER definitions;
+* ``ModuleUsePass._hir_param_init_to_cpp`` — scalar literals + unary minus
+  only — used to inline USE-imported module PARAMETER constants at consumer
+  use sites.  That narrower scope silently dropped any module PARAMETER whose
+  initializer was an intrinsic call (e.g. ``CHAR(13)``), leaving the consumer
+  with a bare, undeclared reference.
+
+Both now delegate here so the two paths can never diverge on what a constant
+expression renders to.
+
+The module lives at ``src/`` top level (like ``intrinsics.py`` /
+``type_mapping.py``) because it is shared across the passes/lowering layer
+boundary: ``passes/`` must not import from ``lowering/`` (architecture guard
+``test_passes_never_imports_lowering``) and ``lowering/`` must not import
+from ``passes/``, so the shared renderer sits in the common layer.
+
+Rendering is best-effort: an expression that is not a compile-time constant
+returns ``None`` (never a wrong constant — the caller keeps its historical
+fallback, which fails loudly instead of emitting an incorrect value).
+``param_values`` carries already-resolved named constants (name → rendered
+literal) for ``HirVariable`` folding, mirroring ParamCollectPass' internal
+constant table.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, Optional
+
+from src.hir.nodes import (
+    HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
+)
+from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+
+
+def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
+                           target_cpp_type: Optional[Any] = None) -> Optional[str]:
+    """Resolve a HIR constant expression to a C++ literal string.
+
+    Returns ``None`` when *expr* is not a renderable compile-time constant.
+    """
+    if expr is None:
+        return None
+    if isinstance(expr, HirLiteral):
+        return _resolve_literal(expr, target_cpp_type, param_values)
+    if isinstance(expr, HirVariable):
+        name = expr.name.lower()
+        if param_values and name in param_values:
+            val = param_values[name]
+            return str(val) if val is not None else None
+        return None
+    if isinstance(expr, HirBinaryOp):
+        return _resolve_binary(expr, param_values)
+    if isinstance(expr, HirUnaryOp):
+        return _resolve_unary(expr, param_values)
+    if isinstance(expr, HirFunctionCall):
+        return _resolve_call(expr, param_values)
+    return None
+
+
+def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
+    """Render one scalar PARAMETER literal ``(value, lit_type)`` to C++ text.
+
+    Shared core for both initializer representations — the re-parsed AST path
+    (ModuleUsePass ``_ast_param_init_to_cpp``) and the typed HIR path
+    (``_resolve_literal``) — so the literal rendering can never diverge
+    between external and converted modules.  Returns ``None`` for a literal
+    kind this core does not render (HOLLERITH / COMPLEX are handled by the
+    HIR walker, which needs the full expression node).
+    """
+    lit_type = (lit_type or "").upper()
+    if lit_type == "INTEGER":
+        return str(value)
+    if lit_type in ("REAL", "DOUBLE"):
+        v = re.sub(r'_[a-zA-Z_]\w*$', '', str(value))  # strip KIND suffix
+        if "." not in v and "e" not in v.lower():
+            v += ".0"
+        return v
+    if lit_type == "LOGICAL":
+        sv = str(value).upper()
+        return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
+    if lit_type == "CHARACTER":
+        s = str(value)
+        if (s.startswith("'") and s.endswith("'")) \
+                or (s.startswith('"') and s.endswith('"')):
+            q = s[0]
+            s = s[1:-1].replace(q * 2, q)
+        s = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{s}"'
+    return None
+
+
+def _resolve_literal(expr, target_cpp_type, param_values) -> Optional[str]:
+    """Resolve a HirLiteral to its C++ literal text."""
+    lit_type = (expr.lit_type or "").upper()
+    value = expr.value
+    if lit_type == "HOLLERITH":
+        return _resolve_hollerith(expr, target_cpp_type)
+    if lit_type == "COMPLEX":
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            re_str = resolve_hir_param_expr(value[0], param_values)
+            im_str = resolve_hir_param_expr(value[1], param_values)
+            if re_str is not None and im_str is not None:
+                return f"f2c_complex{{{re_str}, {im_str}}}"
+    rendered = literal_to_cpp(lit_type, value)
+    # Unknown literal kinds fall back to the raw value, matching the
+    # historical HIR renderer; the scalar core itself returns None (no
+    # speculative rendering) for the AST path.
+    return rendered if rendered is not None else str(value)
+
+
+def _resolve_hollerith(expr, target_cpp_type) -> Optional[str]:
+    """Resolve a HOLLERITH literal via ``f2c::hollerith<T>``.
+
+    Payload extraction and the wrapper type name come from the type-mapping
+    authority (``hollerith_chars`` / ``hollerith_type_name`` in
+    ``src/type_mapping.py``); this function only picks the element template
+    type and escapes the payload for the C++ string literal.
+    """
+    from src.type_mapping import hollerith_chars, hollerith_type_name
+    chars = hollerith_chars(str(expr.value))
+    if chars is None:
+        return str(expr.value)
+    template_type = "f2c_integer"
+    if target_cpp_type is not None:
+        ct = target_cpp_type
+        if hasattr(ct, 'element_type'):
+            ct = ct.element_type
+        if hasattr(ct, 'name') and ct.name:
+            template_type = ct.name
+    chars = chars.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{hollerith_type_name(template_type)}("{chars}")'
+
+
+def _has_non_constexpr_dep(expr, param_values: Optional[Dict[str, str]]) -> bool:
+    """True when *expr* references a named constant not yet resolved."""
+    if expr is None:
+        return False
+    if isinstance(expr, HirVariable):
+        name = expr.name.lower()
+        return not param_values or name not in param_values
+    if isinstance(expr, HirBinaryOp):
+        return (_has_non_constexpr_dep(expr.left, param_values)
+                or _has_non_constexpr_dep(expr.right, param_values))
+    if isinstance(expr, HirUnaryOp):
+        return _has_non_constexpr_dep(expr.operand, param_values)
+    return False
+
+
+def _resolve_binary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+    """Resolve a constant HirBinaryOp to its folded C++ literal."""
+    if _has_non_constexpr_dep(expr, param_values):
+        return None
+    op = expr.op.strip()
+    lv = resolve_hir_param_expr(expr.left, param_values)
+    rv = resolve_hir_param_expr(expr.right, param_values)
+    if lv is None or rv is None:
+        return None
+    try:
+        li = int(lv)
+        ri = int(rv)
+        if op == "+":
+            return str(li + ri)
+        if op == "-":
+            return str(li - ri)
+        if op == "*":
+            return str(li * ri)
+        if op == "/":
+            return str(li // ri) if ri != 0 else None
+        if op == "**":
+            return str(li ** ri) if ri >= 0 else None
+    except (ValueError, TypeError):
+        pass
+    try:
+        lf = float(lv)
+        rf = float(rv)
+        if op == "+":
+            return str(lf + rf)
+        if op == "-":
+            return str(lf - rf)
+        if op == "*":
+            return str(lf * rf)
+        if op == "/":
+            return str(lf / rf)
+        if op == "**":
+            return str(lf ** rf)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _resolve_unary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+    """Resolve a constant HirUnaryOp to its folded C++ literal."""
+    op = expr.op.strip()
+    ov = resolve_hir_param_expr(expr.operand, param_values)
+    if ov is None:
+        return None
+    try:
+        oi = int(ov)
+        if op == "-":
+            return str(-oi)
+        if op == "+":
+            return str(oi)
+    except (ValueError, TypeError):
+        pass
+    try:
+        of = float(ov)
+        if op == "-":
+            return str(-of)
+        if op == "+":
+            return str(of)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
+def _resolve_call(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+    """Resolve an intrinsic function call in a constant expression."""
+    name = (expr.name or "").upper()
+    c_name = FORTRAN_INTRINSIC_TO_C.get(name)
+    if not c_name:
+        return None
+    raw_args = []
+    for a in expr.args:
+        inner = getattr(a, 'expr', a)
+        inner_str = resolve_hir_param_expr(inner, param_values)
+        if inner_str is None:
+            return None
+        raw_args.append(inner_str)
+    return f"{c_name}({', '.join(raw_args)})"
+
+

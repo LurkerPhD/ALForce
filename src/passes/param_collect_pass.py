@@ -8,17 +8,16 @@ raw AST dict.
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any
-import re
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppArrayType, CppStringType
+from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppStringType
 from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
 from src.ast_nodes import FortranType
 from src.hir.nodes import (
-    HirDeclaration, HirLiteral, HirVariable, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall,
+    HirDeclaration, HirLiteral,
 )
+from src.param_expr import resolve_hir_param_expr
 
 
 class ParamCollectPass(Pass):
@@ -140,168 +139,18 @@ class ParamCollectPass(Pass):
         ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
 
-    @staticmethod
-    def _fortran_char_to_cpp(s: str) -> str:
-        if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
-            quote = s[0]
-            s = s[1:-1]
-            s = s.replace(quote * 2, quote)
-        s = s.replace("\\", "\\\\").replace('"', '\\"')
-        return s
-
-    def _has_non_constexpr_dep(self, expr) -> bool:
-        if expr is None:
-            return False
-        if isinstance(expr, HirVariable):
-            name = expr.name.lower()
-            return name not in self._param_values
-        if isinstance(expr, HirBinaryOp):
-            return self._has_non_constexpr_dep(expr.left) or self._has_non_constexpr_dep(expr.right)
-        if isinstance(expr, HirUnaryOp):
-            return self._has_non_constexpr_dep(expr.operand)
-        return False
-
     def _resolve_hir_expr(self, expr, flags, target_cpp_type: Optional[Any] = None) -> str:
         """Resolve a PARAMETER initializer expression to a C++ literal string.
 
-        Operates on HIR expression nodes, not raw AST dicts.
+        Operates on HIR expression nodes, not raw AST dicts.  Rendering
+        itself lives in the shared ``src/param_expr`` module (the
+        single authority for HIR constant-expression rendering — reused by
+        ModuleUsePass for USE-imported module PARAMETER inlining), so the
+        file-scope and cross-file paths can never diverge on what a constant
+        expression renders to.
         """
         if expr is None:
             return ""
-        if isinstance(expr, HirLiteral):
-            return self._resolve_literal_expr(expr, flags, target_cpp_type)
-        if isinstance(expr, HirVariable):
-            name = expr.name.lower()
-            if name in self._param_values:
-                val = self._param_values[name]
-                if val is not None:
-                    return str(val)
-                return name
-            return ""
-        if isinstance(expr, HirBinaryOp):
-            return self._resolve_binary_expr(expr, flags)
-        if isinstance(expr, HirUnaryOp):
-            return self._resolve_unary_expr(expr, flags)
-        if isinstance(expr, HirFunctionCall):
-            return self._resolve_call_expr(expr, flags)
-        return ""
-
-    def _resolve_literal_expr(self, expr, flags, target_cpp_type) -> str:
-        """Resolve a HirLiteral PARAMETER initializer to a C++ literal."""
-        lit_type = expr.lit_type
-        value = expr.value
-        if lit_type in ("INTEGER",):
-            return str(value)
-        if lit_type in ("REAL", "DOUBLE"):
-            v = str(value)
-            if "." not in v and "e" not in v.lower():
-                v += ".0"
-            return v
-        if lit_type == "LOGICAL":
-            sv = str(value).upper()
-            return "true" if sv in (".TRUE.", ".T.", "TRUE") else "false"
-        if lit_type == "CHARACTER":
-            return f'"{self._fortran_char_to_cpp(str(value))}"'
-        if lit_type == "HOLLERITH":
-            return self._resolve_hollerith_literal(expr, target_cpp_type)
-        if lit_type == "COMPLEX":
-            if isinstance(value, (list, tuple)) and len(value) >= 2:
-                re_str = self._resolve_hir_expr(value[0], flags)
-                im_str = self._resolve_hir_expr(value[1], flags)
-                if re_str and im_str:
-                    return f"f2c_complex{{{re_str}, {im_str}}}"
-        return str(value)
-
-    def _resolve_hollerith_literal(self, expr, target_cpp_type) -> str:
-        """Resolve a HOLLERITH literal via ``f2c::hollerith<T>``."""
-        h_str = str(expr.value)
-        m = re.match(r'(\d+)[Hh](.*)', h_str)
-        if not m:
-            return str(expr.value)
-        count = int(m.group(1))
-        chars = m.group(2)[:count]
-        chars = chars.replace("\\", "\\\\").replace('"', '\\"')
-        template_type = "f2c_integer"
-        if target_cpp_type is not None:
-            ct = target_cpp_type
-            if isinstance(ct, CppArrayType):
-                ct = ct.element_type
-            if isinstance(ct, CppFundamentalType) and ct.name:
-                template_type = ct.name
-        return f'f2c::hollerith<{template_type}>("{chars}")'
-
-    def _resolve_binary_expr(self, expr, flags) -> str:
-        """Resolve a constant HirBinaryOp PARAMETER initializer."""
-        if self._has_non_constexpr_dep(expr):
-            return ""
-        op = expr.op.strip()
-        lv = self._resolve_hir_expr(expr.left, flags)
-        rv = self._resolve_hir_expr(expr.right, flags)
-        try:
-            li = int(lv)
-            ri = int(rv)
-            if op == "+":
-                return str(li + ri)
-            if op == "-":
-                return str(li - ri)
-            if op == "*":
-                return str(li * ri)
-            if op == "/":
-                return str(li // ri) if ri != 0 else ""
-            if op == "**":
-                return str(li ** ri) if ri >= 0 else ""
-        except (ValueError, TypeError):
-            pass
-        try:
-            lf = float(lv)
-            rf = float(rv)
-            if op == "+":
-                return str(lf + rf)
-            if op == "-":
-                return str(lf - rf)
-            if op == "*":
-                return str(lf * rf)
-            if op == "/":
-                return str(lf / rf)
-            if op == "**":
-                return str(lf ** rf)
-        except (ValueError, TypeError):
-            pass
-        return ""
-
-    def _resolve_unary_expr(self, expr, flags) -> str:
-        """Resolve a constant HirUnaryOp PARAMETER initializer."""
-        op = expr.op.strip()
-        ov = self._resolve_hir_expr(expr.operand, flags)
-        try:
-            oi = int(ov)
-            if op == "-":
-                return str(-oi)
-            if op == "+":
-                return str(oi)
-        except (ValueError, TypeError):
-            pass
-        try:
-            of = float(ov)
-            if op == "-":
-                return str(-of)
-            if op == "+":
-                return str(of)
-        except (ValueError, TypeError):
-            pass
-        return ""
-
-    def _resolve_call_expr(self, expr, flags) -> str:
-        """Resolve an intrinsic function call in a PARAMETER expression."""
-        name = expr.name.upper()
-        from src.intrinsics import FORTRAN_INTRINSIC_TO_C
-        c_name = FORTRAN_INTRINSIC_TO_C.get(name)
-        if not c_name:
-            return ""
-        raw_args = []
-        for a in expr.args:
-            inner = getattr(a, 'expr', a)
-            raw_args.append(self._resolve_hir_expr(inner, flags))
-        if all(raw_args):
-            return f"{c_name}({', '.join(raw_args)})"
-        return ""
+        return resolve_hir_param_expr(
+            expr, param_values=self._param_values,
+            target_cpp_type=target_cpp_type) or ""

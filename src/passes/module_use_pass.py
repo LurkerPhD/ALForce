@@ -17,7 +17,6 @@ Populates:
 
 from __future__ import annotations
 import os
-import re
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -35,6 +34,7 @@ from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
 )
+from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import is_fortran_file, is_free_format
 
 
@@ -911,55 +911,52 @@ class ModuleUsePass(Pass):
 
         HIR mirror of ``_ast_param_init_to_cpp`` for converted modules, whose
         PARAMETER initializers are already typed HIR expressions (rather than
-        the raw AST a re-parsed external module yields).  Same inline scope:
-        scalar literals and simple unary negation only; anything more complex
-        returns ``(None, "")`` so the caller keeps the historical file-scope
-        path instead of emitting a wrong constant.
+        the raw AST a re-parsed external module yields).  Rendering is
+        delegated to the shared ``src/param_expr`` authority (the
+        same renderer ParamCollectPass uses for file-scope PARAMETERs), so a
+        converted module PARAMETER whose initializer is an intrinsic call
+        (e.g. ``CHAR(13)``) inlines at consumer use sites exactly like a
+        scalar-literal one.  Anything not renderable returns ``(None, "")``
+        so the caller keeps the historical path (a loud failure) instead of
+        emitting a wrong constant.
         """
         if init_expr is None:
             return None, ""
-        if isinstance(init_expr, HirUnaryOp):
-            if (init_expr.op or "").strip() != "-":
-                return None, ""
-            inner_str, lit_type = self._hir_param_init_to_cpp(init_expr.operand)
-            if inner_str is None or inner_str.startswith("-"):
-                return None, ""
-            return "-" + inner_str, lit_type
-        if not isinstance(init_expr, HirLiteral):
+        init_str = resolve_hir_param_expr(init_expr)
+        if init_str is None:
             return None, ""
-        return self._param_init_literal_to_cpp(
-            init_expr.lit_type, init_expr.value)
+        return init_str, self._infer_hir_param_lit_type(init_expr)
+
+    @staticmethod
+    def _infer_hir_param_lit_type(expr) -> str:
+        """Infer the initializer's own Fortran kind for ABI normalization.
+
+        The DECLARATION's storage type (``cpp_type``) is the semantic
+        authority for a named constant's kind (see
+        ``_normalize_param_lit_type``); this helper only classifies the
+        initializer's own kind so the normalization has a starting point.
+        """
+        if isinstance(expr, HirLiteral):
+            return (expr.lit_type or "").upper()
+        if isinstance(expr, HirUnaryOp):
+            return ModuleUsePass._infer_hir_param_lit_type(expr.operand)
+        return ""
 
     @staticmethod
     def _param_init_literal_to_cpp(lit_type: str, value: Any
                                    ) -> Tuple[Optional[str], str]:
         """Render one PARAMETER literal ``(value, lit_type)`` to a C++ literal.
 
-        Shared core for ``_ast_param_init_to_cpp`` (external module, re-parsed
-        AST) and ``_hir_param_init_to_cpp`` (converted module, typed HIR) — the
-        literal rendering is identical once the node's ``lit_type``/``value``
-        are extracted, so it must not be duplicated.
+        Delegates to the shared ``src/param_expr.literal_to_cpp`` — the
+        single authority for scalar-literal rendering shared with the HIR
+        renderer (``_hir_param_init_to_cpp``) — so the AST and HIR paths can
+        never diverge on how a literal renders.
         """
-        lit_type = (lit_type or "").upper()
-        if lit_type == "INTEGER":
-            return str(value), "INTEGER"
-        if lit_type in ("REAL", "DOUBLE"):
-            v = re.sub(r'_[a-zA-Z_]\w*$', '', str(value))  # strip KIND suffix
-            if "." not in v and "e" not in v.lower():
-                v += ".0"
-            return v, lit_type
-        if lit_type == "LOGICAL":
-            sv = str(value).upper()
-            return ("true" if sv in (".TRUE.", ".T.", "TRUE") else "false"), "LOGICAL"
-        if lit_type == "CHARACTER":
-            s = str(value)
-            if (s.startswith("'") and s.endswith("'")) \
-                    or (s.startswith('"') and s.endswith('"')):
-                q = s[0]
-                s = s[1:-1].replace(q * 2, q)
-            s = s.replace("\\", "\\\\").replace('"', '\\"')
-            return f'"{s}"', "CHARACTER"
-        return None, ""
+        from src.param_expr import literal_to_cpp
+        rendered = literal_to_cpp(lit_type, value)
+        if rendered is None:
+            return None, ""
+        return rendered, (lit_type or "").upper()
 
     @staticmethod
     def _normalize_param_lit_type(cpp_type, lit_type: str) -> str:

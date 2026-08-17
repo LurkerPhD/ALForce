@@ -207,6 +207,10 @@ FORTRAN_INTRINSIC_TO_C = {
     "_SSCANF":        "f2c::sscanf",
     "_INQUIRE_FILE":   "f2c::inquire_file",
     "_INQUIRE":        "f2c::inquire",
+    # PROGRAM entry helper: the weak `main` forwarding to MAIN__ stages
+    # command-line arguments via this runtime hook (IARGC/GETARG observe
+    # them).  Not a Fortran intrinsic — emitted by the PROGRAM lowering.
+    "_INIT_COMMAND_ARGS": "f2c::init_command_args",
 }
 
 # ── Runtime arithmetic primitives (not Fortran intrinsics) ────────

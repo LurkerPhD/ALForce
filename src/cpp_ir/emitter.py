@@ -1388,7 +1388,7 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             # command-line arguments before forwarding so IARGC/GETARG
             # intrinsics observe them.
             lines.append("__attribute__((weak)) int main(int argc, char** argv) {")
-            lines.append("    f2c::init_command_args(argc, argv);")
+            lines.append(f"    {_RN('_INIT_COMMAND_ARGS')}(argc, argv);")
             lines.append(f"    {_emit_function_name(func)}();")
             lines.append("    return 0;")
             lines.append("}")

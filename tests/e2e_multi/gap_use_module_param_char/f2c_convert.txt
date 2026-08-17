@@ -1,0 +1,5 @@
+# mod.f (module) and subs.f (consumer) are both converted so the
+# cross-file module PARAMETER reference reproduces: subs.cpp references
+# bare `cr13` which mod.h never exports → compile error.
+mod.f
+subs.f

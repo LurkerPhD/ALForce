@@ -424,12 +424,18 @@ def bisect_batch_classify(ctx) -> str:
                 if outcome == 'done':
                     # The fix flow left the stem as WIP and may have
                     # reconverted after modifying src/.  Put it back into
-                    # the suspect population so this bisect re-tests it
-                    # with the repaired source.
+                    # the suspect population AND at the front of the build
+                    # queue so this bisect re-tests it immediately with the
+                    # repaired source.  Re-queueing via the layer queue
+                    # alone would bury it behind every earlier dependency
+                    # layer (observed: a fixed layer-4 stem was not re-tested
+                    # for 1.5h while deeper batches consumed the queue).
                     if key not in ctx.suspect:
                         ctx.suspect.append(key)
+                    ctx.batch_queue.append(
+                        ([key], ctx.batch_level, None))
                     ctx.layer_queue = _build_layer_queue(ctx)
-                    log.ok(f"{key} fix done — re-queued for verification")
+                    log.ok(f"{key} fix done — re-verifying immediately")
                     return NEXT
                 if outcome == 'retry':
                     log.warn(f"{key} fix needs retry — keeping suspect")

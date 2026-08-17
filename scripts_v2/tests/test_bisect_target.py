@@ -195,7 +195,9 @@ def test_bisect_layer_start_defers_blocked_producer(tmp_path):
 
 def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
     """With --fix, an isolated bad apple runs the EDD fix flow and is
-    re-queued for verification instead of being reported as bad."""
+    re-queued for immediate re-verification instead of being reported as
+    bad (the fixed stem goes to the FRONT of the build queue, not the back
+    of the dependency-ordered layer queue)."""
     status = {'mis/a.f': 'TODO'}
     deps = dependency.ModuleDependencies(order=list(status))
 
@@ -209,6 +211,7 @@ def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
     ctx = Ctx()
     ctx.target_dir = tmp_path
     ctx.batch = ['mis/a.f']
+    ctx.batch_level = 3
     ctx.build_ok = False
     ctx.output = 'build failed'
     ctx.fail_details = ''
@@ -219,11 +222,14 @@ def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
     ctx.deps = deps
     ctx.args = Args()
     ctx.log_path = tmp_path / 'bad.log'
+    ctx.batch_queue = []
 
     monkeypatch.setattr(bm, '_fix_bad_stem', lambda c, k: 'done')
     assert bm.bisect_batch_classify(ctx) == NEXT
     assert 'mis/a.f' in ctx.suspect
     assert 'mis/a.f' not in ctx.bad
+    # pop() takes from the end, so the appended singleton is the next build.
+    assert ctx.batch_queue == [(['mis/a.f'], 3, None)]
 
 
 # ── origin/baseline requirement ───────────────────────────────

@@ -1103,16 +1103,20 @@ def _emit_header_global_vars(tu, lines) -> None:
                 f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
                 f"{_global_var_name(gv)};")
             continue
-        # Extern+init → extern declaration only (definition lives in .cpp).
-        if gv.is_extern and gv.init:
-            lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
-            continue
-        # External-module array (module_name set → the defining module stays
-        # native Fortran): its storage is flat column-major data, not an
-        # f2c::arr object.  Declare it as a raw C array of the element type so
-        # the mangled F2C_ABI_MODULE symbol resolves against the Fortran
-        # object byte-identically.  When every extent is an integer literal the
-        # flat size is written statically; otherwise an extent is a symbol
+        # Module explicit-shape array (module_name set → the defining module
+        # provides the symbol): its linker symbol is flat column-major data,
+        # not an f2c::arr object — the Fortran ABI for an explicit-shape
+        # module variable, whether the module is converted or stays native.
+        # Declare it as a raw C array of the element type so the mangled
+        # F2C_ABI_MODULE symbol resolves against the Fortran object byte-
+        # identically.  This is the single view for a module explicit-shape
+        # array; the module's own header and every using unit's extern
+        # declaration must match it (gap_module_explicit_shape_arr_decl_conflict).
+        # Checked before the generic extern+init branch: the module's own
+        # declaration carries a definition-side init marker but must still
+        # render as a plain flat-array extern (the definition lives in the
+        # module's .cpp).  When every extent is an integer literal the flat
+        # size is written statically; otherwise an extent is a symbol
         # (e.g. a PARAMETER in the native module), whose value this translation
         # unit does not know, so declare an array of unknown bound — the body
         # already references it through a flat `[]` subscript, which pointer
@@ -1125,6 +1129,10 @@ def _emit_header_global_vars(tu, lines) -> None:
                     f"{prefix}{elem} {_global_var_name(gv)}[{size_expr}];")
             else:
                 lines.append(f"{prefix}{elem} {_global_var_name(gv)}[];")
+            continue
+        # Extern+init → extern declaration only (definition lives in .cpp).
+        if gv.is_extern and gv.init:
+            lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)};")
             continue
         if isinstance(gv_type, CppArrayType) and gv_type.extents:
             dim_args = ", ".join(gv_type.extents)
@@ -1290,6 +1298,23 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         lines.append(
             f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
             f"{_global_var_name(gv)} = {{}};")
+        return
+    # Module explicit-shape array: the symbol is flat column-major data — the
+    # Fortran ABI for explicit-shape module variables, whether the defining
+    # module is converted or stays native.  A raw C array definition keeps the
+    # layout byte-identical with the native Fortran object (and with the
+    # flat-array extern declaration every using unit emits,
+    # gap_module_explicit_shape_arr_decl_conflict).  No init → zero-initialized
+    # static storage, matching Fortran's default.
+    if (isinstance(gv_type, CppArrayType) and gv_type.extents
+            and gv.module_name and not gv_type.is_assumed_shape):
+        size_expr = " * ".join(gv_type.extents)
+        init_suffix = ""
+        if gv.init and gv.init != "{0}":
+            init_suffix = f" = {gv.init}"
+        lines.append(
+            f"{prefix}{emit_type(gv_type.element_type)} "
+            f"{_global_var_name(gv)}[{size_expr}]{init_suffix};")
         return
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
         dim_args = ", ".join(gv_type.extents)

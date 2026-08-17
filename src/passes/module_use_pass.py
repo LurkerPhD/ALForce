@@ -81,7 +81,7 @@ class ModuleUsePass(Pass):
         # owning module) — the converted analogue of
         # ``external_module_vars``, resolved the same way.
         converted_exports = self._build_converted_module_exports(
-            h_units, module_vars, external_module_vars)
+            h_units, module_vars, external_module_vars, module_visibility)
 
         for hu in h_units:
             self._scan_hir_use(hu, module_use_map, module_rename_map,
@@ -151,6 +151,28 @@ class ModuleUsePass(Pass):
                         name=mname, cpp_name=mname)
         return module_vars, module_visibility
 
+    @staticmethod
+    def _var_visibility(vname: str, is_private: bool, is_public: bool,
+                        default_private: bool, explicit_public: Set[str],
+                        explicit_private: Set[str]) -> str:
+        """Resolve one module variable's PRIVATE/PUBLIC visibility.
+
+        Single semantic authority for module visibility (shared by the
+        converted-module HIR path and the external-module AST path):
+        a PRIVATE/PUBLIC attribute on the declaration wins, then an explicit
+        ``private ::`` / ``public ::`` name list, then the module default
+        (bare ``private``/``public`` statement).
+        """
+        if is_private:
+            return "private"
+        if is_public:
+            return "public"
+        if vname in explicit_private:
+            return "private"
+        if vname in explicit_public:
+            return "public"
+        return "private" if default_private else "public"
+
     def _record_module_var(self, sym, stmt, visibility, info_list, ctx,
                            default_private, explicit_public,
                            explicit_private) -> None:
@@ -159,17 +181,12 @@ class ModuleUsePass(Pass):
         # PRIVATE attribute on the declaration (captured onto the symbol by
         # SymbolCollectorPass, or still in the raw attributes at unit-test
         # level); a PUBLIC attribute wins over the module default.
-        if getattr(sym, 'is_private', False) \
-                or "PRIVATE" in [a.upper() for a in stmt.attributes]:
-            visibility[vname] = "private"
-        elif getattr(sym, 'is_public', False):
-            visibility[vname] = "public"
-        elif vname in explicit_private:
-            visibility[vname] = "private"
-        elif vname in explicit_public:
-            visibility[vname] = "public"
-        else:
-            visibility[vname] = "private" if default_private else "public"
+        visibility[vname] = self._var_visibility(
+            vname,
+            bool(getattr(sym, 'is_private', False))
+            or "PRIVATE" in [a.upper() for a in stmt.attributes],
+            bool(getattr(sym, 'is_public', False)),
+            default_private, explicit_public, explicit_private)
         gs = ctx.global_symbols
         gs_sym = gs.lookup_global(vname)
         cpp_type = None
@@ -542,6 +559,10 @@ class ModuleUsePass(Pass):
             structs: Dict[str, CppStructDef] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
                 structs[sname] = sdef
+            # Own declarations first, then re-exports, THEN the PRIVATE
+            # filter: a PUBLIC variable's CHARACTER length may reference a
+            # PRIVATE named constant, and ``_resolve_char_lengths`` needs
+            # the full set to resolve it.
             for var, info in (mod_info.get("vars") or {}).items():
                 info = dict(info)
                 info["owner"] = mname
@@ -561,6 +582,14 @@ class ModuleUsePass(Pass):
                         # module's name.
                         exports.setdefault(var, info)
             self._resolve_char_lengths(exports)
+            # Only PUBLIC entities belong to the module's export set — a
+            # PRIVATE variable is inaccessible to USE association (F2018
+            # 8.4.1.2), so it must never be imported by a bare ``USE`` and
+            # shadow a same-named local in the using unit
+            # (gap_bare_use_imports_private_var).
+            visibility = mod_info.get("visibility") or {}
+            exports = {var: info for var, info in exports.items()
+                       if visibility.get(var, "public") != "private"}
             memo[mname] = (exports, structs)
             return (exports, structs)
 
@@ -671,12 +700,16 @@ class ModuleUsePass(Pass):
     def _scan_module_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
         """Parse one unconverted Fortran file; return ``{module → module_info}``.
 
-        Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...]}``.
+        Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...],
+        "structs": ..., "visibility": {var → "public"|"private"}}``.
         Each ``info`` is ``{cpp_type, is_parameter, init_value, lit_type}``;
         for PARAMETER constants ``init_value`` holds the inlined C++ literal
         (``None`` when the initializer is not a scalar literal).  The ``uses``
         list is the module's own USE statements, used by the caller to resolve
-        transitive re-exports down to their owning module.
+        transitive re-exports down to their owning module.  ``visibility`` is
+        the per-name PRIVATE/PUBLIC visibility of the module's own
+        declarations, resolved by ``_var_visibility`` — the AST analogue of
+        ``module_visibility`` in ``_collect_module_vars``.
         """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
@@ -709,6 +742,17 @@ class ModuleUsePass(Pass):
             vars_: Dict[str, Any] = {}
             uses: List[Any] = []
             structs: Dict[str, CppStructDef] = {}
+            # Per-name PRIVATE/PUBLIC visibility (the AST analogue of the
+            # converted-module ``module_visibility`` computed by
+            # ``_collect_module_vars``) — the external-module export set
+            # must exclude PRIVATE entities, which are inaccessible to USE
+            # association (gap_bare_use_imports_private_var).
+            default_private = bool(getattr(unit, 'private_default', False))
+            explicit_public = {n.lower() for n in
+                               getattr(unit, 'public_names', [])}
+            explicit_private = {n.lower() for n in
+                                getattr(unit, 'private_names', [])}
+            visibility: Dict[str, str] = {}
             for stmt in getattr(unit, 'body', []):
                 if isinstance(stmt, _ASTUse):
                     uses.append(stmt)
@@ -732,6 +776,9 @@ class ModuleUsePass(Pass):
                     vname = (getattr(vi, 'name', '') or '').lower()
                     if not vname:
                         continue
+                    visibility[vname] = self._var_visibility(
+                        vname, "PRIVATE" in stmt_attrs, "PUBLIC" in stmt_attrs,
+                        default_private, explicit_public, explicit_private)
                     dims = list(getattr(vi, 'dimension', []) or stmt.dimension or [])
                     # Derived-type names are case-insensitive in Fortran, but
                     # the re-emitted C++ struct is lower-cased (see
@@ -797,7 +844,8 @@ class ModuleUsePass(Pass):
                         "length_name": length_name,
                         "length_inquiry": bool(getattr(stmt, 'length_inquiry', False)),
                     }
-            result[mname] = {"vars": vars_, "uses": uses, "structs": structs}
+            result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
+                             "visibility": visibility}
         return result
 
     @staticmethod
@@ -819,7 +867,8 @@ class ModuleUsePass(Pass):
         return CppStructDef(name=name, members=members)
 
     def _build_converted_module_exports(self, h_units, module_vars,
-                                        external_module_vars) -> dict:
+                                        external_module_vars,
+                                        module_visibility) -> dict:
         """Transitive public-entity set of each CONVERTED module.
 
         A module's public entities are its own declarations PLUS every
@@ -847,10 +896,18 @@ class ModuleUsePass(Pass):
                 return {}  # unknown / USE cycle → degrade to no exports
             visiting.add(mname)
             result: Dict[str, dict] = {}
-            # Own declarations → owner is this module itself.
+            # Own declarations → owner is this module itself.  PRIVATE
+            # entities are not part of the module's export set (F2018
+            # 8.4.1.2) — same visibility rule as the external-module
+            # resolution in ``_collect_external_module_vars``, so a bare
+            # cross-file ``USE`` cannot import a PRIVATE member
+            # (gap_bare_use_imports_private_var).
+            vis = module_visibility.get(mname, {})
             for mv in module_vars.get(mname, []):
                 vname = mv.get("name")
                 if not vname or mv.get("cpp_type") is None:
+                    continue
+                if vis.get(vname, "public") == "private":
                     continue
                 info = dict(mv)
                 info["owner"] = mname
@@ -884,9 +941,11 @@ class ModuleUsePass(Pass):
         """True when a USE statement makes ``var`` accessible in the using unit.
 
         For an ``ONLY:`` list only the listed/renamed original names are
-        imported; without ``ONLY`` every public name is imported (external
-        modules do not track per-name PRIVATE visibility, matching the
-        historical external-module resolution).
+        imported; without ``ONLY`` every public name is imported.  PRIVATE
+        visibility is resolved upstream, when a module's export set is
+        assembled (``_collect_external_module_vars`` /
+        ``_build_converted_module_exports``) — an export set never contains
+        a PRIVATE entity, so a bare ``USE`` cannot import one.
         """
         rename_pairs = getattr(use, 'rename_pairs', []) or []
         only_flag = getattr(use, 'only_flag', False)

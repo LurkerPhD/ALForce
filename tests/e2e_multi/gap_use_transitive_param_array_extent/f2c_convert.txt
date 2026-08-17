@@ -1,0 +1,6 @@
+# Only the three Fortran files defining/using METYPE are converted to C++;
+# driver.f90 stays native Fortran (mirrors OFP3_ELFE_2D.f90 converted while
+# SCONTR.f03 / MODEL_STUF.f03 stay native in the MYSTRAN pipeline).
+mod_a.f90
+mod_b.f90
+sub.f90

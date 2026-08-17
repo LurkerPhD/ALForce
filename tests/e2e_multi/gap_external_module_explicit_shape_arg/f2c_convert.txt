@@ -1,0 +1,6 @@
+# Only USE_STRN.f90 and MOD.f90 (defining module) are converted by the
+# pipeline; PRIN_3D.f90 (callee) and DRIVER.f90 (entry) stay native Fortran —
+# mirrors SOLID_STRAIN_OUTPUTS.f90 + MODEL_STUF.f03 converted together while
+# PRINCIPAL_3D.f90 stays native.
+MOD.f90
+USE_STRN.f90

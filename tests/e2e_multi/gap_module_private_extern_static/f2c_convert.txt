@@ -1,0 +1,6 @@
+# mod.f90 + sub.f90 都传给 pipeline（module 符号表填充 + sub.cpp 需 include
+# mod.h 触发 extern/static 冲突）。mixed build 中 mod.f90 保持 native
+# Fortran（见 CMakeLists.txt），sub.cpp 编译报
+#   'i' was declared 'extern' and later 'static' → BUILD_FAIL。
+mod.f90
+sub.f90

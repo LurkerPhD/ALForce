@@ -1,0 +1,6 @@
+# mod.f90 + sub.f90 都传给 pipeline（module 符号表填充，mirrors SCONTR.f03 +
+# LINK0.f90 同时转换）。mixed build 中 mod.f90 保持 native Fortran
+# （见 CMakeLists.txt），sub.cpp 内部过程假参 shape 引用裸名 meldts →
+# BUILD_FAIL。
+mod.f90
+sub.f90

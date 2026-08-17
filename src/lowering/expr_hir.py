@@ -641,6 +641,13 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     imported array is referenced.  ``:`` (all elements) resolves to the
     imported array's own extent — the defining module stays native, so the
     per-unit symbol table has no dimensions for it.
+
+    A USE-imported external-module ALLOCATABLE/POINTER (deferred-shape) array
+    is a native-Fortran descriptor (``f2c::fortran_array``) whose extents /
+    lower bounds exist only at runtime: its section lowers to the descriptor's
+    own ``.slice()`` (the same mangled base), and ``:`` becomes the runtime
+    full-range marker ``{0, 0}`` (end==0 → ubound, start==0 → lbound) because
+    no compile-time extent exists to expand it to a literal.
     """
     slice_args: List[str] = []
     name = resolve_rename(expr.name.lower(), ctx)
@@ -648,6 +655,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
+    is_descriptor = isinstance(ext_cat, _CAT) and ext_cat.is_assumed_shape
     extents = ext_cat.extents if isinstance(ext_cat, _CAT) else []
     lbs = (ext_cat.lower_bounds if isinstance(ext_cat, _CAT)
            and ext_cat.lower_bounds else [])
@@ -659,24 +667,29 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                 hi_s = hi.render() if hi else "1"
             else:
                 # : (all elements) → full range [lb, lb+extent-1] for an
-                # external-module bare array (its raw slice offsets by lb).
-                # Authority order: the imported array's own cpp_type extents
-                # (native module — no per-unit symbol) before the unit's
-                # symbol.  ``_lb_s`` defaults to "1" so a local array's ':'
-                # (no extents/lbs) still emits lo=1.
-                hi_s = "1"
-                _lb_s = lbs[dim_pos] if dim_pos < len(lbs) else "1"
-                if extents and dim_pos < len(extents) \
-                        and str(extents[dim_pos]):
-                    _ext_s = str(extents[dim_pos])
-                    hi_s = f"({_ext_s})+({_lb_s})-1"
-                elif sym and sym.is_array and hasattr(sym, 'dimensions'):
-                    dims = sym.dimensions
-                    if dim_pos < len(dims):
-                        d = dims[dim_pos]
-                        if d.upper is not None:
-                            hi_s = str(d.upper)
-            lo_s = lo.render() if lo else _lb_s
+                # external-module bare array (its raw slice offsets by lb);
+                # a descriptor's extents are runtime-only, so ':' becomes the
+                # runtime full-range marker {0, 0}.  Authority order: the
+                # imported array's own cpp_type extents (native module — no
+                # per-unit symbol) before the unit's symbol.  ``_lb_s``
+                # defaults to "1" so a local array's ':' (no extents/lbs)
+                # still emits lo=1.
+                if is_descriptor:
+                    hi_s = "0"
+                else:
+                    hi_s = "1"
+                    _lb_s = lbs[dim_pos] if dim_pos < len(lbs) else "1"
+                    if extents and dim_pos < len(extents) \
+                            and str(extents[dim_pos]):
+                        _ext_s = str(extents[dim_pos])
+                        hi_s = f"({_ext_s})+({_lb_s})-1"
+                    elif sym and sym.is_array and hasattr(sym, 'dimensions'):
+                        dims = sym.dimensions
+                        if dim_pos < len(dims):
+                            d = dims[dim_pos]
+                            if d.upper is not None:
+                                hi_s = str(d.upper)
+            lo_s = lo.render() if lo else ("0" if is_descriptor else _lb_s)
             # Stride
             if len(i) > 2 and i[2] is not None:
                 step = lower_expr(i[2], ctx)
@@ -701,6 +714,12 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             raw_extents=[str(e) for e in extents],
             raw_lower_bounds=[str(b) for b in (ext_cat.lower_bounds
                                                or (["1"] * len(extents)))])
+    # USE-imported external-module deferred-shape array: native descriptor —
+    # its own .slice() (mangled base + runtime full-range markers).
+    if is_descriptor:
+        return CppSliceRef(
+            name=ext_info["name"], module_name=ext_info["module"],
+            slices=slice_args)
     return CppSliceRef(name=safe_name, slices=slice_args)
 
 

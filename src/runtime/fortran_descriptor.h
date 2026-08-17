@@ -30,6 +30,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <type_traits>
+// slice() returns f2c::arr<T,1> views for arithmetic expressions — the
+// unified array type must be visible before the descriptor header is used.
+#include "array_v2.h"
 
 namespace f2c {
 
@@ -105,6 +108,138 @@ struct fortran_array {
         T* b = base();
         ptrdiff_t n = size();
         for (ptrdiff_t i = 0; i < n; ++i) b[i] = v;
+    }
+
+    // ── Array-section (triplet) slices ─────────────────────────
+    // A section of a native-Fortran descriptor (``a(i, :)``) lowers to
+    // ``.slice({i, i}, {0, 0})`` — the same range syntax as ``f2c::arr``'s
+    // ``slice``.  A deferred-shape array's extents / lower bounds exist only
+    // at runtime, so the generated C++ cannot expand ':' to compile-time
+    // literals the way ``f2c::arr`` does; instead a 0 bound means "run to
+    // the runtime bound" (end==0 → ubound, start==0 → lbound).  A
+    // deferred-shape array's legal indices are ≥ lbound (1 by default), so
+    // 0 is never a real index.  The returned view is writeable (operator=
+    // broadcasts / copies element-wise in column-major order) and usable in
+    // arithmetic expressions (returns arr<T,1>).
+    template <int R>
+    struct slice_view {
+        fortran_array* _arr;
+        int _start[R], _end[R], _step[R];
+
+        slice_view(fortran_array* arr, const range (&rs)[R]) : _arr(arr) {
+            for (int k = 0; k < R; ++k) {
+                ptrdiff_t lb = arr->_lbound(k);
+                ptrdiff_t ub = lb + arr->_extent(k) - 1;
+                _start[k] = rs[k].start == 0 ? (int)lb : rs[k].start;
+                _end[k]   = rs[k].end   == 0 ? (int)ub : rs[k].end;
+                _step[k]  = rs[k].step;
+            }
+        }
+
+        ptrdiff_t size() const {
+            ptrdiff_t n = 1;
+            for (int k = 0; k < R; ++k)
+                n *= (_end[k] - _start[k]) / _step[k] + 1;
+            return n;
+        }
+
+        // Column-major element-wise traversal (innermost dim varies fastest),
+        // addressing through the descriptor's own strides so non-contiguous
+        // views are covered too.
+        template <typename Fn>
+        void _each(Fn&& fn) const {
+            ptrdiff_t idx[Rank] = {0};
+            for (int k = 0; k < R; ++k) idx[k] = _start[k];
+            while (true) {
+                ptrdiff_t off = 0;
+                for (int k = 0; k < R; ++k)
+                    off += (idx[k] - _arr->_lbound(k)) * _arr->_stride_elems(k);
+                fn(_arr->base() + off);
+                int k = 0;
+                while (k < R) {
+                    idx[k] += _step[k];
+                    if (idx[k] <= _end[k]) break;
+                    idx[k] = _start[k];
+                    ++k;
+                }
+                if (k >= R) break;
+            }
+        }
+
+        // Element-wise write-back (column-major; src is a 1-based arr).
+        slice_view& operator=(const arr<T, 1>& src) {
+            ptrdiff_t n = 1;
+            _each([&](T* p) { *p = src(n); ++n; });
+            return *this;
+        }
+        slice_view& operator=(T val) {
+            _each([&](T* p) { *p = val; });
+            return *this;
+        }
+        slice_view& operator=(std::initializer_list<T> il) {
+            ptrdiff_t n = 0;
+            _each([&](T* p) {
+                if (n < (ptrdiff_t)il.size()) *p = il.begin()[n];
+                ++n;
+            });
+            return *this;
+        }
+
+        // Read as a flat 1-based arr<T,1> (column-major element order).
+        arr<T, 1> to_arr() const {
+            arr<T, 1> result((int)size());
+            ptrdiff_t n = 1;
+            _each([&](T* p) { result(n) = *p; ++n; });
+            return result;
+        }
+
+        friend arr<T, 1> operator+(const slice_view& a, const slice_view& b) {
+            return a.to_arr() + b.to_arr();
+        }
+        friend arr<T, 1> operator-(const slice_view& a, const slice_view& b) {
+            return a.to_arr() - b.to_arr();
+        }
+        friend arr<T, 1> operator*(const slice_view& a, const slice_view& b) {
+            return a.to_arr() * b.to_arr();
+        }
+        friend arr<T, 1> operator/(const slice_view& a, const slice_view& b) {
+            return a.to_arr() / b.to_arr();
+        }
+        template <typename S>
+        friend arr<T, 1> operator+(const slice_view& a, S s) {
+            return a.to_arr() + static_cast<T>(s);
+        }
+        template <typename S>
+        friend arr<T, 1> operator-(const slice_view& a, S s) {
+            return a.to_arr() - static_cast<T>(s);
+        }
+        template <typename S>
+        friend arr<T, 1> operator*(const slice_view& a, S s) {
+            return a.to_arr() * static_cast<T>(s);
+        }
+        template <typename S>
+        friend arr<T, 1> operator/(const slice_view& a, S s) {
+            return a.to_arr() / static_cast<T>(s);
+        }
+        template <typename S>
+        friend arr<T, 1> operator+(S s, const slice_view& a) {
+            return static_cast<T>(s) + a.to_arr();
+        }
+        template <typename S>
+        friend arr<T, 1> operator*(S s, const slice_view& a) {
+            return static_cast<T>(s) * a.to_arr();
+        }
+    };
+
+    slice_view<1> slice(range r0) { return slice_view<1>(this, {r0}); }
+    slice_view<2> slice(range r0, range r1) {
+        return slice_view<2>(this, {r0, r1});
+    }
+    slice_view<3> slice(range r0, range r1, range r2) {
+        return slice_view<3>(this, {r0, r1, r2});
+    }
+    slice_view<4> slice(range r0, range r1, range r2, range r3) {
+        return slice_view<4>(this, {r0, r1, r2, r3});
     }
 
     // ── ALLOCATE / DEALLOCATE on a native-Fortran descriptor ──

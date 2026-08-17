@@ -538,22 +538,27 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
 
 def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
                                        ) -> Optional[List[CppStatement]]:
-    """Lower a section write on a USE-imported external-module EXPLICIT-shape
-    array (bare C array, no .slice()) through the runtime raw-storage helpers.
+    """Lower a section write on a USE-imported external-module array.
 
-    ``external_module_var_info`` is the same authority the read paths use
-    (``_lower_array_slice`` / ``_lower_substring_ref``), so section writes can
-    never diverge from section reads on how an imported array is referenced.
     The defining module stays native Fortran, so the per-unit symbol table has
-    no dimensions for the array — the imported ``cpp_type`` extents are used
-    for ``:`` (all elements).
+    no dimensions for the array — the imported ``cpp_type`` decides the
+    reference form.  ``external_module_var_info`` is the same authority the
+    read paths use (``_lower_array_slice`` / ``_lower_substring_ref``), so
+    section writes can never diverge from section reads on how an imported
+    array is referenced.
 
-    - ``a(1:2)`` / ``a(5:)`` (1-D section) → ``f2c::raw_array_slice_write``
-      over the flat storage (``a(5:)`` runs to the array's own extent).
+    - EXPLICIT-shape array (bare C array, no .slice()) → the runtime
+      raw-storage helpers ``f2c::raw_array_slice_write`` over the flat
+      storage; ``:`` resolves to the imported array's own compile-time
+      extents.
+    - ALLOCATABLE/POINTER (deferred-shape) array (native-Fortran descriptor,
+      ``f2c::fortran_array``) → the descriptor's own ``.slice()`` with
+      runtime full-range markers (``{0, 0}`` / ``{lo, 0}`` / ``{0, hi}``:
+      a 0 bound resolves to the runtime lbound/ubound).
+
     - ``a(i, :)`` — the parser's assignment-target shorthand (a single
       ``[start, None]`` range) on a rank>=2 array — is the multi-dim section
-      with dim-0 fixed at the scalar and the remaining dims full range:
-      ``{i, 1}`` .. ``{i, ext1, ...}``.
+      with dim-0 fixed at the scalar and the remaining dims full range.
     """
     name = tgt.name.lower()
     info = external_module_var_info(
@@ -562,8 +567,6 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
         return None
     cat = info["cpp_type"]
-    if cat.is_assumed_shape:
-        return None  # descriptor (f2c::fortran_array) — not bare storage
     val = lower_expr(stmt.value, ctx)
     if val is None:
         return None
@@ -572,6 +575,32 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     base = CppVariableRef(name=info["name"], module_name=info["module"])
     lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
     hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+    if cat.is_assumed_shape:
+        # ALLOCATABLE/POINTER (deferred-shape) array: the symbol is a native
+        # Fortran descriptor (f2c::fortran_array) whose extents / lower
+        # bounds exist only at runtime.  Its section write lowers to the
+        # descriptor's own .slice() — the mangled base plus runtime
+        # full-range markers ({0, 0} / {lo, 0} / {0, hi}: 0 → runtime
+        # lbound/ubound) — the exact mirror of the explicit-shape raw-storage
+        # path above (same external_module_var_info authority).
+        if len(extents) >= 2 and tgt.start is not None and tgt.end is None:
+            # a(i, :) — dim-0 fixed at the scalar, remaining dims full range
+            los = [lo_s] + ["0"] * (len(extents) - 1)
+            his = [lo_s] + ["0"] * (len(extents) - 1)
+        elif tgt.start is None and tgt.end is None:
+            los, his = ["0"], ["0"]        # a(:)
+        elif tgt.start is not None and tgt.end is None:
+            los, his = [lo_s], ["0"]       # a(lo:)
+        elif tgt.start is None:
+            los, his = ["0"], [hi_s]       # a(:hi)
+        else:
+            los, his = [lo_s], [hi_s]      # a(lo:hi)
+        slice_args = [f"{{{l}, {h}}}" for l, h in zip(los, his)]
+        target = CppSliceRef(
+            name=info["name"], module_name=info["module"],
+            slices=slice_args)
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=target, op=" = ", right=val))]
     if tgt.start is None:
         # : (all elements) → full range [lb, lb+extent-1] — the raw slice
         # helper offsets by lb.

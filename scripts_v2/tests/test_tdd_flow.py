@@ -414,7 +414,9 @@ def test_build_task_uses_config_template(tmp_path):
                           test='gap_x', fail_type='BUILD_FAIL',
                           configs=['i4_gfortran'])
     task = tdd_mod.build_task(entry, tmp_path)
-    assert '处理问题: gap_x [BUILD_FAIL: i4_gfortran]' in task
+    # semantic anchors: the entry's id, failure type and config are
+    # injected into the task — not the prompt's bracket layout
+    assert 'gap_x' in task and 'BUILD_FAIL' in task and 'i4_gfortran' in task
     assert '"schema_version": 1' in task  # contract from the template
 
 

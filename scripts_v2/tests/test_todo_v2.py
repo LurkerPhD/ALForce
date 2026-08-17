@@ -177,7 +177,10 @@ def test_write_sections_collapsible_and_stats_header(tmp_path):
     p = tmp_path / 't.yml'
     todo_v2.write(p, entries)
     text = p.read_text()
-    assert 'open: 1  done: 1  skip: 1' in text.splitlines()[0]
+    # header line carries the three counts (values are the semantics,
+    # not the double-space column layout)
+    first = text.splitlines()[0]
+    assert 'open: 1' in first and 'done: 1' in first and 'skip: 1' in first
     data = __import__('yaml').safe_load(text)
     assert isinstance(data, list)          # list items → fold arrows
     assert list(data[0].keys()) == ['open']

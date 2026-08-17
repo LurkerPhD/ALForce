@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran.  sub.f90's `use m_iount` (bare) resolves m_iount as an external
+# module read from disk by the pipeline (same directory), mirroring
+# EIG_LANCZOS_ARPACK.f03 converted while IOUNT1.f90 stays native.
+sub.f90

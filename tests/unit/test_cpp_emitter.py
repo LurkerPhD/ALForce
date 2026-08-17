@@ -154,9 +154,21 @@ class TestFunctions:
     def test_program_function_outside_extern_c(self):
         prog = _func("main", is_program=True, body=[CppReturn(value_expr=CppLiteral(value="0"))])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[prog])]))
-        # main must NOT be inside extern "C"
-        assert 'extern "C" {' not in cpp
-        assert "void main() {" in cpp
+        # The Fortran PROGRAM ABI entry is emitted as `extern "C" void
+        # MAIN__()` — native Fortran runtimes call MAIN__ from the `main`
+        # they inject at link time (ifort for_main.o, gfortran
+        # libgfortranbegin).  The C++ `main` forwarding to it must NOT
+        # have C linkage (C++ standard: main is not a C-linkage name), so
+        # it is emitted AFTER the extern "C" block.
+        assert "void MAIN__() {" in cpp
+        main_pos = cpp.index("void MAIN__() {")
+        # the closing brace of the MAIN__ extern "C" block — search from
+        # MAIN__'s own definition so a preceding non-program extern "C"
+        # block cannot satisfy the ordering check
+        extern_end = cpp.index('} // extern "C"', main_pos)
+        weak_main = "__attribute__((weak)) int main(int argc, char** argv) {"
+        assert weak_main in cpp
+        assert extern_end < cpp.index(weak_main)  # main stays outside extern "C"
 
     def test_void_subroutine_body(self):
         body = [CppExprStmt(expr_obj=CppBinaryOp(

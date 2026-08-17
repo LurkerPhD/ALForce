@@ -172,6 +172,21 @@ class ForwardDeclPass(Pass):
         return all_units_lower, h_unit_names, external_lower
 
     @staticmethod
+    def _unit_bodies(hu) -> List[list]:
+        """Statement bodies of a unit, including CONTAINS internal subprograms.
+
+        A CONTAINS internal subroutine is lowered to a C++ lambda, so a CALL
+        inside it never appears in any other unit's body.  Its calls are
+        still calls of the host unit, so every body-walk that feeds fallback
+        declaration generation must cover it (recursively: internal
+        subprograms may themselves contain internal subprograms).
+        """
+        bodies = [hu.body]
+        for child in getattr(hu, 'contains', []) or []:
+            bodies.extend(ForwardDeclPass._unit_bodies(child))
+        return bodies
+
+    @staticmethod
     def _collect_file_call_targets(h_units, gs, ctx, external_lower):
         """Collect per-source-file CALL/function targets for fallback decls."""
         from src.ast_nodes import INTRINSIC_NAMES
@@ -187,13 +202,14 @@ class ForwardDeclPass(Pass):
             sf = hu.source_file or "_unknown_"
             tset = file_call_targets.setdefault(sf, set())
             cst = call_stmt_targets.setdefault(sf, set())
-            for s in hu.body:
-                if isinstance(s, HirCall) and hasattr(s, 'name'):
-                    tset.add(s.name.lower())
-                    cst.add(s.name.lower())
-                collect_func_calls(s, tset, include_names=external_lower,
-                                   call_stmt_result=cst)
-                ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)
+            for body in ForwardDeclPass._unit_bodies(hu):
+                for s in body:
+                    if isinstance(s, HirCall) and hasattr(s, 'name'):
+                        tset.add(s.name.lower())
+                        cst.add(s.name.lower())
+                    collect_func_calls(s, tset, include_names=external_lower,
+                                       call_stmt_result=cst)
+                    ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)
         # Remove interface names — they are not real callable functions
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
         # 'process' is a local alias, not an external function name).
@@ -484,8 +500,9 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)
             if hasattr(n, 'end'): _scan(n.end)
-        for s in hu.body:
-            _scan(s)
+        for body in ForwardDeclPass._unit_bodies(hu):
+            for s in body:
+                _scan(s)
 
     @staticmethod
     def _count_call_args(hu, result: dict) -> None:
@@ -523,5 +540,6 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)
             if hasattr(n, 'end'): _scan(n.end)
-        for s in hu.body:
-            _scan(s)
+        for body in ForwardDeclPass._unit_bodies(hu):
+            for s in body:
+                _scan(s)

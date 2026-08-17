@@ -430,16 +430,48 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
     return isinstance(cat, _CAT) and not cat.is_assumed_shape
 
 
+# Identifier token inside an extent expression (``n-1``, ``7*ndofl``, ...).
+# Extents are captured as raw C++ expression strings, so the mangling pass
+# scans each one token-by-token rather than requiring the whole extent to be
+# a bare identifier — the pure-symbol case is just the single-token case.
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+
+
+def _mangle_extent_token(token: str, external_module_use, file_id: str,
+                         unit_name: str, parent_unit_name: str) -> str:
+    """Render one identifier token inside an extent expression.
+
+    Returns the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` reference for a
+    USE-imported external-module variable (or its inlined literal for a
+    PARAMETER constant — Fortran emits no link symbol for a named constant),
+    and the token unchanged for every other identifier (local variable, dummy
+    argument, literal-free word, ...).  The lookup + render authority is
+    exactly the one expression lowering uses (``external_module_var_info`` +
+    ``_external_module_param_literal`` + ``CppVariableRef``), so the extent
+    path and the expression path can never diverge on a same-named variable.
+    """
+    info = external_module_var_info(
+        token, external_module_use, file_id, unit_name, parent_unit_name)
+    if info is None:
+        return token
+    lit = _external_module_param_literal(info)
+    if lit is not None:
+        return lit
+    return CppVariableRef(name=info["name"], module_name=info["module"]).render()
+
+
 def mangle_external_module_extents(cpp_type: CppType, external_module_use,
                                    file_id: str, unit_name: str,
                                    parent_unit_name: str = "") -> CppType:
     """Rewrite CppArrayType extents referencing USE-imported external-module vars.
 
-    Array extents are captured as raw identifier strings during type resolution
+    Array extents are captured as raw expression strings during type resolution
     (``CppArrayType.extents``).  When a defining module stays native Fortran, a
-    USE-imported variable used as an explicit-shape extent must reference the
+    USE-imported variable used in an explicit-shape extent must reference the
     Fortran-mangled linker symbol ``F2C_ABI_MODULE(mod, name)`` — a bare
-    identifier is never declared in the generated TU → BUILD_FAIL.
+    identifier is never declared in the generated TU → BUILD_FAIL.  The extent
+    may be a compound expression (``ndofl-1``, ``7*ndofl``), so every
+    identifier token is scanned, not just a pure-symbol extent.
 
     Single authority for array-extent mangling: the dummy-argument path
     (``unit_hir.build_unit_params``) and the local automatic-array declaration
@@ -453,24 +485,21 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
     new_extents: List[str] = []
     changed = False
     for e in cpp_type.extents:
-        if isinstance(e, str) and e.isidentifier() and not e.isdigit():
-            info = external_module_var_info(
-                e, external_module_use, file_id, unit_name, parent_unit_name)
-            if info is not None:
-                # A USE-imported PARAMETER constant is inlined at every use
-                # site (Fortran emits no link symbol for a named constant) —
-                # the same inline-vs-reference authority as expression
-                # lowering (``_external_module_param_literal``).  Rendering a
-                # mangled ``F2C_ABI_MODULE`` reference here would be unresolved.
-                lit = _external_module_param_literal(info)
-                if lit is not None:
-                    new_extents.append(lit)
-                else:
-                    new_extents.append(CppVariableRef(
-                        name=info["name"], module_name=info["module"]).render())
-                changed = True
-                continue
-        new_extents.append(e)
+        if not isinstance(e, str) or "F2C_ABI_MODULE(" in e \
+                or not _IDENT_RE.search(e):
+            # Non-string / already-mangled (linker-symbol spelling, not import
+            # references — idempotence guard) / digit-or-sentinel extents
+            # (``10``, ``0``, ``*``) never reference an imported variable.
+            new_extents.append(e)
+            continue
+        new_e = _IDENT_RE.sub(
+            lambda m: _mangle_extent_token(
+                m.group(0), external_module_use, file_id, unit_name,
+                parent_unit_name),
+            e)
+        if new_e != e:
+            changed = True
+        new_extents.append(new_e)
     if not changed:
         return cpp_type
     return _CAT(

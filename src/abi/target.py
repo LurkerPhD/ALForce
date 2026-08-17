@@ -411,6 +411,17 @@ class AbiTarget:
         """
         return f"F2C_ABI_MODULE({module}, {name})"
 
+    def program_entry_symbol(self) -> str:
+        """The Fortran PROGRAM entry symbol — ``MAIN__`` for every target.
+
+        Native Fortran runtimes call this from the ``main`` they inject at
+        link time (ifort's for_main.o, gfortran's libgfortranbegin), so a
+        converted PROGRAM must be emitted under this exact C linkage name.
+        Unlike procedure names it carries no per-compiler mangling: both
+        gfortran and ifort use ``MAIN__``.
+        """
+        return "MAIN__"
+
     def safe_ident(self, name: str) -> str:
         """Escape a C++ identifier if it collides with a reserved keyword
         or a C standard library global function name.

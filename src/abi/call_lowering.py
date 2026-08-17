@@ -63,6 +63,14 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # but not sufficient for non-modification).
         if is_const_lvalue:
             return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+        # A scalar actual lowered to a literal — a USE-imported module
+        # PARAMETER inlined at its use site (module_use_pass) — has no
+        # addressable storage: `&1.0E0` would not compile.  f2c_arg
+        # materializes a temporary whose lifetime spans the call, matching
+        # Fortran semantics: an actual argument that cannot be referenced
+        # directly is copied to a temporary across the call (flang docs).
+        if isinstance(arg_expr, CppLiteral):
+            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # Raw T* pointer (assumed-size array param) passes through directly.

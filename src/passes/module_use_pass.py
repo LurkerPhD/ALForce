@@ -352,6 +352,17 @@ class ModuleUsePass(Pass):
                                 init_value)
                         if init_str is None:
                             continue  # non-literal initializer: legacy path
+                        # The inlined literal's kind is the DECLARATION's
+                        # storage type (``cpp_type``), not the initializer
+                        # literal's own kind: ``REAL*8, PARAMETER :: ONE =
+                        # 1.0D0`` declares an 8-byte constant whose 1.0D0
+                        # literal is a DOUBLE PRECISION value (16 bytes under
+                        # gfortran -r8).  Inlining with lit_type "DOUBLE"
+                        # widens the ABI temporary to f2c_double (16B) while
+                        # the REAL*8 dummy reads f2c_r8 (8B) → garbage
+                        # (gap_module_const_scalar_arg i8 DIFF).
+                        lit_type = self._normalize_param_lit_type(
+                            cpp_type, lit_type)
                         ext_var_entries[vname] = {
                             "cpp_type": cpp_type,
                             "is_parameter": True,
@@ -758,6 +769,8 @@ class ModuleUsePass(Pass):
                     if is_param:
                         init_str, lit_type = self._ast_param_init_to_cpp(
                             getattr(vi, 'initial_value', None))
+                        lit_type = self._normalize_param_lit_type(
+                            cpp_type, lit_type)
                     # A CHARACTER length specifier the parser could not fold
                     # (a USE-imported named constant, or the target of a
                     # ``LEN()`` inquiry) is carried forward — the single-file
@@ -947,6 +960,27 @@ class ModuleUsePass(Pass):
             s = s.replace("\\", "\\\\").replace('"', '\\"')
             return f'"{s}"', "CHARACTER"
         return None, ""
+
+    @staticmethod
+    def _normalize_param_lit_type(cpp_type, lit_type: str) -> str:
+        """Map a PARAMETER's inlined-literal kind to its DECLARED storage type.
+
+        A named constant's storage is its declaration's ``cpp_type``, not the
+        initializer literal's own kind: ``REAL*8, PARAMETER :: ONE = 1.0D0``
+        declares an 8-byte constant, but the ``1.0D0`` literal is a DOUBLE
+        PRECISION value (16 bytes under gfortran -r8).  Inlining with the
+        literal kind (``lit_type="DOUBLE"``) widens the ABI temporary to
+        ``f2c_double`` (16B) while a REAL*8 dummy reads ``f2c_r8`` (8B) —
+        the high bytes are garbage (gap_module_const_scalar_arg i8 DIFF).
+        The declaration is the semantic authority for the constant's
+        storage; the literal kind only selects the C++ literal text.
+        """
+        if isinstance(cpp_type, CppFundamentalType):
+            if cpp_type.name == "f2c_r8":
+                return "REAL"
+            if cpp_type.name == "f2c_double":
+                return "DOUBLE"
+        return lit_type
 
     def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
         """Compute imported names and rename updates for one USE statement."""

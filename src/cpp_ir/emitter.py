@@ -945,17 +945,18 @@ def _emit_trailing_return(func, lines, indent) -> None:
     if is_void and not has_return:
         lines.append("    " * indent + "return;")
     elif not is_void and not has_return:
-        if func.is_program:
-            lines.append("    " * indent + "return 0;")
-        else:
-            # Fortran ABI: the function name IS the return variable name.
-            lines.append("    " * indent + f"return {func.name};")
+        # Fortran ABI: the function name IS the return variable name.
+        lines.append("    " * indent + f"return {func.name};")
 
 
 def _emit_function_params(func) -> str:
     """Build the parameter list string for a function definition."""
-    if func.is_program and len(func.params) >= 2:
-        return "int argc, char** argv"
+    if func.is_program:
+        # The PROGRAM ABI entry takes no arguments: native Fortran
+        # runtimes call MAIN__() with no parameters.  Command-line
+        # arguments are staged by the weak `main` via
+        # f2c::init_command_args before forwarding.
+        return ""
 
     def _param_str(p, used) -> str:
         if func.is_bind_c:
@@ -987,7 +988,13 @@ def _emit_function_params(func) -> str:
 def _emit_function_name(func) -> str:
     """Compute the C++ symbol name for a function definition."""
     if func.is_program:
-        return "main"
+        # The Fortran PROGRAM ABI boundary is MAIN__ — the entry symbol
+        # native Fortran runtimes call from their injected `main`
+        # (ifort: for_main.o, gfortran: libgfortranbegin).  Keeping the
+        # ABI name lets a converted PROGRAM link into a Fortran-driven
+        # mixed build; the emitter pairs it with a weak C++ `main` that
+        # forwards (see emit_translation_unit).
+        return DEFAULT_TARGET.program_entry_symbol()
     if func.is_bind_c:
         return func.name  # bare C symbol — no module prefix/underscore
     if func.module_name:
@@ -1344,7 +1351,8 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
            for gv in tu.global_vars):
         lines.append("")
 
-    # Split: main() goes outside extern "C", everything else inside
+    # Split: the PROGRAM entry stays inside extern "C" (MAIN__ is part of
+    # the Fortran ABI surface); a weak C++ main forwards to it.
     main_funcs, cblock_funcs = _split_program_funcs(tu)
 
     # Collect all extern "C" content: forward decls + function definitions
@@ -1361,9 +1369,29 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
             _emit_function(func, lines, 0)
         lines.append("} // extern \"C\"")
 
-    for func in main_funcs:
-        lines.append("")
-        _emit_function(func, lines, 0)
+    # The PROGRAM entry is defined as `extern "C" void MAIN__()` — MAIN__ is
+    # the Fortran ABI entry symbol (native runtimes call it from their
+    # injected `main`: ifort's for_main.o, gfortran's libgfortranbegin).
+    # A weak C++ `main` keeps the unit independently linkable (pure-C++
+    # harness / g++ linker) while yielding to the strong `main` a native
+    # Fortran runtime injects; weak linkage lets the two sources of `main`
+    # coexist and the Fortran runtime's version wins when present.
+    if main_funcs:
+        lines.append('extern "C" {')
+        for func in main_funcs:
+            lines.append("")
+            _emit_function(func, lines, 0)
+        lines.append("} // extern \"C\"")
+        for func in main_funcs:
+            lines.append("")
+            # The PROGRAM ABI entry (MAIN__) takes no arguments; stage
+            # command-line arguments before forwarding so IARGC/GETARG
+            # intrinsics observe them.
+            lines.append("__attribute__((weak)) int main(int argc, char** argv) {")
+            lines.append("    f2c::init_command_args(argc, argv);")
+            lines.append(f"    {_emit_function_name(func)}();")
+            lines.append("    return 0;")
+            lines.append("}")
 
     if tu.constructor_functions:
         lines.append('extern "C" {')

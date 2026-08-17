@@ -142,11 +142,11 @@ def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
     if is_assumed_char_ret or is_array_ret:
         ret_type = CppFundamentalType("void", 0)
     if is_prog:
-        # Store the raw unit name (not the C entry "main"): the emitter maps
-        # is_program → "main" via _emit_function_name.  Keeping the raw name
-        # here avoids a name clash with a user subroutine literally named
-        # ``main`` (whose symbol is F2C_ABI_PROC(main) = main_), which the
-        # old "main" literal collided with in IR validation.
+        # Store the raw unit name (not the C entry "MAIN__"): the emitter
+        # maps is_program → MAIN__ via _emit_function_name.  Keeping the raw
+        # name avoids a name clash with a user subroutine literally named
+        # ``main`` (whose symbol is F2C_ABI_PROC(main) = main_), which a
+        # literal "main" collided with in IR validation.
         func_name = name
     elif hu.is_bind_c:
         # BIND(C): bare C symbol — no underscore, no module prefix.
@@ -158,7 +158,10 @@ def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
         # reverse-slicing the trailing '_' in the emitter.
         func_name = name
     if is_prog:
-        ret_type = CppFundamentalType("int", 4)
+        # The PROGRAM entry is emitted as `extern "C" void MAIN__()` (the
+        # Fortran ABI entry) plus a weak C++ `main` forwarding to it — see
+        # _emit_function_name in the emitter.  MAIN__ returns nothing.
+        ret_type = CppFundamentalType("void", 0)
     return ret_type, func_name
 
 

@@ -1,0 +1,5 @@
+# Only sub.f90 is converted to C++; the modules and driver stay native
+# Fortran (mirrors ALLOCATE_CB_ELM_OTM.f90 converted while SCONTR.f03 /
+# MODEL_STUF.f03 / OUTPUT4_MATRICES.f90 stay native in the MYSTRAN mixed
+# build).
+sub.f90

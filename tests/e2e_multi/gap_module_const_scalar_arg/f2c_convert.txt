@@ -1,0 +1,5 @@
+# All three files are converted to C++ — the module constant must be visible
+# across files to reproduce the literal-inlining + address-of bug.
+constants.f
+main.f
+subs.f

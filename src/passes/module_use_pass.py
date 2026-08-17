@@ -75,12 +75,19 @@ class ModuleUsePass(Pass):
         # converted (they stay native Fortran): read from their own source.
         external_module_vars, external_structs = self._collect_external_module_vars(
             ctx, converted_modules)
+        # Transitive public-entity set of each CONVERTED module (own
+        # declarations + re-exported USE entities, each tagged with its
+        # owning module) — the converted analogue of
+        # ``external_module_vars``, resolved the same way.
+        converted_exports = self._build_converted_module_exports(
+            h_units, module_vars, external_module_vars)
 
         for hu in h_units:
             self._scan_hir_use(hu, module_use_map, module_rename_map,
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
-                               converted_modules, module_file_map)
+                               converted_modules, module_file_map,
+                               converted_exports)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
@@ -228,7 +235,8 @@ class ModuleUsePass(Pass):
                        external_module_vars: Dict[str, Dict[str, Any]] = None,
                        external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = None,
                        converted_modules: Set[str] = None,
-                       module_file_map: Dict[str, str] = None) -> None:
+                       module_file_map: Dict[str, str] = None,
+                       converted_exports: Dict[str, Dict[str, Dict]] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -306,24 +314,46 @@ class ModuleUsePass(Pass):
                 # pure-data module lowers to an empty .cpp that never defines
                 # the symbol, and a native-Fortran module emits no symbol for a
                 # PARAMETER).
+                #
+                # The exported set is the module's OWN declarations PLUS the
+                # entities it re-exports via USE — use association is
+                # transitive, so ``USE MOD_B, ONLY: METYPE`` resolves METYPE
+                # even when MOD_B merely re-exports it from MOD_A.  Each entry
+                # carries its owning module (the one that declares it), so the
+                # mangled symbol / inlined literal never depends on how many
+                # intermediate modules the USE chain passes through.
                 ext_var_entries = {}
-                for mv in mod_vars:
-                    vname = mv.get("name")
-                    if not vname or mv.get("cpp_type") is None:
+                for vname, info in (converted_exports or {}).get(
+                        module_name, {}).items():
+                    cpp_type = info.get("cpp_type")
+                    if cpp_type is None or is_void_cpp_type(cpp_type):
                         continue
-                    if mv.get("is_parameter"):
-                        init_str, lit_type = self._hir_param_init_to_cpp(
-                            mv.get("init_value"))
+                    owner = info.get("owner", module_name)
+                    if info.get("is_parameter"):
+                        init_value = info.get("init_value")
+                        # Converted declarations carry the HIR init
+                        # expression; re-exports from external modules already
+                        # carry the C++ literal string.
+                        if isinstance(init_value, str):
+                            init_str, lit_type = \
+                                init_value, info.get("lit_type", "")
+                        else:
+                            init_str, lit_type = self._hir_param_init_to_cpp(
+                                init_value)
                         if init_str is None:
                             continue  # non-literal initializer: legacy path
                         ext_var_entries[vname] = {
-                            "cpp_type": mv["cpp_type"],
+                            "cpp_type": cpp_type,
                             "is_parameter": True,
                             "init_value": init_str,
                             "lit_type": lit_type,
+                            "owner": owner,
                         }
                     else:
-                        ext_var_entries[vname] = mv["cpp_type"]
+                        ext_var_entries[vname] = {
+                            "cpp_type": cpp_type,
+                            "owner": owner,
+                        }
                 if ext_var_entries:
                     self._record_external_module_imports(
                         key, stmt, module_name, ext_var_entries, external_module_use)
@@ -333,7 +363,8 @@ class ModuleUsePass(Pass):
             self._scan_hir_use(child, module_use_map, module_rename_map,
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
-                               converted_modules, module_file_map)
+                               converted_modules, module_file_map,
+                               converted_exports)
 
     def _record_external_module_imports(self, key, stmt, module_name,
                                         ext_vars, external_module_use) -> None:
@@ -752,6 +783,67 @@ class ModuleUsePass(Pass):
             for m in (getattr(tdecl, 'members', []) or [])
         ]
         return CppStructDef(name=name, members=members)
+
+    def _build_converted_module_exports(self, h_units, module_vars,
+                                        external_module_vars) -> dict:
+        """Transitive public-entity set of each CONVERTED module.
+
+        A module's public entities are its own declarations PLUS every
+        entity it re-exports via USE — use association is transitive
+        (F2018 8.4.1.2): ``USE MOD_B, ONLY: METYPE`` imports METYPE even
+        when MOD_B merely re-exports it from MOD_A.  This is the
+        converted-module analogue of ``_collect_external_module_vars``;
+        each exported entity carries its OWNING module (the one that
+        declares it), so the mangled linker symbol / inlined literal never
+        depends on how many intermediate modules the USE chain passes
+        through.  ``module_vars`` itself is NOT extended — a module's own
+        .cpp must only define its own declarations, never re-exported ones
+        (the defining module emits that symbol under its own mangled name).
+        """
+        mod_units = {hu.name.lower(): hu for hu in h_units
+                     if hu.kind == HirUnitKind.MODULE}
+        exports: Dict[str, Dict[str, dict]] = {}
+        visiting: Set[str] = set()
+
+        def _resolve(mname: str) -> Dict[str, dict]:
+            if mname in exports:
+                return exports[mname]
+            hu = mod_units.get(mname)
+            if hu is None or mname in visiting:
+                return {}  # unknown / USE cycle → degrade to no exports
+            visiting.add(mname)
+            result: Dict[str, dict] = {}
+            # Own declarations → owner is this module itself.
+            for mv in module_vars.get(mname, []):
+                vname = mv.get("name")
+                if not vname or mv.get("cpp_type") is None:
+                    continue
+                info = dict(mv)
+                info["owner"] = mname
+                result[vname] = info
+            # Entities re-exported via USE → keep the owner resolved
+            # upstream (never overwrite it with this intermediate module).
+            for stmt in hu.body:
+                if not isinstance(stmt, HirUseStmt):
+                    continue
+                target = (stmt.module_name or "").lower()
+                if not target:
+                    continue
+                if target in mod_units:
+                    t_exports = _resolve(target)
+                else:
+                    t_exports = (external_module_vars or {}).get(target, {})
+                for var, info in t_exports.items():
+                    if info is None or not self._use_imports_name(stmt, var):
+                        continue
+                    result.setdefault(var, dict(info))
+            visiting.discard(mname)
+            exports[mname] = result
+            return result
+
+        for mname in mod_units:
+            _resolve(mname)
+        return exports
 
     @staticmethod
     def _use_imports_name(use, var: str) -> bool:

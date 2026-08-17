@@ -223,7 +223,14 @@ def collect_func_calls(node, result: Set[str],
         collect_func_calls(node.condition, result, include_names, call_stmt_result)
         for s in node.then_body:
             collect_func_calls(s, result, include_names, call_stmt_result)
+        for eb in node.else_if_blocks:
+            collect_func_calls(eb, result, include_names, call_stmt_result)
         for s in node.else_body:
+            collect_func_calls(s, result, include_names, call_stmt_result)
+    if isinstance(node, HirElseIf):
+        # ELSE IF branch: same traversal as HirIf (condition + body)
+        collect_func_calls(node.condition, result, include_names, call_stmt_result)
+        for s in node.body:
             collect_func_calls(s, result, include_names, call_stmt_result)
     if isinstance(node, HirDoLoop):
         collect_func_calls(node.start, result, include_names, call_stmt_result)

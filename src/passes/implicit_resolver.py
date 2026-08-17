@@ -439,6 +439,12 @@ class ImplicitResolverPass(Pass):
             ImplicitResolverPass._collect_from_expr(stmt.condition, result, func_names, first_locs, stmt)
             ImplicitResolverPass._collect_var_refs_from_body(
                 stmt.then_body, result, func_names, first_locs)
+            # ELSE IF chain: each HirElseIf has its own condition + body
+            for eif in stmt.else_if_blocks:
+                ImplicitResolverPass._collect_from_expr(
+                    eif.condition, result, func_names, first_locs, eif)
+                ImplicitResolverPass._collect_var_refs_from_body(
+                    eif.body, result, func_names, first_locs)
             ImplicitResolverPass._collect_var_refs_from_body(
                 stmt.else_body, result, func_names, first_locs)
         elif isinstance(stmt, HirArithmeticIf):

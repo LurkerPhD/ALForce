@@ -343,7 +343,7 @@ def _walk_stmt(stmt, global_symbols: dict) -> int:
                         converted += 1
                     converted += _walk_expr(child_expr, global_symbols)
     # Walk nested bodies
-    for attr in ('then_body', 'else_body', 'body'):
+    for attr in ('then_body', 'else_body', 'body', 'else_if_blocks'):
         children = getattr(stmt, attr, None)
         if isinstance(children, list):
             converted += _walk_body(children, global_symbols)

@@ -20,7 +20,7 @@ from src.hir.nodes import HirUnitKind, HirParam, HirCall, HirStmt
 
 
 # Fields on HirStmt subclasses that contain nested body lists to recurse into.
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'cases')
+_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'cases', 'else_if_blocks')
 
 
 class CalleeSignaturePass(Pass):

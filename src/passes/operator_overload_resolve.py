@@ -91,7 +91,7 @@ class OperatorOverloadResolvePass(Pass):
             if result is not None:
                 return result
 
-        for attr in ('body', 'then_body', 'else_body'):
+        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
             children = getattr(stmt, attr, None) or []
             if isinstance(children, list):
                 self._walk_body(children, interface_map, contained_index, type_cache)

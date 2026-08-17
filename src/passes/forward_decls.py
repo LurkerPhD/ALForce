@@ -478,6 +478,8 @@ class ForwardDeclPass(Pass):
                 for s in n.then_body: _scan(s)
             if hasattr(n, 'else_body') and isinstance(n.else_body, list):
                 for s in n.else_body: _scan(s)
+            if hasattr(n, 'else_if_blocks') and isinstance(n.else_if_blocks, list):
+                for s in n.else_if_blocks: _scan(s)
             if hasattr(n, 'target'): _scan(n.target)
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)
@@ -515,6 +517,8 @@ class ForwardDeclPass(Pass):
                 for s in n.then_body: _scan(s)
             if hasattr(n, 'else_body') and isinstance(n.else_body, list):
                 for s in n.else_body: _scan(s)
+            if hasattr(n, 'else_if_blocks') and isinstance(n.else_if_blocks, list):
+                for s in n.else_if_blocks: _scan(s)
             if hasattr(n, 'target'): _scan(n.target)
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)

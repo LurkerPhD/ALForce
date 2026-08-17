@@ -16,7 +16,7 @@ from src.hir.nodes import HirFormat, HirStmt
 
 
 # Fields on HirStmt subclasses that contain nested body lists to recurse into.
-_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body')
+_STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'else_if_blocks')
 
 
 def _merge_adjacent_strings(fmt_str: str, str_lits: List[str]) -> str:

@@ -307,7 +307,7 @@ class CharToHollerithPass(Pass):
                         if isinstance(child_expr, HirExpr):
                             transformed += _walk_expr(child_expr, global_symbols)
             # Walk nested bodies (IF blocks, DO loops, etc.)
-            for attr in ('then_body', 'else_body', 'body'):
+            for attr in ('then_body', 'else_body', 'body', 'else_if_blocks'):
                 children = getattr(stmt, attr, None)
                 if isinstance(children, list):
                     transformed += self._walk_body(children, global_symbols)

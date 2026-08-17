@@ -761,10 +761,21 @@ class LowerToCppIRPass(Pass):
         symbols in the Fortran object.  Emit ``extern T F2C_ABI_MODULE(mod, var)``
         (the module's Fortran-mangled symbol) so the body's mangled references
         resolve.  Definition lives in the Fortran object — never in this .cpp.
+
+        The scan covers CONTAINS internal subprograms as well as top-level
+        units: an internal procedure may import a module variable through its
+        OWN ``USE`` statement (use association is scoped to that procedure,
+        F2018 8.4.1.2 — the host does not see it), and the lambda lowering
+        that procedure references the same ``F2C_ABI_MODULE`` symbol, so the
+        extern declaration must be emitted or the C++ compile fails.
+        ``ctx.external_module_use`` already carries the per-unit entries
+        (ModuleUsePass scans recursively); only the collection here must walk
+        the whole unit tree.
         """
         global_vars: List[CppGlobalVar] = []
         seen: Set[tuple] = set()
-        for hu in units:
+
+        def _collect_unit(hu) -> None:
             key = (hu.file_id, hu.name.lower() if hu.name else "")
             for local, info in ((ctx.external_module_use or {}).get(key, {})).items():
                 name = info["name"]
@@ -783,6 +794,11 @@ class LowerToCppIRPass(Pass):
                 global_vars.append(CppGlobalVar(
                     name=name, module_name=module, type=cpp_type,
                     is_extern=True, init=None))
+            for child in getattr(hu, 'contains', []):
+                _collect_unit(child)
+
+        for hu in units:
+            _collect_unit(hu)
         return global_vars
 
     def _build_file_storage(self, ctx, units, source_path, file_level_static_vars,

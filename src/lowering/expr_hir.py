@@ -631,8 +631,26 @@ def _emit_type_str(cpp_type) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpression:
-    """Lower a multi-dimensional slice: ``.slice({lo1, hi1}, {lo2, hi2})``."""
+    """Lower a multi-dimensional slice: ``.slice({lo1, hi1}, {lo2, hi2})``.
+
+    A USE-imported external-module explicit-shape array is flat column-major
+    storage (bare C array, no ``.slice()``): its section lowers to the runtime
+    flattened slice ``f2c::raw_array_slice<T>(...)`` via the same
+    ``external_module_var_info`` authority as the scalar-subscript path
+    (``_lower_external_module_array``), so the two can never diverge on how an
+    imported array is referenced.  ``:`` (all elements) resolves to the
+    imported array's own extent — the defining module stays native, so the
+    per-unit symbol table has no dimensions for it.
+    """
     slice_args: List[str] = []
+    name = resolve_rename(expr.name.lower(), ctx)
+    ext_info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
+    extents = ext_cat.extents if isinstance(ext_cat, _CAT) else []
+    lbs = (ext_cat.lower_bounds if isinstance(ext_cat, _CAT)
+           and ext_cat.lower_bounds else [])
     for dim_pos, i in enumerate(expr.indices):
         if isinstance(i, (list, tuple)):
             lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
@@ -640,15 +658,25 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                 hi = lower_expr(i[1], ctx)
                 hi_s = hi.render() if hi else "1"
             else:
-                # : (all elements) → use dimension extent
+                # : (all elements) → full range [lb, lb+extent-1] for an
+                # external-module bare array (its raw slice offsets by lb).
+                # Authority order: the imported array's own cpp_type extents
+                # (native module — no per-unit symbol) before the unit's
+                # symbol.  ``_lb_s`` defaults to "1" so a local array's ':'
+                # (no extents/lbs) still emits lo=1.
                 hi_s = "1"
-                if sym and sym.is_array and hasattr(sym, 'dimensions'):
+                _lb_s = lbs[dim_pos] if dim_pos < len(lbs) else "1"
+                if extents and dim_pos < len(extents) \
+                        and str(extents[dim_pos]):
+                    _ext_s = str(extents[dim_pos])
+                    hi_s = f"({_ext_s})+({_lb_s})-1"
+                elif sym and sym.is_array and hasattr(sym, 'dimensions'):
                     dims = sym.dimensions
                     if dim_pos < len(dims):
                         d = dims[dim_pos]
                         if d.upper is not None:
                             hi_s = str(d.upper)
-            lo_s = lo.render() if lo else "1"
+            lo_s = lo.render() if lo else _lb_s
             # Stride
             if len(i) > 2 and i[2] is not None:
                 step = lower_expr(i[2], ctx)
@@ -663,6 +691,16 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             s = lower_expr(i, ctx)
             ss = s.render() if s else "1"
             slice_args.append(f"{{{ss}, {ss}}}")
+    # USE-imported external-module explicit-shape array: bare C array — the
+    # flattened slice is a runtime helper over the raw storage (no .slice()).
+    if isinstance(ext_cat, _CAT) and not ext_cat.is_assumed_shape:
+        return CppSliceRef(
+            name=ext_info["name"], module_name=ext_info["module"],
+            slices=slice_args,
+            raw_array=_emit_type_str(ext_cat.element_type),
+            raw_extents=[str(e) for e in extents],
+            raw_lower_bounds=[str(b) for b in (ext_cat.lower_bounds
+                                               or (["1"] * len(extents)))])
     return CppSliceRef(name=safe_name, slices=slice_args)
 
 
@@ -960,6 +998,27 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         and ext_cpp_type.is_assumed_shape
     )
 
+    # A USE-imported external-module EXPLICIT-shape array is a bare C array
+    # (no .slice()): its 1-D section renders through the runtime raw-storage
+    # helper ``f2c::raw_array_slice<T>(base, lo, hi)`` (the same
+    # ``is_assumed_shape`` discriminator as the plain-subscript paths), and
+    # ``:`` (all elements) resolves to the imported array's own extent — the
+    # defining module stays native, so the per-unit symbol table has none.
+    raw_elem = ""
+    raw_lb = "1"
+    if ext_info is not None and isinstance(ext_cpp_type, _CAT) \
+            and not ext_cpp_type.is_assumed_shape:
+        raw_elem = _emit_type_str(ext_cpp_type.element_type)
+        if ext_cpp_type.lower_bounds:
+            raw_lb = str(ext_cpp_type.lower_bounds[0])
+        if lo is None:
+            # : (all elements) → full range [lb, lb+extent-1] — the raw
+            # slice helper offsets by lb.
+            lo = CppLiteral(value=raw_lb)
+        if hi is None and ext_cpp_type.extents:
+            hi = CppLiteral(
+                value=f"({ext_cpp_type.extents[0]})+({raw_lb})-1")
+
     # Lower array indices for arr(i)(start:end)
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
     indices = [i for i in indices if i is not None]
@@ -989,10 +1048,14 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
             idx = CppLiteral(value=f"({lo_s} - 1)")
             return CppArrayRef(name=sname, module_name=module_name, indices=[idx])
         return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
-                               hi=hi, step=step, is_char_array=True)
+                               hi=hi, step=step, is_char_array=True,
+                               raw_array_elem=raw_elem,
+                               raw_array_lb=raw_lb)
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
-                           hi=hi, step=step, is_char_array=True)
+                           hi=hi, step=step, is_char_array=True,
+                           raw_array_elem=raw_elem,
+                           raw_array_lb=raw_lb)
 
 
 # ═══════════════════════════════════════════════════════════════════

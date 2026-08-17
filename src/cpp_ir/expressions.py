@@ -363,6 +363,10 @@ class CppSubstringRef(CppExpression):
     raw_array_elem: str = ""             # fixed-size member slice: base is a raw
                                          # C array ``T member[N]`` (no .slice()) —
                                          # render f2c::raw_array_slice<T>(base, ...)
+    raw_array_lb: str = "1"              # Fortran lower bound of the raw array
+                                         # (``dimension(0:9)`` → 0) — the flat
+                                         # offset ``base[lo - lb]`` matches the
+                                         # scalar-subscript path
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -392,15 +396,18 @@ class CppSubstringRef(CppExpression):
 
         if self.is_char_array:
             if self.raw_array_elem:
-                # Fixed-size derived-type member: raw C array, no .slice().
-                # Slice over the raw storage via the runtime helper.
+                # Fixed-size derived-type member / external-module bare C
+                # array: raw C array, no .slice().  Slice over the raw
+                # storage via the runtime helper (Fortran lower bound lb).
                 _raw_slice = _runtime_name("raw_array_slice")
                 if lo_s and hi_s:
                     if step_s and step_s != "1":
                         return (f"{_raw_slice}<{self.raw_array_elem}>"
-                                f"({prefix}, {lo_s}, {hi_s}, {step_s})")
+                                f"({prefix}, {lo_s}, {hi_s}, {step_s}, "
+                                f"{self.raw_array_lb})")
                     return (f"{_raw_slice}<{self.raw_array_elem}>"
-                            f"({prefix}, {lo_s}, {hi_s})")
+                            f"({prefix}, {lo_s}, {hi_s}, 1, "
+                            f"{self.raw_array_lb})")
                 return prefix
             if lo_s and hi_s:
                 if step_s and step_s != "1":
@@ -459,10 +466,27 @@ class CppSubstringWrite(CppExpression):
 
 @dataclass
 class CppSliceRef(CppExpression):
-    """Array slice: name.slice({lo1, hi1}, {lo2, hi2}, ...)."""
+    """Array slice: name.slice({lo1, hi1}, {lo2, hi2}, ...).
+
+    ``module_name`` set → the base renders as the Fortran-mangled module
+    symbol ``F2C_ABI_MODULE(mod, name)`` (USE-imported external-module
+    array), matching ``CppVariableRef``'s mangling.
+
+    ``raw_array`` set (element type of a bare C array) → the target has no
+    ``.slice()`` member (a USE-imported external-module explicit-shape array
+    is flat column-major storage, ``extern T F2C_ABI_MODULE(...)[N]``): the
+    emitter renders the runtime flattened slice
+    ``f2c::raw_array_slice<T>(base, {extents}, {lbs}, {los}, {his})`` over
+    the raw storage instead.  ``raw_extents``/``raw_lower_bounds`` carry the
+    per-dimension extents / Fortran lower bounds (``dimension(0:9)`` → 0).
+    """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
     slices: List[str] = field(default_factory=list)  # Pre-formatted "{lo, hi}" strings
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
+    raw_array: str = ""                  # bare C array element type (no .slice())
+    raw_extents: List[str] = field(default_factory=list)  # per-dim extents
+    raw_lower_bounds: List[str] = field(default_factory=list)  # per-dim lbs
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -470,7 +494,26 @@ class CppSliceRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        return f"{self.safe_name}.slice({', '.join(self.slices)})"
+        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
+                if self.module_name else self.safe_name)
+        if self.raw_array:
+            # Bare C array: flattened slice over raw column-major storage.
+            _raw = _runtime_name("raw_array_slice")
+            los: List[str] = []
+            his: List[str] = []
+            steps: List[str] = []
+            for s in self.slices:
+                parts = [p.strip() for p in s.strip("{}").split(",")]
+                los.append(parts[0])
+                his.append(parts[1] if len(parts) > 1 else parts[0])
+                steps.append(parts[2] if len(parts) > 2 else "1")
+            lbs = self.raw_lower_bounds or (["1"] * len(self.raw_extents))
+            return (f"{_raw}<{self.raw_array}>({base}, "
+                    f"{{{', '.join(self.raw_extents)}}}, "
+                    f"{{{', '.join(lbs)}}}, "
+                    f"{{{', '.join(los)}}}, {{{', '.join(his)}}}, "
+                    f"{{{', '.join(steps)}}})")
+        return f"{base}.slice({', '.join(self.slices)})"
 
 
 @dataclass

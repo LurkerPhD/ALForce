@@ -41,6 +41,7 @@ from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
+    _flatten_adj,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -474,6 +475,15 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
     lo = lower_expr(tgt.start, ctx) if tgt.start is not None else CppLiteral(value="1")
     hi = lower_expr(tgt.end, ctx) if tgt.end is not None else lo
 
+    # USE-imported external-module EXPLICIT-shape array section write:
+    # the target is a bare C array (no .slice()), lowered through the runtime
+    # raw-storage helpers — same authority as the read paths, so a section
+    # write can never diverge from a section read on how the array is
+    # referenced.
+    ext_assign = _lower_external_array_slice_assign(stmt, tgt, ctx, lo, hi)
+    if ext_assign is not None:
+        return ext_assign
+
     # Member-chain slice: arr(i)%member(lo:hi) = rhs
     # → arr(i).member.slice({lo, hi}) = rhs  (the member is an ALLOCATABLE
     # f2c::arr — lowered through the same expression path as reads;
@@ -524,6 +534,67 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
             name=tgt.name.lower(), lo=lo, hi=hi, value=val, indices=idx_exprs))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, lo_s, hi_s)
+
+
+def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
+                                       ) -> Optional[List[CppStatement]]:
+    """Lower a section write on a USE-imported external-module EXPLICIT-shape
+    array (bare C array, no .slice()) through the runtime raw-storage helpers.
+
+    ``external_module_var_info`` is the same authority the read paths use
+    (``_lower_array_slice`` / ``_lower_substring_ref``), so section writes can
+    never diverge from section reads on how an imported array is referenced.
+    The defining module stays native Fortran, so the per-unit symbol table has
+    no dimensions for the array — the imported ``cpp_type`` extents are used
+    for ``:`` (all elements).
+
+    - ``a(1:2)`` / ``a(5:)`` (1-D section) → ``f2c::raw_array_slice_write``
+      over the flat storage (``a(5:)`` runs to the array's own extent).
+    - ``a(i, :)`` — the parser's assignment-target shorthand (a single
+      ``[start, None]`` range) on a rank>=2 array — is the multi-dim section
+      with dim-0 fixed at the scalar and the remaining dims full range:
+      ``{i, 1}`` .. ``{i, ext1, ...}``.
+    """
+    name = tgt.name.lower()
+    info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
+        return None
+    cat = info["cpp_type"]
+    if cat.is_assumed_shape:
+        return None  # descriptor (f2c::fortran_array) — not bare storage
+    val = lower_expr(stmt.value, ctx)
+    if val is None:
+        return None
+    extents = [str(e) for e in (cat.extents or [])]
+    lbs = [str(b) for b in (cat.lower_bounds or (["1"] * len(extents)))]
+    base = CppVariableRef(name=info["name"], module_name=info["module"])
+    lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
+    hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+    if tgt.start is None:
+        # : (all elements) → full range [lb, lb+extent-1] — the raw slice
+        # helper offsets by lb.
+        lo_s = lbs[0] if lbs else "1"
+        if extents:
+            hi_s = f"({extents[0]})+({lo_s})-1"
+    # a(i, :) — dim-0 scalar, remaining dims full range
+    if len(extents) >= 2 and tgt.start is not None and tgt.end is None:
+        los = [lo_s] + ["1"] * (len(extents) - 1)
+        his = [lo_s] + extents[1:]
+    else:
+        # 1-D section over the flat storage; ':' runs to the array's extent
+        if tgt.end is None and extents:
+            hi_s = extents[0]
+        los, his = [lo_s], [hi_s]
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"),
+        args=[base,
+              CppLiteral(value="{" + ", ".join(extents) + "}"),
+              CppLiteral(value="{" + ", ".join(lbs) + "}"),
+              CppLiteral(value="{" + ", ".join(los) + "}"),
+              CppLiteral(value="{" + ", ".join(his) + "}"),
+              val]))]
 
 
 def _make_range_replacer(dim_pos: int, lv: str) -> Any:
@@ -579,11 +650,36 @@ def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
 
 
 def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    # A USE-imported external-module EXPLICIT-shape array is a bare C array
+    # (flat column-major storage): its section-write loop must subscript the
+    # mangled F2C_ABI_MODULE symbol with a flattened 0-based index, and ':'
+    # (all elements) resolves to the imported array's own extent — the
+    # defining module stays native, so the per-unit symbol table has none.
+    # Same external_module_var_info authority as the expression paths.
+    tgt_name = tgt.name.lower()
+    ext_info = external_module_var_info(
+        tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
+    is_bare = (isinstance(ext_cat, CppArrayType)
+               and not ext_cat.is_assumed_shape)
+    extents = ext_cat.extents if is_bare else []
+    lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
+
     loop_vars = []
     for dim_idx, (ri, (lo_expr, hi_expr)) in enumerate(range_indices):
         loop_var = f"_lv{dim_idx}"
         lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
         hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
+        if hi_expr is None and extents and ri < len(extents) \
+                and str(extents[ri]):
+            # : (all elements) → full range [lb, lb+extent-1] — the flat
+            # subscript offsets by lb (bare array).  Only a bare ':' (no
+            # explicit lo) widens to the full range; a(2:) keeps lo=2.
+            _lb_s = lbs[ri] if ri < len(lbs) else "1"
+            if lo_expr is None:
+                lo_s = _lb_s
+            hi_s = f"({extents[ri]})+({_lb_s})-1"
 
         replacer = _make_range_replacer(ri, loop_var)
         loop_vars.append((loop_var, lo_s, hi_s, replacer))
@@ -596,14 +692,39 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         inner_tgt = replacer(inner_tgt)
         inner_val = replacer(inner_val)
 
-    tgt_name = tgt.name.lower()
     inner_val_expr = lower_expr(inner_val, ctx)
     if inner_val_expr is None:
         return None
 
     # Build refs for each loop variable
     refs = [CppVariableRef(name=lv) for lv, _, _, _ in loop_vars]
-    tgt_ref = CppFortranArrayRef(name=tgt_name, indices=refs)
+    if is_bare:
+        # Bare C array: mangled flat column-major subscript over the raw
+        # storage (1-based loop vars → 0-based flat index), mirroring the
+        # scalar-subscript path _lower_external_module_array.  Mixed-index
+        # sections (``a(i, 1:2)``) fix the scalar dims at their constant
+        # values and loop only the ranged dims — every dim must appear in
+        # the flat index or the write lands in the wrong column.
+        lbs = ext_cat.lower_bounds or (["1"] * len(extents))
+        adj_by_dim: List[Optional[CppExpression]] = [None] * len(extents)
+        for (ri, _), lv in zip(range_indices, refs):
+            adj_by_dim[ri] = CppLiteral(
+                value=f"({lv.render()} - {lbs[ri] if ri < len(lbs) else '1'})")
+        for d, idx in enumerate(tgt.indices):
+            if d >= len(adj_by_dim) or adj_by_dim[d] is not None:
+                continue
+            if isinstance(idx, (list, tuple)):
+                continue  # ranged dim — already covered by a loop var
+            ie = lower_expr(idx, ctx)
+            adj_by_dim[d] = CppLiteral(
+                value=f"({ie.render() if ie else '1'} - "
+                      f"{lbs[d] if d < len(lbs) else '1'})")
+        adj = [a for a in adj_by_dim if a is not None]
+        tgt_ref = CppArrayRef(
+            name=ext_info["name"], module_name=ext_info["module"],
+            indices=_flatten_adj(adj, extents))
+    else:
+        tgt_ref = CppFortranArrayRef(name=tgt_name, indices=refs)
     inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 

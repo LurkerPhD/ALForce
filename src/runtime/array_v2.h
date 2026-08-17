@@ -896,18 +896,117 @@ inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
 // ``member(lo:hi)`` becomes a slice over the raw storage.  step == 1 wraps
 // a non-owning view (writes through it land in the member's memory);
 // strided sections copy into an owning 1D array (Fortran section value
-// semantics; a strided write target has no writable view).
+// semantics; a strided write target has no writable view).  ``lb`` is the
+// Fortran lower bound (``dimension(0:9)`` → 0), matching the multi-dim
+// helper and the scalar-subscript path.
 template<typename T>
-inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1) {
+inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
+                                 int lb = 1) {
+    if (lo > hi) {
+        return arr<T, 1>(0);   // empty section a(1:0) — legal Fortran
+    }
     if (step == 1) {
-        return arr<T, 1>(base + (lo - 1), std::array<int, 1>{hi - lo + 1});
+        return arr<T, 1>(base + (lo - lb), std::array<int, 1>{hi - lo + 1});
     }
     arr<T, 1> result((hi - lo) / step + 1);
     int out = 0;
     for (int i = lo; i <= hi; i += step) {
-        result(++out) = base[i - 1];
+        result(++out) = base[i - lb];
     }
     return result;
+}
+
+// ── Multi-dim slice of a raw C array (flat column-major storage) ──
+// A USE-imported external-module explicit-shape array is a bare C array
+// ``extern T F2C_ABI_MODULE(mod, name)[N]`` — it has no ``.slice()``/``.row()``
+// (those are ``f2c::arr`` members).  A Fortran section ``a(i, :)`` /
+// ``a(1:2, 3:4)`` over such storage becomes a flattened 1D value over the
+// raw storage, mirroring ``f2c::arr<T, N>::slice`` (column-major traversal).
+// ``extents``/``lo``/``hi`` are per-dimension 1-based lists; ``lb`` are the
+// per-dimension Fortran lower bounds (``dimension(0:9)`` → lb=0), used to
+// compute the flat offset exactly like the scalar-subscript path.
+//
+// All three entry points share one column-major traversal core
+// (``_raw_section_walk``): reading materializes an ``arr<T, 1>`` value,
+// writing either copies a 1D value in or broadcasts a scalar (Fortran
+// section-assignment semantics).  An empty section (``lo > hi``, legal
+// Fortran) visits nothing.  ``step`` (per-dimension, default 1) selects
+// strided sections ``a(1:5:2)``; strided writes are NOT supported (a
+// strided section is a value, not a writable view — the write paths only
+// ever pass step=1).
+template<typename T, typename Fn>
+inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
+                              std::initializer_list<int> lb,
+                              std::initializer_list<int> lo,
+                              std::initializer_list<int> hi,
+                              std::initializer_list<int> step, Fn&& fn) {
+    int n = static_cast<int>(extents.size());
+    int e[8] = {1}, b[8] = {1}, l[8] = {1}, h[8] = {1};
+    int s[8];
+    for (int i = 0; i < 8; ++i) s[i] = 1;
+    int k = 0; for (int v : extents) { if (k < 8) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < 8) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < 8) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < 8) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < 8) s[k] = v; ++k; }
+    int idx[8] = {0};
+    for (int d = 0; d < n; ++d) {
+        if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
+        idx[d] = l[d];
+    }
+    while (true) {
+        int flat = 0, mult = 1;
+        for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
+        fn(base[flat]);
+        int d = 0;
+        while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
+        if (d >= n) break;
+    }
+}
+
+template<typename T>
+inline arr<T, 1> raw_array_slice(T* base, std::initializer_list<int> extents,
+                                 std::initializer_list<int> lb,
+                                 std::initializer_list<int> lo,
+                                 std::initializer_list<int> hi,
+                                 std::initializer_list<int> step = {1}) {
+    int cnt = 1;
+    int n = static_cast<int>(extents.size());
+    const int* h = hi.begin();
+    const int* l = lo.begin();
+    const int* s = step.begin();
+    for (int d = 0; d < n; ++d) {
+        int c = (h[d] - l[d]) / (s[d] > 0 ? s[d] : 1) + 1;
+        if (c < 0) c = 0;   // empty section a(1:0) — legal Fortran
+        cnt *= c;
+    }
+    arr<T, 1> result(cnt);
+    int out = 0;
+    _raw_section_walk(base, extents, lb, lo, hi, step,
+                      [&](T& v) { result(++out) = v; });
+    return result;
+}
+
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  const arr<T, 1>& src) {
+    int out = 0;
+    std::initializer_list<int> ones{1};
+    _raw_section_walk(base, extents, lb, lo, hi, ones,
+                      [&](T& v) { v = src(++out); });
+}
+template<typename T, typename S>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  S val) {
+    std::initializer_list<int> ones{1};
+    _raw_section_walk(base, extents, lb, lo, hi, ones,
+                      [&](T& v) { v = static_cast<T>(val); });
 }
 
 } // namespace f2c

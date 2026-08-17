@@ -1,0 +1,5 @@
+      MODULE MOD_SPARSE_M
+      INTEGER, ALLOCATABLE      :: I_A(:)
+      INTEGER, ALLOCATABLE      :: J_A(:)
+      REAL(8), ALLOCATABLE      :: A(:)
+      END MODULE MOD_SPARSE_M

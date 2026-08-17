@@ -1,0 +1,6 @@
+# Only the PROGRAM is converted to C++; MOD_SPARSE_M (defining module, in the
+# convert list for type resolution only) and FILL_MAT (explicit-shape callee)
+# stay native Fortran — mirrors the mixed build where SPARSE_MATRICES stays
+# native while EIG_LANCZOS_ARPACK_ADAPTIVE is converted.
+MOD_SPARSE_M.f90
+GAP_MODULE_ARRAY_EXP.f90

@@ -128,6 +128,8 @@ def commit_entry(args) -> int:
                       files_changed=rep.get('files_changed')):
         log.error(f"没有可提交的 src/ 改动", indent=0)
         return 1
+    # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
+    report_mod.remove_report(root, entry_id)
     log.ok(f"{entry_id} committed (human backfill)", indent=0)
     return 0
 

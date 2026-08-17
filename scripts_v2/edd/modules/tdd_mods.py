@@ -121,10 +121,13 @@ def todo_focus_entry(ctx) -> str:
 @register
 def agent_tdd_task(ctx) -> str:
     ctx.head_before = git_head(ctx.root)
+    log_path = ctx.root / 'tdd_log' \
+        / f"tdd_{log.file_ts()}_{ctx.entry.id}.log"
     rc = agent_mod.run(build_task(ctx.entry, ctx.root),
                        f'tdd fix {ctx.entry.id}', ctx.root,
                        agent=ctx.args.agent,
-                       continue_session=False)
+                       continue_session=False,
+                       log_path=log_path)
     if rc != 0:
         log.fail(f"agent exited rc={rc} — entry stays open, retrying")
         return _retry_reopen(ctx)
@@ -227,9 +230,13 @@ def commit_src(ctx) -> str:
     continues."""
     me = git_config_user_name(ctx.root)
     agent_name = agent_mod.agent_name(ctx.args.agent)
-    if not _commit_src(ctx.root, ctx.entry, f"{me}/{agent_name}",
-                       files_changed=ctx.report.get('files_changed')
-                       if ctx.report else None):
+    committed = _commit_src(ctx.root, ctx.entry, f"{me}/{agent_name}",
+                            files_changed=ctx.report.get('files_changed')
+                            if ctx.report else None)
+    if committed:
+        # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
+        report_mod.remove_report(ctx.root, ctx.entry.id)
+    else:
         log.warn(f"commit skipped/failed — src/ left uncommitted")
     return NEXT
 

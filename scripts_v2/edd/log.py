@@ -125,6 +125,15 @@ def now_str() -> str:
     return time.strftime('%Y-%m-%d %H:%M:%S')
 
 
+def file_ts() -> str:
+    """Log filename timestamp: ``'%Y%m%d_%H%M%S'``.
+
+    Single source for the agent-output log names
+    (``tdd_log/tdd_<ts>_<stem>.log`` / ``edd_log/edd_<ts>_<stem>.log``).
+    """
+    return time.strftime('%Y%m%d_%H%M%S')
+
+
 # ── Unified output API ────────────────────────────────────────
 _INDENT = '    '
 

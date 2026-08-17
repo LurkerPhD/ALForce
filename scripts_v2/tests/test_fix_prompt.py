@@ -31,8 +31,8 @@ def test_baseline_prompt_is_a_distinct_template():
     assert '仅从当前失败的循环 stem' not in bl
     # 核心定位职责明确
     assert '定位到根因 stem' in bl
-    # 报告契约等公共部分仍在
-    assert 'edd_log/<测试名>_report.json' in bl
+    # 报告说明等公共部分仍在
+    assert 'edd_log/edd_(时间戳)_(stem).log' in bl
 
 
 def test_baseline_prompt_keeps_common_contract():
@@ -40,10 +40,10 @@ def test_baseline_prompt_keeps_common_contract():
                         '/l/baseline.log', baseline=True)
     stem = et_task_prompt('x', 'mis', 'BUILD_FAIL', '', '/l/x.log',
                           baseline=False)
-    # 两个模板共享格式阶梯 / 验证 / 约束 / 报告契约
+    # 两个模板共享格式阶梯 / 验证 / 约束 / 报告说明
     for frag in ('tests/unit/test_gap_<原因描述>.py',
                  'gfortran 编译 + 运行正确',
                  '禁止在 tdd_log/ 下写入任何文件',
-                 '"conclusion": "created | not_created"'):
+                 'edd_log/edd_(时间戳)_(stem).log'):
         assert frag in bl, frag
         assert frag in stem, frag

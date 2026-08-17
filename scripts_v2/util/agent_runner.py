@@ -28,7 +28,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 # ── Per-agent environment loaded from .vscode/agent.json ──────────
 _AGENT_CONFIG_PATH = Path(__file__).resolve().parents[1] / '.vscode' / 'agent.json'
@@ -107,12 +107,12 @@ def _load_agent_env(agent: str) -> Optional[dict]:
     return dict(env) if env else None
 
 
-def _stream_process(process: subprocess.Popen) -> int:
-    """逐行读取子进程输出并实时打印，返回退出码。"""
+def _stream_process(process: subprocess.Popen, out) -> int:
+    """逐行读取子进程输出写入 *out*，返回退出码。"""
     assert process.stdout is not None
     for line in process.stdout:
-        print(line, end='')
-        sys.stdout.flush()
+        out.write(line)
+        out.flush()
     return process.wait()
 
 
@@ -154,6 +154,7 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
               env: Optional[dict] = None,
               cwd: Optional[str] = None,
               continue_session: bool = False,
+              log_path: Optional[Union[str, Path]] = None,
               **kwargs) -> int:
     """运行 agent 执行指定提示。
 
@@ -171,6 +172,8 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
         env: 额外环境变量（与当前进程环境 + profile 默认环境合并）。
         cwd: 工作目录（None = 当前目录）。
         continue_session: True 时 {continue} → `--continue`；False 时丢弃。
+        log_path: 非 None 时 agent 的完整输出写入该文件（屏幕不显示），
+              调用命令写入文件头；None = 保持旧行为，逐行实时打印到屏幕。
         **kwargs: 保留，供扩展（不参与命令构造）。
 
     Returns:
@@ -189,8 +192,17 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
             merged_env = {}
         merged_env.update(env)
 
+    proc = _spawn(cmd, env=merged_env, cwd=cwd)
+    if log_path:
+        path = Path(log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf-8', buffering=1) as lf:
+            lf.write(f"# profile: {profile['name']}\n"
+                     f"# cmd: {' '.join(cmd)}\n\n")
+            lf.flush()
+            return _stream_process(proc, lf)
     print(f"Running {profile['name']} with cmd: {' '.join(cmd)}")
-    return _stream_process(_spawn(cmd, env=merged_env, cwd=cwd))
+    return _stream_process(proc, sys.stdout)
 
 
 if __name__ == "__main__":

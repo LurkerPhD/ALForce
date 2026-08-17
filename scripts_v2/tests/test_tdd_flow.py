@@ -349,7 +349,8 @@ def test_full_regression_unrelated_open_failure_does_not_retry(
                    ]}]
 
     calls = {'n': 0}
-    def fake_agent_run(prompt, label, root, agent=None, continue_session=False):
+    def fake_agent_run(prompt, label, root, agent=None, continue_session=False,
+                       log_path=None):
         calls['n'] += 1
         (root / 'src' / 'passes' / 'a.py').write_text('fixed')
         p = report_mod.report_path(root, 'gap_demo')
@@ -433,7 +434,8 @@ def test_missing_report_polluted_entry_still_commits(flow_env, monkeypatch):
     ctx, root = flow_env
     calls = {'n': 0}
 
-    def fake(prompt, label, root_, agent=None, continue_session=False):
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
         calls['n'] += 1
         (root / 'src' / 'passes' / 'a.py').write_text('fixed')
         # Side effect of the agent running test.py: incremental sync

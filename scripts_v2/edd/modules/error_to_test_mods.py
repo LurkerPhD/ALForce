@@ -121,9 +121,12 @@ def et_agent(ctx) -> str:
         prompt = (f"**注意:这是你第{ctx.verify_attempt}次尝试,前面的案例已被弃用,"
                   f"请换一种思路重新生成。**\n\n" + prompt)
     from .. import agent as agent_mod
+    log_path = PROJECT_ROOT / 'edd_log' \
+        / f"edd_{log.file_ts()}_{ctx.stem}.log"
     rc = agent_mod.run(prompt, f'error-to-test for {ctx.key}', PROJECT_ROOT,
                        agent=ctx.args.agent,
-                       continue_session=False)
+                       continue_session=False,
+                       log_path=log_path)
     if rc != 0:
         log.fail(f"Agent returned non-zero")
         gap_mod.cleanup_invalid_tests(

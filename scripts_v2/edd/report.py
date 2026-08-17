@@ -14,6 +14,22 @@ CONCLUSIONS = ('fixed', 'not_fixed', 'need_help')
 REPORT_DIR = 'tdd_log'  # relative to PROJECT_ROOT
 
 
+def report_candidates(root: Path, entry_id: str) -> list[Path]:
+    """All report file paths that could belong to *entry_id*.
+
+    The exact name plus timestamp-prefixed variants (``tdd_<ts>_<id>
+    _report.json``) plus the stripped ``test_`` variant.  De-duplicated,
+    preferred order first.
+    """
+    rdir = root / REPORT_DIR
+    cands = [rdir / f'{entry_id}_report.json']
+    cands += sorted(rdir.glob(f'*_{entry_id}_report.json'),
+                    key=lambda p: p.stat().st_mtime, reverse=True)
+    if entry_id.startswith('test_'):
+        cands.append(rdir / f'{entry_id[len("test_"):]}_report.json')
+    return list(dict.fromkeys(cands))
+
+
 def report_path(root: Path, entry_id: str) -> Path:
     """Locate the entry's report file.
 
@@ -25,22 +41,27 @@ def report_path(root: Path, entry_id: str) -> Path:
     it as missing.
     """
     exact = root / REPORT_DIR / f'{entry_id}_report.json'
-    if exact.exists():
-        return exact
-    prefixed = sorted(
-        (root / REPORT_DIR).glob(f'*_{entry_id}_report.json'),
-        key=lambda p: p.stat().st_mtime, reverse=True)
-    if prefixed:
-        return prefixed[0]
-    # Unit tests carry a ``test_`` prefix in their entry id; an agent may
-    # omit it in the report filename (``test_gap_foo`` → ``gap_foo``).
-    # Accept that variant so a merely mis-stamped report doesn't force a
-    # fresh (expensive) agent retry.
-    if entry_id.startswith('test_'):
-        stripped = root / REPORT_DIR / f'{entry_id[len("test_"):]}_report.json'
-        if stripped.exists():
-            return stripped
+    for p in report_candidates(root, entry_id):
+        if p.exists():
+            return p
     return exact
+
+
+def remove_report(root: Path, entry_id: str) -> list[Path]:
+    """Delete this entry's report file(s) — 用后即删.
+
+    The contract JSON is a transient handoff artifact consumed by the flow
+    (``check_report_contract`` / ``commit_src``); the durable record of the
+    work is the agent's full-output log.  Returns the removed paths.
+    """
+    removed = []
+    for p in report_candidates(root, entry_id):
+        try:
+            p.unlink()
+            removed.append(p)
+        except FileNotFoundError:
+            pass
+    return removed
 
 
 def load_report(path: Path) -> tuple[dict | None, list[str]]:

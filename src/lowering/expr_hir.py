@@ -407,6 +407,29 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     return isinstance(cat, _CAT) and cat.is_assumed_shape
 
 
+def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
+    """True when *name* is a USE-imported cross-file module explicit-shape
+    (non-ALLOCATABLE/non-POINTER) array.
+
+    Such a variable's linker symbol is flat column-major storage in the
+    native-Fortran object — the exact ABI counterpart of ``is_descriptor``
+    (the deferred-shape case, whose symbol is a descriptor).  Its C++ view is
+    a bare C array (``extern T F2C_ABI_MODULE(mod, name)[N]``, emitted by the
+    header path in ``_emit_header_global_vars``), so a whole-array reference
+    has no ``.data()`` member: the array name itself decays to the data
+    pointer.  Same ``external_module_use`` authority and the same
+    ``is_assumed_shape`` discriminator as ``_lower_external_module_array``
+    (``[]`` subscript for explicit-shape, ``operator()`` for descriptor).
+    """
+    info = external_module_var_info(
+        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    if info is None:
+        return False
+    cat = info.get("cpp_type")
+    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+
+
 def mangle_external_module_extents(cpp_type: CppType, external_module_use,
                                    file_id: str, unit_name: str,
                                    parent_unit_name: str = "") -> CppType:
@@ -1369,6 +1392,11 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                         # Native-Fortran descriptor → .base(), not .data()
                         args_with_len.append(CppMethodCall(
                             target=arg_expr, method="base", args=[]))
+                    elif external_module_var_is_bare_array(a.name.lower(), ctx):
+                        # Cross-file module explicit-shape array → bare C
+                        # array name (no .data() member): the name itself
+                        # decays to the flat-storage data pointer.
+                        args_with_len.append(arg_expr)
                     else:
                         args_with_len.append(CppDataRef(inner=arg_expr))
                 else:

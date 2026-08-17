@@ -88,6 +88,22 @@ def _call_arg_is_descriptor_view(ea, ctx: LowerContext) -> bool:
     from src.lowering.expr_hir import external_module_var_is_descriptor
     return external_module_var_is_descriptor(ea.name.lower(), ctx)
 
+def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
+    """True when *ea* is a whole-array reference to a cross-file module
+    explicit-shape (non-ALLOCATABLE/non-POINTER) array.
+
+    The variable's C++ view is a bare C array (``extern T ... [N]`` — the
+    header path for a mangled F2C_ABI_MODULE symbol) with no ``.data()``
+    member: the array name itself decays to the data pointer.  Same
+    authority as ``_call_arg_is_descriptor_view`` (external_module_use →
+    ``is_assumed_shape``), so the two branches can never diverge on how a
+    cross-file module array is passed.
+    """
+    if not hasattr(ea, 'name'):
+        return False
+    from src.lowering.expr_hir import external_module_var_is_bare_array
+    return external_module_var_is_bare_array(ea.name.lower(), ctx)
+
 def _callee_is_assumed_char(callee_params, i, a) -> bool:
     """True when the callee declares argument *i* as CHARACTER*(*)."""
     if callee_params and i < len(callee_params):
@@ -119,6 +135,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         chl = getattr(a, 'char_len', 0)
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
+        is_bare_c_array = _call_arg_is_bare_c_array(ea, ctx)
         callee_is_ac = _callee_is_assumed_char(callee_params, i, a)
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
@@ -133,6 +150,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,
             is_descriptor_view=is_descriptor_view,
+            is_bare_c_array=is_bare_c_array,
             callee_is_assumed_char=callee_is_ac,
             is_const_lvalue=is_const_lvalue)
         extra_stmts.extend(xtra)

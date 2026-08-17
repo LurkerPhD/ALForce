@@ -28,6 +28,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   char_len: int = 0,
                   is_raw_ptr: bool = False,
                   is_descriptor_view: bool = False,
+                  is_bare_c_array: bool = False,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
@@ -37,6 +38,9 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     external_func / external_dummy / subroutine_dummy.  *is_raw_ptr* marks
     an already-raw T* pointer (pass through); *is_descriptor_view* marks a
     native-Fortran array descriptor (whole-array → ``.base()``);
+    *is_bare_c_array* marks a cross-file module explicit-shape array whose
+    C++ view is a bare C array (whole-array → the array name itself, which
+    decays to the data pointer — there is no ``.data()`` member);
     *callee_is_assumed_char* adds an explicit hidden length;
     *is_const_lvalue* marks a scalar actual that is a ``const T&`` alias
     (an INTENT(IN) dummy restored by the ABI deref block): ``&x`` would be
@@ -80,6 +84,11 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # module array): its raw-pointer accessor is .base(), not .data().
         elif is_descriptor_view:
             wrapped = CppMethodCall(target=arg_expr, method="base", args=[])
+        # Cross-file module explicit-shape array: the C++ view is a bare C
+        # array (no .data() member) — the array name itself decays to the
+        # data pointer, matching the flat storage the native module defines.
+        elif is_bare_c_array:
+            wrapped = arg_expr
         else:
             wrapped = CppDataRef(inner=arg_expr)
         return wrapped, extra_stmts, tc, None

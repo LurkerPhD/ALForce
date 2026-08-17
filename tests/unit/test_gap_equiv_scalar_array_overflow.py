@@ -35,6 +35,7 @@ Correct behavior: a shared _f2c_equiv_* buffer is allocated and BOTH
 members bind into it — the array view must never point at &a1.
 """
 
+from conftest import equiv_ref_names
 from src.lowering.equiv_hir import emit_equiv_aliases
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import HirSymbol, HirDim
@@ -100,10 +101,10 @@ class TestEquivScalarPrimaryArrayAlias:
         emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
         decl_a = next(d for d in body
                       if isinstance(d, CppVarDecl) and d.name == "a")
-        rendered = decl_a.init_expr.render() if decl_a.init_expr else ""
-        assert "&a1" not in rendered, (
-            "array view must not bind to the scalar's address: " + rendered
+        refs = equiv_ref_names(decl_a.init_expr)
+        assert "a1" not in refs, (
+            "array view must not bind to the scalar's storage: " + str(refs)
         )
-        assert "_f2c_equiv_" in rendered, (
-            "array view must bind into the shared buffer: " + rendered
+        assert any("_f2c_equiv_" in n for n in refs), (
+            "array view must bind into the shared buffer: " + str(refs)
         )

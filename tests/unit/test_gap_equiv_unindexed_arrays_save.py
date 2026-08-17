@@ -39,6 +39,7 @@ Correct behavior: a shared _f2c_equiv_* byte buffer of >= 1200 bytes must
 be allocated and BOTH members (cfmt, fmt) must bind into it.
 """
 
+from conftest import equiv_ref_names
 from src.lowering.equiv_hir import emit_equiv_aliases
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import HirSymbol, HirDim
@@ -114,10 +115,10 @@ class TestEquivUnindexedArraysSave:
         emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
         decl_fmt = next(d for d in body
                         if isinstance(d, CppVarDecl) and d.name == "fmt")
-        rendered = decl_fmt.init_expr.render() if decl_fmt.init_expr else ""
-        assert "_f2c_equiv_" in rendered, (
+        refs = equiv_ref_names(decl_fmt.init_expr)
+        assert any("_f2c_equiv_" in n for n in refs), (
             "wider integer member must bind into the shared buffer, got: "
-            + rendered
+            + str(refs)
         )
 
     def test_buffer_covers_widest_member(self):

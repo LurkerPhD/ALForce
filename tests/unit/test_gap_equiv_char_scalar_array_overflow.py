@@ -40,6 +40,7 @@ Correct behavior: a shared _f2c_equiv_* byte buffer of >= 24 bytes must be
 allocated and ALL members (temp, t(1..24), next) bind into it.
 """
 
+from conftest import equiv_ref_names
 from src.lowering.equiv_hir import emit_equiv_aliases
 from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import HirSymbol, HirDim
@@ -115,12 +116,12 @@ class TestEquivCharScalarArrayOverflow:
         emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
         decl_t = next(d for d in body
                       if isinstance(d, CppVarDecl) and d.name == "t")
-        rendered = decl_t.init_expr.render() if decl_t.init_expr else ""
-        assert "&temp" not in rendered, (
-            "array view must not bind to the scalar's address: " + rendered
+        refs = equiv_ref_names(decl_t.init_expr)
+        assert "temp" not in refs, (
+            "array view must not bind to the scalar's storage: " + str(refs)
         )
-        assert "_f2c_equiv_" in rendered, (
-            "array view must bind into the shared buffer: " + rendered
+        assert any("_f2c_equiv_" in n for n in refs), (
+            "array view must bind into the shared buffer: " + str(refs)
         )
 
     def test_offset_member_not_past_buffer(self):
@@ -130,7 +131,7 @@ class TestEquivCharScalarArrayOverflow:
         emit_equiv_aliases(body, equiv_groups, declared, symtab=st)
         decl_next = next(d for d in body
                          if isinstance(d, CppVarDecl) and d.name == "next")
-        rendered = decl_next.init_expr.render() if decl_next.init_expr else ""
-        assert "_f2c_equiv_" in rendered, (
-            "offset member must bind into the shared buffer, got: " + rendered
+        refs = equiv_ref_names(decl_next.init_expr)
+        assert any("_f2c_equiv_" in n for n in refs), (
+            "offset member must bind into the shared buffer, got: " + str(refs)
         )

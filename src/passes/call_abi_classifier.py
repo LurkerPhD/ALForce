@@ -221,17 +221,40 @@ class CallABIClassifierPass(Pass):
         # (e.g. substring) → char_star (need fstring<N> temporary).
         if declared_char_len > 0 and not isinstance(expr, HirVariable):
             return "char_star"
-        # A CHARACTER variable passed to an unknown/undefinable callee still
+        # A CHARACTER argument passed to an unknown/undefinable callee still
         # needs its hidden length parameter — the ABI demands it.  The
-        # argument's own declared type is the authority here.
-        if isinstance(expr, HirVariable) and declared_char_len <= 0:
-            _vname = expr.name.lower()
-            _vsym = gs.lookup(_vname) if gs is not None else None
-            if _vsym is not None and _vsym.cpp_type is not None:
-                from src.cpp_ir.cpp_types import CppStringType as _CppStrT
-                if isinstance(_vsym.cpp_type, _CppStrT):
-                    return "char_star"
+        # argument's own type is the authority (not its node kind): a
+        # CHARACTER literal carries lit_type == "CHARACTER", a CHARACTER
+        # variable / array element resolves through the symbol table, and
+        # any other expression falls back to its resolved HIR type.
+        # Classifying all of them as char_star keeps the call site's hidden
+        # length slot in sync with the fallback declaration's arg count.
+        if declared_char_len <= 0 and self._is_character_expr(expr, gs):
+            return "char_star"
         return None
+
+    @staticmethod
+    def _is_character_expr(expr, gs) -> bool:
+        """True when *expr* is a CHARACTER-typed expression.
+
+        Type authority by node kind: a CHARACTER literal is identified by
+        ``lit_type``; named references (variable / array element) resolve
+        through the symbol table.  Falls back to the HIR expression's own
+        resolved ``cpp_type`` when neither applies.
+        """
+        if isinstance(expr, HirLiteral):
+            return (expr.lit_type or "").upper() == "CHARACTER"
+        if isinstance(expr, (HirVariable, HirArrayRef)):
+            _sym = gs.lookup(expr.name.lower()) if gs is not None else None
+            _ct = getattr(_sym, 'cpp_type', None) if _sym is not None else None
+            if _ct is None:
+                return False
+            from src.cpp_ir.cpp_types import CppArrayType
+            if isinstance(_ct, CppArrayType):
+                _ct = _ct.element_type
+            return isinstance(_ct, _CppStringType)
+        _ct = getattr(expr, 'cpp_type', None)
+        return _ct is not None and isinstance(_ct, _CppStringType)
 
     @staticmethod
     def _is_non_character_arg(expr, gs) -> bool:

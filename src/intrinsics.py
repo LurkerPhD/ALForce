@@ -95,6 +95,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "INDEX":  "f2c::index",
     "ICHAR":  "f2c::ichar",
     "CHAR":   "static_cast<char>",
+    "ACHAR":  "static_cast<char>",
     "LNBLNK": "f2c::lnblnk",
     "DACOS":  "std::acos",
     "DASIN":  "std::asin",

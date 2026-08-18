@@ -28,6 +28,7 @@ def validate_hir_units(units: List[HirUnit],
                        external_module_use=None,
                        check_expr_types=False,
                        unit_params=None,
+                       module_rename_map=None,
                        hosts=None) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
@@ -47,6 +48,13 @@ def validate_hir_units(units: List[HirUnit],
 
     ``unit_params`` ({unit_name_lower: {param_name_lower: ...}}) lets H007
     accept a unit's own PARAMETER names (registered after the gate).
+
+    ``module_rename_map`` (``ctx.module_rename_map`` —
+    {(file_id, unit_name_lower): {local_name: original_name}}) lets H007
+    accept USE-rename aliases (``use m, only: n => long_name`` — the alias is
+    never a symbol; it resolves to the original module name).  This is the
+    same authority lowering reads (``expr_hir.resolve_rename``), never a
+    re-derived sidecar.
     """
     diags: List[Diagnostic] = []
     hosts = list(hosts or [])
@@ -55,7 +63,8 @@ def validate_hir_units(units: List[HirUnit],
         if symbols is not None:
             diags.extend(_validate_names(
                 hu, symbols, external_module_use or {}, hosts=hosts,
-                unit_params=unit_params or {}))
+                unit_params=unit_params or {},
+                module_rename_map=module_rename_map or {}))
         if check_expr_types:
             diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
@@ -64,6 +73,7 @@ def validate_hir_units(units: List[HirUnit],
                 external_module_use=external_module_use,
                 check_expr_types=check_expr_types,
                 unit_params=unit_params,
+                module_rename_map=module_rename_map,
                 hosts=hosts + [hu.name.lower()]))
     return diags
 
@@ -136,7 +146,7 @@ def _iter_hir_exprs(node):
 
 
 def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
-                    unit_params) -> List[Diagnostic]:
+                    unit_params, module_rename_map=None) -> List[Diagnostic]:
     """H007: every variable reference in *hu* resolves in the symbol table.
 
     The scoped symbol table (unit scope first, then global excluding COMMON
@@ -156,6 +166,12 @@ def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
         ext_imports = {**ext_imports,
                        **external_module_use.get((hu.file_id, host), {})}
     unit_params_local = unit_params.get(hu.name.lower(), {})
+    # USE-rename aliases live in ctx.module_rename_map (the authority,
+    # produced by ModuleUsePass) keyed by (file_id, unit) — the same key
+    # lowering reads in expr_hir.resolve_rename.  The alias itself is never
+    # a symbol; it resolves to the original module name.
+    rename_local = (module_rename_map or {}).get(
+        (hu.file_id, hu.name.lower()), {})
     symbols.set_current_unit(hu.name.lower())
     try:
         for stmt in hu.body:
@@ -173,6 +189,8 @@ def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
                 low = n.lower()
                 if low in unit_params_local:
                     continue  # unit PARAMETER (registered after the gate)
+                if low in rename_local:
+                    continue  # USE-rename alias (resolves to the module name)
                 if _is_intrinsic_module_constant(n):
                     continue
                 if symbols.lookup(low) is None \

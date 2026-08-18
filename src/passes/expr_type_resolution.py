@@ -120,7 +120,8 @@ class ExprTypeResolutionPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
                           "struct_defs", "external_module_use",
-                          "external_struct_defs", "interface_map"}
+                          "external_struct_defs", "interface_map",
+                          "module_rename_map"}
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -246,6 +247,14 @@ class ExprTypeResolutionPass(Pass):
     def _symbol_type(self, name: str) -> Optional[CppType]:
         gs = self._ctx.global_symbols
         low = (name or "").lower()
+        # USE-rename alias (``use m, only: n => long_name``): resolve to the
+        # original module name before lookup — the alias itself is never a
+        # symbol (module_use_rename.f90).
+        rkey = (getattr(self, '_current_key', (None, None))[0],
+                self._current_unit)
+        alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
+        if alias:
+            low = alias.lower()
         sym = gs.lookup_current(low)
         if sym is None:
             # COMMON members live in the global scope (they are excluded from

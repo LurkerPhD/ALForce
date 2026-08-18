@@ -48,7 +48,7 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
     name = "hir-pre-lowering-gate"
     description = "Validate HIR structure + resolve names (H007) and expression types (H008) before lowering"
     requires: Set[str] = {"hir_units", "global_symbols",
-                          "external_module_use"}
+                          "external_module_use", "module_rename_map"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
@@ -58,7 +58,8 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
                 symbols=ctx.global_symbols,
                 external_module_use=ctx.external_module_use,
                 check_expr_types=True,
-                unit_params=unit_params):
+                unit_params=unit_params,
+                module_rename_map=ctx.module_rename_map):
             dc.emit(d)
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)

@@ -477,7 +477,18 @@ class SymbolCollectorPass(Pass):
 
     def _register_common_global(self, vname, hdims, eff_cpp, eff_ft,
                                 stored_common_name) -> None:
-        """Register the merged-layout (global-scope) COMMON symbol."""
+        """Register the merged-layout (global-scope) COMMON symbol.
+
+        When the name is ALSO a global procedure (e.g. ``FUNCTION AI`` in one
+        file and ``COMMON /BLK1/ ... AI(4)`` in another — NASTRAN mis/ai.f +
+        q4bmgd-family), the COMMON registration must NOT overwrite the
+        procedure's array-ness / type: strir1.f calls ``AI(...)`` as a
+        function, and a COMMON-array overwrite would re-classify the call as
+        an array section (vector_subscript).  Units that actually declare the
+        COMMON see the correct array via their OWN scope
+        (``_register_common_current``); the global symbol keeps the procedure
+        identity and only records the COMMON membership.
+        """
         gexist = self._symbols.lookup_global(vname)
         if gexist is None:
             gexist = HirSymbol(
@@ -490,9 +501,9 @@ class SymbolCollectorPass(Pass):
             gexist.storage_class = "COMMON"
             gexist.common_name = stored_common_name
             gexist.is_common = True
-            if gexist.cpp_type is None:
+            if gexist.cpp_type is None and not gexist.is_procedure:
                 gexist.cpp_type = eff_cpp
-            if hdims and not gexist.dimensions:
+            if hdims and not gexist.dimensions and not gexist.is_procedure:
                 gexist.is_array = True
                 gexist.dimensions = hdims
 

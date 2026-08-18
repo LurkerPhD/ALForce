@@ -46,11 +46,25 @@ def _pass_metadata(cls: ast.ClassDef):
 
 
 def _ctx_reads(cls: ast.ClassDef) -> dict:
-    """Count ``ctx.<attr>`` / ``ctx_pass.<attr>`` reads inside a Pass body."""
+    """Count ``ctx.<attr>`` / ``ctx_pass.<attr>`` / ``self._ctx.<attr>`` reads.
+
+    Passes that stash the context on ``self._ctx`` in ``run()`` (e.g.
+    ExprTypeResolutionPass) must declare those fields in ``requires`` too —
+    otherwise a new ctx-field read slips past the LLVM-style dependency
+    contract (this is how ``module_rename_map`` leaked into
+    expr_type_resolution without a requires entry).
+    """
     reads = {}
     for node in ast.walk(cls):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
                 and node.value.id in ("ctx", "ctx_pass"):
+            if not node.attr.startswith("_"):
+                reads[node.attr] = reads.get(node.attr, 0) + 1
+        elif isinstance(node, ast.Attribute) \
+                and isinstance(node.value, ast.Attribute) \
+                and isinstance(node.value.value, ast.Name) \
+                and node.value.value.id == "self" \
+                and node.value.attr == "_ctx":
             if not node.attr.startswith("_"):
                 reads[node.attr] = reads.get(node.attr, 0) + 1
     return reads

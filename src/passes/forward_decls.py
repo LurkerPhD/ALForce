@@ -208,7 +208,7 @@ class ForwardDeclPass(Pass):
                         tset.add(s.name.lower())
                         cst.add(s.name.lower())
                     collect_func_calls(s, tset, include_names=external_lower,
-                                       call_stmt_result=cst)
+                                       call_stmt_result=cst, gs=gs)
                     ForwardDeclPass._collect_external_arg_targets(s, tset, cst, gs)
         # Remove interface names — they are not real callable functions
         # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
@@ -380,7 +380,7 @@ class ForwardDeclPass(Pass):
         # Track which call targets have alternate returns (from call sites)
         alt_return_targets: Set[str] = set()
         for hu in h_units:
-            self._count_call_args(hu, call_arg_counts)
+            self._count_call_args(hu, call_arg_counts, gs=gs)
             self._collect_alt_return_targets(hu, alt_return_targets)
 
         # ── Build all unit names (for exclusion) ──
@@ -517,7 +517,7 @@ class ForwardDeclPass(Pass):
                 _scan(s)
 
     @staticmethod
-    def _count_call_args(hu, result: dict) -> None:
+    def _count_call_args(hu, result: dict, gs=None) -> None:
         """Count max call args per function name, including hidden CHARACTER lengths.
 
         Reuses the ABI classification CallABIClassifierPass wrote onto
@@ -525,13 +525,19 @@ class ForwardDeclPass(Pass):
         ``char_star_null`` actual carries one hidden CHARACTER length slot
         at the call site, so the fallback declaration must reserve it.
         Counting here must NOT re-derive that classification from the
-        symbol table.
+        symbol table.  *gs* (optional) filters array-element references
+        modeled as HirFunctionCall (same disambiguation as
+        ``hir_utils.collect_func_calls``).
         """
         from src.hir.nodes import HirCall, HirFunctionCall
 
         def _scan(n) -> None:
             if isinstance(n, (HirCall, HirFunctionCall)):
                 nm = n.name.lower()
+                if isinstance(n, HirFunctionCall) and gs is not None:
+                    _sym = gs.get(nm)
+                    if _sym is not None and _sym.is_array:
+                        return  # array element disguised as a call
                 cnt = len(n.args) + sum(
                     1 for a in n.args
                     if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null"))

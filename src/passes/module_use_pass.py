@@ -99,6 +99,35 @@ class ModuleUsePass(Pass):
         # header, so the struct body must be re-emitted where it is used.
         ctx.external_struct_defs = self._collect_external_struct_defs(
             external_module_use, external_structs)
+        # Phase 2 (part 3): install imported module-variable symbols into the
+        # using units' scopes.  SymbolCollector._annotate_unit_usage runs
+        # BEFORE this pass and mints a type-less placeholder symbol for any
+        # call-shaped name — a module array element ``EIG_PARAMS(1)`` is
+        # modeled in the HIR as a HirFunctionCall (Fortran's ``name(expr)``
+        # syntax ambiguity), so a USE-imported array variable gets a
+        # placeholder (``is_array=False``, ``cpp_type=None``) in the using
+        # unit's scope.  That placeholder shadows the module variable's real
+        # global-scope symbol in per-unit lookup, so lowering would emit a
+        # procedure call (F2C_ABI_PROC) instead of an array reference.
+        # The module's own declaration is the semantic authority for the
+        # symbol; installing it here (overwriting only placeholders, never a
+        # real unit-local declaration, which per Fortran scoping shadows the
+        # import) keeps the scoped symbol table the single source of truth.
+        gs = ctx.global_symbols
+        for (fid, uname), vnames in module_use_map.items():
+            if not uname:
+                continue
+            gs.set_current_unit(uname)
+            for vn in vnames:
+                gsym = gs.lookup_global(vn)
+                if gsym is None:
+                    continue
+                cur = gs.lookup_current(vn)
+                if cur is None or (cur.cpp_type is None
+                                   and not cur.fortran_type
+                                   and not cur.is_procedure):
+                    gs.declare_current(vn, gsym)
+        gs.set_current_unit(None)
 
         # ── Phase 3 (part 1): USE dependency cycle detection ──
         # A module that USEs itself (directly or transitively) is ill-formed

@@ -387,7 +387,13 @@ class SymbolCollectorPass(Pass):
         imported = set(use_imported or ())
         call_names: Set[str] = set()
         for s in hu.body:
-            collect_func_calls(s, call_names)
+            # Pass the scoped table so array-element references modeled as
+            # HirFunctionCall (Fortran ``name(expr)`` ambiguity) are not
+            # collected as procedure calls.  Module variables are not yet in
+            # the global scope at this pass (ModuleUsePass runs after), so a
+            # USE-imported array still lands here — ModuleUsePass installs
+            # the real symbol into the using unit's scope afterwards.
+            collect_func_calls(s, call_names, gs=self._symbols)
         for cname in sorted(call_names):
             sym = self._symbols.lookup_current(cname)
             if sym is None:

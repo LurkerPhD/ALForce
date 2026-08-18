@@ -109,9 +109,19 @@ class CallABIClassifierPass(Pass):
                           all_params, ac_index, char_index, entry_names: set = None,
                           local_var_refs: set = frozenset()) -> None:
         if isinstance(node, (HirCall, HirFunctionCall)):
-            self._classify_call_args(node, gs, unit_names, current_params,
-                                     current_name, all_params, ac_index,
-                                     char_index, entry_names, local_var_refs)
+            # Array-element reference modeled as HirFunctionCall (Fortran
+            # ``name(expr)`` ambiguity): not a procedure call — do not
+            # classify its "arguments" (same disambiguation as
+            # hir_utils.collect_func_calls / _lower_function_call).  Its
+            # sub-expressions still recurse below (nested real calls).
+            _is_array_ref = False
+            if isinstance(node, HirFunctionCall):
+                _asym = gs.get(node.name.lower())
+                _is_array_ref = _asym is not None and _asym.is_array
+            if not _is_array_ref:
+                self._classify_call_args(node, gs, unit_names, current_params,
+                                         current_name, all_params, ac_index,
+                                         char_index, entry_names, local_var_refs)
 
         # Recurse into children (including ELSE IF chains: each HirElseIf
         # carries its own `body`, so descending into `else_if_blocks` reaches

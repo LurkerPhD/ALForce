@@ -189,8 +189,17 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     return _HirVarCollector(include_call_args).collect(body)
 
 def _record_call_name(node, result: Set[str], include_names: Set[str],
-                      call_stmt_result: Set[str]) -> None:
-    """Record one call name, subject to intrinsic-name filtering."""
+                      call_stmt_result: Set[str], gs=None) -> None:
+    """Record one call name, subject to intrinsic-name filtering.
+
+    *gs* (optional) enables array disambiguation: a ``name(expr)`` HIR node is
+    a HirFunctionCall even when *name* is an array (Fortran's syntax
+    ambiguity — the same ambiguity ``_lower_function_call`` resolves via
+    ``sym.is_array``).  When the symbol table says the name is an array, it
+    is an array-element reference, not a procedure call — call-scanning
+    consumers (fallback fwd decls, per-unit usage annotation) must not treat
+    it as a call target.
+    """
     from src.hir.nodes import HirFunctionCall, HirCall
     from src.ast_nodes import INTRINSIC_NAMES
 
@@ -200,57 +209,65 @@ def _record_call_name(node, result: Set[str], include_names: Set[str],
         if call_stmt_result is not None:
             call_stmt_result.add(node.name.lower())
     if isinstance(node, HirFunctionCall):
+        if gs is not None:
+            sym = gs.get(node.name.lower())
+            if sym is not None and sym.is_array:
+                # Array element disguised as a call (e.g. ``EIG_PARAMS(1)``):
+                # not a procedure call — skip.
+                return
         if (not node.is_intrinsic and node.name.upper() not in INTRINSIC_NAMES) or (include_names and node.name.lower() in include_names):
             result.add(node.name.lower())
 
 
 def collect_func_calls(node, result: Set[str],
                        include_names: Set[str] = None,
-                       call_stmt_result: Set[str] = None) -> None:
+                       call_stmt_result: Set[str] = None,
+                       gs=None) -> None:
     """Recursively collect HirFunctionCall/HirCall names from a HIR tree.
 
     Traverses assignment targets/values, IF/DO children, I/O lists, and
     generic body/target/value/args attributes.  ``include_names`` are kept
     even when they shadow intrinsics (EXTERNAL); ``call_stmt_result``
-    collects CALL targets without intrinsic filtering.
+    collects CALL targets without intrinsic filtering.  *gs* (optional) is
+    passed through to ``_record_call_name`` for array-vs-call disambiguation.
     """
     from src.hir.nodes import HirAssignment, HirIf, HirDoLoop, HirIoStmt
-    _record_call_name(node, result, include_names, call_stmt_result)
+    _record_call_name(node, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirAssignment):
-        collect_func_calls(node.target, result, include_names, call_stmt_result)
-        collect_func_calls(node.value, result, include_names, call_stmt_result)
+        collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
+        collect_func_calls(node.value, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirIf):
-        collect_func_calls(node.condition, result, include_names, call_stmt_result)
+        collect_func_calls(node.condition, result, include_names, call_stmt_result, gs)
         for s in node.then_body:
-            collect_func_calls(s, result, include_names, call_stmt_result)
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
         for eb in node.else_if_blocks:
-            collect_func_calls(eb, result, include_names, call_stmt_result)
+            collect_func_calls(eb, result, include_names, call_stmt_result, gs)
         for s in node.else_body:
-            collect_func_calls(s, result, include_names, call_stmt_result)
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirElseIf):
         # ELSE IF branch: same traversal as HirIf (condition + body)
-        collect_func_calls(node.condition, result, include_names, call_stmt_result)
+        collect_func_calls(node.condition, result, include_names, call_stmt_result, gs)
         for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result)
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirDoLoop):
-        collect_func_calls(node.start, result, include_names, call_stmt_result)
-        collect_func_calls(node.end, result, include_names, call_stmt_result)
+        collect_func_calls(node.start, result, include_names, call_stmt_result, gs)
+        collect_func_calls(node.end, result, include_names, call_stmt_result, gs)
         for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result)
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirIoStmt):
         for item in getattr(node, 'io_list', []):
-            collect_func_calls(item, result, include_names, call_stmt_result)
+            collect_func_calls(item, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'body') and isinstance(node.body, list):
         for s in node.body:
-            collect_func_calls(s, result, include_names, call_stmt_result)
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'target'):
-        collect_func_calls(node.target, result, include_names, call_stmt_result)
+        collect_func_calls(node.target, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'value'):
-        collect_func_calls(node.value, result, include_names, call_stmt_result)
+        collect_func_calls(node.value, result, include_names, call_stmt_result, gs)
     if hasattr(node, 'args'):
         for a in node.args:
             collect_func_calls(a.expr if hasattr(a, 'expr') else a,
-                               result, include_names, call_stmt_result)
+                               result, include_names, call_stmt_result, gs)
     # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
     # subscripts, substring bounds, member target, implied-DO) — a call
     # nested inside an expression (e.g. `Y = 2.0D0*F('S')`) is a real call
@@ -262,9 +279,9 @@ def collect_func_calls(node, result: Set[str],
     for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base'):
         _child = getattr(node, attr, None)
         if _child is not None:
-            collect_func_calls(_child, result, include_names, call_stmt_result)
+            collect_func_calls(_child, result, include_names, call_stmt_result, gs)
     for attr in ('indices', 'elements'):
         _items = getattr(node, attr, None)
         if _items:
             for _it in _items:
-                collect_func_calls(_it, result, include_names, call_stmt_result)
+                collect_func_calls(_it, result, include_names, call_stmt_result, gs)

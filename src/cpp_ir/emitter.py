@@ -1503,11 +1503,8 @@ def _fmt_fwd_param(p, used_names, param_void_ptr_name, is_bind_c) -> str:
 
 def _abi_fwd_decl_name(func) -> str:
     """Compute the C++ symbol name for a forward declaration."""
-    if func.is_bind_c:
-        return func.name  # bare C symbol name
-    if func.module_name:
-        return DEFAULT_TARGET.module_symbol(func.module_name, func.name)
-    return DEFAULT_TARGET.proc_symbol(func.name)
+    from src.abi.mangle import abi_fwd_decl_name as _abi_fwd_name
+    return _abi_fwd_name(func.name, func.module_name, func.is_bind_c)
 
 
 def emit_fwd_decl(func, param_void_ptr_name) -> str:

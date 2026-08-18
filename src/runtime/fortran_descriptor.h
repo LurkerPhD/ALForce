@@ -25,6 +25,18 @@
 //               header = 48B
 //   dim entry = 24B either way; element access in BOTH is
 //     data[ Σ_k (idx_k - lbound_k) * stride_elems_k ]   (1-based idx_k)
+//
+// ── Relationship to f2c::arr (array_v2.h) — intentional, not redundancy ──
+// ``f2c::arr`` is the contiguous owning/static array type used for converted
+// arrays; ``fortran_array`` here is the byte-exact descriptor mirror whose
+// ONLY job is to alias a native-Fortran descriptor symbol in a mixed build.
+// The two deliberately do NOT share an implementation: ``fortran_array`` is
+// a POD whose layout is dictated by the native compiler (no base class /
+// virtuals / members allowed), and its index math is stride/lbound-based
+// while ``arr`` is contiguous column-major — unifying them would silently
+// break descriptor slices.  When adding a new intrinsic/operation, mirror it
+// on BOTH sides and add a test on the other side too (audit 3.14/3.14a):
+// the two implementations drift loudly on purpose, never silently.
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>

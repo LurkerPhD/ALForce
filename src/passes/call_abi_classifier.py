@@ -255,9 +255,25 @@ class CallABIClassifierPass(Pass):
         # any other expression falls back to its resolved HIR type.
         # Classifying all of them as char_star keeps the call site's hidden
         # length slot in sync with the fallback declaration's arg count.
-        if declared_char_len <= 0 and self._is_character_expr(expr, gs):
+        if declared_char_len <= 0 and not self._is_char_array_arg(expr, gs) \
+                and self._is_character_expr(expr, gs):
             return "char_star"
         return None
+
+    @staticmethod
+    def _is_char_array_arg(expr, gs) -> bool:
+        """True when *expr* is a CHARACTER ARRAY variable (not a scalar).
+
+        A CHARACTER array (incl. assumed-size ``CHARACTER*1 IFMT(*)``) is
+        passed as its data pointer — the ``array`` ABI — not as a scalar
+        ``char_star`` with a hidden length (NASTRAN mds/wrtfmt.f: the
+        prologue derefs _p_ifmt to ``f2c::fstring<1>*``, so a char_star
+        ``.data()`` on the pointer is a build error).
+        """
+        if not isinstance(expr, HirVariable):
+            return False
+        _sym = gs.lookup(expr.name.lower()) if gs is not None else None
+        return _sym is not None and bool(getattr(_sym, 'is_array', False))
 
     @staticmethod
     def _is_character_expr(expr, gs) -> bool:

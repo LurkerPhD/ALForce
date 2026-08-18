@@ -3027,10 +3027,6 @@ def _emit_equiv_member(em: _EquivEmit, group: list, member: dict,
             em, group, member, primary_low, mlow, safe_mlow,
             safe_primary_name, primary_idx, member_idx, mtype, cpp_name,
             alias_dims, prim_sym2, prim_is_arr, prim_is_common)
-    elif primary_idx and member_idx and alias_is_arr:
-        _emit_indexed_pointer_alias(
-            em, safe_mlow, cpp_name, safe_primary_name, primary_idx,
-            member_idx)
     elif primary_idx and member_idx:
         _emit_indexed_pointer_alias(
             em, safe_mlow, cpp_name, safe_primary_name, primary_idx,
@@ -3052,7 +3048,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                        symtab=None,
                        int_width: int = 4,
                        common_member_dims: dict = None,
-                       diagnostics=None,
                        equiv_data_inits: dict = None) -> bool:
     """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
@@ -3068,7 +3063,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         symtab: Scoped symbol table for lookups (innermost-first).
         int_width: Integer width in bytes.
         common_member_dims: Dict of COMMON member dimension info.
-        diagnostics: DiagnosticCollector for error reporting.
         equiv_data_inits: DATA-init values for group members (lowercased
             Fortran name → rendered C++ value).  Applied to the shared char
             buffer as a compile-time initializer so the value exists even

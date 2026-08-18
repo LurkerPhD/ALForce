@@ -78,7 +78,8 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
              stop_after: str = None, pass_filter: str = None,
              bisect_limit: int = None,
              debug_pipeline: bool = False,
-             source_map: bool = False) -> Optional[dict]:
+             source_map: bool = False,
+             dump_ir: bool = False) -> Optional[dict]:
     """Run a single pipeline step -- in-process when possible, subprocess otherwise."""
     step_fn = _import_step_function(step_name)
     if step_fn is not None:
@@ -97,6 +98,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
             kwargs["bisect_limit"] = bisect_limit
             kwargs["debug_pipeline"] = debug_pipeline
             kwargs["source_map"] = source_map
+            kwargs["dump_ir"] = dump_ir
             # Skip re-reading parse.json when run_parse produced it in-process.
             kwargs["parse_result"] = _IN_PROCESS_RESULTS.pop(work_dir, None)
         result = step_fn(**kwargs)
@@ -253,6 +255,10 @@ Examples:
                         help="Transpile: stop after this many executed passes (opt-bisect style)")
     parser.add_argument("--debug-pipeline", action="store_true",
                         help="Transpile: write a per-pass JSON snapshot (HIR/CppIR repr) into <output-dir>/pass_dumps/")
+    parser.add_argument("--dump-ir", action="store_true",
+                        help="Transpile: with --debug-pipeline, write the full "
+                             "HIR/CppIR tree JSON into each pass snapshot "
+                             "(diffable across builds)")
     parser.add_argument("--source-map", action="store_true",
                         help="Transpile: emit #line source-mapping directives in generated C++")
     parser.add_argument("--quiet", "-q", action="store_true",
@@ -358,7 +364,8 @@ def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
                 pass_filter=args.pass_filter,
                 bisect_limit=args.bisect_limit,
                 debug_pipeline=args.debug_pipeline,
-                source_map=args.source_map)
+                source_map=args.source_map,
+                dump_ir=args.dump_ir)
 
     if not args.quiet:
         print()

@@ -40,6 +40,15 @@ class TypeMappingFlags:
 # Internal lookup tables
 # ═══════════════════════════════════════════════════════════════════
 
+# ⚠ Drift note (audit 3.9): the parser's compile-time KIND() /
+# SELECTED_INT_KIND / SELECTED_REAL_KIND folding constants
+# (``src/parser/parser.py`` ``_KIND_*`` / ``_INT_KIND_*_MAX_RANGE`` /
+# ``_REAL_KIND_*_MAX_PREC``) encode the Fortran-standard DEFAULT kind
+# values (KIND(0)==4 etc.) and are intentionally flag-independent — the
+# parser is a leaf and cannot see ``-i8``/``-r8``.  This table maps the
+# flag-dependent C++ widths.  The two must stay consistent when a new
+# default-kind width is introduced (e.g. ``-i2``/``-r16``).
+
 # Fortran type string → C++ fundamental name (with width template marker)
 # {w} is replaced by the effective width (4 or 8).
 _BASE_MAP: Dict[str, str] = {

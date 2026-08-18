@@ -595,7 +595,8 @@ class ModuleUsePass(Pass):
             if not path:
                 memo[mname] = ({}, {})
                 return ({}, {})
-            mod_info = self._scan_module_file(path, ctx).get(mname, {})
+            mod_info = self._scan_module_file(
+                path, ctx, warn=True).get(mname, {})
             exports: Dict[str, Any] = {}
             structs: Dict[str, CppStructDef] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
@@ -738,7 +739,8 @@ class ModuleUsePass(Pass):
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
-    def _scan_module_file(self, path: str, ctx) -> Dict[str, Dict[str, Any]]:
+    def _scan_module_file(self, path: str, ctx,
+                          warn: bool = False) -> Dict[str, Dict[str, Any]]:
         """Parse one unconverted Fortran file; return ``{module → module_info}``.
 
         Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...],
@@ -751,6 +753,12 @@ class ModuleUsePass(Pass):
         the per-name PRIVATE/PUBLIC visibility of the module's own
         declarations, resolved by ``_var_visibility`` — the AST analogue of
         ``module_visibility`` in ``_collect_module_vars``.
+
+        ``warn`` enables degradation diagnostics: the directory-tree probe
+        (``_index_roots``) keeps silent because it scans unrelated candidate
+        files, but when a *needed* module's source is being resolved
+        (``_resolve``), a scan failure is a real degradation and is surfaced
+        as a WARNING carrying the source path.
         """
         from src.lexer.lexer import FortranLexer
         from src.parser.parser import FortranParser
@@ -765,6 +773,10 @@ class ModuleUsePass(Pass):
             with open(path, 'r', errors='replace') as f:
                 text = f.read()
         except OSError:
+            if warn:
+                self._dc.warning(
+                    "W042", f"could not read external module source "
+                            f"'{path}' — its exports degrade to no type info")
             return result
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
@@ -773,6 +785,10 @@ class ModuleUsePass(Pass):
             tokens = lexer.tokenize()
             units = FortranParser(tokens, path).parse()
         except Exception:
+            if warn:
+                self._dc.warning(
+                    "W043", f"could not parse external module source "
+                            f"'{path}' — its exports degrade to no type info")
             return result
         for unit in units:
             if not isinstance(unit, _ASTModule):
@@ -806,6 +822,13 @@ class ModuleUsePass(Pass):
                         # an unmappable member degrades to "no struct" — the
                         # extern declaration then references a bare type name
                         # and fails loudly at C++ compile time, never silently.
+                        if warn:
+                            self._dc.warning(
+                                "W044",
+                                f"could not map derived type in external "
+                                f"module source '{path}' — degrading to no "
+                                f"struct (a bare type name fails loudly at "
+                                f"C++ compile time if referenced)")
                         sdef = None
                     if sdef is not None:
                         structs[sdef.name.lower()] = sdef
@@ -838,6 +861,12 @@ class ModuleUsePass(Pass):
                             FortranType.from_decl(var_type, stmt.kind,
                                                   stmt.length, dims), flags)
                     except Exception:
+                        if warn:
+                            self._dc.warning(
+                                "W045",
+                                f"could not map external module variable "
+                                f"'{vname}' in '{path}' — it degrades to no "
+                                f"type info")
                         continue
                     if cpp_type is None or is_void_cpp_type(cpp_type):
                         continue

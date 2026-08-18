@@ -284,6 +284,14 @@ INTRINSIC_MODULE_CONSTANTS = {
         "IEEE_POSITIVE_INF":  "f2c::ieee_positive_inf",
         "IEEE_NEGATIVE_INF":  "f2c::ieee_negative_inf",
     },
+    "ISO_FORTRAN_ENV": {
+        # Standard preconnected I/O units (F2018 12.5.1 / 13.8.2):
+        # ERROR_UNIT = 0 (stderr), OUTPUT_UNIT = 6, INPUT_UNIT = 5 (the
+        # gfortran/ifort values deepf2c's runtime io.h implements).
+        "ERROR_UNIT":     "f2c::error_unit",
+        "OUTPUT_UNIT":    "f2c::output_unit",
+        "INPUT_UNIT":     "f2c::input_unit",
+    },
 }
 
 INTRINSIC_MODULE_KINDS = {

@@ -35,13 +35,13 @@ from src.hir.nodes import (
     HirDeallocate, HirWhere, HirForall,
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall,
+    HirUnaryOp, HirFunctionCall, HirCallArg,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
-    _flatten_adj,
+    _flatten_adj, is_descriptor_view, is_bare_array_view,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -233,7 +233,7 @@ def _lower_external_array_whole_assign(
     # array descriptor.  Whole-array assignment → the descriptor's own
     # contiguous fill (``F2C_ABI_MODULE(mod, me).fill(val)``), which reads the
     # runtime extents/strides — the compile-time "0" extents must not size it.
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         target = CppVariableRef(name=info["name"], module_name=info["module"])
         call = CppMethodCall(target=target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
@@ -575,7 +575,7 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     base = CppVariableRef(name=info["name"], module_name=info["module"])
     lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
     hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         # ALLOCATABLE/POINTER (deferred-shape) array: the symbol is a native
         # Fortran descriptor (f2c::fortran_array) whose extents / lower
         # bounds exist only at runtime.  Its section write lowers to the
@@ -654,8 +654,20 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
                 return HirUnaryOp(op=expr.op, operand=inner)
             return None
         if isinstance(expr, HirFunctionCall):
-            raw_args_inner = [a.expr if hasattr(a, 'expr') else a for a in expr.args]
-            new_args = [_replace_ranges(a) for a in raw_args_inner]
+            # Preserve HirCallArg ABI annotations (arg_abi / char_len) across
+            # the range rewrite — dropping them would re-classify a
+            # CHARACTER actual to the default "scalar" ABI when the callee is
+            # external (audit 10.5-6).
+            new_args = []
+            for a in expr.args:
+                if isinstance(a, HirCallArg):
+                    new_expr = _replace_ranges(a.expr)
+                    new_args.append(HirCallArg(
+                        expr=new_expr if new_expr is not None else a.expr,
+                        arg_abi=a.arg_abi,
+                        char_len=a.char_len))
+                else:
+                    new_args.append(_replace_ranges(a))
             return HirFunctionCall(name=expr.name, args=new_args, is_intrinsic=expr.is_intrinsic)
         return expr
     return _replace_ranges
@@ -690,8 +702,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
-    is_bare = (isinstance(ext_cat, CppArrayType)
-               and not ext_cat.is_assumed_shape)
+    is_bare = is_bare_array_view(ext_cat)
     extents = ext_cat.extents if is_bare else []
     lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
 
@@ -1118,8 +1129,11 @@ def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
                 body_stmts.extend(inner_else)
                 inner_else = body_stmts
             continue
+        # else_body must stay a list (never None): dedup_cpp_var_decls
+        # recurses CppIf.else_body and crashes on None (NASTRAN-95
+        # nastran.f90 E030 — gap_select_case_no_default).
         inner_else = [CppIf(cond_obj=cond, then_body=body_stmts,
-                            else_body=inner_else or None)]
+                            else_body=inner_else)]
 
     result = [temp_decl]
     result.extend(inner_else or [])
@@ -1379,20 +1393,22 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
     """Lower HirDeallocate."""
     if not stmt.names:
         return None
-    # Only the first name is lowered (historical single-statement behavior).
-    name = stmt.names[0]
-    # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
-    # array: DEALLOCATE targets its Fortran array descriptor — mangle the
-    # reference exactly like ALLOCATE (see _lower_hir_allocate).
-    ext_ref = external_module_var_ref(name.lower(), ctx)
-    if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-        return [CppExprStmt(expr_obj=CppMethodCall(
-            target=ext_ref, method="deallocate", args=[]))]
-    # Replace Fortran % with C++ . for struct member access;
-    # use .deallocate() to properly free memory (ptr_array::deallocate)
-    safe_name = name.lower().replace('%', '.')
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=f"{safe_name}.deallocate", args=[]))]
+    stmts = []
+    for name in stmt.names:
+        # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
+        # array: DEALLOCATE targets its Fortran array descriptor — mangle the
+        # reference exactly like ALLOCATE (see _lower_hir_allocate).
+        ext_ref = external_module_var_ref(name.lower(), ctx)
+        if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=ext_ref, method="deallocate", args=[])))
+            continue
+        # Replace Fortran % with C++ . for struct member access;
+        # use .deallocate() to properly free memory (ptr_array::deallocate)
+        safe_name = name.lower().replace('%', '.')
+        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+            name=f"{safe_name}.deallocate", args=[])))
+    return stmts if stmts else None
 
 
 # ═══════════════════════════════════════════════════════════════════

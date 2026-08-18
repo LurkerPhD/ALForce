@@ -176,10 +176,15 @@ def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
     elif isinstance(expr, HirMemberAccess):
         return _lower_member_access(expr, ctx)
 
-    # Fallback: treat as raw value
-    if hasattr(expr, 'value'):
-        return CppLiteral(value=str(expr.value))
-    return CppLiteral(value=str(expr))
+    # Every HirExpr subclass is handled above (audit: 10/10).  A node that
+    # reaches here is a new/unknown expression kind — fail loudly instead of
+    # silently emitting its string repr as a C++ literal (audit 10.5-11:
+    # "never silent" — a silent fallback would generate wrong C++ that
+    # compiles).
+    from src.pipeline_utils import PipelineError
+    raise PipelineError(
+        f"cannot lower HIR expression of type "
+        f"{type(expr).__name__}: {expr!r}")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -396,6 +401,29 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
+def is_descriptor_view(cat) -> bool:
+    """True when *cat* is the native-Fortran descriptor view of a module array.
+
+    The single named predicate for "a USE-imported cross-file module
+    ALLOCATABLE/POINTER (deferred-shape) array".  The descriptor-vs-bare-C
+    array decision is made once in ModuleUsePass (``is_assumed_shape`` on the
+    ``external_module_use`` cpp_type); every lowering consumer reads that
+    decision through this name instead of re-inlining
+    ``isinstance(CppArrayType) and cat.is_assumed_shape`` (audit 3.15/3.14a).
+    """
+    return isinstance(cat, _CAT) and cat.is_assumed_shape
+
+
+def is_bare_array_view(cat) -> bool:
+    """True when *cat* is the bare C-array view of a module explicit-shape array.
+
+    Counterpart of :func:`is_descriptor_view`: explicit-shape
+    (non-ALLOCATABLE/non-POINTER) module arrays are flat column-major C
+    storage, not descriptors.
+    """
+    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+
+
 def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     """True when *name* is a USE-imported cross-file module ALLOCATABLE/POINTER
     (deferred-shape) array.
@@ -414,8 +442,7 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
         ctx.parent_unit_name)
     if info is None:
         return False
-    cat = info.get("cpp_type")
-    return isinstance(cat, _CAT) and cat.is_assumed_shape
+    return is_descriptor_view(info.get("cpp_type"))
 
 
 def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
@@ -437,8 +464,7 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
         ctx.parent_unit_name)
     if info is None:
         return False
-    cat = info.get("cpp_type")
-    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+    return is_bare_array_view(info.get("cpp_type"))
 
 
 # Identifier token inside an extent expression (``n-1``, ``7*ndofl``, ...).
@@ -655,7 +681,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
-    is_descriptor = isinstance(ext_cat, _CAT) and ext_cat.is_assumed_shape
+    is_descriptor = is_descriptor_view(ext_cat)
     extents = ext_cat.extents if isinstance(ext_cat, _CAT) else []
     lbs = (ext_cat.lower_bounds if isinstance(ext_cat, _CAT)
            and ext_cat.lower_bounds else [])
@@ -725,7 +751,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             slice_args.append(f"{{{ss}, {ss}}}")
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).
-    if isinstance(ext_cat, _CAT) and not ext_cat.is_assumed_shape:
+    if is_bare_array_view(ext_cat):
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
             slices=slice_args,
@@ -869,7 +895,7 @@ def _lower_external_module_array(ext_info: Dict, indices: List[CppExpression]) -
     ``[]`` (0-based, lower-bound-adjusted).
     """
     cat = ext_info["cpp_type"]
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         return CppFortranArrayRef(
             name=ext_info["name"], module_name=ext_info["module"],
             indices=indices)
@@ -1032,8 +1058,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # C-style ``[]`` (gap_module_char_substr_index).
     fortran_style_indices = (
         ext_info is not None
-        and isinstance(ext_cpp_type, _CAT)
-        and ext_cpp_type.is_assumed_shape
+        and is_descriptor_view(ext_cpp_type)
     )
 
     # A USE-imported external-module EXPLICIT-shape array is a bare C array
@@ -1044,8 +1069,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # defining module stays native, so the per-unit symbol table has none.
     raw_elem = ""
     raw_lb = "1"
-    if ext_info is not None and isinstance(ext_cpp_type, _CAT) \
-            and not ext_cpp_type.is_assumed_shape:
+    if ext_info is not None and is_bare_array_view(ext_cpp_type):
         raw_elem = _emit_type_str(ext_cpp_type.element_type)
         if ext_cpp_type.lower_bounds:
             raw_lb = str(ext_cpp_type.lower_bounds[0])
@@ -1151,54 +1175,23 @@ def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
 
 
 def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
-    """Best-effort scalar C++ type of a HIR expression.
+    """Best-effort scalar integer C++ type of a HIR expression.
 
-    Returns the element type for array references and the operand type for
-    binary/unary arithmetic.  Returns ``None`` when the type cannot be
-    resolved — callers then fall back to plain C++ operators (no wrap).
-    Types come from the symbol table (the semantic authority), never from
-    re-deriving them off the HIR.
+    Used ONLY by the integer wrap-around decision in ``_lower_binary_op``.
+    Reads the semantic type from ``expr.cpp_type`` (filled by
+    ExprTypeResolutionPass before the pre-lowering gate, audit 3.5 H008) and
+    applies the emission-form context filters: COMMON scalar members lower to
+    ``common_ref<T>`` and Cray pointees to a dereferenced pointer, so their
+    actual C++ type differs and wrap-around must not apply; a bare array name
+    is a whole-array reference (the runtime arr operators handle it).
+    Binary/unary keep the historical same-kind rule (mixed-kind stays plain
+    C++ operators with usual arithmetic conversions).
     """
     from src.hir.nodes import (
         HirVariable, HirArrayRef, HirLiteral, HirBinaryOp, HirUnaryOp,
     )
     if expr is None:
         return None
-    if isinstance(expr, HirLiteral):
-        if getattr(expr, "lit_type", "") == "INTEGER":
-            return CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
-        return None
-    if isinstance(expr, HirVariable):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None or sym.cpp_type is None:
-            return None
-        # COMMON scalar members lower to common_ref<T> (not the logical T)
-        # and Cray pointees to a dereferenced pointer — their actual C++ type
-        # differs from sym.cpp_type, so wrap-around (which needs both operands
-        # to lower to the SAME C++ type for template deduction) must not apply.
-        if sym.is_common or sym.is_cray_pointee:
-            return None
-        # A bare array name in an expression is a whole-array reference, not a
-        # scalar: element-wise array arithmetic (arr <op> arr / arr <op> scalar)
-        # lowers through the runtime arr operators, never through the scalar
-        # wrap-around helpers.  Resolving it to the element type here would
-        # make `B + 10` emit `f2c::iadd(arr, scalar)` — a template-deduction
-        # failure — instead of the arr operator.  Only scalar variables carry a
-        # scalar C++ type to resolve.
-        if sym.is_array:
-            return None
-        t = sym.cpp_type
-        return t if isinstance(t, CppFundamentalType) else None
-    if isinstance(expr, HirArrayRef):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None or sym.cpp_type is None:
-            return None
-        if sym.is_cray_pointee:
-            return None
-        t = sym.cpp_type
-        if isinstance(t, _CAT):  # CppArrayType → element type
-            t = t.element_type
-        return t if isinstance(t, CppFundamentalType) else None
     if isinstance(expr, HirBinaryOp):
         if expr.op in ("+", "-", "*", "/", "**"):
             lt = _hir_expr_cpp_type(expr.left, ctx)
@@ -1211,6 +1204,30 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
         if expr.op == "-":
             return _hir_expr_cpp_type(expr.operand, ctx)
         return None
+    if isinstance(expr, HirLiteral):
+        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
+        return t if is_integer_cpp_type(t) else None
+    if isinstance(expr, HirVariable):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None:
+            return None
+        if sym.is_common or sym.is_cray_pointee:
+            return None
+        # A bare array name is a whole-array reference (runtime arr
+        # operators) — never route through the scalar wrap helpers.
+        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
+        if isinstance(t, _CAT):
+            return None
+        return t if is_integer_cpp_type(t) else None
+    if isinstance(expr, HirArrayRef):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None:
+            return None
+        if sym.is_cray_pointee:
+            return None
+        # HirArrayRef.cpp_type is the element type (ExprTypeResolutionPass).
+        t = expr.cpp_type  # element type (ExprTypeResolutionPass, H008)
+        return t if is_integer_cpp_type(t) else None
     return None
 
 

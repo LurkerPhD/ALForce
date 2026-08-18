@@ -23,20 +23,16 @@ from src.ast_nodes import (
 
 
 from src.parser._expr_mixin import _ExprMixin
-
-
-# ── Fortran kind constants (Fortran 2008 Table 7.2) ────────────────
-# KIND() returns:
-_KIND_CHARACTER = 1        # default character kind
-_KIND_DEFAULT_INT = 4      # default integer kind
-_KIND_SINGLE_REAL = 4      # default real (single precision) kind
-_KIND_DOUBLE = 8           # double precision kind
-# SELECTED_INT_KIND(P): returns kind such that -10^P < n < 10^P
-_INT_KIND_4_MAX_RANGE = 9
-_INT_KIND_8_MAX_RANGE = 18
-# SELECTED_REAL_KIND(P): returns kind with at least P decimal digits of precision
-_REAL_KIND_4_MAX_PREC = 6
-_REAL_KIND_8_MAX_PREC = 15
+from src.kind_defaults import (
+    KIND_CHARACTER as _KIND_CHARACTER,
+    KIND_DEFAULT_INT as _KIND_DEFAULT_INT,
+    KIND_SINGLE_REAL as _KIND_SINGLE_REAL,
+    KIND_DOUBLE as _KIND_DOUBLE,
+    INT_KIND_4_MAX_RANGE as _INT_KIND_4_MAX_RANGE,
+    INT_KIND_8_MAX_RANGE as _INT_KIND_8_MAX_RANGE,
+    REAL_KIND_4_MAX_PREC as _REAL_KIND_4_MAX_PREC,
+    REAL_KIND_8_MAX_PREC as _REAL_KIND_8_MAX_PREC,
+)
 
 
 class ParseError(Exception):
@@ -1958,43 +1954,70 @@ class FortranParser(_ExprMixin):
         """
         star_len = self._parse_star_length()
         if star_len is not None:
-            return star_len, "", False
+            return star_len
         paren_len = self._parse_paren_length()
         return paren_len if paren_len is not None else (0, "", False)
 
-    def _parse_star_length(self) -> Optional[int]:
-        """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix; None when absent."""
+    def _parse_star_length(self) -> Optional[tuple]:
+        """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix.
+
+        Returns ``(length, length_name, length_inquiry)``, or ``None`` when
+        there is no ``*`` suffix.  A length that cannot be folded at parse
+        time (a USE-imported named constant, or a ``LEN(sym)`` inquiry) is
+        carried forward in ``length_name`` / ``length_inquiry`` for
+        CharLenResolutionPass — never silently turned into an assumed-length
+        (``-1``) marker, matching the parenthesized ``(LEN=...)`` path.
+        """
         if not self.match(TokenKind.OPERATOR, "*"):
             return None
         self.advance()
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value)
+            return int(self.advance().value), "", False
         if self.peek().kind != TokenKind.DELIMITER \
                 or self.peek().value != "(":
-            return 0
+            return 0, "", False
         self.advance()  # (
-        if self.peek().value.upper() == "LEN":
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "LEN":
             self.advance()  # LEN
-            if self.match(TokenKind.DELIMITER, "="):
-                self.advance()
+            if self.match(TokenKind.OPERATOR, "="):
+                self.advance()  # =
+                val = self._parse_len_value()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                return val
+            if self.match(TokenKind.DELIMITER, "("):
+                # ``*(LEN(sym))`` — the LEN inquiry IS the length.
+                self.advance()  # (
+                ln, li = self._parse_len_call_arg()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                return 0, ln, li
         if self.peek().kind == TokenKind.INTEGER_LIT:
             length = int(self.advance().value)
+            length_name, length_inquiry = "", False
         elif self.peek().kind == TokenKind.OPERATOR \
                 and self.peek().value == "*":
             self.advance()
             length = -1  # assumed length (with or without a variable name)
+            length_name, length_inquiry = "", False
             if self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()  # (*) with variable name
         elif self.peek().kind == TokenKind.IDENTIFIER:
             ident = self.advance().value
             # Try to resolve from PARAMETER values.
-            length = self._param_values[ident.lower()] \
-                if ident.lower() in self._param_values else -1
+            if ident.lower() in self._param_values:
+                length = self._param_values[ident.lower()]
+                length_name, length_inquiry = "", False
+            else:
+                # USE-imported named constant: carry the symbol forward for
+                # CharLenResolutionPass instead of degrading to assumed-length.
+                length, length_name, length_inquiry = 0, ident, False
         else:
-            length = 0
+            length, length_name, length_inquiry = 0, "", False
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return length
+        return length, length_name, length_inquiry
 
     def _parse_paren_length(self) -> Optional[tuple]:
         """Parse a ``(LEN=..., KIND=...)`` suffix.
@@ -2348,24 +2371,16 @@ class FortranParser(_ExprMixin):
 
         return decl
 
-    def _read_dim_expr(self) -> Optional[Any]:
-        """Read dimension expression tokens until delimiter. Returns int or str."""
-        parts = []
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
-                break
-            parts.append(self.advance().value)
-        if not parts:
-            return None
-        combined = "".join(parts)
-        try:
-            return int(combined)
-        except ValueError:
-            return combined
+    def _parse_variable_list(self, decl: Declaration,
+                             common: bool = False) -> None:
+        """Parse comma-separated variable list with optional dimensions.
 
-    def _parse_variable_list(self, decl: Declaration) -> None:
-        """Parse comma-separated variable list with optional dimensions."""
+        ``common=True`` (COMMON statements): before consuming a '/' as an
+        inline DATA initializer, checks whether it begins a /blockname/
+        pattern (keyword or identifier followed by '/').  If so, returns
+        immediately so the caller (parse_common) can start the next COMMON
+        block (audit 10.3 — single implementation).
+        """
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.match(TokenKind.KEYWORD, "CALL"):
                 break
@@ -2398,7 +2413,11 @@ class FortranParser(_ExprMixin):
                 var_len = self._parse_var_length(decl)
                 dims.extend(self._parse_var_dims())  # dims after *len
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                self._parse_var_initializer(vi)
+                if common:
+                    if self._parse_common_var_initializer(vi, decl):
+                        return  # let parse_common() start the next block
+                else:
+                    self._parse_var_initializer(vi)
                 decl.variables.append(vi)
             else:
                 break
@@ -2468,7 +2487,12 @@ class FortranParser(_ExprMixin):
                 if ident.lower() in self._param_values:
                     var_len = self._param_values[ident.lower()]
                 else:
-                    var_len = -1
+                    # USE-imported named constant: carry the symbol forward on
+                    # the declaration (CharLenResolutionPass resolves it)
+                    # instead of degrading to assumed-length, matching the
+                    # parenthesized ``(LEN=...)`` path.
+                    decl.length_name = ident
+                    var_len = 0
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return var_len
@@ -2504,57 +2528,22 @@ class FortranParser(_ExprMixin):
                 and self.tokens[pos + 2].kind == TokenKind.OPERATOR and self.tokens[pos + 2].value == "/")
 
     def _parse_common_var_dims(self, dims) -> None:
-        """Parse array dimension bounds after a variable name or *len suffix."""
-        # Check for array dimensions: name(dim1, dim2, ...)
-        if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
-                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                    # assumed-shape dimension (no explicit lower bound)
-                    self.advance()
-                    dims.append([":"])
-                else:
-                    bound = self._read_dim_expr()
-                    if bound is None:
-                        break
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        upper = self._read_dim_expr()
-                        dims.append([bound, upper if upper is not None else ":"])
-                    else:
-                        dims.append([bound])
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
+        """Parse array dimension bounds after a variable name or *len suffix.
+
+        Same grammar as ``_parse_var_dims``; the COMMON path accumulates into
+        the caller's list so two ``name*len(d1)(d2)``-style calls append to
+        one declaration (audit 10.3 — single implementation).
+        """
+        dims.extend(self._parse_var_dims())
 
     def _parse_common_var_char_len(self, decl) -> int:
-        """Parse a per-variable ``*len`` suffix; returns the char length."""
-        # Check for *length on individual variable: var*len
-        var_len = decl.length
-        if self.match(TokenKind.OPERATOR, "*"):
-            self.advance()
-            if self.peek().kind == TokenKind.INTEGER_LIT:
-                var_len = int(self.advance().value)
-            elif (self.peek().kind == TokenKind.DELIMITER and
-                  self.peek().value == "("):
-                # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
-                # e.g., character str2*(*), character strings*(size)(dim)
-                self.advance()  # consume (
-                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                    self.advance()  # consume * — assumed-length
-                    var_len = -1  # sentinel for assumed-length
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    ident = self.advance().value  # consume the variable name
-                    # Try to resolve from PARAMETER values
-                    if ident.lower() in self._param_values:
-                        var_len = self._param_values[ident.lower()]
-                    else:
-                        var_len = -1  # assumed-length
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()  # consume )
-        return var_len
+        """Parse a per-variable ``*len`` suffix; returns the char length.
+
+        Same grammar as ``_parse_var_length`` (audit 10.3 — single
+        implementation); the COMMON and regular declaration paths parse the
+        identical ``*N`` / ``*(...)`` suffix.
+        """
+        return self._parse_var_length(decl)
 
     def _parse_common_var_initializer(self, vi, decl) -> bool:
         """Parse a COMMON variable inline initializer; True when a /blockname/ delimiter was hit."""
@@ -2609,52 +2598,8 @@ class FortranParser(_ExprMixin):
         return False
 
     def _parse_common_variable_list(self, decl: Declaration) -> None:
-        """Parse COMMON variable list, stopping at /blockname/ delimiters.
-
-        Like _parse_variable_list, but before consuming a '/' as an inline
-        DATA initializer, checks whether it begins a /blockname/ pattern
-        (keyword or identifier followed by '/').  If so, returns immediately
-        so the caller (parse_common) can start the next COMMON block.
-        """
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            if self.match(TokenKind.KEYWORD, "CALL"):
-                break
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-                continue
-
-            tok = self.peek()
-            # Stop at initialization operators (=, =>)
-            if tok.kind == TokenKind.OPERATOR and tok.value in ("=", ">"):
-                break
-            # Skip :: (F90 double-colon separator)
-            if tok.kind == TokenKind.DELIMITER and tok.value == ":":
-                self.advance()
-                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                    self.advance()
-                continue
-            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                name_tok = self.advance()
-                name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
-                # Fortran ignores spaces within identifiers: merge consecutive
-                # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name
-                # (same rule as parse_assignment_or_call; matches gfortran/
-                # ifort — "T SUB 0" == "TSUB0", "ALPHA S" == "ALPHAS").
-                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-                    _next = self.advance()
-                    _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
-                    name += _part
-                dims = []
-                self._parse_common_var_dims(dims)
-                var_len = self._parse_common_var_char_len(decl)
-                # Check for array dimensions after *len: name*len(dim1, dim2, ...)
-                self._parse_common_var_dims(dims)
-                vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                if self._parse_common_var_initializer(vi, decl):
-                    return  # let parse_common() start the next block
-                decl.variables.append(vi)
-            else:
-                break
+        """Parse COMMON variable list, stopping at /blockname/ delimiters."""
+        self._parse_variable_list(decl, common=True)
 
     def parse_dimension(self) -> Declaration:
         """Parse DIMENSION statement."""
@@ -2834,18 +2779,13 @@ class FortranParser(_ExprMixin):
         """Parse SAVE statement.
         Returns a Declaration node with is_saved flag on each variable.
         """
+        from src.ast_nodes import Declaration as DeclNode
         self.advance()
         if self.match(TokenKind.EOL) or self.match(TokenKind.EOF):
             self.skip_to_eol()
             # SAVE without list means save all eligible variables
-            from src.ast_nodes import Declaration as DeclNode
-            node = DeclNode()
-            node.__dict__["__type__"] = "Declaration"
-            node.__dict__["var_type"] = "SAVE"
-            node.__dict__["variables"] = []
-            return node
+            return DeclNode(var_type="SAVE")
         # SAVE with list: save a, b, c
-        from src.ast_nodes import Declaration as DeclNode
         vars_list = []
         while not self.match(TokenKind.EOL) and not self.match(TokenKind.EOF):
             if self.match(TokenKind.DELIMITER, ","):
@@ -2860,11 +2800,7 @@ class FortranParser(_ExprMixin):
                                   "var_type": "", "is_saved": True})
             else:
                 break
-        node = DeclNode()
-        node.__dict__["__type__"] = "Declaration"
-        node.__dict__["var_type"] = "SAVE"
-        node.__dict__["variables"] = vars_list
-        return node
+        return DeclNode(var_type="SAVE", variables=vars_list)
 
     def parse_external(self) -> ASTNode:
         """Parse EXTERNAL statement.

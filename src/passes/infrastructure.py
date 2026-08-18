@@ -40,6 +40,32 @@ from src.symbol_table import ScopedSymbolTable
 from src.compile_commands import FileCompileFlags
 
 
+def _hir_unit_to_dict(hu) -> dict:
+    """Serialize one HirUnit (and nested nodes) to a JSON-compatible dict.
+
+    Generic dataclass walk — the HIR layer has no ``to_dict`` of its own, so
+    the debug snapshot uses the same recursive strategy as CppIR's
+    ``_dataclass_to_dict`` (audit 3.11).
+    """
+    from dataclasses import fields, is_dataclass
+
+    def _conv(node):
+        if is_dataclass(node):
+            result = {"__type__": type(node).__name__}
+            for f in fields(node):
+                result[f.name] = _conv(getattr(node, f.name))
+            return result
+        if isinstance(node, list):
+            return [_conv(v) for v in node]
+        if isinstance(node, dict):
+            return {k: _conv(v) for k, v in node.items()}
+        if isinstance(node, (str, int, float, bool)) or node is None:
+            return node
+        return repr(node)
+
+    return _conv(hu)
+
+
 def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
     """Copy diagnostic records from ``src`` into ``dst``.
 
@@ -354,6 +380,7 @@ class PassPipeline:
     passes: List[Pass] = field(default_factory=list)
     debug: bool = False
     debug_dir: str = "."
+    dump_ir: bool = False  # debug: write full HIR/CppIR JSON, not just len counts
     # ── Pass-level execution control (audit C2 / LLVM opt bisect) ──
     stop_after: Optional[str] = None    # run this named pass, then stop
     pass_filter: Optional[str] = None   # substring; only run matching passes
@@ -361,7 +388,7 @@ class PassPipeline:
 
     # ── AST lifecycle ──
     # After Phase 1 (AST→HIR) completes, the raw AST dict must be destroyed.
-    # Set this to the number of Phase 1 passes (currently 7) to enable.
+    # Set this to the number of Phase 1 passes (currently 8) to enable.
     purge_ast_after_n_passes: int = 0  # 0 = disabled
 
     # ── Internal tracking ──
@@ -413,7 +440,7 @@ class PassPipeline:
                 dc.error("E060", str(e))
                 return PassResult.failure(dc, partial_output=data)
             if self.debug:
-                self._dump_debug_snapshot(p.name, i, ctx, data)
+                self._dump_debug_snapshot(p.name, i, ctx, data, self.dump_ir)
             result = p.run(ctx, data)
             if result.diagnostics is not None:
                 _absorb(agg_dc, result.diagnostics)
@@ -506,8 +533,15 @@ class PassPipeline:
         return errors
 
     def _dump_debug_snapshot(self, pass_name: str, idx: int,
-                             ctx: PassContext, data: Any) -> None:
-        """Dump intermediate JSON snapshot for debugging."""
+                             ctx: PassContext, data: Any,
+                             full_ir: bool = False) -> None:
+        """Dump intermediate JSON snapshot for debugging.
+
+        With ``full_ir`` the HIR/CppIR trees are serialized completely
+        (``CppStatement.to_dict`` / dataclass walk) so ``--dump-ir`` can be
+        diffed across builds (audit 3.11); otherwise only ctx field length
+        summaries are written (the historical lightweight form).
+        """
         import json, os
         os.makedirs(self.debug_dir, exist_ok=True)
         fname = f"pass_{idx:02d}_{pass_name}.json"
@@ -528,12 +562,21 @@ class PassPipeline:
                 ctx_summary[key] = val
             else:
                 ctx_summary[key] = f"<{type(val).__name__}>"
+        if full_ir:
+            hir = [_hir_unit_to_dict(u) for u in (ctx.hir_units or [])]
+            from src.cpp_ir.nodes import _dataclass_to_dict as _cpp_to_dict
+            cpp_ir = []
+            for tu in (ctx._cpp_units or []):
+                cpp_ir.append(_cpp_to_dict(tu))
+        else:
+            hir = [repr(u) for u in (ctx.hir_units or [])]
+            cpp_ir = [repr(u) for u in (ctx._cpp_units or [])]
         dump = {
             "pass": pass_name,
             "index": idx,
             "ctx": ctx_summary,
-            "hir": [repr(u) for u in (ctx.hir_units or [])],
-            "cpp_ir": [repr(u) for u in (ctx._cpp_units or [])],
+            "hir": hir,
+            "cpp_ir": cpp_ir,
         }
         try:
             with open(fpath, 'w') as f:

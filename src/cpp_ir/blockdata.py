@@ -12,7 +12,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.cpp_ir.nodes import (
-    CppStatement, CppVarDecl, CppExprStmt, CppIf,
+    CppStatement, CppVarDecl, CppExprStmt, CppIf, CppFunction,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppFunctionCall,
@@ -154,6 +154,23 @@ def build_blockdata_init_stmts(bd: dict, layouts: dict,
             var_name, init_val, vars_list, offsets, elem_sizes,
             member_dims, cb_sym, flags, target_types))
     return init_stmts
+
+
+def build_blockdata_constructor(name: str, init_stmts: list) -> CppFunction:
+    """Wrap BLOCK DATA init statements in a constructor ``CppFunction``.
+
+    Pure function: the pass provides the per-unit name and the already-built
+    init statements; this is the single place the constructor ``CppFunction``
+    node is constructed (audit P1-1 — CppIR construction lives in cpp_ir/).
+    """
+    return CppFunction(
+        name=name,
+        return_type=CppFundamentalType("void", 0),
+        params=[],
+        body=build_once_guard_body(init_stmts),
+        comment="BLOCK DATA initialization",
+        is_constructor=True,
+    )
 
 
 def bd_layout_view(layout) -> tuple:

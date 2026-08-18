@@ -854,8 +854,13 @@ class FortranASTToHIRPass(Pass):
                     continue
             # Single target — consume 1 value, or all remaining for last bare identifier
             if ti == len(targets) - 1 and vi < len(values):
-                remaining = [self._convert_expr(v) for v in values[vi:]
-                             if isinstance(v, dict) and self._convert_expr(v) is not None]
+                remaining = []
+                for v in values[vi:]:
+                    if not isinstance(v, dict):
+                        continue
+                    conv = self._convert_expr(v)
+                    if conv is not None:
+                        remaining.append(conv)
                 is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
                 if len(remaining) > 1 and is_bare_ident:
                     ve = remaining[0]
@@ -1556,8 +1561,10 @@ class FortranASTToHIRPass(Pass):
             return None
         if not isinstance(node, dict):
             # Already a literal value
-            if isinstance(node, (int, float)):
+            if isinstance(node, int):
                 return HirLiteral(value=node, lit_type="INTEGER")
+            if isinstance(node, float):
+                return HirLiteral(value=node, lit_type="REAL")
             if isinstance(node, str):
                 return HirLiteral(value=node, lit_type="CHARACTER")
             return None

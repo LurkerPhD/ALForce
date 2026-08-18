@@ -61,8 +61,14 @@ def _is_fixed_format(filepath: str) -> bool:
                                 continue
                         if keyword not in _FORT_C_KEYWORDS:
                             return True
-        except OSError:
-            pass
+        except OSError as e:
+            # Unreadable file during format detection: fall back to the
+            # extension default.  Surface the anomaly on stderr instead of
+            # failing silently (audit 3.10).
+            import sys
+            print(f"[WARN] {filepath}: could not read for format "
+                  f"detection ({e}); using extension default",
+                  file=sys.stderr)
         # Default: free format for .f90 extension files
         return False
     return True

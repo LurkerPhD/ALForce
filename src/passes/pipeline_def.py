@@ -16,6 +16,8 @@ from __future__ import annotations
 from src.passes.infrastructure import PassPipeline
 from src.passes.ast_to_hir import FortranASTToHIRPass
 from src.passes.hir_validation import HIRValidationPass
+from src.passes.hir_validation import HIRPreLoweringValidationPass
+from src.passes.expr_type_resolution import ExprTypeResolutionPass
 from src.passes.symbol_collector import SymbolCollectorPass
 from src.passes.cray_pointer_resolver import CrayPointerResolverPass
 from src.passes.implicit_resolver import ImplicitResolverPass
@@ -60,15 +62,15 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 40-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 42-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-7   = AST→HIR  (8 analysis passes)
-      2: passes 8-22  = cross-unit analysis (15 passes)
-      3: passes 23-29 = flow & ABI + pre-lowering HIR gate (7 passes)
-      4: passes 30-35 = storage & lowering (6 passes)
-      5: passes 36-38 = post-lowering fixups (3 passes)
-      6: pass  39     = emission (1 pass)
+      2: passes 8-23  = cross-unit analysis (16 passes)
+      3: passes 24-31 = flow & ABI + pre-lowering HIR gate (8 passes)
+      4: passes 32-37 = storage & lowering (6 passes)
+      5: passes 38-40 = post-lowering fixups (3 passes)
+      6: pass  41     = emission (1 pass)
 
     After all Phase 2+ passes are migrated from raw AST to HIR,
     the AST is automatically purged after Phase 1 (pass index 7)
@@ -99,7 +101,7 @@ _PHASE1_PASSES = [
     EntryExpanderPass(),           # 7  ENTRY point detection
 ]
 
-# ── Phase 2: Cross-unit analysis (14 passes) ──
+# ── Phase 2: Cross-unit analysis (16 passes) ──
 _PHASE2_PASSES = [
     KindResolutionPass(),          # 8  resolve USE-imported kind-selector names
     CharLenResolutionPass(),       # 9  resolve USE-imported CHARACTER length specs
@@ -119,37 +121,38 @@ _PHASE2_PASSES = [
     CalleeSignaturePass(),         # 23 pre-compute callee parameter types
 ]
 
-# ── Phase 3: Flow & ABI analysis (6 passes) ──
+# ── Phase 3: Flow & ABI analysis (8 passes) ──
 _PHASE3_PASSES = [
-    OperatorOverloadResolvePass(), # 23 resolve operator/assignment overloads
-    FlowAnalysisPass(),            # 24 DO loop flow analysis
-    CallABIClassifierPass(),       # 25 classify call arg ABI → HirCallArg
-    GenericInterfaceResolvePass(), # 26 resolve generic interface calls
-    ForwardDeclPass(),             # 27 cross-file forward declarations
-    CrossFileIncludePass(),        # 28 cross-file #include directives
-    HIRValidationPass(),           # 29 pre-lowering HIR structural gate (audit C4)
+    OperatorOverloadResolvePass(), # 24 resolve operator/assignment overloads
+    FlowAnalysisPass(),            # 25 DO loop flow analysis
+    CallABIClassifierPass(),       # 26 classify call arg ABI → HirCallArg
+    GenericInterfaceResolvePass(), # 27 resolve generic interface calls
+    ForwardDeclPass(),             # 28 cross-file forward declarations
+    CrossFileIncludePass(),        # 29 cross-file #include directives
+    ExprTypeResolutionPass(),      # 30 resolve semantic type of every HIR expr
+    HIRPreLoweringValidationPass(),  # 31 pre-lowering HIR gate (C4 + H007 + H008)
 ]
 
 # ── Phase 4: Storage & lowering (6 passes) ──
 _PHASE4_PASSES = [
-    SaveParamPass(),               # 30 SAVE/PARAMETER symtab registration
-    ParamCollectPass(),            # 31 PARAMETER constant collection
-    BlockDataGenPass(),            # 32 BlockData constructor generation
-    CharToHollerithPass(),         # 33 CHARACTER→INTEGER → Hollerith
-    HollerithResolvePass(),        # 34 HOLLERITH→CHARACTER for CHARACTER targets
-    LowerToCppIRPass(),            # 35 Fortran → CppIR lowering
+    SaveParamPass(),               # 32 SAVE/PARAMETER symtab registration
+    ParamCollectPass(),            # 33 PARAMETER constant collection
+    BlockDataGenPass(),            # 34 BlockData constructor generation
+    CharToHollerithPass(),         # 35 CHARACTER→INTEGER → Hollerith
+    HollerithResolvePass(),        # 36 HOLLERITH→CHARACTER for CHARACTER targets
+    LowerToCppIRPass(),            # 37 Fortran → CppIR lowering
 ]
 
 # ── Phase 5: Post-lowering fixups (3 passes) ──
 _PHASE5_PASSES = [
-    CrayPointerFixupPass(),        # 36 Cray pointer fixup (post-lowering)
-    CommonDataInitPass(),          # 37 COMMON data initialization
-    WriteFuncHoistPass(),          # 38 hoist func calls from single-item WRITE
+    CrayPointerFixupPass(),        # 38 Cray pointer fixup (post-lowering)
+    CommonDataInitPass(),          # 39 COMMON data initialization
+    WriteFuncHoistPass(),          # 40 hoist func calls from single-item WRITE
 ]
 
 # ── Phase 6: Emission (1 pass) ──
 _PHASE6_PASSES = [
-    EmitPass(),                    # 39 CppIR → .cpp/.h source text
+    EmitPass(),                    # 41 CppIR → .cpp/.h source text
 ]
 
 _PIPELINE_PASSES = (_PHASE1_PASSES + _PHASE2_PASSES + _PHASE3_PASSES

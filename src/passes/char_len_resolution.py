@@ -30,7 +30,8 @@ from __future__ import annotations
 from typing import Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.kind_resolution import _eval_kind_constant, KindResolutionPass
+from src.passes.kind_resolution import _eval_kind_constant
+from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import HirDeclaration
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
@@ -62,11 +63,36 @@ class CharLenResolutionPass(Pass):
             length = self._resolve_length(
                 stmt.length_name, stmt.length_inquiry, key, ctx)
             if length is None or length < 1:
+                # The length symbol is not a resolvable named constant — an
+                # automatic-length CHARACTER whose length is a dummy argument,
+                # or an unresolvable name.  Degrade to the assumed-length (-1)
+                # marker (the historical star-form behavior) so CharLenPass
+                # emits the hidden-length ABI, never a silently wrong width-1
+                # type.
+                self._degrade_assumed(stmt, ctx)
                 continue
             stmt.length = length
             stmt.length_name = ""  # resolved — clear the marker
             for sym in stmt.variables:
                 self._retype_symbol(sym, length, ctx, hu.name.lower())
+
+    def _degrade_assumed(self, stmt: HirDeclaration, ctx: PassContext) -> None:
+        """Drop an unresolvable length specifier back to assumed-length.
+
+        ``CHARACTER*(N)`` / ``CHARACTER x*(N)`` where ``N`` is a dummy
+        argument is an automatic-length CHARACTER, whose C++ ABI is exactly
+        the assumed-length one (a hidden length parameter).  An unresolvable
+        symbol therefore restores the ``length == -1`` marker so CharLenPass
+        classifies the parameter/declaration correctly.
+        """
+        stmt.length = -1
+        stmt.length_name = ""
+        gs = ctx.global_symbols
+        for sym in stmt.variables:
+            sym.cpp_type = None
+            gsym = gs.get(sym.name.lower())
+            if gsym is not None:
+                gsym.cpp_type = None
 
     def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
                         ) -> Optional[int]:
@@ -148,5 +174,5 @@ class CharLenResolutionPass(Pass):
         # cross-file ``extern`` declaration, so they must be refreshed to the
         # resolved length (shape preserved) — the same snapshot sync
         # KindResolutionPass performs for kind selectors.
-        KindResolutionPass._sync_module_type_snapshots(
-            ctx, module_name, sym.name.lower(), new_scalar)
+        sync_module_type_snapshots(ctx, module_name, sym.name.lower(),
+                                   new_scalar)

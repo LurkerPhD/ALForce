@@ -34,9 +34,11 @@ def test_param_values_reset_between_units():
     # unit_a defines PARAMETER N=3; unit_b declares CHARACTER*(N) BEFORE
     # its own PARAMETER N=8.  If _param_values leaked, unit_b's length
     # would resolve to 3 (unit_a's stale value).  With the per-unit reset
-    # the name is simply unresolved (-1) at that point — never the old
-    # unit's value.  (Fortran itself requires the PARAMETER to precede
-    # use, so the pre-declaration use is only meaningful to the parser.)
+    # the name is simply unresolved at that point — carried forward in
+    # ``length_name`` for CharLenResolutionPass, never the old unit's
+    # value and never silently degraded to an assumed-length (-1) marker.
+    # (Fortran itself requires the PARAMETER to precede use, so the
+    # pre-declaration use is only meaningful to the parser.)
     src = """      subroutine unit_a
       parameter (n = 3)
       character*(n) sa
@@ -53,9 +55,15 @@ def test_param_values_reset_between_units():
     # unit_a resolves N=3 within its own unit.
     a_chars = [ln for vt, ln in a_decls if vt == "CHARACTER"]
     assert a_chars == [3], f"unit_a CHARACTER length wrong: {a_chars}"
-    # unit_b must NOT see unit_a's N=3 (leak); -1 = unresolved is correct.
+    # unit_b must NOT see unit_a's N=3 (leak); the length stays unresolved
+    # (0) with the symbol preserved in length_name.
     b_chars = [ln for vt, ln in b_decls if vt == "CHARACTER"]
-    assert b_chars == [-1], f"unit_b CHARACTER length leaked old value: {b_chars}"
+    assert b_chars == [0], f"unit_b CHARACTER length leaked old value: {b_chars}"
+    b_char_decls = [s for s in ast[1].body
+                    if getattr(s, "var_type", "") == "CHARACTER"]
+    assert b_char_decls, "expected unit_b CHARACTER declaration"
+    assert getattr(b_char_decls[0], "length_name", "") == "n", \
+        "unit_b CHARACTER length symbol must be preserved, not dropped"
 
 
 def test_pending_common_drained_into_own_unit():

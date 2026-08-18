@@ -12,31 +12,227 @@ input never trips them.
 """
 
 from __future__ import annotations
-from typing import List
+from typing import List, Optional
 
-from src.diagnostics import Diagnostic
+from src.diagnostics import Diagnostic, SourceLocation
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
-    HirIoStmt,
+    HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
+    HirExpr, HirFunctionCall, HirArrayConstructor, HirBinaryOp, HirUnaryOp,
+    HirImpliedDo,
 )
 
 
-def validate_hir_units(units: List[HirUnit]) -> List[Diagnostic]:
+def validate_hir_units(units: List[HirUnit],
+                       symbols=None,
+                       external_module_use=None,
+                       check_expr_types=False,
+                       unit_params=None,
+                       hosts=None) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
     IR passed all checks.
+
+    When ``symbols`` (a ``ScopedSymbolTable``) is provided, the pre-lowering
+    name-resolution check (H007) also runs: every variable reference in the
+    HIR must resolve — either in the owning unit's scope / the global scope,
+    or via ``external_module_use`` for USE-imported names of native modules.
+    This is the structural gate that lets lowering read symbol fields without
+    defensive "symbol missing → default" fallbacks (audit 3.5).
+
+    When ``check_expr_types`` is set, H008 also runs: every HIR expression
+    must carry a non-None ``cpp_type`` (filled by ExprTypeResolutionPass) —
+    the semantic-type completeness gate (audit 3.5 H008).
+
+    ``unit_params`` ({unit_name_lower: {param_name_lower: ...}}) lets H007
+    accept a unit's own PARAMETER names (registered after the gate).
     """
     diags: List[Diagnostic] = []
+    hosts = list(hosts or [])
     for hu in units:
         diags.extend(_validate_unit(hu))
+        if symbols is not None:
+            diags.extend(_validate_names(
+                hu, symbols, external_module_use or {}, hosts=hosts,
+                unit_params=unit_params or {}))
+        if check_expr_types:
+            diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
-            diags.extend(validate_hir_units([child]))
+            diags.extend(validate_hir_units(
+                [child], symbols=symbols,
+                external_module_use=external_module_use,
+                check_expr_types=check_expr_types,
+                unit_params=unit_params,
+                hosts=hosts + [hu.name.lower()]))
     return diags
 
 
-def _diag(code: str, message: str) -> Diagnostic:
-    return Diagnostic.error(code, message)
+def _validate_expr_types(hu: HirUnit) -> List[Diagnostic]:
+    """H008: every HIR expression in *hu* has a non-None semantic cpp_type.
+
+    ExprTypeResolutionPass fills ``HirExpr.cpp_type`` from the pass-layer
+    authorities right before this gate; an expression left None is a gap the
+    pass could not resolve — never a silently-defaulted type during lowering.
+    """
+    from dataclasses import fields, is_dataclass
+
+    diags: List[Diagnostic] = []
+    for stmt in hu.body:
+        for node in _iter_hir_exprs(stmt):
+            if node.cpp_type is None:
+                if _is_h008_exempt(node):
+                    continue
+                diags.append(_diag(
+                    "H008",
+                    f"unit '{hu.name}' contains an untyped expression "
+                    f"({type(node).__name__}): ExprTypeResolutionPass left "
+                    f"cpp_type=None", hu.source_file))
+    return diags
+
+
+def _is_h008_exempt(node) -> bool:
+    """Documented H008 exemptions.
+
+    - Intrinsic calls: their result type lives in the runtime/intrinsic
+      domain and is resolved during lowering, not by the semantic pass.
+    - Empty array constructors: an expanded placeholder with no elements
+      from which to derive an element type.
+    - Binary/unary operations over an exempt operand: their result kind
+      depends on the exempt operand's runtime-domain type (e.g. ``size(a)-1``).
+    """
+    if isinstance(node, HirFunctionCall) and node.is_intrinsic:
+        return True
+    if isinstance(node, HirArrayConstructor) and not node.elements:
+        return True
+    if isinstance(node, HirBinaryOp):
+        return _is_h008_exempt(node.left) or _is_h008_exempt(node.right)
+    if isinstance(node, HirUnaryOp):
+        return _is_h008_exempt(node.operand)
+    if isinstance(node, (HirArrayConstructor, HirImpliedDo)):
+        exprs = (node.elements if isinstance(node, HirArrayConstructor)
+                 else node.body)
+        # Element type derives from the elements; if every element is exempt
+        # (e.g. a constructor of only intrinsic calls), the node is exempt.
+        return bool(exprs) and all(_is_h008_exempt(e) for e in exprs)
+    return False
+
+
+def _iter_hir_exprs(node):
+    """Yield every HirExpr node (and nested) in *node* (pre-order)."""
+    from dataclasses import fields, is_dataclass
+
+    if isinstance(node, HirExpr):
+        yield node
+    if is_dataclass(node):
+        for f in fields(node):
+            val = getattr(node, f.name)
+            if isinstance(val, list):
+                for v in val:
+                    if is_dataclass(v):
+                        yield from _iter_hir_exprs(v)
+            elif is_dataclass(val):
+                yield from _iter_hir_exprs(val)
+
+
+def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
+                    unit_params) -> List[Diagnostic]:
+    """H007: every variable reference in *hu* resolves in the symbol table.
+
+    The scoped symbol table (unit scope first, then global excluding COMMON
+    members) is the semantic authority for "what does this name denote"; a
+    name that resolves nowhere would be silently defaulted during lowering.
+    USE-imported names of native (unconverted) modules live in
+    ``external_module_use`` instead — consult both.
+    """
+    from dataclasses import fields, is_dataclass
+
+    diags: List[Diagnostic] = []
+    key = (hu.file_id, hu.name.lower())
+    ext_imports = external_module_use.get(key, {})
+    # A CONTAINS subprogram sees its host's USE imports via host association
+    # — consult the host chain's external-module imports too.
+    for host in hosts or []:
+        ext_imports = {**ext_imports,
+                       **external_module_use.get((hu.file_id, host), {})}
+    unit_params_local = unit_params.get(hu.name.lower(), {})
+    symbols.set_current_unit(hu.name.lower())
+    try:
+        for stmt in hu.body:
+            for node in _iter_var_refs(stmt):
+                n = getattr(node, 'name', '') or ''
+                if not n or n.startswith('_'):
+                    continue
+                if isinstance(node, HirSubstringRef) \
+                        and node.target is not None:
+                    continue  # member-chain slice (o%items(...)) — member name
+                if not (n[0].isalpha() or n[0] == '_'):
+                    continue  # numeric token modeled as a name (DATA counts)
+                if n.lower() in ext_imports:
+                    continue
+                low = n.lower()
+                if low in unit_params_local:
+                    continue  # unit PARAMETER (registered after the gate)
+                if _is_intrinsic_module_constant(n):
+                    continue
+                if symbols.lookup(low) is None \
+                        and not _lookup_in_hosts(
+                            symbols, low, hosts, hu.name.lower()):
+                    diags.append(_diag(
+                        "H007",
+                        f"unit '{hu.name}' references variable '{n}' which "
+                        f"resolves to no symbol in the scoped symbol table",
+                        hu.source_file))
+    finally:
+        symbols.set_current_unit(None)
+    return diags
+
+
+def _lookup_in_hosts(symbols, low, hosts, restore_to) -> bool:
+    """Whether *low* resolves in any host-association unit scope."""
+    for host in hosts or []:
+        symbols.set_current_unit(host)
+        try:
+            if symbols.lookup_current(low) is not None:
+                return True
+        finally:
+            symbols.set_current_unit(restore_to)
+    return False
+
+
+def _is_intrinsic_module_constant(name: str) -> bool:
+    from src.intrinsics import intrinsic_module_constant_ref
+    return intrinsic_module_constant_ref(name) is not None
+
+
+def _iter_var_refs(node):
+    """Yield variable-reference nodes (and their nested references) in *node*."""
+    from dataclasses import fields, is_dataclass
+
+    if isinstance(node, HirBinaryOp) and node.op == "=":
+        # ``keyword = value`` (struct constructor / intrinsic keyword) and
+        # assignment targets: the left is a name/target, not a variable
+        # reference — only the right side's references are checked.
+        yield from _iter_var_refs(node.right)
+        return
+    if isinstance(node, (HirVariable, HirArrayRef, HirSubstringRef,
+                         HirMemberAccess)):
+        yield node
+    if is_dataclass(node):
+        for f in fields(node):
+            val = getattr(node, f.name)
+            if isinstance(val, list):
+                for v in val:
+                    if is_dataclass(v):
+                        yield from _iter_var_refs(v)
+            elif is_dataclass(val):
+                yield from _iter_var_refs(val)
+
+
+def _diag(code: str, message: str, source_file: str = "") -> Diagnostic:
+    return Diagnostic.error(
+        code, message,
+        SourceLocation(file=source_file) if source_file else None)
 
 
 def _validate_unit(hu: HirUnit) -> List[Diagnostic]:

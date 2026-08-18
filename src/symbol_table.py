@@ -90,23 +90,28 @@ class ScopedSymbolTable:
         """Per-unit name resolution.
 
         When a current unit is set: the unit's own scope first, then the
-        global scope EXCLUDING COMMON members.  A cross-unit COMMON member is
-        storage layout, not a resolution entity — a unit-local variable that
-        shares its name (e.g. an implicit scalar ``i`` vs another file's
-        ``COMMON /X/ I(100)``) must NOT resolve to it (the recurring
-        scope-pollution class; AGENTS.md §5 — the unit's own declarations are
-        the semantic authority).  Non-COMMON globals (procedures, module
-        variables, Cray pointers) stay visible: they are legitimately
-        cross-unit.  With no current unit set (layout / cross-unit passes),
-        returns the raw global scope.
+        global scope EXCLUDING pure COMMON members.  A cross-unit COMMON
+        member is storage layout, not a resolution entity — a unit-local
+        variable that shares its name (e.g. an implicit scalar ``i`` vs
+        another file's ``COMMON /X/ I(100)``) must NOT resolve to it (the
+        recurring scope-pollution class; AGENTS.md §5 — the unit's own
+        declarations are the semantic authority).  A name that is BOTH a
+        COMMON member and a global procedure (e.g. ``FUNCTION AI`` in one
+        unit and ``COMMON /BLK1/ ... AI`` in another) resolves by its
+        procedure identity — the COMMON registration must not shadow the
+        procedure (NASTRAN mis/ai.f, audit gate H007).  Non-COMMON globals
+        (procedures, module variables, Cray pointers) stay visible: they are
+        legitimately cross-unit.  With no current unit set (layout /
+        cross-unit passes), returns the raw global scope.
         """
+        local = self.lookup_current(name)
+        if local is not None:
+            return local
         low = name.lower()
         if self._current_unit:
-            sc = self._unit_scope.get(self._current_unit)
-            if sc and low in sc:
-                return sc[low]
             sym = self._scopes[0].get(low)
-            if sym is not None and not sym.is_common:
+            if sym is not None and not (sym.is_common
+                                        and not sym.is_procedure):
                 return sym
             return None
         return self._scopes[0].get(low)

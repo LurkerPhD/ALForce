@@ -30,7 +30,8 @@ from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp
 from src.hir.nodes import (
     HirDeclaration, HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppType
+from src.passes.module_type_snapshots import apply_array_shape, \
+    sync_module_type_snapshots
 from src.ast_nodes import FortranType
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 
@@ -143,7 +144,7 @@ class KindResolutionPass(Pass):
                 FortranType.from_decl(ft, kind, stmt.length), flags)
             if new_scalar is None or is_void_cpp_type(new_scalar):
                 continue
-            new_type = self._apply_array_shape(sym.cpp_type, new_scalar)
+            new_type = apply_array_shape(sym.cpp_type, new_scalar)
             if new_type is None:
                 continue
             sym.cpp_type = new_type
@@ -160,51 +161,5 @@ class KindResolutionPass(Pass):
             # element type (shape flags preserved) — otherwise a USE-imported
             # module array like REAL(DOUBLE) :: me(:,:) degrades to 4-byte
             # floats and the C++ side strides the native 8-byte storage wrong.
-            self._sync_module_type_snapshots(
+            sync_module_type_snapshots(
                 ctx, unit_name, sym.name.lower(), new_scalar)
-
-    @staticmethod
-    def _sync_module_type_snapshots(ctx: PassContext, module_name: str,
-                                    var_name: str, new_scalar: CppType) -> None:
-        """Refresh ModuleUsePass type snapshots for one resolved symbol.
-
-        ``ctx.module_vars`` and ``ctx.external_module_use`` are produced by
-        ModuleUsePass (Phase 1) before later type-resolution passes run, so a
-        module variable whose kind selector / CHARACTER length is a
-        USE-imported symbol is snapshotted with the placeholder element type.
-        Swap in the resolved scalar element type while preserving each
-        snapshot's own array shape (assumed-shape flag, extents, lower
-        bounds, ...) — that shape already reflects the module's own
-        declaration and is not what kind/length resolution changes.
-
-        Shared by KindResolutionPass and CharLenResolutionPass — both resolve
-        a declaration's cpp_type AFTER ModuleUsePass snapshotted it, and both
-        must refresh the snapshots lowering reads to emit module globals and
-        cross-file ``extern`` declarations.
-        """
-        var_name = (var_name or "").lower()
-        for entry in (ctx.module_vars or {}).get(module_name, []):
-            if entry.get("name") == var_name:
-                entry["cpp_type"] = KindResolutionPass._apply_array_shape(
-                    entry.get("cpp_type"), new_scalar)
-        for _key, info_map in (ctx.external_module_use or {}).items():
-            for _local, info in info_map.items():
-                if info.get("module") == module_name \
-                        and info.get("name") == var_name:
-                    info["cpp_type"] = KindResolutionPass._apply_array_shape(
-                        info.get("cpp_type"), new_scalar)
-
-    @staticmethod
-    def _apply_array_shape(existing: Optional[CppType], elem: CppType) -> Optional[CppType]:
-        """Preserve an existing array shape while swapping in the new element type."""
-        if not isinstance(existing, CppArrayType):
-            return elem
-        return CppArrayType(
-            element_type=elem,
-            extents=list(existing.extents),
-            lower_bounds=list(existing.lower_bounds),
-            is_c_array=existing.is_c_array,
-            is_assumed_size=existing.is_assumed_size,
-            is_assumed_shape=existing.is_assumed_shape,
-            view_base=existing.view_base,
-        )

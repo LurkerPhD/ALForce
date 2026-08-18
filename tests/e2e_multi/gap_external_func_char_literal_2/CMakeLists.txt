@@ -28,8 +28,11 @@ deepf2c_add_convert(gap_external_func_char_literal_2 driver.f main.f decl.f stub
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 
-# ── 3) C++ executable (driver.f + stubs.f are Fortran, main.cpp is C++) ──
-set(GENERATED_CPP "${GEN_DIR}/main.cpp")
+# ── 3) C++ executable (driver.f + stubs.f are Fortran, main.cpp/decl.cpp
+#       are C++).  decl.cpp defines the module procedure GAP_DECL_SUB that
+#       main.cpp calls via F2C_ABI_MODULE — it must be in the link line
+#       (same pattern as gap_use_module_param_char). ──
+set(GENERATED_CPP "${GEN_DIR}/main.cpp" "${GEN_DIR}/decl.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 add_executable(f2c_gap_external_func_char_literal_2_cpp
     driver.f ${GENERATED_CPP} stubs.f)

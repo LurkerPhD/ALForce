@@ -396,6 +396,29 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
+def is_descriptor_view(cat) -> bool:
+    """True when *cat* is the native-Fortran descriptor view of a module array.
+
+    The single named predicate for "a USE-imported cross-file module
+    ALLOCATABLE/POINTER (deferred-shape) array".  The descriptor-vs-bare-C
+    array decision is made once in ModuleUsePass (``is_assumed_shape`` on the
+    ``external_module_use`` cpp_type); every lowering consumer reads that
+    decision through this name instead of re-inlining
+    ``isinstance(CppArrayType) and cat.is_assumed_shape`` (audit 3.15/3.14a).
+    """
+    return isinstance(cat, _CAT) and cat.is_assumed_shape
+
+
+def is_bare_array_view(cat) -> bool:
+    """True when *cat* is the bare C-array view of a module explicit-shape array.
+
+    Counterpart of :func:`is_descriptor_view`: explicit-shape
+    (non-ALLOCATABLE/non-POINTER) module arrays are flat column-major C
+    storage, not descriptors.
+    """
+    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+
+
 def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     """True when *name* is a USE-imported cross-file module ALLOCATABLE/POINTER
     (deferred-shape) array.
@@ -414,8 +437,7 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
         ctx.parent_unit_name)
     if info is None:
         return False
-    cat = info.get("cpp_type")
-    return isinstance(cat, _CAT) and cat.is_assumed_shape
+    return is_descriptor_view(info.get("cpp_type"))
 
 
 def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
@@ -437,8 +459,7 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
         ctx.parent_unit_name)
     if info is None:
         return False
-    cat = info.get("cpp_type")
-    return isinstance(cat, _CAT) and not cat.is_assumed_shape
+    return is_bare_array_view(info.get("cpp_type"))
 
 
 # Identifier token inside an extent expression (``n-1``, ``7*ndofl``, ...).
@@ -655,7 +676,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
-    is_descriptor = isinstance(ext_cat, _CAT) and ext_cat.is_assumed_shape
+    is_descriptor = is_descriptor_view(ext_cat)
     extents = ext_cat.extents if isinstance(ext_cat, _CAT) else []
     lbs = (ext_cat.lower_bounds if isinstance(ext_cat, _CAT)
            and ext_cat.lower_bounds else [])
@@ -725,7 +746,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             slice_args.append(f"{{{ss}, {ss}}}")
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).
-    if isinstance(ext_cat, _CAT) and not ext_cat.is_assumed_shape:
+    if is_bare_array_view(ext_cat):
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
             slices=slice_args,
@@ -869,7 +890,7 @@ def _lower_external_module_array(ext_info: Dict, indices: List[CppExpression]) -
     ``[]`` (0-based, lower-bound-adjusted).
     """
     cat = ext_info["cpp_type"]
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         return CppFortranArrayRef(
             name=ext_info["name"], module_name=ext_info["module"],
             indices=indices)
@@ -1032,8 +1053,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # C-style ``[]`` (gap_module_char_substr_index).
     fortran_style_indices = (
         ext_info is not None
-        and isinstance(ext_cpp_type, _CAT)
-        and ext_cpp_type.is_assumed_shape
+        and is_descriptor_view(ext_cpp_type)
     )
 
     # A USE-imported external-module EXPLICIT-shape array is a bare C array
@@ -1044,8 +1064,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # defining module stays native, so the per-unit symbol table has none.
     raw_elem = ""
     raw_lb = "1"
-    if ext_info is not None and isinstance(ext_cpp_type, _CAT) \
-            and not ext_cpp_type.is_assumed_shape:
+    if ext_info is not None and is_bare_array_view(ext_cpp_type):
         raw_elem = _emit_type_str(ext_cpp_type.element_type)
         if ext_cpp_type.lower_bounds:
             raw_lb = str(ext_cpp_type.lower_bounds[0])

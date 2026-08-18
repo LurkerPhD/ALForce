@@ -41,7 +41,7 @@ from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
-    _flatten_adj,
+    _flatten_adj, is_descriptor_view, is_bare_array_view,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -233,7 +233,7 @@ def _lower_external_array_whole_assign(
     # array descriptor.  Whole-array assignment → the descriptor's own
     # contiguous fill (``F2C_ABI_MODULE(mod, me).fill(val)``), which reads the
     # runtime extents/strides — the compile-time "0" extents must not size it.
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         target = CppVariableRef(name=info["name"], module_name=info["module"])
         call = CppMethodCall(target=target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
@@ -575,7 +575,7 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     base = CppVariableRef(name=info["name"], module_name=info["module"])
     lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
     hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
-    if cat.is_assumed_shape:
+    if is_descriptor_view(cat):
         # ALLOCATABLE/POINTER (deferred-shape) array: the symbol is a native
         # Fortran descriptor (f2c::fortran_array) whose extents / lower
         # bounds exist only at runtime.  Its section write lowers to the
@@ -690,8 +690,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
-    is_bare = (isinstance(ext_cat, CppArrayType)
-               and not ext_cat.is_assumed_shape)
+    is_bare = is_bare_array_view(ext_cat)
     extents = ext_cat.extents if is_bare else []
     lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
 

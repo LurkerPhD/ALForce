@@ -44,7 +44,7 @@ class ImplicitResolverPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map"}
-    produces: Set[str] = {"implicit_types", "global_symbols"}
+    produces: Set[str] = {"implicit_types", "global_symbols", "module_use_map"}
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
@@ -63,6 +63,8 @@ class ImplicitResolverPass(Pass):
         # Per-unit EXTERNAL declarations — ``_resolve_hir_unit`` collects them
         # alongside the implicit types (see the write-back loop below).
         external_names_by_unit: Dict[tuple, Set[str]] = {}
+        use_imported = {key: set(names)
+                        for key, names in (ctx.module_use_map or {}).items()}
         for hu in h_units:
             file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(
@@ -72,7 +74,8 @@ class ImplicitResolverPass(Pass):
                 compiler=file_flags.compiler,
             )
             self._resolve_hir_unit(hu, implicit_types, func_call_types, flags,
-                                   cray_ptr_names, external_names_by_unit)
+                                   cray_ptr_names, external_names_by_unit,
+                                   use_imported)
 
         ctx.implicit_types = implicit_types
 
@@ -211,7 +214,8 @@ class ImplicitResolverPass(Pass):
                            func_result: Dict[tuple, Dict[str, CppType]],
                            flags: TypeMappingFlags,
                            cray_ptr_names: set = None,
-                           external_result: Dict[tuple, Set[str]] = None) -> None:
+                           external_result: Dict[tuple, Set[str]] = None,
+                           use_imported: Dict[tuple, Set[str]] = None) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
@@ -227,10 +231,16 @@ class ImplicitResolverPass(Pass):
             external_result[key] = set()
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
-                                       cray_ptr_names, external_result)
+                                       cray_ptr_names, external_result,
+                                       use_imported)
             return
 
         declared, unit_external = self._collect_declared_names(hu)
+        # USE-imported names (converted-module variables) are typed by the
+        # defining module, never minted as implicit locals (MYSTRAN
+        # EIG_GIV_MGIV: USE PARAMS, ONLY EPSIL — EPSIL(1) is a module array,
+        # not an implicit local).
+        declared |= (use_imported or {}).get(key, set())
 
         all_refs: Set[str] = set()
         first_locs: Dict[str, SourceLocation] = {}
@@ -250,7 +260,8 @@ class ImplicitResolverPass(Pass):
 
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
-                                   cray_ptr_names, external_result)
+                                    cray_ptr_names, external_result,
+                                    use_imported)
 
     @staticmethod
     def _collect_implicit_rules(hu) -> tuple:

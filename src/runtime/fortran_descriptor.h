@@ -122,6 +122,39 @@ struct fortran_array {
         for (ptrdiff_t i = 0; i < n; ++i) b[i] = v;
     }
 
+    // ── Whole-array materialization into a contiguous f2c::arr ──
+    // Bridge from the descriptor mirror into the unified array type for
+    // array EXPRESSIONS (e.g. unary ``-a`` → ``-a.to_arr()``, mirror of
+    // f2c::arr's unary operator-, audit 3.14/3.14a).  The result is a
+    // 1-based owning arr in column-major element order; iteration goes
+    // through the descriptor's own lbound/stride fields so any valid
+    // descriptor (incl. one ALLOCATEd by native Fortran) maps to the same
+    // element order a contiguous Fortran temporary would have.
+    arr<T, Rank> to_arr() const {
+        std::array<int, Rank> dims;
+        for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));
+        arr<T, Rank> r(dims);
+        T* dst = r.data();
+        ptrdiff_t n = 0;
+        ptrdiff_t idx[Rank];
+        for (int k = 0; k < Rank; ++k) idx[k] = _lbound(k);
+        while (true) {
+            ptrdiff_t off = 0;
+            for (int k = 0; k < Rank; ++k)
+                off += (idx[k] - _lbound(k)) * _stride_elems(k);
+            dst[n++] = base()[off];
+            int k = 0;
+            while (k < Rank) {
+                idx[k] += 1;
+                if (idx[k] <= _lbound(k) + _extent(k) - 1) break;
+                idx[k] = _lbound(k);
+                ++k;
+            }
+            if (k >= Rank) break;
+        }
+        return r;
+    }
+
     // ── Array-section (triplet) slices ─────────────────────────
     // A section of a native-Fortran descriptor (``a(i, :)``) lowers to
     // ``.slice({i, i}, {0, 0})`` — the same range syntax as ``f2c::arr``'s
@@ -467,6 +500,19 @@ inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
 #else
     return f2c_logical(a.data != nullptr ? -1 : 0);
 #endif
+}
+
+// ── Unary minus over a native-Fortran array descriptor ──
+// ``-a`` (whole-array elementwise negation) materializes a contiguous 1-based
+// f2c::arr — the mirror of f2c::arr's unary operator- (audit 3.14/3.14a:
+// mirror every operation on BOTH array types).  Passed as an actual argument
+// (Fortran ``CALL S(-A)``), f2c_arg's array overload then forwards the
+// temporary's data buffer — matching Fortran's actual-argument-temporary
+// semantics for an array expression (flang: expression bufferized into a
+// temporary before the call).
+template<typename T, int Rank, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
+inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
+    return -a.to_arr();
 }
 
 } // namespace f2c

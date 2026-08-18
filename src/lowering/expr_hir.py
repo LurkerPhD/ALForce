@@ -1332,7 +1332,10 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
         return _lower_struct_constructor(name, raw_args, ctx)
 
     # ── General user-defined function call ──
-    return _lower_user_call(name, raw_args, ctx)
+    # Pass the HirCallArg list (not the unwrapped expressions) so
+    # _collect_call_arg_exprs can read arg_abi / char_len written by
+    # CallABIClassifierPass — the single ABI authority.
+    return _lower_user_call(name, expr.args, ctx)
 
 
 def _call_args_exprs(args) -> list:
@@ -1502,6 +1505,11 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                             callee_info, ctx: LowerContext):
     """Wrap call arguments with ABI data-pointer/f2c_arg handling.
 
+    *raw_args* may be ``HirCallArg`` nodes — carrying the ABI class and
+    hidden length written by CallABIClassifierPass — or bare HIR
+    expressions (callers that do not retain the wrapper, e.g. the
+    statement-function / elemental fallback paths).
+
     Returns ``(args_with_len, hidden_len_args)``.
     """
     gs = ctx.global_symbols
@@ -1514,7 +1522,10 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
         return None
 
     for i, a in enumerate(raw_args):
-        arg_expr = lower_expr(a, ctx)
+        ea = a.expr if hasattr(a, 'expr') else a
+        abi = getattr(a, 'arg_abi', '') or "scalar"
+        char_len = getattr(a, 'char_len', 0) or 0
+        arg_expr = lower_expr(ea, ctx)
         if arg_expr is None:
             arg_expr = CppLiteral(value="")
 
@@ -1523,19 +1534,19 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
 
         if is_stmt_func:
             args_with_len.append(arg_expr)
-        elif hasattr(a, 'name'):
-            a_gs = gs.get(a.name.lower())
+        elif hasattr(ea, 'name'):
+            a_gs = gs.get(ea.name.lower())
             if a_gs and a_gs.is_array:
                 from src.hir.nodes import HirVariable as _HirVar
-                if isinstance(a, _HirVar):
+                if isinstance(ea, _HirVar):
                     # Whole array variable → pass raw data pointer
                     if a_gs.cpp_type and isinstance(a_gs.cpp_type, _CAT) and getattr(a_gs.cpp_type, 'is_assumed_size', False):
                         args_with_len.append(arg_expr)
-                    elif external_module_var_is_descriptor(a.name.lower(), ctx):
+                    elif external_module_var_is_descriptor(ea.name.lower(), ctx):
                         # Native-Fortran descriptor → .base(), not .data()
                         args_with_len.append(CppMethodCall(
                             target=arg_expr, method="base", args=[]))
-                    elif external_module_var_is_bare_array(a.name.lower(), ctx):
+                    elif external_module_var_is_bare_array(ea.name.lower(), ctx):
                         # Cross-file module explicit-shape array → bare C
                         # array name (no .data() member): the name itself
                         # decays to the flat-storage data pointer.
@@ -1545,7 +1556,7 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                 else:
                     # Array element/slice → f2c_arg (pass by address)
                     args_with_len.append(CppF2CArg(inner=arg_expr))
-                _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len)
+                _collect_assumed_shape_dims(ea, i, _get_callee_param, args_with_len)
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:
@@ -1553,8 +1564,8 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
         else:
             args_with_len.append(CppF2CArg(inner=arg_expr))
 
-        _collect_hidden_char_len(a, is_char_callee, callee_info, gs, ctx,
-                                 hidden_len_args)
+        _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
+                                 callee_info, gs, ctx, hidden_len_args)
     return args_with_len, hidden_len_args
 
 def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len) -> None:
@@ -1571,30 +1582,55 @@ def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len) -> None:
                 args=[CppLiteral(value=str(_di))]))
 
 
-def _collect_hidden_char_len(a, is_char_callee, callee_info, gs, ctx,
-                             hidden_len_args) -> None:
-    """Collect hidden CHARACTER length argument for one call arg."""
+def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
+                             gs, ctx, hidden_len_args) -> None:
+    """Collect hidden CHARACTER length argument for one call arg.
+
+    The ABI class comes from ``HirCallArg.arg_abi`` (CallABIClassifierPass
+    — single authority), not from re-deriving character-ness here.  For an
+    unknown callee (no in-conversion definition, e.g. an EXTERNAL library
+    routine) a ``char_star`` actual still carries a hidden CHARACTER length
+    slot: forward_decls._count_call_args reserves one in the fallback
+    declaration, so the call site must pass it too — the same rule
+    call_hir._callee_is_assumed_char applies.
+    """
     # Hidden CHARACTER length parameter (collected, appended at end)
     if is_char_callee:
-        if hasattr(a, 'name'):
-            a_sym = gs.get(a.name.lower())
+        if hasattr(ea, 'name'):
+            a_sym = gs.get(ea.name.lower())
             if a_sym and isinstance(a_sym.cpp_type, CppStringType):
                 cpp_len = getattr(a_sym.cpp_type, 'length', 0)
                 if isinstance(cpp_len, int) and cpp_len > 0:
                     hidden_len_args.append(CppLiteral(value=str(cpp_len)))
-                elif _is_unit_param(a.name.lower(), ctx):
+                elif _is_unit_param(ea.name.lower(), ctx):
                     hidden_len_args.append(CppVariableRef(
-                        name=f"_f2c_len_{a.name.lower()}_safe"))
+                        name=f"_f2c_len_{ea.name.lower()}_safe"))
                 else:
                     hidden_len_args.append(CppLiteral(value="0"))
             else:
                 hidden_len_args.append(CppLiteral(value="0"))
         else:
             hidden_len_args.append(CppLiteral(value="0"))
-    elif (not callee_info and hasattr(a, 'name')):
-        a_sym = gs.get(a.name.lower())
-        if a_sym and isinstance(a_sym.cpp_type, CppStringType):
-            hidden_len_args.append(CppLiteral(value="0"))
+    elif not callee_info and abi == "char_star":
+        # Unknown callee: the fallback fwd decl types every slot (including
+        # the hidden CHARACTER length) as void*, so the length must be
+        # void*-cast, matching call_hir's unknown-callee handling.
+        if char_len > 0:
+            hidden_len_args.append(CppReinterpretCast(
+                target_type="void*", inner=CppLiteral(value=str(char_len))))
+        elif hasattr(ea, 'name'):
+            a_sym = gs.get(ea.name.lower())
+            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                hidden_len_args.append(CppReinterpretCast(
+                    target_type="void*",
+                    inner=CppFunctionCall(
+                        name=f"{ea.name.lower()}.size", args=[])))
+            else:
+                hidden_len_args.append(CppReinterpretCast(
+                    target_type="void*", inner=CppLiteral(value="0")))
+        else:
+            hidden_len_args.append(CppReinterpretCast(
+                target_type="void*", inner=CppLiteral(value="0")))
 
 
 def _is_stmt_func_call(name: str, ctx: LowerContext) -> bool:

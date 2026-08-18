@@ -122,10 +122,26 @@ class CallABIClassifierPass(Pass):
                                     current_params, current_name, all_params,
                                     ac_index, char_index, entry_names,
                                     local_var_refs)
-        if hasattr(node, 'args'):
-            for a in node.args:
-                ea = a.expr if isinstance(a, HirCallArg) else a
-                if isinstance(ea, HirFunctionCall):
+        # Recurse into expression children — a HirFunctionCall nested inside
+        # a HirBinaryOp / HirUnaryOp / subscript / substring / member access
+        # (e.g. `Y = 2.0D0*F('S')`) must be classified too: its CHARACTER
+        # literal actual carries a hidden length slot that the fallback
+        # declaration reserves (forward_decls._count_call_args), so the
+        # call site and the declaration must agree.  Enumerate the HIR
+        # expression child attributes explicitly — a blanket hasattr walk
+        # would recurse into non-expression scalar fields.
+        for attr in ('left', 'right', 'operand', 'target', 'start', 'end',
+                     'step', 'base'):
+            child = getattr(node, attr, None)
+            if isinstance(child, HirExpr):
+                self._classify_stmt(child, gs, unit_names,
+                                    current_params, current_name, all_params,
+                                    ac_index, char_index, entry_names,
+                                    local_var_refs)
+        for attr in ('indices', 'args', 'body', 'elements'):
+            for child in getattr(node, attr, []) or []:
+                ea = child.expr if isinstance(child, HirCallArg) else child
+                if isinstance(ea, HirExpr):
                     self._classify_stmt(ea, gs, unit_names,
                                         current_params, current_name, all_params,
                                         ac_index, char_index, entry_names,

@@ -35,7 +35,7 @@ from src.hir.nodes import (
     HirDeallocate, HirWhere, HirForall,
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall,
+    HirUnaryOp, HirFunctionCall, HirCallArg,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
@@ -654,8 +654,20 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
                 return HirUnaryOp(op=expr.op, operand=inner)
             return None
         if isinstance(expr, HirFunctionCall):
-            raw_args_inner = [a.expr if hasattr(a, 'expr') else a for a in expr.args]
-            new_args = [_replace_ranges(a) for a in raw_args_inner]
+            # Preserve HirCallArg ABI annotations (arg_abi / char_len) across
+            # the range rewrite — dropping them would re-classify a
+            # CHARACTER actual to the default "scalar" ABI when the callee is
+            # external (audit 10.5-6).
+            new_args = []
+            for a in expr.args:
+                if isinstance(a, HirCallArg):
+                    new_expr = _replace_ranges(a.expr)
+                    new_args.append(HirCallArg(
+                        expr=new_expr if new_expr is not None else a.expr,
+                        arg_abi=a.arg_abi,
+                        char_len=a.char_len))
+                else:
+                    new_args.append(_replace_ranges(a))
             return HirFunctionCall(name=expr.name, args=new_args, is_intrinsic=expr.is_intrinsic)
         return expr
     return _replace_ranges

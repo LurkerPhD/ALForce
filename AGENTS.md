@@ -10,10 +10,10 @@ DeepF2C follows a **standard LLVM-style Pass pipeline**. All modifications must 
 
 ```
 Fortran .f → Lex → Parse → parse.json (dict AST)
-    → [41 Passes] → C++ .cpp/.h
+    → [42 Passes] → C++ .cpp/.h
        ├─ Phase 1: AST → typed HIR     (8 analysis passes)
        ├─ Phase 2: Cross-unit analysis (16 analysis passes)
-       ├─ Phase 3: Flow & ABI          (7 analysis passes)
+       ├─ Phase 3: Flow & ABI          (8 analysis passes)
        ├─ Phase 4: Storage & Lowering   (6 transform passes)
        ├─ Phase 5: Post-lowering fixups (3 transform passes)
        └─ Phase 6: Emission            (1 emit pass)

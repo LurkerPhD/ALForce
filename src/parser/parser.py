@@ -2811,18 +2811,13 @@ class FortranParser(_ExprMixin):
         """Parse SAVE statement.
         Returns a Declaration node with is_saved flag on each variable.
         """
+        from src.ast_nodes import Declaration as DeclNode
         self.advance()
         if self.match(TokenKind.EOL) or self.match(TokenKind.EOF):
             self.skip_to_eol()
             # SAVE without list means save all eligible variables
-            from src.ast_nodes import Declaration as DeclNode
-            node = DeclNode()
-            node.__dict__["__type__"] = "Declaration"
-            node.__dict__["var_type"] = "SAVE"
-            node.__dict__["variables"] = []
-            return node
+            return DeclNode(var_type="SAVE")
         # SAVE with list: save a, b, c
-        from src.ast_nodes import Declaration as DeclNode
         vars_list = []
         while not self.match(TokenKind.EOL) and not self.match(TokenKind.EOF):
             if self.match(TokenKind.DELIMITER, ","):
@@ -2837,11 +2832,7 @@ class FortranParser(_ExprMixin):
                                   "var_type": "", "is_saved": True})
             else:
                 break
-        node = DeclNode()
-        node.__dict__["__type__"] = "Declaration"
-        node.__dict__["var_type"] = "SAVE"
-        node.__dict__["variables"] = vars_list
-        return node
+        return DeclNode(var_type="SAVE", variables=vars_list)
 
     def parse_external(self) -> ASTNode:
         """Parse EXTERNAL statement.

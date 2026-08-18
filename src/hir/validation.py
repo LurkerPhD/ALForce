@@ -19,13 +19,15 @@ from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
     HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
     HirExpr, HirFunctionCall, HirArrayConstructor, HirBinaryOp, HirUnaryOp,
+    HirImpliedDo,
 )
 
 
 def validate_hir_units(units: List[HirUnit],
                        symbols=None,
                        external_module_use=None,
-                       check_expr_types=False) -> List[Diagnostic]:
+                       check_expr_types=False,
+                       unit_params=None) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
@@ -41,21 +43,27 @@ def validate_hir_units(units: List[HirUnit],
     When ``check_expr_types`` is set, H008 also runs: every HIR expression
     must carry a non-None ``cpp_type`` (filled by ExprTypeResolutionPass) —
     the semantic-type completeness gate (audit 3.5 H008).
+
+    ``unit_params`` ({unit_name_lower: {param_name_lower: ...}}) lets H007
+    accept a unit's own PARAMETER names (registered after the gate).
     """
     diags: List[Diagnostic] = []
     for hu in units:
         diags.extend(_validate_unit(hu))
         if symbols is not None:
             diags.extend(_validate_names(
-                hu, symbols, external_module_use or {}))
+                hu, symbols, external_module_use or {}, hosts=[],
+                unit_params=unit_params or {}))
         if check_expr_types:
             diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
             if symbols is not None:
                 diags.extend(_validate_names(
-                    child, symbols, external_module_use or {}))
+                    child, symbols, external_module_use or {},
+                    hosts=[hu.name.lower()], unit_params=unit_params or {}))
             diags.extend(validate_hir_units(
-                [child], check_expr_types=check_expr_types))
+                [child], check_expr_types=check_expr_types,
+                unit_params=unit_params))
     return diags
 
 
@@ -100,6 +108,12 @@ def _is_h008_exempt(node) -> bool:
         return _is_h008_exempt(node.left) or _is_h008_exempt(node.right)
     if isinstance(node, HirUnaryOp):
         return _is_h008_exempt(node.operand)
+    if isinstance(node, (HirArrayConstructor, HirImpliedDo)):
+        exprs = (node.elements if isinstance(node, HirArrayConstructor)
+                 else node.body)
+        # Element type derives from the elements; if every element is exempt
+        # (e.g. a constructor of only intrinsic calls), the node is exempt.
+        return bool(exprs) and all(_is_h008_exempt(e) for e in exprs)
     return False
 
 
@@ -120,7 +134,8 @@ def _iter_hir_exprs(node):
                 yield from _iter_hir_exprs(val)
 
 
-def _validate_names(hu: HirUnit, symbols, external_module_use) -> List[Diagnostic]:
+def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
+                    unit_params) -> List[Diagnostic]:
     """H007: every variable reference in *hu* resolves in the symbol table.
 
     The scoped symbol table (unit scope first, then global excluding COMMON
@@ -134,6 +149,12 @@ def _validate_names(hu: HirUnit, symbols, external_module_use) -> List[Diagnosti
     diags: List[Diagnostic] = []
     key = (hu.file_id, hu.name.lower())
     ext_imports = external_module_use.get(key, {})
+    # A CONTAINS subprogram sees its host's USE imports via host association
+    # — consult the host chain's external-module imports too.
+    for host in hosts or []:
+        ext_imports = {**ext_imports,
+                       **external_module_use.get((hu.file_id, host), {})}
+    unit_params_local = unit_params.get(hu.name.lower(), {})
     symbols.set_current_unit(hu.name.lower())
     try:
         for stmt in hu.body:
@@ -141,9 +162,21 @@ def _validate_names(hu: HirUnit, symbols, external_module_use) -> List[Diagnosti
                 n = getattr(node, 'name', '') or ''
                 if not n or n.startswith('_'):
                     continue
+                if isinstance(node, HirSubstringRef) \
+                        and node.target is not None:
+                    continue  # member-chain slice (o%items(...)) — member name
+                if not (n[0].isalpha() or n[0] == '_'):
+                    continue  # numeric token modeled as a name (DATA counts)
                 if n.lower() in ext_imports:
                     continue
-                if symbols.lookup(n.lower()) is None:
+                low = n.lower()
+                if low in unit_params_local:
+                    continue  # unit PARAMETER (registered after the gate)
+                if _is_intrinsic_module_constant(n):
+                    continue
+                if symbols.lookup(low) is None \
+                        and not _lookup_in_hosts(
+                            symbols, low, hosts, hu.name.lower()):
                     diags.append(_diag(
                         "H007",
                         f"unit '{hu.name}' references variable '{n}' which "
@@ -153,10 +186,33 @@ def _validate_names(hu: HirUnit, symbols, external_module_use) -> List[Diagnosti
     return diags
 
 
+def _lookup_in_hosts(symbols, low, hosts, restore_to) -> bool:
+    """Whether *low* resolves in any host-association unit scope."""
+    for host in hosts or []:
+        symbols.set_current_unit(host)
+        try:
+            if symbols.lookup_current(low) is not None:
+                return True
+        finally:
+            symbols.set_current_unit(restore_to)
+    return False
+
+
+def _is_intrinsic_module_constant(name: str) -> bool:
+    from src.intrinsics import intrinsic_module_constant_ref
+    return intrinsic_module_constant_ref(name) is not None
+
+
 def _iter_var_refs(node):
     """Yield variable-reference nodes (and their nested references) in *node*."""
     from dataclasses import fields, is_dataclass
 
+    if isinstance(node, HirBinaryOp) and node.op == "=":
+        # ``keyword = value`` (struct constructor / intrinsic keyword) and
+        # assignment targets: the left is a name/target, not a variable
+        # reference — only the right side's references are checked.
+        yield from _iter_var_refs(node.right)
+        return
     if isinstance(node, (HirVariable, HirArrayRef, HirSubstringRef,
                          HirMemberAccess)):
         yield node

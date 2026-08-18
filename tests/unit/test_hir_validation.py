@@ -165,3 +165,77 @@ class TestNameResolutionCheckH007:
                         contains=[inner])
         diags = validate_hir_units([outer], symbols=syms)
         assert any(d.code == "H007" for d in diags)
+
+
+class TestGateEdgeCases:
+    """H007/H008 gate accepts the real-corpus edge shapes (audit 3.5 gate)."""
+
+    def _sym(self, name):
+        return HirSymbol(name=name, cpp_name=name)
+
+    def test_parameter_name_accepted(self):
+        # PARAMETER names are registered after the gate; the unit's own
+        # PARAMETER declaration is the authority.
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        body = [_assign(HirVariable(name="x"), HirVariable(name="n1"))]
+        unit = _unit(body)
+        unit_params = {"p": {"n1": True}}
+        diags = validate_hir_units([unit], symbols=syms, unit_params=unit_params)
+        assert diags == []
+
+    def test_keyword_arg_left_not_a_variable_ref(self):
+        # ``keyword = value`` (struct constructor / intrinsic keyword): the
+        # left name is not a variable reference.
+        from src.hir.nodes import HirBinaryOp
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        body = [HirAssignment(
+            target=HirVariable(name="x"),
+            value=HirBinaryOp(op="=", left=HirVariable(name="mode"),
+                              right=HirLiteral(value=2)))]
+        unit = _unit(body)
+        diags = validate_hir_units([unit], symbols=syms)
+        assert diags == []
+
+    def test_numeric_token_name_skipped(self):
+        # DATA repeat counts / complex-part literals modeled as names.
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        body = [_assign(HirVariable(name="x"), HirVariable(name="2"))]
+        unit = _unit(body)
+        diags = validate_hir_units([unit], symbols=syms)
+        assert diags == []
+
+    def test_host_association_resolves(self):
+        # A CONTAINS subprogram sees its host's local variables.
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("outer")
+        syms.declare_current("cc", self._sym("cc"))
+        syms.set_current_unit(None)
+        syms.set_current_unit("inner")
+        syms.declare_current("b", self._sym("b"))
+        syms.set_current_unit(None)
+        inner = _unit([_assign(HirVariable(name="b"), HirVariable(name="cc"))],
+                      kind=HirUnitKind.SUBROUTINE, name="inner")
+        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="outer", contains=[inner])
+        diags = validate_hir_units([outer], symbols=syms)
+        assert diags == []
+
+    def test_intrinsic_module_constant_accepted(self):
+        # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...).
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("nan", self._sym("nan"))
+        syms.set_current_unit(None)
+        body = [_assign(HirVariable(name="nan"),
+                        HirVariable(name="ieee_quiet_nan"))]
+        unit = _unit(body)
+        diags = validate_hir_units([unit], symbols=syms)
+        assert diags == []

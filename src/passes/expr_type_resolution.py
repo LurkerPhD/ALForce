@@ -54,6 +54,14 @@ _COMPLEX_FUNDAMENTAL_NAMES = frozenset({
 })
 
 
+def _is_numeric_literal(name: str) -> bool:
+    """True when *name* is a numeric token modeled as a name (DATA repeat
+    counts, complex-part literals, ...), e.g. ``2`` / ``-1`` / ``1.2``."""
+    import re as _re
+    return bool(_re.match(r'^[+-]?(\d+(\.\d*)?|\.\d+)([eEdD][+-]?\d+)?$',
+                          name))
+
+
 def _arith_rank(t: Optional[CppType]) -> int:
     """Arithmetic promotion rank: complex(3) > real(2) > integer(1)."""
     if is_integer_cpp_type(t):
@@ -91,7 +99,8 @@ class ExprTypeResolutionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
-                          "array_result_functions", "struct_defs"}
+                          "struct_defs", "external_module_use",
+                          "external_struct_defs"}
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -101,33 +110,69 @@ class ExprTypeResolutionPass(Pass):
         self._ctx = ctx
         self._flags = flags
         self._struct_member_types = self._build_struct_member_types(ctx)
+        self._unit_params = self._collect_unit_params(ctx)
         self._unresolved = 0
         for hu in ctx.hir_units or []:
-            self._resolve_unit(hu)
+            self._resolve_unit(hu, hosts=[])
         return PassResult.success(input_data)
 
     # ── Struct member type index ─────────────────────────────────
 
     @staticmethod
     def _build_struct_member_types(ctx) -> Dict[str, Dict[str, CppType]]:
-        """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs."""
+        """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs
+        (converted modules) and ctx.external_struct_defs (native modules)."""
         result: Dict[str, Dict[str, CppType]] = {}
         for file_defs in (ctx.struct_defs or {}).values():
             for sd in file_defs:
-                result[sd.name] = {m.name: m.type for m in sd.members}
+                result.setdefault(sd.name.lower(), {}) \
+                    .update({m.name.lower(): m.type for m in sd.members})
+        for file_defs in (ctx.external_struct_defs or {}).values():
+            for sd in file_defs:
+                result.setdefault(sd.name.lower(), {}) \
+                    .update({m.name.lower(): m.type for m in sd.members})
+        return result
+
+    @staticmethod
+    def _collect_unit_params(ctx) -> Dict[str, dict]:
+        """``{unit_name_lower: {param_name_lower: HirDeclaration}}``.
+
+        PARAMETER symbols are registered by ParamCollectPass AFTER the
+        pre-lowering gate (audit 3.5 / H008 plan), so their names are not in
+        the scoped symbol table at gate time.  The unit's own PARAMETER
+        declarations are the authority for their type.
+        """
+        from src.hir.nodes import HirDeclaration
+        result: Dict[str, dict] = {}
+        for hu in ctx.hir_units or []:
+            for scope_hu in ([hu] + list(getattr(hu, 'contains', []))):
+                key = scope_hu.name.lower()
+                bucket = result.setdefault(key, {})
+                for stmt in scope_hu.body:
+                    if not isinstance(stmt, HirDeclaration):
+                        continue
+                    if stmt.var_type != "PARAMETER":
+                        continue
+                    for sym in stmt.variables:
+                        if sym.name:
+                            bucket[sym.name.lower()] = stmt
         return result
 
     # ── Unit / statement walk ────────────────────────────────────
 
-    def _resolve_unit(self, hu: HirUnit) -> None:
+    def _resolve_unit(self, hu: HirUnit, hosts: list) -> None:
         gs = self._ctx.global_symbols
-        for scope_hu in ([hu] + list(getattr(hu, 'contains', []))):
-            gs.set_current_unit(scope_hu.name.lower())
-            try:
-                for stmt in scope_hu.body:
-                    self._walk(stmt)
-            finally:
-                gs.set_current_unit(None)
+        self._current_unit = hu.name.lower()
+        self._current_key = (hu.file_id, hu.name.lower())
+        self._host_chain = hosts
+        gs.set_current_unit(hu.name.lower())
+        try:
+            for stmt in hu.body:
+                self._walk(stmt)
+        finally:
+            gs.set_current_unit(None)
+        for child in getattr(hu, 'contains', []):
+            self._resolve_unit(child, hosts + [hu.name.lower()])
 
     def _walk(self, node) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
@@ -159,6 +204,10 @@ class ExprTypeResolutionPass(Pass):
         if isinstance(expr, HirArrayRef):
             return self._array_element_type(expr.name)
         if isinstance(expr, HirSubstringRef):
+            if expr.target is not None:
+                # Member-chain slice ``o%items(1:3)`` — the sliced name is a
+                # member of the target's struct, not a variable.
+                return self._member_slice_type(expr)
             return self._symbol_type(expr.name)
         if isinstance(expr, HirBinaryOp):
             return self._binary_type(expr)
@@ -184,6 +233,42 @@ class ExprTypeResolutionPass(Pass):
             # their STORAGE type is a legitimate expression type.
             sym = gs.lookup_global(low)
         if sym is None:
+            # Host association: a CONTAINS subprogram sees its host's local
+            # variables through the host's unit scope.
+            sym = self._lookup_in_hosts(low)
+        if sym is None:
+            # USE-imported name of an external (unconverted) module: the
+            # type lives in external_module_use (ModuleUsePass), not the
+            # scoped symbol table.
+            ext = {}
+            for key in ([getattr(self, '_current_key', None)]
+                        + [(getattr(self, '_current_key', (None, None))[0],
+                            h) for h in (self._host_chain or [])]):
+                ext = {**ext, **(self._ctx.external_module_use or {}).get(
+                    key, {})}
+            info = ext.get(low)
+            if info is not None:
+                t = info.get("cpp_type")
+                if t is not None:
+                    return t
+                if info.get("is_parameter"):
+                    return CppFundamentalType(F2C_REAL_CTOR,
+                                              self._ctx.real_width)
+        if sym is None:
+            # A PARAMETER constant of this unit (symbols registered after the
+            # gate): its type derives from the declaration.
+            if low in (self._unit_params or {}).get(self._current_unit, {}):
+                return self._param_type(low)
+            # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...).
+            from src.intrinsics import intrinsic_module_constant_ref
+            if intrinsic_module_constant_ref(name):
+                return CppFundamentalType(F2C_REAL_CTOR,
+                                          self._ctx.real_width)
+            if _is_numeric_literal(low):
+                # A numeric token modeled as a name (DATA repeat counts,
+                # complex-part literals) is an integer constant.
+                return CppFundamentalType(F2C_INTEGER_CTOR,
+                                          self._ctx.int_width)
             return None
         t = getattr(sym, 'cpp_type', None)
         if t is not None:
@@ -192,7 +277,9 @@ class ExprTypeResolutionPass(Pass):
         # its return type via the callee signature / the default implicit
         # rule — never leave the function-name reference untyped
         # (array_declaration_3.f ``func1 = 0``, atan2.f ``ZON3 = ...``).
-        if getattr(sym, 'is_procedure', False):
+        if getattr(sym, 'is_procedure', False) \
+                or getattr(sym, 'is_external', False) \
+                or getattr(sym, 'is_stmt_func', False):
             sig = (self._ctx.callee_signatures or {}).get(low)
             if sig is not None:
                 ret = sig.get("return_type")
@@ -201,6 +288,56 @@ class ExprTypeResolutionPass(Pass):
             from src.hir.implicit import default_implicit_cpp_type
             return default_implicit_cpp_type(
                 low, self._ctx.int_width, self._ctx.real_width)
+        if _is_numeric_literal(low):
+            # A numeric token modeled as a name (DATA repeat counts etc.) is
+            # an integer constant, never a variable.
+            return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+        return None
+
+    def _lookup_in_hosts(self, low: str):
+        """Look *low* up in the host-association chain's unit scopes."""
+        gs = self._ctx.global_symbols
+        for host in self._host_chain or []:
+            gs.set_current_unit(host)
+            try:
+                sym = gs.lookup_current(low)
+            finally:
+                gs.set_current_unit(self._current_unit)
+            if sym is not None:
+                return sym
+        return None
+
+    def _param_type(self, low: str) -> Optional[CppType]:
+        """CppType of a unit PARAMETER, inferred from its initializer."""
+        decl = (self._unit_params or {}).get(self._current_unit, {}).get(low)
+        if decl is None:
+            return None
+        for sym in decl.variables:
+            if sym.name.lower() != low:
+                continue
+            t = self._literal_kind(sym.init_value)
+            if t is not None:
+                return t
+        return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
+
+    def _literal_kind(self, expr) -> Optional[CppType]:
+        """Integer/real kind of a PARAMETER initializer expression."""
+        from src.hir.nodes import HirLiteral, HirBinaryOp, HirUnaryOp
+        if isinstance(expr, HirLiteral):
+            lt = (expr.lit_type or "").upper()
+            iw, rw = self._ctx.int_width, self._ctx.real_width
+            if lt == "INTEGER":
+                return CppFundamentalType(F2C_INTEGER_CTOR, iw)
+            if lt in ("REAL", "DOUBLE"):
+                return CppFundamentalType(
+                    F2C_DOUBLE_CTOR if lt == "DOUBLE" else F2C_REAL_CTOR,
+                    rw)
+        if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
+            for child in (getattr(expr, 'left', None), getattr(expr, 'right', None),
+                          getattr(expr, 'operand', None)):
+                t = self._literal_kind(child)
+                if t is not None:
+                    return t
         return None
 
     def _literal_type(self, expr: HirLiteral) -> Optional[CppType]:
@@ -243,7 +380,16 @@ class ExprTypeResolutionPass(Pass):
 
     def _binary_type(self, expr: HirBinaryOp) -> Optional[CppType]:
         if expr.op == "=":
-            return self._resolve(expr.right) or self._resolve(expr.left)
+            rt = self._resolve(expr.right)
+            # Keyword argument / assignment target: a bare left name is a
+            # keyword (struct constructor ``config(mode=2)``, intrinsic
+            # keyword ``reshape(..., pad=...)``), not a variable — it takes
+            # the RHS value's type so H008 stays satisfied.
+            lt = self._resolve(expr.left)
+            if lt is None and isinstance(expr.left, HirVariable):
+                expr.left.cpp_type = rt
+                lt = rt
+            return rt or lt
         if expr.op == "//":
             return CppStringType(length=0)
         if expr.op in ("+", "-", "*", "/", "**"):
@@ -274,7 +420,7 @@ class ExprTypeResolutionPass(Pass):
         return CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
 
     def _unary_type(self, expr: HirUnaryOp) -> Optional[CppType]:
-        if expr.op == "-":
+        if expr.op in ("-", "+"):
             return self._resolve(expr.operand)
         if expr.op == ".NOT.":
             return CppFundamentalType(F2C_LOGICAL_CTOR, self._ctx.int_width)
@@ -291,11 +437,26 @@ class ExprTypeResolutionPass(Pass):
             ret = sig.get("return_type")
             if ret is not None:
                 return None if is_void_cpp_type(ret) else ret
+        # A derived-type constructor call (``type(point) :: p = point(1,2)``)
+        # has no callee signature; struct_defs is the authority.
+        t = self._symbol_type(expr.name)
+        if isinstance(t, (CppNamedType, CppArrayType)):
+            return t
+        if self._is_struct_name(expr.name.lower()):
+            return CppNamedType(name=expr.name.lower())
         # Unknown/external callee (not in the conversion set) or FUNCTION
         # whose hu.return_type is None: fall back to the symbol table — the
         # function-name symbol carries the return type, and EXTERNAL /
         # implicit functions resolve through the default implicit rule.
-        return self._symbol_type(expr.name)
+        return t
+
+    def _is_struct_name(self, name: str) -> bool:
+        """Whether *name* is a derived type defined in this conversion."""
+        for file_defs in (self._ctx.struct_defs or {}).values():
+            for sd in file_defs:
+                if sd.name == name:
+                    return True
+        return False
 
     def _member_type(self, expr: HirMemberAccess) -> Optional[CppType]:
         sname = self._resolve_struct_name(expr.target)
@@ -304,6 +465,14 @@ class ExprTypeResolutionPass(Pass):
         member = (expr.member or "").lower()
         return (self._struct_member_types.get(sname, {})
                 .get(member))
+
+    def _member_slice_type(self, expr: HirSubstringRef) -> Optional[CppType]:
+        """Type of a member-chain slice ``o%items(...)``."""
+        sname = self._resolve_struct_name(expr.target)
+        if sname is None:
+            return None
+        return (self._struct_member_types.get(sname, {})
+                .get((expr.name or "").lower()))
 
     def _resolve_struct_name(self, target) -> Optional[str]:
         """Lowercase struct name a target expression yields (mirrors
@@ -321,6 +490,23 @@ class ExprTypeResolutionPass(Pass):
                 return inner.name
             if isinstance(inner, CppArrayType) and isinstance(inner.element_type, CppNamedType):
                 return inner.element_type.name
+        if isinstance(target, HirSubstringRef):
+            # ``o%items(1:3)%value`` — the slice resolves to a member of the
+            # target's struct; the NEXT member's struct is the element type.
+            t = self._member_slice_type(target)
+            if isinstance(t, CppNamedType):
+                return t.name
+            if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
+                return t.element_type.name
+        if isinstance(target, HirFunctionCall):
+            # ``eig_params(1)%crit`` — the array element is modeled as a call
+            # (Fortran ``name(expr)`` ambiguity).  Its element type carries
+            # the struct name.
+            t = self._symbol_type(target.name)
+            if isinstance(t, CppArrayType) and isinstance(t.element_type, CppNamedType):
+                return t.element_type.name
+            if isinstance(t, CppNamedType):
+                return t.name
         return None
 
     def _first_element_type(self, exprs) -> Optional[CppType]:

@@ -29,6 +29,15 @@
 
 namespace f2c {
 
+// ISO_FORTRAN_ENV preconnected I/O units (F2018 13.8.2): ERROR_UNIT is the
+// standard error output (unit 0), OUTPUT_UNIT / INPUT_UNIT are the default
+// output / input (6 / 5 — the gfortran/ifort values this runtime implements
+// in the write/read unit dispatch).  Referenced by generated code when a
+// program USEs, INTRINSIC :: ISO_FORTRAN_ENV and writes to error_unit.
+constexpr f2c_integer error_unit  = 0;
+constexpr f2c_integer output_unit = 6;
+constexpr f2c_integer input_unit  = 5;
+
 // Forward declarations needed by this header
 template<typename Func> struct implied_do;
 

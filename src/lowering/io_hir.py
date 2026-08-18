@@ -185,6 +185,12 @@ def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
     if isinstance(unit, str) and unit == "*":
         return "6"          # * → stdout (unit 6 in gfortran)
     if hasattr(unit, 'name'):
+        # USE, INTRINSIC-module constant used as the unit (error_unit,
+        # output_unit, ...): emit its f2c runtime reference.
+        from src.intrinsics import intrinsic_module_constant_ref
+        c_ref = intrinsic_module_constant_ref(unit.name)
+        if c_ref is not None:
+            return c_ref
         # USE-imported external-module variable: reference its Fortran-mangled
         # linker symbol (F2C_ABI_MODULE) — same authority as expression lowering.
         ext_ref = external_module_var_ref(unit.name, ctx)
@@ -193,6 +199,10 @@ def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
         return _cpp_var_name(unit.name, ctx)
     if isinstance(unit, str):
         # Variable name as unit — resolve via symbol table cpp_name
+        from src.intrinsics import intrinsic_module_constant_ref
+        c_ref = intrinsic_module_constant_ref(unit)
+        if c_ref is not None:
+            return c_ref
         ext_ref = external_module_var_ref(unit, ctx)
         if ext_ref is not None:
             return ext_ref.render()

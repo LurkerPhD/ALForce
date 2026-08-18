@@ -106,7 +106,9 @@ def et_ctx_prepare(ctx) -> str:
 
 @register
 def et_agent(ctx) -> str:
-    print(f"\n{'=' * 60}\n    [{log.ts()}] error-to-test — {ctx.key}\n{'=' * 60}")
+    log.action(f"调用 agent — error-to-test for {ctx.key} "
+               f"(attempt {getattr(ctx, 'verify_attempt', 0) + 1})",
+               tag='AGENT')
     ctx.verify_attempt = getattr(ctx, 'verify_attempt', 0) + 1
     prompt = et_task_prompt(
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],
@@ -287,7 +289,7 @@ def et_commit(ctx) -> str:
     rc, out = git_commit(root, commit_paths, msg,
                          author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
     if rc == 0:
-        log.ok(f"Committed gap test: {msg}")
+        log.action(f"git commit gap test: {msg}", tag='COMMIT')
     else:
         log.warn(f"git commit gap: {out[-200:]}")
     # Register in todo_v2.yml (kind = gap format) for the tdd phase.
@@ -342,6 +344,7 @@ def et_tdd(ctx) -> str:
     """Run the tdd flow over the whole todo_v2.yml (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
+    log.action(f"调用 tdd_loop 修复 todo_v2.yml 全部 open 条目 ...", tag='AGENT')
     rc = _run_tdd(ctx)
     if rc != 0:
         log.fail(f"tdd_loop.py exited {rc}")
@@ -386,7 +389,7 @@ def edd_reconvert(ctx) -> str:
     if src_after == getattr(ctx, 'src_before', {}):
         log.info(f"    src/ unchanged — skipping reconvert")
         return NEXT
-    log.info(f"    src/ modified — reconverting all PASS+WIP stems ...")
+    log.action(f"src/ 已修改 — 重新 f2c 转换全部 PASS+WIP stems ...", tag='F2C')
     if ctx.cpp_candidates.exists():
         import shutil
         shutil.rmtree(ctx.cpp_candidates)

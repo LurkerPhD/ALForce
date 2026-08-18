@@ -33,6 +33,7 @@ def _print_result(ctx, status: str, bench_elapsed: float, log_path: Path,
         log.ok(f"build OK")
         log.raw(f"    {ts(step_override=bench_elapsed)} benchmark {bench_tag}  "
               f"diff: {ctx.build_curr / 'results'}/")
+    log.action(f"验证结论: {st.color_status(status)} — {ctx.key}", tag='VERIFY')
     log.reset_step_ts()
 
 
@@ -40,4 +41,4 @@ def _copy_curr_to_latest(ctx) -> None:
     if ctx.build_latest.exists():
         shutil.rmtree(ctx.build_latest)
     shutil.copytree(str(ctx.build_curr), str(ctx.build_latest), symlinks=True)
-    log.raw(f"    copied curr → latest")
+    log.action(f"curr → latest 已同步", tag='BUILD')

@@ -320,8 +320,8 @@ def bisect_batch_build(ctx) -> str:
     ctx.batch_level = level
     ctx.cur_parent = parent_seq
     log.raw(f"  {'─' * 50}")
-    log.raw(f"  batch ({len(batch)} stems | {level} level): "
-          f"{batch[0]} .. {batch[-1]}")
+    log.action(f"batch ({len(batch)} stems | {level} level): "
+          f"{batch[0]} .. {batch[-1]}", tag='BATCH')
     # Record the previous converted (PASS+WIP) set for incremental .o
     # cleanup, then this iteration's converted set = clean ∪ batch.
     ctx.prev_converted = getattr(ctx, 'cur_converted', None)
@@ -410,14 +410,15 @@ def bisect_batch_classify(ctx) -> str:
             ctx.stem_status[key] = st.STATE_PASS
         _save_state(ctx)
         _emit_event(ctx, _batch_event('clean'))
-        log.ok(f"— {len(batch)} stems "
-              f"→ clean (clean={len(ctx.clean)}, "
-              f"suspect={len(ctx.suspect)})")
+        log.action(f"— {len(batch)} stems → clean "
+              f"(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})",
+              tag='VERIFY')
     else:
         if len(batch) == 1:
             key = batch[0]
             if getattr(ctx.args, 'fix', False):
-                log.info(f"{key} confirmed bad — running EDD fix flow ...")
+                log.action(f"{key} confirmed bad — running EDD fix flow ...",
+                           tag='AGENT')
                 outcome = _fix_bad_stem(ctx, key)
                 _emit_event(ctx, {'type': 'fix', 'stem': key,
                                   'outcome': outcome})
@@ -435,7 +436,8 @@ def bisect_batch_classify(ctx) -> str:
                     ctx.batch_queue.append(
                         ([key], ctx.batch_level, None))
                     ctx.layer_queue = _build_layer_queue(ctx)
-                    log.ok(f"{key} fix done — re-verifying immediately")
+                    log.action(f"{key} fix done — re-verifying immediately",
+                               tag='VERIFY')
                     return NEXT
                 if outcome == 'retry':
                     log.warn(f"{key} fix needs retry — keeping suspect")
@@ -525,8 +527,8 @@ def bisect_report(ctx) -> str:
     else:
         log.ok(f"No bad apples — all {len(ctx.clean)} stems are clean",
                indent=0)
-    log.info(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
-             f"bad={len(ctx.bad)}")
+    log.action(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
+             f"bad={len(ctx.bad)}", tag='SUMMARY')
     _emit_event(ctx, {'type': 'report',
                       'clean': len(ctx.clean),
                       'suspect': len(ctx.suspect),
@@ -577,7 +579,8 @@ def bisect_final_probe(ctx) -> str:
         ctx.stem_status[key] = st.STATE_PASS
     _save_state(ctx)
     _emit_event(ctx, {'type': 'final_probe', 'outcome': 'pass'})
-    log.ok(f"final all-C++ probe PASS — {len(ctx.stem_status)} stems PASS")
+    log.action(f"final all-C++ probe PASS — {len(ctx.stem_status)} stems PASS",
+               tag='VERIFY')
     return NEXT
 
 
@@ -622,8 +625,8 @@ def bisect_baseline(ctx) -> str:
     passed = ok and bc.crash == 0 and bc.timeout == 0 and bc.diff == 0 \
         and not fail_details
     if passed:
-        log.ok(f"baseline clean-set build+bench OK "
-              f"({len(ctx.clean)} stems)")
+        log.action(f"baseline clean-set build+bench OK "
+              f"({len(ctx.clean)} stems)", tag='BUILD')
         return NEXT
     log.error(f"baseline clean-set FAILED: "
               f"{fail_details or 'build failed'} — aborting bisect")

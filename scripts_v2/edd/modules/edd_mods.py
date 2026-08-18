@@ -112,7 +112,7 @@ def edd_setup_sources(ctx) -> str:
 def edd_ensure_candidates(ctx) -> str:
     if not ctx.cpp_candidates.exists() \
             or not list(ctx.cpp_candidates.rglob('*.cpp')):
-        log.info(f"cpp_candidates not found — auto-running f2c pipeline ...")
+        log.action(f"cpp_candidates 缺失 — 自动重跑 f2c pipeline ...", tag='F2C')
         f2c_mod.run(ctx, reset=(not ctx.args.resume), force=False,
                     explicit=False)
     return NEXT
@@ -162,7 +162,7 @@ def bl_setup(ctx) -> str:
     log.step_header(st.color_status('baseline'))
     log.raw(f"    {ctx.stats_line()} stems")
     log.reset_step_ts()
-    log.raw(f"    {C['yellow']}baseline build → purging {ctx.build_curr}{C['reset']}")
+    log.action(f"baseline build → purging {ctx.build_curr}", tag='PURGE')
     if ctx.build_curr.exists():
         shutil.rmtree(ctx.build_curr)
     reconcile.check_and_reconcile(ctx)
@@ -249,6 +249,7 @@ def _run_fix(ctx) -> str:
     """Execute the fix sub-flow for the failing stem; sets ctx.fix_outcome."""
     from ..modules.error_to_test_mods import fix_flow
     from ..mod import run_flow
+    log.action(f"进入 fix 子流程 — {ctx.key} ({ctx.fail_status})", tag='AGENT')
     ctx.fix_outcome = 'retry'
     sig = run_flow(ctx, fix_flow(ctx))
     if sig in (ABORT,):
@@ -287,8 +288,8 @@ def stem_mark_wip(ctx) -> str:
     pass_wip = ctx.pass_wip_set()
     n_cpp, n_f = len(pass_wip), len(ctx.stem_status) - len(pass_wip)
     log.raw(f"  {'─' * 56}")
-    log.raw(f"  [{st.color_status(ctx.stem_status[ctx.key])}] {ctx.key} "
-          f"({n_cpp} cpp, {n_f} f)")
+    log.action(f"[{st.color_status(ctx.stem_status[ctx.key])}] {ctx.key} "
+          f"({n_cpp} cpp, {n_f} f)", tag='STEM')
     return NEXT
 
 
@@ -297,10 +298,12 @@ def stem_reconcile_setup(ctx) -> str:
     reconcile.check_and_reconcile(ctx)
     if ctx.strategy == 'clean':
         if ctx.build_curr.exists():
+            log.action(f"strategy=clean — purging {ctx.build_curr}", tag='PURGE')
             shutil.rmtree(ctx.build_curr)
     elif ctx.use_latest and ctx.build_latest.exists() \
             and not ctx.build_curr.exists():
-        log.raw(f"    copying {ctx.build_latest.name} → {ctx.build_curr.name} ...")
+        log.action(f"copying {ctx.build_latest.name} → {ctx.build_curr.name} ...",
+                   tag='BUILD')
         shutil.copytree(str(ctx.build_latest), str(ctx.build_curr),
                         symlinks=True)
     ctx.build_curr.mkdir(parents=True, exist_ok=True)
@@ -340,6 +343,7 @@ def stem_apply_pass(ctx) -> str:
         deps=getattr(ctx, 'deps', None),
     )
     ctx.save()
+    log.action(f"{ctx.key} → {st.color_status(st.STATE_PASS)}", tag='VERIFY')
     log.raw(f"    {ctx.stats_line()}")  # stats after landing
     if ctx.use_latest:
         _copy_curr_to_latest(ctx)
@@ -357,6 +361,8 @@ def stem_apply_fail(ctx) -> str:
     ctx.save()
     ctx.stem_retry = False
     status = ctx.stem_result
+    log.action(f"{ctx.key} → {st.color_status(status)} — {ctx.fail_details[:60]}",
+               tag='VERIFY')
     log.raw(f"    {ctx.stats_line()} {ctx.fail_details[:40]}")  # stats after landing
     if ctx.fix and status in ctx.tuning.fix_trigger_states:
         ctx.fail_status = status

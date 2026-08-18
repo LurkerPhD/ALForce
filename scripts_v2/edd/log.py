@@ -189,6 +189,21 @@ def agent(label: str, indent: int = 1) -> None:
     _emit('agent', 'yellow', label, indent)
 
 
+def action(msg: str, indent: int = 1, tag: str = 'ACTION') -> None:
+    """High-contrast key-node marker (bold colored tag + bold message).
+
+    Used for the visible lifecycle nodes of the edd / find_bad_apples
+    flows — calling an agent, committing, purging, re-running f2c,
+    rebuilding — so the operator can follow the loop's state machine at a
+    glance even in a long scroll.  The tag defaults to 'ACTION' (bold
+    magenta); pass a specific tag for finer scoping (e.g.
+    'AGENT' / 'COMMIT' / 'PURGE' / 'F2C' / 'BUILD').
+    """
+    tag_c = C['bold'] + C['magenta'] + tag + C['reset']
+    prefix = _INDENT * indent
+    print(f"{prefix}{ts()} [{tag_c}] {C['bold']}{msg}{C['reset']}")
+
+
 def raw(msg: str) -> None:
     """Undecorated passthrough (subprocess output, progress lines)."""
     print(msg)

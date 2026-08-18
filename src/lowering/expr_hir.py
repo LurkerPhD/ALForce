@@ -689,6 +689,25 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                             d = dims[dim_pos]
                             if d.upper is not None:
                                 hi_s = str(d.upper)
+                            elif d.dim_expr in (":", "*"):
+                                # Deferred / assumed-size dimension: the
+                                # extent is known only at runtime → the
+                                # full-range marker {0, 0} (runtime
+                                # lbound/ubound), mirroring the descriptor
+                                # path above.  A local ALLOCATABLE/POINTER
+                                # array's ':' must not collapse to {1, 1}.
+                                hi_s = "0"
+                                _lb_s = "0"
+                            elif d.dim_expr:
+                                # Symbolic upper bound (e.g. A(N)): use the
+                                # bound expression itself as the range end,
+                                # resolved through the symbol table so an
+                                # intrinsic-colliding name (dim → dim_) keeps
+                                # the same escaped identifier the declaration
+                                # uses (same authority as safe_name above).
+                                _bsym = ctx.global_symbols.get(d.dim_expr)
+                                hi_s = (_bsym.cpp_name if _bsym
+                                        and _bsym.cpp_name else d.dim_expr)
             lo_s = lo.render() if lo else ("0" if is_descriptor else _lb_s)
             # Stride
             if len(i) > 2 and i[2] is not None:

@@ -123,6 +123,7 @@ struct fortran_array {
     // arithmetic expressions (returns arr<T,1>).
     template <int R>
     struct slice_view {
+        using value_type = T;
         fortran_array* _arr;
         int _start[R], _end[R], _step[R];
 
@@ -425,6 +426,24 @@ private:
         return 0;
     }
 };
+
+// ── DOT_PRODUCT over a native-Fortran descriptor slice view ──
+// A slice of a deferred-shape array (a(i,:) → slice_view) is a writeable
+// view, not an f2c::arr, so the generic f2c::dot_product(const arr<T,N>&, ...)
+// overload does not match.  Flatten each view through to_arr() (column-major
+// element order — the same order the arr overload iterates) and accumulate
+// the element-wise products: identical Fortran semantics.  SFINAE-bound to
+// types exposing value_type + to_arr() (i.e. slice_view), so the arr overload
+// stays unambiguous.
+template <typename SV>
+inline typename SV::value_type dot_product(const SV& a, const SV& b) {
+    auto av = a.to_arr();
+    auto bv = b.to_arr();
+    typename SV::value_type s = 0;
+    int n = av.capacity() < bv.capacity() ? av.capacity() : bv.capacity();
+    for (int i = 0; i < n; ++i) s += av.data()[i] * bv.data()[i];
+    return s;
+}
 
 // ── ALLOCATED intrinsic for a native-Fortran array descriptor ──
 // A descriptor is allocated exactly when its data pointer is non-null — the

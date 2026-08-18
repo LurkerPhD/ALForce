@@ -454,6 +454,13 @@ struct arr {
             for (int i = 0; i < n; i++) _row_start[i * _stride] = *it++;
             return *this;
         }
+        // Assign from a 1D array (result of an element-wise expression like
+        // a(i,:) = b(i,:) / c) — writes along the row's stride.
+        row_proxy& operator=(const arr<T, 1>& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _row_start[i * _stride] = src(i + 1);
+            return *this;
+        }
         // Scalar assignment: a(1,:) = val → broadcasts scalar to all elements
         row_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
@@ -473,6 +480,13 @@ struct arr {
         col_proxy& operator=(std::initializer_list<T> il) {
             int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
             std::copy(il.begin(), il.begin() + n, _col_start);
+            return *this;
+        }
+        // Assign from a 1D array (result of an element-wise expression like
+        // a(:,j) = b(:,j) * c) — the column is contiguous storage.
+        col_proxy& operator=(const arr<T, 1>& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _col_start[i] = src(i + 1);
             return *this;
         }
         // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements
@@ -543,11 +557,26 @@ struct arr {
         return result;
     }
 
+    // ── slice range resolution ──
+    // A 0 bound is the full-range marker (start==0 → lbound, end==0 →
+    // ubound): deferred-shape (allocatable/pointer/assumed-shape) arrays
+    // have runtime-only extents, so lowering cannot expand ':' to a
+    // compile-time literal — the same contract fortran_descriptor.h's
+    // slice_view implements.  0 is never a legal Fortran index (lbound ≥ 1).
+    int _range_start(const range& r, int dim) const {
+        return r.start == 0 ? _lb[dim] : r.start;
+    }
+    int _range_end(const range& r, int dim) const {
+        return r.end == 0 ? _lb[dim] + _dims[dim] - 1 : r.end;
+    }
+
     // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous)
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     slice_proxy slice(range r) {
-        int idx = r.start - _lb[0];
-        int cnt = r.end - r.start + 1;
+        int s = _range_start(r, 0);
+        int e = _range_end(r, 0);
+        int idx = s - _lb[0];
+        int cnt = e - s + 1;
         if (_is_view()) return {_view_ptr + idx, cnt};
         return {_data.data() + idx, cnt};
     }
@@ -555,10 +584,12 @@ struct arr {
     // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     arr<T, 1> slice_stride(range r) {
-        int cnt = (r.end - r.start) / r.step + 1;
+        int s = _range_start(r, 0);
+        int e = _range_end(r, 0);
+        int cnt = (e - s) / r.step + 1;
         arr<T, 1> result(cnt);
         int out = 0;
-        for (int i = r.start; i <= r.end; i += r.step) {
+        for (int i = s; i <= e; i += r.step) {
             int flat = i - _lb[0];
             result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
         }
@@ -571,12 +602,14 @@ struct arr {
     // that fall within the slice ranges.
     template<int M = N, std::enable_if_t<M >= 2, int> = 0>
     arr<T, 1> slice(range r0, range r1) {
-        int cnt0 = r0.end - r0.start + 1;
-        int cnt1 = r1.end - r1.start + 1;
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
+        int cnt0 = e0 - s0 + 1;
+        int cnt1 = e1 - s1 + 1;
         arr<T, 1> result(cnt0 * cnt1);
         int out_idx = 0;
-        for (int j = r1.start; j <= r1.end; ++j) {
-            for (int i = r0.start; i <= r0.end; ++i) {
+        for (int j = s1; j <= e1; ++j) {
+            for (int i = s0; i <= e0; ++i) {
                 int idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
                 if (_is_view()) {
                     result(++out_idx) = _view_ptr[idx];
@@ -591,14 +624,17 @@ struct arr {
     // 3D slice: arr.slice({1, 3}, {2, 4}, {5, 6})
     template<int M = N, std::enable_if_t<M >= 3, int> = 0>
     arr<T, 1> slice(range r0, range r1, range r2) {
-        int cnt0 = r0.end - r0.start + 1;
-        int cnt1 = r1.end - r1.start + 1;
-        int cnt2 = r2.end - r2.start + 1;
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
+        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
+        int cnt0 = e0 - s0 + 1;
+        int cnt1 = e1 - s1 + 1;
+        int cnt2 = e2 - s2 + 1;
         arr<T, 1> result(cnt0 * cnt1 * cnt2);
         int out_idx = 0;
-        for (int k = r2.start; k <= r2.end; ++k) {
-            for (int j = r1.start; j <= r1.end; ++j) {
-                for (int i = r0.start; i <= r0.end; ++i) {
+        for (int k = s2; k <= e2; ++k) {
+            for (int j = s1; j <= e1; ++j) {
+                for (int i = s0; i <= e0; ++i) {
                     int idx = (k - _lb[2]) * _dims[1] * _dims[0]
                             + (j - _lb[1]) * _dims[0]
                             + (i - _lb[0]);
@@ -616,16 +652,20 @@ struct arr {
     // 4D slice: arr.slice({1, 3}, {2, 4}, {5, 6}, {7, 8})
     template<int M = N, std::enable_if_t<M >= 4, int> = 0>
     arr<T, 1> slice(range r0, range r1, range r2, range r3) {
-        int cnt0 = r0.end - r0.start + 1;
-        int cnt1 = r1.end - r1.start + 1;
-        int cnt2 = r2.end - r2.start + 1;
-        int cnt3 = r3.end - r3.start + 1;
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
+        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
+        int s3 = _range_start(r3, 3), e3 = _range_end(r3, 3);
+        int cnt0 = e0 - s0 + 1;
+        int cnt1 = e1 - s1 + 1;
+        int cnt2 = e2 - s2 + 1;
+        int cnt3 = e3 - s3 + 1;
         arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
         int out_idx = 0;
-        for (int l = r3.start; l <= r3.end; ++l) {
-            for (int k = r2.start; k <= r2.end; ++k) {
-                for (int j = r1.start; j <= r1.end; ++j) {
-                    for (int i = r0.start; i <= r0.end; ++i) {
+        for (int l = s3; l <= e3; ++l) {
+            for (int k = s2; k <= e2; ++k) {
+                for (int j = s1; j <= e1; ++j) {
+                    for (int i = s0; i <= e0; ++i) {
                         int idx = (l - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
                                 + (k - _lb[2]) * _dims[1] * _dims[0]
                                 + (j - _lb[1]) * _dims[0]

@@ -16,6 +16,7 @@ from __future__ import annotations
 from src.passes.infrastructure import PassPipeline
 from src.passes.ast_to_hir import FortranASTToHIRPass
 from src.passes.hir_validation import HIRValidationPass
+from src.passes.hir_validation import HIRPreLoweringValidationPass
 from src.passes.symbol_collector import SymbolCollectorPass
 from src.passes.cray_pointer_resolver import CrayPointerResolverPass
 from src.passes.implicit_resolver import ImplicitResolverPass
@@ -127,7 +128,7 @@ _PHASE3_PASSES = [
     GenericInterfaceResolvePass(), # 26 resolve generic interface calls
     ForwardDeclPass(),             # 27 cross-file forward declarations
     CrossFileIncludePass(),        # 28 cross-file #include directives
-    HIRValidationPass(),           # 29 pre-lowering HIR structural gate (audit C4)
+    HIRPreLoweringValidationPass(),  # 29 pre-lowering HIR gate (C4 + H007)
 ]
 
 # ── Phase 4: Storage & lowering (6 passes) ──

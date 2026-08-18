@@ -8,8 +8,10 @@ false-positive on valid Fortran input.
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirVariable,
     HirLiteral, HirCrayPointerStmt, HirCrayPointerPair, HirIoStmt,
+    HirSymbol,
 )
 from src.hir.validation import validate_hir_units
+from src.symbol_table import ScopedSymbolTable
 
 
 def _unit(body, kind=HirUnitKind.PROGRAM, name="p"):
@@ -107,3 +109,59 @@ class TestNoFalsePositivesOnRealCorpus:
             _assign(HirVariable(name="x"), HirVariable(name="y")),
         ]
         assert validate_hir_units([_unit(body)]) == []
+
+
+class TestNameResolutionCheckH007:
+    """H007: variable references must resolve (pre-lowering gate)."""
+
+    def _sym(self, name):
+        return HirSymbol(name=name, cpp_name=name)
+
+    def test_resolved_names_pass(self):
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.declare_current("y", self._sym("y"))
+        syms.set_current_unit(None)
+        body = [
+            _assign(HirVariable(name="x"), HirLiteral(value=1)),
+            _assign(HirVariable(name="x"), HirVariable(name="y")),
+        ]
+        diags = validate_hir_units(
+            [_unit(body)], symbols=syms)
+        assert diags == []
+
+    def test_unresolved_name_fails(self):
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        body = [_assign(HirVariable(name="x"), HirVariable(name="zz"))]
+        diags = validate_hir_units([_unit(body)], symbols=syms)
+        assert any(d.code == "H007" for d in diags)
+
+    def test_external_module_import_resolves(self):
+        syms = ScopedSymbolTable()
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        # 'grid' is a USE-imported native-module array → external_module_use.
+        ext_use = {("", "p"): {"grid": {"cpp_type": None}}}
+        body = [_assign(HirVariable(name="x"),
+                        HirArrayRef(name="grid", indices=[HirLiteral(value=1)]))]
+        diags = validate_hir_units(
+            [_unit(body)], symbols=syms, external_module_use=ext_use)
+        assert diags == []
+
+    def test_contained_unit_scoped_resolution(self):
+        syms = ScopedSymbolTable()
+        # outer declares 'a'; inner declares its own 'b' but references 'c'.
+        syms.set_current_unit("outer")
+        syms.declare_current("a", self._sym("a"))
+        syms.set_current_unit(None)
+        inner = _unit([_assign(HirVariable(name="b"), HirVariable(name="c"))],
+                      kind=HirUnitKind.SUBROUTINE, name="inner")
+        outer = HirUnit(kind=HirUnitKind.PROGRAM, name="outer",
+                        contains=[inner])
+        diags = validate_hir_units([outer], symbols=syms)
+        assert any(d.code == "H007" for d in diags)

@@ -12,6 +12,7 @@ from typing import Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.hir.validation import validate_hir_units
+from src.hir.params import collect_unit_param_decls
 
 
 class HIRValidationPass(Pass):
@@ -52,7 +53,7 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         dc = DiagnosticCollector()
-        unit_params = self._collect_unit_params(ctx)
+        unit_params = collect_unit_param_decls(ctx.hir_units)
         for d in validate_hir_units(
                 ctx.hir_units or [],
                 symbols=ctx.global_symbols,
@@ -64,21 +65,3 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)
         return PassResult.success(input_data, diagnostics=dc)
-
-    @staticmethod
-    def _collect_unit_params(ctx) -> dict:
-        """{unit_name_lower: {param_name_lower: True}} for H007 acceptance."""
-        from src.hir.nodes import HirDeclaration
-        result = {}
-        for hu in ctx.hir_units or []:
-            for scope_hu in ([hu] + list(getattr(hu, 'contains', []))):
-                bucket = result.setdefault(scope_hu.name.lower(), {})
-                for stmt in scope_hu.body:
-                    if not isinstance(stmt, HirDeclaration):
-                        continue
-                    if stmt.var_type != "PARAMETER":
-                        continue
-                    for sym in stmt.variables:
-                        if sym.name:
-                            bucket[sym.name.lower()] = True
-        return result

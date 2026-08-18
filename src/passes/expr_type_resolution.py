@@ -35,6 +35,7 @@ from src.hir.nodes import (
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
     HirImpliedDo, HirArrayConstructor, HirUnit,
 )
+from src.hir.params import collect_unit_param_decls
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, is_void_cpp_type,
@@ -131,7 +132,7 @@ class ExprTypeResolutionPass(Pass):
         self._ctx = ctx
         self._flags = flags
         self._struct_member_types = self._build_struct_member_types(ctx)
-        self._unit_params = self._collect_unit_params(ctx)
+        self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
         for hu in ctx.hir_units or []:
             self._resolve_unit(hu, hosts=[])
@@ -152,31 +153,6 @@ class ExprTypeResolutionPass(Pass):
             for sd in file_defs:
                 result.setdefault(sd.name.lower(), {}) \
                     .update({m.name.lower(): m.type for m in sd.members})
-        return result
-
-    @staticmethod
-    def _collect_unit_params(ctx) -> Dict[str, dict]:
-        """``{unit_name_lower: {param_name_lower: HirDeclaration}}``.
-
-        PARAMETER symbols are registered by ParamCollectPass AFTER the
-        pre-lowering gate (audit 3.5 / H008 plan), so their names are not in
-        the scoped symbol table at gate time.  The unit's own PARAMETER
-        declarations are the authority for their type.
-        """
-        from src.hir.nodes import HirDeclaration
-        result: Dict[str, dict] = {}
-        for hu in ctx.hir_units or []:
-            for scope_hu in ([hu] + list(getattr(hu, 'contains', []))):
-                key = scope_hu.name.lower()
-                bucket = result.setdefault(key, {})
-                for stmt in scope_hu.body:
-                    if not isinstance(stmt, HirDeclaration):
-                        continue
-                    if stmt.var_type != "PARAMETER":
-                        continue
-                    for sym in stmt.variables:
-                        if sym.name:
-                            bucket[sym.name.lower()] = stmt
         return result
 
     # ── Unit / statement walk ────────────────────────────────────

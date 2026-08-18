@@ -226,6 +226,21 @@ def _resolve_unary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str
 def _resolve_call(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
+    # SELECTED_REAL_KIND / SELECTED_INT_KIND: compile-time kind-selection
+    # intrinsics (F2008 13.7.137/13.7.99) — fold to the smallest default
+    # width whose range/precision suffices (mirrors the parser's
+    # _eval_selected_kind).  LSQ_MYSTRAN declares ``dp =
+    # SELECTED_REAL_KIND(12,60)`` → 8.
+    if name == "SELECTED_REAL_KIND":
+        p = _first_int_arg(expr, param_values)
+        if p is not None:
+            return "8" if p > 6 else "4"
+        return None
+    if name == "SELECTED_INT_KIND":
+        p = _first_int_arg(expr, param_values)
+        if p is not None:
+            return "8" if p > 9 else "4"
+        return None
     c_name = FORTRAN_INTRINSIC_TO_C.get(name)
     if not c_name:
         return None
@@ -238,4 +253,17 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]
         raw_args.append(inner_str)
     return f"{c_name}({', '.join(raw_args)})"
 
+
+def _first_int_arg(expr, param_values) -> Optional[int]:
+    """Resolve the first integer argument of a kind-selection call."""
+    if not expr.args:
+        return None
+    first = getattr(expr.args[0], 'expr', expr.args[0])
+    s = resolve_hir_param_expr(first, param_values)
+    if s is None:
+        return None
+    try:
+        return int(float(s))
+    except (ValueError, TypeError):
+        return None
 

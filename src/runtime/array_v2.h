@@ -422,6 +422,7 @@ struct arr {
 
     // Dimension queries
     int extent(int dim) const { return _dims[dim]; }
+    const std::array<int, N>& shape() const { return _dims; }
     int lbound(int dim) const { return _lb[dim]; }
     void set_lbound(int dim, int val) { _lb[dim] = val; }
     const std::array<int, N>& dims() const { return _dims; }

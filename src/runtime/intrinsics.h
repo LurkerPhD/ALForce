@@ -693,6 +693,20 @@ inline T huge(T) {
     return std::numeric_limits<T>::max();
 }
 
+// ── TINY(x) — smallest positive normalized number for the type of x ──
+// Fortran inquiry function; the argument value is not used (type only).
+template<typename T>
+inline T tiny(T) {
+    return std::numeric_limits<T>::min();
+}
+
+// ── EPSILON(x) — machine epsilon for the type of x ─────────────
+// Fortran inquiry function; the argument value is not used (type only).
+template<typename T>
+inline T epsilon(T) {
+    return std::numeric_limits<T>::epsilon();
+}
+
 // ── SIZEOF(x) — storage size of a value ──────────────────────────
 // Returns the Fortran SIZEOF semantics: total byte storage of the
 // argument.  Generic overload handles scalars via sizeof(T); the

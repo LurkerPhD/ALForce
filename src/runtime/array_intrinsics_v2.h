@@ -21,6 +21,13 @@ template<typename T, int N> inline T sum(const arr<T, N>& a) {
     T s = T(0); auto* d = a.data(); for (int i = 0; i < a.capacity(); i++) s += d[i]; return s;
 }
 
+// ── SHAPE(a) — shape of an array (Fortran inquiry function) ──
+// Returns an arr<int, N> holding each dimension's extent.
+template<typename T, int N>
+inline arr<int, N> shape(const arr<T, N>& a) {
+    return arr<int, N>(a.shape());
+}
+
 // ── PRODUCT ─────────────────────────────────────────────────────
 template<typename T, int N> inline T product(const arr<T, N>& a) {
     T p = T(1); auto* d = a.data(); for (int i = 0; i < a.capacity(); i++) p *= d[i]; return p;

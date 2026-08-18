@@ -164,6 +164,9 @@ FORTRAN_INTRINSIC_TO_C = {
     "SNGL":   "f2c::sngl",
     "SIZEOF": "f2c::size_of",
     "HUGE":   "f2c::huge",
+    "TINY":   "f2c::tiny",
+    "EPSILON": "f2c::epsilon",
+    "SHAPE":  "f2c::shape",
     "PRESENT": "present_",
     # ── IEEE_ARITHMETIC intrinsic-module procedures (USE, INTRINSIC :: ...) ──
     "IEEE_VALUE":  "f2c::ieee_value",
@@ -241,6 +244,7 @@ INTRINSIC_NAMES: frozenset = frozenset().union(
     FORTRAN_INTRINSIC_TO_C.keys(),
     {"TRIM", "LEN_TRIM", "SCAN", "VERIFY", "REPEAT", "IDATE", "ITIME", "ETIME",
      "DATE", "TIME", "CPU_TIME", "GETENV", "KIND", "SELECTED_INT_KIND",
+     "SELECTED_REAL_KIND",
      "RANDOM_NUMBER", "DATE_AND_TIME", "GETARG", "FLUSH", "FORTRAN_FLUSH"},
 )
 

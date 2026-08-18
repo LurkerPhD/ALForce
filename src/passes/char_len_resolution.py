@@ -30,7 +30,8 @@ from __future__ import annotations
 from typing import Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.kind_resolution import _eval_kind_constant, KindResolutionPass
+from src.passes.kind_resolution import _eval_kind_constant
+from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import HirDeclaration
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
@@ -148,5 +149,5 @@ class CharLenResolutionPass(Pass):
         # cross-file ``extern`` declaration, so they must be refreshed to the
         # resolved length (shape preserved) — the same snapshot sync
         # KindResolutionPass performs for kind selectors.
-        KindResolutionPass._sync_module_type_snapshots(
-            ctx, module_name, sym.name.lower(), new_scalar)
+        sync_module_type_snapshots(ctx, module_name, sym.name.lower(),
+                                   new_scalar)

@@ -500,6 +500,18 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)
             if hasattr(n, 'end'): _scan(n.end)
+            # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
+            # subscripts, substring bounds, member target) — a call nested
+            # inside an expression must be visited too.
+            if hasattr(n, 'left'): _scan(n.left)
+            if hasattr(n, 'right'): _scan(n.right)
+            if hasattr(n, 'operand'): _scan(n.operand)
+            if hasattr(n, 'step'): _scan(n.step)
+            if hasattr(n, 'base'): _scan(n.base)
+            if hasattr(n, 'indices') and isinstance(n.indices, list):
+                for s in n.indices: _scan(s)
+            if hasattr(n, 'elements') and isinstance(n.elements, list):
+                for s in n.elements: _scan(s)
         for body in ForwardDeclPass._unit_bodies(hu):
             for s in body:
                 _scan(s)
@@ -540,6 +552,19 @@ class ForwardDeclPass(Pass):
             if hasattr(n, 'value'): _scan(n.value)
             if hasattr(n, 'start'): _scan(n.start)
             if hasattr(n, 'end'): _scan(n.end)
+            # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
+            # subscripts, substring bounds, member target) — a call nested
+            # inside an expression must be visited too, so the fallback
+            # declaration reserves its hidden CHARACTER length slots.
+            if hasattr(n, 'left'): _scan(n.left)
+            if hasattr(n, 'right'): _scan(n.right)
+            if hasattr(n, 'operand'): _scan(n.operand)
+            if hasattr(n, 'step'): _scan(n.step)
+            if hasattr(n, 'base'): _scan(n.base)
+            if hasattr(n, 'indices') and isinstance(n.indices, list):
+                for s in n.indices: _scan(s)
+            if hasattr(n, 'elements') and isinstance(n.elements, list):
+                for s in n.elements: _scan(s)
         for body in ForwardDeclPass._unit_bodies(hu):
             for s in body:
                 _scan(s)

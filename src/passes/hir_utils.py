@@ -251,3 +251,20 @@ def collect_func_calls(node, result: Set[str],
         for a in node.args:
             collect_func_calls(a.expr if hasattr(a, 'expr') else a,
                                result, include_names, call_stmt_result)
+    # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
+    # subscripts, substring bounds, member target, implied-DO) — a call
+    # nested inside an expression (e.g. `Y = 2.0D0*F('S')`) is a real call
+    # target: the fallback fwd decl must be emitted for it (same root cause
+    # as call_abi_classifier._classify_stmt / forward_decls._count_call_args
+    # expression recursion — an incomplete HIR expression walk silently
+    # drops calls, leaving the generated header without the declaration the
+    # call site needs).
+    for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base'):
+        _child = getattr(node, attr, None)
+        if _child is not None:
+            collect_func_calls(_child, result, include_names, call_stmt_result)
+    for attr in ('indices', 'elements'):
+        _items = getattr(node, attr, None)
+        if _items:
+            for _it in _items:
+                collect_func_calls(_it, result, include_names, call_stmt_result)

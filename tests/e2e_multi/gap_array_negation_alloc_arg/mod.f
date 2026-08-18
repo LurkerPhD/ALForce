@@ -1,0 +1,4 @@
+      MODULE GAP_NEG_ALLOC_MOD
+        REAL(8), ALLOCATABLE :: ABAND(:,:)
+        REAL(8), ALLOCATABLE :: BBAND(:,:)
+      END MODULE

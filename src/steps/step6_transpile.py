@@ -280,16 +280,21 @@ def run_transpile(work_dir, output_dir,
     emitted, shared, errors = _collect_emitted_and_errors(
         ctx, source_paths, file_parse_ok)
     # HIR pre-lowering gate errors (H007 name resolution / H008 expression
-    # typing) are pipeline-level integrity failures: never emit a buildable
-    # but semantically-wrong .cpp from invalid HIR — fail every source so the
-    # convert step reports CONVERT_FAIL (audit 3.5).
-    gate_errors = [d.message for d in dc.errors()
-                   if d.code in ("H007", "H008")]
-    if gate_errors:
-        for sp in source_paths:
-            if sp in file_parse_ok:
-                errors.append(
-                    (sp, "HIR gate: " + "; ".join(gate_errors[:2])))
+    # typing) are per-unit integrity failures: never emit a buildable but
+    # semantically-wrong .cpp for a unit whose HIR failed the gate.  Each
+    # gate diagnostic carries its unit's source file, so only the AFFECTED
+    # files fail — other files in the batch keep their per-file independence
+    # (audit 3.5; review finding 3).
+    gate_by_file = {}
+    for d in dc.errors():
+        if d.code not in ("H007", "H008"):
+            continue
+        sp = d.location.file if d.location else ""
+        gate_by_file.setdefault(sp, []).append(d.message)
+    if gate_by_file:
+        for sp, msgs in gate_by_file.items():
+            if sp and sp in file_parse_ok:
+                errors.append((sp, "HIR gate: " + "; ".join(msgs[:2])))
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}

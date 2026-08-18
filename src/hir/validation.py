@@ -14,7 +14,7 @@ input never trips them.
 from __future__ import annotations
 from typing import List, Optional
 
-from src.diagnostics import Diagnostic
+from src.diagnostics import Diagnostic, SourceLocation
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
     HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
@@ -27,7 +27,8 @@ def validate_hir_units(units: List[HirUnit],
                        symbols=None,
                        external_module_use=None,
                        check_expr_types=False,
-                       unit_params=None) -> List[Diagnostic]:
+                       unit_params=None,
+                       hosts=None) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
@@ -48,22 +49,22 @@ def validate_hir_units(units: List[HirUnit],
     accept a unit's own PARAMETER names (registered after the gate).
     """
     diags: List[Diagnostic] = []
+    hosts = list(hosts or [])
     for hu in units:
         diags.extend(_validate_unit(hu))
         if symbols is not None:
             diags.extend(_validate_names(
-                hu, symbols, external_module_use or {}, hosts=[],
+                hu, symbols, external_module_use or {}, hosts=hosts,
                 unit_params=unit_params or {}))
         if check_expr_types:
             diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
-            if symbols is not None:
-                diags.extend(_validate_names(
-                    child, symbols, external_module_use or {},
-                    hosts=[hu.name.lower()], unit_params=unit_params or {}))
             diags.extend(validate_hir_units(
-                [child], check_expr_types=check_expr_types,
-                unit_params=unit_params))
+                [child], symbols=symbols,
+                external_module_use=external_module_use,
+                check_expr_types=check_expr_types,
+                unit_params=unit_params,
+                hosts=hosts + [hu.name.lower()]))
     return diags
 
 
@@ -86,7 +87,7 @@ def _validate_expr_types(hu: HirUnit) -> List[Diagnostic]:
                     "H008",
                     f"unit '{hu.name}' contains an untyped expression "
                     f"({type(node).__name__}): ExprTypeResolutionPass left "
-                    f"cpp_type=None"))
+                    f"cpp_type=None", hu.source_file))
     return diags
 
 
@@ -180,7 +181,8 @@ def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
                     diags.append(_diag(
                         "H007",
                         f"unit '{hu.name}' references variable '{n}' which "
-                        f"resolves to no symbol in the scoped symbol table"))
+                        f"resolves to no symbol in the scoped symbol table",
+                        hu.source_file))
     finally:
         symbols.set_current_unit(None)
     return diags
@@ -227,8 +229,10 @@ def _iter_var_refs(node):
                 yield from _iter_var_refs(val)
 
 
-def _diag(code: str, message: str) -> Diagnostic:
-    return Diagnostic.error(code, message)
+def _diag(code: str, message: str, source_file: str = "") -> Diagnostic:
+    return Diagnostic.error(
+        code, message,
+        SourceLocation(file=source_file) if source_file else None)
 
 
 def _validate_unit(hu: HirUnit) -> List[Diagnostic]:

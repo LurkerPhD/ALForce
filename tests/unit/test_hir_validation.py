@@ -239,3 +239,61 @@ class TestGateEdgeCases:
         unit = _unit(body)
         diags = validate_hir_units([unit], symbols=syms)
         assert diags == []
+
+
+class TestNestedContainsHostChain:
+    """H007 host-association chain spans nested (≥2-level) CONTAINS (review
+    finding 2)."""
+
+    def _sym(self, name):
+        return HirSymbol(name=name, cpp_name=name)
+
+    def test_grandchild_sees_top_and_mid_vars(self):
+        syms = ScopedSymbolTable()
+        for u in ("top", "mid", "leaf"):
+            syms.enter_scope(u)
+        syms.set_current_unit("top")
+        syms.declare_current("t", self._sym("t"))
+        syms.set_current_unit("mid")
+        syms.declare_current("m", self._sym("m"))
+        syms.set_current_unit("leaf")
+        syms.declare_current("a", self._sym("a"))
+        syms.set_current_unit(None)
+        leaf = _unit(
+            [_assign(HirVariable(name="a"), HirVariable(name="t")),
+             _assign(HirVariable(name="a"), HirVariable(name="m"))],
+            kind=HirUnitKind.SUBROUTINE, name="leaf")
+        mid = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mid",
+                      contains=[leaf])
+        top = HirUnit(kind=HirUnitKind.PROGRAM, name="top", contains=[mid])
+        assert validate_hir_units([top], symbols=syms) == []
+
+    def test_grandchild_unresolved_still_reported_once(self):
+        syms = ScopedSymbolTable()
+        for u in ("top", "mid", "leaf"):
+            syms.enter_scope(u)
+        syms.set_current_unit("leaf")
+        syms.declare_current("a", self._sym("a"))
+        syms.set_current_unit(None)
+        leaf = _unit(
+            [_assign(HirVariable(name="a"), HirVariable(name="zz"))],
+            kind=HirUnitKind.SUBROUTINE, name="leaf")
+        mid = HirUnit(kind=HirUnitKind.SUBROUTINE, name="mid",
+                      contains=[leaf])
+        top = HirUnit(kind=HirUnitKind.PROGRAM, name="top", contains=[mid])
+        diags = validate_hir_units([top], symbols=syms)
+        h7 = [d for d in diags if d.code == "H007"]
+        assert len(h7) == 1  # not duplicated by the recursion
+
+    def test_gate_diags_carry_source_file(self):
+        syms = ScopedSymbolTable()
+        syms.enter_scope("p")
+        syms.set_current_unit("p")
+        syms.declare_current("x", self._sym("x"))
+        syms.set_current_unit(None)
+        unit = _unit([_assign(HirVariable(name="x"),
+                              HirVariable(name="zz"))])
+        unit.source_file = "src/a.f"
+        diags = validate_hir_units([unit], symbols=syms)
+        h7 = [d for d in diags if d.code == "H007"]
+        assert h7 and h7[0].location.file == "src/a.f"

@@ -62,32 +62,52 @@ def _is_numeric_literal(name: str) -> bool:
                           name))
 
 
-def _arith_rank(t: Optional[CppType]) -> int:
-    """Arithmetic promotion rank: complex(3) > real(2) > integer(1)."""
-    if is_integer_cpp_type(t):
-        return 1
-    if isinstance(t, CppFundamentalType) \
-            and t.name in _REAL_FUNDAMENTAL_NAMES:
-        return 2
-    if isinstance(t, CppFundamentalType) \
-            and t.name in _COMPLEX_FUNDAMENTAL_NAMES:
-        return 3
-    return 0
-
-
 def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
-    """Fortran arithmetic result kind (F2018 10.1.5): higher rank wins,
-    same rank keeps the wider kind.  Conservative — unknown kinds (None or
-    non-arithmetic) yield None rather than a guessed type."""
+    """Fortran arithmetic result kind (F2018 10.1.5 + gfortran empirical).
+
+    Rules (verified against gfortran for the complex/real boundary):
+    - same type           → that type
+    - integer + integer   → the wider kind
+    - integer + real      → the real kind
+    - real + real         → the wider kind
+    - complex + real      → the REAL operand's kind (gfortran KIND(C4+R8)=8,
+      KIND(C8+R4)=8 — the complex result inherits the real precision)
+    - complex + complex   → the wider kind
+
+    Conservative: unknown kinds (None / non-arithmetic) yield None rather
+    than a guessed type.
+    """
     if lt is None or rt is None:
         return None
     if lt == rt:
         return lt
-    rl, rr = _arith_rank(lt), _arith_rank(rt)
-    if rl == 0 or rr == 0:
+
+    def _kind_of(t):
+        """Numeric kind: 1=integer, 2=real, 3=complex, 0=other."""
+        if is_integer_cpp_type(t):
+            return 1
+        if isinstance(t, CppFundamentalType) \
+                and t.name in _REAL_FUNDAMENTAL_NAMES:
+            return 2
+        if isinstance(t, CppFundamentalType) \
+                and t.name in _COMPLEX_FUNDAMENTAL_NAMES:
+            return 3
+        return 0
+
+    lk, rk = _kind_of(lt), _kind_of(rt)
+    if lk == 0 or rk == 0:
         return None
-    if rl != rr:
-        return lt if rl > rr else rt
+    # complex + real → the real operand's kind (gfortran empirical).
+    if lk == 3 and rk == 2:
+        return rt
+    if lk == 2 and rk == 3:
+        return lt
+    # integer + real → the real kind.
+    if lk == 1 and rk == 2:
+        return rt
+    if lk == 2 and rk == 1:
+        return lt
+    # complex + complex / real + real / integer + integer → wider kind.
     return lt if getattr(lt, 'size', 0) >= getattr(rt, 'size', 0) else rt
 
 
@@ -251,9 +271,12 @@ class ExprTypeResolutionPass(Pass):
                 t = info.get("cpp_type")
                 if t is not None:
                     return t
-                if info.get("is_parameter"):
-                    return CppFundamentalType(F2C_REAL_CTOR,
-                                              self._ctx.real_width)
+                # module_use_pass filters cpp_type None/void before recording
+                # (lines 495/871), so this is unreachable today.  If the
+                # invariant ever relaxes, leave None → H008 fails loudly at
+                # the gate instead of silently typing an INTEGER PARAMETER
+                # as f2c_real (review finding 4).
+                return None
         if sym is None:
             # A PARAMETER constant of this unit (symbols registered after the
             # gate): its type derives from the declaration.

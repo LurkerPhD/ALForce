@@ -29,7 +29,7 @@ C++ source files + runtime headers
 ```
 parse.json (dict AST)
     → [Phase 1: 8 passes] → typed HIR (src/hir/)
-    → [Phase 2: 14 passes] → cross-unit analysis
+    → [Phase 2: 16 passes] → cross-unit analysis
     → [Phase 3: 7 passes] → flow & ABI + pre-lowering HIR gate
     → [Phase 4: 6 passes] → CppIR lowering (src/lowering/)
     → [Phase 5: 3 passes] → post-lowering fixups
@@ -54,8 +54,8 @@ parse.json (dict AST)
 | `src/cpp_ir/validation.py` | CppIR validation checks (goto→label, type, unique names) |
 | `src/cpp_ir/analysis.py` | CppIR-level analysis utilities (`body_has_goto_to`, etc.) |
 | `src/intrinsics.py` | Fortran→C++ runtime function mapping (incl. I/O runtime names) |
-| `src/passes/` | 39 analysis/lowering passes (1 file per pass) |
-| `src/passes/pipeline_def.py` | Canonical 39-pass pipeline — single source of truth |
+| `src/passes/` | 41 analysis/lowering passes (1 file per pass) |
+| `src/passes/pipeline_def.py` | Canonical 41-pass pipeline — single source of truth |
 | `src/passes/infrastructure.py` | `Pass` base class, `PassContext`, `PassPipeline` |
 | `src/passes/hir_utils.py` | HIR traversal utilities (`collect_func_calls`) |
 | `src/passes/ast_utils.py` | Dict-AST traversal utilities (`walk_units`, `walk_body`)

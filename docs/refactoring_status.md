@@ -1,5 +1,11 @@
 # DeepF2C 重构状态
 
+> **2026-08-18 复核**（对照 `AUDIT_REPORT.md` §3.6 文档漂移）：以下行已按当前代码状态修订：
+> - P2-1：**已修复** — 全仓 `name + "_"` 仅剩 `abi/target.py:433`（`safe_ident` 关键字转义，铁律 3 的唯一合法出口）。
+> - P2-2：**已修复** — 硬编码 `f2c::` 运行时字符串 0 处（intrinsics/type_mapping 单一真源之外）。
+> - P3-2：**已修复** — `hollerith_resolve_pass` / `char_to_hollerith` 无 `print()` 绕过。
+> - P3-3：**已修复** — `param_collect` / `symbol_collector` / `lower_to_cppir` 无裸 `except:` 静默吞；`module_use_pass` 降级点已补 W042-W045 诊断（§3.3）。
+>
 > **2026-08-10 复核**（对照 `AUDIT_REPORT.md`）：本文原为 2026-07-27 快照，以下行已按当前代码状态修订：
 > - P0-3：`_local_data_inits` **并未删除**，仍被 `lower_to_cppir`/`entry_hir` 使用（修正原「死字段已删」表述）。
 > - P1-5：**判定撤回**——CppIR 只懂 C++；`CppWriteStmt`/`CppReadStmt` 是对 `f2c::write`/`f2c::read` 的 C++ 调用节点，「模仿 Fortran」实现在 `src/runtime/`（write.h/io.h/namelist.h）。`_c_fmt` 已移出 emitter（E4 ✅）、BLOCK-DATA 弱符号已在 emitter 实现（E3 ✅）。
@@ -32,8 +38,8 @@
 
 | 项 | 状态 | 说明 |
 |----|------|------|
-| P2-1 手工 mangling | ❌ | 14 处 `name + "_"` 绕过 `AbiTarget.mangle()` |
-| P2-2 inline f2c::xxx | ❌ | lowering/emitter 中 52 处硬编码运行时字符串 |
+| P2-1 手工 mangling | ✅ | 全仓 `name + "_"` 仅剩 `abi/target.py:433`（关键字转义，合法出口） |
+| P2-2 inline f2c::xxx | ✅ | 0 处硬编码运行时字符串（intrinsics/type_mapping 单一真源） |
 | P2-3 flush 特判 | ❌ | `"flush"`/`"fortran_flush"` 3 处 ad-hoc 分发 |
 | P2-4 lower_to_cppir | ⚠️ | 部分：语句级降低已委托 lowering/（stmt/call/decl/common/entry/equiv/expr）；残留 3 个转发死壳 + ~140 行可外移签名装配（见 AUDIT B4） |
 | P2-5 _dump_debug_snapshot | ✅ | cherry-pick 已修复反转的过滤条件 |
@@ -43,8 +49,8 @@
 | 项 | 状态 | 说明 |
 |----|------|------|
 | P3-1 step6_generate 死代码 | ✅ | 已删除 |
-| P3-2 print 绕过 DC | ❌ | hollerith_resolve / char_to_hollerith 仍有 `print()` |
-| P3-3 except:pass 软失败 | ❌ | param_collect / symbol_collector / lower_to_cppir 仍静默 swallow |
+| P3-2 print 绕过 DC | ✅ | hollerith_resolve / char_to_hollerith 无 `print()` |
+| P3-3 except:pass 软失败 | ✅ | 无裸 except 静默吞；module_use_pass 降级补 W042-W045 |
 | P3-4 死 DiagnosticCollector | ✅ | common_lowering 已清理；common_layout/cray_pointer_resolver 待检查 |
 | P3-5 单测覆盖不足 | ✅ | 新增 `test_pass_diagnostics.py` |
 

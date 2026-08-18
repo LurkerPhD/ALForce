@@ -1378,20 +1378,22 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
     """Lower HirDeallocate."""
     if not stmt.names:
         return None
-    # Only the first name is lowered (historical single-statement behavior).
-    name = stmt.names[0]
-    # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
-    # array: DEALLOCATE targets its Fortran array descriptor — mangle the
-    # reference exactly like ALLOCATE (see _lower_hir_allocate).
-    ext_ref = external_module_var_ref(name.lower(), ctx)
-    if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-        return [CppExprStmt(expr_obj=CppMethodCall(
-            target=ext_ref, method="deallocate", args=[]))]
-    # Replace Fortran % with C++ . for struct member access;
-    # use .deallocate() to properly free memory (ptr_array::deallocate)
-    safe_name = name.lower().replace('%', '.')
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=f"{safe_name}.deallocate", args=[]))]
+    stmts = []
+    for name in stmt.names:
+        # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
+        # array: DEALLOCATE targets its Fortran array descriptor — mangle the
+        # reference exactly like ALLOCATE (see _lower_hir_allocate).
+        ext_ref = external_module_var_ref(name.lower(), ctx)
+        if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=ext_ref, method="deallocate", args=[])))
+            continue
+        # Replace Fortran % with C++ . for struct member access;
+        # use .deallocate() to properly free memory (ptr_array::deallocate)
+        safe_name = name.lower().replace('%', '.')
+        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+            name=f"{safe_name}.deallocate", args=[])))
+    return stmts if stmts else None
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -176,10 +176,15 @@ def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
     elif isinstance(expr, HirMemberAccess):
         return _lower_member_access(expr, ctx)
 
-    # Fallback: treat as raw value
-    if hasattr(expr, 'value'):
-        return CppLiteral(value=str(expr.value))
-    return CppLiteral(value=str(expr))
+    # Every HirExpr subclass is handled above (audit: 10/10).  A node that
+    # reaches here is a new/unknown expression kind — fail loudly instead of
+    # silently emitting its string repr as a C++ literal (audit 10.5-11:
+    # "never silent" — a silent fallback would generate wrong C++ that
+    # compiles).
+    from src.pipeline_utils import PipelineError
+    raise PipelineError(
+        f"cannot lower HIR expression of type "
+        f"{type(expr).__name__}: {expr!r}")
 
 
 # ═══════════════════════════════════════════════════════════════════

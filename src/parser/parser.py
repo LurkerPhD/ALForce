@@ -23,20 +23,16 @@ from src.ast_nodes import (
 
 
 from src.parser._expr_mixin import _ExprMixin
-
-
-# ── Fortran kind constants (Fortran 2008 Table 7.2) ────────────────
-# KIND() returns:
-_KIND_CHARACTER = 1        # default character kind
-_KIND_DEFAULT_INT = 4      # default integer kind
-_KIND_SINGLE_REAL = 4      # default real (single precision) kind
-_KIND_DOUBLE = 8           # double precision kind
-# SELECTED_INT_KIND(P): returns kind such that -10^P < n < 10^P
-_INT_KIND_4_MAX_RANGE = 9
-_INT_KIND_8_MAX_RANGE = 18
-# SELECTED_REAL_KIND(P): returns kind with at least P decimal digits of precision
-_REAL_KIND_4_MAX_PREC = 6
-_REAL_KIND_8_MAX_PREC = 15
+from src.kind_defaults import (
+    KIND_CHARACTER as _KIND_CHARACTER,
+    KIND_DEFAULT_INT as _KIND_DEFAULT_INT,
+    KIND_SINGLE_REAL as _KIND_SINGLE_REAL,
+    KIND_DOUBLE as _KIND_DOUBLE,
+    INT_KIND_4_MAX_RANGE as _INT_KIND_4_MAX_RANGE,
+    INT_KIND_8_MAX_RANGE as _INT_KIND_8_MAX_RANGE,
+    REAL_KIND_4_MAX_PREC as _REAL_KIND_4_MAX_PREC,
+    REAL_KIND_8_MAX_PREC as _REAL_KIND_8_MAX_PREC,
+)
 
 
 class ParseError(Exception):
@@ -2520,61 +2516,22 @@ class FortranParser(_ExprMixin):
                 and self.tokens[pos + 2].kind == TokenKind.OPERATOR and self.tokens[pos + 2].value == "/")
 
     def _parse_common_var_dims(self, dims) -> None:
-        """Parse array dimension bounds after a variable name or *len suffix."""
-        # Check for array dimensions: name(dim1, dim2, ...)
-        if self.match(TokenKind.DELIMITER, "("):
-            self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
-                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                    # assumed-shape dimension (no explicit lower bound)
-                    self.advance()
-                    dims.append([":"])
-                else:
-                    bound = self._read_dim_expr()
-                    if bound is None:
-                        break
-                    if self.match(TokenKind.DELIMITER, ":"):
-                        self.advance()
-                        upper = self._read_dim_expr()
-                        dims.append([bound, upper if upper is not None else ":"])
-                    else:
-                        dims.append([bound])
-            if self.match(TokenKind.DELIMITER, ")"):
-                self.advance()
+        """Parse array dimension bounds after a variable name or *len suffix.
+
+        Same grammar as ``_parse_var_dims``; the COMMON path accumulates into
+        the caller's list so two ``name*len(d1)(d2)``-style calls append to
+        one declaration (audit 10.3 — single implementation).
+        """
+        dims.extend(self._parse_var_dims())
 
     def _parse_common_var_char_len(self, decl) -> int:
-        """Parse a per-variable ``*len`` suffix; returns the char length."""
-        # Check for *length on individual variable: var*len
-        var_len = decl.length
-        if self.match(TokenKind.OPERATOR, "*"):
-            self.advance()
-            if self.peek().kind == TokenKind.INTEGER_LIT:
-                var_len = int(self.advance().value)
-            elif (self.peek().kind == TokenKind.DELIMITER and
-                  self.peek().value == "("):
-                # CHARACTER*(*) assumed-length or CHARACTER*(var) variable-length
-                # e.g., character str2*(*), character strings*(size)(dim)
-                self.advance()  # consume (
-                if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
-                    self.advance()  # consume * — assumed-length
-                    var_len = -1  # sentinel for assumed-length
-                elif self.peek().kind == TokenKind.IDENTIFIER:
-                    ident = self.advance().value  # consume the variable name
-                    # Try to resolve from PARAMETER values
-                    if ident.lower() in self._param_values:
-                        var_len = self._param_values[ident.lower()]
-                    else:
-                        # USE-imported named constant: carry the symbol forward
-                        # on the declaration (CharLenResolutionPass resolves
-                        # it) instead of degrading to assumed-length.
-                        decl.length_name = ident
-                        var_len = 0
-                if self.match(TokenKind.DELIMITER, ")"):
-                    self.advance()  # consume )
-        return var_len
+        """Parse a per-variable ``*len`` suffix; returns the char length.
+
+        Same grammar as ``_parse_var_length`` (audit 10.3 — single
+        implementation); the COMMON and regular declaration paths parse the
+        identical ``*N`` / ``*(...)`` suffix.
+        """
+        return self._parse_var_length(decl)
 
     def _parse_common_var_initializer(self, vi, decl) -> bool:
         """Parse a COMMON variable inline initializer; True when a /blockname/ delimiter was hit."""

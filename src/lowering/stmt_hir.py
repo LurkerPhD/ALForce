@@ -1129,8 +1129,11 @@ def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
                 body_stmts.extend(inner_else)
                 inner_else = body_stmts
             continue
+        # else_body must stay a list (never None): dedup_cpp_var_decls
+        # recurses CppIf.else_body and crashes on None (NASTRAN-95
+        # nastran.f90 E030 — gap_select_case_no_default).
         inner_else = [CppIf(cond_obj=cond, then_body=body_stmts,
-                            else_body=inner_else or None)]
+                            else_body=inner_else)]
 
     result = [temp_decl]
     result.extend(inner_else or [])

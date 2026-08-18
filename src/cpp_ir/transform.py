@@ -269,14 +269,14 @@ def dedup_cpp_var_decls(body: List[CppStatement],
         if isinstance(s, CppVarDecl):
             _seen.add(s.name.lower())
         elif isinstance(s, CppFor):
-            s.body = dedup_cpp_var_decls(s.body, _seen)
+            s.body = dedup_cpp_var_decls(s.body or [], _seen)
         elif isinstance(s, CppWhile):
-            s.body = dedup_cpp_var_decls(s.body, _seen)
+            s.body = dedup_cpp_var_decls(s.body or [], _seen)
         elif isinstance(s, CppIf):
-            s.then_body = dedup_cpp_var_decls(s.then_body, _seen)
-            s.else_body = dedup_cpp_var_decls(s.else_body, _seen)
+            s.then_body = dedup_cpp_var_decls(s.then_body or [], _seen)
+            s.else_body = dedup_cpp_var_decls(s.else_body or [], _seen)
         elif isinstance(s, CppCompound):
-            s.stmts = dedup_cpp_var_decls(s.stmts, set(_seen))
+            s.stmts = dedup_cpp_var_decls(s.stmts or [], set(_seen))
         result.append(s)
     return result
 

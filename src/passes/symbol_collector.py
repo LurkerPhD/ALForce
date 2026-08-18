@@ -171,6 +171,16 @@ class SymbolCollectorPass(Pass):
         else:
             _glob = self._symbols.lookup_global(uname)
             _glob.is_procedure = True
+            # A COMMON member name that is also a procedure (e.g. FUNCTION
+            # ISFT in isft.f vs COMMON /XSRTCM/ ... ISFT(4) in ifpmdc.f):
+            # keep the COMMON membership (layout) but NOT the array-ness —
+            # the procedure's call sites must not be re-classified as array
+            # sections (NASTRAN xfadj1.f calls ISFT(...)).  Units that
+            # declare the COMMON see the array via their own scope
+            # (_register_common_current).
+            if _glob.is_common:
+                _glob.is_array = False
+                _glob.dimensions = []
             if hu.is_elemental:
                 _glob.is_elemental = True
         for p in hu.params:
@@ -203,6 +213,13 @@ class SymbolCollectorPass(Pass):
         else:
             _glob = self._symbols.lookup_global(uname)
             _glob.is_procedure = True
+            # Same COMMON-member + procedure merge rule as the SUBROUTINE
+            # branch: the procedure identity wins over a COMMON array member
+            # of the same name (FUNCTION AI vs COMMON /BLK1/ AI(4) —
+            # NASTRAN mis/ai.f / q4bmgd-family).
+            if _glob.is_common:
+                _glob.is_array = False
+                _glob.dimensions = []
             if hu.is_elemental:
                 _glob.is_elemental = True
         for p in hu.params:
@@ -673,6 +690,11 @@ class SymbolCollectorPass(Pass):
             return
         _gsym = self._symbols.lookup_global(vname)
         if _gsym is None or _gsym is existing:
+            return
+        if _gsym.is_procedure:
+            # A procedure symbol sharing the name must not inherit the COMMON
+            # member's array-ness/type — its call sites resolve by procedure
+            # identity (NASTRAN ISFT/AI).
             return
         if existing.cpp_type is not None:
             _gsym.cpp_type = existing.cpp_type

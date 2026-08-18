@@ -81,3 +81,51 @@ class TestDebugDump:
         assert "ctx" in data
         assert "hir" in data
         assert "cpp_ir" in data
+
+    def test_dump_ir_writes_full_hir_json(self, tmp_path):
+        # --dump-ir: the per-pass snapshot embeds the full HIR/CppIR tree
+        # JSON (not just len-count summaries / reprs) so snapshots can be
+        # diffed across builds (audit 3.11).
+        from src.hir.nodes import HirUnit, HirUnitKind, HirAssignment, HirLiteral
+        from src.cpp_ir.nodes import CppTranslationUnit
+        from src.cpp_ir.cpp_types import CppFundamentalType
+        from src.cpp_ir.expressions import CppVariableRef, CppBinaryOp
+        from src.cpp_ir.nodes import CppExprStmt
+
+        class _P(Pass):
+            def run(self, ctx, input_data):
+                return PassResult.success(input_data)
+        _P.name = "producer"
+        _P.requires = {"parse_result"}
+        _P.produces = set()
+
+        class _H(Pass):
+            def run(self, ctx, input_data):
+                ctx.hir_units = [HirUnit(
+                    kind=HirUnitKind.PROGRAM, name="p", body=[
+                        HirAssignment(target=None,
+                                      value=HirLiteral(value=1))])]
+                ctx._cpp_units = [CppTranslationUnit(
+                    source_path="t.f", header_name="t.h",
+                    extern_c_blocks=[])]
+                return PassResult.success(input_data)
+        _H.name = "hir-producer"
+        _H.requires = {"parse_result"}
+        _H.produces = {"hir_units", "_cpp_units"}
+
+        class _E(Pass):
+            def run(self, ctx, input_data):
+                return PassResult.success(input_data)
+        _E.name = "consumer"
+        _E.requires = {"parse_result"}
+        _E.produces = set()
+
+        pipeline = PassPipeline([_P(), _H(), _E()])
+        pipeline.debug = True
+        pipeline.debug_dir = str(tmp_path)
+        pipeline.dump_ir = True
+        _run(pipeline)
+        snapshots = sorted(pathlib.Path(tmp_path).glob("pass_*.json"))
+        data = json.loads(snapshots[2].read_text())
+        assert data["hir"][0]["__type__"] == "HirUnit"
+        assert data["cpp_ir"][0]["__type__"] == "CppTranslationUnit"

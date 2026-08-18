@@ -175,6 +175,7 @@ class PassContext:
     type_decls: Dict[tuple, Dict] = field(default_factory=dict)
     struct_defs: Dict[str, list] = field(default_factory=dict)
     interface_map: Dict[str, Any] = field(default_factory=dict)
+    bind_c_interface_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     entry_info: Dict[tuple, list] = field(default_factory=dict)
     format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)

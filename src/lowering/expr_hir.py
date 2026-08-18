@@ -112,6 +112,10 @@ class LowerContext:
     # (file_id, unit_name) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}
     external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = field(default_factory=dict)
 
+    # ── INTERFACE-declared procedures (TypeDeclPass output) ──
+    interface_map: Dict[str, Any] = field(default_factory=dict)
+    bind_c_interface_names: Dict[str, str] = field(default_factory=dict)
+
     # ── Per-unit implicit typing map (ImplicitResolverPass output) ──
     implicit_types: Dict[Tuple[str, str], Dict[str, Any]] = field(default_factory=dict)
 
@@ -1741,6 +1745,20 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         ret_target_name: For CHARACTER*(*) return functions, the LHS variable
                          name whose buffer+length are passed as hidden args.
     """
+    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
+    # Declared in this file's INTERFACE block; its linker symbol is the bare
+    # C name (BIND(C, NAME='time') → time) and its arguments use the C ABI
+    # (VALUE by value, pointers raw) — no Fortran f2c_arg wrapping (MYSTRAN
+    # UNIX_TIME.f03 C_TIME).
+    if name in (ctx.interface_map or {}):
+        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+        bare = []
+        for a in raw_args:
+            inner = getattr(a, 'expr', a)
+            e = lower_expr(inner, ctx)
+            bare.append(e if e is not None else CppLiteral(value="0"))
+        return CppFunctionCall(name=c_name, args=bare)
+
     # Look up callee signature from pre-computed data (CalleeSignaturePass)
     callee_info = ctx.callee_signatures.get(name, {})
     callee_params = callee_info.get("params", [])

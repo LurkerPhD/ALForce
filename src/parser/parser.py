@@ -1481,9 +1481,91 @@ class FortranParser(_ExprMixin):
                     proc_name = self.advance().value
                     iface.procedures.append(proc_name)
                 self.skip_to_eol()
+            # Abstract interface procedure (``INTERFACE FUNCTION F(...) ...
+            # END FUNCTION`` / ``INTERFACE SUBROUTINE S(...) ... END
+            # SUBROUTINE``): record the procedure name so the call site
+            # resolves (MYSTRAN UTIL/UNIX_TIME.f03 declares
+            # ``INTERFACE FUNCTION C_TIME(TLOC) BIND(C,...)``), then skip the
+            # signature/body lines up to the matching END.
+            elif self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() in ("FUNCTION", "SUBROUTINE"):
+                self.advance()  # FUNCTION / SUBROUTINE
+                if self.peek().kind == TokenKind.IDENTIFIER:
+                    proc_name = self.advance().value
+                    iface.procedures.append(proc_name)
+                    # BIND(C, NAME='sym') — the C linker symbol (UNIX_TIME.f03
+                    # declares ``FUNCTION C_TIME(...) BIND(C, NAME='time')``).
+                    bind_name = self._parse_interface_bind_c_name()
+                    if bind_name:
+                        iface.bind_c_names[proc_name.lower()] = bind_name
+                self._skip_to_interface_proc_end()
             else:
                 self.skip_to_eol()
         return iface
+
+    def _parse_interface_bind_c_name(self) -> str:
+        """After an interface procedure name, parse ``BIND(C, NAME='sym')``.
+
+        Returns the C symbol name or ``""`` when not a BIND(C) declaration.
+        """
+        # Skip the parameter list ``(args...)`` first — BIND follows it.
+        if self.match(TokenKind.DELIMITER, "("):
+            self.advance()
+            depth = 1
+            while depth > 0 and self.peek().kind != TokenKind.EOF:
+                if self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == "(":
+                    depth += 1
+                elif self.peek().kind == TokenKind.DELIMITER \
+                        and self.peek().value == ")":
+                    depth -= 1
+                self.advance()
+        if not self.match(TokenKind.IDENTIFIER, "BIND") \
+                and not (self.peek().kind == TokenKind.IDENTIFIER
+                         and self.peek().value.upper() == "BIND"):
+            return ""
+        self.advance()  # BIND
+        if not self.match(TokenKind.DELIMITER, "("):
+            return ""
+        self.advance()
+        if not (self.peek().kind == TokenKind.IDENTIFIER
+                and self.peek().value.upper() == "C"):
+            return ""
+        self.advance()  # C
+        name = ""
+        if self.match(TokenKind.DELIMITER, ","):
+            self.advance()
+            if self.peek().kind == TokenKind.IDENTIFIER \
+                    and self.peek().value.upper() == "NAME":
+                self.advance()
+                if self.match(TokenKind.OPERATOR, "="):
+                    self.advance()
+                    if self.peek().kind == TokenKind.STRING_LIT:
+                        name = self.advance().value.strip("'\"")
+        while not self.match(TokenKind.DELIMITER, ")") \
+                and self.peek().kind not in (TokenKind.EOF, TokenKind.EOL):
+            self.advance()
+        if self.match(TokenKind.DELIMITER, ")"):
+            self.advance()
+        return name
+
+    def _skip_to_interface_proc_end(self) -> None:
+        """Skip an abstract interface procedure body up to ``END FUNCTION`` /
+        ``END SUBROUTINE`` (the enclosing INTERFACE loop handles END
+        INTERFACE itself)."""
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                return
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "END":
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD \
+                        and self.peek().value.upper() in ("FUNCTION", "SUBROUTINE"):
+                    self.advance()
+                self.skip_to_eol()
+                return
+            self.skip_to_eol()
 
     def _parse_interface_header(self) -> str:
         """Parse ``INTERFACE [name]`` / ``INTERFACE OPERATOR(+)``; returns name."""

@@ -350,6 +350,7 @@ class HirInterfaceBlock(HirStmt):
     """An INTERFACE block mapping a generic name to specific procedures."""
     name: str = ""                       # generic interface name
     procedures: List[str] = field(default_factory=list)  # specific procedure names
+    bind_c_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
 
 
 @dataclass

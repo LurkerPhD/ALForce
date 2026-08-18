@@ -290,6 +290,7 @@ class LowerToCppIRPass(Pass):
         "array_result_functions", "file_id_to_header", "func_def_file",
         "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
+        "interface_map", "bind_c_interface_names",
     }
     produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits"}
 
@@ -389,6 +390,8 @@ class LowerToCppIRPass(Pass):
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
             external_module_use=ctx_pass.external_module_use or {},
+            interface_map=ctx_pass.interface_map or {},
+            bind_c_interface_names=ctx_pass.bind_c_interface_names or {},
             implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),

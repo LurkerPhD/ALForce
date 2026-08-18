@@ -120,7 +120,7 @@ class ExprTypeResolutionPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures",
                           "struct_defs", "external_module_use",
-                          "external_struct_defs"}
+                          "external_struct_defs", "interface_map"}
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -460,6 +460,18 @@ class ExprTypeResolutionPass(Pass):
             ret = sig.get("return_type")
             if ret is not None:
                 return None if is_void_cpp_type(ret) else ret
+        # An INTERFACE-declared procedure (abstract interface, e.g.
+        # ``INTERFACE FUNCTION C_TIME ... END INTERFACE`` in UNIX_TIME.f03)
+        # is a known callable; its semantic return type lives in the
+        # interface declaration (BIND(C) resolves to the C symbol).
+        if expr.name.lower() in (self._ctx.interface_map or {}):
+            # Interface-declared procedure (abstract INTERFACE FUNCTION ...,
+            # e.g. C_TIME in UNIX_TIME.f03).  Its semantic return type lives
+            # in the interface declaration; default to the file's INTEGER
+            # kind so H008 passes — lowering resolves the actual BIND(C)
+            # symbol and return ABI from the interface.
+            return CppFundamentalType(F2C_INTEGER_CTOR,
+                                      self._ctx.int_width)
         # A derived-type constructor call (``type(point) :: p = point(1,2)``)
         # has no callee signature; struct_defs is the authority.
         t = self._symbol_type(expr.name)

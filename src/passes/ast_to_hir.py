@@ -1322,7 +1322,10 @@ class FortranASTToHIRPass(Pass):
             from src.hir.nodes import HirInterfaceBlock
             name = node.get("name", "").lower()
             procs = [p.lower() for p in node.get("procedures", [])]
-            return HirInterfaceBlock(name=name, procedures=procs, label=label)
+            bind_c = {k.lower(): v
+                      for k, v in (node.get("bind_c_names", {}) or {}).items()}
+            return HirInterfaceBlock(name=name, procedures=procs,
+                                     bind_c_names=bind_c, label=label)
 
     def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
         tt = node.get("__type__", "")

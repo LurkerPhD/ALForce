@@ -710,6 +710,7 @@ class InterfaceBlock(ASTNode):
     """Fortran INTERFACE block: INTERFACE [name] ... END INTERFACE"""
     name: str = ""
     procedures: list = field(default_factory=list)  # list of specific procedure names
+    bind_c_names: dict = field(default_factory=dict)  # proc_name → C symbol (BIND(C, NAME=...))
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.INTERFACE

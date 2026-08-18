@@ -32,12 +32,14 @@ class TypeDeclPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units"}
-    produces: Set[str] = {"type_decls", "struct_defs", "interface_map"}
+    produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
+                          "bind_c_interface_names"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         type_decls: Dict[tuple, Dict[str, CppType]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
+        bind_c_names: Dict[str, str] = {}
 
         for hu in ctx.hir_units:
             file_flags = flags_for_file(ctx, hu.file_id)
@@ -59,11 +61,12 @@ class TypeDeclPass(Pass):
                 all_struct_defs[fid].extend(file_structs)
 
             # Collect INTERFACE blocks
-            self._collect_hir_interfaces(hu, interface_map)
+            self._collect_hir_interfaces(hu, interface_map, bind_c_names)
 
         ctx.type_decls = type_decls
         ctx.struct_defs = all_struct_defs
         ctx.interface_map = interface_map
+        ctx.bind_c_interface_names = bind_c_names
         return PassResult.success(input_data)
 
     def _scan_hir_unit_decls(self, hu, flags: TypeMappingFlags) -> Dict[str, CppType]:
@@ -205,12 +208,22 @@ class TypeDeclPass(Pass):
             result.extend(self._collect_hir_structs(child, flags))
         return result
 
-    def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]]) -> None:
+    def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]],
+                                bind_c_names: Dict[str, str]) -> None:
         """Scan a HIR unit for InterfaceBlock statements."""
         for stmt in hu.body:
             if not isinstance(stmt, HirInterfaceBlock):
                 continue
+            for proc, cname in (stmt.bind_c_names or {}).items():
+                bind_c_names[proc] = cname
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
+            elif stmt.procedures:
+                # Abstract interface (no generic name): each procedure is
+                # its own interface — register by procedure name so call
+                # sites / forward declarations resolve it (MYSTRAN
+                # UNIX_TIME.f03 declares INTERFACE FUNCTION C_TIME ...).
+                for p in stmt.procedures:
+                    result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
-            self._collect_hir_interfaces(child, result)
+            self._collect_hir_interfaces(child, result, bind_c_names)

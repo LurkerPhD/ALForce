@@ -295,6 +295,12 @@ INTRINSIC_MODULE_CONSTANTS = {
         "OUTPUT_UNIT":    "f2c::output_unit",
         "INPUT_UNIT":     "f2c::input_unit",
     },
+    "ISO_C_BINDING": {
+        # C interop constants (F2018 18.2).  C_NULL_PTR is the C null
+        # pointer — C++ nullptr; C_FUNLOC/C_LOC are lowered structurally
+        # (address-of), C_SIZEOF via the argument type.
+        "C_NULL_PTR":     "nullptr",
+    },
 }
 
 INTRINSIC_MODULE_KINDS = {

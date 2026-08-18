@@ -584,6 +584,11 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # symbol exists).
     c_ref = intrinsic_module_constant_ref(name)
     if c_ref is not None:
+        # Pure C++ literal values (e.g. ISO_C_BINDING C_NULL_PTR → nullptr)
+        # must not go through safe_ident — a keyword would be escaped to a
+        # different identifier.
+        if c_ref == "nullptr":
+            return CppLiteral(value="nullptr")
         return CppVariableRef(name=c_ref)
 
     # Use cpp_name for known parameters too (consistent with extent resolution

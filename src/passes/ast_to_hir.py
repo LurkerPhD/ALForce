@@ -1501,7 +1501,14 @@ class FortranASTToHIRPass(Pass):
             # lowercase name (see the HirStructureDef conversion below), so
             # normalize the reference to match — Fortran type names are
             # case-insensitive.
-            return CppNamedType(name=var_type[5:-1].strip().lower())
+            _tname = var_type[5:-1].strip().lower()
+            if _tname == "c_ptr":
+                # ISO_C_BINDING C_PTR → void* (the runtime ABI passes dummy
+                # args as void*); same mapping as type_mapping.
+                from src.cpp_ir.cpp_types import CppPointerType
+                return CppPointerType(
+                    pointee_type=CppFundamentalType("void", 0))
+            return CppNamedType(name=_tname)
         if not vt_upper or is_meta:
             return None
         from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags

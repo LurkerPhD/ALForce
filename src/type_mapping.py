@@ -305,6 +305,12 @@ def _map_type(ft: FortranType, flags: TypeMappingFlags) -> CppType:
     if base.startswith("TYPE("):
         m = re.match(r'TYPE\((\w+)\)', ft.base, re.IGNORECASE)
         name = m.group(1) if m else ft.base
+        # ISO_C_BINDING C_PTR is the C pointer type — map to void* (the
+        # runtime ABI already passes Fortran dummy args as void*).
+        if name.upper() == "C_PTR":
+            from src.cpp_ir.cpp_types import CppPointerType
+            return CppPointerType(
+                pointee_type=CppFundamentalType("void", 0))
         return CppNamedType(name=name)
 
     # CHARACTER / CHARACTER*N → CppStringType (or CppArrayType if is_array)

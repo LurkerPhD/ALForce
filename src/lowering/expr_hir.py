@@ -1205,7 +1205,7 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
             return _hir_expr_cpp_type(expr.operand, ctx)
         return None
     if isinstance(expr, HirLiteral):
-        t = getattr(expr, "cpp_type", None)
+        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
         return t if is_integer_cpp_type(t) else None
     if isinstance(expr, HirVariable):
         sym = ctx.global_symbols.get(expr.name.lower())
@@ -1215,7 +1215,7 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
             return None
         # A bare array name is a whole-array reference (runtime arr
         # operators) — never route through the scalar wrap helpers.
-        t = getattr(expr, "cpp_type", None)
+        t = expr.cpp_type  # filled by ExprTypeResolutionPass (H008)
         if isinstance(t, _CAT):
             return None
         return t if is_integer_cpp_type(t) else None
@@ -1226,7 +1226,7 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
         if sym.is_cray_pointee:
             return None
         # HirArrayRef.cpp_type is the element type (ExprTypeResolutionPass).
-        t = getattr(expr, "cpp_type", None)
+        t = expr.cpp_type  # element type (ExprTypeResolutionPass, H008)
         return t if is_integer_cpp_type(t) else None
     return None
 

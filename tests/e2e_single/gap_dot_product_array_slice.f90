@@ -1,7 +1,7 @@
       program gap_dot_product_array_slice
       ! Source: benchmarks/MYSTRAN/Source/LK1/LINK1/LINK0.f90 (line 606)
       ! Production cycle: LINK1/LINK0.f90   Failure: BUILD_FAIL
-      ! GRID_SNORM(BGRID,:) = RSNORM(I,:) / DSQRT(DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)))
+      ! GRID_SNORM(BGRID,:) = RSNORM(I,:) / SQRT(DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)))
       ! deepf2c lowers DOT_PRODUCT(RSNORM(I,:), RSNORM(I,:)) to
       !   f2c::dot_product(rsnorm.slice({i,i},{0,0}), rsnorm.slice({i,i},{0,0}))
       ! but runtime f2c::dot_product only accepts const arr<T,N>&, not
@@ -18,7 +18,7 @@
       rsnorm(3,:) = (/ 0.0d0, 0.0d0, 0.0d0 /)
 
       i = 1
-      grid_snorm(i,:) = rsnorm(i,:) / dsqrt(dot_product(rsnorm(i,:), rsnorm(i,:)))
+      grid_snorm(i,:) = rsnorm(i,:) / sqrt(dot_product(rsnorm(i,:), rsnorm(i,:)))
 
       ! self-check: 1^2+2^2+2^2 = 9, norm = 3, normalized = (1/3, 2/3, 2/3)
       if (abs(grid_snorm(i,1) - 1.0d0/3.0d0) < 1.0d-12 .and. &

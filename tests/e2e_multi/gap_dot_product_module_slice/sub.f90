@@ -12,6 +12,6 @@ subroutine gap_dot_slice
   implicit none
   integer :: i
   do i = 1, 2
-    grid_snorm(i, :) = rsnorm(i, :) / dsqrt(dot_product(rsnorm(i, :), rsnorm(i, :)))
+    grid_snorm(i, :) = rsnorm(i, :) / sqrt(dot_product(rsnorm(i, :), rsnorm(i, :)))
   end do
 end subroutine gap_dot_slice

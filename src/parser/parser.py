@@ -2371,8 +2371,16 @@ class FortranParser(_ExprMixin):
 
         return decl
 
-    def _parse_variable_list(self, decl: Declaration) -> None:
-        """Parse comma-separated variable list with optional dimensions."""
+    def _parse_variable_list(self, decl: Declaration,
+                             common: bool = False) -> None:
+        """Parse comma-separated variable list with optional dimensions.
+
+        ``common=True`` (COMMON statements): before consuming a '/' as an
+        inline DATA initializer, checks whether it begins a /blockname/
+        pattern (keyword or identifier followed by '/').  If so, returns
+        immediately so the caller (parse_common) can start the next COMMON
+        block (audit 10.3 — single implementation).
+        """
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.match(TokenKind.KEYWORD, "CALL"):
                 break
@@ -2405,7 +2413,11 @@ class FortranParser(_ExprMixin):
                 var_len = self._parse_var_length(decl)
                 dims.extend(self._parse_var_dims())  # dims after *len
                 vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                self._parse_var_initializer(vi)
+                if common:
+                    if self._parse_common_var_initializer(vi, decl):
+                        return  # let parse_common() start the next block
+                else:
+                    self._parse_var_initializer(vi)
                 decl.variables.append(vi)
             else:
                 break
@@ -2586,52 +2598,8 @@ class FortranParser(_ExprMixin):
         return False
 
     def _parse_common_variable_list(self, decl: Declaration) -> None:
-        """Parse COMMON variable list, stopping at /blockname/ delimiters.
-
-        Like _parse_variable_list, but before consuming a '/' as an inline
-        DATA initializer, checks whether it begins a /blockname/ pattern
-        (keyword or identifier followed by '/').  If so, returns immediately
-        so the caller (parse_common) can start the next COMMON block.
-        """
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            if self.match(TokenKind.KEYWORD, "CALL"):
-                break
-            if self.match(TokenKind.DELIMITER, ","):
-                self.advance()
-                continue
-
-            tok = self.peek()
-            # Stop at initialization operators (=, =>)
-            if tok.kind == TokenKind.OPERATOR and tok.value in ("=", ">"):
-                break
-            # Skip :: (F90 double-colon separator)
-            if tok.kind == TokenKind.DELIMITER and tok.value == ":":
-                self.advance()
-                if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ":":
-                    self.advance()
-                continue
-            if tok.kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                name_tok = self.advance()
-                name = name_tok.value.lower() if name_tok.kind == TokenKind.KEYWORD else name_tok.value
-                # Fortran ignores spaces within identifiers: merge consecutive
-                # IDENTIFIER/KEYWORD/INTEGER_LIT tokens into a single name
-                # (same rule as parse_assignment_or_call; matches gfortran/
-                # ifort — "T SUB 0" == "TSUB0", "ALPHA S" == "ALPHAS").
-                while self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD, TokenKind.INTEGER_LIT):
-                    _next = self.advance()
-                    _part = _next.value.lower() if _next.kind == TokenKind.KEYWORD else _next.value
-                    name += _part
-                dims = []
-                self._parse_common_var_dims(dims)
-                var_len = self._parse_common_var_char_len(decl)
-                # Check for array dimensions after *len: name*len(dim1, dim2, ...)
-                self._parse_common_var_dims(dims)
-                vi = VariableInfo(name=name, dimension=dims, char_len=var_len)
-                if self._parse_common_var_initializer(vi, decl):
-                    return  # let parse_common() start the next block
-                decl.variables.append(vi)
-            else:
-                break
+        """Parse COMMON variable list, stopping at /blockname/ delimiters."""
+        self._parse_variable_list(decl, common=True)
 
     def parse_dimension(self) -> Declaration:
         """Parse DIMENSION statement."""

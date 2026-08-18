@@ -1175,54 +1175,23 @@ def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
 
 
 def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
-    """Best-effort scalar C++ type of a HIR expression.
+    """Best-effort scalar integer C++ type of a HIR expression.
 
-    Returns the element type for array references and the operand type for
-    binary/unary arithmetic.  Returns ``None`` when the type cannot be
-    resolved — callers then fall back to plain C++ operators (no wrap).
-    Types come from the symbol table (the semantic authority), never from
-    re-deriving them off the HIR.
+    Used ONLY by the integer wrap-around decision in ``_lower_binary_op``.
+    Reads the semantic type from ``expr.cpp_type`` (filled by
+    ExprTypeResolutionPass before the pre-lowering gate, audit 3.5 H008) and
+    applies the emission-form context filters: COMMON scalar members lower to
+    ``common_ref<T>`` and Cray pointees to a dereferenced pointer, so their
+    actual C++ type differs and wrap-around must not apply; a bare array name
+    is a whole-array reference (the runtime arr operators handle it).
+    Binary/unary keep the historical same-kind rule (mixed-kind stays plain
+    C++ operators with usual arithmetic conversions).
     """
     from src.hir.nodes import (
         HirVariable, HirArrayRef, HirLiteral, HirBinaryOp, HirUnaryOp,
     )
     if expr is None:
         return None
-    if isinstance(expr, HirLiteral):
-        if getattr(expr, "lit_type", "") == "INTEGER":
-            return CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
-        return None
-    if isinstance(expr, HirVariable):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None or sym.cpp_type is None:
-            return None
-        # COMMON scalar members lower to common_ref<T> (not the logical T)
-        # and Cray pointees to a dereferenced pointer — their actual C++ type
-        # differs from sym.cpp_type, so wrap-around (which needs both operands
-        # to lower to the SAME C++ type for template deduction) must not apply.
-        if sym.is_common or sym.is_cray_pointee:
-            return None
-        # A bare array name in an expression is a whole-array reference, not a
-        # scalar: element-wise array arithmetic (arr <op> arr / arr <op> scalar)
-        # lowers through the runtime arr operators, never through the scalar
-        # wrap-around helpers.  Resolving it to the element type here would
-        # make `B + 10` emit `f2c::iadd(arr, scalar)` — a template-deduction
-        # failure — instead of the arr operator.  Only scalar variables carry a
-        # scalar C++ type to resolve.
-        if sym.is_array:
-            return None
-        t = sym.cpp_type
-        return t if isinstance(t, CppFundamentalType) else None
-    if isinstance(expr, HirArrayRef):
-        sym = ctx.global_symbols.get(expr.name.lower())
-        if sym is None or sym.cpp_type is None:
-            return None
-        if sym.is_cray_pointee:
-            return None
-        t = sym.cpp_type
-        if isinstance(t, _CAT):  # CppArrayType → element type
-            t = t.element_type
-        return t if isinstance(t, CppFundamentalType) else None
     if isinstance(expr, HirBinaryOp):
         if expr.op in ("+", "-", "*", "/", "**"):
             lt = _hir_expr_cpp_type(expr.left, ctx)
@@ -1235,6 +1204,30 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
         if expr.op == "-":
             return _hir_expr_cpp_type(expr.operand, ctx)
         return None
+    if isinstance(expr, HirLiteral):
+        t = getattr(expr, "cpp_type", None)
+        return t if is_integer_cpp_type(t) else None
+    if isinstance(expr, HirVariable):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None:
+            return None
+        if sym.is_common or sym.is_cray_pointee:
+            return None
+        # A bare array name is a whole-array reference (runtime arr
+        # operators) — never route through the scalar wrap helpers.
+        t = getattr(expr, "cpp_type", None)
+        if isinstance(t, _CAT):
+            return None
+        return t if is_integer_cpp_type(t) else None
+    if isinstance(expr, HirArrayRef):
+        sym = ctx.global_symbols.get(expr.name.lower())
+        if sym is None:
+            return None
+        if sym.is_cray_pointee:
+            return None
+        # HirArrayRef.cpp_type is the element type (ExprTypeResolutionPass).
+        t = getattr(expr, "cpp_type", None)
+        return t if is_integer_cpp_type(t) else None
     return None
 
 

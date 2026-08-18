@@ -287,7 +287,9 @@ class FortranASTToHIRPass(Pass):
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
                 var_type = node.get("var_type", "").upper()
-                if var_type == "PARAMETER":
+                attrs = [a.upper() for a in node.get("attributes", [])]
+                is_param = var_type == "PARAMETER" or "PARAMETER" in attrs
+                if is_param:
                     for vi in node.get("variables", []):
                         if isinstance(vi, dict):
                             vname = vi.get("name", "").lower()
@@ -1402,7 +1404,8 @@ class FortranASTToHIRPass(Pass):
             dims = self._convert_decl_dimensions(vi)
             raw_init = vi.get("initial_value")
             init_val = self._convert_expr(raw_init) if raw_init is not None else None
-            cpp_type = self._convert_decl_cpp_type(var_type, is_meta, node, vi)
+            cpp_type = self._convert_decl_cpp_type(
+                var_type, is_meta, node, vi, dims)
             decl.variables.append(self._make_decl_symbol(
                 vname, vi, dims, init_val, cpp_type, is_meta, var_type))
 
@@ -1496,7 +1499,7 @@ class FortranASTToHIRPass(Pass):
                       dim_expr=raw.lower() if raw else "")
 
     def _convert_decl_cpp_type(self, var_type: str, is_meta: bool,
-                               node: dict, vi: dict):
+                               node: dict, vi: dict, dims=None):
         """Resolve the CppType for one declared variable."""
         vt_upper = var_type.upper()
         if vt_upper.startswith("TYPE(") and vt_upper.endswith(")"):
@@ -1535,8 +1538,25 @@ class FortranASTToHIRPass(Pass):
             if cl < 0:
                 return None
             raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
-        ft_obj = FortranType.from_decl(var_type, kind, raw_length,
-                                       vi.get("dimension", []))
+        # Array dimensions: use the RESOLVED dims (PARAMETER names inlined,
+        # e.g. ``REAL :: arr(n)`` with ``n=3`` PARAMETER → extent ``3``),
+        # never the raw symbolic dimension list — a non-constexpr extent
+        # reference breaks the C++ array declaration (MYSTRAN PARAMS.f90
+        # ``EPSIL(MEPSIL)``).
+        raw_dims = vi.get("dimension", [])
+        if dims and len(dims) == len(raw_dims):
+            # dims are HirDim nodes — convert to the raw-list shape
+            # (int or "lo:hi" string) fortran_to_cpp_type expects.
+            resolved_dims = []
+            for d in dims:
+                if d.upper is not None:
+                    resolved_dims.append(int(d.upper))
+                elif d.dim_expr:
+                    resolved_dims.append(d.dim_expr)
+                else:
+                    resolved_dims.append(":")
+            raw_dims = resolved_dims
+        ft_obj = FortranType.from_decl(var_type, kind, raw_length, raw_dims)
         return fortran_to_cpp_type(ft_obj, flags)
 
     def _convert_selectors(self, selectors: list) -> List[HirCaseSelector]:

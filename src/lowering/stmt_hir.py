@@ -242,6 +242,20 @@ def _lower_external_array_whole_assign(
     target = CppArrayRef(
         name=info["name"], module_name=info["module"],
         indices=[CppLiteral(value=loop_var)])
+    # ``arr = (/v1, v2, .../)``: the RHS is a CppInitializerList — assign
+    # element-wise (arr[i] = vals[i]) instead of broadcasting the whole list
+    # to every element (a compile error: cannot assign a brace-list to a
+    # scalar).
+    if isinstance(val, CppInitializerList) and val.elements:
+        body = []
+        for i, elem in enumerate(val.elements):
+            body.append(CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppArrayRef(
+                    name=info["name"], module_name=info["module"],
+                    indices=[CppLiteral(value=str(i))]),
+                op=" = ",
+                right=elem)))
+        return body if body else None
     body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
     return [CppFor(
         init=f"f2c_integer {loop_var} = 0",

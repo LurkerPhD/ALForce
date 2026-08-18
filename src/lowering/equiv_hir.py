@@ -3027,10 +3027,6 @@ def _emit_equiv_member(em: _EquivEmit, group: list, member: dict,
             em, group, member, primary_low, mlow, safe_mlow,
             safe_primary_name, primary_idx, member_idx, mtype, cpp_name,
             alias_dims, prim_sym2, prim_is_arr, prim_is_common)
-    elif primary_idx and member_idx and alias_is_arr:
-        _emit_indexed_pointer_alias(
-            em, safe_mlow, cpp_name, safe_primary_name, primary_idx,
-            member_idx)
     elif primary_idx and member_idx:
         _emit_indexed_pointer_alias(
             em, safe_mlow, cpp_name, safe_primary_name, primary_idx,

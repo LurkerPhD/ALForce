@@ -5,9 +5,11 @@ Pre-computes forward declarations for EXTERNAL functions and cross-file
 call targets BEFORE lowering, so LowerToCppIRPass doesn't need to query
 global_symbols, implicit_types, or assumed_char_params for signature generation.
 
-Writes ctx._external_fwd_decls: Dict[str, List[str]]
+Writes ctx._external_fwd_decls: Dict[str, List[Tuple[str, str]]]
   Key: normalized source_path
-  Value: list of "ret_type F2C_ABI_PROC(name)(void*, ...);" strings
+  Value: list of ``(decl, name)`` — the "ret_type F2C_ABI_PROC(name)
+  (void*, ...);" string plus the bare Fortran name it declares, so the
+  consumer (LowerToCppIRPass) never needs to regex-parse the rendered text.
 """
 
 from __future__ import annotations
@@ -92,7 +94,7 @@ class ForwardDeclPass(Pass):
             n_args = call_arg_counts.get(name, 1)
             sig = emit_abi_fwd_decl(ret, name, n_args)
             if sig not in seen:
-                decls.append(sig)
+                decls.append((sig, name))
                 seen.add(sig)
         return decls
 
@@ -120,7 +122,7 @@ class ForwardDeclPass(Pass):
             n_args = param_count_by_name.get(cname,
                                              call_arg_counts.get(cname, 1))
             sig = emit_abi_fwd_decl(ret, cname, n_args)
-            decls.append(sig)
+            decls.append((sig, cname))
             seen.add(sig)
         return decls
 

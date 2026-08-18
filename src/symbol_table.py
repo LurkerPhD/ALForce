@@ -100,11 +100,11 @@ class ScopedSymbolTable:
         cross-unit.  With no current unit set (layout / cross-unit passes),
         returns the raw global scope.
         """
+        local = self.lookup_current(name)
+        if local is not None:
+            return local
         low = name.lower()
         if self._current_unit:
-            sc = self._unit_scope.get(self._current_unit)
-            if sc and low in sc:
-                return sc[low]
             sym = self._scopes[0].get(low)
             if sym is not None and not sym.is_common:
                 return sym

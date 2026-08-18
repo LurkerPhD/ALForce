@@ -53,6 +53,7 @@ from src.lowering.unit_hir import (
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
+_IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 def _is_cpp_side_impl(unit_name: str) -> bool:
@@ -94,12 +95,45 @@ def _extent_refs_names(extents, names) -> bool:
     """
     if not names or not extents:
         return False
+    name_set = {n.lower() for n in names}
     for e in extents:
-        e_l = str(e).lower()
-        for n in names:
-            if re.search(r'\b' + re.escape(n) + r'\b', e_l):
+        for tok in _IDENTIFIER_TOKEN_RE.findall(str(e).lower()):
+            if tok in name_set:
                 return True
     return False
+
+
+def _collect_stmt_var_names(stmts) -> Set[str]:
+    """Collect variable names referenced by CppIR statements (recursive).
+
+    Structured analogue of the old render-then-substring scan: only exact
+    ``CppVariableRef.name`` / ``CppVarDecl.name`` / ``CppGlobalVar.name``
+    field values are collected — a name inside a string literal, a comment,
+    or a longer identifier never matches.
+    """
+    from dataclasses import fields, is_dataclass
+
+    names: Set[str] = set()
+
+    def _walk(node) -> None:
+        if not is_dataclass(node):
+            return
+        cls_name = type(node).__name__
+        if cls_name in ("CppVariableRef", "CppVarDecl", "CppGlobalVar"):
+            n = getattr(node, 'name', '')
+            if n:
+                names.add(n)
+        for f in fields(node):
+            val = getattr(node, f.name)
+            if isinstance(val, (list, tuple)):
+                for v in val:
+                    _walk(v)
+            else:
+                _walk(val)
+
+    for s in stmts:
+        _walk(s)
+    return names
 
 
 def _order_contains_by_dependency(
@@ -675,12 +709,11 @@ class LowerToCppIRPass(Pass):
                 if sig and sig not in seen_fwd:
                     forward_decls.append(sig)
                     seen_fwd.add(sig)
-                    # Extract function name for dedup (e.g. "F2C_ABI_PROC(show)"
-                    # from "void F2C_ABI_PROC(show)(...);")
-                    m = re.search(r'F2C_ABI_PROC\((\w+)\)', sig)
-                    fname = m.group(1) if m else ''
-                    if fname:
-                        seen_fwd_names.add(fname)
+                    # Only F2C_ABI_PROC(name) declarations (plain procedures)
+                    # carry the bare name in the symbol — module procedures
+                    # use F2C_ABI_MODULE(module, name), BIND(C) a bare C name.
+                    if not func.is_bind_c and not func.module_name:
+                        seen_fwd_names.add(func.name)
         return seen_fwd, seen_fwd_names
 
     def _merge_external_fwd_decls(self, ctx, source_path, forward_decls,
@@ -694,11 +727,8 @@ class LowerToCppIRPass(Pass):
         func_def_file = ctx.func_def_file or {}
         file_id_to_header = ctx.file_id_to_header or {}
         included_headers = {inc.strip('"') for inc in includes}
-        for decl in ext_decls:
+        for decl, decl_fname in ext_decls:
             if decl not in seen_fwd:
-                # Normalize F2C_ABI_PROC(name) → name for dedup
-                m = re.search(r'F2C_ABI_PROC\((\w+)\)', decl)
-                decl_fname = m.group(1) if m else ''
                 if decl_fname and decl_fname in seen_fwd_names:
                     continue
                 # Skip if this function's definition header is already included
@@ -1633,15 +1663,10 @@ class LowerToCppIRPass(Pass):
             # Also declare ENTRY return variables that are referenced in the
             # body (e.g. shared tail code reachable via GOTO from main body).
             if hu.entries:
-                _body_text = ' '.join(
-                    getattr(s, 'name', '') for s in body
-                ) + ' '.join(
-                    getattr(getattr(s, 'expr_obj', None), 'render', lambda: '')()
-                    for s in body if hasattr(s, 'expr_obj')
-                )
+                _body_refd = _collect_stmt_var_names(body)
                 for entry in hu.entries:
                     entry_ret_name = f"_ret_{entry.name.lower()}_"
-                    if entry_ret_name not in _body_text:
+                    if entry_ret_name not in _body_refd:
                         continue
                     has_entry_ret = any(isinstance(s, CppVarDecl)
                                         and s.name == entry_ret_name

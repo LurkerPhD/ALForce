@@ -361,7 +361,7 @@ class PassPipeline:
 
     # ── AST lifecycle ──
     # After Phase 1 (AST→HIR) completes, the raw AST dict must be destroyed.
-    # Set this to the number of Phase 1 passes (currently 7) to enable.
+    # Set this to the number of Phase 1 passes (currently 8) to enable.
     purge_ast_after_n_passes: int = 0  # 0 = disabled
 
     # ── Internal tracking ──

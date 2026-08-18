@@ -40,6 +40,14 @@ class TestRuntimeName:
     def test_runtime_prefixed_function(self):
         assert runtime_name("IABS") == "f2c::abs"
 
+    def test_allocated_mapping(self):
+        # ALLOCATED → f2c::allocated (both owning ``arr`` and the
+        # native-Fortran descriptor view implement it — audit §3.13).
+        assert "ALLOCATED" in FORTRAN_INTRINSIC_TO_C
+        assert FORTRAN_INTRINSIC_TO_C["ALLOCATED"] == "f2c::allocated"
+        assert runtime_name("ALLOCATED") == "f2c::allocated"
+        assert runtime_name("allocated") == "f2c::allocated"
+
 
 # ── Table consistency ────────────────────────────────────────────
 

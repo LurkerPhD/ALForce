@@ -12,11 +12,9 @@ import re
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.nodes import CppFunction
-from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.blockdata import (
     build_blockdata_init_stmts as _build_blockdata_init_stmts,
-    build_once_guard_body as _build_once_guard_body,
+    build_blockdata_constructor as _build_blockdata_constructor,
 )
 from src.type_mapping import TypeMappingFlags
 
@@ -82,14 +80,9 @@ class BlockDataGenPass(Pass):
                 bd = bd_list[0]
                 file_key = bd.get("source_file", "") or "_unknown_"
                 bd_constructors = constructors_by_file.setdefault(file_key, [])
-                bd_constructors.append(CppFunction(
-                    name=self._constructor_name(bd, len(bd_constructors)),
-                    return_type=CppFundamentalType("void", 0),
-                    params=[],
-                    body=_build_once_guard_body(init_stmts),
-                    comment="BLOCK DATA initialization",
-                    is_constructor=True,
-                ))
+                bd_constructors.append(_build_blockdata_constructor(
+                    self._constructor_name(bd, len(bd_constructors)),
+                    init_stmts))
 
         ctx.blockdata_constructors = constructors_by_file
         return PassResult.success(input_data)

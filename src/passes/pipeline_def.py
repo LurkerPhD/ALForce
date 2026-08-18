@@ -60,15 +60,15 @@ from src.passes.emit_pass import EmitPass
 
 
 def create_full_pipeline() -> PassPipeline:
-    """Return the canonical 40-pass pipeline: Fortran AST → C++ source text.
+    """Return the canonical 41-pass pipeline: Fortran AST → C++ source text.
 
     Phase layout:
       1: passes 0-7   = AST→HIR  (8 analysis passes)
-      2: passes 8-22  = cross-unit analysis (15 passes)
-      3: passes 23-29 = flow & ABI + pre-lowering HIR gate (7 passes)
-      4: passes 30-35 = storage & lowering (6 passes)
-      5: passes 36-38 = post-lowering fixups (3 passes)
-      6: pass  39     = emission (1 pass)
+      2: passes 8-23  = cross-unit analysis (16 passes)
+      3: passes 24-30 = flow & ABI + pre-lowering HIR gate (7 passes)
+      4: passes 31-36 = storage & lowering (6 passes)
+      5: passes 37-39 = post-lowering fixups (3 passes)
+      6: pass  40     = emission (1 pass)
 
     After all Phase 2+ passes are migrated from raw AST to HIR,
     the AST is automatically purged after Phase 1 (pass index 7)
@@ -99,7 +99,7 @@ _PHASE1_PASSES = [
     EntryExpanderPass(),           # 7  ENTRY point detection
 ]
 
-# ── Phase 2: Cross-unit analysis (14 passes) ──
+# ── Phase 2: Cross-unit analysis (16 passes) ──
 _PHASE2_PASSES = [
     KindResolutionPass(),          # 8  resolve USE-imported kind-selector names
     CharLenResolutionPass(),       # 9  resolve USE-imported CHARACTER length specs
@@ -119,7 +119,7 @@ _PHASE2_PASSES = [
     CalleeSignaturePass(),         # 23 pre-compute callee parameter types
 ]
 
-# ── Phase 3: Flow & ABI analysis (6 passes) ──
+# ── Phase 3: Flow & ABI analysis (7 passes) ──
 _PHASE3_PASSES = [
     OperatorOverloadResolvePass(), # 23 resolve operator/assignment overloads
     FlowAnalysisPass(),            # 24 DO loop flow analysis

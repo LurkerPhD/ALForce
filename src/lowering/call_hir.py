@@ -229,14 +229,11 @@ def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
-    if not gs.is_procedure(name) and gs.is_dummy_param(name):
-        from src.abi.calling import param_void_ptr_name
-        ptr_name = param_void_ptr_name(CppParam(
-            name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
-        return CppFunctionPtrCall(
-            ptr_name=ptr_name, return_type="void",
-            n_args=len(call_args), call_args=call_args)
-    elif not gs.is_procedure(name) and callee_sym and callee_sym.is_external:
+    if not gs.is_procedure(name) and (
+            gs.is_dummy_param(name)
+            or (callee_sym and callee_sym.is_external)):
+        # Function-pointer dummy parameter or EXTERNAL procedure → call
+        # through the void* ABI parameter / mangled external symbol.
         from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))

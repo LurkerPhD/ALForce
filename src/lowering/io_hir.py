@@ -223,42 +223,29 @@ def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str]) -> str:
     return raw
 
 
-def _is_char_var(name: str, ctx: LowerContext) -> bool:
-    """Check if a name refers to a CHARACTER variable (for internal I/O disambiguation).
+def _char_kind_of(name: str, ctx: LowerContext) -> str:
+    """Classify a name's CHARACTER kind (for internal-I/O disambiguation).
 
-    ``global_symbols`` is program-unit scoped, so ``get()`` resolves the
-    variable against the current unit's own declaration (innermost-first).
+    Returns ``"scalar"`` for a CHARACTER variable, ``"array"`` for a
+    CHARACTER array, and ``""`` otherwise.  ``global_symbols`` is
+    program-unit scoped, so ``get()`` resolves the variable against the
+    current unit's own declaration (innermost-first).
     """
     if not name:
-        return False
+        return ""
     sym = ctx.global_symbols.get(name.lower())
     if sym is None:
-        return False
+        return ""
     cpp_type = getattr(sym, 'cpp_type', None)
     if cpp_type is None:
-        return False
-    from src.cpp_ir.cpp_types import CppStringType
-    if isinstance(cpp_type, CppStringType):
-        return True
-    from src.cpp_ir.cpp_types import CppArrayType
-    if isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType):
-        return True
-    return False
-
-
-def _is_char_array(name: str, ctx: LowerContext) -> bool:
-    """Check if a name refers to a CHARACTER array (for internal I/O)."""
-    if not name:
-        return False
-    gs = ctx.global_symbols
-    sym = gs.get(name.lower())
-    if sym is None:
-        return False
-    cpp_type = getattr(sym, 'cpp_type', None)
-    if cpp_type is None:
-        return False
+        return ""
     from src.cpp_ir.cpp_types import CppArrayType, CppStringType
-    return isinstance(cpp_type, CppArrayType) and isinstance(cpp_type.element_type, CppStringType)
+    if isinstance(cpp_type, CppStringType):
+        return "scalar"
+    if isinstance(cpp_type, CppArrayType) \
+            and isinstance(cpp_type.element_type, CppStringType):
+        return "array"
+    return ""
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -381,7 +368,7 @@ def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
         internal_file_str = _cpp_var_name(iname, ctx)
         internal_file_lo = substring_lo
         internal_file_hi = substring_hi
-    elif _is_char_array(iname, ctx):
+    elif _char_kind_of(iname, ctx) == "array":
         internal_file_str = f"{_cpp_var_name(iname, ctx)}(1)"
     else:
         internal_file_str = _cpp_var_name(iname, ctx)
@@ -399,18 +386,18 @@ def _resolve_internal_file(stmt, ctx):
             iname = internal_file.name.lower()
             substring_lo, substring_hi, has_substring = \
                 _resolve_internal_substring_bounds(internal_file, ctx)
-            if _is_char_var(iname, ctx) or _is_char_array(iname, ctx):
+            if _char_kind_of(iname, ctx):
                 internal_file_str, internal_file_lo, internal_file_hi = \
                     _resolve_internal_file_indexed(
                         iname, internal_file, ctx, substring_lo,
                         substring_hi, has_substring)
             # else: INTEGER variable used as unit, not internal
         elif isinstance(internal_file, str):
-            if _is_char_var(internal_file, ctx):
-                if _is_char_array(internal_file, ctx):
-                    internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
-                else:
-                    internal_file_str = _cpp_var_name(internal_file, ctx)
+            kind = _char_kind_of(internal_file, ctx)
+            if kind == "array":
+                internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
+            elif kind == "scalar":
+                internal_file_str = _cpp_var_name(internal_file, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi
 
 def _extract_io_specifiers(stmt, ctx):

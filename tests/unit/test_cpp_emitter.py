@@ -177,6 +177,19 @@ class TestFunctions:
             functions=[_func("sub", params=[_vp("a"), _vp("b")], body=body)])]))
         assert "a = b" in cpp
 
+    def test_allocated_intrinsic_emission(self):
+        # ALLOCATED(grid) lowers to the f2c::allocated runtime call (audit
+        # §3.13) — the runtime implements it for both owning ``arr`` and the
+        # native-Fortran descriptor view.
+        body = [CppIf(cond_obj=CppFunctionCall(
+            name="f2c::allocated", args=[CppVariableRef(name="grid")]),
+            then_body=[CppExprStmt(expr_obj=CppFunctionCall(
+                name="f2c::write", args=[CppLiteral(value="6"),
+                                         CppLiteral(value='"allocated"')]))])]
+        cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(
+            functions=[_func("sub", body=body)])]))
+        assert "if (f2c::allocated(grid))" in cpp
+
 
 # ── Control flow emission ────────────────────────────────────────
 

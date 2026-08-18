@@ -24,6 +24,24 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
+def abi_fwd_decl_name(name: str, module_name: str = "",
+                      is_bind_c: bool = False) -> str:
+    """Compute the C++ source-level symbol expression for a procedure fwd decl.
+
+    BIND(C) procedures carry their bare C name; module procedures use the
+    ``F2C_ABI_MODULE(module, name)`` macro; plain procedures use
+    ``F2C_ABI_PROC(name)``.  This is the single source for the name used by
+    ``emit_fwd_decl`` (emitter) and by forward-declaration deduplication
+    (LowerToCppIRPass) — generated code must never regex-parse a rendered
+    declaration string to recover the function name.
+    """
+    if is_bind_c:
+        return name
+    if module_name:
+        return DEFAULT_TARGET.module_symbol(module_name, name)
+    return DEFAULT_TARGET.proc_symbol(name)
+
+
 def compiler_header_macros(compiler: str, int_width: int = 4, real_width: int = 4) -> list:
     """Return #define lines for compiler-specific macros and type-width flags."""
     lines = []

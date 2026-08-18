@@ -1958,43 +1958,70 @@ class FortranParser(_ExprMixin):
         """
         star_len = self._parse_star_length()
         if star_len is not None:
-            return star_len, "", False
+            return star_len
         paren_len = self._parse_paren_length()
         return paren_len if paren_len is not None else (0, "", False)
 
-    def _parse_star_length(self) -> Optional[int]:
-        """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix; None when absent."""
+    def _parse_star_length(self) -> Optional[tuple]:
+        """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix.
+
+        Returns ``(length, length_name, length_inquiry)``, or ``None`` when
+        there is no ``*`` suffix.  A length that cannot be folded at parse
+        time (a USE-imported named constant, or a ``LEN(sym)`` inquiry) is
+        carried forward in ``length_name`` / ``length_inquiry`` for
+        CharLenResolutionPass — never silently turned into an assumed-length
+        (``-1``) marker, matching the parenthesized ``(LEN=...)`` path.
+        """
         if not self.match(TokenKind.OPERATOR, "*"):
             return None
         self.advance()
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value)
+            return int(self.advance().value), "", False
         if self.peek().kind != TokenKind.DELIMITER \
                 or self.peek().value != "(":
-            return 0
+            return 0, "", False
         self.advance()  # (
-        if self.peek().value.upper() == "LEN":
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "LEN":
             self.advance()  # LEN
-            if self.match(TokenKind.DELIMITER, "="):
-                self.advance()
+            if self.match(TokenKind.OPERATOR, "="):
+                self.advance()  # =
+                val = self._parse_len_value()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                return val
+            if self.match(TokenKind.DELIMITER, "("):
+                # ``*(LEN(sym))`` — the LEN inquiry IS the length.
+                self.advance()  # (
+                ln, li = self._parse_len_call_arg()
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                return 0, ln, li
         if self.peek().kind == TokenKind.INTEGER_LIT:
             length = int(self.advance().value)
+            length_name, length_inquiry = "", False
         elif self.peek().kind == TokenKind.OPERATOR \
                 and self.peek().value == "*":
             self.advance()
             length = -1  # assumed length (with or without a variable name)
+            length_name, length_inquiry = "", False
             if self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()  # (*) with variable name
         elif self.peek().kind == TokenKind.IDENTIFIER:
             ident = self.advance().value
             # Try to resolve from PARAMETER values.
-            length = self._param_values[ident.lower()] \
-                if ident.lower() in self._param_values else -1
+            if ident.lower() in self._param_values:
+                length = self._param_values[ident.lower()]
+                length_name, length_inquiry = "", False
+            else:
+                # USE-imported named constant: carry the symbol forward for
+                # CharLenResolutionPass instead of degrading to assumed-length.
+                length, length_name, length_inquiry = 0, ident, False
         else:
-            length = 0
+            length, length_name, length_inquiry = 0, "", False
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return length
+        return length, length_name, length_inquiry
 
     def _parse_paren_length(self) -> Optional[tuple]:
         """Parse a ``(LEN=..., KIND=...)`` suffix.
@@ -2348,22 +2375,6 @@ class FortranParser(_ExprMixin):
 
         return decl
 
-    def _read_dim_expr(self) -> Optional[Any]:
-        """Read dimension expression tokens until delimiter. Returns int or str."""
-        parts = []
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
-                break
-            parts.append(self.advance().value)
-        if not parts:
-            return None
-        combined = "".join(parts)
-        try:
-            return int(combined)
-        except ValueError:
-            return combined
-
     def _parse_variable_list(self, decl: Declaration) -> None:
         """Parse comma-separated variable list with optional dimensions."""
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
@@ -2468,7 +2479,12 @@ class FortranParser(_ExprMixin):
                 if ident.lower() in self._param_values:
                     var_len = self._param_values[ident.lower()]
                 else:
-                    var_len = -1
+                    # USE-imported named constant: carry the symbol forward on
+                    # the declaration (CharLenResolutionPass resolves it)
+                    # instead of degrading to assumed-length, matching the
+                    # parenthesized ``(LEN=...)`` path.
+                    decl.length_name = ident
+                    var_len = 0
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return var_len
@@ -2551,7 +2567,11 @@ class FortranParser(_ExprMixin):
                     if ident.lower() in self._param_values:
                         var_len = self._param_values[ident.lower()]
                     else:
-                        var_len = -1  # assumed-length
+                        # USE-imported named constant: carry the symbol forward
+                        # on the declaration (CharLenResolutionPass resolves
+                        # it) instead of degrading to assumed-length.
+                        decl.length_name = ident
+                        var_len = 0
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()  # consume )
         return var_len

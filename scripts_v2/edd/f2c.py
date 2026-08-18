@@ -4,6 +4,7 @@ organize output → mark F2C_FAIL.  Same behavior as v1's action_f2c.
 
 
 import json
+import hashlib
 import shutil
 
 from pathlib import Path
@@ -15,6 +16,55 @@ from . import log
 from .config import PROJECT_ROOT
 
 RUN_PIPELINE = PROJECT_ROOT / 'scripts_v2' / 'run_pipeline.py'
+GEN_SNAPSHOT = '_gen_snapshot.json'
+
+
+def _hash_cpp_tree(cpp_candidates: Path) -> dict:
+    """SHA-256 of every generated .cpp under *cpp_candidates* (rel path → hash)."""
+    out = {}
+    for p in sorted(cpp_candidates.rglob('*.cpp')):
+        if '.f2c_work' in p.parts:
+            continue
+        rel = str(p.relative_to(cpp_candidates))
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    return out
+
+
+def _check_gen_snapshot(cpp_candidates: Path) -> None:
+    """Warn when a re-conversion changed previously generated .cpp output.
+
+    A src/ change that alters what the transpiler emits for a previously
+    PASSing file is exactly the class of regression that gap tests and EDD
+    per-stem runs miss (gap_char_arg_call_count / 4159bbc9 re-classified a
+    CHARACTER array actual; only the full rebuild surfaced it).  Compare the
+    current .cpp hashes against the last conversion's snapshot; a difference
+    is a loud warning so the author decides whether it is intended.
+    """
+    snap = cpp_candidates / GEN_SNAPSHOT
+    if not snap.exists():
+        return
+    try:
+        prev = json.loads(snap.read_text())
+    except (OSError, ValueError):
+        return
+    cur = _hash_cpp_tree(cpp_candidates)
+    changed = []
+    for rel, h in sorted(cur.items()):
+        if prev.get(rel) != h:
+            changed.append(rel)
+    for rel in sorted(prev):
+        if rel not in cur:
+            changed.append(f"{rel} (removed)")
+    if changed:
+        log.warn(
+            f"Generated .cpp changed vs last conversion ({len(changed)} files): "
+            f"{', '.join(changed[:8])}{' ...' if len(changed) > 8 else ''}")
+
+
+def _write_gen_snapshot(cpp_candidates: Path) -> None:
+    """Persist the current .cpp hashes as the baseline for the next run."""
+    (cpp_candidates / GEN_SNAPSHOT).write_text(
+        json.dumps(_hash_cpp_tree(cpp_candidates), indent=0, sort_keys=True))
 
 
 def run(ctx, reset: bool = False, force: bool = False,
@@ -80,11 +130,14 @@ def run(ctx, reset: bool = False, force: bool = False,
     if force and cpp_candidates.exists():
         log.info(f"--force: removing old cpp_candidates/ ...")
         shutil.rmtree(cpp_candidates)
+    else:
+        _check_gen_snapshot(cpp_candidates)
 
     # Run pipeline
     pipeline_log = convert_project.run_pipeline(sources, cpp_candidates, cfg,
                                                 timeout=timeout)
     convert_project.organize_pipeline_output(cpp_candidates, stem_to_subdir)
+    _write_gen_snapshot(cpp_candidates)
     done_sentinel.touch()
 
     # Parse & mark failures

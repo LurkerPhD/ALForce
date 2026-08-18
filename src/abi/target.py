@@ -333,6 +333,7 @@ _CLIB_MISC: FrozenSet[str] = frozenset({
 "localeconv", "newlocale", "sched_get_priority_max", "sched_get_priority_min", "sched_getaffinity", "sched_getcpu", "sched_getparam",
 "sched_getscheduler", "sched_rr_get_interval", "sched_setaffinity", "sched_setparam", "sched_setscheduler",
 "sched_yield", "select", "setlocale", "sigabbrev_np", "sigdescr_np",
+"splice", "tee", "vmsplice",   # <fcntl.h> Linux syscalls (NASTRAN q4bmgd)
 "strfromd", "strfromf", "strfromf128", "strfromf32", "strfromf32x",
 "strfromf64", "strfromf64x", "strfroml", "timer_create", "timer_delete",
 "timer_getoverrun", "timer_gettime", "timer_settime", "unshare", "uselocale",
@@ -437,5 +438,4 @@ class AbiTarget:
 # ── Default target (gfortran on Linux) ────────────────────────────
 
 DEFAULT_TARGET = AbiTarget()
-
 

@@ -34,17 +34,19 @@ class HIRValidationPass(Pass):
 
 
 class HIRPreLoweringValidationPass(HIRValidationPass):
-    """Pre-lowering HIR gate — structural checks + H007 name resolution.
+    """Pre-lowering HIR gate — structural checks + H007/H008 resolution.
 
-    Runs at the end of Phase 3 (pipeline position 29, audit C4) when the
-    scoped symbol table and external-module map are populated, so it can
-    additionally enforce that every variable reference in the HIR resolves
-    (audit 3.5 H007) — the gate that lets lowering read symbol fields
-    without "missing symbol → default" fallbacks.
+    Runs at the end of Phase 3 (pipeline position 31, audit C4) when the
+    scoped symbol table, external-module map and expression semantic types
+    (ExprTypeResolutionPass) are populated, so it can additionally enforce
+    that every variable reference resolves (H007) and every expression
+    carries a semantic type (H008) — the gates that let lowering read
+    symbol/expression fields without "missing → default" fallbacks (audit
+    3.5).
     """
 
     name = "hir-pre-lowering-gate"
-    description = "Validate HIR structure + resolve every variable reference before lowering"
+    description = "Validate HIR structure + resolve names (H007) and expression types (H008) before lowering"
     requires: Set[str] = {"hir_units", "global_symbols",
                           "external_module_use"}
 
@@ -53,7 +55,8 @@ class HIRPreLoweringValidationPass(HIRValidationPass):
         for d in validate_hir_units(
                 ctx.hir_units or [],
                 symbols=ctx.global_symbols,
-                external_module_use=ctx.external_module_use):
+                external_module_use=ctx.external_module_use,
+                check_expr_types=True):
             dc.emit(d)
         if dc.has_errors:
             return PassResult.failure(dc, partial_output=input_data)

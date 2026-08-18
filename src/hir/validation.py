@@ -18,12 +18,14 @@ from src.diagnostics import Diagnostic
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
     HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
+    HirExpr, HirFunctionCall, HirArrayConstructor, HirBinaryOp, HirUnaryOp,
 )
 
 
 def validate_hir_units(units: List[HirUnit],
                        symbols=None,
-                       external_module_use=None) -> List[Diagnostic]:
+                       external_module_use=None,
+                       check_expr_types=False) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
@@ -35,6 +37,10 @@ def validate_hir_units(units: List[HirUnit],
     or via ``external_module_use`` for USE-imported names of native modules.
     This is the structural gate that lets lowering read symbol fields without
     defensive "symbol missing → default" fallbacks (audit 3.5).
+
+    When ``check_expr_types`` is set, H008 also runs: every HIR expression
+    must carry a non-None ``cpp_type`` (filled by ExprTypeResolutionPass) —
+    the semantic-type completeness gate (audit 3.5 H008).
     """
     diags: List[Diagnostic] = []
     for hu in units:
@@ -42,12 +48,76 @@ def validate_hir_units(units: List[HirUnit],
         if symbols is not None:
             diags.extend(_validate_names(
                 hu, symbols, external_module_use or {}))
+        if check_expr_types:
+            diags.extend(_validate_expr_types(hu))
         for child in getattr(hu, 'contains', []):
             if symbols is not None:
                 diags.extend(_validate_names(
                     child, symbols, external_module_use or {}))
-            diags.extend(validate_hir_units([child]))
+            diags.extend(validate_hir_units(
+                [child], check_expr_types=check_expr_types))
     return diags
+
+
+def _validate_expr_types(hu: HirUnit) -> List[Diagnostic]:
+    """H008: every HIR expression in *hu* has a non-None semantic cpp_type.
+
+    ExprTypeResolutionPass fills ``HirExpr.cpp_type`` from the pass-layer
+    authorities right before this gate; an expression left None is a gap the
+    pass could not resolve — never a silently-defaulted type during lowering.
+    """
+    from dataclasses import fields, is_dataclass
+
+    diags: List[Diagnostic] = []
+    for stmt in hu.body:
+        for node in _iter_hir_exprs(stmt):
+            if node.cpp_type is None:
+                if _is_h008_exempt(node):
+                    continue
+                diags.append(_diag(
+                    "H008",
+                    f"unit '{hu.name}' contains an untyped expression "
+                    f"({type(node).__name__}): ExprTypeResolutionPass left "
+                    f"cpp_type=None"))
+    return diags
+
+
+def _is_h008_exempt(node) -> bool:
+    """Documented H008 exemptions.
+
+    - Intrinsic calls: their result type lives in the runtime/intrinsic
+      domain and is resolved during lowering, not by the semantic pass.
+    - Empty array constructors: an expanded placeholder with no elements
+      from which to derive an element type.
+    - Binary/unary operations over an exempt operand: their result kind
+      depends on the exempt operand's runtime-domain type (e.g. ``size(a)-1``).
+    """
+    if isinstance(node, HirFunctionCall) and node.is_intrinsic:
+        return True
+    if isinstance(node, HirArrayConstructor) and not node.elements:
+        return True
+    if isinstance(node, HirBinaryOp):
+        return _is_h008_exempt(node.left) or _is_h008_exempt(node.right)
+    if isinstance(node, HirUnaryOp):
+        return _is_h008_exempt(node.operand)
+    return False
+
+
+def _iter_hir_exprs(node):
+    """Yield every HirExpr node (and nested) in *node* (pre-order)."""
+    from dataclasses import fields, is_dataclass
+
+    if isinstance(node, HirExpr):
+        yield node
+    if is_dataclass(node):
+        for f in fields(node):
+            val = getattr(node, f.name)
+            if isinstance(val, list):
+                for v in val:
+                    if is_dataclass(v):
+                        yield from _iter_hir_exprs(v)
+            elif is_dataclass(val):
+                yield from _iter_hir_exprs(val)
 
 
 def _validate_names(hu: HirUnit, symbols, external_module_use) -> List[Diagnostic]:

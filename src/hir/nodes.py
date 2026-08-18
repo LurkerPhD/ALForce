@@ -594,8 +594,18 @@ class HirNullify(HirStmt):
 
 @dataclass
 class HirExpr:
-    """Base class for HIR expressions.  Every expression has a
-    fully-resolved ``cpp_type``."""
+    """Base class for HIR expressions.
+
+    ``cpp_type`` is the expression's **Fortran semantic type** (kind / width /
+    array-ness), filled by ``ExprTypeResolutionPass`` before the pre-lowering
+    gate and enforced non-None by H008 (audit 3.5 / H008 plan §3).  It holds
+    the *semantic* type only — emission-form decisions (COMMON ``common_ref``
+    wrapping, Cray-pointee dereference, hidden length parameters, ``f2c_double``
+    vs ``f2c_r8`` ABI width) are lowering/ABI concerns and are NOT encoded
+    here.  Exception: a HOLLERITH literal's *target* type (REAL*8 etc.) is
+    written by char_to_hollerith / hollerith_resolve_pass in Phase 4,
+    overwriting the default-integer semantic type set at the gate.
+    """
     cpp_type: Optional[CppType] = None
     source_loc: Any = None  # SourceLocation for diagnostics / source mapping
 

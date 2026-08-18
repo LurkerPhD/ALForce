@@ -688,8 +688,6 @@ class LowerToCppIRPass(Pass):
                     extern_blocks.extend(blocks)
             except Exception as e:
                 errors.append((source_path, f"HIR lowering: {e}"))
-                import traceback
-                traceback.print_exc()
                 continue
         return extern_blocks
 

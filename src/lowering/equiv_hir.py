@@ -3048,7 +3048,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
                        symtab=None,
                        int_width: int = 4,
                        common_member_dims: dict = None,
-                       diagnostics=None,
                        equiv_data_inits: dict = None) -> bool:
     """Emit EQUIVALENCE reference aliases as CppExprStmts.
 
@@ -3064,7 +3063,6 @@ def emit_equiv_aliases(body_stmts: List[CppStatement],
         symtab: Scoped symbol table for lookups (innermost-first).
         int_width: Integer width in bytes.
         common_member_dims: Dict of COMMON member dimension info.
-        diagnostics: DiagnosticCollector for error reporting.
         equiv_data_inits: DATA-init values for group members (lowercased
             Fortran name → rendered C++ value).  Applied to the shared char
             buffer as a compile-time initializer so the value exists even

@@ -59,7 +59,25 @@ class ScopedSymbolTable:
     # ── Scope management ──────────────────────────────────────────
 
     def enter_scope(self, unit_name: str = "") -> None:
-        """Push a new scope for *unit_name* and make it the current unit."""
+        """Push a new scope for *unit_name* and make it the current unit.
+
+        The per-unit scope dict is keyed by the unit NAME alone (the original
+        design assumed unique unit names).  Cross-file internal subprograms
+        may share a name (MYSTRAN has three CONTAINS ``GET_MAX_MIN_ABS`` in
+        different host units); a second registration must not REPLACE the
+        first unit's scope or the first host's local declarations (e.g. its
+        ``ll``) vanish from the shared dict and H007 reports them unresolved.
+        Reuse the existing dict so declarations accumulate — the same-named
+        units never reference each other's locals (host association only
+        reaches the enclosing host), so accumulation is safe.
+        """
+        existing = self._unit_scope.get(unit_name.lower()) \
+            if unit_name else None
+        if existing is not None:
+            self._scopes.append(existing)
+            self._scope_units.append(unit_name or "")
+            self._current_unit = unit_name.lower() or self._current_unit
+            return
         self._scopes.append({})
         self._scope_units.append(unit_name or "")
         if unit_name:

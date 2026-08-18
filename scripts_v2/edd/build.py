@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import bench
 from . import log
+from . import reconcile
 
 
 def _purge_stale_module_files(ctx) -> None:
@@ -61,6 +62,14 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     deleted; make reuses every unchanged object.  *incremental_override*
     forces the WIP-only incremental mode regardless of ``ctx.incr``.
     """
+    # Every C++-involving build consumes cpp_candidates output.  All flows
+    # (edd_loop, find_bad_apples) funnel through this single choke point,
+    # so the staleness check lives here instead of each flow remembering to
+    # call reconcile: purge + reconvert when src/ .py or runtime .h is newer
+    # than cpp_candidates, before make ever reads a stale .cpp.  No-op when
+    # the output is fresh.
+    reconcile.check_and_reconcile(ctx)
+
     builder = ctx.builder
     state = {'stem_status': ctx.stem_status}
 

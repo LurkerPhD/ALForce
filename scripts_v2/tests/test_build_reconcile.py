@@ -1,0 +1,105 @@
+"""Tests for cpp_candidates staleness reconciliation before mixed builds.
+
+Every mixed C++/Fortran build funnels through ``build.build_and_bench``
+(edd_loop and find_bad_apples both call it), so the cpp_candidates
+freshness check must live there — otherwise a flow that does not remember
+to call ``reconcile`` itself would build stale .cpp output.
+"""
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from edd import build  # noqa: E402
+from edd import reconcile  # noqa: E402
+
+
+def test_build_and_bench_reconciles_before_build(tmp_path, monkeypatch):
+    """build_and_bench reconciles cpp_candidates staleness BEFORE the build
+    consumes it, so every flow (edd_loop, find_bad_apples) gets the check
+    even when the flow itself does not call reconcile."""
+    calls = []
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return False, 'fail'  # stop before the benchmark stage
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        stem_status = {'Source/a.f90': 'PASS'}
+        builder = Builder()
+        deps = None
+        module_dirs = []
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        args = Args()
+        fflags = []
+        cxxflags = []
+
+    def fake_reconcile(ctx):
+        calls.append('reconcile')
+        return False
+
+    monkeypatch.setattr(build.reconcile, 'check_and_reconcile', fake_reconcile)
+    ok, _out, _details, _elapsed = build.build_and_bench(
+        Ctx(), clean=False, prev_converted=None, incremental_override=False)
+    assert not ok
+    assert calls == ['reconcile', 'build']
+
+
+def test_reconcile_reconverts_when_src_newer(tmp_path, monkeypatch):
+    """src/ .py newer than cpp_candidates → stale output is purged and
+    reconverted (f2c.run) so the next build consumes fresh .cpp.
+
+    PROJECT_ROOT is monkeypatched to the tmp project so the check globs
+    only the scratch ``src/`` tree — never the real repository.
+    """
+    from edd import config as cfg_mod
+
+    root = tmp_path / 'proj'
+    src = root / 'src' / 'passes'
+    src.mkdir(parents=True)
+    (src / 'pipeline_def.py').write_text('x')
+    (src / 'pipeline_def.py').touch()  # now
+    monkeypatch.setattr(cfg_mod, 'PROJECT_ROOT', root)
+
+    cpp = root / 'cpp_candidates'
+    cpp.mkdir()
+    (cpp / 'a.cpp').write_text('int a;')
+    (cpp / '_pipeline_done').touch()
+    old = time.time() - 1000
+    for p in (cpp / 'a.cpp', cpp / '_pipeline_done'):
+        os.utime(p, (old, old))
+
+    calls = []
+
+    class Builder:
+        def _regenerate_makefiles(self, *a, **k):
+            calls.append('makefiles')
+
+    class Args:
+        pass
+
+    class Ctx:
+        builder = Builder()
+        build_curr = root
+        cpp_candidates = cpp
+        fflags = []
+        cxxflags = []
+        args = Args()
+
+        def pass_wip_set(self):
+            return set()
+
+    monkeypatch.setattr(reconcile.f2c, 'run',
+                        lambda ctx, **kw: calls.append('f2c'))
+
+    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert calls == ['f2c', 'makefiles']
+    assert not cpp.exists()  # purged before reconvert

@@ -547,7 +547,10 @@ class FortranParser(_ExprMixin):
             stmt = self.parse_statement()
             if stmt is not None:
                 self._attach_label_and_name(stmt, label, construct_name, body)
-                body.append(stmt)
+                if isinstance(stmt, (list, tuple)):
+                    body.extend(stmt)
+                else:
+                    body.append(stmt)
             else:
                 if label:
                     # Labeled END statement (e.g. "99 END PROGRAM name").
@@ -4303,6 +4306,49 @@ class FortranParser(_ExprMixin):
 
         return self._parse_forall_body(indices, mask)
 
+    def parse_block_construct(self):
+        """Parse a Fortran BLOCK ... END BLOCK construct.
+
+        A BLOCK construct introduces a new scoping unit (F2008 8.1.4); its
+        local declarations are block-scoped in Fortran but DeepF2C flattens
+        them into the enclosing unit (the existing COMMON/DO/IF handling has
+        no block scoping either).  Return the inner statements as a list so
+        the declarations reach ast_to_hir / symbol collection — previously
+        BLOCK was treated as an unknown statement and its body was dropped,
+        leaving H007 to report the block locals as unresolved (MYSTRAN
+        LK1/L1A/LOADC.f03).
+        """
+        self.advance()  # consume BLOCK
+        stmts = []
+        while self.peek().kind != TokenKind.EOF:
+            self.skip_eol()
+            if self.peek().kind == TokenKind.EOF:
+                break
+            # END BLOCK (optionally labeled / with a construct name) ends the
+            # block; a bare END also terminates it in implied-program mode.
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "END":
+                save = self.pos
+                self.advance()
+                if self.peek().kind == TokenKind.KEYWORD \
+                        and self.peek().value.upper() == "BLOCK":
+                    self.advance()
+                    self.skip_to_eol()
+                    return stmts
+                self.pos = save
+                # A bare END here is an error in valid Fortran; stop parsing
+                # the block and let the outer loop handle it.
+                return stmts
+            stmt = self.parse_statement()
+            if stmt is not None:
+                if isinstance(stmt, (list, tuple)):
+                    stmts.extend(stmt)
+                else:
+                    stmts.append(stmt)
+            else:
+                self.skip_to_eol()
+        return stmts
+
     def _parse_forall_indices(self) -> tuple:
         """Parse FORALL index triplets and the optional mask expression."""
         indices = []
@@ -5128,6 +5174,7 @@ _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
 _KEYWORD_DISPATCH = {
     "STRUCTURE": "parse_structure_block",
     "RECORD": "parse_record_declaration",
+    "BLOCK": "parse_block_construct",
     "DIMENSION": "parse_dimension",
     "COMMON": "parse_common",  # returns list; callers must handle
     "ENTRY": "parse_entry",
@@ -5176,7 +5223,7 @@ _ASSIGNMENT_KEYWORDS = frozenset((
     "FORMAT", "WHERE", "FORALL", "SELECT", "ALLOCATE", "DEALLOCATE",
     "NULLIFY", "ASSIGN", "ENTRY", "NAMELIST", "ELSE", "ELSEIF", "ENDIF",
     "ENDDO", "CASE", "CONTAINS", "USE", "INCLUDE", "TYPE",
-    "DOUBLECOMPLEX", "STRUCTURE", "RECORD",
+    "DOUBLECOMPLEX", "STRUCTURE", "RECORD", "BLOCK",
 ))
 
 # Type keywords usable as array-assignment variable names (TYPE(1) = expr).

@@ -53,6 +53,126 @@ def test_build_and_bench_reconciles_before_build(tmp_path, monkeypatch):
     assert calls == ['reconcile', 'build']
 
 
+def test_build_and_bench_converts_when_candidates_missing(tmp_path, monkeypatch):
+    """build_and_bench (find_bad_apples' build path) triggers the f2c
+    pipeline when cpp_candidates is missing — a fresh target must not
+    silently build every stem from Fortran."""
+    calls = []
+    assert not (tmp_path / 'cpp_candidates').exists()
+
+    class Builder:
+        def _build_mixed(self, *a, **k):
+            calls.append('build')
+            return False, 'fail'  # stop before the benchmark stage
+
+    class Args:
+        jobs = 4
+
+    class Ctx:
+        stem_status = {'Source/a.f90': 'PASS'}
+        builder = Builder()
+        deps = None
+        module_dirs = []
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        args = Args()
+        fflags = []
+        cxxflags = []
+
+    def fake_f2c_run(ctx, **kw):
+        calls.append('f2c')
+
+    monkeypatch.setattr(reconcile.f2c, 'run', fake_f2c_run)
+    ok, _out, _details, _elapsed = build.build_and_bench(
+        Ctx(), clean=False, prev_converted=None, incremental_override=False)
+    assert not ok
+    assert calls == ['f2c', 'build']
+
+
+def test_check_and_reconcile_converts_when_candidates_missing(tmp_path,
+                                                              monkeypatch):
+    """cpp_candidates missing → reconcile self-triggers the f2c pipeline
+    instead of returning early (a build would otherwise consume nothing
+    and every stem falls back to Fortran)."""
+    calls = []
+    assert not (tmp_path / 'cpp_candidates').exists()
+
+    class Args:
+        pass
+
+    class Ctx:
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+        args = Args()
+
+        def pass_wip_set(self):
+            return set()
+
+    monkeypatch.setattr(reconcile.f2c, 'run',
+                        lambda ctx, **kw: calls.append('f2c'))
+
+    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert calls == ['f2c']
+
+
+def test_check_and_reconcile_converts_when_candidates_empty(tmp_path,
+                                                            monkeypatch):
+    """cpp_candidates exists but has no output (no .cpp, no sentinel —
+    e.g. an interrupted reconvert) → reconcile self-triggers f2c."""
+    calls = []
+    (tmp_path / 'cpp_candidates').mkdir()
+
+    class Args:
+        pass
+
+    class Ctx:
+        build_curr = tmp_path
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+        args = Args()
+
+        def pass_wip_set(self):
+            return set()
+
+    monkeypatch.setattr(reconcile.f2c, 'run',
+                        lambda ctx, **kw: calls.append('f2c'))
+
+    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert calls == ['f2c']
+
+
+def test_check_and_reconcile_skips_convert_when_candidates_ready(tmp_path,
+                                                                 monkeypatch):
+    """cpp_candidates with pipeline output (sentinel present) → no f2c
+    conversion; the normal staleness path runs."""
+    calls = []
+    cpp = tmp_path / 'cpp_candidates'
+    cpp.mkdir()
+    (cpp / '_pipeline_done').touch()
+
+    class Args:
+        pass
+
+    class Ctx:
+        build_curr = tmp_path
+        cpp_candidates = cpp
+        fflags = []
+        cxxflags = []
+        args = Args()
+
+        def pass_wip_set(self):
+            return set()
+
+    monkeypatch.setattr(reconcile.f2c, 'run',
+                        lambda ctx, **kw: calls.append('f2c'))
+
+    assert reconcile.check_and_reconcile(Ctx()) is False
+    assert calls == []
+
+
 def test_reconcile_reconverts_when_src_newer(tmp_path, monkeypatch):
     """src/ .py newer than cpp_candidates → stale output is purged and
     reconverted (f2c.run) so the next build consumes fresh .cpp.

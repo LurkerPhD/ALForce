@@ -208,20 +208,10 @@ class FortranASTToHIRPass(Pass):
             return
         ret_type = unit.get("return_type", "")
         ret_kind = unit.get("return_kind", 0)
-        if ret_type == "INTEGER":
-            hir.return_type = CppFundamentalType(
-                "f2c_integer", ret_kind if ret_kind > 0 else 4)
-        elif ret_type in ("REAL",):
-            hir.return_type = CppFundamentalType(
-                "f2c_real", ret_kind if ret_kind > 0 else 4)
-        elif ret_type in ("COMPLEX",):
-            hir.return_type = CppFundamentalType(
-                "f2c_complex", (ret_kind if ret_kind > 0 else 4) * 2)
+        if ret_type in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"):
+            hir.return_type = self._scalar_cpp_type(ret_type, ret_kind)
         elif ret_type in ("DOUBLE PRECISION", "DOUBLE"):
-            hir.return_type = CppFundamentalType("f2c_double", 8)
-        elif ret_type == "LOGICAL":
-            hir.return_type = CppFundamentalType(
-                "f2c_logical", ret_kind if ret_kind > 0 else 4)
+            hir.return_type = self._scalar_cpp_type(ret_type, 0)
         elif ret_type.upper().startswith("CHARACTER"):
             import re
             if re.match(r'CHARACTER\*\(?\*\)?', ret_type, re.IGNORECASE):
@@ -238,6 +228,28 @@ class FortranASTToHIRPass(Pass):
             # No explicit return type — scan body declarations for a variable
             # matching the function (or RESULT) name.
             hir.return_type = self._return_type_from_body_decl(unit)
+
+    def _scalar_cpp_type(self, var_type: str, kind: int) -> CppType:
+        """Map a scalar Fortran declaration to CppType via the type-mapping
+        authority (src/type_mapping.py).
+
+        FUNCTION return-type resolution must never hand-build
+        CppFundamentalType names: the kind/flag-aware Fortran→C++ table lives
+        in src/type_mapping.py (e.g. REAL with kind=8 → ``f2c_r8``, an
+        8-byte double).  Hand-built names drift — REAL+kind=8 emitted as
+        ``f2c_real`` (4-byte float in the default i4 config) corrupts the ABI
+        when a native-Fortran caller reads an 8-byte double return value.
+        """
+        from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+        from src.ast_nodes import FortranType
+        file_flags = flags_for_file(self._ctx, getattr(self, '_current_file_id', ''))
+        flags = TypeMappingFlags(
+            int_width=file_flags.int_width,
+            real_width=file_flags.real_width,
+            compiler=file_flags.compiler,
+        )
+        return fortran_to_cpp_type(
+            FortranType.from_decl(var_type, kind, 0), flags)
 
     def _return_type_from_body_decl(self, unit) -> Optional[CppType]:
         """Resolve a FUNCTION return type from its body declarations."""
@@ -262,24 +274,11 @@ class FortranASTToHIRPass(Pass):
                     elif not char_len or char_len == 0:
                         char_len = 1
                     return CppStringType(length=char_len)
-                if var_type == "INTEGER":
-                    vkind = vi.get("kind", 0)
-                    return CppFundamentalType(
-                        "f2c_integer", vkind if vkind > 0 else 4)
-                if var_type == "REAL":
-                    vkind = vi.get("kind", 0)
-                    return CppFundamentalType(
-                        "f2c_real", vkind if vkind > 0 else 4)
-                if var_type == "COMPLEX":
-                    vkind = vi.get("kind", 0)
-                    return CppFundamentalType(
-                        "f2c_complex", (vkind if vkind > 0 else 4) * 2)
+                if var_type in ("INTEGER", "REAL", "COMPLEX", "LOGICAL"):
+                    vkind = item.get("kind", 0) or vi.get("kind", 0)
+                    return self._scalar_cpp_type(var_type, vkind)
                 if var_type in ("DOUBLE PRECISION", "DOUBLE"):
-                    return CppFundamentalType("f2c_double", 8)
-                if var_type == "LOGICAL":
-                    vkind = vi.get("kind", 0)
-                    return CppFundamentalType(
-                        "f2c_logical", vkind if vkind > 0 else 4)
+                    return self._scalar_cpp_type(var_type, 0)
         return None
 
     def _precollect_param_values(self, body_nodes) -> None:

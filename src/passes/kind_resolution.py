@@ -29,6 +29,7 @@ from typing import Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp,
+    HirUnitKind,
 )
 from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
@@ -130,12 +131,17 @@ class KindResolutionPass(Pass):
             if kind is None:
                 continue
             stmt.kind = kind
-            self._retype_declaration(stmt, kind, gs, flags, ctx, unit_name)
+            self._retype_declaration(stmt, kind, gs, flags, ctx, unit_name, hu)
 
     def _retype_declaration(self, stmt: HirDeclaration, kind: int, gs,
                             flags: TypeMappingFlags, ctx: PassContext,
-                            unit_name: str) -> None:
+                            unit_name: str, hu) -> None:
         """Rewrite each declared symbol's cpp_type for the resolved kind."""
+        result_names: set = set()
+        if hu.kind == HirUnitKind.FUNCTION:
+            result_names.add(hu.name.lower())
+            if hu.result_name:
+                result_names.add(hu.result_name.lower())
         for sym in stmt.variables:
             ft = sym.fortran_type
             if not ft:
@@ -153,6 +159,14 @@ class KindResolutionPass(Pass):
             gsym = gs.get(sym.name.lower())
             if gsym is not None:
                 gsym.cpp_type = new_type
+            # Keep the FUNCTION's own return type consistent with its re-typed
+            # result declaration: lowering reads ``hu.return_type`` directly
+            # for the C++ signature and return variable (the result decl is
+            # not lowered as a local), so a stale default type would desync
+            # from the re-typed declaration — e.g. ``REAL(DOUBLE) :: F`` with
+            # DOUBLE=8 must give an 8-byte return (f2c_r8), not f2c_real.
+            if sym.name.lower() in result_names:
+                hu.return_type = new_scalar
             # ModuleUsePass snapshots each module variable's type BEFORE this
             # pass resolves the kind selector, so its ``module_vars`` /
             # ``external_module_use`` entries still carry the default (4-byte)

@@ -69,6 +69,14 @@ class LowerContext:
     array_result_functions: Set[str] = field(default_factory=set)
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file)
 
+    # ── Assumed-char-return call materialization (expression context) ──
+    # Per-body list of (temp_name, temp_type, call_expr) registered while
+    # lowering a CHARACTER*(*) return call without an assignment target.
+    # The body lowerers (_lower_body / _lower_hir_body) flush these as
+    # [temp_decl, call_stmt] immediately before the enclosing statement.
+    pending_char_ret: List[Tuple[str, Any, Any]] = field(default_factory=list)
+    char_ret_temp_counter: int = 0  # per-unit counter for unique temp names
+
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 
@@ -1710,21 +1718,94 @@ def _lower_func_ptr_call(name: str, args_with_len, ctx: LowerContext) -> CppExpr
         ptr_name=ptr_name, return_type=ret_type,
         n_args=max(len(args_with_len), 1), call_args=args_with_len)
 
+def _char_ret_result_len(raw_args, ctx: LowerContext) -> Optional[int]:
+    """Statically-known result length for a CHARACTER*(*) return call.
+
+    The common pattern is ``character(len=len(param)) result`` — the result
+    length equals LEN(actual argument).  The first CHARACTER actual
+    argument's static length is the authority when it is a fixed-length
+    variable; None when not statically known (the caller then keeps the
+    historical fallback rather than guessing a width).
+    """
+    if not raw_args:
+        return None
+    first = getattr(raw_args[0], 'expr', raw_args[0])
+    if hasattr(first, 'name'):
+        sym = ctx.global_symbols.get(first.name.lower())
+        if sym is not None and isinstance(sym.cpp_type, CppStringType):
+            ln = getattr(sym.cpp_type, 'length', 0)
+            if isinstance(ln, int) and ln > 0:
+                return ln
+    return None
+
+
+def _char_ret_temp_name(name: str, ctx: LowerContext) -> str:
+    """Unique per-unit temporary buffer name for a CHARACTER*(*) return call."""
+    n = ctx.char_ret_temp_counter
+    ctx.char_ret_temp_counter = n + 1
+    return f"_f2c_retbuf_{name}_{n}"
+
+
+def _char_ret_prelude(pending) -> List[CppStatement]:
+    """Build ``[temp_decl, call_stmt, ...]`` for pending char-ret calls."""
+    from src.cpp_ir.nodes import CppVarDecl, CppExprStmt
+    stmts: List[CppStatement] = []
+    for temp_name, temp_type, call_expr in pending:
+        stmts.append(CppVarDecl(name=temp_name, type=temp_type))
+        stmts.append(CppExprStmt(expr_obj=call_expr))
+    return stmts
+
+
 def _lower_char_ret_call(name: str, args_with_len, ret_target_name,
-                         ctx: LowerContext) -> None:
-    """Append hidden result buffer + length for a CHARACTER*(*) return."""
+                         ctx: LowerContext, result_len=None
+                         ) -> Optional[CppExpression]:
+    """Prepend the hidden result buffer + length for a CHARACTER*(*) return.
+
+    gfortran ABI places the hidden result buffer + length FIRST, before the
+    visible arguments (``f_(char* retbuf, size_t retlen, <args>...)``).  With
+    an assignment target the caller passes its own buffer; in an expression
+    context a function-scoped temporary buffer is registered (and returned as
+    the expression value), with the call statement flushed by the enclosing
+    body lowerer.
+    """
     from src.cpp_ir.expressions import CppStaticCast as _CppStaticCast
     if ret_target_name:
-        args_with_len.append(CppDataRef(inner=CppVariableRef(name=ret_target_name)))
-        args_with_len.append(_CppStaticCast(
-            inner=CppFunctionCall(name=f"{ret_target_name}.capacity", args=[]),
-            target_type="f2c_len"))
-    else:
-        # Expression context without LHS: use a temporary buffer.
-        # This is a fallback — the caller should provide ret_target_name.
-        _buf_name = f"_f2c_retbuf_{name}"
-        args_with_len.append(CppVariableRef(name=_buf_name))
-        args_with_len.append(CppLiteral(value="0"))
+        ret_args = [
+            CppDataRef(inner=CppVariableRef(name=ret_target_name)),
+            _CppStaticCast(
+                inner=CppFunctionCall(
+                    name=f"{ret_target_name}.capacity", args=[]),
+                target_type="f2c_len"),
+        ]
+        args_with_len[0:0] = ret_args
+        return None
+    if not (result_len and result_len > 0):
+        # Result length is not statically known — keep the historical
+        # fallback (the caller must provide the buffer).  A silently wrong
+        # width-1 type is forbidden by the char-len invariant.
+        args_with_len[0:0] = [
+            CppVariableRef(name=f"_f2c_retbuf_{name}"),
+            CppLiteral(value="0"),
+        ]
+        return None
+    # Expression context without LHS: materialize a function-scoped temporary
+    # buffer (sized to the result length) and return its reference as the
+    # expression value.  The body lowerer emits the declaration + call
+    # statement immediately before the enclosing statement.
+    temp_name = _char_ret_temp_name(name, ctx)
+    temp_type = CppStringType(length=result_len)
+    ret_args = [
+        CppDataRef(inner=CppVariableRef(name=temp_name)),
+        _CppStaticCast(
+            inner=CppFunctionCall(name=f"{temp_name}.capacity", args=[]),
+            target_type="f2c_len"),
+    ]
+    args_with_len[0:0] = ret_args
+    mod_name = ctx.module_proc_map.get(name, "")
+    ctx.pending_char_ret.append(
+        (temp_name, temp_type,
+         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)))
+    return CppVariableRef(name=temp_name)
 
 def _lower_array_ret_call(name: str, args_with_len, ret_target_name) -> None:
     """Append hidden result pointer for an array-valued function return."""
@@ -1787,7 +1868,11 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
 
     # ── CHARACTER*(*) return: add hidden result buffer + length ──
     if name in ctx.assumed_char_returns:
-        _lower_char_ret_call(name, args_with_len, ret_target_name, ctx)
+        temp_ref = _lower_char_ret_call(
+            name, args_with_len, ret_target_name, ctx,
+            result_len=_char_ret_result_len(raw_args, ctx))
+        if temp_ref is not None:
+            return temp_ref
 
     # ── Array-valued function return: add hidden result pointer ──
     if name in ctx.array_result_functions:

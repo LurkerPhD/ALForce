@@ -42,6 +42,7 @@ from src.lowering.expr_hir import (
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
+    _char_ret_prelude,
 )
 from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
@@ -889,13 +890,25 @@ def _lower_body(body_stmts: list, hu, ctx: LowerContext,
                 ) -> List[CppStatement]:
     """Lower a list of HIR body statements to CppStatement list."""
     result: List[CppStatement] = []
-    for stmt in body_stmts:
-        r = lower_stmt(stmt, hu, ctx, declared, call_lowerer, flow_info)
-        if r:
-            if isinstance(r, list):
-                result.extend(r)
-            else:
-                result.append(r)
+    # This body's own pending-char-ret scope: nested bodies (IF/DO branches)
+    # get their own scope so an expression materialized in a parent statement
+    # (e.g. an IF condition) is flushed before that statement, never inside a
+    # nested branch.
+    saved_pending = ctx.pending_char_ret
+    ctx.pending_char_ret = []
+    try:
+        for stmt in body_stmts:
+            r = lower_stmt(stmt, hu, ctx, declared, call_lowerer, flow_info)
+            if ctx.pending_char_ret:
+                result.extend(_char_ret_prelude(ctx.pending_char_ret))
+                ctx.pending_char_ret = []
+            if r:
+                if isinstance(r, list):
+                    result.extend(r)
+                else:
+                    result.append(r)
+    finally:
+        ctx.pending_char_ret = saved_pending
     return result
 
 

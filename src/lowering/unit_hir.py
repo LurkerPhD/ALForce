@@ -123,10 +123,14 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
             name="result",
             type=CppFundamentalType("void", 0),
             is_void_ptr=True, is_assumed_char=False))
-    # Reorder params: move _f2c_len_ (hidden CHARACTER length) to end to
-    # match native Fortran ABI (hidden lengths after all visible args).
-    params = ([p for p in params if not p.name.startswith("_f2c_len_")]
-              + [p for p in params if p.name.startswith("_f2c_len_")])
+    # gfortran ABI order: the hidden CHARACTER result buffer + length are the
+    # FIRST arguments, before the visible parameters (verified against
+    # gfortran dump-tree: ``f_(char* retbuf, size_t retlen, <visible args>,
+    # <visible hidden lengths>)``).  Visible params keep their order, each
+    # assumed-char param followed by its hidden length.
+    ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_"}
+    params = ([p for p in params if p.name in ret_param_names]
+              + [p for p in params if p.name not in ret_param_names])
     finalize_params(params, name, ctx)
     return params
 

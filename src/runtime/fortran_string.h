@@ -829,6 +829,12 @@ inline f2c_integer index(const fstring_view& s, const std::string& sub, bool bac
     return index(s, sub.c_str(), back);
 }
 
+// Overload: fstring<N> + std::string (substring result, e.g. s(i:j))
+template<size_t N>
+inline f2c_integer index(const fstring<N>& s, const std::string& sub, bool back = false) {
+    return index(s, sub.c_str(), back);
+}
+
 // ── SCAN(s, set, back) — find first/last char in set ──
 
 template<size_t N>

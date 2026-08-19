@@ -2334,6 +2334,7 @@ class LowerToCppIRPass(Pass):
                         declared: Dict[str, CppType]) -> List[CppStatement]:
         """Lower a list of HirStmt to CppStatement list."""
         from src.hir.nodes import HirDataStmt
+        from src.lowering.expr_hir import _char_ret_prelude
 
         result: List[CppStatement] = []
         data_stmts: List[CppStatement] = []
@@ -2341,6 +2342,13 @@ class LowerToCppIRPass(Pass):
         for stmt in body_stmts:
             is_data = isinstance(stmt, HirDataStmt)
             r = self._lower_hir_stmt(stmt, hu, ctx, declared)
+            # Flush pending char-ret materializations for THIS statement.
+            # Re-fetch the LowerContext: a statement-function assignment
+            # rebuilds it mid-body, so a captured reference would go stale.
+            lctx = self._build_lower_ctx()
+            if lctx.pending_char_ret:
+                result.extend(_char_ret_prelude(lctx.pending_char_ret))
+                lctx.pending_char_ret = []
             if r:
                 items = r if isinstance(r, list) else [r]
                 if is_data:

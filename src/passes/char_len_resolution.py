@@ -32,7 +32,7 @@ from typing import Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.kind_resolution import _eval_kind_constant
 from src.passes.module_type_snapshots import sync_module_type_snapshots
-from src.hir.nodes import HirDeclaration
+from src.hir.nodes import HirDeclaration, HirUnitKind
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
 
@@ -57,11 +57,14 @@ class CharLenResolutionPass(Pass):
 
     def _resolve_unit(self, hu, ctx: PassContext) -> None:
         key = (hu.file_id, hu.name.lower())
+        result_names = self._result_var_names(hu)
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration) or not stmt.length_name:
                 continue
             length = self._resolve_length(
                 stmt.length_name, stmt.length_inquiry, key, ctx)
+            declares_result = any(
+                sym.name.lower() in result_names for sym in stmt.variables)
             if length is None or length < 1:
                 # The length symbol is not a resolvable named constant — an
                 # automatic-length CHARACTER whose length is a dummy argument,
@@ -70,11 +73,28 @@ class CharLenResolutionPass(Pass):
                 # emits the hidden-length ABI, never a silently wrong width-1
                 # type.
                 self._degrade_assumed(stmt, ctx)
+                if declares_result:
+                    # Keep the unit return type in sync with the result
+                    # declaration: the automatic-length ABI (hidden result
+                    # buffer + length) is exactly the assumed-length one.
+                    hu.return_type = CppStringType(length=-1)
                 continue
             stmt.length = length
             stmt.length_name = ""  # resolved — clear the marker
             for sym in stmt.variables:
                 self._retype_symbol(sym, length, ctx, hu.name.lower())
+            if declares_result:
+                hu.return_type = CppStringType(length=length)
+
+    def _result_var_names(self, hu) -> Set[str]:
+        """Return variable names that are this FUNCTION's result variable."""
+        if hu.kind != HirUnitKind.FUNCTION:
+            return set()
+        names = {hu.name.lower()}
+        result_name = (getattr(hu, 'result_name', '') or '').lower()
+        if result_name:
+            names.add(result_name)
+        return names
 
     def _degrade_assumed(self, stmt: HirDeclaration, ctx: PassContext) -> None:
         """Drop an unresolvable length specifier back to assumed-length.

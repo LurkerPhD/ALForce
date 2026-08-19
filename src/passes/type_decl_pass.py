@@ -219,11 +219,18 @@ class TypeDeclPass(Pass):
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
             elif stmt.procedures:
-                # Abstract interface (no generic name): each procedure is
-                # its own interface — register by procedure name so call
-                # sites / forward declarations resolve it (MYSTRAN
-                # UNIX_TIME.f03 declares INTERFACE FUNCTION C_TIME ...).
+                # Nameless interface (no generic name).  BIND(C) procedures
+                # are the only ones lowered as bare C-symbol calls, so only
+                # those register by procedure name — call sites / forward
+                # declarations resolve them to the C ABI (MYSTRAN
+                # UNIX_TIME.f03 declares INTERFACE FUNCTION C_TIME(TLOC)
+                # BIND(C, NAME='time') ...).  Plain interface blocks
+                # (explicit interfaces for external Fortran procedures)
+                # stay out of interface_map: their call sites keep the
+                # Fortran ABI (F2C_ABI_PROC + f2c_arg), matching how their
+                # definitions are emitted.
                 for p in stmt.procedures:
-                    result.setdefault(p, []).append(p)
+                    if p.lower() in (stmt.bind_c_names or {}):
+                        result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
             self._collect_hir_interfaces(child, result, bind_c_names)

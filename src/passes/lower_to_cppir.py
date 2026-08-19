@@ -50,6 +50,7 @@ from src.lowering.unit_hir import (
     unit_trailing_return as _unit_trailing_return,
     finalize_params as _finalize_params,
 )
+from src.hir.entries import entry_names_of
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -449,11 +450,11 @@ class LowerToCppIRPass(Pass):
                 abi_proc_names.add(emit_abi_func_name(_n))
         entry_names_by_unit: Dict[str, Set[str]] = {}
         for _hu in h_units:
-            _ens = {e.name.lower() for e in _hu.entries}
+            _ens = entry_names_of(_hu)
             if _ens:
                 entry_names_by_unit.setdefault(_hu.name.lower(), set()).update(_ens)
             for _c in getattr(_hu, 'contains', []):
-                _cens = {e.name.lower() for e in _c.entries}
+                _cens = entry_names_of(_c)
                 if _cens:
                     entry_names_by_unit.setdefault(_c.name.lower(), set()).update(_cens)
         for _uname, _var_name, _sym in gs.items_each_scope():
@@ -1484,7 +1485,7 @@ class LowerToCppIRPass(Pass):
         self._current_optional_params = {hp.name.lower() for hp in hu.params
                                          if hp.is_optional}
         self._current_unit_param_names = {hp.name.lower() for hp in hu.params}
-        self._current_entry_names = {e.name.lower() for e in hu.entries}
+        self._current_entry_names = entry_names_of(hu)
         self._current_contained_names = {
             c.name.lower() for c in getattr(hu, 'contains', []) if c.name}
         raw_result_name = getattr(

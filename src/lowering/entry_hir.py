@@ -25,6 +25,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
+from src.hir.entries import entry_names_of
 from src.lowering.stmt_hir import _lower_hir_decl
 from src.lowering.unit_hir import finalize_params
 
@@ -1023,7 +1024,7 @@ def _entry_implicit_unit_vars(hu, ctx, existing_var_names, entry_param_names,
     locals.  ``existing_var_names`` is updated in place.
     """
     decls: List[CppStatement] = []
-    all_entry_names_lower = {e.name.lower() for e in hu.entries}
+    all_entry_names_lower = entry_names_of(hu)
     gs = ctx.global_symbols
     for vname in unit_implicit:
         vname_lower = vname.lower()

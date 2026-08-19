@@ -16,6 +16,7 @@ from typing import Dict, List
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
 from src.cpp_ir.cpp_types import CppStringType as _CppStringType
+from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
@@ -34,48 +35,49 @@ class CallABIClassifierPass(Pass):
     description = "Classify CALL/function argument ABI (scalar/array/char_star/etc.)"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols"}
+    requires: Set[str] = {"hir_units", "global_symbols", "callee_signatures"}
     produces: Set[str] = {"hir_units"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
         gs = ctx.global_symbols
-        unit_names = {hu.name.lower() for hu in h_units if hu.name}
-        for hu in h_units:
-            for entry in getattr(hu, 'entries', []):
-                unit_names.add(entry.name.lower())
+        # ── Callee parameter indexes from CalleeSignaturePass ──
+        # ``ctx.callee_signatures`` (produced by CalleeSignaturePass) is the
+        # authority for every callee's param list / ENTRY flag; deriving the
+        # classification indexes from it avoids re-walking the HIR for the
+        # same name→attribute facts (single source of truth, rule 8).
+        # Contained (lambda) callees are excluded: only top-level units and
+        # ENTRY points participate in ABI classification.  ``all_params``
+        # additionally excludes ENTRY params: dummy-arg detection only looks
+        # at the unit's own params — behaviour preserved from the original
+        # HIR walk.
+        callee_signatures = ctx.callee_signatures or {}
+        unit_names = {name for name, sig in callee_signatures.items()
+                      if not sig.get("is_contained")}
 
-        # Build assumed-char index from HirUnit params (not ctx.assumed_char_params)
         # ac_index[callee_name] = set of param indices that are CHARACTER*(*)
         ac_index: Dict[str, set] = {}
         # Also build full character param index (includes fixed-length CHARACTER)
         # char_index[callee_name] = {param_index: declared_char_len}
         char_index: Dict[str, Dict[int, int]] = {}
-        for hu in h_units:
-            ac_set = {i for i, hp in enumerate(hu.params) if hp.is_assumed_char}
+        all_params: Dict[str, set] = {}
+        for name, sig in callee_signatures.items():
+            if sig.get("is_contained"):
+                continue
+            params = sig.get("params", [])
+            ac_set = {i for i, hp in enumerate(params) if hp.is_assumed_char}
             if ac_set:
-                ac_index[hu.name.lower()] = ac_set
+                ac_index[name] = ac_set
             char_param_dict: Dict[int, int] = {}
-            for i, hp in enumerate(hu.params):
+            for i, hp in enumerate(params):
                 if isinstance(hp.cpp_type, _CppStringType):
                     char_param_dict[i] = hp.cpp_type.length
             if char_param_dict:
-                char_index[hu.name.lower()] = char_param_dict
-            for entry in getattr(hu, 'entries', []):
-                entry_ac = {i for i, hp in enumerate(entry.params) if hp.is_assumed_char}
-                if entry_ac:
-                    ac_index[entry.name.lower()] = entry_ac
-                entry_char_dict: Dict[int, int] = {}
-                for i, hp in enumerate(entry.params):
-                    if isinstance(hp.cpp_type, _CppStringType):
-                        entry_char_dict[i] = hp.cpp_type.length
-                if entry_char_dict:
-                    char_index[entry.name.lower()] = entry_char_dict
-
-        # Collect all unit param names for dummy-arg detection
-        all_params: Dict[str, set] = {}
-        for hu in h_units:
-            all_params[hu.name.lower()] = {hp.name.lower() for hp in hu.params}
+                char_index[name] = char_param_dict
+            # Dummy-arg detection looks at each unit's OWN params — ENTRY
+            # params are not included (matches the original HIR walk).
+            if not sig.get("is_entry"):
+                all_params[name] = {hp.name.lower() for hp in params}
 
         for hu in h_units:
             self._classify_unit(hu, gs, unit_names, all_params, ac_index, char_index)
@@ -89,7 +91,7 @@ class CallABIClassifierPass(Pass):
         gs.set_current_unit(hu.name.lower())
         current_params = {hp.name.lower() for hp in hu.params}
         current_name = hu.name.lower()
-        current_entry_names = {e.name.lower() for e in hu.entries}
+        current_entry_names = entry_names_of(hu)
         # Names used as variables in a definitive variable context (DATA
         # targets, assignment targets, I/O list items, ...).  Call-argument
         # positions are excluded: a name appearing ONLY there may be a

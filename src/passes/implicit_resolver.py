@@ -43,8 +43,9 @@ class ImplicitResolverPass(Pass):
     description = "Apply Fortran implicit typing rules (I-N→INTEGER, etc.)"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map"}
-    produces: Set[str] = {"implicit_types", "global_symbols", "module_use_map"}
+    requires: Set[str] = {"global_symbols", "hir_units", "_cray_pointer_map",
+                          "module_use_map"}
+    produces: Set[str] = {"implicit_types", "global_symbols"}
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()

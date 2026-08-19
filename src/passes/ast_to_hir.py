@@ -1546,15 +1546,25 @@ class FortranASTToHIRPass(Pass):
         raw_dims = vi.get("dimension", [])
         if dims and len(dims) == len(raw_dims):
             # dims are HirDim nodes — convert to the raw-list shape
-            # (int or "lo:hi" string) fortran_to_cpp_type expects.
+            # (int, symbolic string, ":" or [lo, hi] range) that
+            # fortran_to_cpp_type expects.  An explicit (lo:hi) range must
+            # stay a two-element list: flattening it to the bare upper
+            # expression drops the lower bound, and the extent rule
+            # (upper)-(lower)+1 (F2018 8.5.8.3) then computes a wrong,
+            # too-small array (e.g. A(0:meldts-1) → 15 elements instead of
+            # 16, an out-of-bounds write).
             resolved_dims = []
             for d in dims:
                 if d.upper is not None:
-                    resolved_dims.append(int(d.upper))
+                    _upper = int(d.upper)
                 elif d.dim_expr:
-                    resolved_dims.append(d.dim_expr)
+                    _upper = d.dim_expr
                 else:
-                    resolved_dims.append(":")
+                    _upper = ":"
+                if d.lower is not None and d.lower != 1:
+                    resolved_dims.append([d.lower, _upper])
+                else:
+                    resolved_dims.append(_upper)
             raw_dims = resolved_dims
         ft_obj = FortranType.from_decl(var_type, kind, raw_length, raw_dims)
         return fortran_to_cpp_type(ft_obj, flags)

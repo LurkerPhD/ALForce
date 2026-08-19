@@ -266,7 +266,7 @@ BUILTIN_ARG_STRATEGY = {
     "get_environment_variable": "passthrough",
     "exit":           "passthrough_zero",
     "random_number":  "passthrough",
-    "date_and_time":  "deref_array_or_char",
+    "date_and_time":  "deref_array",
     "itime":          "addr_for_scalar",
     "idate":          "addr_for_scalar",
     "getarg":         "passthrough",

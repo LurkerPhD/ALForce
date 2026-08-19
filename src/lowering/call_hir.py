@@ -335,20 +335,23 @@ def _wrap_arg_deref_string(a, ctx: LowerContext, _default=None) -> Tuple[CppExpr
     return (CppDataRef(inner=e), CppStringLen(inner=e))
 
 
-def _wrap_arg_deref_array_or_char(a, ctx: LowerContext, _default=None) -> CppExpression:
-    """Arrays and CHARACTER args get CppDataRef; others passthrough."""
+def _wrap_arg_deref_array(a, ctx: LowerContext, _default=None) -> CppExpression:
+    """Non-CHARACTER arrays get CppDataRef; CHARACTER args pass the fstring
+    object itself so the runtime sees the fixed length N (Fortran fixed-length
+    semantics — write exactly N chars, blank-pad/truncate, no NUL slot); others
+    passthrough."""
     ea = a.expr if hasattr(a, 'expr') else a
     e = _lower_arg_expr(ea, ctx)
     a_gs = ctx.global_symbols.get(ea.name.lower()) if hasattr(ea, 'name') else None
     is_char = a_gs and a_gs.fortran_type and a_gs.fortran_type.upper().startswith("CHARACTER")
-    return CppDataRef(inner=e) if (a_gs and (a_gs.is_array or is_char)) else e
+    return CppDataRef(inner=e) if (a_gs and a_gs.is_array and not is_char) else e
 
 
 _WRAPPERS = {
     "passthrough":          _wrap_arg_passthrough,
     "addr_for_scalar":      _wrap_arg_addr_for_scalar,
     "deref_string":         _wrap_arg_deref_string,
-    "deref_array_or_char":  _wrap_arg_deref_array_or_char,
+    "deref_array":          _wrap_arg_deref_array,
 }
 
 

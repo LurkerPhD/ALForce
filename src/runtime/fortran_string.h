@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cctype>
 #include <ctime>
+#include <chrono>
 
 namespace f2c {
 
@@ -1216,44 +1217,50 @@ inline void time(fstring<N>& t) {
 
 // DATE_AND_TIME — Fortran 90/95 intrinsic subroutine
 // CALL DATE_AND_TIME(DATE, TIME, ZONE, VALUES)
-// All arguments are optional (void* = nullptr allowed).
 // DATE: CHARACTER*8, returns CCYYMMDD
-// TIME: CHARACTER*10, returns hhmmss.sss (milliseconds = 000)
+// TIME: CHARACTER*10, returns hhmmss.sss
 // ZONE: CHARACTER*5, returns +/-hhmm
 // VALUES: INTEGER(8), returns [year, month, day, tz_min, hour, min, sec, msec]
-inline void date_and_time(void* date_val, void* time_val, void* zone_val, void* values) {
-    std::time_t now = std::time(nullptr);
-    std::tm* tm = std::localtime(&now);
-    if (date_val) {
-        char buf[9] = {};
-        std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
-        std::memcpy(date_val, buf, 8);
-    }
-    if (time_val) {
-        char buf[11] = {};
-        std::strftime(buf, sizeof(buf), "%H%M%S", tm);
-        std::memcpy(time_val, buf, 8);
-        std::memcpy(static_cast<char*>(time_val) + 8, ".000", 4);
-    }
-    if (zone_val) {
-        int tz_sec = static_cast<int>(tm->tm_gmtoff);
-        int tz_min = tz_sec / 60;
-        int abs_min = std::abs(tz_min);
-        char buf[11] = {};
-        std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
-        std::memcpy(zone_val, buf, 5);
-    }
-    if (values) {
-        auto* v = static_cast<f2c_integer*>(values);
-        v[0] = static_cast<f2c_integer>(tm->tm_year + 1900);
-        v[1] = static_cast<f2c_integer>(tm->tm_mon + 1);
-        v[2] = static_cast<f2c_integer>(tm->tm_mday);
-        v[3] = static_cast<f2c_integer>(tm->tm_gmtoff / 60);
-        v[4] = static_cast<f2c_integer>(tm->tm_hour);
-        v[5] = static_cast<f2c_integer>(tm->tm_min);
-        v[6] = static_cast<f2c_integer>(tm->tm_sec);
-        v[7] = 0;
-    }
+// The CHARACTER actual arguments are fixed-length Fortran strings (no NUL
+// slot): each result is written through fstring_view assignment —
+// left-justified, blank-padded or truncated to the actual length — never a
+// NUL-terminated C-string write into the fixed-length buffer.
+inline void date_and_time(f2c::fstring_view& date, f2c::fstring_view& time,
+                          f2c::fstring_view& zone, f2c_integer* values) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm* tm = std::localtime(&t);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - std::chrono::system_clock::from_time_t(t)).count();
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y%m%d", tm);
+    date = buf;
+    std::strftime(buf, sizeof(buf), "%H%M%S", tm);
+    std::snprintf(buf + 6, sizeof(buf) - 6, ".%03d", static_cast<int>(ms));
+    time = buf;
+    int tz_min = static_cast<int>(tm->tm_gmtoff / 60);
+    int abs_min = std::abs(tz_min);
+    std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
+    zone = buf;
+    values[0] = static_cast<f2c_integer>(tm->tm_year + 1900);
+    values[1] = static_cast<f2c_integer>(tm->tm_mon + 1);
+    values[2] = static_cast<f2c_integer>(tm->tm_mday);
+    values[3] = static_cast<f2c_integer>(tz_min);
+    values[4] = static_cast<f2c_integer>(tm->tm_hour);
+    values[5] = static_cast<f2c_integer>(tm->tm_min);
+    values[6] = static_cast<f2c_integer>(tm->tm_sec);
+    values[7] = static_cast<f2c_integer>(ms);
+}
+
+// Fixed-length CHARACTER actual arguments (the common case): view the fstring
+// buffers and delegate to the shared core above — same fixed-length semantics.
+template<std::size_t ND, std::size_t NT, std::size_t NZ>
+inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
+                          f2c::fstring<NZ>& zone, f2c_integer* values) {
+    f2c::fstring_view dv(date.data(), ND);
+    f2c::fstring_view tv(time.data(), NT);
+    f2c::fstring_view zv(zone.data(), NZ);
+    date_and_time(dv, tv, zv, values);
 }
 
 // IDATE — g77 extension, returns day/month/year as INTEGER(3)

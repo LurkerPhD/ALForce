@@ -15,6 +15,7 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 """
 
 from __future__ import annotations
+from dataclasses import fields, is_dataclass
 import itertools
 import re as _re
 from typing import Iterator, List, Optional, Set, Tuple
@@ -37,6 +38,7 @@ from src.cpp_ir.expressions import (
     CppVariableRef, CppLiteral, CppF2CCommonBind, CppLambdaExpr,
     CppF2CAbiCall,
 )
+from src.cpp_ir.expressions import CppSubstringRef, CppSliceRef
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
@@ -46,6 +48,52 @@ from src.type_mapping import (
     hollerith_type_name, fstring_type_name, double_precision_size,
 )
 
+
+# ── Module-alias binding ──────────────────────────────────────────
+
+_MODULE_NAMED_REFS = (CppVariableRef, CppArrayRef, CppSubstringRef,
+                      CppSliceRef, CppFortranArrayRef)
+
+
+def bind_module_aliases(stmts: List[CppStatement],
+                        bindings: dict) -> List[CppStatement]:
+    """Rewrite mangled ``F2C_ABI_MODULE(mod, name)`` refs to bound aliases.
+
+    ``bindings`` maps ``(module, orig_name)`` → local alias name (the local
+    spelling the using unit's ``USE`` statement gives the imported variable).
+    Every named reference carrying that ``(module, orig_name)`` — the base of
+    a scalar ref, array subscript, substring, or slice — has its
+    ``module_name`` cleared and its ``name`` replaced by the alias, keeping
+    the ``safe_name`` cache in sync.  The caller emits one
+    ``auto &alias = F2C_ABI_MODULE(module, orig);`` declaration per binding
+    at the top of the unit body, so the rewritten refs resolve against the
+    local alias instead of re-rendering the mangled symbol at every use.
+
+    Pure function: walks the CppIR tree (statements + expressions) via
+    dataclass reflection, exactly like ``analysis.collect_cpp_var_names``.
+    """
+    def _visit(val) -> None:
+        if val is None:
+            return
+        if isinstance(val, _MODULE_NAMED_REFS) and val.module_name:
+            local = bindings.get((val.module_name, val.name))
+            if local is not None:
+                val.module_name = ""
+                val.name = local
+                sn = getattr(val, 'safe_name', None)
+                if sn is not None:
+                    from src.abi.mangle import safe_ident
+                    val.safe_name = safe_ident(local)
+        if is_dataclass(val):
+            for f in fields(val):
+                _visit(getattr(val, f.name))
+        elif isinstance(val, list):
+            for item in val:
+                _visit(item)
+
+    for s in stmts:
+        _visit(s)
+    return stmts
 
 def constant_fold_string_concat(
     left: CppExpression, right: CppExpression, op: str

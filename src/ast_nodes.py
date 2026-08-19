@@ -613,6 +613,7 @@ class Literal(ASTNode):
     value: Any = None
     lit_type: str = ""  # INTEGER, REAL, DOUBLE, COMPLEX, LOGICAL, CHARACTER, HOLLERITH, HEX
     raw: str = ""       # Original source form (e.g., "0xFFFF" for BOZ hex literals)
+    kind: int = 0       # Fortran KIND type-param suffix (``2_8`` → 8); 0 = default
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.LITERAL

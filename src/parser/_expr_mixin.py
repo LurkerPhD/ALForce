@@ -336,7 +336,23 @@ class _ExprMixin:
                 if tok.kind == TokenKind.BINARY_LIT:
                     bin_raw = tok.value[2:].strip("'\"")
                     return Literal(value=int(bin_raw, 2), lit_type=lit_type, raw=f"0b{bin_raw}")
-                return Literal(value=int(tok.value), lit_type=lit_type)
+                # ``2_8`` — an INTEGER literal with a KIND suffix (F2018
+                # 7.1.5.1).  int("2_8") would yield 28 (Python 3.6+ treats
+                # '_' as a digit separator inside int()), so the KIND suffix
+                # must be split off first — exactly like the REAL/DOUBLE
+                # branch below.  The suffix is carried on ``kind`` so the
+                # typed-HIR passes can size the literal (INTEGER(8) literal →
+                # 8-byte C++ value, e.g. ``2_8**40`` must not overflow a
+                # 4-byte int).
+                int_raw = tok.value
+                kind = 0
+                if "_" in int_raw:
+                    int_raw, _, kind_suffix = int_raw.partition("_")
+                    try:
+                        kind = int(kind_suffix)
+                    except ValueError:
+                        kind = 0
+                return Literal(value=int(int_raw), lit_type=lit_type, kind=kind)
             except ValueError:
                 return Literal(value=tok.value, lit_type=lit_type)
         elif lit_type in ("REAL", "DOUBLE"):

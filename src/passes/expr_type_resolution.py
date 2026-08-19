@@ -352,6 +352,14 @@ class ExprTypeResolutionPass(Pass):
         lt = (expr.lit_type or "INTEGER").upper()
         iw, rw = self._ctx.int_width, self._ctx.real_width
         if lt == "INTEGER":
+            # A KIND-suffixed literal (``2_8``) fixes the byte width
+            # regardless of the -i4/-i8 build flag (F2018 7.1.5.1): 2_8 is
+            # an INTEGER(8) constant even under -i4, so 2_8**40 must not
+            # overflow a 4-byte int.  gfortran KIND values are byte counts
+            # (INTEGER(KIND=8) = 8 bytes), so the C++ type is ``f2c_i<kind>``.
+            # 0 = default kind follows the build.
+            if expr.kind:
+                return CppFundamentalType(f"f2c_i{expr.kind}", expr.kind)
             return CppFundamentalType(F2C_INTEGER_CTOR, iw)
         if lt == "REAL":
             return CppFundamentalType(F2C_REAL_CTOR, rw)

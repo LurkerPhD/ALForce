@@ -13,6 +13,7 @@ from typing import List, Optional, Set
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType,
     CppStringType, CppPointerType, CppNamedType, is_void_cpp_type,
+    is_auto_cpp_type,
 )
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
@@ -27,7 +28,7 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
     CppWhereStmt, CppForallStmt, CppForallIndex,
 )
-from src.cpp_ir.expressions import CppExpression, CppLiteral
+from src.cpp_ir.expressions import CppExpression, CppLiteral, CppVariableRef
 from src.abi.names import F2C_INTEGER_CTOR
 from src.abi.mangle import compiler_header_macros
 from src.abi.target import DEFAULT_TARGET
@@ -210,6 +211,17 @@ def _emit_scalar_var_decl(stmt, prefix, cpp_type_str, cpp_type, comment,
     # string-identification source: a common_ref<f2c::fstring<N>> also
     # contains 'fstring' but is not a CppStringType.
     is_string = isinstance(cpp_type, CppStringType)
+    # USE-imported cross-file module variable: bind the Fortran-mangled
+    # linker symbol once as a local reference alias
+    # ``auto &local = F2C_ABI_MODULE(mod, orig);`` — the alias names the
+    # exact storage the defining module provides, and every reference in
+    # the body was rewritten to the alias by the lowering pass.
+    if (is_auto_cpp_type(cpp_type)
+            and isinstance(stmt.init_expr, CppVariableRef)
+            and stmt.init_expr.module_name):
+        lines.append("    " * indent
+                     + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
+        return
     if stmt.init_expr is not None:
         init_val = stmt.init_expr.render(emit_type)
         if is_string and init_val == "{0}":

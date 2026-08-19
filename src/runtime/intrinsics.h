@@ -537,6 +537,19 @@ inline f2c_integer pow(int x, int m) {
 }
 #endif
 
+// KIND-suffixed integer literals (``2_8**40``) carry an explicit 8-byte
+// kind, so the exponentiation must be performed at 64-bit even when the
+// default integer is 4 bytes (f2c_i8 ≠ f2c_integer under -i4; under -i8
+// they are the same type, so the overload is only defined when distinct).
+#ifndef F2C_INTEGER_IS_I8
+inline f2c_i8 pow(f2c_i8 x, f2c_i8 m) {
+    return pow_int(x, m);
+}
+inline f2c_i8 pow(f2c_i8 x, int m) {
+    return pow_int(x, static_cast<f2c_i8>(m));
+}
+#endif
+
 // ── Fortran-style exponentiation: x**y with real base ──
 // For real (non-complex) operands, use std::pow for real exponents
 // and pow_int for integer exponents.

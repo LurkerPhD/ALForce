@@ -275,6 +275,15 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
     value = expr.value
 
     if lit_type in ("INTEGER",):
+        if expr.kind:
+            # KIND-suffixed integer literal (``2_8``): emit an explicit
+            # widened C++ value ``f2c_i8(2)`` so the byte width survives
+            # -i4 builds (2_8**40 must not overflow a 4-byte int).  The type
+            # name comes from expr.cpp_type (ExprTypeResolutionPass, the
+            # semantic authority), never a hand-written string.
+            ct = getattr(expr, 'cpp_type', None)
+            tname = _emit_type_str(ct) if ct is not None else f"f2c_i{expr.kind}"
+            return CppLiteral(value=f"{tname}({str(value)})", lit_type="INTEGER")
         return CppLiteral(value=_strip_kind_suffix(str(value)),
                           lit_type="INTEGER")
 

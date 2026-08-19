@@ -1651,6 +1651,7 @@ class FortranASTToHIRPass(Pass):
     def _convert_literal_expr(self, node) -> HirLiteral:
         lit_type = node.get("lit_type", "INTEGER")
         value = node.get("value")
+        kind = node.get("kind", 0) or 0
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
             converted = []
             for v in value:
@@ -1659,7 +1660,7 @@ class FortranASTToHIRPass(Pass):
                 else:
                     converted.append(self._convert_expr(v))
             value = converted
-        return HirLiteral(value=value, lit_type=lit_type)
+        return HirLiteral(value=value, lit_type=lit_type, kind=kind)
 
     def _convert_array_ref_expr(self, node) -> HirExpr:
         raw_indices = node.get("indices", [])

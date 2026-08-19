@@ -1718,7 +1718,18 @@ class LowerToCppIRPass(Pass):
                 for m in cb.members:
                     if hasattr(m, 'name') and m.name:
                         common_names_set.add(m.name.lower())
-        skip_names = param_names_set | common_names_set
+        # USE-imported names are defined by their module — a PARAMETER is
+        # inlined at every use site, a variable is referenced through the
+        # mangled F2C_ABI_MODULE symbol (or an ``auto &`` alias binding), so
+        # neither may be re-declared as a unit-local variable.  ``declared``
+        # carries the converted-module imports (injected by
+        # _prep_unit_declared); the external-module imports are the same
+        # authority for names only present in external_module_use.
+        unit_key = (hu.file_id, hu.name.lower())
+        use_imported = set((ctx.module_use_map or {}).get(unit_key, []))
+        use_imported |= set((ctx.external_module_use or {}).get(
+            unit_key, {}).keys())
+        skip_names = param_names_set | common_names_set | use_imported
         stmt_func_names_safe = getattr(self, '_stmt_func_names', set())
         gs = ctx.global_symbols
         # Iterate THIS unit's declared names — the semantic authority for
@@ -2292,6 +2303,58 @@ class LowerToCppIRPass(Pass):
                     functions.append(entry_func)
         return functions
 
+    def _bind_module_aliases(self, hu, ctx: PassContext,
+                             body: List[CppStatement]) -> List[CppStatement]:
+        """Bind USE-imported cross-file module variables to local aliases.
+
+        A USE-imported module variable whose defining module lives in a
+        different translation unit (or stays native Fortran) is referenced
+        through the Fortran-mangled linker symbol ``F2C_ABI_MODULE(mod, name)``.
+        Per the referencing convention, each such variable is bound once at
+        the top of the unit body as ``auto &local = F2C_ABI_MODULE(mod, orig);``
+        and every reference in the body is rewritten to the local alias —
+        the alias names the exact storage the defining module provides,
+        whether scalar storage, a native-Fortran array descriptor, or a flat
+        C array.
+
+        ``external_module_use`` is the single authority for cross-file module
+        imports (ModuleUsePass records converted cross-file modules and
+        external native modules alike); PARAMETER constants are excluded —
+        Fortran inlines them at every use site and emits no link symbol, so
+        they never receive an alias.  A CONTAINS child inherits its host's
+        imports via host association, so the host's imports are bound in the
+        child too.
+        """
+        from src.cpp_ir.transform import bind_module_aliases as _bind_refs
+        from src.cpp_ir.expressions import CppVariableRef
+        from src.cpp_ir.cpp_types import CppFundamentalType
+        ext_use = ctx.external_module_use or {}
+        unit_key = (hu.file_id, hu.name.lower())
+        imports = dict(ext_use.get(unit_key, {}))
+        parent = getattr(self, '_current_parent_unit_name', '')
+        if parent and (hu.file_id, parent) in ext_use:
+            imports.update(ext_use[(hu.file_id, parent)])
+        bindings: dict = {}
+        alias_decls: List[CppStatement] = []
+        for local, info in imports.items():
+            if info is None or info.get("is_parameter"):
+                continue  # PARAMETER — inlined literal, no link symbol
+            cpp_type = info.get("cpp_type")
+            if cpp_type is None or is_void_cpp_type(cpp_type):
+                continue
+            orig = info.get("name") or local
+            module = info.get("module")
+            if not module:
+                continue
+            bindings[(module, orig)] = local
+            alias_decls.append(CppVarDecl(
+                name=local, type=CppFundamentalType("auto", 0),
+                init_expr=CppVariableRef(name=orig, module_name=module)))
+        if not alias_decls:
+            return body
+        _bind_refs(body, bindings)
+        return alias_decls + list(body)
+
     def _lower_hir_unit_full(self, hu, ctx: PassContext,
                              equiv_groups: List[list],
                              common_blocks: List[CppCommonBlock],
@@ -2326,6 +2389,7 @@ class LowerToCppIRPass(Pass):
         params, ret_type, func_name, body = self._build_unit_signature(
             hu, ctx, body, name, is_func, is_prog, has_alt_return,
             is_array_ret)
+        body = self._bind_module_aliases(hu, ctx, body)
         return self._unit_functions(
             hu, ctx, func_name, ret_type, params, early_decls, body, is_prog,
             declared, common_blocks, equiv_groups, file_static_vars, file_id)

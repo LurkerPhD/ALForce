@@ -623,6 +623,7 @@ class HirLiteral(HirExpr):
     """A literal constant."""
     value: Any = None       # int, float, str, complex tuple
     lit_type: str = ""      # "INTEGER", "REAL", "DOUBLE", "COMPLEX", "LOGICAL", "CHARACTER"
+    kind: int = 0           # Fortran KIND type-param suffix (``2_8`` → 8); 0 = default
 
 
 @dataclass

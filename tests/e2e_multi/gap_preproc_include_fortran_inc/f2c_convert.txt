@@ -1,0 +1,2 @@
+# Only main.F90 is converted to C++; main_inc.F90.inc is preprocessor-expanded
+main.F90

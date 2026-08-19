@@ -88,10 +88,10 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
     msg = f"fix: {entry.id} — {entry.fail_type}"
     rc, out = git_commit(root, src_dirty, msg, author=author)
     if rc == 0:
-        log.action(f"Committed fix: {msg} "
-                   f"({len(src_dirty)} file(s))", action=Action.OK)
+        log.action(f"git commit fix: {msg} "
+                   f"({len(src_dirty)} file(s))", action=Action.COMMIT)
         return True
-    log.action(f"git commit src/: {out[-200:]}", action=Action.WARN)
+    log.action(f"git commit src/: {out[-200:]}", action=Action.COMMIT)
     return False
 
 

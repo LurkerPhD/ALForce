@@ -219,8 +219,14 @@ def _lookup_in_hosts(symbols, low, hosts, restore_to) -> bool:
 
 
 def _is_intrinsic_module_constant(name: str) -> bool:
-    from src.intrinsics import intrinsic_module_constant_ref
-    return intrinsic_module_constant_ref(name) is not None
+    from src.intrinsics import (
+        intrinsic_module_constant_ref, intrinsic_module_kind,
+    )
+    # Both the named constants (C_NULL_PTR, ERROR_UNIT) and the kind
+    # selectors (C_INT, INT64) are intrinsic-module entities, not variables —
+    # either resolves from the intrinsic tables.
+    return (intrinsic_module_constant_ref(name) is not None
+            or intrinsic_module_kind(name) is not None)
 
 
 def _iter_var_refs(node):

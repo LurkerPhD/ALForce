@@ -313,6 +313,18 @@ INTRINSIC_MODULE_KINDS = {
         "INT8": 1, "INT16": 2, "INT32": 4, "INT64": 8,
         "CHARACTER_STORAGE_SIZE": 8, "NUMERIC_STORAGE_SIZE": 32,
     },
+    # C interop kind selectors (F2018 18.2.1).  Values are the gfortran/ifort
+    # Linux LP64 KIND numbers (bytes) — the same convention PENTIUM_II_KIND's
+    # BYTE/LONG/DOUBLE use.  C_INT8_T .. C_INT64_T / C_SIZE_T / C_LONG follow
+    # the 64-bit host ABI.
+    "ISO_C_BINDING": {
+        "C_SIGNED_CHAR": 1, "C_SHORT": 2, "C_INT": 4,
+        "C_LONG": 8, "C_LONG_LONG": 8, "C_SIZE_T": 8,
+        "C_INT8_T": 1, "C_INT16_T": 2, "C_INT32_T": 4, "C_INT64_T": 8,
+        "C_BOOL": 1, "C_CHAR": 1,
+        "C_FLOAT": 4, "C_DOUBLE": 8,
+        "C_FLOAT_COMPLEX": 4, "C_DOUBLE_COMPLEX": 8,
+    },
 }
 
 INTRINSIC_MODULE_NAMES: frozenset = frozenset().union(
@@ -346,6 +358,20 @@ def intrinsic_module_kind(fortran_name: str) -> Optional[int]:
         if val is not None:
             return val
     return None
+
+
+def intrinsic_module_entity(fortran_name: str) -> bool:
+    """True when *fortran_name* names an intrinsic-module entity.
+
+    Covers both the kind selectors (``ISO_C_BINDING`` C_INT / C_LONG,
+    ``ISO_FORTRAN_ENV`` INT32 / REAL64) and the named constants
+    (``ISO_FORTRAN_ENV`` ERROR_UNIT, ``ISO_C_BINDING`` C_NULL_PTR).  Used by
+    the implicit-typing pass to avoid minting a local variable for a name
+    that is really an intrinsic-module entity (MYSTRAN
+    ``USE ISO_C_BINDING, ONLY: C_INT``).
+    """
+    return (intrinsic_module_kind(fortran_name) is not None
+            or intrinsic_module_constant_ref(fortran_name) is not None)
 
 
 def runtime_name(fortran_name: str) -> str:

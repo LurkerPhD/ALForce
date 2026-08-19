@@ -31,6 +31,7 @@ from src.hir.nodes import (
 from src.hir.implicit import (
     _DEFAULT_IMPLICIT,
 )
+from src.intrinsics import intrinsic_module_entity
 
 
 class ImplicitResolverPass(Pass):
@@ -216,13 +217,16 @@ class ImplicitResolverPass(Pass):
                            flags: TypeMappingFlags,
                            cray_ptr_names: set = None,
                            external_result: Dict[tuple, Set[str]] = None,
-                           use_imported: Dict[tuple, Set[str]] = None) -> None:
+                           use_imported: Dict[tuple, Set[str]] = None,
+                           host_declared: set = None) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
             cray_ptr_names = set()
         if external_result is None:
             external_result = {}
+        if host_declared is None:
+            host_declared = set()
 
         rules, is_implicit_none = self._collect_implicit_rules(hu)
 
@@ -233,7 +237,8 @@ class ImplicitResolverPass(Pass):
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,
-                                       use_imported)
+                                       use_imported,
+                                       host_declared=host_declared)
             return
 
         declared, unit_external = self._collect_declared_names(hu)
@@ -242,6 +247,13 @@ class ImplicitResolverPass(Pass):
         # EIG_GIV_MGIV: USE PARAMS, ONLY EPSIL — EPSIL(1) is a module array,
         # not an implicit local).
         declared |= (use_imported or {}).get(key, set())
+        # Host-association names: a CONTAINS child sees its host unit's
+        # declared names (dummies and locals) through host association, so
+        # they must never be minted as implicit locals in the child — that
+        # would shadow the host dummy with a wrong type (e.g. a CHARACTER*(*)
+        # host param minted as implicit REAL, making ``s(i:i)`` lower to
+        # ``f2c_real.slice``).  Pass the accumulated host declarations down.
+        declared |= host_declared
 
         all_refs: Set[str] = set()
         first_locs: Dict[str, SourceLocation] = {}
@@ -262,7 +274,7 @@ class ImplicitResolverPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._resolve_hir_unit(child, result, func_result, flags,
                                     cray_ptr_names, external_result,
-                                    use_imported)
+                                    use_imported, host_declared=declared)
 
     @staticmethod
     def _collect_implicit_rules(hu) -> tuple:
@@ -321,6 +333,13 @@ class ImplicitResolverPass(Pass):
         unit_types: Dict[str, CppType] = {}
         for vname in sorted(all_refs):
             if vname in declared or vname in func_call_names:
+                continue
+            if intrinsic_module_entity(vname):
+                # An intrinsic-module entity (ISO_C_BINDING C_INT, ...) is
+                # neither a variable nor a procedure — it is a named constant
+                # / kind selector resolved from the intrinsic tables.  Minting
+                # an implicit local for it (e.g. ``f2c_real c_long``) would
+                # shadow the real entity and pollute the generated body.
                 continue
             if vname in cray_ptr_names:
                 # Cray pointer: stores an address, always INTEGER*8.

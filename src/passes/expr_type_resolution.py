@@ -268,10 +268,20 @@ class ExprTypeResolutionPass(Pass):
             if low in (self._unit_params or {}).get(self._current_unit, {}):
                 return self._param_type(low)
             # USE, INTRINSIC-module named constant (IEEE_QUIET_NAN, ...).
-            from src.intrinsics import intrinsic_module_constant_ref
+            from src.intrinsics import (
+                intrinsic_module_constant_ref, intrinsic_module_kind,
+            )
             if intrinsic_module_constant_ref(name):
                 return CppFundamentalType(F2C_REAL_CTOR,
                                           self._ctx.real_width)
+            kind = intrinsic_module_kind(name)
+            if kind is not None:
+                # An intrinsic-module kind selector (ISO_C_BINDING C_INT=4,
+                # C_LONG=8; ISO_FORTRAN_ENV INT32=4 ...) used as an
+                # expression (e.g. ``INT(x, c_long)``) is an integer
+                # constant whose value is its KIND number.
+                return CppFundamentalType(F2C_INTEGER_CTOR,
+                                          self._ctx.int_width)
             if _is_numeric_literal(low):
                 # A numeric token modeled as a name (DATA repeat counts,
                 # complex-part literals) is an integer constant.

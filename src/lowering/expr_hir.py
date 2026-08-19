@@ -26,7 +26,8 @@ from src.cpp_ir.cpp_types import (
     is_integer_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
-from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, intrinsic_module_constant_ref
+from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
+    intrinsic_module_constant_ref, intrinsic_module_kind
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
 
 
@@ -1008,6 +1009,31 @@ def _sym_is_char_array(sym) -> bool:
     return False
 
 
+def _host_associated_symbol(name: str, ctx: LowerContext):
+    """Resolve *name* through host association (CONTAINS child → host scope).
+
+    ``ctx.global_symbols.get()`` resolves the current unit's scope then the
+    global scope — it does NOT see the host unit's local scope, so a CONTAINS
+    subprogram referencing a host dummy (e.g. ``CHARACTER*(*)`` param) through
+    host association gets ``None`` here and is mis-typed (implicit REAL →
+    ``f2c_real.slice(...)`` for a substring).  Fall back to the parent unit's
+    scope, mirroring ExprTypeResolutionPass._lookup_in_hosts.
+    """
+    gs = ctx.global_symbols
+    low = (name or "").lower()
+    if not low:
+        return None
+    parent = getattr(ctx, 'parent_unit_name', '') or ''
+    if not parent:
+        return None
+    saved = getattr(gs, '_current_unit', None)
+    try:
+        gs.set_current_unit(parent)
+        return gs.lookup_current(low)
+    finally:
+        gs.set_current_unit(saved)
+
+
 def _char_array_is_assumed_size(sym, ctx, sname) -> bool:
     """True if a character-element array is an assumed-size raw pointer."""
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
@@ -1059,6 +1085,13 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     gs = ctx.global_symbols
     name = expr.name.lower()
     sym = gs.get(name)
+    if sym is None:
+        # Host association: a CONTAINS child referencing a host dummy
+        # (``s(i:i)`` on the host's CHARACTER*(*) param) resolves in the
+        # parent unit's scope, not this one — without it the symbol is
+        # None and the substring is mis-typed as an array slice
+        # (``f2c_real.slice(...)``).
+        sym = _host_associated_symbol(name, ctx)
     # USE-imported external-module variable: its cpp_type (recorded by
     # ModuleUsePass from the defining module's declaration) is the authority
     # for substring shape when the symbol is absent from global_symbols.
@@ -1487,6 +1520,36 @@ def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> 
     )
 
 
+def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
+    """Resolve an intrinsic kind-selector argument to its integer value.
+
+    The selector may be an intrinsic-module kind name (``INT(x, C_INT)`` —
+    resolved from the intrinsic tables), an integer literal (``INT(x, 8)``),
+    or a named PARAMETER constant.  Returns ``None`` when not statically
+    resolvable (the caller then keeps the historical single-argument form).
+    """
+    from src.hir.nodes import HirLiteral, HirVariable
+    if isinstance(arg, HirLiteral):
+        if str(arg.lit_type).upper() == "INTEGER":
+            try:
+                return int(arg.value)
+            except (ValueError, TypeError):
+                return None
+        return None
+    if isinstance(arg, HirVariable):
+        name = arg.name.lower()
+        from src.intrinsics import intrinsic_module_kind as _imk
+        kind = _imk(name)
+        if kind is not None:
+            return kind
+        sym = ctx.global_symbols.get(name)
+        if sym is not None and getattr(sym, 'is_parameter', False):
+            from src.passes.kind_resolution import _eval_kind_constant
+            return _eval_kind_constant(getattr(sym, 'init_value', None),
+                                       ctx.global_symbols)
+    return None
+
+
 def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
     args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
@@ -1504,6 +1567,20 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             if isinstance(a, CppLiteral) and a.lit_type == "INTEGER" else a
             for a in args_exprs
         ]
+
+    # INT(x, KIND) — the kind selector picks the cast target type; it is NOT
+    # a second cast operand (rendering ``static_cast<T>(x, kind)`` is a C++
+    # comma expression that compiles to the wrong value).  Resolve the kind
+    # from an intrinsic-module selector (C_INT → 4), a literal, or a named
+    # constant, then retype the cast.
+    if c_name and c_name.startswith("static_cast<") and len(raw_args) >= 2:
+        kind_val = _intrinsic_kind_arg(raw_args[1], ctx)
+        if kind_val is not None:
+            args_exprs = [args_exprs[0]]
+            if c_name.startswith("static_cast<f2c_i"):
+                c_name = f"static_cast<f2c_i{kind_val}>"
+            elif c_name.startswith("static_cast<f2c_real"):
+                c_name = f"static_cast<f2c_real{kind_val}>"
 
     # strlen special case: CHARACTER*(*) → .len()
     if c_name == "strlen":

@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 from agent_runner import list_agent_names  # noqa: E402
 
 from edd import bench, config, count, f2c, log, reconcile, state as st  # noqa: E402
+from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import error_to_test_mods  # noqa: E402 (registers fix_flow modules)
@@ -50,7 +51,8 @@ BACKUP_SUFFIX = 'f2c_state.sweep_backup.json'
 def _load_or_init_state(ctx) -> dict[str, str]:
     stem_status = st.load_state(ctx.state_path)
     if not stem_status:
-        log.warn("f2c_state.json missing — nothing to sweep")
+        log.action("f2c_state.json missing — nothing to sweep",
+                   action=Action.WARN)
     return stem_status
 
 
@@ -59,7 +61,7 @@ def _set_all_pass(ctx) -> dict[str, str]:
     if ctx.state_path.exists():
         backup = ctx.target_dir / BACKUP_SUFFIX
         shutil.copy2(ctx.state_path, backup)
-        log.info(f"backed up state → {backup}")
+        log.action(f"backed up state → {backup}", action=Action.INFO)
     stem_status = st.load_state(ctx.state_path) or {}
     for k in stem_status:
         stem_status[k] = st.STATE_PASS
@@ -81,7 +83,8 @@ def _ensure_cpp_candidates(ctx) -> None:
     if cpp.exists() and (any(cpp.rglob('*.cpp'))
                          or (cpp / '_pipeline_done').exists()):
         return
-    log.info("cpp_candidates missing/empty — running f2c conversion ...")
+    log.action("cpp_candidates missing/empty — running f2c conversion ...",
+               action=Action.INFO)
     f2c.run(ctx, reset=False, force=False, explicit=False)
 
 
@@ -132,7 +135,8 @@ def _build_and_maybe_benchmark(ctx, stem_status) -> tuple[bool, str, str]:
         return True, output, ''
     else:
         status = st.STATE_DIFF  # benchmark failed without countable lines
-    log.info(f"benchmark {bc.format(status)} — entering fix flow")
+    log.action(f"benchmark {bc.format(status)} — entering fix flow",
+               action=Action.INFO)
     return False, output, status
 
 
@@ -207,8 +211,8 @@ def main() -> int:
 
     log.install_tee(Path(cfg['target_dir']) / 'full_cpp_sweep.log')
     log.reset_ts()
-    log.info(f"Config: {Path(args.config).name}")
-    log.info(f"Target: {cfg['target_dir']}")
+    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
+    log.action(f"Target: {cfg['target_dir']}", action=Action.INFO)
 
     ctx = EddContext(cfg, args)
     if args.build_dir:
@@ -219,7 +223,8 @@ def main() -> int:
     stem_status = _set_all_pass(ctx) if args.all_pass \
         else _load_or_init_state(ctx)
     if not stem_status:
-        log.error("no stems to sweep (empty f2c_state.json)")
+        log.action("no stems to sweep (empty f2c_state.json)",
+                   action=Action.ERROR)
         return 1
     ctx.stem_status = dict(stem_status)
 
@@ -231,18 +236,22 @@ def main() -> int:
         ok, output, fail_status = _build_and_maybe_benchmark(ctx,
                                                              ctx.stem_status)
         if ok:
-            log.ok(f"pure-C++ build"
-                   + (" + benchmark" if args.benchmark else "")
-                   + f" SUCCEEDED after {i} round(s)")
+            log.action(f"pure-C++ build"
+                       + (" + benchmark" if args.benchmark else "")
+                       + f" SUCCEEDED after {i} round(s)", action=Action.OK)
             return 0
-        log.fail(f"{fail_status} — triaging (round {i})")
+        log.action(f"{fail_status} — triaging (round {i})",
+                   action=Action.FAIL)
         outcome = _run_baseline_fix(ctx, output, fail_status)
         if outcome == 'giveup':
-            log.fail("fix flow gave up — aborting sweep")
+            log.action("fix flow gave up — aborting sweep",
+                       action=Action.FAIL)
             return 1
-        log.info(f"fix outcome {outcome} — rebuilding ...")
+        log.action(f"fix outcome {outcome} — rebuilding ...",
+                   action=Action.INFO)
 
-    log.fail(f"iteration budget ({args.max_iterations}) exhausted")
+    log.action(f"iteration budget ({args.max_iterations}) exhausted",
+               action=Action.FAIL)
     return 1
 
 

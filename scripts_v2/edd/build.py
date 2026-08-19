@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import bench
 from . import log
+from .log import Action
 from . import reconcile
 
 
@@ -44,7 +45,8 @@ def _purge_stale_module_files(ctx) -> None:
                 mod_path.unlink()
                 purged += 1
     if purged:
-        log.warn(f"purged {purged} stale module file(s)")
+        log.action(f"purged {purged} stale module file(s)",
+                   action=Action.WARN)
 
 
 def build_and_bench(ctx, clean: bool = False, prev_converted=None,

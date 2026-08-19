@@ -20,6 +20,7 @@ from .. import reconcile
 from .. import state as st
 from ..config import PROJECT_ROOT, run_setup_if_needed
 from ..gitguard import check_critical_clean, git_status_all
+from ..log import Action
 from ..log import C
 from ..mod import NEXT, EXIT, ABORT, register
 from ..stem import _copy_curr_to_latest, _print_result  # shared helpers
@@ -73,8 +74,8 @@ def stem_result_sig(ctx) -> str:
 def edd_git_critical(ctx) -> str:
     critical_dirty = check_critical_clean(PROJECT_ROOT)
     if critical_dirty:
-        log.error(f"Uncommitted changes in "
-              f"critical paths:")
+        log.action(f"Uncommitted changes in "
+                   f"critical paths:", action=Action.ERROR)
         for f in critical_dirty[:20]:
             log.raw(f"      {f}")
         if len(critical_dirty) > 20:
@@ -83,8 +84,9 @@ def edd_git_critical(ctx) -> str:
     gs = git_status_all(PROJECT_ROOT)
     non_critical = [f for f in gs['all'] if f not in critical_dirty]
     if non_critical:
-        log.warn(f"Non-critical paths have "
-              f"uncommitted changes ({len(non_critical)} file(s)) — continuing")
+        log.action(f"Non-critical paths have "
+                   f"uncommitted changes ({len(non_critical)} file(s)) — "
+                   f"continuing", action=Action.WARN)
     return NEXT
 
 
@@ -112,7 +114,8 @@ def edd_setup_sources(ctx) -> str:
 def edd_ensure_candidates(ctx) -> str:
     if not ctx.cpp_candidates.exists() \
             or not list(ctx.cpp_candidates.rglob('*.cpp')):
-        log.action(f"cpp_candidates 缺失 — 自动重跑 f2c pipeline ...", tag='F2C')
+        log.action(f"cpp_candidates 缺失 — 自动重跑 f2c pipeline ...",
+                   action=Action.F2C)
         f2c_mod.run(ctx, reset=(not ctx.args.resume), force=False,
                     explicit=False)
     return NEXT
@@ -123,14 +126,15 @@ def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
     if ctx.args.reset:
         n = st.reset_all(ctx.stem_status)
-        log.info(f"--reset: all {n} stems → TODO")
+        log.action(f"--reset: all {n} stems → TODO", action=Action.INFO)
     elif ctx.args.retry:
         n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
-        log.info(f"--retry: reset {n} stems → TODO")
+        log.action(f"--retry: reset {n} stems → TODO", action=Action.INFO)
     try:
         all_sources, stem_to_subdir = build_dependency_index(ctx)
     except ValueError as exc:
-        log.error(f"module dependency analysis failed: {exc}")
+        log.action(f"module dependency analysis failed: {exc}",
+                   action=Action.ERROR)
         return ABORT
     for src in all_sources:
         key = f"{stem_to_subdir[src.stem]}/{src.name}"
@@ -140,11 +144,12 @@ def edd_load_state(ctx) -> str:
     try:
         build_dependency_index(ctx)
     except ValueError as exc:
-        log.error(f"module dependency analysis failed: {exc}")
+        log.action(f"module dependency analysis failed: {exc}",
+                   action=Action.ERROR)
         return ABORT
     ctx.save()
-    log.info(f"EDD — {len(ctx.stem_status)} stems, "
-          f"strategy={ctx.strategy}")
+    log.action(f"EDD — {len(ctx.stem_status)} stems, "
+               f"strategy={ctx.strategy}", action=Action.INFO)
     return NEXT
 
 
@@ -162,7 +167,8 @@ def bl_setup(ctx) -> str:
     log.step_header(st.color_status('baseline'))
     log.raw(f"    {ctx.stats_line()} stems")
     log.reset_step_ts()
-    log.action(f"baseline build → purging {ctx.build_curr}", tag='PURGE')
+    log.action(f"baseline build → purging {ctx.build_curr}",
+               action=Action.PURGE)
     if ctx.build_curr.exists():
         shutil.rmtree(ctx.build_curr)
     reconcile.check_and_reconcile(ctx)
@@ -207,10 +213,11 @@ def bl_classify(ctx) -> str:
     ctx.bl_status = decision.classify(ctx.bl_ok,
                                       getattr(ctx, 'bl_fail_details', ''), bc)
     bench_tag = bc.format(ctx.bl_status)
-    log.info(f"baseline {st.color_status(ctx.bl_status)}")
+    log.action(f"baseline {st.color_status(ctx.bl_status)}",
+               action=Action.INFO)
     if ctx.bl_status != st.STATE_BUILD:
-        log.info(f"benchmark {bench_tag}")
-    log.info(f"log: {ctx.log_dir / 'baseline.log'}")
+        log.action(f"benchmark {bench_tag}", action=Action.INFO)
+    log.action(f"log: {ctx.log_dir / 'baseline.log'}", action=Action.INFO)
     return NEXT
 
 
@@ -223,20 +230,21 @@ def bl_apply(ctx) -> str:
     stem_apply_fail)."""
     status = ctx.bl_status
     if status != st.STATE_PASS:
-        log.info(f"{C['red']}Baseline {st.color_status(status)} — "
-              f"aborting{C['reset']}")
+        log.action(f"{C['red']}Baseline {st.color_status(status)} — "
+                   f"aborting{C['reset']}", action=Action.INFO)
         return ABORT
 
     # baseline PASS
     if ctx.advance == 0:
-        log.info(f"--advance=0 — baseline done, exiting")
+        log.action(f"--advance=0 — baseline done, exiting",
+                   action=Action.INFO)
         return EXIT
     if not decision.advance_next(
         ctx.stem_status, ctx.build_curr,
         dep_order=getattr(ctx, 'dep_order', None),
         deps=getattr(ctx, 'deps', None),
     ):
-        log.info(f"All stems processed — exiting")
+        log.action(f"All stems processed — exiting", action=Action.INFO)
         ctx.save()
         return EXIT
     ctx.save()
@@ -249,7 +257,8 @@ def _run_fix(ctx) -> str:
     """Execute the fix sub-flow for the failing stem; sets ctx.fix_outcome."""
     from ..modules.error_to_test_mods import fix_flow
     from ..mod import run_flow
-    log.action(f"进入 fix 子流程 — {ctx.key} ({ctx.fail_status})", tag='AGENT')
+    log.action(f"进入 fix 子流程 — {ctx.key} ({ctx.fail_status})",
+               action=Action.AGENT)
     ctx.fix_outcome = 'retry'
     sig = run_flow(ctx, fix_flow(ctx))
     if sig in (ABORT,):
@@ -261,8 +270,8 @@ def _run_fix(ctx) -> str:
 @register
 def stem_select(ctx) -> str:
     if ctx.advance is not None and ctx.n_processed >= ctx.advance:
-        log.info(f"--advance={ctx.advance} — processed "
-              f"{ctx.n_processed} stems, exiting")
+        log.action(f"--advance={ctx.advance} — processed "
+                   f"{ctx.n_processed} stems, exiting", action=Action.INFO)
         return EXIT
     key = decision.select_next_stem(
         ctx.stem_status,
@@ -289,7 +298,7 @@ def stem_mark_wip(ctx) -> str:
     n_cpp, n_f = len(pass_wip), len(ctx.stem_status) - len(pass_wip)
     log.raw(f"  {'─' * 56}")
     log.action(f"[{st.color_status(ctx.stem_status[ctx.key])}] {ctx.key} "
-          f"({n_cpp} cpp, {n_f} f)", tag='STEM')
+          f"({n_cpp} cpp, {n_f} f)", action=Action.STEM)
     return NEXT
 
 
@@ -298,12 +307,13 @@ def stem_reconcile_setup(ctx) -> str:
     reconcile.check_and_reconcile(ctx)
     if ctx.strategy == 'clean':
         if ctx.build_curr.exists():
-            log.action(f"strategy=clean — purging {ctx.build_curr}", tag='PURGE')
+            log.action(f"strategy=clean — purging {ctx.build_curr}",
+                       action=Action.PURGE)
             shutil.rmtree(ctx.build_curr)
     elif ctx.use_latest and ctx.build_latest.exists() \
             and not ctx.build_curr.exists():
         log.action(f"copying {ctx.build_latest.name} → {ctx.build_curr.name} ...",
-                   tag='BUILD')
+                   action=Action.BUILD)
         shutil.copytree(str(ctx.build_latest), str(ctx.build_curr),
                         symlinks=True)
     ctx.build_curr.mkdir(parents=True, exist_ok=True)
@@ -343,7 +353,8 @@ def stem_apply_pass(ctx) -> str:
         deps=getattr(ctx, 'deps', None),
     )
     ctx.save()
-    log.action(f"{ctx.key} → {st.color_status(st.STATE_PASS)}", tag='VERIFY')
+    log.action(f"{ctx.key} → {st.color_status(st.STATE_PASS)}",
+               action=Action.VERIFY)
     log.raw(f"    {ctx.stats_line()}")  # stats after landing
     if ctx.use_latest:
         _copy_curr_to_latest(ctx)
@@ -362,7 +373,7 @@ def stem_apply_fail(ctx) -> str:
     ctx.stem_retry = False
     status = ctx.stem_result
     log.action(f"{ctx.key} → {st.color_status(status)} — {ctx.fail_details[:60]}",
-               tag='VERIFY')
+               action=Action.VERIFY)
     log.raw(f"    {ctx.stats_line()} {ctx.fail_details[:40]}")  # stats after landing
     if ctx.fix and status in ctx.tuning.fix_trigger_states:
         ctx.fail_status = status
@@ -401,11 +412,11 @@ def stem_exit_check(ctx) -> str:
 def edd_summary(ctx) -> str:
     n_pass = sum(1 for v in ctx.stem_status.values() if v == st.STATE_PASS)
     n_fail = sum(1 for v in ctx.stem_status.values() if v in st.ALL_FAILS)
-    log.ok(f"EDD loop complete: {st.color_status(st.STATE_PASS)} "
-           f"{n_pass}, {n_fail} FAIL, {len(ctx.stem_status)} total",
-           indent=0)
+    log.action(f"EDD loop complete: {st.color_status(st.STATE_PASS)} "
+               f"{n_pass}, {n_fail} FAIL, {len(ctx.stem_status)} total",
+               indent=0, action=Action.OK)
     if ctx.build_latest.exists():
-        log.info(f"Latest: {ctx.build_latest}")
+        log.action(f"Latest: {ctx.build_latest}", action=Action.INFO)
     return NEXT
 
 

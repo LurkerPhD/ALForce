@@ -15,6 +15,7 @@ from ..fix import (et_task_prompt, _find_src_file,
                    _run_tdd)
 from ..gitguard import git_status_all, verify as gverify
 from .. import log
+from ..log import Action
 
 from ..mod import NEXT, RETRY, register
 from .. import state as st
@@ -86,8 +87,10 @@ def et_ctx_prepare(ctx) -> str:
     key = ctx.key
     n_attempts = ctx.fix_attempts.get(key, 0)
     if n_attempts >= ctx.tuning.max_fix_attempts:
-        log.warn(f"    auto-fix gave up after {ctx.tuning.max_fix_attempts} "
-              f"attempts — {key} stays {st.color_status(ctx.stem_status[key])}")
+        log.action(f"    auto-fix gave up after "
+                   f"{ctx.tuning.max_fix_attempts} attempts — {key} stays "
+                   f"{st.color_status(ctx.stem_status[key])}",
+                   action=Action.WARN)
         ctx.fix_outcome = 'giveup'
         return NEXT
     ctx.fix_attempts[key] = n_attempts + 1
@@ -99,8 +102,8 @@ def et_ctx_prepare(ctx) -> str:
     ctx.fix_outcome = 'retry'
     ctx.fail_summary = ctx.fail_details if ctx.fail_details else ctx.fail_status
     ctx.src_file = _find_src_file(ctx.cfg, ctx.stem) if not ctx.baseline else ''
-    log.info(f"{key} "
-          f"({ctx.fail_status}) attempt {n_attempts + 1}")
+    log.action(f"{key} ({ctx.fail_status}) attempt {n_attempts + 1}",
+               action=Action.INFO)
     return NEXT
 
 
@@ -108,7 +111,7 @@ def et_ctx_prepare(ctx) -> str:
 def et_agent(ctx) -> str:
     log.action(f"调用 agent — error-to-test for {ctx.key} "
                f"(attempt {getattr(ctx, 'verify_attempt', 0) + 1})",
-               tag='AGENT')
+               action=Action.AGENT)
     ctx.verify_attempt = getattr(ctx, 'verify_attempt', 0) + 1
     prompt = et_task_prompt(
         stem=ctx.stem, subdir=ctx.key.split('/', 1)[0],
@@ -131,7 +134,7 @@ def et_agent(ctx) -> str:
                        continue_session=False,
                        log_path=log_path)
     if rc != 0:
-        log.fail(f"Agent returned non-zero")
+        log.action(f"Agent returned non-zero", action=Action.FAIL)
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(PROJECT_ROOT)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -198,7 +201,7 @@ def et_collect_tests(ctx) -> str:
         if fmt and tname:
             ctx.et_tests.setdefault(fmt, {})[tname] = cpath
     if not ctx.et_tests:
-        log.warn(f"No gap test files found under tests/")
+        log.action(f"No gap test files found under tests/", action=Action.WARN)
         gap_mod.cleanup_invalid_tests(
             set(git_status_all(root)['by_type']['untracked']['tests']['all']))
         return RETRY
@@ -216,8 +219,8 @@ def et_verify_structure(ctx) -> str:
                 missing = [n for n in ('CMakeLists.txt', 'f2c_convert.txt')
                            if not (test_dir / n).exists()]
                 if missing:
-                    log.fail(f"{cp} "
-                          f"missing: {', '.join(missing)}")
+                    log.action(f"{cp} missing: {', '.join(missing)}",
+                               action=Action.FAIL)
                     ok = False
     return NEXT if ok else RETRY
 
@@ -238,9 +241,10 @@ def et_verify_fortran_safe(ctx) -> str:
                 data = f.read_bytes()
                 for bad in _FORTRAN_CPP_UNSAFE:
                     if bad in data:
-                        log.fail(f"{f}: contains {bad.decode()} — "
-                                 f"breaks gfortran -cpp preprocessing "
-                                 f"(Fortran reference cannot build)")
+                        log.action(f"{f}: contains {bad.decode()} — "
+                                   f"breaks gfortran -cpp preprocessing "
+                                   f"(Fortran reference cannot build)",
+                                   action=Action.FAIL)
                         ok = False
     return NEXT if ok else RETRY
 
@@ -251,7 +255,7 @@ def et_verify_fails(ctx) -> str:
     ok = True
     for fmt in sorted(ctx.et_tests):
         for tn, cp in sorted(ctx.et_tests[fmt].items()):
-            log.info(f"    Verifying {tn} ({fmt}) ...")
+            log.action(f"    Verifying {tn} ({fmt}) ...", action=Action.INFO)
             if fmt == 'unit':
                 fails = verify.verify_unit_test_fails(PROJECT_ROOT / cp)
             else:
@@ -289,9 +293,9 @@ def et_commit(ctx) -> str:
     rc, out = git_commit(root, commit_paths, msg,
                          author=f"{me}/{agent_mod.agent_name(ctx.args.agent)}")
     if rc == 0:
-        log.action(f"git commit gap test: {msg}", tag='COMMIT')
+        log.action(f"git commit gap test: {msg}", action=Action.COMMIT)
     else:
-        log.warn(f"git commit gap: {out[-200:]}")
+        log.action(f"git commit gap: {out[-200:]}", action=Action.WARN)
     # Register in todo_v2.yml (kind = gap format) for the tdd phase.
     #
     # The entry id MUST equal the real test name — tdd dispatches by it
@@ -310,7 +314,8 @@ def et_commit(ctx) -> str:
         id=entry_id, status='open', kind=first_fmt, stem=ctx.stem,
         test='', fail_type=ctx.fail_status, configs=[],
         created=log.now_str()))
-    log.info(f"registered todo entry {entry_id} ({first_fmt})")
+    log.action(f"registered todo entry {entry_id} ({first_fmt})",
+               action=Action.INFO)
     ctx.et_done = True
     ctx.et_entry_id = entry_id
     # The error-to-test agent's own report (conclusion=created/not_created)
@@ -333,8 +338,8 @@ def et_check_extracted(ctx) -> str:
     gap_mod.cleanup_invalid_tests(files)
     ctx.stem_status[ctx.key] = st.STATE_WIP
     ctx.save()
-    log.fail(f"error-to-test extraction failed — "
-          f"stem stays WIP")
+    log.action(f"error-to-test extraction failed — stem stays WIP",
+               action=Action.FAIL)
     ctx.fix_outcome = 'retry'
     return RETRY
 
@@ -344,10 +349,11 @@ def et_tdd(ctx) -> str:
     """Run the tdd flow over the whole todo_v2.yml (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
-    log.action(f"调用 tdd_loop 修复 todo_v2.yml 全部 open 条目 ...", tag='AGENT')
+    log.action(f"调用 tdd_loop 修复 todo_v2.yml 全部 open 条目 ...",
+               action=Action.AGENT)
     rc = _run_tdd(ctx)
     if rc != 0:
-        log.fail(f"tdd_loop.py exited {rc}")
+        log.action(f"tdd_loop.py exited {rc}", action=Action.FAIL)
         ctx.fix_outcome = 'retry'
         return RETRY
     return NEXT
@@ -387,9 +393,11 @@ def edd_reconvert(ctx) -> str:
     from git_utils import snapshot_mtimes
     src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
     if src_after == getattr(ctx, 'src_before', {}):
-        log.info(f"    src/ unchanged — skipping reconvert")
+        log.action(f"    src/ unchanged — skipping reconvert",
+                   action=Action.INFO)
         return NEXT
-    log.action(f"src/ 已修改 — 重新 f2c 转换全部 PASS+WIP stems ...", tag='F2C')
+    log.action(f"src/ 已修改 — 重新 f2c 转换全部 PASS+WIP stems ...",
+               action=Action.F2C)
     if ctx.cpp_candidates.exists():
         import shutil
         shutil.rmtree(ctx.cpp_candidates)
@@ -407,8 +415,8 @@ def stem_keep_wip(ctx) -> str:
     (ctx.build_curr / ctx.key.split('/', 1)[0] / f'{stem}.o').unlink(
         missing_ok=True)
     ctx.save()
-    log.ok(f"Stem {ctx.key} kept as WIP "
-          f"for re-verification")
+    log.action(f"Stem {ctx.key} kept as WIP for re-verification",
+               action=Action.OK)
     ctx.fix_outcome = 'done'
     return NEXT
 

@@ -25,6 +25,7 @@ import sys
 from collections import Counter
 
 from . import log
+from .log import Action
 from . import runner
 
 
@@ -110,10 +111,11 @@ class TestProgress:
         self._cur_op = ''
         # Phase markers print in every mode (not just verbose): they are
         # permanent stage boundaries, not the live progress bar.  They go
-        # through log.info so they share the unified timestamped format
+        # through log.action(Action.INFO) so they share the unified
+        # timestamped format
         # ([HH:MM:SS +step(total)] [INFO] ...).
         self._clear_bar()
-        log.info(f"── BEGIN {name} [{self._cfg}] ──")
+        log.action(f"── BEGIN {name} [{self._cfg}] ──", action=Action.INFO)
         # Reset the step clock after the BEGIN marker so the END marker's
         # ``+step`` shows this phase's own elapsed time (delta from BEGIN),
         # not the process-total.
@@ -162,8 +164,9 @@ class TestProgress:
         """If a phase bar is live, print its final counter permanently."""
         if self._phase_open:
             self._clear_bar()
-            log.info(f"── END {self.phase_name} [{self._cfg}] "
-                     f"({self._phase_done}/{self._phase_total}) ──")
+            log.action(f"── END {self.phase_name} [{self._cfg}] "
+                       f"({self._phase_done}/{self._phase_total}) ──",
+                       action=Action.INFO)
             self._phase_open = False
 
     def _render_bar(self) -> None:
@@ -205,7 +208,7 @@ class TestProgress:
             for r in results:
                 if r.status in FAIL_STATUSES:
                     log.raw(self._fail_line(r))
-        log.info(runner_summary(results))
+        log.action(runner_summary(results), action=Action.INFO)
         summary_table(results)
 
 

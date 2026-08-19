@@ -29,6 +29,7 @@ from edd import verify  # noqa: E402
 from edd import progress  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd import log
+from edd.log import Action  # noqa: E402
 from edd.log import C  # noqa: E402
 
 TODO_PATH = PROJECT_ROOT / 'todo_v2.yml'
@@ -53,7 +54,7 @@ def purge_build_dirs() -> None:
     for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
         if bd.is_dir():
             shutil.rmtree(bd)
-            log.info(f"purged {bd.name}")
+            log.action(f"purged {bd.name}", action=Action.INFO)
 
 
 def _kind_of(name: str) -> str:
@@ -102,7 +103,8 @@ def cmd_run(args) -> int:
     try:
         todo_v2.parse(TODO_PATH)
     except todo_v2.TodoFormatError as e:
-        log.error(f"existing todo_v2.yml invalid — refusing to overwrite: {e}")
+        log.action(f"existing todo_v2.yml invalid — refusing to overwrite: "
+                   f"{e}", action=Action.ERROR)
         return 1
     tests = args.names or None
     if args.filter:
@@ -114,7 +116,8 @@ def cmd_run(args) -> int:
         tests = [t for t in (tests or runner.discover_tests())
                  if runner.classify_test(t) == args.kind]
         if not tests:
-            log.info(f"{C['yellow']}no {args.kind} tests selected{C['reset']}")
+            log.action(f"{C['yellow']}no {args.kind} tests selected"
+                       f"{C['reset']}", action=Action.INFO)
             return 0
     purge_build_dirs()
     prog = _make_progress(tests, args)
@@ -135,7 +138,8 @@ def cmd_run(args) -> int:
 
 def cmd_report(args) -> int:
     if not runner.RESULTS_YAML.exists():
-        log.info(f"no fingerprints file — run `run` first")
+        log.action(f"no fingerprints file — run `run` first",
+                   action=Action.INFO)
         return 1
     results = runner.cached_results()
     return 1 if _report(results) else 0

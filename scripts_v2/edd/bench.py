@@ -14,6 +14,7 @@ from pathlib import Path
 from . import config as cfg_mod
 from . import count
 from . import log
+from .log import Action
 from .config import PROJECT_ROOT
 
 
@@ -101,11 +102,13 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     """
     origin_dir = ctx.origin_dir
     if origin_ready(origin_dir):
-        log.info(f"origin {origin_dir} already exists — using directly")
+        log.action(f"origin {origin_dir} already exists — using directly",
+                   action=Action.INFO)
         return True
 
     origin_dir = Path(origin_dir).resolve()
-    log.info(f"origin missing — generating from original build ...")
+    log.action(f"origin missing — generating from original build ...",
+               action=Action.INFO)
     builder = ctx.builder
     fflags, _cxxflags = builder._get_flags(mode)
     jobs = ctx.cfg.get('jobs') or 1
@@ -116,7 +119,8 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     builder._setup_build_dir(build_dir, cpp_candidates_dir=None)
     ok, build_output = builder._build_fort(build_dir, jobs, fflags, clean=True)
     if not ok:
-        log.error(f"origin build failed — cannot run EDD loop")
+        log.action(f"origin build failed — cannot run EDD loop",
+                   action=Action.ERROR)
         return False
     exe_path = build_dir / 'bin' / builder.BINARY_NAME
     # The origin dir IS the --baseline this run is generating.  benchmark.py
@@ -132,14 +136,17 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
         origin_dir=origin_dir, keep_going=True)
     bc = count.BenchCounts.parse(bench_output)
     if bc.crash > 0 or bc.timeout > 0:
-        log.error(f"origin run failed "
-              f"({bc.crash} crash, {bc.timeout} timeout) — cannot proceed")
+        log.action(f"origin run failed "
+                   f"({bc.crash} crash, {bc.timeout} timeout) — cannot proceed",
+                   action=Action.ERROR)
         return False
     n = save_origin(build_dir / 'benchmark_results', origin_dir)
     if n == 0:
-        log.error(f"origin run produced no .out files "
-                  f"(bench_ok={bench_ok}, {n} captured) — aborting; "
-                  f"see {build_dir / 'benchmark_results'}")
+        log.action(f"origin run produced no .out files "
+                   f"(bench_ok={bench_ok}, {n} captured) — aborting; "
+                   f"see {build_dir / 'benchmark_results'}",
+                   action=Action.ERROR)
         return False
-    log.info(f"origin generated: {origin_dir} ({n} .out files)")
+    log.action(f"origin generated: {origin_dir} ({n} .out files)",
+               action=Action.INFO)
     return True

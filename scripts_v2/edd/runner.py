@@ -24,6 +24,7 @@ import yaml
 
 from .config import PROJECT_ROOT
 from . import log
+from .log import Action
 from git_utils import newest_mtime
 
 FORTRAN_EXTS = ('.f', '.f90', '.F', '.F90', '.for', '.f77')
@@ -456,7 +457,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
         else:
             to_build.append(t)
     if not to_build and not fortran_ref and not custom:
-        log.info(f"cache: all {len(cached)} tests fresh — reused results/")
+        log.action(f"cache: all {len(cached)} tests fresh — reused results/",
+                   action=Action.INFO)
         # Cached results were streamed via on_result but must ALSO land in
         # the returned list (summary table / save_results / todo sync).
         results.extend(cached)

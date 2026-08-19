@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / '
 from agent_runner import list_agent_names  # noqa: E402
 
 from edd import config, log  # noqa: E402
+from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402 (registers all modules)
@@ -71,16 +72,14 @@ def main() -> None:
 
     log.install_tee(Path(target_dir) / 'edd_loop.log')
     log.reset_ts()
-    log.info(f"Config: {Path(args.config).name}")
-    log.info(f"Target: {target_dir}")
+    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
+    log.action(f"Target: {target_dir}", action=Action.INFO)
 
     if args.fresh:
         if target_dir.exists():
-            log.error(f"wiping "
-                  f"{target_dir} ...")
+            log.action(f"wiping {target_dir} ...", action=Action.ERROR)
             shutil.rmtree(target_dir)
-            log.ok(f""
-                  f"target directory removed")
+            log.action(f"target directory removed", action=Action.OK)
     if args.retry:
         args.resume = True
 
@@ -90,7 +89,8 @@ def main() -> None:
     # ── Run the composed EDD flow ──
     sig = run_flow(ctx, edd_mods.edd_flow(ctx))
     if sig == ABORT:
-        log.info(f"{log.C['red']}EDD loop aborted{log.C['reset']}")
+        log.action(f"{log.C['red']}EDD loop aborted{log.C['reset']}",
+                   action=Action.INFO)
         sys.exit(1)
     sys.exit(0)
 

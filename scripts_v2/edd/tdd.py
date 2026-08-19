@@ -17,6 +17,7 @@ from . import todo_v2
 from .config import PROJECT_ROOT
 from .gitguard import git_status_all
 from . import log
+from .log import Action
 
 
 # ── Task book template (fixed; the agent follows it step by step) ──
@@ -78,18 +79,19 @@ def commit_src(root: Path, entry: todo_v2.Entry, author: str,
         files_changed = [f for f in files_changed if f in src_dirty]
         undeclared = [f for f in src_dirty if f not in files_changed]
         if undeclared:
-            log.warn(f"src/ changes not declared "
-                  f"in report (left uncommitted): {undeclared[:10]}")
+            log.action(f"src/ changes not declared "
+                       f"in report (left uncommitted): {undeclared[:10]}",
+                       action=Action.WARN)
         if not files_changed:
             return False
         src_dirty = files_changed
     msg = f"fix: {entry.id} — {entry.fail_type}"
     rc, out = git_commit(root, src_dirty, msg, author=author)
     if rc == 0:
-        log.ok(f"Committed fix: {msg} "
-              f"({len(src_dirty)} file(s))")
+        log.action(f"Committed fix: {msg} "
+                   f"({len(src_dirty)} file(s))", action=Action.OK)
         return True
-    log.warn(f"git commit src/: {out[-200:]}")
+    log.action(f"git commit src/: {out[-200:]}", action=Action.WARN)
     return False
 
 
@@ -108,29 +110,29 @@ def commit_entry(args) -> int:
     try:
         entries = todo_v2.parse(root / 'todo_v2.yml')
     except todo_v2.TodoFormatError as e:
-        log.error(f"todo_v2.yml format: {e}")
+        log.action(f"todo_v2.yml format: {e}", action=Action.ERROR)
         return 2
     entry = next((e for e in entries if e.id == entry_id), None)
     if entry is None:
-        log.error(f"{entry_id}")
+        log.action(f"{entry_id}", action=Action.ERROR)
         return 2
     if entry.status != 'done':
-        log.error(f"条目状态 {entry.status},须为 done 才能提交: {entry_id}", indent=0)
+        log.action(f"条目状态 {entry.status},须为 done 才能提交: {entry_id}",
+                   indent=0, action=Action.ERROR)
         return 2
     rpath = report_mod.report_path(root, entry_id)
     rep, errs = report_mod.validate_report_file(rpath, entry_id)
     if errs:
         for e in errs:
-            log.fail(f"VERIFY FAIL: {e}", indent=0)
+            log.action(f"VERIFY FAIL: {e}", indent=0, action=Action.FAIL)
         return 2
     me = git_config_user_name(root)
     if not commit_src(root, entry, f"{me}/human-backfill",
                       files_changed=rep.get('files_changed')):
-        log.error(f"没有可提交的 src/ 改动", indent=0)
+        log.action(f"没有可提交的 src/ 改动", indent=0, action=Action.ERROR)
         return 1
     # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
     report_mod.remove_report(root, entry_id)
-    log.ok(f"{entry_id} committed (human backfill)", indent=0)
+    log.action(f"{entry_id} committed (human backfill)", indent=0,
+               action=Action.OK)
     return 0
-
-

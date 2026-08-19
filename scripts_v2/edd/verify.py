@@ -13,6 +13,7 @@ from pathlib import Path
 from . import count, runner
 from .config import PROJECT_ROOT
 from . import log
+from .log import Action
 
 
 def _fortran_build_failure_diagnosis() -> None:
@@ -32,11 +33,13 @@ def _fortran_build_failure_diagnosis() -> None:
                 if ('error' in ln.lower() or 'FAILED' in ln.upper()
                     or 'unterminated' in ln.lower())]
         if errs:
-            log.fail(f"Fortran build log ({build_dir.name}):")
+            log.action(f"Fortran build log ({build_dir.name}):",
+                       action=Action.FAIL)
             for ln in errs[-8:]:
                 log.raw(f"    | {ln}")
     if not found:
-        log.fail("no active build log found under build_test_v2_*/")
+        log.action("no active build log found under build_test_v2_*/",
+                   action=Action.FAIL)
 
 
 def verify_test_fails(test_name: str, fc: str | None = None,
@@ -49,26 +52,29 @@ def verify_test_fails(test_name: str, fc: str | None = None,
     the case itself is broken — deepf2c never got a reference to compare
     against, so "deepf2c failed" would be a false positive).
     """
-    log.info(f"run {test_name} ...")
+    log.action(f"run {test_name} ...", action=Action.INFO)
     results = runner.run_all([test_name], fc=fc, int8=int8)
     if any(getattr(r, 'status', '') == runner.FORTRAN_BUILD_FAIL
            for r in results):
-        log.fail(f"{test_name} FORTRAN build failed — invalid test case")
+        log.action(f"{test_name} FORTRAN build failed — invalid test case",
+                   action=Action.FAIL)
         _fortran_build_failure_diagnosis()
         return False
     bad = {runner.NOT_FOUND, runner.BUILD_FAIL, runner.CONVERT_FAIL,
            runner.CPP_BUILD_FAIL, runner.DIFF, runner.TIMEOUT}
     failed = any(r.status in bad for r in results)
     if failed:
-        log.ok(f"deepf2c FAILs on {test_name} (expected)")
+        log.action(f"deepf2c FAILs on {test_name} (expected)",
+                   action=Action.OK)
     else:
-        log.fail(f"deepf2c PASSES on {test_name} — invalid test case")
+        log.action(f"deepf2c PASSES on {test_name} — invalid test case",
+                   action=Action.FAIL)
     return failed
 
 
 def verify_unit_test_fails(test_file: Path) -> bool:
     """True if ``pytest <test_file>`` FAILS (expected for a gap unit test)."""
-    log.info(f"pytest {test_file.name} ...")
+    log.action(f"pytest {test_file.name} ...", action=Action.INFO)
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
                          '-q', '-p', 'no:cacheprovider', '--no-cov'],
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
@@ -77,15 +83,17 @@ def verify_unit_test_fails(test_file: Path) -> bool:
     for line in vout.splitlines()[-12:]:
         log.raw(f"      | {line}")
     if vr.returncode != 0:
-        log.ok(f"unit test {test_file.name} FAILs (expected)")
+        log.action(f"unit test {test_file.name} FAILs (expected)",
+                   action=Action.OK)
         return True
-    log.fail(f"unit test {test_file.name} PASSES — invalid test case")
+    log.action(f"unit test {test_file.name} PASSES — invalid test case",
+               action=Action.FAIL)
     return False
 
 
 def verify_unit_test_passes(test_file: Path) -> bool:
     """True if ``pytest <test_file>`` PASSES (post-fix regression gate)."""
-    log.info(f"pytest {test_file.name} ...")
+    log.action(f"pytest {test_file.name} ...", action=Action.INFO)
     vr = subprocess.run([sys.executable, '-m', 'pytest', str(test_file),
                          '-q', '-p', 'no:cacheprovider', '--no-cov'],
                         capture_output=True, text=True, cwd=PROJECT_ROOT,
@@ -94,9 +102,10 @@ def verify_unit_test_passes(test_file: Path) -> bool:
     for line in vout.splitlines()[-12:]:
         log.raw(f"      | {line}")
     if vr.returncode == 0:
-        log.ok(f"unit test {test_file.name} PASSES")
+        log.action(f"unit test {test_file.name} PASSES", action=Action.OK)
         return True
-    log.fail(f"unit test {test_file.name} still FAILS — fix incomplete")
+    log.action(f"unit test {test_file.name} still FAILS — fix incomplete",
+               action=Action.FAIL)
     return False
 
 
@@ -117,15 +126,16 @@ def verify_test_passes_fortran(test_name: str) -> bool:
             exe = build_dir / 'gen' / test_name \
                 / f'f2c_{test_name}_{runner.compiler_short(fc)}'
             if exe.exists():
-                log.ok(f"Fortran binary found for {test_name} "
-                      f"({build_dir.name}/{fc})")
+                log.action(f"Fortran binary found for {test_name} "
+                           f"({build_dir.name}/{fc})", action=Action.OK)
                 return True
     for txt in sorted(runner.CACHE_DIR.glob(f'{test_name}_*.txt')):
         if txt.stat().st_size > 0:
-            log.ok(f"Fortran cached output found for {test_name} "
-                  f"({txt.name})")
+            log.action(f"Fortran cached output found for {test_name} "
+                       f"({txt.name})", action=Action.OK)
             return True
-    log.fail(f"Fortran binary NOT found for {test_name}")
+    log.action(f"Fortran binary NOT found for {test_name}",
+               action=Action.FAIL)
     return False
 
 
@@ -137,14 +147,14 @@ def verify_regression(entry, jobs: int = 16) -> bool:
     not just on the configs that originally failed.
     """
     test = entry.test or entry.id
-    log.info(f"run {test} (all 4 configs) ...")
+    log.action(f"run {test} (all 4 configs) ...", action=Action.INFO)
     results = runner.run_all([test], jobs=jobs)
     ok = all(r.status == runner.PASS for r in results)
     log.raw(f"    {count.test_summary(results)}")
     if ok:
-        log.ok(f"{test} PASSES on all 4 configs")
+        log.action(f"{test} PASSES on all 4 configs", action=Action.OK)
     else:
-        log.fail(f"{test} still failing")
+        log.action(f"{test} still failing", action=Action.FAIL)
     return ok
 
 
@@ -159,7 +169,7 @@ def run_full_regression(jobs: int = 16, todo_path: Path | None = None) -> None:
     to decide whether the fix is accepted.  A fix that failed simply stays
     open and is picked up again on the next loop.
     """
-    log.info(f"full suite (all tests × 4 configs) ...")
+    log.action(f"full suite (all tests × 4 configs) ...", action=Action.INFO)
     results = runner.run_all(None, jobs=jobs)
     runner.save_results(results)
     sync_todo_v2_from_results(results, todo_path=todo_path)
@@ -182,14 +192,16 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
     try:
         entries = todo_v2.parse(todo_path)
     except todo_v2.TodoFormatError:
-        log.warn(f"todo_v2.yml unparseable — skipping sync")
+        log.action(f"todo_v2.yml unparseable — skipping sync",
+                   action=Action.WARN)
         return
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     bl_all = set().union(*runner.load_blacklist().values())
     entries = todo_v2.sync_with_results(entries, results, known, bl_all)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    log.info(f"todo_v2.yml synced — {n_open} open entries")
+    log.action(f"todo_v2.yml synced — {n_open} open entries",
+               action=Action.INFO)
 
 
 def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
@@ -206,11 +218,13 @@ def sync_todo_v2_incremental(results, todo_path: Path | None = None) -> None:
     try:
         entries = todo_v2.parse(todo_path)
     except todo_v2.TodoFormatError:
-        log.warn("todo_v2.yml unparseable — skipping incremental sync")
+        log.action("todo_v2.yml unparseable — skipping incremental sync",
+                   action=Action.WARN)
         return
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
     bl_all = set().union(*runner.load_blacklist().values())
     entries = todo_v2.apply_incremental_results(entries, results, known, bl_all)
     todo_v2.write(todo_path, entries)
     n_open = sum(1 for e in entries if e.status == 'open')
-    log.info(f"todo_v2.yml incremental sync — {n_open} open entries")
+    log.action(f"todo_v2.yml incremental sync — {n_open} open entries",
+               action=Action.INFO)

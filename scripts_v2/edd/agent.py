@@ -12,6 +12,7 @@ from pathlib import Path
 from agent_runner import load_agent_config, run_agent  # noqa: F401
 
 from . import log
+from .log import Action
 
 
 
@@ -22,13 +23,14 @@ def run(prompt: str, label: str, root, agent: Optional[str] = None,
     Screen shows only a start marker and a result marker; the agent's full
     output goes to *log_path* when given (otherwise it streams to screen).
     """
-    log.agent(f"{label} ...")
+    log.action(f"{label} ...", action=Action.AGENT)
     rc = run_agent(prompt, agent=agent, cwd=root,
                    continue_session=continue_session, log_path=log_path)
     if log_path:
-        log.agent(f"{label} → rc={rc}（完整输出已存 {log_path}）")
+        log.action(f"{label} → rc={rc}（完整输出已存 {log_path}）",
+                   action=Action.AGENT)
     else:
-        log.agent(f"{label} → rc={rc}")
+        log.action(f"{label} → rc={rc}", action=Action.AGENT)
     return rc
 
 

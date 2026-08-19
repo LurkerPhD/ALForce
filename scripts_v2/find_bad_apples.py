@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
 from edd import config, log  # noqa: E402
+from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from edd.mod import ABORT, run_flow  # noqa: E402
 from edd.modules import bisect_mods  # noqa: E402 (registers all modules)
@@ -67,7 +68,7 @@ def main() -> None:
         args.jobs = cfg['jobs']
     log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
     log.reset_ts()
-    log.info(f"Config: {Path(args.config).name}")
+    log.action(f"Config: {Path(args.config).name}", action=Action.INFO)
 
     ctx = EddContext(cfg, args)
     sig = run_flow(ctx, bisect_mods.bisect_flow(ctx))

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'util'))
 
 from edd import bench, config, log, state as st  # noqa: E402
+from edd.log import Action  # noqa: E402
 from edd.context import EddContext  # noqa: E402
 from full_cpp_sweep import _build_all_cpp  # noqa: E402
 
@@ -43,16 +44,16 @@ def main() -> int:
 
     stem_status = st.load_state(ctx.state_path)
     if not stem_status:
-        log.error("no stems in f2c_state.json")
+        log.action("no stems in f2c_state.json", action=Action.ERROR)
         return 1
     ctx.stem_status = dict(stem_status)
 
     ok, output = _build_all_cpp(ctx, ctx.stem_status)
     sys.stdout.write(output[-6000:] if len(output) > 6000 else output)
     if not ok:
-        log.error("BUILD FAILED")
+        log.action("BUILD FAILED", action=Action.ERROR)
         return 1
-    log.ok("BUILD OK")
+    log.action("BUILD OK", action=Action.OK)
 
     if args.build_only:
         return 0
@@ -63,9 +64,9 @@ def main() -> int:
         timeout=args.bench_timeout)
     sys.stdout.write(bench_output)
     if bench_ok:
-        log.ok("BENCH OK")
+        log.action("BENCH OK", action=Action.OK)
         return 0
-    log.error("BENCH FAIL")
+    log.action("BENCH FAIL", action=Action.ERROR)
     return 1
 
 

@@ -1,17 +1,19 @@
-"""Logging: tee, timestamps, colors, and the UNIFIED output API.
+"""Logging: tee, timestamps, colors, and the UNIFIED action API.
 
-Every user-facing line in scripts_v2 goes through this module so the
-format is uniform:
+Every user-facing tagged line in scripts_v2 goes through ``log.action()``,
+the single output interface, so the format is uniform:
 
     {indent}{ts()} [{TAG}] {message}
 
-TAG is colored by level: OK(green), WARN(yellow), FAIL(red), ERROR(red),
-INFO(cyan), VERIFY OK/FAIL, agent.  Raw subprocess output uses ``raw()``
-(no decoration).  Default indent=1 (4 spaces) for module output; entry
-code may pass indent=0.
+TAG is one fixed :class:`Action` enum member, colored by the fixed
+``ACTION_COLORS`` mapping.  Level actions (INFO/OK/WARN/FAIL/ERROR) render
+plain; lifecycle marker actions (AGENT/COMMIT/...) render bold.  Raw
+subprocess output uses ``raw()`` (no decoration).  Default indent=1
+(4 spaces) for module output; entry code may pass indent=0.
 """
 from __future__ import annotations
 
+from enum import Enum
 import os
 import sys
 import time
@@ -154,54 +156,72 @@ def file_ts() -> str:
 _INDENT = '    '
 
 
-def _emit(tag: str, color_name: str, msg: str, indent: int) -> None:
-    prefix = _INDENT * indent
-    tag_c = color(tag, color_name)
-    print(f"{prefix}{ts()} [{tag_c}] {msg}")
+class Action(Enum):
+    """Fixed set of tagged output actions for :func:`action`.
 
-
-def info(msg: str, indent: int = 1) -> None:
-    _emit('INFO', 'cyan', msg, indent)
-
-
-def ok(msg: str, indent: int = 1) -> None:
-    _emit('OK', 'green', msg, indent)
-
-
-def warn(msg: str, indent: int = 1) -> None:
-    _emit('WARN', 'yellow', msg, indent)
-
-
-def fail(msg: str, indent: int = 1) -> None:
-    _emit('FAIL', 'red', msg, indent)
-
-
-def error(msg: str, indent: int = 0) -> None:
-    _emit('ERROR', 'red', msg, indent)
-
-
-def verify(ok_flag: bool, msg: str, indent: int = 1) -> None:
-    _emit('VERIFY OK' if ok_flag else 'VERIFY FAIL',
-          'green' if ok_flag else 'red', msg, indent)
-
-
-def agent(label: str, indent: int = 1) -> None:
-    _emit('agent', 'yellow', label, indent)
-
-
-def action(msg: str, indent: int = 1, tag: str = 'ACTION') -> None:
-    """High-contrast key-node marker (bold colored tag + bold message).
-
-    Used for the visible lifecycle nodes of the edd / find_bad_apples
-    flows — calling an agent, committing, purging, re-running f2c,
-    rebuilding — so the operator can follow the loop's state machine at a
-    glance even in a long scroll.  The tag defaults to 'ACTION' (bold
-    magenta); pass a specific tag for finer scoping (e.g.
-    'AGENT' / 'COMMIT' / 'PURGE' / 'F2C' / 'BUILD').
+    Every user-facing line is one of these members; each maps to a fixed
+    tag color in ``ACTION_COLORS``.
     """
-    tag_c = C['bold'] + C['magenta'] + tag + C['reset']
+    INFO = 'INFO'       # informational line
+    OK = 'OK'           # success line
+    WARN = 'WARN'       # warning line
+    FAIL = 'FAIL'       # failure line
+    ERROR = 'ERROR'     # error line
+    ACTION = 'ACTION'   # generic high-contrast marker
+    AGENT = 'AGENT'     # invoking an agent subprocess
+    COMMIT = 'COMMIT'   # git commit
+    PURGE = 'PURGE'     # deleting a build dir / stale output
+    F2C = 'F2C'         # f2c pipeline (re)conversion
+    BUILD = 'BUILD'     # build / copy step
+    BATCH = 'BATCH'     # bisect batch header
+    VERIFY = 'VERIFY'   # pass/fail verdict line
+    STEM = 'STEM'       # per-stem progress marker
+    SUMMARY = 'SUMMARY'  # end-of-run summary
+
+
+ACTION_COLORS: dict[Action, str] = {
+    Action.INFO: 'cyan',
+    Action.OK: 'green',
+    Action.WARN: 'yellow',
+    Action.FAIL: 'red',
+    Action.ERROR: 'red',
+    Action.ACTION: 'magenta',
+    Action.AGENT: 'magenta',
+    Action.COMMIT: 'green',
+    Action.PURGE: 'yellow',
+    Action.F2C: 'cyan',
+    Action.BUILD: 'blue',
+    Action.BATCH: 'blue',
+    Action.VERIFY: 'magenta',
+    Action.STEM: 'magenta',
+    Action.SUMMARY: 'green',
+}
+
+
+# Lifecycle markers render bold tag + bold message; level lines do not.
+_MARKER_ACTIONS = frozenset({
+    Action.ACTION, Action.AGENT, Action.COMMIT, Action.PURGE, Action.F2C,
+    Action.BUILD, Action.BATCH, Action.VERIFY, Action.STEM, Action.SUMMARY,
+})
+
+
+def action(msg: str, indent: int = 1,
+           action: Action = Action.INFO) -> None:
+    """Unified output line: ``{indent}{ts} [{TAG}] {msg}``.
+
+    The single interface for every tagged line in scripts_v2.  TAG is the
+    action's enum name, colored by the fixed ``ACTION_COLORS`` mapping;
+    lifecycle markers (AGENT/COMMIT/...) render bold tag + bold message.
+    A non-:class:`Action` value fails loudly (KeyError) instead of
+    rendering an unlisted tag.
+    """
+    color_name = ACTION_COLORS[action]  # unknown action fails loudly here
+    tag_c = color(action.value, color_name)
+    if action in _MARKER_ACTIONS:
+        tag_c = C['bold'] + tag_c
+        msg = f"{C['bold']}{msg}{C['reset']}"
     prefix = _INDENT * indent
-    print(f"{prefix}{ts()} [{tag_c}] {C['bold']}{msg}{C['reset']}")
+    print(f"{prefix}{ts()} [{tag_c}] {msg}")
 
 
 def raw(msg: str) -> None:

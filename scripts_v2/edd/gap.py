@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .config import PROJECT_ROOT
 from . import log
+from .log import Action
 
 
 GAP_EXTS = {'.f', '.f90', '.F', '.F90', '.for', '.f77'}
@@ -92,7 +93,7 @@ def cleanup_invalid_tests(new_tests: set[str]) -> None:
                 p.unlink(missing_ok=True)
                 log.raw(f"    cleaned: {rel}")
         except OSError as e:
-            log.warn(f"Could not remove {rel}: {e}")
+            log.action(f"Could not remove {rel}: {e}", action=Action.WARN)
 
 
 def archive_et_reports(root: Path, entry_id: str) -> list[str]:

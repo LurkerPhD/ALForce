@@ -12,6 +12,7 @@ from pathlib import Path
 from . import config as cfg_mod
 from . import state as st
 from . import log
+from .log import Action
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -77,9 +78,9 @@ class EddContext:
         for bd in PROJECT_ROOT.glob('build_test*'):
             if bd.is_dir():
                 shutil.rmtree(bd)
-                log.info(f"Purged {bd.name}")
+                log.action(f"Purged {bd.name}", action=Action.INFO)
 
     def clean_log_dir(self) -> None:
         if self.log_dir.exists():
             shutil.rmtree(self.log_dir)
-            log.info(f"Cleaned {self.log_dir}")
+            log.action(f"Cleaned {self.log_dir}", action=Action.INFO)

@@ -14,6 +14,7 @@ from .. import verify
 
 from ..gitguard import git_status_all
 from .. import log
+from ..log import Action
 from ..log import C, ts
 from ..mod import NEXT, RETRY, EXIT, ABORT, register
 from ..tdd import build_task, commit_src as _commit_src, git_guard_check
@@ -82,7 +83,7 @@ def todo_parse(ctx) -> str:
         todo_v2.parse(ctx.todo_path)
         return NEXT
     except todo_v2.TodoFormatError as e:
-        log.error(f"todo_v2.md format: {e}")
+        log.action(f"todo_v2.md format: {e}", action=Action.ERROR)
         return ABORT
 
 
@@ -91,11 +92,12 @@ def todo_next_entry(ctx) -> str:
     entries = todo_v2.parse(ctx.todo_path)  # fresh — no state snapshot
     entry = _dispatchable_open(entries)
     if entry is None:
-        log.ok(f"todo_v2.md 已无 open 条目{C['reset']}")
+        log.action(f"todo_v2.md 已无 open 条目{C['reset']}",
+                   action=Action.OK)
         return EXIT
     if entry.kind == 'requirement':
-        log.warn(f"{entry.id} 是 requirement,"
-              f"需人工确认后标记 done{C['reset']}")
+        log.action(f"{entry.id} 是 requirement,"
+                   f"需人工确认后标记 done{C['reset']}", action=Action.WARN)
         return EXIT
     ctx.entry = entry
     print(f"\n{'=' * 60}\n    [{ts()}] TDD — {entry.id}\n{'=' * 60}")
@@ -108,10 +110,11 @@ def todo_focus_entry(ctx) -> str:
     entries = todo_v2.parse(ctx.todo_path)
     entry = next((e for e in entries if e.id == ctx.args.entry), None)
     if entry is None:
-        log.error(f"{ctx.args.entry}")
+        log.action(f"{ctx.args.entry}", action=Action.ERROR)
         return ABORT
     if entry.status != 'open':
-        log.info(f"条目 {entry.id} 状态 = {entry.status},无需处理", indent=0)
+        log.action(f"条目 {entry.id} 状态 = {entry.status},无需处理",
+                   indent=0, action=Action.INFO)
         return EXIT
     ctx.entry = entry
     print(f"\n{'=' * 60}\n    [{ts()}] TDD — {entry.id}\n{'=' * 60}")
@@ -129,7 +132,8 @@ def agent_tdd_task(ctx) -> str:
                        continue_session=False,
                        log_path=log_path)
     if rc != 0:
-        log.fail(f"agent exited rc={rc} — entry stays open, retrying")
+        log.action(f"agent exited rc={rc} — entry stays open, retrying",
+                   action=Action.FAIL)
         return _retry_reopen(ctx)
     return NEXT
 
@@ -158,11 +162,11 @@ def check_report_contract(ctx) -> str:
     rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id)
     if errs:
         for e in errs:
-            log.fail(f"{e}")
+            log.action(f"{e}", action=Action.FAIL)
         return _retry_reopen(ctx)   # no valid report — entry stays open, retry
     if rep['conclusion'] != 'fixed':
-        log.warn(f"conclusion={rep['conclusion']} "
-              f"— not fixed, entry stays open")
+        log.action(f"conclusion={rep['conclusion']} "
+                   f"— not fixed, entry stays open", action=Action.WARN)
         return _retry_reopen(ctx)
     ctx.report = rep
     return NEXT
@@ -173,12 +177,12 @@ def check_git_guard(ctx) -> str:
     errs = git_guard_check(ctx.root, ctx.entry, ctx.head_before)
     if errs:
         for e in errs:
-            log.fail(f"{e}")
+            log.action(f"{e}", action=Action.FAIL)
         gs = git_status_all(ctx.root)
         tests_dirty = (gs['by_type']['modified']['tests']['all']
                        + gs['by_type']['untracked']['tests']['all'])
         if tests_dirty:
-            log.warn(f"restoring tests/ ...")
+            log.action(f"restoring tests/ ...", action=Action.WARN)
             from git_utils import git_checkout
             git_checkout(ctx.root, ['tests/'])
             from ..gap import cleanup_invalid_tests
@@ -198,7 +202,7 @@ def unit_pytest(ctx) -> str:
     passes = verify.verify_unit_test_passes(test_file)
     if not passes:
         return _retry_reopen(ctx)
-    log.ok(f"unit test {ctx.entry.id} now PASSES")
+    log.action(f"unit test {ctx.entry.id} now PASSES", action=Action.OK)
     return NEXT
 
 
@@ -237,7 +241,8 @@ def commit_src(ctx) -> str:
         # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
         report_mod.remove_report(ctx.root, ctx.entry.id)
     else:
-        log.warn(f"commit skipped/failed — src/ left uncommitted")
+        log.action(f"commit skipped/failed — src/ left uncommitted",
+                   action=Action.WARN)
     return NEXT
 
 

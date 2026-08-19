@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts_v2' / 'util'))
 
 from edd import log, todo_v2  # noqa: E402
+from edd.log import Action  # noqa: E402
 from edd.config import PROJECT_ROOT  # noqa: E402
 from edd.mod import FlowCtx, ABORT, run_flow  # noqa: E402
 from edd.modules import tdd_mods  # noqa: E402 (registers modules)
@@ -53,10 +54,11 @@ def main() -> int:
     if args.reopen:
         try:
             todo_v2.mark_reopen(PROJECT_ROOT / 'todo_v2.yml', args.reopen)
-            log.ok(f"条目 {args.reopen} 已重新打开为 open", indent=0)
+            log.action(f"条目 {args.reopen} 已重新打开为 open", indent=0,
+                       action=Action.OK)
             return 0
         except todo_v2.TodoFormatError as e:
-            log.error(f"ERROR: {e}", indent=0)
+            log.action(f"ERROR: {e}", indent=0, action=Action.ERROR)
             return 2
 
     ctx = FlowCtx(args=args, root=PROJECT_ROOT,

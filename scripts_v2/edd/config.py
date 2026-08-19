@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import log
+from .log import Action
 from .log import C
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -61,12 +62,13 @@ class Tuning:
 def load_config(config_path: Path) -> dict:
     """Load project config JSON, resolve paths relative to its directory."""
     if not config_path.exists():
-        log.error(f"config not found: {config_path}")
+        log.action(f"config not found: {config_path}", action=Action.ERROR)
         sys.exit(1)
     try:
         cfg = json.loads(config_path.read_text())
     except json.JSONDecodeError as e:
-        log.error(f"config {config_path} is not valid JSON: {e}")
+        log.action(f"config {config_path} is not valid JSON: {e}",
+                   action=Action.ERROR)
         sys.exit(1)
     cfg['_config_dir'] = config_path.resolve().parent
 
@@ -104,7 +106,7 @@ def import_builder(cfg: dict):
     """
     script = cfg.get('build_script')
     if not script:
-        log.error(f"config must specify 'build_script'")
+        log.action(f"config must specify 'build_script'", action=Action.ERROR)
         sys.exit(1)
     script_path = resolve_script(script, cfg)
     sys.path.insert(0, str(script_path.parent))
@@ -117,7 +119,8 @@ def import_builder(cfg: dict):
 def benchmark_script_path(cfg: dict) -> Path:
     script = cfg.get('benchmark_script')
     if not script:
-        log.error(f"config must specify 'benchmark_script'")
+        log.action(f"config must specify 'benchmark_script'",
+                   action=Action.ERROR)
         sys.exit(1)
     return resolve_script(script, cfg)
 
@@ -136,17 +139,19 @@ def run_setup_if_needed(cfg: dict) -> None:
 
     script_path = resolve_script(script, cfg)
     if not script_path.exists():
-        log.info(f"{C['yellow']}WARNING:{C['reset']} setup_script not found: {script_path}")
+        log.action(f"{C['yellow']}WARNING:{C['reset']} setup_script not found: "
+                   f"{script_path}", action=Action.INFO)
         return
-    log.info(f"运行 setup_script: {script_path.name} ...")
+    log.action(f"运行 setup_script: {script_path.name} ...",
+               action=Action.INFO)
     result = subprocess.run([sys.executable, str(script_path)],
                             cwd=PROJECT_ROOT, capture_output=True, text=True)
     if result.stdout:
         for line in result.stdout.splitlines():
             log.raw(f"  {line}")
     if result.returncode != 0:
-        log.error(f"setup_script 失败")
+        log.action(f"setup_script 失败", action=Action.ERROR)
         if result.stderr:
             log.raw(f"  {result.stderr[:500]}")
         sys.exit(1)
-    log.info(f"{C['green']}setup OK{C['reset']}")
+    log.action(f"{C['green']}setup OK{C['reset']}", action=Action.INFO)

@@ -12,6 +12,7 @@ from git_utils import (  # noqa: F401  (re-exported for callers)
 )
 
 from . import log
+from .log import Action
 
 
 CRITICAL_PATHS = ['src/', 'tests/', 'benchmarks/NASTRAN-95/', 'build_nastran']
@@ -90,10 +91,11 @@ def verify(condition: bool, fail_msg: str, root: Path,
     keep their (possibly negative-phrased) message.
     """
     if not condition:
-        log.fail(f"{fail_msg}")
+        log.action(f"{fail_msg}", action=Action.FAIL)
         if rollback_dir:
-            log.warn(f"git checkout -- {rollback_dir}/ ...")
+            log.action(f"git checkout -- {rollback_dir}/ ...",
+                       action=Action.WARN)
             git_checkout(root, [rollback_dir + '/'])
         return False
-    log.ok(f"{ok_msg or fail_msg}")
+    log.action(f"{ok_msg or fail_msg}", action=Action.OK)
     return True

@@ -571,6 +571,41 @@ struct arr {
         return r.end == 0 ? _lb[dim] + _dims[dim] - 1 : r.end;
     }
 
+    // ── Multi-dim slice contiguity (column-major) ──
+    // A section is a contiguous run of the backing store iff its elements
+    // in Fortran (column-major) order occupy a consecutive block: the flat
+    // distance between first and last element equals the element count,
+    // with all ranges stride-1.  Contiguous sections are returned as a
+    // non-owning view below — Fortran passes a contiguous array section to
+    // an explicit-shape dummy by reference (no copy), so a write through
+    // such an actual (e.g. an INTENT(OUT) column slice) must land in the
+    // caller's storage, never in a temporary that is discarded after the
+    // call.  Non-contiguous sections (multi-column + partial rows, strided)
+    // keep the copy — mirroring the compiler pack/unpack of discontiguous
+    // actuals (flang ArrayRepacking / gfortran -frepack-arrays).
+    template <int R>
+    static bool _slice_contiguous(const int (&start)[R], const int (&end)[R],
+                                  const int (&step)[R],
+                                  const std::array<int, N>& dims,
+                                  const std::array<int, N>& lb) {
+        long long first = 0, last = 0, count = 1, stride = 1;
+        for (int k = 0; k < R; ++k) {
+            if (step[k] != 1) return false;
+            first += (long long)(start[k] - lb[k]) * stride;
+            last += (long long)(end[k] - lb[k]) * stride;
+            count *= (long long)(end[k] - start[k] + 1);
+            stride *= dims[k];
+        }
+        return count >= 1 && (last - first + 1 == count);
+    }
+
+    // Non-owning 1D view of a contiguous section (column-major run of the
+    // backing store starting at flat offset ``start_flat``).
+    arr<T, 1> _contiguous_slice_view(int start_flat, long long count) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        return arr<T, 1>(base + start_flat, (int)count);
+    }
+
     // 1D slice: arr.slice({3, 10}) → elements 3..10 (contiguous)
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     slice_proxy slice(range r) {
@@ -607,6 +642,16 @@ struct arr {
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
         int cnt0 = e0 - s0 + 1;
         int cnt1 = e1 - s1 + 1;
+        // Contiguous section (full row range, or a single column) → non-owning
+        // view: Fortran passes it by reference, so writes (INTENT(OUT)/call
+        // actuals) must reach the caller's storage, not a discarded temporary.
+        const int _starts[2] = {s0, s1}, _ends[2] = {e0, e1},
+                  _steps[2] = {r0.step, r1.step};
+        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
+            int start_flat = (s1 - _lb[1]) * _dims[0] + (s0 - _lb[0]);
+            return _contiguous_slice_view(start_flat,
+                                             (long long)cnt0 * cnt1);
+        }
         arr<T, 1> result(cnt0 * cnt1);
         int out_idx = 0;
         for (int j = s1; j <= e1; ++j) {
@@ -631,6 +676,16 @@ struct arr {
         int cnt0 = e0 - s0 + 1;
         int cnt1 = e1 - s1 + 1;
         int cnt2 = e2 - s2 + 1;
+        // Contiguous section → non-owning view (see 2D slice).
+        const int _starts[3] = {s0, s1, s2}, _ends[3] = {e0, e1, e2},
+                  _steps[3] = {r0.step, r1.step, r2.step};
+        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
+            int start_flat = (s2 - _lb[2]) * _dims[1] * _dims[0]
+                           + (s1 - _lb[1]) * _dims[0]
+                           + (s0 - _lb[0]);
+            return _contiguous_slice_view(start_flat,
+                (long long)cnt0 * cnt1 * cnt2);
+        }
         arr<T, 1> result(cnt0 * cnt1 * cnt2);
         int out_idx = 0;
         for (int k = s2; k <= e2; ++k) {
@@ -661,6 +716,17 @@ struct arr {
         int cnt1 = e1 - s1 + 1;
         int cnt2 = e2 - s2 + 1;
         int cnt3 = e3 - s3 + 1;
+        // Contiguous section → non-owning view (see 2D slice).
+        const int _starts[4] = {s0, s1, s2, s3}, _ends[4] = {e0, e1, e2, e3},
+                  _steps[4] = {r0.step, r1.step, r2.step, r3.step};
+        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
+            int start_flat = (s3 - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
+                           + (s2 - _lb[2]) * _dims[1] * _dims[0]
+                           + (s1 - _lb[1]) * _dims[0]
+                           + (s0 - _lb[0]);
+            return _contiguous_slice_view(start_flat,
+                (long long)cnt0 * cnt1 * cnt2 * cnt3);
+        }
         arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
         int out_idx = 0;
         for (int l = s3; l <= e3; ++l) {

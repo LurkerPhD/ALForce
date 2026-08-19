@@ -80,6 +80,13 @@ _BASE_MAP: Dict[str, str] = {
     "CHARACTER":        "char",
 }
 
+# C++ runtime type names for REAL*8 / DOUBLE PRECISION — the single source
+# for consumers that must distinguish the two (their CppFundamentalType.size
+# is equal; the name is the identity).  Import these, never hardcode the
+# string elsewhere.
+REAL8_CPP_TYPE = _BASE_MAP["REAL*8"]
+DOUBLE_CPP_TYPE = _BASE_MAP["DOUBLE PRECISION"]
+
 # Fortran type string → byte size (independent of -i4/-i8 for fixed-kinded types)
 _SIZE_MAP: Dict[str, int] = {
     "INTEGER":          4,       # 4 or 8 depending on -i8

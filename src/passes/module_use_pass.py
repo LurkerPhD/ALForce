@@ -33,6 +33,7 @@ from src.ast_nodes import FortranType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
+    REAL8_CPP_TYPE, DOUBLE_CPP_TYPE,
 )
 from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import is_fortran_file, is_free_format
@@ -1216,9 +1217,9 @@ class ModuleUsePass(Pass):
         storage; the literal kind only selects the C++ literal text.
         """
         if isinstance(cpp_type, CppFundamentalType):
-            if cpp_type.name == "f2c_r8":
+            if cpp_type.name == REAL8_CPP_TYPE:
                 return "REAL"
-            if cpp_type.name == "f2c_double":
+            if cpp_type.name == DOUBLE_CPP_TYPE:
                 return "DOUBLE"
         return lit_type
 

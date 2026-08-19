@@ -44,7 +44,8 @@ class ForwardDeclPass(Pass):
                           "interface_map", "struct_defs",
                           "module_rename_map", "func_def_file",
                           "array_result_functions", "bind_c_interface_names",
-                          "bind_c_interface_params"}
+                          "bind_c_interface_params", "callee_signatures",
+                          "entry_names"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path, file_id_map, file_call_targets,
@@ -172,22 +173,17 @@ class ForwardDeclPass(Pass):
                     cst.add(_an)
 
     @staticmethod
-    def _collect_unit_and_external_names(h_units, gs, all_param_names):
-        """Build lowercased unit/contained/ENTRY/EXTERNAL name sets."""
-        all_units_lower = {hu.name.lower() for hu in h_units if hu.name}
-        # Separate set of locally-defined unit names (before adding EXTERNAL below)
-        h_unit_names = set(all_units_lower)
-        # Also add contained function names (they are lambdas, not external ABI functions)
-        for hu in h_units:
-            for child in getattr(hu, 'contains', []):
-                if child.name:
-                    cname = child.name.lower()
-                    all_units_lower.add(cname)
-                    h_unit_names.add(cname)
-        for hu in h_units:
-            for entry in getattr(hu, 'entries', []):
-                all_units_lower.add(entry.name.lower())
-                h_unit_names.add(entry.name.lower())
+    def _collect_unit_and_external_names(callee_signatures, gs, all_param_names):
+        """Build lowercased unit/contained/ENTRY/EXTERNAL name sets.
+
+        ``callee_signatures`` (CalleeSignaturePass) is the single authority for
+        every callable name in the conversion — top-level units, ENTRY points,
+        and CONTAINS subprograms (recursively).  Re-deriving this set from the
+        HIR duplicated the authority and missed nested CONTAINS subprograms
+        (e.g. MYSTRAN's arp_deb, a contained subroutine two levels deep).
+        """
+        h_unit_names = set(callee_signatures.keys())
+        all_units_lower = set(h_unit_names)
         # EXTERNAL shadows the intrinsic of the same name: the name is a
         # user procedure (subroutine/function defined outside this unit),
         # not the runtime intrinsic.  Kept so the intrinsic filter below
@@ -264,7 +260,8 @@ class ForwardDeclPass(Pass):
         return file_call_targets, call_stmt_targets
 
     @staticmethod
-    def _build_indexed_lookups(h_units, impl_types, array_result_funcs):
+    def _build_indexed_lookups(h_units, impl_types, array_result_funcs,
+                               entry_names):
         """Prebuild O(1) lookup indexes used by return-type resolution."""
         # ── file_id is available directly on each HirUnit ──
         file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
@@ -275,11 +272,9 @@ class ForwardDeclPass(Pass):
         for hu in h_units:
             if hu.name and hu.name.lower() not in unit_by_name:
                 unit_by_name[hu.name.lower()] = hu
-        entry_by_name: Set[str] = set()
-        for hu in h_units:
-            for entry in getattr(hu, 'entries', []):
-                if entry.name:
-                    entry_by_name.add(entry.name.lower())
+        # ctx.entry_names (CalleeSignaturePass) is the authority for ENTRY
+        # names — re-scanning hu.entries here duplicated it.
+        entry_by_name: Set[str] = set(entry_names or ())
         impl_type_by_name: Dict[str, object] = {}
         for (_fid, _uname), types in impl_types.items():
             for nm, ct in types.items():
@@ -422,18 +417,22 @@ class ForwardDeclPass(Pass):
             self._collect_alt_return_targets(hu, alt_return_targets)
 
         # ── Build all unit names (for exclusion) ──
-        all_param_names: Set[str] = set()
-        for hu in h_units:
-            for hp in hu.params:
-                all_param_names.add(hp.name.lower())
+        # Dummy-parameter names come from callee_signatures (the single
+        # authority for every callee's parameter list) — re-scanning HIR
+        # params here duplicated it.
+        all_param_names: Set[str] = {
+            hp.name.lower()
+            for sig in (ctx.callee_signatures or {}).values()
+            for hp in sig.get("params", []) if hp.name}
         all_units_lower, h_unit_names, external_lower = \
-            self._collect_unit_and_external_names(h_units, gs, all_param_names)
+            self._collect_unit_and_external_names(
+                ctx.callee_signatures or {}, gs, all_param_names)
 
         file_call_targets, call_stmt_targets = self._collect_file_call_targets(
             h_units, gs, ctx, external_lower)
         (file_id_map, unit_by_name, entry_by_name, impl_type_by_name,
          param_count_by_name) = self._build_indexed_lookups(
-            h_units, impl_types, array_result_funcs)
+            h_units, impl_types, array_result_funcs, ctx.entry_names or set())
         sf_names_by_source, file_callee_types = \
             self._collect_stmt_func_callee_types(h_units, gs)
 

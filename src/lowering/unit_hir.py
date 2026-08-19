@@ -34,6 +34,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
     # Skip unnamed (alternate return) params when using return-value
     # mechanism.
     params = []
+    hidden_len_params = []
     for hp in hu.params:
         if has_alt_return and (not hp.name or hp.is_alternate_return):
             continue  # alt returns use return value, not void* params
@@ -62,7 +63,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
                                is_value=_is_value,
                                is_bind_c_byaddr=_is_byaddr))
         if is_ac:
-            params.append(CppParam(
+            hidden_len_params.append(CppParam(
                 name=f"_f2c_len_{hp.name.lower()}",
                 type=CppFundamentalType("f2c_len", 4),
                 is_void_ptr=False, is_assumed_char=False))
@@ -73,6 +74,13 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
                     name=f"_f2c_dim_{hp.name.lower()}_{di}",
                     type=CppFundamentalType("int", 4),
                     is_void_ptr=False, is_assumed_char=False))
+    # Fortran ABI: hidden CHARACTER*(*) lengths come after ALL visible
+    # arguments (docs/compatibility.md §3; verified against gfortran
+    # dump-tree ``s_(char*, char*, size_t, size_t)`` and ifort on Linux).
+    # The caller side appends the lengths at the end too (call_hir /
+    # expr_hir hidden_args), so the two must agree.  ENTRY signatures use
+    # the same convention via _finalize_entry_params.
+    params.extend(hidden_len_params)
     return params
 
 
@@ -126,8 +134,9 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
     # gfortran ABI order: the hidden CHARACTER result buffer + length are the
     # FIRST arguments, before the visible parameters (verified against
     # gfortran dump-tree: ``f_(char* retbuf, size_t retlen, <visible args>,
-    # <visible hidden lengths>)``).  Visible params keep their order, each
-    # assumed-char param followed by its hidden length.
+    # <visible hidden lengths>)``).  build_unit_params already places the
+    # visible hidden lengths after all visible args; here only the result
+    # buffer + length are moved to the front, in that relative order.
     ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_"}
     params = ([p for p in params if p.name in ret_param_names]
               + [p for p in params if p.name not in ret_param_names])

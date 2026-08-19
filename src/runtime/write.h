@@ -2268,7 +2268,10 @@ struct write_builder {
             // ifort uses 12-char fields for i4 (1 separator + 11-digit value),
             // 21-char fields for i8 (1 separator + 20-digit value).
 #ifdef F2C_INTEGER_IS_I8
-            fprintf(fp, " %20lld", (int64_t)val);
+            // int64_t is `long` on LP64 but `long long` on LLP64 — cast to the
+            // fixed-width `long long` and use %lld so the specifier matches on
+            // both (same portable pattern as _write_fortran_int above).
+            fprintf(fp, " %20lld", (long long)(int64_t)val);
 #else
             fprintf(fp, " %11d", (int)val);
 #endif

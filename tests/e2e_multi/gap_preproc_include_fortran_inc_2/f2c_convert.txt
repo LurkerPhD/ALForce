@@ -1,0 +1,4 @@
+# Only main.F90 is converted to C++; GEN.inc is a preprocessor include that
+# the pipeline cannot resolve (angle-bracket form, not on --include-dir) and
+# therefore passes through into the generated C++ verbatim.
+main.F90

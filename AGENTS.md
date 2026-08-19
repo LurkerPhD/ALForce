@@ -37,11 +37,11 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 
 **Three layers, three responsibilities. Never cross them:**
 
-| Layer | Can | Must NOT |
-|-------|-----|----------|
-| `src/passes/` | Analyze AST/HIR, populate `ctx.*`, orchestrate lowering | Emit C++ syntax strings, build CppIR nodes directly |
-| `src/lowering/` | Translate HIR→CppIR node-by-node (one Fortran construct → one CppIR construct) | Do analysis (call graph, type inference), do CppIR-level optimization |
-| `src/cpp_ir/` | Represent C++ semantics (nodes, types, expressions), emit to text, analyze CppIR trees | Contain Fortran knowledge, reference HIR nodes |
+| Layer             | Can                                                                                    | Must NOT                                                              |
+| ----------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `src/passes/`   | Analyze AST/HIR, populate`ctx.*`, orchestrate lowering                               | Emit C++ syntax strings, build CppIR nodes directly                   |
+| `src/lowering/` | Translate HIR→CppIR node-by-node (one Fortran construct → one CppIR construct)       | Do analysis (call graph, type inference), do CppIR-level optimization |
+| `src/cpp_ir/`   | Represent C++ semantics (nodes, types, expressions), emit to text, analyze CppIR trees | Contain Fortran knowledge, reference HIR nodes                        |
 
 ### Rules for Any Modification
 
@@ -56,11 +56,11 @@ dict AST ──[analysis]──→ HIR ──[lowering]──→ CppIR ──[em
 
 ### Analysis vs Transform vs Emit
 
-| Pass type | Reads | Writes | Example |
-|-----------|-------|--------|---------|
-| **Analysis** | AST/HIR + `ctx.*` | `ctx.<field>` | `SymbolCollectorPass`, `FlowAnalysisPass` |
-| **Transform** | HIR + `ctx.*` | CppIR nodes in `ctx._cpp_units` | `LowerToCppIRPass` |
-| **Emit** | CppIR nodes | `.cpp`/`.h` text in `ctx._emitted` | `EmitPass` |
+| Pass type           | Reads              | Writes                                   | Example                                       |
+| ------------------- | ------------------ | ---------------------------------------- | --------------------------------------------- |
+| **Analysis**  | AST/HIR +`ctx.*` | `ctx.<field>`                          | `SymbolCollectorPass`, `FlowAnalysisPass` |
+| **Transform** | HIR +`ctx.*`     | CppIR nodes in`ctx._cpp_units`         | `LowerToCppIRPass`                          |
+| **Emit**      | CppIR nodes        | `.cpp`/`.h` text in `ctx._emitted` | `EmitPass`                                  |
 
 ### Pass Metadata (`requires` / `produces`)
 
@@ -122,6 +122,7 @@ silently read stale data.
 **Don't assume. Don't hide confusion. Surface tradeoffs.**
 
 Before implementing:
+
 - State your assumptions explicitly. If uncertain, ask.
 - If multiple interpretations exist, present them — don't pick silently.
 - If a simpler approach exists, say so. Push back when warranted.
@@ -147,6 +148,7 @@ Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, sim
 **Touch only what you must. Clean up only your own mess.**
 
 When editing existing code:
+
 - Don't "improve" adjacent code, comments, or formatting.
 - Don't refactor things that aren't broken.
 - Match existing style, even if you'd do it differently.
@@ -154,6 +156,7 @@ When editing existing code:
 - **Never touch the BLACKLIST.** The user controls it exclusively. Do not modify, comment/uncomment, or add/remove entries.
 
 When your changes create orphans:
+
 - Remove imports/variables/functions that YOUR changes made unused.
 - Don't remove pre-existing dead code unless asked.
 
@@ -164,11 +167,13 @@ The test: Every changed line should trace directly to the user's request.
 **Define success criteria. Loop until verified.**
 
 Transform tasks into verifiable goals:
+
 - "Add validation" → "Write tests for invalid inputs, then make them pass"
 - "Fix the bug" → "Write a test that reproduces it, then make it pass"
 - "Refactor X" → "Ensure tests pass before and after"
 
 For multi-step tasks, state a brief plan:
+
 ```
 1. [Step] → verify: [check]
 2. [Step] → verify: [check]
@@ -191,6 +196,7 @@ it on the current failing test. A proxy fix passes today and breaks on the next
 variant; the authority fix passes both.
 
 Before committing a fix:
+
 1. Enumerate every root-cause hypothesis that satisfies the failing test.
 2. If more than one survives, they must be distinguished: add a test that
    separates them, or pick the hypothesis derived from the semantic authority
@@ -227,10 +233,10 @@ would have caught it.
 
 **Check timestamps before claiming code is outdated.** The pipeline (`scripts_v2/run_pipeline.py`) and edd loop (`scripts_v2/edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
 
-| Check | Command |
-|-------|---------|
-| Is generated code stale? | `test cpp_candidates/mis/bound.cpp -nt src/passes/pipeline_def.py && echo current \|\| echo stale` |
-| When was cpp_candidates last built? | `ls -lt build_nastran/cpp_candidates/_pipeline_done` |
+| Check                               | Command                                                                                            |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Is generated code stale?            | `test cpp_candidates/mis/bound.cpp -nt src/passes/pipeline_def.py && echo current \|\| echo stale` |
+| When was cpp_candidates last built? | `ls -lt build_nastran/cpp_candidates/_pipeline_done`                                             |
 
 If `_pipeline_done` exists and is newer than `src/`, the pipeline output is synced. If `edd_loop.py` triggered a rebuild (you'll see "deepf2c .py modified → purging cpp_candidates" in its output), it already handled the update.
 
@@ -239,8 +245,9 @@ If `_pipeline_done` exists and is newer than `src/`, the pipeline output is sync
 **`f2c_state.json` is the system state — do NOT touch it.** Only `edd_loop.py` (the edd loop process) may update this file.
 
 Manual edits cause:
+
 - Stale/Missing states → edd loop skips files or processes wrong ones
-- Incorrect PASS markers → build failures from untested C++ files  
+- Incorrect PASS markers → build failures from untested C++ files
 - Lost progress → previous successful conversions need re-validation
 
 If `f2c_state.json` becomes corrupted, the only valid fix is to delete it and let edd_loop.py regenerate from scratch with `--reset`.
@@ -335,19 +342,18 @@ If the `kb_rag` MCP service is unavailable (connection failure), you must explic
 
 ## 📚 Technical Reference (RAG)
 
-| Layer | Doc | Content |
-|-------|-----|---------|
-| **Top** | [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, test system |
-| | [`docs/compatibility.md`](docs/compatibility.md) | ABI, compiler differences, type system |
-| **Mid** | [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
-| **Tools** | [`docs/scripts.md`](docs/scripts.md) | Script flag/usage reference (test, tdd, edd, build, benchmark) |
-| **Bottom** | [`docs/syntax/`](docs/syntax/) | Fortran syntax → C++ mappings (grouped by feature) |
-| **Project** | [`docs/project/`](docs/project/) | NASTRAN-95 build, edd loop workflow |
-| **Ref** | [`docs/reference/`](docs/reference/) | Quick reference, common pitfalls |
-| **Skills** | `.github/skills/` | Skill breakdown for each EDD layer |
+| Layer             | Doc                                               | Content                                                        |
+| ----------------- | ------------------------------------------------- | -------------------------------------------------------------- |
+| **Top**     | [`docs/architecture.md`](docs/architecture.md)   | Pipeline, source tree, test system                             |
+|                   | [`docs/compatibility.md`](docs/compatibility.md) | ABI, compiler differences, type system                         |
+| **Mid**     | [`docs/codegen.md`](docs/codegen.md)             | Code generation conventions                                    |
+| **Tools**   | [`docs/scripts.md`](docs/scripts.md)             | Script flag/usage reference (test, tdd, edd, build, benchmark) |
+| **Bottom**  | [`docs/syntax/`](docs/syntax/)                   | Fortran syntax → C++ mappings (grouped by feature)            |
+| **Project** | [`docs/project/`](docs/project/)                 | NASTRAN-95 build, edd loop workflow                            |
+| **Ref**     | [`docs/reference/`](docs/reference/)             | Quick reference, common pitfalls                               |
+| **Skills**  | `.github/skills/`                               | Skill breakdown for each EDD layer                             |
 
 ---
-
 
 ## 🔁 EDD Cycle: Per-Stem Clean-Transaction Flow
 
@@ -398,19 +404,20 @@ files exist at any moment; everything else is committed.
 
 ### Invariants (enforced by code)
 
-| Point | Invariant | Enforcement |
-|-------|-----------|-------------|
-| Loop start | No uncommitted changes in `tests/`, `src/`, or elsewhere | `_git_status_all()` check, abort if dirty |
-| After error-to-test | Agent must not modify `src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
-| Invalid test cleanup | All `gap_{stem}*` files removed on verify fail | Glob cleanup in retry loop + after exhaustion |
-| Gap commit | Only `tests/gap_{stem}*` files are committed | `git add` scoped to gap paths |
-| After tdd | `tests/` must be unchanged (tdd only touches `src/`) | `_git_status_all()` check, rollback if dirty |
-| Fix commit | Only `src/` changes are committed | `git add` scoped to `src/` paths |
-| Reconvert | Triggered automatically when `src/` content changes | `_snapshot_src_files()` mtime diff |
+| Point                | Invariant                                                                                       | Enforcement                                                |
+| -------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Loop start           | No uncommitted changes in`tests/`, `src/`, or elsewhere                                     | `_git_status_all()` check, abort if dirty                |
+| After error-to-test  | Agent must not modify`src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
+| Invalid test cleanup | All`gap_{stem}*` files removed on verify fail                                                 | Glob cleanup in retry loop + after exhaustion              |
+| Gap commit           | Only`tests/gap_{stem}*` files are committed                                                   | `git add` scoped to gap paths                            |
+| After tdd            | `tests/` must be unchanged (tdd only touches `src/`)                                        | `_git_status_all()` check, rollback if dirty             |
+| Fix commit           | Only`src/` changes are committed                                                              | `git add` scoped to `src/` paths                       |
+| Reconvert            | Triggered automatically when`src/` content changes                                            | `_snapshot_src_files()` mtime diff                       |
 
 ### One commit, one layer
 
 A single commit must never mix test cases and src/ fixes:
+
 - `gap: <stem> — <reason>` — only `tests/gap_{stem}*` files
 - `fix: <stem> — <reason>` — only `src/` files
 

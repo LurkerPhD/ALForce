@@ -654,18 +654,33 @@ class ModuleUsePass(Pass):
         set is assembled, so the length symbol resolves the same way
         ``CharLenResolutionPass`` resolves converted-module declarations:
         a ``LEN(sym)`` inquiry yields *sym*'s CHARACTER length, a bare *sym*
-        yields *sym*'s value (an integer named constant).  Iterate because
-        length symbols may themselves depend on unresolved lengths.
+        yields *sym*'s value (an integer named constant), and a specification
+        expression (e.g. ``CHARACTER(7*BYTE)``) is folded over those values.
+        Iterate because length symbols may themselves depend on unresolved
+        lengths.
         """
         changed = True
         while changed:
             changed = False
             for info in exports.values():
+                if not isinstance(info.get("cpp_type"), CppStringType):
+                    continue  # only CHARACTER declarations carry a length spec
+                if info.get("length_expr") is not None:
+                    new_len = ModuleUsePass._eval_export_len_expr(
+                        info["length_expr"], exports)
+                    if not new_len or new_len < 1:
+                        continue
+                    if new_len == info["cpp_type"].length:
+                        # Length agrees — clear the marker to stop re-checking.
+                        info["length_expr"] = None
+                        continue
+                    info["cpp_type"] = CppStringType(length=new_len)
+                    info["length_expr"] = None  # resolved — clear the marker
+                    changed = True
+                    continue
                 ln = (info.get("length_name") or "")
                 if not ln:
                     continue
-                if not isinstance(info.get("cpp_type"), CppStringType):
-                    continue  # only CHARACTER declarations carry a length spec
                 target = exports.get(ln)
                 if target is None:
                     continue
@@ -694,6 +709,56 @@ class ModuleUsePass(Pass):
                 info["cpp_type"] = CppStringType(length=new_len)
                 info["length_name"] = ""  # resolved — clear the marker
                 changed = True
+
+    @staticmethod
+    def _eval_export_len_expr(expr, exports: Dict[str, Any]) -> Optional[int]:
+        """Evaluate a native-module length specification expression.
+
+        Mirrors ``CharLenResolutionPass`` for the native-module export set:
+        the expression is a parser AST tree over literal constants and named
+        constants; each name resolves to the export set's ``init_value`` (an
+        integer PARAMETER) — the same authority the single-symbol
+        ``length_name`` path reads.  Returns ``None`` when any name is not a
+        resolvable constant.
+        """
+        from src.ast_nodes import Literal, Identifier, UnaryOp, BinaryOp
+        if isinstance(expr, Literal):
+            if expr.lit_type == "INTEGER":
+                try:
+                    return int(expr.value)
+                except (ValueError, TypeError):
+                    return None
+            return None
+        if isinstance(expr, Identifier):
+            target = exports.get(expr.name.lower())
+            if target is None:
+                return None
+            init = target.get("init_value")
+            try:
+                return int(init) if init is not None else None
+            except (ValueError, TypeError):
+                return None
+        if isinstance(expr, UnaryOp):
+            operand = ModuleUsePass._eval_export_len_expr(
+                expr.operand, exports)
+            if operand is not None and expr.op == "-":
+                return -operand
+            return None
+        if isinstance(expr, BinaryOp):
+            left = ModuleUsePass._eval_export_len_expr(expr.left, exports)
+            right = ModuleUsePass._eval_export_len_expr(expr.right, exports)
+            if left is None or right is None:
+                return None
+            if expr.op == "+":
+                return left + right
+            if expr.op == "-":
+                return left - right
+            if expr.op == "*":
+                return left * right
+            if expr.op == "/":
+                return left // right if right != 0 else None
+            return None
+        return None
 
     @staticmethod
     def _collect_external_struct_defs(external_module_use, all_structs) -> Dict[str, list]:
@@ -913,6 +978,7 @@ class ModuleUsePass(Pass):
                         "lit_type": lit_type,
                         "length_name": length_name,
                         "length_inquiry": bool(getattr(stmt, 'length_inquiry', False)),
+                        "length_expr": getattr(stmt, 'length_expr', None),
                     }
             result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
                              "visibility": visibility}

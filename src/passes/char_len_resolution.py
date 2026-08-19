@@ -32,7 +32,10 @@ from typing import Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.kind_resolution import _eval_kind_constant
 from src.passes.module_type_snapshots import sync_module_type_snapshots
-from src.hir.nodes import HirDeclaration, HirUnitKind
+from src.hir.nodes import (
+    HirDeclaration, HirUnitKind, HirLiteral, HirUnaryOp, HirBinaryOp,
+    HirVariable,
+)
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
 
@@ -49,20 +52,35 @@ class CharLenResolutionPass(Pass):
                           "external_module_use"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        gs = ctx.global_symbols
         for hu in ctx.hir_units:
+            # ``_retype_symbol`` keeps the scoped symbol table in sync with
+            # the resolved declaration length; it must resolve the
+            # unit-scoped symbols, so set the current unit per unit (same as
+            # KindResolutionPass) — without it ``gs.get`` only sees the
+            # global scope and the length-1 placeholder survives on the
+            # unit symbol, feeding a wrong hidden length to call lowering.
+            gs.set_current_unit(hu.name.lower())
             self._resolve_unit(hu, ctx)
             for child in getattr(hu, 'contains', []):
+                gs.set_current_unit(child.name.lower())
                 self._resolve_unit(child, ctx)
+        gs.set_current_unit(None)
         return PassResult.success(input_data)
 
     def _resolve_unit(self, hu, ctx: PassContext) -> None:
         key = (hu.file_id, hu.name.lower())
         result_names = self._result_var_names(hu)
         for stmt in hu.body:
-            if not isinstance(stmt, HirDeclaration) or not stmt.length_name:
+            if not isinstance(stmt, HirDeclaration):
                 continue
-            length = self._resolve_length(
-                stmt.length_name, stmt.length_inquiry, key, ctx)
+            if stmt.length_expr is not None:
+                length = self._resolve_expr_length(stmt.length_expr, key, ctx)
+            elif stmt.length_name:
+                length = self._resolve_length(
+                    stmt.length_name, stmt.length_inquiry, key, ctx)
+            else:
+                continue
             declares_result = any(
                 sym.name.lower() in result_names for sym in stmt.variables)
             if length is None or length < 1:
@@ -81,10 +99,62 @@ class CharLenResolutionPass(Pass):
                 continue
             stmt.length = length
             stmt.length_name = ""  # resolved — clear the marker
+            stmt.length_expr = None  # resolved — clear the marker
             for sym in stmt.variables:
                 self._retype_symbol(sym, length, ctx, hu.name.lower())
             if declares_result:
                 hu.return_type = CppStringType(length=length)
+
+    def _resolve_expr_length(self, expr, key, ctx: PassContext
+                             ) -> Optional[int]:
+        """Evaluate a CHARACTER length specification expression.
+
+        A length type parameter is a specification expression: an integer
+        expression over literal constants and named constants (e.g.
+        ``10*JCARD_LEN``).  Named constants resolve through the same two
+        authorities ``_resolve_length`` uses — the external-module map first
+        (modules staying native Fortran), then the global symbol table
+        (converted modules / same-file named constants).  Returns ``None``
+        when any name is not a resolvable constant.
+        """
+        ext_imports = (ctx.external_module_use or {}).get(key, {})
+        expr = self._substitute_external_names(expr, ext_imports)
+        return _eval_kind_constant(expr, ctx.global_symbols)
+
+    def _substitute_external_names(self, expr, ext_imports: dict):
+        """Replace external-module named-constant leaves with their values.
+
+        ``_eval_kind_constant`` resolves names through the global symbol table
+        only; a length specification expression may reference a named constant
+        of a native (unconverted) module, which lives in the external-module
+        use map.  Substitute those leaves with their integer value so the
+        shared evaluator sees only constants and global symbols.
+        """
+        if isinstance(expr, HirLiteral):
+            return expr
+        if isinstance(expr, HirUnaryOp):
+            return HirUnaryOp(
+                op=expr.op,
+                operand=self._substitute_external_names(
+                    expr.operand, ext_imports))
+        if isinstance(expr, HirBinaryOp):
+            return HirBinaryOp(
+                op=expr.op,
+                left=self._substitute_external_names(expr.left, ext_imports),
+                right=self._substitute_external_names(expr.right, ext_imports))
+        if isinstance(expr, HirVariable):
+            name = expr.name.lower()
+            info = ext_imports.get(name)
+            if info is not None:
+                init = info.get("init_value")
+                try:
+                    value = int(init)
+                except (ValueError, TypeError):
+                    value = None
+                if value is not None:
+                    return HirLiteral(value=value, lit_type="INTEGER")
+            return expr
+        return expr
 
     def _result_var_names(self, hu) -> Set[str]:
         """Return variable names that are this FUNCTION's result variable."""
@@ -107,6 +177,7 @@ class CharLenResolutionPass(Pass):
         """
         stmt.length = -1
         stmt.length_name = ""
+        stmt.length_expr = None
         gs = ctx.global_symbols
         for sym in stmt.variables:
             sym.cpp_type = None

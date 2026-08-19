@@ -1379,6 +1379,9 @@ class FortranASTToHIRPass(Pass):
             "COMMON", "IMPLICIT", "",
         )
 
+        raw_len_expr = node.get("length_expr")
+        length_expr = self._convert_expr(raw_len_expr) if raw_len_expr else None
+
         decl = HirDeclaration(
             var_type=var_type,
             kind=node.get("kind", 0),
@@ -1386,6 +1389,7 @@ class FortranASTToHIRPass(Pass):
             length=raw_length,
             length_name=node.get("length_name", ""),
             length_inquiry=bool(node.get("length_inquiry", False)),
+            length_expr=length_expr,
             common_name=node.get("common_name", ""),
             implicit_rules=dict(node.get("implicit_rules", {})),
             attributes=list(node.get("attributes", [])),

@@ -2031,25 +2031,29 @@ class FortranParser(_ExprMixin):
     def _parse_character_length(self, var_type: str) -> tuple:
         """Parse a CHARACTER length suffix (*N / (LEN=...) / (*)).
 
-        Returns ``(length, length_name, length_inquiry)``.  A length that
-        cannot be folded at parse time (a USE-imported named constant, or a
-        ``LEN(sym)`` inquiry) is carried forward in ``length_name`` /
-        ``length_inquiry`` for CharLenResolutionPass — never silently turned
+        Returns ``(length, length_name, length_inquiry, length_expr)``.  A
+        length that cannot be folded at parse time (a USE-imported named
+        constant, a ``LEN(sym)`` inquiry, or a specification expression over
+        such names) is carried forward in ``length_name`` / ``length_inquiry``
+        / ``length_expr`` for CharLenResolutionPass — never silently turned
         into an assumed-length (``-1``) marker.
         """
         star_len = self._parse_star_length()
         if star_len is not None:
             return star_len
         paren_len = self._parse_paren_length()
-        return paren_len if paren_len is not None else (0, "", False)
+        if paren_len is not None:
+            return paren_len
+        return 0, "", False, None
 
     def _parse_star_length(self) -> Optional[tuple]:
         """Parse a ``*N`` / ``*(LEN=...)`` / ``*(*)`` suffix.
 
-        Returns ``(length, length_name, length_inquiry)``, or ``None`` when
-        there is no ``*`` suffix.  A length that cannot be folded at parse
-        time (a USE-imported named constant, or a ``LEN(sym)`` inquiry) is
-        carried forward in ``length_name`` / ``length_inquiry`` for
+        Returns ``(length, length_name, length_inquiry, length_expr)``, or
+        ``None`` when there is no ``*`` suffix.  A length that cannot be
+        folded at parse time (a USE-imported named constant, a ``LEN(sym)``
+        inquiry, or a specification expression over such names) is carried
+        forward in ``length_name`` / ``length_inquiry`` / ``length_expr`` for
         CharLenResolutionPass — never silently turned into an assumed-length
         (``-1``) marker, matching the parenthesized ``(LEN=...)`` path.
         """
@@ -2057,66 +2061,57 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()
         if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value), "", False
+            return int(self.advance().value), "", False, None
         if self.peek().kind != TokenKind.DELIMITER \
                 or self.peek().value != "(":
-            return 0, "", False
+            return 0, "", False, None
         self.advance()  # (
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "LEN":
             self.advance()  # LEN
             if self.match(TokenKind.OPERATOR, "="):
                 self.advance()  # =
-                val = self._parse_len_value()
+                val, ln, li, lx = self._parse_len_value()
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
-                return val
+                return val, ln, li, lx
             if self.match(TokenKind.DELIMITER, "("):
                 # ``*(LEN(sym))`` — the LEN inquiry IS the length.
                 self.advance()  # (
                 ln, li = self._parse_len_call_arg()
                 if self.match(TokenKind.DELIMITER, ")"):
                     self.advance()
-                return 0, ln, li
-        if self.peek().kind == TokenKind.INTEGER_LIT:
-            length = int(self.advance().value)
-            length_name, length_inquiry = "", False
-        elif self.peek().kind == TokenKind.OPERATOR \
+                return 0, ln, li, None
+        if self.peek().kind == TokenKind.OPERATOR \
                 and self.peek().value == "*":
             self.advance()
             length = -1  # assumed length (with or without a variable name)
-            length_name, length_inquiry = "", False
+            length_name, length_inquiry, length_expr = "", False, None
             if self.peek().kind == TokenKind.IDENTIFIER:
                 self.advance()  # (*) with variable name
-        elif self.peek().kind == TokenKind.IDENTIFIER:
-            ident = self.advance().value
-            # Try to resolve from PARAMETER values.
-            if ident.lower() in self._param_values:
-                length = self._param_values[ident.lower()]
-                length_name, length_inquiry = "", False
-            else:
-                # USE-imported named constant: carry the symbol forward for
-                # CharLenResolutionPass instead of degrading to assumed-length.
-                length, length_name, length_inquiry = 0, ident, False
         else:
-            length, length_name, length_inquiry = 0, "", False
+            length, length_name, length_inquiry, length_expr = \
+                self._parse_len_value()
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return length, length_name, length_inquiry
+        return length, length_name, length_inquiry, length_expr
 
     def _parse_paren_length(self) -> Optional[tuple]:
         """Parse a ``(LEN=..., KIND=...)`` suffix.
 
-        Returns ``(char_len, length_name, length_inquiry)``:
+        Returns ``(char_len, length_name, length_inquiry, length_expr)``:
           - ``char_len``        — resolved integer length (0 = unresolved/absent)
           - ``length_name``     — symbol the length depends on ("" when literal)
           - ``length_inquiry``  — True when the specifier is ``LEN(sym)`` (the
                                   CHARACTER length of *sym*), False when *sym*
                                   is an integer named constant used as length.
+          - ``length_expr``     — unresolved specification expression (e.g.
+                                  ``10*JCARD_LEN``) the length depends on.
 
         ``None`` when there is no ``(`` suffix.  A length that cannot be
-        folded at parse time is carried forward as ``length_name`` instead of
-        being dropped to an assumed-length (``-1``) marker.
+        folded at parse time is carried forward as ``length_name`` /
+        ``length_expr`` instead of being dropped to an assumed-length
+        (``-1``) marker.
         """
         if not self.match(TokenKind.DELIMITER, "("):
             return None
@@ -2124,6 +2119,7 @@ class FortranParser(_ExprMixin):
         char_len = 0
         length_name = ""
         length_inquiry = False
+        length_expr = None
         # Parse kind/len specifiers in any order, separated by commas.
         while not self.match(TokenKind.DELIMITER, ")"):
             if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
@@ -2148,8 +2144,10 @@ class FortranParser(_ExprMixin):
                 self.advance()  # consume LEN
                 if self.match(TokenKind.OPERATOR, "="):
                     self.advance()
-                    val, ln, li = self._parse_len_value()
+                    val, ln, li, lx = self._parse_len_value()
                     char_len, length_name, length_inquiry = val, ln, li
+                    if lx is not None:
+                        length_expr = lx
                 elif self.match(TokenKind.DELIMITER, "("):
                     # Bare ``(LEN(sym))`` — the LEN inquiry IS the length.
                     self.advance()  # consume (
@@ -2157,14 +2155,16 @@ class FortranParser(_ExprMixin):
                     char_len, length_name, length_inquiry = 0, ln, li
                 else:
                     self.advance()
-            elif tok.kind == TokenKind.INTEGER_LIT:
-                char_len = int(self.advance().value)  # CHARACTER(N) shorthand
-            elif tok.kind == TokenKind.IDENTIFIER:
-                ident = self.advance().value
-                if ident.lower() in self._param_values:
-                    char_len = self._param_values[ident.lower()]
-                else:
-                    char_len, length_name = 0, ident
+            elif tok.kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER,
+                              TokenKind.KEYWORD, TokenKind.OPERATOR) \
+                    or (tok.kind == TokenKind.DELIMITER
+                        and tok.value == "("):
+                # CHARACTER(N) shorthand — the value may be a full
+                # specification expression (e.g. ``CHARACTER(10*JCARD_LEN)``).
+                val, ln, li, lx = self._parse_len_value()
+                char_len, length_name, length_inquiry = val, ln, li
+                if lx is not None:
+                    length_expr = lx
             else:
                 self.advance()  # skip unexpected token
             if self.match(TokenKind.DELIMITER, ","):
@@ -2173,31 +2173,53 @@ class FortranParser(_ExprMixin):
                 break
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
-        return char_len, length_name, length_inquiry
+        return char_len, length_name, length_inquiry, length_expr
 
     def _parse_len_value(self) -> tuple:
-        """Parse a ``LEN=`` value: literal / '*' / named constant / LEN(sym).
+        """Parse a ``LEN=`` value: a CHARACTER length specification expression.
 
-        Returns ``(char_len, length_name, length_inquiry)``.
+        Handles ``*`` (assumed length), ``LEN(sym)`` inquiry, a literal, a
+        single named constant, or an arithmetic specification expression over
+        literals and named constants (e.g. ``10*JCARD_LEN``).  Whatever
+        cannot be folded at parse time is carried forward instead of being
+        silently dropped.
+
+        Returns ``(char_len, length_name, length_inquiry, length_expr)``:
+          - ``char_len``       — folded integer length (0 = unresolved/absent,
+                                 -1 = assumed length)
+          - ``length_name``    — single unresolved length symbol
+          - ``length_inquiry`` — True when the value is ``LEN(sym)``
+          - ``length_expr``    — unresolved specification expression (an AST
+                                 expression node) folded at resolution time
+                                 by CharLenResolutionPass
         """
-        if self.peek().kind == TokenKind.INTEGER_LIT:
-            return int(self.advance().value), "", False
         if self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
             self.advance()  # assumed length
-            return -1, "", False
+            return -1, "", False, None
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "LEN":
             # LEN(sym) — the CHARACTER length of sym.
             self.advance()  # consume LEN
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
-            return (0,) + self._parse_len_call_arg()
-        if self.peek().kind == TokenKind.IDENTIFIER:
-            ident = self.advance().value
-            if ident.lower() in self._param_values:
-                return self._param_values[ident.lower()], "", False
-            return 0, ident, False
-        return 0, "", False
+            ln, li = self._parse_len_call_arg()
+            return 0, ln, li, None
+        expr = self.parse_expression()
+        if expr is None:
+            return 0, "", False, None
+        value = self._eval_param_expr(expr)
+        if value is not None:
+            # Foldable from this unit's local PARAMETER table.
+            return value, "", False, None
+        if isinstance(expr, Identifier):
+            # A USE-imported (or later-declared) named constant: carry the
+            # symbol forward for CharLenResolutionPass instead of degrading
+            # to assumed-length.
+            return 0, expr.name, False, None
+        # A specification expression over names the parser cannot resolve yet
+        # (USE-imported / later-declared named constants): carry the whole
+        # expression forward so CharLenResolutionPass can fold it.
+        return 0, "", False, expr
 
     def _parse_len_call_arg(self) -> tuple:
         """After ``LEN(``, parse the argument name up to the matching ``)``.
@@ -2426,14 +2448,17 @@ class FortranParser(_ExprMixin):
         length = 0
         length_name = ""
         length_inquiry = False
+        length_expr = None
         if var_type == "CHARACTER":
-            length, length_name, length_inquiry = self._parse_character_length(var_type)
+            (length, length_name, length_inquiry,
+             length_expr) = self._parse_character_length(var_type)
 
         kind, kind_name = self._parse_type_kind(var_type)
 
         decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
                            length=length, length_name=length_name,
-                           length_inquiry=length_inquiry)
+                           length_inquiry=length_inquiry,
+                           length_expr=length_expr)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)
@@ -2567,17 +2592,20 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
                 self.advance()  # assumed-length
                 var_len = -1
-            elif self.peek().kind == TokenKind.IDENTIFIER:
-                ident = self.advance().value
-                if ident.lower() in self._param_values:
-                    var_len = self._param_values[ident.lower()]
+            else:
+                # ``*(N)`` / ``*(LEN=...)`` — a named constant, a LEN(sym)
+                # inquiry, or a specification expression.  Whatever cannot be
+                # folded at parse time is carried forward on the declaration
+                # (CharLenResolutionPass resolves it) instead of degrading to
+                # assumed-length, matching the parenthesized ``(LEN=...)``
+                # path.
+                val, ln, li, lx = self._parse_len_value()
+                var_len = val
+                if lx is not None:
+                    decl.length_expr = lx
                 else:
-                    # USE-imported named constant: carry the symbol forward on
-                    # the declaration (CharLenResolutionPass resolves it)
-                    # instead of degrading to assumed-length, matching the
-                    # parenthesized ``(LEN=...)`` path.
-                    decl.length_name = ident
-                    var_len = 0
+                    decl.length_name = ln
+                    decl.length_inquiry = li
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return var_len

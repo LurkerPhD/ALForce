@@ -286,6 +286,11 @@ class Declaration(ASTNode):
     length_inquiry: bool = False  # True when the length is ``LEN(<length_name>)``
                              # (the CHARACTER length of *length_name*), False when
                              # *length_name* is an integer named constant.
+    length_expr: Any = None  # unresolved CHARACTER length specification expression
+                             # (a BinaryOp/UnaryOp tree over literals and named
+                             # constants, e.g. ``10*JCARD_LEN``) that could not be
+                             # folded at parse time.  Resolved by
+                             # CharLenResolutionPass, mirroring ``length_name``.
     variables: list = field(default_factory=list)  # list of VariableInfo
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block

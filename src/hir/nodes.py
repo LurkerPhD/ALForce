@@ -313,6 +313,13 @@ class HirDeclaration(HirStmt):
                                            # or LEN() inquiry target) — resolved
                                            # by CharLenResolutionPass.
     length_inquiry: bool = False           # True when length is LEN(length_name).
+    length_expr: Optional[HirExpr] = None  # unresolved CHARACTER length
+                                           # specification expression (arithmetic
+                                           # tree over literals and named
+                                           # constants, e.g. ``10*JCARD_LEN``) that
+                                           # could not be folded at parse time —
+                                           # resolved by CharLenResolutionPass,
+                                           # mirroring ``length_name``.
     # True when var_type is an attribute/statement keyword, NOT a Fortran
     # type (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL / NAMELIST /
     # IMPLICIT).  Computed once at AST→HIR time (the single Fortran-keyword

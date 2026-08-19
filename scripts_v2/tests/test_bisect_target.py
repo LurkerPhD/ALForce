@@ -33,11 +33,18 @@ def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
         args = Args()
         cfg = {'source_dirs': [tmp_path]}
         stem_status = {}
+        cpp_candidates = tmp_path / 'cpp_candidates'
 
     import types
     fake_cp = types.SimpleNamespace(scan_sources=lambda *a: [],
                                     build_stem_map=lambda *a: {})
     monkeypatch.setitem(sys.modules, 'convert_project', fake_cp)
+    # A present candidates dir with output makes the prepare-time ensure a
+    # no-op, keeping the target-filter tests focused on state filtering.
+    cpp = tmp_path / 'cpp_candidates'
+    cpp.mkdir(exist_ok=True)
+    (cpp / '_pipeline_done').touch()
+    (cpp / 'placeholder.cpp').write_text('int x;')
     ctx = Ctx()
     return ctx
 
@@ -191,6 +198,52 @@ def test_bisect_layer_start_defers_blocked_producer(tmp_path):
     assert bm.bisect_layer_start(ctx) == NEXT
     assert ctx.batch_queue == []
     assert 'producer/b.f90' in ctx.suspect
+
+
+def test_prepare_converts_before_index_when_candidates_missing(tmp_path,
+                                                               monkeypatch):
+    """A fresh target (no cpp_candidates) must convert before the MODULE/USE
+    index is built — the index is read from the pipeline parse.json, which
+    only exists after conversion.  Regression: a from-scratch --all-cpp run
+    built the index against a missing cpp_candidates, so every stem landed
+    in one flat layer (0 producers, 0 edges)."""
+    import json
+    import shutil
+    from edd.modules import edd_mods
+
+    consumer = tmp_path / 'consumer' / 'a.f'
+    producer = tmp_path / 'producer' / 'b.f90'
+    parse_files = [
+        {'source_path': str(consumer), 'units': [
+            {'__type__': 'Subroutine', 'name': 's', 'body': [
+                {'__type__': 'UseStmt', 'module_name': 'B'}]}]},
+        {'source_path': str(producer), 'units': [
+            {'__type__': 'Module', 'name': 'B', 'body': []}]},
+    ]
+
+    def fake_f2c_run(ctx, **kw):
+        work = ctx.cpp_candidates / '.f2c_work'
+        work.mkdir(parents=True, exist_ok=True)
+        (work / 'parse.json').write_text(json.dumps({'files': parse_files}))
+        (ctx.cpp_candidates / '_pipeline_done').touch()
+        (ctx.cpp_candidates / 'producer' / 'b.cpp').parent.mkdir(
+            parents=True, exist_ok=True)
+        (ctx.cpp_candidates / 'producer' / 'b.cpp').write_text('int b;')
+        ctx.state_path.write_text(json.dumps({
+            'stem_status': {'consumer/a.f': 'TODO',
+                            'producer/b.f90': 'TODO'},
+            'updated': 'x'}))
+
+    monkeypatch.setattr(edd_mods.f2c_mod, 'run', fake_f2c_run)
+    ctx = _ctx(tmp_path, monkeypatch)
+    # _ctx pre-creates candidates; delete them to simulate a fresh target.
+    shutil.rmtree(ctx.cpp_candidates)
+    ctx.args.all_cpp = True
+
+    assert bm.bisect_prepare(ctx) == NEXT
+    assert ctx.deps.module_defs == {'producer/b.f90': {'b'}}
+    assert ctx.layer_queue == [(0, ['consumer/a.f']),
+                               (1, ['producer/b.f90'])]
 
 
 def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):

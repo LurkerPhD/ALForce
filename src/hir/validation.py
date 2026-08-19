@@ -12,7 +12,7 @@ input never trips them.
 """
 
 from __future__ import annotations
-from typing import List, Optional
+from typing import List
 
 from src.diagnostics import Diagnostic, SourceLocation
 from src.hir.nodes import (
@@ -85,8 +85,6 @@ def _validate_expr_types(hu: HirUnit) -> List[Diagnostic]:
     authorities right before this gate; an expression left None is a gap the
     pass could not resolve — never a silently-defaulted type during lowering.
     """
-    from dataclasses import fields, is_dataclass
-
     diags: List[Diagnostic] = []
     for stmt in hu.body:
         for node in _iter_hir_exprs(stmt):
@@ -155,8 +153,6 @@ def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
     USE-imported names of native (unconverted) modules live in
     ``external_module_use`` instead — consult both.
     """
-    from dataclasses import fields, is_dataclass
-
     diags: List[Diagnostic] = []
     key = (hu.file_id, hu.name.lower())
     ext_imports = external_module_use.get(key, {})

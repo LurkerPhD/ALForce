@@ -4,12 +4,11 @@ Step 1: DISCOVER — File discovery and manifest generation.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os
+import os
 
 import argparse
-from pathlib import Path
 from src.pipeline_utils import (
-    read_json, write_json, setup_logging,
+    write_json, setup_logging,
     collect_fortran_files, is_free_format, file_sha256,
     ConfigError,
 )

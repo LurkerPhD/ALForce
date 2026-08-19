@@ -10,11 +10,9 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 import re
 
-from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
-                               CppCommonBlock, CppIf, CppCompound, CppFor,
-                               CppGoto, CppSwitch, CppLabel)
+from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppStringType, CppArrayType,
-                                  CppType, CppNamedType, CppReferenceType,
+                                  CppType, CppReferenceType,
                                   CppTemplateType, CppPointerType, KIND_COMMON_REF)
 from src.cpp_ir.expressions import (
     CppTemplateInstantiation, CppDeref, CppReinterpretCast,

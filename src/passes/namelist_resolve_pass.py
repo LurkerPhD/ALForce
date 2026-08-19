@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirDeclaration, HirIoStmt, HirStmt, HirSymbol
+from src.hir.nodes import HirDeclaration, HirIoStmt, HirSymbol
 
 
 _STMT_BODY_ATTRS = ('then_body', 'else_body', 'body', 'else_if_blocks')

@@ -7,7 +7,7 @@ the C++ source text, given a type-to-string emitter function.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, Callable, List, Union, Any, TYPE_CHECKING
+from typing import Optional, Callable, List, Any, TYPE_CHECKING
 
 from src.abi.names import (
     F2C_ARG_WRAPPER,

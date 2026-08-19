@@ -6,10 +6,10 @@ Extracted from ``LowerToCppIRPass._lower_hir_decl`` and
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
-from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType, CppNamedType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import LowerContext
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type

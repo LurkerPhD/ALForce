@@ -5,7 +5,7 @@ Pure functions for traversing and collecting information
 from HIR trees.  No Pass state dependencies.
 """
 
-from typing import Set, List
+from typing import Set
 
 
 from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,

@@ -7,6 +7,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
+from typing import Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.hir.nodes import HirUnitKind, HirDeclaration, HirDataStmt

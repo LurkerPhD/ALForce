@@ -4,20 +4,12 @@ Step 3: PARSE — Fortran lexical analysis and parsing.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os
+import os
 
 import argparse
 from src.pipeline_utils import read_json, write_json, setup_logging
-from src.lexer.lexer import FortranLexer, tokenize
+from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
-from src.ast_nodes import (
-    Program, Subroutine, Function, BlockData, Module, InterfaceBlock,
-    Declaration, Assignment, Call, IfBlock, DoLoop,
-    Goto, Return, Stop, IoStatement, Format,
-    Literal, Identifier, ArrayRef, FunctionCall,
-    BinaryOp, UnaryOp, MemberAccess, TypeDeclaration, TypeMember,
-    StructureDeclaration,
-)
 
 
 def ast_to_dict(node) -> dict:

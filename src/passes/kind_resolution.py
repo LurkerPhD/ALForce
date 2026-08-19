@@ -26,7 +26,8 @@ never re-derives symbol information from the HIR.
 from __future__ import annotations
 from typing import Optional, Set
 
-from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp,
     HirUnitKind,

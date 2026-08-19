@@ -6,11 +6,11 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List
+from typing import Dict, List, Set, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppArrayType, CppStringType,
     CppNamedType,
 )
 from src.cpp_ir.nodes import CppStructDef
@@ -20,7 +20,7 @@ from src.type_mapping import (
 from src.ast_nodes import FortranType
 from src.hir.nodes import (
     HirDeclaration, HirStructureDef,
-    HirInterfaceBlock, HirUnitKind,
+    HirInterfaceBlock,
 )
 
 

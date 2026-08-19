@@ -8,11 +8,11 @@ never via mutable instance state.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any, Set
+from typing import Dict, List, Optional, Any, Set, Tuple
 import re
 
 from src.cpp_ir.expressions import (
-    CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef,
+    CppExpression, CppLiteral, CppVariableRef,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
     CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef,
@@ -20,6 +20,7 @@ from src.cpp_ir.expressions import (
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
 )
+from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
@@ -27,7 +28,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
-    intrinsic_module_constant_ref, intrinsic_module_kind
+    intrinsic_module_constant_ref
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
 
 
@@ -1846,7 +1847,7 @@ def _char_ret_temp_name(name: str, ctx: LowerContext) -> str:
 
 def _char_ret_prelude(pending) -> List[CppStatement]:
     """Build ``[temp_decl, call_stmt, ...]`` for pending char-ret calls."""
-    from src.cpp_ir.nodes import CppVarDecl, CppExprStmt
+    from src.cpp_ir.nodes import CppVarDecl, CppExprStmt, CppStatement
     stmts: List[CppStatement] = []
     for temp_name, temp_type, call_expr in pending:
         stmts.append(CppVarDecl(name=temp_name, type=temp_type))
@@ -1987,7 +1988,8 @@ def _lower_struct_constructor(name: str, raw_args: list, ctx: LowerContext) -> C
     Keyword args (BinaryOp ``=``) are reordered to match struct member declaration order.
     Positional args are used as-is in declaration order.
     """
-    from src.hir.nodes import HirBinaryOp, HirVariable, HirLiteral
+    from src.hir.nodes import (HirBinaryOp, HirVariable, HirLiteral,
+                               HirExpr)
     member_names = ctx.struct_types.get(name, [])
     # Build keyword→value map for keyword-style args
     kw_map: Dict[str, HirExpr] = {}

@@ -9,6 +9,7 @@ Previously this logic lived outside the pipeline in step6 (now step6_transpile.p
 
 from __future__ import annotations
 
+from typing import Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.cpp_ir.emitter import emit_translation_unit, emit_header, extract_line_map
 

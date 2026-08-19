@@ -25,7 +25,7 @@ from typing import Any, Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
-    HirUnit, HirDataStmt, HirDataPair, HirLiteral,
+    HirDataStmt, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
     HirBinaryOp, HirAssignment, HirVariable, HirExpr, HirArrayRef,
     HirDeclaration,

@@ -9,14 +9,14 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.type_mapping import TypeMappingFlags, double_precision_size
 from src.cpp_ir.cpp_types import is_i8_cpp_type
 from src.hir.implicit import default_implicit_base
-from src.hir.nodes import HirUnitKind, HirDeclaration, HirSymbol, HirDim
+from src.hir.nodes import HirDeclaration, HirSymbol
 
 
 class CommonLayoutPass(Pass):

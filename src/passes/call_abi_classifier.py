@@ -11,16 +11,16 @@ ctx.assumed_char_params, etc.
 
 from __future__ import annotations
 import re
-from typing import Dict, List
+from typing import Dict, Set, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
 from src.cpp_ir.cpp_types import CppStringType as _CppStringType
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
-    HirUnit, HirUnitKind, HirStmt, HirCall, HirCallArg,
+    HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirExpr, HirVariable, HirLiteral,
-    HirArrayRef, HirDeclaration,
+    HirArrayRef,
 )
 
 

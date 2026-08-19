@@ -13,8 +13,8 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Optional
 from src.pipeline_utils import (
-    STEP_ORDER, check_step_done, get_completed_steps, get_next_step,
-    load_config, collect_fortran_files, scan_project, load_manifest,
+    check_step_done, get_completed_steps, get_next_step,
+    load_config, scan_project, load_manifest,
     is_manifest, PipelineError, StepError, ConfigError,
 )
 

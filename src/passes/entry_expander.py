@@ -12,10 +12,10 @@ during ``FortranASTToHIRPass``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any, Set
+from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation
+from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import HirUnitKind
 
 

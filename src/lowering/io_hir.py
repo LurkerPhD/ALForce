@@ -12,16 +12,13 @@ from typing import Dict, List, Optional, Union
 import re
 
 from src.cpp_ir.nodes import (
-    CppStatement, CppExprStmt, CppCompound, CppIf, CppGoto, CppVarDecl,
-    CppWriteStmt, CppReadStmt,
+    CppStatement, CppExprStmt, CppWriteStmt, CppReadStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
 from src.cpp_ir.expressions import (
-    CppFunctionCall, CppLiteral, CppStringLiteral, CppExpression,
-    CppVariableRef, CppDataRef, CppAddrOf,
+    CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 
 

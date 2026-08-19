@@ -9,9 +9,10 @@ Writes hp.cpp_type directly onto each HirParam.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
-from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type

@@ -26,8 +26,7 @@ from typing import Any, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
-    HirUnit, HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
-    HirDeclaration,
+    HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
 

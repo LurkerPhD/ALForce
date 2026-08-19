@@ -8,7 +8,7 @@ Reads from ``ctx.hir_units`` (typed HIR) — no raw AST dict access.
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import HirCall, HirStmt

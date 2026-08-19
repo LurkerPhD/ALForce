@@ -13,14 +13,14 @@ from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
     CppFor, CppWhile, CppIf, CppGoto, CppContinue, CppBreak, CppReturn, CppLabel,
     CppSwitch, CppCase,
-    CppLambda, CppParam, CppPreprocDirective,
+    CppParam, CppPreprocDirective,
     CppWhereStmt, CppElsewhere, CppForallStmt, CppForallIndex,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppBinaryOp, CppVariableRef, CppLiteral,
-    CppFunctionCall, CppF2CAbiCall, CppStringLiteral,
-    CppFortranArrayRef, CppInitializerList, CppAddrOf, CppDataRef,
-    CppSubstringRef, CppSliceRef, CppRowRef, CppColRef,
+    CppFunctionCall, CppStringLiteral,
+    CppFortranArrayRef, CppInitializerList, CppAddrOf,
+    CppSliceRef, CppRowRef, CppColRef,
     CppArrayRef, CppMethodCall, CppTemplateInstantiation,
 )
 from src.cpp_ir.cpp_types import (
@@ -1452,7 +1452,7 @@ def _make_element_wise(expr, ctx: LowerContext, index_var: str = "_f2c_wi") -> A
     """
     from src.hir.nodes import (
         HirVariable, HirArrayRef, HirBinaryOp, HirUnaryOp,
-        HirFunctionCall, HirMemberAccess, HirSubstringRef, HirCallArg,
+        HirFunctionCall, HirMemberAccess, HirSubstringRef,
     )
 
     if isinstance(expr, HirVariable):
@@ -1531,6 +1531,7 @@ def _element_wise_substring(expr, ctx, index_var) -> Any:
 
 def _element_wise_member(expr, ctx, index_var) -> Any:
     """Transform a member access element-wise."""
+    from src.hir.nodes import HirMemberAccess
     return HirMemberAccess(
         target=_make_element_wise(expr.target, ctx, index_var)
         if expr.target else None,
@@ -2163,7 +2164,6 @@ def _decl_append_init(safe_name, sym, ctx, stmts) -> None:
 def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
                    declared, stmts) -> None:
     """Emit the CppVarDecl(s) for one declaration variable."""
-    from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
     _is_ptr_array = isinstance(cpp_type, CppTemplateType) \
         and cpp_type.kind == KIND_PTR_ARRAY
     if sym.is_array and sym.dimensions and not _is_ptr_array:

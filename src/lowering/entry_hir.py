@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
     CppStatement, CppFunction, CppParam, CppVarDecl,
-    CppCommonBlock, CppGlobalVar, CppLabel, CppReturn, CppGoto,
+    CppCommonBlock, CppGlobalVar, CppReturn, CppGoto,
 )
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppReferenceType,
@@ -115,7 +115,7 @@ def _hir_scan_goto_targets(hir_stmts: list, targets: set,
     (var → {label, ...}).  That flow-analysis result is the semantic
     authority for the target set, so it is threaded through here.
     """
-    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall, HirEntry
+    from src.hir.nodes import HirGoto, HirArithmeticIf, HirCall
     for s in hir_stmts:
         if isinstance(s, HirGoto):
             if s.target_label:

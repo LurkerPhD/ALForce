@@ -5,7 +5,10 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
@@ -14,7 +17,7 @@ from src.ast_nodes import (
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, ArrayConstructor, UseStmt,
+    SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
     StructureDeclaration,
     FortranType,

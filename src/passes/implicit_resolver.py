@@ -8,8 +8,7 @@ C++ types.  Reads from ``ctx.hir_units`` — no raw AST access.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any, Optional, Set
-from dataclasses import dataclass, field
+from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
@@ -20,13 +19,13 @@ from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType
 from src.abi.mangle import safe_ident
 from src.hir.nodes import (
-    HirUnitKind, HirDeclaration, HirStmt, HirExpr,
+    HirDeclaration, HirStmt,
     HirAssignment, HirCall, HirFunctionCall, HirDoLoop,
     HirDataStmt, HirIoStmt, HirIf, HirArithmeticIf,
     HirSelectCase, HirWhere, HirForall, HirAllocate,
     HirPointerAssignment, HirEquivStmt, HirVariable, HirBinaryOp,
     HirUnaryOp, HirArrayRef, HirSubstringRef, HirMemberAccess,
-    HirImpliedDo, HirLiteral, HirSymbol,
+    HirImpliedDo, HirSymbol,
 )
 from src.hir.implicit import (
     _DEFAULT_IMPLICIT,

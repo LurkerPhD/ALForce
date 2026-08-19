@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
-    HirUnitKind, HirDeclaration, HirDataStmt, HirDataPair,
+    HirUnitKind, HirDeclaration, HirDataStmt,
 )
 
 

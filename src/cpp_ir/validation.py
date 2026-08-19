@@ -11,13 +11,9 @@ from __future__ import annotations
 from typing import List
 
 from src.cpp_ir.nodes import (
-    CppTranslationUnit, CppExternBlock, CppFunction,
-    CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
-    CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppCase,
-    CppGlobalVar, CppCommonBlock,
-    CppLambda, CppStructDef,
+    CppTranslationUnit, CppCompound, CppVarDecl,
+    CppFor, CppIf, CppGoto, CppLabel, CppSwitch,
 )
-from src.cpp_ir.cpp_types import CppType
 from src.diagnostics import Diagnostic
 
 

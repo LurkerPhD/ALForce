@@ -10,11 +10,11 @@ Usage::
     cpp_type = fortran_to_cpp_type(fortran_type, int_width=4, real_width=4)
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 import re
 
-from src.ast_nodes import FortranType, ScalarType, ArrayType, CharacterType, DerivedType
+from src.ast_nodes import FortranType, ArrayType
 from src.pipeline_utils import PipelineError
 from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR
 from src.cpp_ir.cpp_types import (

@@ -16,20 +16,19 @@ This pass ONLY handles:
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any, Set
-import sys, os, re
+import os, re
 
 from src.passes.infrastructure import (
-    Pass, PassContext, PassResult, is_void_cpp_type, flags_for_file,
+    Pass, PassContext, PassResult, flags_for_file,
 )
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam, CppStatement, CppVarDecl, CppExprStmt,
-    CppCompound, CppFor, CppWhile, CppIf, CppGoto, CppReturn, CppGlobalVar,
-    CppCommonBlock, CppStructDef, CppLabel, CppSwitch, CppCase, CppLambda,
+    CppReturn, CppGlobalVar, CppCommonBlock, CppLabel, CppLambda,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
-    CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type)
+    CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
@@ -980,7 +979,6 @@ class LowerToCppIRPass(Pass):
     def _lower_module_body(self, hu, ctx: PassContext,
                            file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
         """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
-        from src.hir.nodes import HirDeclaration as _HirD
         from src.lowering.expr_hir import (
             mangle_external_module_extents as _mangle_external_module_extents,
         )
@@ -1099,7 +1097,7 @@ class LowerToCppIRPass(Pass):
     @staticmethod
     def _scan_goto_targets(stmts, targets: set) -> None:
         """Collect GOTO/ArithmeticIf/alt-return label targets from a statement list."""
-        from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall, HirReturn)
+        from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall)
         for _s in stmts:
             if isinstance(_s, HirGoto):
                 if _s.target_label:
@@ -1133,7 +1131,7 @@ class LowerToCppIRPass(Pass):
         This method excludes entry-only code from the main function body.
         When no entries exist, returns the full body unchanged.
         """
-        from src.hir.nodes import (HirDeclaration, HirEntry, HirReturn)
+        from src.hir.nodes import (HirDeclaration, HirReturn)
         if not hu.entries:
             return list(hu.body)
 
@@ -2476,7 +2474,7 @@ class LowerToCppIRPass(Pass):
     def _lower_hir_stmt(self, stmt, hu, ctx: PassContext,
                         declared: Dict[str, CppType]) -> Optional[Any]:
         """Lower a single HirStmt — delegates to stmt_hir.lower_stmt."""
-        from src.hir.nodes import (HirContinue, HirFormat, HirDataStmt, HirUnitKind)
+        from src.hir.nodes import (HirContinue, HirFormat, HirDataStmt)
 
         # ── Label handling (shared DO terminal dedup) ──
         if stmt.label:
@@ -2705,7 +2703,6 @@ class LowerToCppIRPass(Pass):
 
     def _lower_hir_assign(self, stmt, ctx) -> Any:
         """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""
-        from src.hir.nodes import HirVariable
 
         is_stmt_func = getattr(stmt, 'is_stmt_func', False)
         if is_stmt_func:

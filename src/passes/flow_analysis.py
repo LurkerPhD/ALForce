@@ -10,12 +10,12 @@ Run AFTER HirUnits are built and BEFORE lowering.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
-    HirUnit, HirStmt, HirDoLoop, HirGoto, HirContinue,
-    HirArithmeticIf, HirReturn, HirIf, HirSelectCase,
+    HirUnit, HirStmt, HirDoLoop, HirGoto,
+    HirArithmeticIf, HirReturn,
     HirAssignment, HirLiteral,
 )
 

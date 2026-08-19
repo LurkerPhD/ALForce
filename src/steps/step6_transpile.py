@@ -6,7 +6,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import sys, os, json
 
 import argparse
-from typing import List
+from typing import List, Dict
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 
 

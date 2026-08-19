@@ -9,7 +9,7 @@ a single literal (``'abcdef'``) to avoid undefined C++ macro tokens.
 """
 
 from __future__ import annotations
-from typing import Dict, List
+from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import HirFormat, HirStmt

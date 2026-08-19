@@ -9,9 +9,10 @@ After this pass, _lower_hir_decl becomes a trivial CppVarDecl emitter.
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Set
 
-from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import is_void_cpp_type
 
 def _resolve_dim_expr(dim_expr: str, gs: dict) -> str:
     """Resolve a symbolic dimension expression through global_symbols cpp_name.
@@ -62,7 +63,7 @@ def _array_layout(dimensions, gs):
 
 
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppFundamentalType, CppArrayType,
     CppTemplateType, KIND_PTR_ARRAY, KIND_SCALAR_PTR,
 )
 from src.abi.mangle import safe_ident

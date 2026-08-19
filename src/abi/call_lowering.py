@@ -10,7 +10,7 @@ Architecture audit N-4: extracted from ``src/lowering/call_hir.py``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,

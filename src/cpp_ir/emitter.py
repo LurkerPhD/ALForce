@@ -11,25 +11,25 @@ import re
 from typing import List, Optional, Set
 
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType,
-    CppStringType, CppPointerType, CppNamedType, is_void_cpp_type,
+    CppType, CppArrayType,
+    CppStringType, is_void_cpp_type,
     is_auto_cpp_type,
 )
 from src.intrinsics import runtime_name as _RN
 from src.cpp_ir.nodes import (
-    CppTranslationUnit, CppExternBlock,
-    CppFunction, CppParam,
+    CppTranslationUnit,
+    CppFunction,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppPreprocDirective,
-    CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch, CppCase,
-    CppGlobalVar, CppCommonBlock, CppCommonMember,
-    CppLambda, CppStructDef, CppStructMember,
+    CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
+    CppGlobalVar,
+    CppLambda,
     CppWriteStmt, CppReadStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
-    CppWhereStmt, CppForallStmt, CppForallIndex,
+    CppWhereStmt, CppForallStmt,
 )
-from src.cpp_ir.expressions import CppExpression, CppLiteral, CppVariableRef
+from src.cpp_ir.expressions import CppLiteral, CppVariableRef
 from src.abi.names import F2C_INTEGER_CTOR
 from src.abi.mangle import compiler_header_macros
 from src.abi.target import DEFAULT_TARGET

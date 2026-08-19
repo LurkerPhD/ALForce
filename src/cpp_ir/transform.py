@@ -42,10 +42,8 @@ from src.cpp_ir.expressions import CppSubstringRef, CppSliceRef
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
-from src.cpp_ir.emitter import emit_abi_func_name
 from src.type_mapping import (
-    common_ref_type_name, TypeMappingFlags, hollerith_chars,
-    hollerith_type_name, fstring_type_name, double_precision_size,
+    common_ref_type_name,
 )
 
 

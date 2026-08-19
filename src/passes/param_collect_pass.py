@@ -7,13 +7,12 @@ raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any
+from typing import Dict, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppStringType
 from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
-from src.ast_nodes import FortranType
 from src.hir.nodes import (
     HirDeclaration, HirLiteral,
 )

@@ -7,7 +7,7 @@ ABI argument wrapping is delegated to ``src.abi.call_lowering``
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppCompound, CppParam, CppVarDecl,
@@ -432,8 +432,6 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     statement form for ``CALL elem_sub(array)`` (elemental functions
     arrive through the expression path).
     """
-    from src.hir.nodes import HirVariable as _HirVar
-    from src.intrinsics import runtime_name as _rn
 
     raw_args = [a.expr if hasattr(a, 'expr') else a for a in stmt.args]
     gs = ctx.global_symbols

@@ -10,10 +10,9 @@ Tokens produced:
     STRING, OPERATOR, DELIMITER, LABEL, COMMENT, EOL, EOF
 """
 
-import re
 from enum import Enum, auto
-from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import List, Optional
 
 
 class TokenKind(Enum):

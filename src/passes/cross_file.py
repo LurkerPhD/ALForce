@@ -10,9 +10,9 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import (HirUnitKind, HirCall, HirFunctionCall, HirStmt,
+from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
-                            HirWhere, HirForall, HirArithmeticIf, HirCase,
+                            HirWhere, HirForall, HirArithmeticIf,
                             HirIoStmt, HirVariable)
 
 from dataclasses import dataclass

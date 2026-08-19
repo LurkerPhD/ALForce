@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
+from src.diagnostics import DiagnosticCollector, SourceLocation
 
 
 class CrayPointerResolverPass(Pass):

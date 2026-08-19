@@ -8,11 +8,11 @@ monolithic parser.py as part of P0-C2a (architecture audit).
 Mixed into ``FortranParser`` via multiple inheritance.
 """
 
-from typing import Optional, List
-from src.lexer.lexer import Token, TokenKind
+from typing import Optional
+from src.lexer.lexer import TokenKind
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
-    SubstringRef, ImpliedDo, ArrayConstructor, MemberAccess,
+    SubstringRef, ArrayConstructor, MemberAccess,
     ASTNode,
 )
 

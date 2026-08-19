@@ -6,7 +6,6 @@ This module provides parameter name mangling and the void* dereference
 block expansion used in every generated function body.
 """
 
-from typing import Set
 from src.abi.mangle import DEFAULT_TARGET
 
 
@@ -45,10 +44,6 @@ def expand_void_params(params) -> tuple:
       - decl_lines: parameter declarations (e.g. "void* _p_a")
     """
     # Lazy import to avoid circular dependency: caller loads cpp_ir → emitter → calling
-    from src.type_mapping import arr_type_name
-    from src.cpp_ir.cpp_types import (
-        CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
-    )
     from src.abi.types import type_to_string as _emit_type_str
 
     void_params = [p for p in params if p.is_void_ptr and not p.is_assumed_char]

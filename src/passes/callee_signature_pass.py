@@ -12,11 +12,11 @@ Populates::
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set, Any
+from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.diagnostics import DiagnosticCollector, SourceLocation
-from src.hir.nodes import HirUnitKind, HirParam, HirCall, HirStmt
+from src.diagnostics import DiagnosticCollector
+from src.hir.nodes import HirUnitKind, HirCall, HirStmt
 
 
 # Fields on HirStmt subclasses that contain nested body lists to recurse into.

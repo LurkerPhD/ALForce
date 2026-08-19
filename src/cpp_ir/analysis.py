@@ -12,7 +12,7 @@ from typing import List, Set
 
 from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppFor, CppWhile, CppIf,
-    CppGoto, CppLabel, CppSwitch,
+    CppGoto, CppSwitch,
 )
 
 

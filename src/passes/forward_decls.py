@@ -14,9 +14,10 @@ Writes ctx._external_fwd_decls: Dict[str, List[Tuple[str, str]]]
 
 from __future__ import annotations
 import os
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Optional
 
-from src.passes.infrastructure import Pass, PassContext, PassResult, is_void_cpp_type
+from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable
@@ -519,7 +520,7 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _collect_alt_return_targets(hu, result: Set[str]) -> None:
         """Collect names of call targets that have alternate return labels."""
-        from src.hir.nodes import HirCall, HirFunctionCall
+        from src.hir.nodes import HirCall
         def _scan(n) -> None:
             if isinstance(n, HirCall) and n.alt_return_labels:
                 result.add(n.name.lower())

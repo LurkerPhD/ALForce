@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
+from typing import List, Optional, Any, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
@@ -649,7 +649,6 @@ def _dataclass_from_dict(data: dict) -> Any:
 
     Falls back to plain dict if the type is not found in any registry.
     """
-    from dataclasses import fields
     from src.cpp_ir.cpp_types import cpp_type_from_dict
 
     if not isinstance(data, dict) or "__type__" not in data:

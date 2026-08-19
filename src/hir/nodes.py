@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
 from enum import Enum, auto
 
-from src.cpp_ir.cpp_types import CppType, CppFundamentalType
+from src.cpp_ir.cpp_types import CppType
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Any, Optional
+from typing import Dict, List
 
 
 # ── Base ────────────────────────────────────────────────────────────

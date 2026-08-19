@@ -32,7 +32,7 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor,
 )
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
+    CppType, CppFundamentalType, CppStringType, CppNamedType,
 )
 
 
@@ -1371,7 +1371,7 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_declaration(self, node: dict, label: int) -> Optional[HirDeclaration]:
         """Convert a Declaration dict node to HirDeclaration."""
-        from src.hir.nodes import HirDeclaration, HirSymbol
+        from src.hir.nodes import HirDeclaration
         var_type, raw_length = self._normalize_decl_header(node)
         if var_type is None:
             return None

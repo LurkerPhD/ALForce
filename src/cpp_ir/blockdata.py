@@ -9,10 +9,10 @@ The pass keeps grouping / naming / orchestration.
 
 from __future__ import annotations
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict
 
 from src.cpp_ir.nodes import (
-    CppStatement, CppVarDecl, CppExprStmt, CppIf, CppFunction,
+    CppVarDecl, CppExprStmt, CppIf, CppFunction,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppFunctionCall,

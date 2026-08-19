@@ -9,12 +9,11 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import CppType
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import (
-    HirUnit, HirStmt, HirCall, HirCallArg,
-    HirFunctionCall, HirExpr, HirVariable, HirLiteral,
-    HirBinaryOp, HirAssignment, HirIoStmt,
+    HirUnit, HirCall, HirCallArg,
+    HirFunctionCall, HirVariable, HirLiteral,
+    HirBinaryOp, HirAssignment,
 )
 
 _OP_TO_INTERFACE = {

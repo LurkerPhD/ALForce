@@ -34,8 +34,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, TYPE_CHECKING
 
-from src.diagnostics import DiagnosticCollector, Diagnostic
-from src.cpp_ir.cpp_types import is_void_cpp_type
+from src.diagnostics import DiagnosticCollector
 from src.symbol_table import ScopedSymbolTable
 from src.compile_commands import FileCompileFlags
 
@@ -416,8 +415,6 @@ class PassPipeline:
         Returns:
             The final PassResult.
         """
-        import sys
-
         # ── Validate dependencies before running ──
         dep_errors = self._validate_deps()
         if dep_errors:

@@ -13,10 +13,9 @@ Output: fallback.json (manifest of generated headers)
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os, re
+import os, re
 
 import argparse
-from pathlib import Path
 from src.pipeline_utils import read_json, write_json, setup_logging, PipelineError
 
 

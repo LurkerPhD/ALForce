@@ -17,12 +17,12 @@ this reason.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Set, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppArrayType, CppStringType,
+    CppType, CppFundamentalType, CppStringType,
     is_i8_cpp_type,
 )
 from src.type_mapping import TypeMappingFlags, double_precision_size

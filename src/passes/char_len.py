@@ -43,31 +43,41 @@ class CharLenPass(Pass):
         gs = ctx.global_symbols
         h_units = ctx.hir_units or []
 
-        # Mark assumed-char params on HirParam and global symbol
-        for func_name, param_indexes in result.items():
-            found = False
-            for hu in h_units:
-                if hu.name.lower() == func_name:
+        # Mark assumed-char params on HirParam and global symbol.
+        # ``_scan_units`` recurses into CONTAINS subprograms, so the assumed
+        # set may name a contained unit — the write-back must search those too
+        # (a contained subprogram's assumed-length dummy, e.g.
+        # ``CHARACTER(LEN=host_dummy) :: word``, would otherwise be collected
+        # but never annotated, leaving its ``cpp_type`` cleared by
+        # CharLenResolutionPass and the H008 gate failing on every reference).
+        def _mark_unit(hu, func_name, param_indexes) -> bool:
+            if hu.name and hu.name.lower() == func_name:
+                for idx in param_indexes:
+                    if idx < len(hu.params):
+                        hu.params[idx].is_assumed_char = True
+                        pname = hu.params[idx].name.lower()
+                        if pname in gs:
+                            gs[pname].is_assumed_char = True
+                return True
+            # ENTRY points of this unit
+            for entry in getattr(hu, 'entries', []):
+                if entry.name.lower() == func_name:
                     for idx in param_indexes:
-                        if idx < len(hu.params):
-                            hu.params[idx].is_assumed_char = True
-                            pname = hu.params[idx].name.lower()
+                        if idx < len(entry.params):
+                            entry.params[idx].is_assumed_char = True
+                            pname = entry.params[idx].name.lower()
                             if pname in gs:
                                 gs[pname].is_assumed_char = True
-                    found = True
-                    break
-                # Check entry params
-                for entry in getattr(hu, 'entries', []):
-                    if entry.name.lower() == func_name:
-                        for idx in param_indexes:
-                            if idx < len(entry.params):
-                                entry.params[idx].is_assumed_char = True
-                                pname = entry.params[idx].name.lower()
-                                if pname in gs:
-                                    gs[pname].is_assumed_char = True
-                        found = True
-                        break
-                if found:
+                    return True
+            # CONTAINS subprograms
+            for child in getattr(hu, 'contains', []):
+                if _mark_unit(child, func_name, param_indexes):
+                    return True
+            return False
+
+        for func_name, param_indexes in result.items():
+            for hu in h_units:
+                if _mark_unit(hu, func_name, param_indexes):
                     break
 
         # Mark assumed-char return functions on global symbol

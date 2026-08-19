@@ -71,6 +71,8 @@ class CharLenResolutionPass(Pass):
     def _resolve_unit(self, hu, ctx: PassContext) -> None:
         key = (hu.file_id, hu.name.lower())
         result_names = self._result_var_names(hu)
+        dummy_names = {p.name.lower() for p in hu.params
+                       if p.name and not p.is_alternate_return}
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
                 continue
@@ -90,7 +92,7 @@ class CharLenResolutionPass(Pass):
                 # marker (the historical star-form behavior) so CharLenPass
                 # emits the hidden-length ABI, never a silently wrong width-1
                 # type.
-                self._degrade_assumed(stmt, ctx)
+                self._degrade_assumed(stmt, ctx, dummy_names)
                 if declares_result:
                     # Keep the unit return type in sync with the result
                     # declaration: the automatic-length ABI (hidden result
@@ -166,7 +168,8 @@ class CharLenResolutionPass(Pass):
             names.add(result_name)
         return names
 
-    def _degrade_assumed(self, stmt: HirDeclaration, ctx: PassContext) -> None:
+    def _degrade_assumed(self, stmt: HirDeclaration, ctx: PassContext,
+                         dummy_names: set = frozenset()) -> None:
         """Drop an unresolvable length specifier back to assumed-length.
 
         ``CHARACTER*(N)`` / ``CHARACTER x*(N)`` where ``N`` is a dummy
@@ -174,16 +177,34 @@ class CharLenResolutionPass(Pass):
         the assumed-length one (a hidden length parameter).  An unresolvable
         symbol therefore restores the ``length == -1`` marker so CharLenPass
         classifies the parameter/declaration correctly.
+
+        Only DUMMY declarations may be cleared to ``cpp_type=None`` (their
+        assumed-length ABI is re-derived by CharLenPass).  A local automatic
+        object (e.g. a CONTAINS subprogram's ``CHARACTER(LEN=host_dummy)`` or
+        ``CHARACTER(len_var*byte)`` — the length is a host dummy or a module
+        variable, never a named constant) has no hidden-length parameter, so
+        clearing its type would leave it permanently untyped and fail the H008
+        expression-typing gate on every reference to it.  Such a declaration
+        keeps its already-resolved placeholder type (CharLenPass never sees
+        it — it only classifies parameters and returns).
         """
         stmt.length = -1
         stmt.length_name = ""
         stmt.length_expr = None
         gs = ctx.global_symbols
         for sym in stmt.variables:
-            sym.cpp_type = None
+            if sym.name.lower() not in dummy_names:
+                continue  # local automatic object — keep its resolved type
+            # Assumed-length marker, not None: CharLenPass identifies the
+            # parameter via ``stmt.length == -1`` and lowering emits the
+            # fstring_view ABI from ``is_assumed_char``, but
+            # ExprTypeResolutionPass types every reference from the symbol's
+            # ``cpp_type`` — a None here would leave each use of the dummy
+            # (e.g. ``WRITE(...,) word``) untyped and fail the H008 gate.
+            sym.cpp_type = CppStringType(length=-1)
             gsym = gs.get(sym.name.lower())
             if gsym is not None:
-                gsym.cpp_type = None
+                gsym.cpp_type = CppStringType(length=-1)
 
     def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
                         ) -> Optional[int]:
@@ -211,6 +232,12 @@ class CharLenResolutionPass(Pass):
             cpp_type = getattr(sym, 'cpp_type', None)
             if isinstance(cpp_type, CppStringType):
                 return cpp_type.length
+            return None
+        if not sym.is_parameter:
+            # A bare length specifier names an integer named constant.  A
+            # non-PARAMETER symbol (e.g. SCONTR's ``INTEGER :: LSETLN = 0``)
+            # is a variable initializer, not a constant expression — never
+            # fold the declaration length from it.
             return None
         return _eval_kind_constant(getattr(sym, 'init_value', None), gs)
 

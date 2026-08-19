@@ -88,6 +88,15 @@ def _eval_kind_constant(expr, gs, seen: Optional[set] = None) -> Optional[int]:
             # comes from the intrinsic tables.
             from src.intrinsics import intrinsic_module_kind
             return intrinsic_module_kind(name)
+        if not sym.is_parameter:
+            # A KIND type parameter (and a CHARACTER length type parameter)
+            # must be a named constant.  A non-PARAMETER symbol whose
+            # ``init_value`` is a variable initializer (e.g. ``INTEGER ::
+            # N = 0``) is NOT a constant expression — resolving it here would
+            # fold ``CHARACTER(N)`` / ``KIND(N)`` to the initializer value
+            # and silently pick a wrong width.  Only PARAMETER symbols carry
+            # a constant value (SCONTR's LSETLN vs PENTIUM_II_KIND's BYTE).
+            return None
         return _eval_kind_constant(sym.init_value if sym else None, gs, seen)
     return None
 

@@ -49,6 +49,24 @@ def _split(keys, n_batches):
     return [keys[i:i + size] for i in range(0, len(keys), size)]
 
 
+def _build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:
+    """Map each stem key to its Fortran source line count.
+
+    Used to order stems within a dependency layer smallest-first, so the
+    bisect isolates the cheapest bad apples (and builds the cheapest
+    batches) early.
+    """
+    counts: dict[str, int] = {}
+    for src in all_sources:
+        key = f"{stem_to_subdir[src.stem]}/{src.name}"
+        try:
+            with src.open('r', errors='replace') as fh:
+                counts[key] = sum(1 for _ in fh)
+        except OSError:
+            counts[key] = 0
+    return counts
+
+
 def _effective_statuses(ctx) -> dict[str, str]:
     """Build the status map used by dependency gating during bisection.
 
@@ -122,13 +140,16 @@ def _publish_web(ctx) -> None:
 
 
 def _build_layer_queue(ctx) -> list[tuple[int, list[str]]]:
-    """Group the current suspect set into dependency-ordered DFS layers."""
+    """Group the current suspect set into dependency-ordered DFS layers,
+    ordering each layer's stems by source line count ascending."""
     _, groups = ctx.deps.conversion_layers()
     suspect = {k for k in ctx.suspect if k in ctx.stem_status}
+    counts = getattr(ctx, 'stem_line_counts', {})
     queue = []
     for layer_idx, keys in enumerate(groups):
         layer_keys = [k for k in keys if k in suspect]
         if layer_keys:
+            layer_keys.sort(key=lambda k: counts.get(k, 0))
             queue.append((layer_idx, layer_keys))
     return queue
 
@@ -183,6 +204,9 @@ def bisect_prepare(ctx) -> str:
     except ValueError as exc:
         log.error(f"module dependency analysis failed: {exc}")
         return ABORT
+    # Source line counts drive intra-layer ordering (smallest first), so a
+    # fresh target and --resume both have them before the layer queue forms.
+    ctx.stem_line_counts = _build_line_counts(all_sources, stem_to_subdir)
     ctx.bisect_log_dir = ctx.target_dir / LOG_DIR
     if getattr(ctx.args, 'resume', False):
         ckpt = ctx.target_dir / CKPT_NAME

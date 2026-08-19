@@ -1,0 +1,6 @@
+# Only sub.f90 is converted to C++; mod.f90 stays native Fortran in the
+# mixed build (mirrors PENTIUM_II_KIND.f90 staying native while MKCARD.f90
+# is converted).  mod.f90 is still passed to the pipeline so ModuleUsePass
+# can resolve gap_kk_mod's exports.
+mod.f90
+sub.f90

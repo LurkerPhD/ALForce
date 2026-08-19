@@ -451,7 +451,7 @@ def bisect_batch_classify(ctx) -> str:
         _emit_event(ctx, _batch_event('clean'))
         log.action(f"— {len(batch)} stems → clean "
               f"(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})",
-              action=Action.VERIFY)
+              action=Action.OK)
     else:
         if len(batch) == 1:
             key = batch[0]

@@ -519,6 +519,15 @@ public:
         return *this;
     }
 
+    // Assign from a fixed-length fstring<N> (a local automatic-length
+    // CHARACTER variable writing into an assumed-length CHARACTER array
+    // element, e.g. ``WORDS(NUM_WORDS) = WORD`` with both LEN=MWLEN).
+    template<size_t M>
+    fstring_view& operator=(const fstring<M>& rhs) {
+        assign(rhs.data(), rhs.capacity());
+        return *this;
+    }
+
     // Assign from char literal / single char: str = 'x'
     fstring_view& operator=(char c) {
         std::memset(data_, ' ', len_);

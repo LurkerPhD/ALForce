@@ -894,6 +894,18 @@ def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
                                  if isinstance(_cpp_t, _CAT) else [])
         return CppArrayRef(name=safe_name,
                            indices=_flatten_adj(adj_indices, _ext))
+    # Assumed-length CHARACTER array param (``CHARACTER(LEN=MWLEN) ::
+    # words(nmax)`` — automatic length from a dummy): the ABI passes a flat
+    # char buffer + per-element hidden length, and the void* deref block
+    # exposes it as a single ``fstring_view`` whose 0-based ``operator[]``
+    # yields the i-th element view (``words[i-1]``).  Without this the
+    # element access degrades to ``words(i)`` → ``fstring_view::operator()``
+    # (a char&), so ``words(i) = word`` fails with an ambiguous fstring<1>/char
+    # conversion (MYSTRAN PARSE_CHAR_STRING).
+    if (isinstance(_cpp_t, _CAT)
+            and isinstance(_cpp_t.element_type, CppStringType)
+            and _cpp_t.element_type.length < 0):
+        return CppArrayRef(name=safe_name, indices=adj_indices)
     # Non-assumed-size array params are wrapped in f2c::arr by the void* deref
     # block → use operator() via CppFortranArrayRef (the unit's own dummy
     # parameter declaration).

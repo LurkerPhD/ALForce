@@ -234,11 +234,16 @@ class ImplicitResolverPass(Pass):
             result[key] = {}
             func_result[key] = {}
             external_result[key] = set()
+            # IMPLICIT NONE units mint nothing, but their CONTAINS children
+            # still see the host's declared names via host association —
+            # pass them down so a child never re-mints a host dummy as an
+            # implicit local (e.g. a CHARACTER*(*) host param → f2c_real).
+            declared, _ = self._collect_declared_names(hu)
             for child in getattr(hu, 'contains', []):
                 self._resolve_hir_unit(child, result, func_result, flags,
                                        cray_ptr_names, external_result,
                                        use_imported,
-                                       host_declared=host_declared)
+                                       host_declared=host_declared | declared)
             return
 
         declared, unit_external = self._collect_declared_names(hu)

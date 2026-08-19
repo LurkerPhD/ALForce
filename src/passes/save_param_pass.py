@@ -22,7 +22,8 @@ class SaveParamPass(Pass):
     description = "Register SAVE and PARAMETER symbol attributes"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "hir_units"}
+    requires: Set[str] = {"global_symbols", "hir_units", "module_use_map",
+                          "external_module_use"}
     produces: Set[str] = {"global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -143,6 +144,18 @@ class SaveParamPass(Pass):
         }
         unit_name = hu.name.lower() if hu.name else ""
         result_name = hu.result_name.lower() if hu.result_name else ""
+        # USE-imported names are defined by their module — a PARAMETER is
+        # inlined, a variable is referenced through the mangled
+        # F2C_ABI_MODULE symbol / an ``auto &`` alias binding (bind_module_aliases),
+        # never through a unit-local declaration.  Marking them SAVE'd here
+        # hoists a duplicate file-scope ``static`` definition (dead storage,
+        # and for arrays a bare extent reference invisible across TUs — e.g.
+        # SUBCASE_PROC's CCELDT using SCONTR's MELDTS), so they must be
+        # skipped exactly like params / COMMON / EXTERNAL.
+        unit_key = (hu.file_id, hu.name.lower())
+        use_imported = set((ctx.module_use_map or {}).get(unit_key, []))
+        use_imported |= set((ctx.external_module_use or {}).get(
+            unit_key, {}).keys())
         # Mark ONLY this unit's own locals — the merged flat view resolves a
         # same-named variable to the LAST scope that declared it.  Hoisting
         # reads is_save per unit through ``gs.get()`` (unit scope first), so
@@ -153,6 +166,8 @@ class SaveParamPass(Pass):
                 continue
             if vname in param_names or vname in entry_param_names:
                 continue
+            if vname in use_imported:
+                continue  # module-defined — never a unit-local SAVE
             if vname == unit_name or vname == result_name:
                 continue
             if sym.is_parameter or sym.is_common or sym.is_external:

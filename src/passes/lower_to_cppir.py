@@ -981,6 +981,9 @@ class LowerToCppIRPass(Pass):
                            file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
         """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
         from src.hir.nodes import HirDeclaration as _HirD
+        from src.lowering.expr_hir import (
+            mangle_external_module_extents as _mangle_external_module_extents,
+        )
         name = hu.name.lower() if hu.name else "unnamed"
         mod_funcs: List[CppFunction] = []
         declared: Dict[str, CppType] = {}
@@ -1019,6 +1022,15 @@ class LowerToCppIRPass(Pass):
                 declared[vname] = mv_info["cpp_type"]
                 continue
             cpp_type = mv_info["cpp_type"]
+            # A module-global array's explicit-shape extent may reference a
+            # USE-imported named constant (``CCELDT(0:MELDTS-1)`` with MELDTS
+            # a PARAMETER of another module) — inline the constant exactly
+            # like the dummy/automatic-array paths do, otherwise the bare
+            # identifier is never declared in this TU and the generated
+            # header/footer reference fails to link (SUBCASE_PROC →
+            # MODEL_STUF.cceldt uses SCONTR's meldts=16).
+            cpp_type = _mangle_external_module_extents(
+                cpp_type, ctx.external_module_use, hu.file_id, name)
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname)
             mangled = name if vname in cross_tu_vars else ""
@@ -1863,9 +1875,19 @@ class LowerToCppIRPass(Pass):
         shared_var_names: set = set()
         local_static_names: set = set()
         existing_fsv_names = {fsv.name.lower() for fsv in file_static_vars}
+        # USE-imported names are module-defined (F2C_ABI_MODULE symbol /
+        # auto& alias) — never SAVE-hoist them to a duplicate file-scope
+        # static (dead storage, and an extent may reference a cross-TU
+        # name like SCONTR's MELDTS).  Same skip list as safe_name_decls.
+        unit_key = (hu.file_id, hu.name.lower())
+        use_imported = set((ctx.module_use_map or {}).get(unit_key, []))
+        use_imported |= set((ctx.external_module_use or {}).get(
+            unit_key, {}).keys())
         for vname, cpp_type in declared.items():
             # Skip params / entry params / already-hoisted / EQUIVALENCE'd vars.
             if vname in param_names or vname in entry_param_names:
+                continue
+            if vname in use_imported:
                 continue
             if vname in existing_fsv_names or vname in equiv_var_names:
                 continue

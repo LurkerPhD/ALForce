@@ -20,6 +20,7 @@ from src.cpp_ir.nodes import (
     CppTranslationUnit, CppExternBlock,
     CppFunction, CppParam,
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
+    CppPreprocDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch, CppCase,
     CppGlobalVar, CppCommonBlock, CppCommonMember,
     CppLambda, CppStructDef, CppStructMember,
@@ -817,6 +818,17 @@ def _emit_expr_stmt(stmt: CppExprStmt, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + f"{stmt.expr_obj.render(emit_type)};")
 
 
+def _emit_preproc_directive(stmt: CppPreprocDirective, lines: List[str],
+                            indent: int) -> None:
+    """Emit a C preprocessor directive verbatim (column 0, no semicolon).
+
+    ``#ifdef``/``#else``/``#endif`` are emitted flush left so the C++
+    compiler sees exactly ``#ifdef FOO`` — a leading indent would become part
+    of the directive line and is harmless, but column 0 matches the source.
+    """
+    lines.append(stmt.text)
+
+
 def _emit_return(stmt: CppReturn, lines: List[str], indent: int) -> None:
     if stmt.value_expr is not None:
         lines.append("    " * indent + f"return {stmt.value_expr.render(emit_type)};")
@@ -870,6 +882,7 @@ _EMIT_STMT_DISPATCH = {
     CppCompound: _emit_compound,
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
+    CppPreprocDirective: _emit_preproc_directive,
     CppReturn: _emit_return,
     CppFor: _emit_for,
     CppWhile: _emit_while,

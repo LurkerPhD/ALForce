@@ -66,6 +66,7 @@ class NodeType(Enum):
     STRUCTURE_DECLARATION = auto()
     INTERFACE = auto()
     USE = auto()
+    CPP_DIRECTIVE = auto()  # C preprocessor directive (#ifdef/#else/#endif/...)
 
 
 # ── AST Node base ──────────────────────────────────────────────────
@@ -320,6 +321,20 @@ class Assignment(ASTNode):
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.ASSIGNMENT
+
+
+@dataclass
+class CppDirective(ASTNode):
+    """A C preprocessor directive line inherited verbatim into the C++.
+
+    The lexer captures the whole line (``#ifdef F2C_TEST_MACRO``, ``#else``,
+    ``#endif``, ...) and the lowering emits it unchanged, so the C++ compiler
+    performs the same conditional compilation as the Fortran build.
+    """
+    text: str = ""
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.CPP_DIRECTIVE
 
 
 @dataclass

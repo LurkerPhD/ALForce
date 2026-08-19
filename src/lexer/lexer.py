@@ -31,6 +31,7 @@ class TokenKind(Enum):
     OPERATOR = auto()
     DELIMITER = auto()
     LABEL = auto()
+    CPP_DIRECTIVE = auto()  # C preprocessor directive line (#ifdef/#else/#endif/...)
     EOL = auto()
     EOF = auto()
 
@@ -262,6 +263,22 @@ class FortranLexer:
 
             # Handle comments
             if stripped.startswith("!"):
+                self.line += 1
+                continue
+
+            # C preprocessor directive (#ifdef/#ifndef/#else/#endif/#define/
+            # #include ...) — carry the whole line verbatim so it can be
+            # inherited into the generated C++ (the C++ compiler then performs
+            # the same branch cut).  Must be recognised before generic
+            # tokenization, which would otherwise split it into '#' + junk
+            # tokens that the parser drops, losing the branch structure
+            # (gap_cpp_conditional_branch).
+            if stripped.startswith("#"):
+                self.tokens.append(Token(
+                    TokenKind.CPP_DIRECTIVE, raw_line.rstrip("\n"),
+                    self.line, 1, self.source_file))
+                self.tokens.append(Token(
+                    TokenKind.EOL, "\n", self.line, 72, self.source_file))
                 self.line += 1
                 continue
 

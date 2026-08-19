@@ -296,6 +296,17 @@ class HirContinue(HirStmt):
 
 
 @dataclass
+class HirCppDirective(HirStmt):
+    """A C preprocessor directive line inherited verbatim into the C++.
+
+    ``text`` is the full directive line (e.g. ``#ifdef F2C_TEST_MACRO``,
+    ``#else``, ``#endif``).  Lowering emits it unchanged so the C++ compiler
+    performs the same conditional branch cut as the Fortran build.
+    """
+    text: str = ""
+
+
+@dataclass
 class HirDeclaration(HirStmt):
     """Variable / type / COMMON / PARAMETER / IMPLICIT declaration.
 

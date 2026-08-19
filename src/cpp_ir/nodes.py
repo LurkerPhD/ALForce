@@ -171,6 +171,17 @@ class CppExprStmt(CppStatement):
 
 
 @dataclass
+class CppPreprocDirective(CppStatement):
+    """A C preprocessor directive line inherited verbatim into the C++.
+
+    ``text`` is the full directive (e.g. ``#ifdef F2C_TEST_MACRO``, ``#else``,
+    ``#endif``).  The emitter prints it at its statement position so the C++
+    compiler performs the same conditional branch cut as the Fortran build.
+    """
+    text: str = ""
+
+
+@dataclass
 class CppReturn(CppStatement):
     """``return [value_expr];``.
 

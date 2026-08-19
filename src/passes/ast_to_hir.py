@@ -1355,6 +1355,9 @@ class FortranASTToHIRPass(Pass):
             return self._convert_alloc_dealloc(node, label)
         if tt in ("WhereConstruct", "ForallConstruct"):
             return self._convert_where_forall(node, label)
+        if tt == "CppDirective":
+            from src.hir.nodes import HirCppDirective
+            return HirCppDirective(text=node.get("text", ""))
         if tt in ("Declaration", "TypeDeclaration", "StructureDeclaration",
                   "UseStmt", "InterfaceBlock"):
             return self._convert_decl_stmt(node, label)

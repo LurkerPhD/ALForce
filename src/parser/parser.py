@@ -1890,6 +1890,16 @@ class FortranParser(_ExprMixin):
         if tok.kind == TokenKind.EOF:
             return None
 
+        # C preprocessor directive: carry the whole line verbatim so it can
+        # be inherited into the generated C++ (the C++ compiler then performs
+        # the same branch cut).  It is a statement-level marker — it can
+        # appear anywhere a statement can (top-level, inside a body, even
+        # between IF/ELSE branches).
+        if tok.kind == TokenKind.CPP_DIRECTIVE:
+            from src.ast_nodes import CppDirective
+            self.advance()  # consume the directive line
+            return CppDirective(text=tok.value)
+
         # Handle labeled statements
         label = None
         if tok.kind == TokenKind.LABEL:

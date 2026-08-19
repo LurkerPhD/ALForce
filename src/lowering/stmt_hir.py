@@ -13,7 +13,7 @@ from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
     CppFor, CppWhile, CppIf, CppGoto, CppContinue, CppBreak, CppReturn, CppLabel,
     CppSwitch, CppCase,
-    CppLambda, CppParam,
+    CppLambda, CppParam, CppPreprocDirective,
     CppWhereStmt, CppElsewhere, CppForallStmt, CppForallIndex,
 )
 from src.cpp_ir.expressions import (
@@ -34,6 +34,7 @@ from src.hir.nodes import (
     HirArithmeticIf, HirSelectCase, HirDataStmt, HirAllocate,
     HirDeallocate, HirWhere, HirForall,
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
+    HirCppDirective,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
     HirUnaryOp, HirFunctionCall, HirCallArg,
 )
@@ -2222,6 +2223,8 @@ _LOWER_DISPATCH.update({
     HirReturn: lambda s, hu, ctx, d, cl, fi: _lower_hir_return(s, hu, ctx),
     HirStop: lambda s, hu, ctx, d, cl, fi: _lower_hir_stop(s),
     HirContinue: lambda s, hu, ctx, d, cl, fi: None,
+    HirCppDirective: lambda s, hu, ctx, d, cl, fi:
+        [CppPreprocDirective(text=s.text)],
     HirDataStmt: lambda s, hu, ctx, d, cl, fi: _lower_hir_data(s, hu, ctx),
     HirIoStmt: lambda s, hu, ctx, d, cl, fi: _lower_hir_io(s, ctx),
     HirArithmeticIf: lambda s, hu, ctx, d, cl, fi: _lower_hir_arithmetic_if(s, ctx),

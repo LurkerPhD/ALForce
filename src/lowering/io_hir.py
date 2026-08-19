@@ -385,12 +385,22 @@ def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
     return internal_file_str, internal_file_lo, internal_file_hi
 
 def _resolve_internal_file(stmt, ctx):
-    """Resolve an internal-file unit into ``(file_str, lo, hi)`` bounds."""
+    """Resolve an internal-file unit into ``(file_str, lo, hi, unit)`` bounds.
+
+    Returns ``(internal_file_str, internal_file_lo, internal_file_hi,
+    unit_override)``.  ``unit_override`` is the C++ expression to use as the
+    external I/O unit when the "internal file" slot actually holds an INTEGER
+    array-element unit — the parser records any leading parenthesized
+    expression in ``internal_file`` while ``stmt.unit`` carries only the bare
+    array name (``WRITE(OUNT(I),900)`` → unit ``"OUNT"``).  It is empty for
+    true CHARACTER internal files and scalar-unit statements.
+    """
     # ── Internal file detection ──
     internal_file = stmt.internal_file
     internal_file_str = ""
     internal_file_lo = None
     internal_file_hi = None
+    unit_override = ""
     if internal_file is not None:
         if hasattr(internal_file, 'name'):
             iname = internal_file.name.lower()
@@ -401,14 +411,23 @@ def _resolve_internal_file(stmt, ctx):
                     _resolve_internal_file_indexed(
                         iname, internal_file, ctx, substring_lo,
                         substring_hi, has_substring)
-            # else: INTEGER variable used as unit, not internal
+            elif hasattr(internal_file, 'indices') and internal_file.indices:
+                # INTEGER array element used as the external unit — not an
+                # internal file.  The unit is the subscripted element lowered
+                # through the same expression authority as every other array
+                # reference (never a bare-name fallback: the subscript would
+                # be dropped, emitting write(ount, ...) instead of
+                # write(ount(i), ...)).
+                unit_expr = lower_expr(internal_file, ctx)
+                if unit_expr is not None:
+                    unit_override = unit_expr.render()
         elif isinstance(internal_file, str):
             kind = _char_kind_of(internal_file, ctx)
             if kind == "array":
                 internal_file_str = f"{_cpp_var_name(internal_file, ctx)}(1)"
             elif kind == "scalar":
                 internal_file_str = _cpp_var_name(internal_file, ctx)
-    return internal_file_str, internal_file_lo, internal_file_hi
+    return internal_file_str, internal_file_lo, internal_file_hi, unit_override
 
 def _extract_io_specifiers(stmt, ctx):
     """Extract REC/IOSTAT/ERR/END/ADVANCE specifier values from the I/O statement."""
@@ -487,8 +506,10 @@ def lower_io(stmt, ctx: LowerContext,
     io_items = stmt.io_list or []
     item_exprs = _lower_io_items(io_type, io_items, ctx)
 
-    internal_file_str, internal_file_lo, internal_file_hi = \
+    internal_file_str, internal_file_lo, internal_file_hi, unit_override = \
         _resolve_internal_file(stmt, ctx)
+    if unit_override:
+        unit = unit_override
 
     rec_str, iostat_var, err_label, end_label, advance = \
         _extract_io_specifiers(stmt, ctx)

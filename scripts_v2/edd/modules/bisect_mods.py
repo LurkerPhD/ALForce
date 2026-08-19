@@ -160,8 +160,14 @@ def bisect_prepare(ctx) -> str:
     """Build the full stem set (scan sources), then the initial suspect set
     from f2c_state.json stems whose state is in --target (default PASS) or
     --suspect keys; checkpoint resume when --resume given."""
-    ctx.stem_status = st.load_state(ctx.state_path)
     from . import edd_mods
+    # The MODULE/USE dependency index is read from the pipeline parse.json,
+    # which exists only after conversion.  Convert first (mirroring
+    # edd_loop's edd_ensure_candidates → edd_load_state ordering) so a
+    # fresh target gets a real index — otherwise every stem lands in one
+    # flat layer and consumer-before-producer bisection is lost.
+    edd_mods.edd_ensure_candidates(ctx)
+    ctx.stem_status = st.load_state(ctx.state_path)
     try:
         all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
     except ValueError as exc:

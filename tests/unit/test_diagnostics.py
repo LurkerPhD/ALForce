@@ -96,6 +96,7 @@ class TestImplicitDiagLocation:
         from src.passes.infrastructure import PassContext, PassPipeline
         from src.passes.ast_to_hir import FortranASTToHIRPass
         from src.passes.symbol_collector import SymbolCollectorPass
+        from src.passes.module_use_pass import ModuleUsePass
         from src.passes.implicit_resolver import ImplicitResolverPass
         from src.steps.step3_parse import parse_file
 
@@ -112,9 +113,15 @@ class TestImplicitDiagLocation:
                        "units": r["units"]}]
         }
         ctx = PassContext()
+        # ModuleUsePass produces ctx.module_use_map, which
+        # ImplicitResolverPass declares in its requires (it must not mint
+        # USE-imported names as locals).  This unit has no USE statements, so
+        # the pass is a no-op here — its presence keeps the isolated pipeline
+        # a valid dependency graph.
         PassPipeline([
             FortranASTToHIRPass(),
             SymbolCollectorPass(),
+            ModuleUsePass(),
             ImplicitResolverPass(),
         ]).run(ctx, parse_result)
         # implicit_resolver's diagnostics collector is internal; capture it

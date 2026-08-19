@@ -447,27 +447,77 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
 
 
 
+def _extract_quoted_filename(text: str) -> Optional[str]:
+    """Extract the quoted file name from an include directive's tail.
+
+    Handles both single and double quotes (``'file'`` / ``"file"``).
+    """
+    for q in ("'", '"'):
+        if q in text:
+            parts = text.split(q)
+            if len(parts) >= 3:
+                return parts[1]
+    return None
+
+
+def _parse_include_line(line: str) -> Optional[tuple]:
+    """Parse an INCLUDE / #include directive line.
+
+    Returns ``(filename, search_source_dir)`` or None when the line is
+    not an include directive.  ``search_source_dir`` is True for the
+    Fortran ``INCLUDE 'file'`` statement and the cpp quoted
+    ``#include "file"`` form (search the source file's directory first,
+    then the include dirs); False for the cpp angle-bracket
+    ``#include <file>`` form (include dirs only, mirroring the C
+    preprocessor).  ``#include`` must be expanded at preprocessing time
+    because the included file holds Fortran code — passing it through to
+    the generated C++ (as the other ``#`` directives are) would make g++
+    compile Fortran syntax and duplicate MAIN__/main units.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.upper().startswith("INCLUDE "):
+        # Fortran INCLUDE statement: file name is a quoted character
+        # constant (single or double quotes).
+        fname = _extract_quoted_filename(stripped[8:].strip())
+        return (fname, True) if fname else None
+    if stripped.startswith("#"):
+        # C preprocessor directive — only the #include form is expanded
+        # here; #ifdef/#define/... stay verbatim for the C++ compiler.
+        rest = stripped[1:].lstrip()
+        if not rest.upper().startswith("INCLUDE"):
+            return None
+        rest = rest[len("INCLUDE"):].strip()
+        if not rest:
+            return None
+        if rest.startswith("<"):
+            end = rest.find(">")
+            if end <= 0:
+                return None
+            fname = rest[1:end].strip()
+            return (fname, False) if fname else None
+        fname = _extract_quoted_filename(rest)
+        return (fname, True) if fname else None
+    return None
+
+
 def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -> Optional[str]:
-    """Resolve an INCLUDE line to the full path of the included file.
+    """Resolve an INCLUDE / #include line to the full path of the included file.
 
     Returns the resolved path as a string, or None if not found.
     """
-    stripped = line.strip()
-    if not stripped.upper().startswith("INCLUDE "):
+    parsed = _parse_include_line(line)
+    if parsed is None:
         return None
+    fname, search_source_dir = parsed
 
-    # Extract quoted filename (handle both single and double quotes)
-    for q in ("'", '"'):
-        if q in stripped:
-            parts = stripped.split(q)
-            if len(parts) >= 3:
-                fname = parts[1]
-                break
-    else:
-        return None
-
-    # Search order: source dir first, then include dirs
-    candidates = [os.path.join(source_dir, fname)]
+    # Search order: source dir first (Fortran INCLUDE and cpp quoted
+    # #include), then include dirs (cpp angle-bracket #include skips the
+    # source dir, mirroring the C preprocessor).
+    candidates = []
+    if search_source_dir:
+        candidates.append(os.path.join(source_dir, fname))
     for d in include_dirs:
         candidates.append(os.path.join(d, fname))
 

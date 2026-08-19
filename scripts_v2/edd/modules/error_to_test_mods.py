@@ -109,7 +109,7 @@ def et_ctx_prepare(ctx) -> str:
 
 @register
 def et_agent(ctx) -> str:
-    log.action(f"调用 agent — error-to-test for {ctx.key} "
+    log.action(f"Trigger edd-loop to extract mininum case for {ctx.key} "
                f"(attempt {getattr(ctx, 'verify_attempt', 0) + 1})",
                action=Action.AGENT)
     ctx.verify_attempt = getattr(ctx, 'verify_attempt', 0) + 1
@@ -349,7 +349,7 @@ def et_tdd(ctx) -> str:
     """Run the tdd flow over the whole todo_v2.yml (clears every open
     entry, including the one just extracted — never scoped to a single
     entry name)."""
-    log.action(f"调用 tdd_loop 修复 todo_v2.yml 全部 open 条目 ...",
+    log.action(f"Trigger tdd-loop to fix all open stem in todo_v2.yml ...",
                action=Action.AGENT)
     rc = _run_tdd(ctx)
     if rc != 0:

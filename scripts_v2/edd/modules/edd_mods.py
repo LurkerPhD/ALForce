@@ -257,7 +257,7 @@ def _run_fix(ctx) -> str:
     """Execute the fix sub-flow for the failing stem; sets ctx.fix_outcome."""
     from ..modules.error_to_test_mods import fix_flow
     from ..mod import run_flow
-    log.action(f"进入 fix 子流程 — {ctx.key} ({ctx.fail_status})",
+    log.action(f"Entrying fix sub-process — {ctx.key} ({ctx.fail_status})",
                action=Action.AGENT)
     ctx.fix_outcome = 'retry'
     sig = run_flow(ctx, fix_flow(ctx))

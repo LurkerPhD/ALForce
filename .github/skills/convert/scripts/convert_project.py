@@ -154,7 +154,15 @@ def load_project_config(config_path: Path) -> tuple[dict, Path]:
 def scan_sources(source_dirs: list[str]) -> list[Path]:
     """Return all Fortran source files from *source_dirs*, sorted by path."""
     sources: list[Path] = []
-    _FORTRAN_PATS = ('*.f', '*.f90', '*.f95', '*.f03', '*.f08', '*.for', '*.f77')
+    # Both upper- and lower-case extensions: `Path.glob` is case-sensitive on
+    # POSIX, and MYSTRAN ships .F90/.F03 sources (e.g. L1A-BD/BD_PARAM.F90).
+    # Dropping them made the dependency index miss their MODULE/USE edges —
+    # a producer (USE_IFs/BD_PARAM_USE_IFs) then had no consumer recorded,
+    # landed in the wrong layer, and was converted to C++ while its Fortran
+    # consumer still needed the .mod (false bad apple / false clean).
+    _FORTRAN_PATS = ('*.f', '*.F', '*.f90', '*.F90', '*.f95', '*.F95',
+                     '*.f03', '*.F03', '*.f08', '*.F08', '*.for', '*.FOR',
+                     '*.f77', '*.F77')
     for d in source_dirs:
         dp = Path(d)
         if not dp.is_dir():

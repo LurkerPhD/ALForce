@@ -19,6 +19,8 @@ from edd import dependency  # noqa: E402
 
 def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
          resume=False):
+    from edd.modules import edd_mods
+
     class Args:
         def __init__(self):
             self.target = states
@@ -38,7 +40,9 @@ def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
     import types
     fake_cp = types.SimpleNamespace(scan_sources=lambda *a: [],
                                     build_stem_map=lambda *a: {})
-    monkeypatch.setitem(sys.modules, 'convert_project', fake_cp)
+    # edd_mods binds convert_project at import time, so patch the module
+    # attribute itself (a sys.modules entry would be ignored).
+    monkeypatch.setattr(edd_mods, 'convert_project', fake_cp)
     # A present candidates dir with output makes the prepare-time ensure a
     # no-op, keeping the target-filter tests focused on state filtering.
     cpp = tmp_path / 'cpp_candidates'
@@ -243,6 +247,93 @@ def test_prepare_converts_before_index_when_candidates_missing(tmp_path,
     assert bm.bisect_prepare(ctx) == NEXT
     assert ctx.deps.module_defs == {'producer/b.f90': {'b'}}
     assert ctx.layer_queue == [(0, ['consumer/a.f']),
+                               (1, ['producer/b.f90'])]
+
+
+def test_build_layer_queue_sorts_by_line_count_ascending():
+    """Within each dependency layer, stems are ordered by source line count
+    ascending — the smallest files are bisected first."""
+    class Deps:
+        def conversion_layers(self):
+            return {}, [['b.f90', 'a.f'], ['d.f90', 'c.f90']]
+
+    class Ctx:
+        deps = Deps()
+        suspect = ['a.f', 'b.f90', 'c.f90', 'd.f90']
+        stem_status = {'a.f': 'TODO', 'b.f90': 'TODO',
+                       'c.f90': 'TODO', 'd.f90': 'TODO'}
+        stem_line_counts = {'a.f': 300, 'b.f90': 10,
+                            'c.f90': 50, 'd.f90': 500}
+
+    queue = bm._build_layer_queue(Ctx())
+    assert queue == [(0, ['b.f90', 'a.f']), (1, ['c.f90', 'd.f90'])]
+
+
+def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
+    """bisect_prepare records each stem's source line count and orders each
+    dependency layer smallest-first (regression: without the counts the
+    layer queue keeps the scan order and large stems are bisected first)."""
+    import json
+    import types
+    from edd.modules import edd_mods
+
+    consumer_a = tmp_path / 'consumer' / 'a.f'
+    consumer_c = tmp_path / 'consumer' / 'c.f'
+    producer_b = tmp_path / 'producer' / 'b.f90'
+    for p in (consumer_a, consumer_c, producer_b):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    consumer_a.write_text('a\n' * 300)
+    consumer_c.write_text('c\n' * 5)
+    producer_b.write_text('b\n' * 10)
+
+    parse_files = [
+        {'source_path': str(consumer_a), 'units': [
+            {'__type__': 'Subroutine', 'name': 's', 'body': [
+                {'__type__': 'UseStmt', 'module_name': 'B'}]}]},
+        {'source_path': str(consumer_c), 'units': [
+            {'__type__': 'Subroutine', 'name': 't', 'body': [
+                {'__type__': 'UseStmt', 'module_name': 'B'}]}]},
+        {'source_path': str(producer_b), 'units': [
+            {'__type__': 'Module', 'name': 'B', 'body': []}]},
+    ]
+
+    def fake_f2c_run(ctx, **kw):
+        work = ctx.cpp_candidates / '.f2c_work'
+        work.mkdir(parents=True, exist_ok=True)
+        (work / 'parse.json').write_text(json.dumps({'files': parse_files}))
+        (ctx.cpp_candidates / '_pipeline_done').touch()
+        ctx.state_path.write_text(json.dumps({
+            'stem_status': {'consumer/a.f': 'TODO',
+                            'consumer/c.f': 'TODO',
+                            'producer/b.f90': 'TODO'},
+            'updated': 'x'}))
+
+    monkeypatch.setattr(edd_mods.f2c_mod, 'run', fake_f2c_run)
+    fake_cp = types.SimpleNamespace(
+        scan_sources=lambda cfg: [consumer_a, consumer_c, producer_b],
+        build_stem_map=lambda sources, dirs: {'a': 'consumer',
+                                              'c': 'consumer',
+                                              'b': 'producer'})
+    monkeypatch.setattr(edd_mods, 'convert_project', fake_cp)
+
+    class Args:
+        all_cpp = True
+        resume = False
+
+    class Ctx:
+        target_dir = tmp_path
+        state_path = tmp_path / 'f2c_state.json'
+        cpp_candidates = tmp_path / 'cpp_candidates'
+        args = Args()
+        cfg = {'source_dirs': [tmp_path]}
+        stem_status = {}
+
+    ctx = Ctx()
+    assert bm.bisect_prepare(ctx) == NEXT
+    assert ctx.stem_line_counts == {'consumer/a.f': 300,
+                                    'consumer/c.f': 5,
+                                    'producer/b.f90': 10}
+    assert ctx.layer_queue == [(0, ['consumer/c.f', 'consumer/a.f']),
                                (1, ['producer/b.f90'])]
 
 

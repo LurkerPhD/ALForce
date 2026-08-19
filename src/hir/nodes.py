@@ -369,6 +369,7 @@ class HirInterfaceBlock(HirStmt):
     name: str = ""                       # generic interface name
     procedures: List[str] = field(default_factory=list)  # specific procedure names
     bind_c_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
+    bind_c_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
 
 
 @dataclass

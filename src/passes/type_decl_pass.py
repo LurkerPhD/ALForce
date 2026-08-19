@@ -33,13 +33,14 @@ class TypeDeclPass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
-                          "bind_c_interface_names"}
+                          "bind_c_interface_names", "bind_c_interface_params"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         type_decls: Dict[tuple, Dict[str, CppType]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
         bind_c_names: Dict[str, str] = {}
+        bind_c_params: Dict[str, list] = {}
 
         for hu in ctx.hir_units:
             file_flags = flags_for_file(ctx, hu.file_id)
@@ -61,12 +62,14 @@ class TypeDeclPass(Pass):
                 all_struct_defs[fid].extend(file_structs)
 
             # Collect INTERFACE blocks
-            self._collect_hir_interfaces(hu, interface_map, bind_c_names)
+            self._collect_hir_interfaces(hu, interface_map, bind_c_names,
+                                         bind_c_params)
 
         ctx.type_decls = type_decls
         ctx.struct_defs = all_struct_defs
         ctx.interface_map = interface_map
         ctx.bind_c_interface_names = bind_c_names
+        ctx.bind_c_interface_params = bind_c_params
         return PassResult.success(input_data)
 
     def _scan_hir_unit_decls(self, hu, flags: TypeMappingFlags) -> Dict[str, CppType]:
@@ -209,13 +212,16 @@ class TypeDeclPass(Pass):
         return result
 
     def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]],
-                                bind_c_names: Dict[str, str]) -> None:
+                                bind_c_names: Dict[str, str],
+                                bind_c_params: Dict[str, list]) -> None:
         """Scan a HIR unit for InterfaceBlock statements."""
         for stmt in hu.body:
             if not isinstance(stmt, HirInterfaceBlock):
                 continue
             for proc, cname in (stmt.bind_c_names or {}).items():
                 bind_c_names[proc] = cname
+            for proc, params in (stmt.bind_c_params or {}).items():
+                bind_c_params[proc] = params
             if stmt.name and stmt.procedures:
                 result[stmt.name] = stmt.procedures
             elif stmt.procedures:
@@ -233,4 +239,5 @@ class TypeDeclPass(Pass):
                     if p.lower() in (stmt.bind_c_names or {}):
                         result.setdefault(p, []).append(p)
         for child in getattr(hu, 'contains', []):
-            self._collect_hir_interfaces(child, result, bind_c_names)
+            self._collect_hir_interfaces(child, result, bind_c_names,
+                                         bind_c_params)

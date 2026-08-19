@@ -1498,7 +1498,7 @@ class FortranParser(_ExprMixin):
                     bind_name = self._parse_interface_bind_c_name()
                     if bind_name:
                         iface.bind_c_names[proc_name.lower()] = bind_name
-                self._skip_to_interface_proc_end()
+                self._skip_to_interface_proc_end(iface, proc_name)
             else:
                 self.skip_to_eol()
         return iface
@@ -1549,10 +1549,19 @@ class FortranParser(_ExprMixin):
             self.advance()
         return name
 
-    def _skip_to_interface_proc_end(self) -> None:
+    def _skip_to_interface_proc_end(self, iface, proc_name: str) -> None:
         """Skip an abstract interface procedure body up to ``END FUNCTION`` /
         ``END SUBROUTINE`` (the enclosing INTERFACE loop handles END
-        INTERFACE itself)."""
+        INTERFACE itself), collecting BIND(C) parameter declarations.
+
+        A BIND(C, NAME=...) interface procedure's C signature is needed to
+        emit an exact C++ forward declaration (``void sym(int);``).  Its
+        parameters are declared in the body as e.g. ``INTEGER(C_INT), VALUE
+        :: N`` — parse those lines and record ``(name, cpp_type_str,
+        is_value)`` on ``iface.bind_c_params[proc_name]``.
+        """
+        bind_c_proc = proc_name.lower() in (iface.bind_c_names or {})
+        params = iface.bind_c_params.setdefault(proc_name.lower(), [])
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -1565,7 +1574,92 @@ class FortranParser(_ExprMixin):
                     self.advance()
                 self.skip_to_eol()
                 return
+            if bind_c_proc:
+                param = self._parse_interface_bind_c_decl(proc_name)
+                if param is not None:
+                    params.append(param)
+                    continue
             self.skip_to_eol()
+
+    def _parse_interface_bind_c_decl(self, proc_name: str = ""):
+        """Parse one BIND(C) interface parameter declaration line.
+
+        Matches ``TYPE(KIND), [attrs,] VALUE :: name`` (e.g. ``INTEGER(C_INT),
+        VALUE :: N``).  Returns ``(name, cpp_type_str, is_value)`` or ``None``
+        when the line is not such a declaration.  The FUNCTION result variable
+        (``integer(c_int) :: c_time`` — name equals the procedure) is not a
+        parameter and is skipped.
+        """
+        toks = []
+        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
+            toks.append(self.peek())
+            self.advance()
+        if not toks:
+            return None
+        first = toks[0]
+        if first.kind != TokenKind.KEYWORD \
+                or first.value.upper() not in (
+                    "INTEGER", "REAL", "CHARACTER", "LOGICAL"):
+            return None
+        base = first.value.upper()
+        i = 1
+        kind_val = None
+        # KIND selector: (C_INT) / (4) / *8
+        if i < len(toks) and toks[i].kind == TokenKind.DELIMITER \
+                and toks[i].value == "(":
+            j = i + 1
+            if j < len(toks) and toks[j].kind in (
+                    TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+                from src.intrinsics import intrinsic_module_kind
+                kind_val = intrinsic_module_kind(toks[j].value)
+            elif j < len(toks) and toks[j].kind == TokenKind.INTEGER_LIT:
+                try:
+                    kind_val = int(toks[j].value)
+                except ValueError:
+                    kind_val = None
+            # skip to matching )
+            i += 1  # consume '(' — depth starts at 1 for the opened paren
+            depth = 1
+            while i < len(toks) and depth > 0:
+                if toks[i].kind == TokenKind.DELIMITER and toks[i].value == "(":
+                    depth += 1
+                elif toks[i].kind == TokenKind.DELIMITER \
+                        and toks[i].value == ")":
+                    depth -= 1
+                i += 1
+        # attributes between type and '::'
+        is_value = False
+        varname = ""
+        while i < len(toks):
+            t = toks[i]
+            if t.kind == TokenKind.IDENTIFIER \
+                    and t.value.upper() == "VALUE":
+                is_value = True
+            elif t.kind == TokenKind.DELIMITER and t.value == ":" \
+                    and i + 1 < len(toks) \
+                    and toks[i + 1].kind == TokenKind.DELIMITER \
+                    and toks[i + 1].value == ":":
+                # '::' — variable name follows
+                if i + 2 < len(toks) \
+                        and toks[i + 2].kind == TokenKind.IDENTIFIER:
+                    varname = toks[i + 2].value
+                break
+            i += 1
+        if not varname:
+            return None
+        if proc_name and varname.lower() == proc_name.lower():
+            # FUNCTION result variable — not a parameter.
+            return None
+        # C++ type name (BIND(C) C-interop byte widths)
+        if base == "INTEGER":
+            cpp = f"f2c_i{kind_val if kind_val else 4}"
+        elif base == "REAL":
+            cpp = f"f2c_r{kind_val if kind_val else 4}"
+        elif base == "LOGICAL":
+            cpp = f"f2c_i{kind_val if kind_val else 4}"
+        else:  # CHARACTER — not yet supported for BIND(C) decls
+            return None
+        return (varname.lower(), cpp, is_value)
 
     def _parse_interface_header(self) -> str:
         """Parse ``INTERFACE [name]`` / ``INTERFACE OPERATOR(+)``; returns name."""

@@ -229,6 +229,15 @@ def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:
     """Build the call expression with the correct ABI call wrapper."""
     gs = ctx.global_symbols
     callee_sym = gs.get(name)
+    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
+    # Declared in this file's INTERFACE block; its linker symbol is the bare
+    # C name (BIND(C, NAME='openblas_set_num_threads') →
+    # openblas_set_num_threads) and its arguments use the C ABI (VALUE by
+    # value, pointers raw) — no Fortran f2c_arg wrapping / F2C_ABI_PROC
+    # mangling (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
+    if name in (ctx.interface_map or {}):
+        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+        return CppFunctionCall(name=c_name, args=call_args)
     if not gs.is_procedure(name) and (
             gs.is_dummy_param(name)
             or (callee_sym and callee_sym.is_external)):
@@ -269,6 +278,22 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
 
     name = resolve_rename(stmt.name.lower(), ctx)
+
+    # ── INTERFACE-declared procedure (abstract interface, BIND(C)) ──
+    # Declared in this file's INTERFACE block; its linker symbol is the bare
+    # C name (BIND(C, NAME='openblas_set_num_threads') →
+    # openblas_set_num_threads) and its arguments use the C ABI (VALUE by
+    # value, pointers raw) — no Fortran f2c_arg wrapping / F2C_ABI_PROC
+    # mangling (MYSTRAN SET_BLAS_THREADS OPENBLAS_SET_NUM_THREADS_C).
+    if name in (ctx.interface_map or {}):
+        c_name = (ctx.bind_c_interface_names or {}).get(name, name)
+        bare_args = []
+        for a in getattr(stmt, 'args', []):
+            inner = getattr(a, 'expr', a)
+            e = lower_expr(inner, ctx)
+            bare_args.append(e if e is not None else CppLiteral(value="0"))
+        return [CppExprStmt(expr_obj=CppFunctionCall(
+            name=c_name, args=bare_args))]
 
     # ── Special runtime functions ──
     builtin = _lower_builtin_runtime(name, stmt, ctx)

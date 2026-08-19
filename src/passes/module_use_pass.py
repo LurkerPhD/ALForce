@@ -269,6 +269,8 @@ class ModuleUsePass(Pass):
         })
         # Module variables are cross-unit → global scope.
         if gs_sym is None:
+            if is_param:
+                sym.is_parameter = True
             gs.declare_global(vname, sym)
         elif is_param and not gs_sym.is_parameter:
             gs_sym.is_parameter = True
@@ -1031,25 +1033,14 @@ class ModuleUsePass(Pass):
             if hu is None or mname in visiting:
                 return {}  # unknown / USE cycle → degrade to no exports
             visiting.add(mname)
-            result: Dict[str, dict] = {}
-            # Own declarations → owner is this module itself.  PRIVATE
-            # entities are not part of the module's export set (F2018
-            # 8.4.1.2) — same visibility rule as the external-module
-            # resolution in ``_collect_external_module_vars``, so a bare
-            # cross-file ``USE`` cannot import a PRIVATE member
-            # (gap_bare_use_imports_private_var).
-            vis = module_visibility.get(mname, {})
-            for mv in module_vars.get(mname, []):
-                vname = mv.get("name")
-                if not vname or mv.get("cpp_type") is None:
-                    continue
-                if vis.get(vname, "public") == "private":
-                    continue
-                info = dict(mv)
-                info["owner"] = mname
-                result[vname] = info
+
             # Entities re-exported via USE → keep the owner resolved
             # upstream (never overwrite it with this intermediate module).
+            # Collected BEFORE the own-declaration pass so a module's own
+            # PARAMETER initializer can reference a USE-imported constant
+            # (use association makes it visible, F2018 8.4.1.2) — the
+            # cross-module analogue of the same-module chaining below.
+            reexports: Dict[str, dict] = {}
             for stmt in hu.body:
                 if not isinstance(stmt, HirUseStmt):
                     continue
@@ -1063,7 +1054,48 @@ class ModuleUsePass(Pass):
                 for var, info in t_exports.items():
                     if info is None or not self._use_imports_name(stmt, var):
                         continue
-                    result.setdefault(var, dict(info))
+                    reexports.setdefault(var, dict(info))
+
+            result: Dict[str, dict] = {}
+            # Own declarations → owner is this module itself.  PRIVATE
+            # entities are not part of the module's export set (F2018
+            # 8.4.1.2) — same visibility rule as the external-module
+            # resolution in ``_collect_external_module_vars``, so a bare
+            # cross-file ``USE`` cannot import a PRIVATE member
+            # (gap_bare_use_imports_private_var).
+            vis = module_visibility.get(mname, {})
+            # Already-resolved named constants visible to this module's own
+            # PARAMETER initializers: USE-imported ones (from the re-export
+            # set above) plus this module's own declarations folded below, in
+            # declaration order.  ``resolve_hir_param_expr`` folds a chained
+            # definition like ``HALF = 1.0D0/TWO`` or
+            # ``CONV_RAD_DEG = ONE80/PI`` against these values, so a
+            # cross-file USE imports the inlined literal instead of lowering
+            # the name to a zero-initialized local static
+            # (gap_module_param_value_zero_static).
+            param_values: Dict[str, str] = {
+                var: info["init_value"] for var, info in reexports.items()
+                if info.get("is_parameter")
+                and isinstance(info.get("init_value"), str)
+            }
+            for mv in module_vars.get(mname, []):
+                vname = mv.get("name")
+                if not vname or mv.get("cpp_type") is None:
+                    continue
+                if vis.get(vname, "public") == "private":
+                    continue
+                info = dict(mv)
+                info["owner"] = mname
+                if info.get("is_parameter"):
+                    init_str, lit_type = self._hir_param_init_to_cpp(
+                        info.get("init_value"), param_values)
+                    if init_str is not None:
+                        info["init_value"] = init_str
+                        info["lit_type"] = lit_type
+                        param_values[vname] = init_str
+                result[vname] = info
+            for var, info in reexports.items():
+                result.setdefault(var, info)
             visiting.discard(mname)
             exports[mname] = result
             return result
@@ -1112,7 +1144,9 @@ class ModuleUsePass(Pass):
         return self._param_init_literal_to_cpp(
             init_node.lit_type, init_node.value)
 
-    def _hir_param_init_to_cpp(self, init_expr) -> Tuple[Optional[str], str]:
+    def _hir_param_init_to_cpp(self, init_expr,
+                               param_values: Optional[Dict[str, str]] = None
+                               ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
 
         HIR mirror of ``_ast_param_init_to_cpp`` for converted modules, whose
@@ -1124,11 +1158,14 @@ class ModuleUsePass(Pass):
         (e.g. ``CHAR(13)``) inlines at consumer use sites exactly like a
         scalar-literal one.  Anything not renderable returns ``(None, "")``
         so the caller keeps the historical path (a loud failure) instead of
-        emitting a wrong constant.
+        emitting a wrong constant.  ``param_values`` carries the module's
+        already-resolved sibling named constants (name → rendered literal),
+        mirroring ParamCollectPass' internal constant table, so a chained
+        definition (``HALF = 1.0D0/TWO``) folds against them.
         """
         if init_expr is None:
             return None, ""
-        init_str = resolve_hir_param_expr(init_expr)
+        init_str = resolve_hir_param_expr(init_expr, param_values=param_values)
         if init_str is None:
             return None, ""
         return init_str, self._infer_hir_param_lit_type(init_expr)

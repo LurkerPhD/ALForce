@@ -5,6 +5,7 @@ Step 1: DISCOVER — File discovery and manifest generation.
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import os
+from pathlib import Path
 
 import argparse
 from src.pipeline_utils import (

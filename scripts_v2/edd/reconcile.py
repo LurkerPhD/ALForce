@@ -1,8 +1,10 @@
-"""cpp_candidates freshness check + reconversion trigger.
+"""cpp_candidates presence + freshness check and conversion trigger.
 
 Same behavior as v1's _check_and_reconcile_cpp_candidates: compares the
 newest src/ .py / runtime .h mtime against the oldest cpp_candidates
-artifact; stale output is purged and regenerated.
+artifact; stale output is purged and regenerated.  A missing/empty
+cpp_candidates (fresh target) also self-triggers the f2c pipeline — a
+mixed build must never silently consume nothing.
 """
 
 
@@ -10,24 +12,43 @@ import shutil
 
 from git_utils import newest_mtime, oldest_mtime
 
+from . import config
 from . import f2c
 from . import log
-from .config import PROJECT_ROOT
+
+
+def ensure_cpp_candidates(ctx) -> bool:
+    """Run the f2c pipeline when *cpp_candidates* is missing or empty.
+
+    The staleness check below returns early when the directory is absent,
+    so a flow starting from a fresh target would otherwise build every
+    stem from Fortran and report a false clean.  Any flow that needs
+    cpp_candidates for a mixed build must self-trigger conversion.
+    """
+    cpp_candidates = ctx.cpp_candidates
+    if cpp_candidates.exists() and (
+            any(cpp_candidates.rglob('*.cpp'))
+            or (cpp_candidates / '_pipeline_done').exists()):
+        return False
+    log.raw(f"    {log.C['yellow']}cpp_candidates missing/empty — "
+            f"running f2c pipeline{log.C['reset']}")
+    f2c.run(ctx, reset=False, force=False, explicit=False)
+    return True
 
 
 def check_and_reconcile(ctx) -> bool:
-    """Check cpp_candidates staleness vs src/ .py/.h files.
+    """Check cpp_candidates presence/freshness vs src/ .py/.h files.
 
-    Returns True if a reconversion was triggered.
+    Returns True if a conversion or reconversion was triggered.
     """
+    if ensure_cpp_candidates(ctx):
+        return True
     cpp_candidates = ctx.cpp_candidates
-    if not cpp_candidates.exists():
-        return False
 
     done_sentinel = cpp_candidates / '_pipeline_done'
 
-    newest_py = newest_mtime(PROJECT_ROOT, 'src/**/*.py')
-    newest_rt_h = newest_mtime(PROJECT_ROOT, 'src/runtime/*.h')
+    newest_py = newest_mtime(config.PROJECT_ROOT, 'src/**/*.py')
+    newest_rt_h = newest_mtime(config.PROJECT_ROOT, 'src/runtime/*.h')
     oldest_cpp = oldest_mtime(cpp_candidates, '*.cpp', recursive=True)
     if oldest_cpp == 0.0 and done_sentinel.exists():
         oldest_cpp = done_sentinel.stat().st_mtime

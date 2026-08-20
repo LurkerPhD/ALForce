@@ -22,10 +22,15 @@ template<typename T, int N> inline T sum(const arr<T, N>& a) {
 }
 
 // ── SHAPE(a) — shape of an array (Fortran inquiry function) ──
-// Returns an arr<int, N> holding each dimension's extent.
+// Fortran standard: SHAPE returns a rank-1 integer array whose elements
+// are the extents of each dimension of a (length == RANK(a)), e.g.
+// SHAPE(ROWS(3,3)) == [3, 3].
 template<typename T, int N>
-inline arr<int, N> shape(const arr<T, N>& a) {
-    return arr<int, N>(a.shape());
+inline arr<int, 1> shape(const arr<T, N>& a) {
+    arr<int, 1> r(std::array<int, 1>{N});
+    const auto& dims = a.shape();
+    for (int i = 0; i < N; i++) r.data()[i] = dims[i];
+    return r;
 }
 
 // ── PRODUCT ─────────────────────────────────────────────────────
@@ -165,15 +170,20 @@ inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {
 }
 
 // ── RESHAPE ────────────────────────────────────────────────────
+// Runtime shape vector overload (rank-1 integer array, e.g. the result
+// of a SHAPE() inquiry call): RESHAPE(SOURCE, SHAPE) with a computed shape.
 template<typename T>
-inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape) {
-    if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
-    auto it = shape.begin();
-    int nr = *it++, nc = *it++;
+inline arr<T, 2> reshape(const arr<T, 1>& source, const arr<int, 1>& shape) {
+    if (shape.capacity() < 2) return arr<T, 2>(source.data(), {1, 1});
+    int nr = shape.data()[0], nc = shape.data()[1];
     arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc);
     int m = source.capacity();
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : T(0);
     return r;
+}
+template<typename T>
+inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape) {
+    return reshape(source, arr<int, 1>{shape});
 }
 // 3-arg overload: dispatches on arg3.size() to distinguish PAD (1 elem) vs ORDER (2 elem).
 // This avoids C++ overload ambiguity when source element type is int (f2c_integer),
@@ -227,6 +237,12 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
 // initializer_list overloads — accept array constructor syntax directly
 template<typename T>
 inline arr<T, 2> reshape(std::initializer_list<T> source, std::initializer_list<int> shape) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape(static_cast<const arr<T, 1>&>(src), shape);
+}
+template<typename T>
+inline arr<T, 2> reshape(std::initializer_list<T> source, const arr<int, 1>& shape) {
     arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
     src = source;
     return reshape(static_cast<const arr<T, 1>&>(src), shape);

@@ -384,7 +384,25 @@ class _ExprMixin:
                 continue
             if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
                 self.advance()
-                lo = exprs[-1] if exprs else None
+                prev = exprs[-1] if exprs else None
+                if isinstance(prev, list):
+                    # The previous element is an already-closed range, so
+                    # this ':' cannot rebind it as its lo: it is either the
+                    # stride of that range (G(1:3:2) → append) or the start
+                    # of a NEW section range whose lo is None (G(1:3, :) /
+                    # G(:,:)) — the previous subscript stays complete.
+                    if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
+                       or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
+                        prev.append(self.parse_expression())
+                    else:
+                        if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
+                           or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
+                            hi = self.parse_expression()
+                        else:
+                            hi = None
+                        exprs.append([None, hi])
+                    continue
+                lo = prev
                 if exprs:
                     exprs.pop()
                 if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \

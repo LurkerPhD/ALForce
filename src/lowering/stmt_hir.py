@@ -700,18 +700,75 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
 def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
     """Nest CppFor loops from innermost to outermost for slice assignment."""
     result_loop = None
-    for loop_var, lo_s, hi_s, _ in reversed(loop_vars):
+    for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
+        incr = f"{loop_var} += {step_s}" if step_s != "1" else f"++{loop_var}"
         loop = CppFor(
             init=f"f2c_integer {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
                 op=" <= ",
                 right=CppLiteral(value=hi_s)),
-            incr=f"++{loop_var}",
+            incr=incr,
             body=inner_body if result_loop is None else result_loop)
         result_loop = [loop]
         inner_body = result_loop
     return result_loop
+
+
+def _lower_descriptor_array_slice_assign(
+        tgt, stmt, ctx: LowerContext, ext_info) -> Optional[List[CppStatement]]:
+    """Lower a section write on a USE-imported ALLOCATABLE/POINTER module array.
+
+    The symbol is a native-Fortran descriptor (``f2c::fortran_array``) whose
+    extents/lower bounds exist only at runtime, so a compile-time loop over
+    per-unit symbol dims is impossible — and those dims may belong to a
+    same-named COMMON member of another unit (gap_common_var_pollutes_module_
+    array).  A full-range section (``me(:,:) = v``) is exactly Fortran's
+    whole-array assignment → the descriptor's own contiguous ``.fill(v)``
+    (mirror of ``_lower_external_array_whole_assign``); any other section
+    → ``.slice({l, h}, ...) = v`` with 0-bound markers (0 → runtime
+    lbound/ubound), the exact mirror of the read path ``_lower_array_slice``
+    and the substring path ``_lower_external_array_slice_assign``.
+    """
+    val = lower_expr(stmt.value, ctx)
+    if val is None:
+        return None
+    name = ext_info["name"]
+    module = ext_info["module"]
+    slice_args = []
+    all_full = True
+    for idx in tgt.indices:
+        if isinstance(idx, (list, tuple)):
+            lo_s, hi_s, step_s = "0", "0", "1"
+            if idx and idx[0] is not None:
+                lo = lower_expr(idx[0], ctx)
+                lo_s = lo.render() if lo else "0"
+                all_full = False
+            if len(idx) > 1 and idx[1] is not None:
+                hi = lower_expr(idx[1], ctx)
+                hi_s = hi.render() if hi else "0"
+                all_full = False
+            if len(idx) > 2 and idx[2] is not None:
+                st = lower_expr(idx[2], ctx)
+                step_s = st.render() if st else "1"
+                if step_s != "1":
+                    all_full = False
+            slice_args.append(
+                f"{{{lo_s}, {hi_s}}}" if step_s == "1"
+                else f"{{{lo_s}, {hi_s}, {step_s}}}")
+        else:
+            # Scalar dimension (``a(i, :)``) — fixed at its own value.
+            ie = lower_expr(idx, ctx)
+            ss = ie.render() if ie else "1"
+            slice_args.append(f"{{{ss}, {ss}}}")
+            all_full = False
+    if all_full:
+        target = CppVariableRef(name=name, module_name=module)
+        call = CppMethodCall(target=target, method="fill", args=[val])
+        return [CppExprStmt(expr_obj=call)]
+    target = CppSliceRef(name=name, module_name=module, slices=slice_args)
+    return [CppExprStmt(expr_obj=CppBinaryOp(
+        left=target, op=" = ", right=val))]
 
 
 def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -727,11 +784,25 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         ctx.parent_unit_name)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     is_bare = is_bare_array_view(ext_cat)
+    if is_descriptor_view(ext_cat):
+        # ALLOCATABLE/POINTER (deferred-shape) external-module array: the
+        # symbol is a native-Fortran descriptor whose extents/lower bounds
+        # exist only at runtime — a compile-time loop over per-unit symbol
+        # dims is impossible (and those dims may be polluted by a same-named
+        # COMMON member of another unit, gap_common_var_pollutes_module_
+        # array).  Delegate to the descriptor's own runtime section write.
+        return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
     extents = ext_cat.extents if is_bare else []
     lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
 
     loop_vars = []
-    for dim_idx, (ri, (lo_expr, hi_expr)) in enumerate(range_indices):
+    sym = ctx.global_symbols.get(tgt_name)
+    dims = (sym.dimensions if sym and sym.is_array
+            and hasattr(sym, 'dimensions') else [])
+    for dim_idx, (ri, idx) in enumerate(range_indices):
+        lo_expr = idx[0] if idx else None
+        hi_expr = idx[1] if len(idx) > 1 else None
+        step_expr = idx[2] if len(idx) > 2 else None
         loop_var = f"_lv{dim_idx}"
         lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"
         hi_s = expr_to_str(hi_expr, ctx) if hi_expr else lo_s
@@ -744,15 +815,36 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
             if lo_expr is None:
                 lo_s = _lb_s
             hi_s = f"({extents[ri]})+({_lb_s})-1"
+        elif hi_expr is None and dims and ri < len(dims):
+            # Local array ':' / 'lo:' — resolve the upper bound from the
+            # array's declared dimension (symbol-table authority, the same
+            # source the read path _lower_array_slice uses).  Deferred /
+            # assumed-size dims have runtime-only extents → query the arr
+            # view's lbound/extent (the runtime authority the read path's
+            # {0, 0} full-range markers resolve to).
+            d = dims[ri]
+            if lo_expr is None and d.lower is not None:
+                lo_s = str(d.lower)
+            if d.upper is not None:
+                hi_s = str(d.upper)
+            elif d.dim_expr in (":", "*"):
+                if lo_expr is None:
+                    lo_s = f"{tgt_name}.lbound({ri})"
+                hi_s = f"{tgt_name}.lbound({ri}) + {tgt_name}.extent({ri}) - 1"
+            elif d.dim_expr:
+                _bsym = ctx.global_symbols.get(d.dim_expr)
+                hi_s = (_bsym.cpp_name if _bsym and _bsym.cpp_name
+                        else d.dim_expr)
 
         replacer = _make_range_replacer(ri, loop_var)
-        loop_vars.append((loop_var, lo_s, hi_s, replacer))
+        step_s = expr_to_str(step_expr, ctx) if step_expr else "1"
+        loop_vars.append((loop_var, lo_s, hi_s, step_s, replacer))
 
     # Build the innermost body first
     # Apply all replacers in order to build the final inner expression
     inner_tgt = tgt
     inner_val = stmt.value
-    for loop_var, lo_s, hi_s, replacer in loop_vars:
+    for loop_var, lo_s, hi_s, _, replacer in loop_vars:
         inner_tgt = replacer(inner_tgt)
         inner_val = replacer(inner_val)
 
@@ -761,7 +853,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         return None
 
     # Build refs for each loop variable
-    refs = [CppVariableRef(name=lv) for lv, _, _, _ in loop_vars]
+    refs = [CppVariableRef(name=lv) for lv, _, _, _, _ in loop_vars]
     if is_bare:
         # Bare C array: mangled flat column-major subscript over the raw
         # storage (1-based loop vars → 0-based flat index), mirroring the

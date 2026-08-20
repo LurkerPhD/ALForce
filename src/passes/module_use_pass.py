@@ -123,6 +123,16 @@ class ModuleUsePass(Pass):
                 gsym = gs.lookup_global(vn)
                 if gsym is None:
                     continue
+                # A module variable's declaration is its semantic authority.
+                # A same-named global symbol that is a pure COMMON member of a
+                # DIFFERENT program unit (e.g. a BLOCK DATA's ``INTEGER ME``
+                # vs the module's ``real(8), allocatable :: me(:,:)``) must
+                # never be installed into the using unit's scope — the COMMON
+                # member's shape/type would pollute every per-unit lookup
+                # (gap_common_var_pollutes_module_array).  The using unit's
+                # references resolve through ``external_module_use`` instead.
+                if gsym.is_common and not gsym.is_procedure:
+                    continue
                 cur = gs.lookup_current(vn)
                 if cur is None or (cur.cpp_type is None
                                    and not cur.fortran_type

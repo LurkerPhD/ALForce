@@ -297,27 +297,46 @@ class CharLenResolutionPass(Pass):
         ``CHARACTER(len_var*byte)`` — the length is a host dummy or a module
         variable, never a named constant) has no hidden-length parameter, so
         clearing its type would leave it permanently untyped and fail the H008
-        expression-typing gate on every reference to it.  Such a declaration
-        keeps its already-resolved placeholder type (CharLenPass never sees
-        it — it only classifies parameters and returns).
+        expression-typing gate on every reference to it.  Instead its length
+        is a run-time value fixed at procedure entry: the object becomes
+        ``f2c::fstring_dyn`` (the same runtime-length, fixed-once semantics)
+        and the length marker is retained so lowering emits
+        ``fstring_dyn v; v.resize(<len-expr>);``.  The parse-time placeholder
+        ``fstring<1>`` would silently mis-size the object and feed a wrong
+        hidden length to every CHARACTER call (CharLenPass never sees the
+        declaration — it only classifies parameters and returns).
         """
         stmt.length = -1
-        stmt.length_name = ""
-        stmt.length_expr = None
         gs = ctx.global_symbols
         for sym in stmt.variables:
-            if sym.name.lower() not in dummy_names:
-                continue  # local automatic object — keep its resolved type
-            # Assumed-length marker, not None: CharLenPass identifies the
-            # parameter via ``stmt.length == -1`` and lowering emits the
-            # fstring_view ABI from ``is_assumed_char``, but
-            # ExprTypeResolutionPass types every reference from the symbol's
-            # ``cpp_type`` — a None here would leave each use of the dummy
-            # (e.g. ``WRITE(...,) word``) untyped and fail the H008 gate.
-            sym.cpp_type = CppStringType(length=-1)
-            gsym = gs.get(sym.name.lower())
-            if gsym is not None:
-                gsym.cpp_type = CppStringType(length=-1)
+            if sym.name.lower() in dummy_names:
+                # Assumed-length marker, not None: CharLenPass identifies the
+                # parameter via ``stmt.length == -1`` and lowering emits the
+                # fstring_view ABI from ``is_assumed_char``, but
+                # ExprTypeResolutionPass types every reference from the
+                # symbol's ``cpp_type`` — a None here would leave each use of
+                # the dummy (e.g. ``WRITE(...,) word``) untyped and fail the
+                # H008 gate.
+                sym.cpp_type = CppStringType(length=-1)
+                gsym = gs.get(sym.name.lower())
+                if gsym is not None:
+                    gsym.cpp_type = CppStringType(length=-1)
+                continue
+            # Local automatic-length CHARACTER: replace the placeholder
+            # fstring<1> with the runtime-length fstring_dyn.  The length
+            # markers (``length_name`` / ``length_inquiry`` /
+            # ``length_expr``) are retained — for both dummies and locals —
+            # because lowering needs the run-time length expression for the
+            # ``resize(...)`` initializer; CharLenPass classifies assumed
+            # dummies from ``stmt.length == -1`` alone, never the markers.
+            # Arrays keep their current type — an automatic-length
+            # CHARACTER array is a separate concern.
+            if (isinstance(sym.cpp_type, CppStringType)
+                    and not sym.cpp_type.deferred):
+                sym.cpp_type = CppStringType(length=0, deferred=True)
+                gsym = gs.get(sym.name.lower())
+                if gsym is not None:
+                    gsym.cpp_type = sym.cpp_type
 
     def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
                         ) -> Optional[int]:

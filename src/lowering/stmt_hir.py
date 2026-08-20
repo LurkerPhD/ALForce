@@ -2148,7 +2148,7 @@ def _lower_hir_decl(stmt, ctx: LowerContext, declared: Dict[str, Any]) -> Option
 
         safe_name = _decl_safe_name(vname, ctx)
         _decl_emit_var(vname, sym, cpp_type, safe_name, _gs_fallback, ctx,
-                       declared, stmts)
+                       declared, stmts, stmt)
 
     return stmts if stmts else None
 
@@ -2274,8 +2274,59 @@ def _decl_append_init(safe_name, sym, ctx, stmts) -> None:
             left=CppVariableRef(name=safe_name), op=" = ", right=val_expr)))
 
 
+def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
+    """True for an automatic-length CHARACTER local object.
+
+    ``CHARACTER(LEN=<run-time expr>)`` with no compile-time length (the
+    length is a dummy's LEN(), a host variable, ...): the object is
+    declared with a run-time length fixed at procedure entry.  Lowering
+    emits ``f2c::fstring_dyn v; v.resize(<len-expr>);``.  Distinct from
+    deferred-length allocatables/pointers (``CHARACTER(LEN=:)``), whose
+    length is set at ALLOCATE time by a different lowering path.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+    return (isinstance(cpp_type, _CppStrT) and cpp_type.deferred
+            and not sym.is_dummy
+            and not sym.is_array
+            and not sym.is_allocatable
+            and not sym.is_f90_pointer
+            and not stmt.length_deferred
+            and (stmt.length_name or stmt.length_expr is not None))
+
+
+def _auto_len_expr(stmt, ctx) -> CppExpression:
+    """Lower the run-time length expression of an automatic CHARACTER.
+
+    The length authority is the marker CharLenResolutionPass retained:
+    ``length_expr`` (a specification-expression tree), ``length_name``
+    with ``length_inquiry`` (a ``LEN(sym)`` inquiry — a CHARACTER length),
+    or a bare ``length_name`` (an integer variable length, e.g.
+    ``CHARACTER(LEN=N)`` with N a host/dummy integer).  Both route through
+    the shared expression lowering — a ``LEN`` inquiry becomes the
+    ``f2c::len`` intrinsic, exactly as a ``LEN`` use inside the body would;
+    a bare integer length lowers to the variable itself (``f2c::len`` has
+    no integer overload).
+    """
+    if stmt.length_expr is not None:
+        expr = lower_expr(stmt.length_expr, ctx)
+        if expr is not None:
+            return expr
+    if stmt.length_name:
+        if stmt.length_inquiry:
+            expr = lower_expr(HirFunctionCall(
+                name="LEN", args=[HirVariable(name=stmt.length_name)],
+                is_intrinsic=True), ctx)
+        else:
+            expr = lower_expr(HirVariable(name=stmt.length_name), ctx)
+        if expr is not None:
+            return expr
+    # Degenerate fallback (marker present but unusable): zero length keeps
+    # the object valid; it cannot be a silently wrong nonzero constant.
+    return CppLiteral(value="0")
+
+
 def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
-                   declared, stmts) -> None:
+                   declared, stmts, stmt) -> None:
     """Emit the CppVarDecl(s) for one declaration variable."""
     _is_ptr_array = isinstance(cpp_type, CppTemplateType) \
         and cpp_type.kind == KIND_PTR_ARRAY
@@ -2298,6 +2349,19 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
     elif sym.init_value_str:
         stmts.append(CppVarDecl(name=safe_name, type=cpp_type,
                                 init=sym.init_value_str))
+        declared[vname] = cpp_type
+    elif _is_auto_len_char(cpp_type, sym, stmt):
+        # Automatic-length CHARACTER local object: the length is a run-time
+        # value (e.g. LEN(dummy)) fixed at procedure entry.  f2c::fstring_dyn
+        # matches the semantics; the length marker retained by
+        # CharLenResolutionPass supplies the resize() argument.  resize
+        # precedes the init (assignment pads/truncates to the current
+        # length, so the length must be fixed first).
+        stmts.append(CppVarDecl(name=safe_name, type=cpp_type))
+        stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+            target=CppVariableRef(name=safe_name), method="resize",
+            args=[_auto_len_expr(stmt, ctx)])))
+        _decl_append_init(safe_name, sym, ctx, stmts)
         declared[vname] = cpp_type
     else:
         # Struct/derived types skip {0} (member initializers); F90 pointer

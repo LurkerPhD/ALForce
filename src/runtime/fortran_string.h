@@ -833,6 +833,214 @@ private:
     std::string data_;
 };
 
+// ── Native-Fortran deferred-length ALLOCATABLE CHARACTER binding ──
+// The scalar-character analogue of ``f2c::fortran_array``
+// (fortran_descriptor.h): a ``CHARACTER(LEN=:), ALLOCATABLE`` MODULE
+// variable's linker symbol is a compiler-specific descriptor object — NOT
+// a std::string.  This POD mirrors that layout byte-for-byte so a generated
+//   ``extern f2c::fortran_char F2C_ABI_MODULE(mod, s);``
+// aliases the very object the native Fortran module defines, and a converted
+// module's own definition uses the same type — the two sides can never
+// disagree on the symbol's layout (gap_module_char_mixed_dealloc).  It is a
+// POD exactly like fortran_array: no virtuals, no owning members, layout
+// dictated by the native compiler.
+//
+// Layouts (gfortran verified against emitted objects + runtime probes,
+// gfortran 13.3, module variable ``CHARACTER(LEN=:), ALLOCATABLE``):
+//   gfortran -O1+ : {size_t len; void* data;}  16B — the emitted symbol
+//              pair __m_MOD_p (data) / _F.m_MOD_p (len) carries LEN first
+//              in optimized builds (verified: -O0 puts data first, -O1+
+//              puts len first — deepf2c targets the optimized-build layout,
+//              matching production and test builds).  ALLOCATE sets both
+//              fields; DEALLOCATE nulls ``data`` (and, depending on the
+//              gfortran code path, may also clear ``len`` — verified both
+//              ways; allocated() reads ``data`` only, so the difference is
+//              invisible to correct programs).
+//   ifx      : same two-field {len; data} layout inferred for ifort's scalar
+//              ALLOCATABLE character representation (not yet verified
+//              against an ifx object).
+//
+// The Fortran semantics match fstring_dyn exactly (fixed length once
+// ALLOCATE, space-padded/truncated assignment, TRIM/LEN_TRIM), so lowering
+// emits the same method calls (``.resize`` / ``.deallocate`` / assignment /
+// ``f2c::len`` / ...) for both; the type differs only in storage layout.
+class fortran_char {
+public:
+#ifdef F2C_ABI_IFORT
+    void* data_;   // character storage; null = unallocated  (offset 0)
+    size_t len_;   // declared character length  (offset 8)
+#else
+    size_t len_;   // declared character length  (offset 0)
+    void* data_;   // character storage; null = unallocated  (offset 8)
+#endif
+
+    fortran_char()
+#ifdef F2C_ABI_IFORT
+        : data_(nullptr), len_(0) {}
+#else
+        : len_(0), data_(nullptr) {}
+#endif
+
+    // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  Content
+    // is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM() behave
+    // like an empty string (Fortran's space-padding convention), matching
+    // fstring_dyn::resize.  Re-allocating an already-allocated variable
+    // replaces the storage in place (Fortran would raise a runtime error;
+    // keeping the descriptor consistent beats aborting the mixed build).
+    void resize(size_t n) {
+        void* mem = std::realloc(data_, n == 0 ? 1 : n);
+        if (n > 0 && !mem) return;   // OOM: keep previous state (no throw)
+        data_ = mem;
+        len_ = n;
+        if (data_) std::memset(data_, ' ', n);
+    }
+
+    // DEALLOCATE var — release storage and reset to the unallocated state.
+    // Matches native gfortran's module-variable DEALLOCATE: ``data_`` is
+    // nulled (so the native ``allocated()`` — and f2c::allocated below —
+    // report false); ``len_`` is left as-is, which is harmless because
+    // allocated() and every length read only happen on an allocated
+    // variable.
+    void deallocate() {
+        if (data_) std::free(data_);
+        data_ = nullptr;
+    }
+
+    // LEN() — current declared length
+    size_t len() const { return len_; }
+    size_t size() const { return len_; }
+    size_t capacity() const { return len_; }
+
+    // LEN_TRIM() — length without trailing spaces
+    size_t len_trim() const {
+        size_t i = len_;
+        const char* d = static_cast<const char*>(data_);
+        while (i > 0 && d && d[i - 1] == ' ') i--;
+        return i;
+    }
+
+    // TRIM() — trimmed copy (std::string, matching f2c::trim(fstring<N>))
+    std::string trim() const {
+        const char* d = static_cast<const char*>(data_);
+        return std::string(d ? d : "", len_trim());
+    }
+
+    const char* data() const { return static_cast<const char*>(data_); }
+    char* data() { return static_cast<char*>(data_); }
+
+    // 1-based indexing (Fortran convention)
+    char& operator()(size_t i) { return static_cast<char*>(data_)[i - 1]; }
+    char operator()(size_t i) const { return static_cast<const char*>(data_)[i - 1]; }
+
+    // 0-based indexing (generated-code compatibility)
+    char& operator[](size_t i) { return static_cast<char*>(data_)[i]; }
+    char operator[](size_t i) const { return static_cast<const char*>(data_)[i]; }
+
+    // Substring: s(i:j) — 1-based, inclusive
+    std::string substr(size_t i, size_t j) const {
+        if (i < 1) i = 1;
+        if (j > len_) j = len_;
+        if (i > j) return "";
+        return std::string(data() + (i - 1), j - i + 1);
+    }
+
+    // s(i:) — from i to end
+    std::string substr_from(size_t i) const {
+        return substr(i, len_);
+    }
+
+    // ── Fortran assignment: copy src, pad/truncate to this length ──
+
+    void assign(const char* s, size_t n) {
+        size_t copy = n < len_ ? n : len_;
+        if (copy > 0 && data_) std::memcpy(data_, s, copy);
+        if (copy < len_ && data_)
+            std::memset(static_cast<char*>(data_) + copy, ' ', len_ - copy);
+    }
+
+    template<size_t M>
+    fortran_char& operator=(const fstring<M>& rhs) {
+        assign(rhs.data(), rhs.capacity());
+        return *this;
+    }
+
+    fortran_char& operator=(const fstring_view& rhs) {
+        assign(rhs.data(), rhs.len());
+        return *this;
+    }
+
+    fortran_char& operator=(const char* s) {
+        assign(s, s ? std::strlen(s) : 0);
+        return *this;
+    }
+
+    fortran_char& operator=(const std::string& s) {
+        assign(s.data(), s.size());
+        return *this;
+    }
+
+    fortran_char& operator=(char c) {
+        if (len_ > 0 && data_) {
+            std::memset(data_, ' ', len_);
+            static_cast<char*>(data_)[0] = c;
+        }
+        return *this;
+    }
+
+    // Cross-type assignment (module var = local fstring_dyn and vice versa)
+    fortran_char& operator=(const fstring_dyn& rhs) {
+        assign(rhs.data(), rhs.len());
+        return *this;
+    }
+
+    fortran_char& operator=(const fortran_char& rhs) {
+        if (this != &rhs) assign(rhs.data(), rhs.len_);
+        return *this;
+    }
+
+    // ── Substring assignment: s(lo:hi) = src ──
+
+    void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
+        if (!src || !data_) return;
+        if (lo < 1) lo = 1;
+        if (hi > len_) hi = len_;
+        if (lo > hi) return;
+        size_t range = hi - lo + 1;
+        size_t copy = src_len < range ? src_len : range;
+        std::memmove(static_cast<char*>(data_) + (lo - 1), src, copy);
+        if (copy < range)
+            std::memset(static_cast<char*>(data_) + (lo - 1) + copy, ' ', range - copy);
+    }
+
+    template<size_t M>
+    void write_substr(size_t lo, size_t hi, const fstring<M>& other) {
+        write_substr(lo, hi, other.data(), other.capacity());
+    }
+
+    void write_substr(size_t lo, size_t hi, const std::string& s) {
+        write_substr(lo, hi, s.data(), s.size());
+    }
+
+    // ── Fortran lexical comparison (space-padded) ──
+
+    bool operator==(const fortran_char& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data() ? rhs.data() : "", rhs.len_) == 0;
+    }
+    bool operator!=(const fortran_char& rhs) const { return !(*this == rhs); }
+    bool operator<(const fortran_char& rhs) const {
+        return fortran_str_compare(data() ? data() : "", len_,
+                                   rhs.data() ? rhs.data() : "", rhs.len_) < 0;
+    }
+    bool operator<=(const fortran_char& rhs) const { return !(rhs < *this); }
+    bool operator>(const fortran_char& rhs) const { return rhs < *this; }
+    bool operator>=(const fortran_char& rhs) const { return !(*this < rhs); }
+
+    // Implicit conversion to const char* (for passing to C functions)
+    operator const char*() const { return data() ? data() : ""; }
+};
+
+
 // ── Assignment from fstring_view to fstring<N> (Fortran: str = char_star_param) ──
 
 template<size_t N>
@@ -1161,6 +1369,18 @@ inline size_t len_trim(const fstring<N>& s) {
 inline size_t len_trim(const fstring_dyn& s) {
     return s.len_trim();
 }
+inline size_t len_trim(const fortran_char& s) {
+    return s.len_trim();
+}
+
+// ── ALLOCATED() — Fortran ALLOCATED intrinsic for a deferred-length
+// ALLOCATABLE CHARACTER descriptor ──
+// A descriptor is allocated exactly when its data pointer is non-null — the
+// state native ALLOCATE writes and DEALLOCATE resets (the same rule as
+// f2c::allocated(fortran_array), fortran_descriptor.h).
+inline f2c_logical allocated(const fortran_char& s) {
+    return f2c_logical(s.data() != nullptr ? -1 : 0);
+}
 
 // ── LEN() — Fortran LEN intrinsic ──
 // Returns the declared/actual length of a character variable.
@@ -1172,6 +1392,9 @@ inline f2c_len len(const fstring_view& s) {
     return static_cast<f2c_len>(s.capacity());
 }
 inline f2c_len len(const fstring_dyn& s) {
+    return static_cast<f2c_len>(s.capacity());
+}
+inline f2c_len len(const fortran_char& s) {
     return static_cast<f2c_len>(s.capacity());
 }
 template<size_t N>
@@ -1529,6 +1752,9 @@ inline fstring_view trim(const fstring_view& s) {
 inline std::string trim(const fstring_dyn& s) {
     return s.trim();
 }
+inline std::string trim(const fortran_char& s) {
+    return s.trim();
+}
 template<size_t N>
 inline std::string trim(const fstring<N>& s) {
     return std::string(s.data(), s.len_trim());
@@ -1552,6 +1778,7 @@ inline str_buf as_str_buf(const char* s) {
 inline str_buf as_str_buf(const char& c) { return {&c, 1}; }
 inline str_buf as_str_buf(const fstring_view& s) { return {s.data(), s.len()}; }
 inline str_buf as_str_buf(const fstring_dyn& s) { return {s.data(), s.len()}; }
+inline str_buf as_str_buf(const fortran_char& s) { return {s.data(), s.len()}; }
 template<size_t N>
 inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }
 

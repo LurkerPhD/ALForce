@@ -1132,6 +1132,21 @@ def _emit_header_global_vars(tu, lines) -> None:
                 f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
                 f"{_global_var_name(gv)};")
             continue
+        # Module deferred-length ALLOCATABLE CHARACTER (module_name set → the
+        # defining module provides the symbol): the linker symbol is a
+        # compiler-specific scalar descriptor — NOT a std::string — exactly
+        # as a deferred-shape array's symbol is an array descriptor.  Declare
+        # it as the descriptor view type so the mangled F2C_ABI_MODULE symbol
+        # aliases the exact object the defining module provides, converted or
+        # native (gap_module_char_mixed_dealloc).  Single view, mirroring the
+        # array rule above.
+        if (isinstance(gv_type, CppStringType) and gv_type.deferred
+                and gv.module_name):
+            from src.type_mapping import fortran_char_type_name
+            lines.append(
+                f"{prefix}{fortran_char_type_name()} "
+                f"F2C_ABI_CHAR_LEN_SYM({gv.module_name}, {gv.name});")
+            continue
         # Module explicit-shape array (module_name set → the defining module
         # provides the symbol): its linker symbol is flat column-major data,
         # not an f2c::arr object — the Fortran ABI for an explicit-shape
@@ -1327,6 +1342,20 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         lines.append(
             f"{prefix}{fortran_descriptor_type_name(elem, rank)} "
             f"{_global_var_name(gv)} = {{}};")
+        return
+    # Module deferred-length ALLOCATABLE CHARACTER: the symbol is a compiler
+    # scalar descriptor — the Fortran ABI for module ALLOCATABLE characters,
+    # whether the defining module is converted or stays native.  A zero-
+    # initialized descriptor is the unallocated state (data pointer null);
+    # ALLOCATE/DEALLOCATE mutate it through .resize()/.deallocate().  This
+    # definition must match the descriptor extern declaration every using
+    # unit emits (gap_module_char_mixed_dealloc).
+    if (isinstance(gv_type, CppStringType) and gv_type.deferred
+            and gv.module_name):
+        from src.type_mapping import fortran_char_type_name
+        lines.append(
+            f"{prefix}{fortran_char_type_name()} "
+            f"F2C_ABI_CHAR_LEN_SYM({gv.module_name}, {gv.name}) = {{}};")
         return
     # Module explicit-shape array: the symbol is flat column-major data — the
     # Fortran ABI for explicit-shape module variables, whether the defining

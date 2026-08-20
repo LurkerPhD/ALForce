@@ -1091,6 +1091,10 @@ template<> struct is_fstring<fstring_view> : std::true_type {};
 // owning std::string storage.
 template<typename T> struct is_fstring_dyn : std::false_type {};
 template<> struct is_fstring_dyn<fstring_dyn> : std::true_type {};
+// fortran_char (native-Fortran deferred-length ALLOCATABLE CHARACTER
+// descriptor mirror, fortran_string.h) exposes the same read-only surface
+// (data()/capacity()/len()) and shares the fstring_dyn output paths.
+template<> struct is_fstring_dyn<fortran_char> : std::true_type {};
 
 // ── Trait: detect types with size() and operator[] ───────────
 template<typename T, typename = void>
@@ -3387,6 +3391,14 @@ struct sprintf_list_builder {
         return *this;
     }
     sprintf_list_builder& operator,(const f2c::fstring_dyn& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+    sprintf_list_builder& operator,(const f2c::fortran_char& val) {
         size_t et = val.len_trim();
         if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
         if (et > 0) memcpy(_buf + _pos, val.data(), et);

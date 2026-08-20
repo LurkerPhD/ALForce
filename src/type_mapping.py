@@ -252,6 +252,21 @@ def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
     return f"f2c::fortran_array<{elem_name}, {rank}>"
 
 
+def fortran_char_type_name() -> str:
+    """C++ runtime type name for a native-Fortran deferred-length ALLOCATABLE
+    CHARACTER descriptor view.
+
+    Used for module-scope ``CHARACTER(LEN=:), ALLOCATABLE`` variables (the
+    scalar-character analogue of ``fortran_descriptor_type_name``): the
+    linker symbol is a compiler-specific descriptor object, referenced
+    through ``f2c::fortran_char``.  The descriptor view is the single layout
+    for a module ALLOCATABLE character whether the defining module is
+    converted or stays native (gap_module_char_mixed_dealloc) — exactly the
+    rule ``fortran_descriptor_type_name`` applies to deferred-shape arrays.
+    """
+    return "f2c::fortran_char"
+
+
 def array_result_type_name(elem_name: str, rank: int) -> str:
     """C++ runtime type name for an array-valued function's result slot.
 

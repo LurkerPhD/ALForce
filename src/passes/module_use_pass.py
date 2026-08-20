@@ -973,7 +973,10 @@ class ModuleUsePass(Pass):
                     try:
                         cpp_type = fortran_to_cpp_type(
                             FortranType.from_decl(var_type, stmt.kind,
-                                                  stmt.length, dims), flags)
+                                                  stmt.length, dims,
+                                                  deferred=bool(getattr(
+                                                      stmt, 'length_deferred', False))),
+                            flags)
                     except Exception:
                         if warn:
                             self._dc.warning(

@@ -1116,6 +1116,7 @@ inline void get_environment_variable(const f2c::fstring<NN>& name,
 // Copies the i-th command-line argument into buf, space-padded.
 // i is 0-based (0 = program name, 1 = first arg, etc.)
 inline void getarg(f2c_integer idx, fstring_view buf) {
+    ensure_command_args();
     if (idx >= 0 && idx < _f2c_argc && _f2c_argv != nullptr) {
         const char* arg = _f2c_argv[idx];
         size_t len = std::strlen(arg);
@@ -1148,6 +1149,7 @@ inline void get_command_argument(f2c_integer number,
                                  fstring_view value,
                                  f2c_integer& length,
                                  f2c_integer& status) {
+    ensure_command_args();
     f2c_integer stat = 0;
     size_t arglen = 0;
     const bool valid = number >= 0 && number < _f2c_argc && _f2c_argv != nullptr;

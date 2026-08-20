@@ -739,8 +739,46 @@ inline void init_command_args(int argc, char** argv) {
     _f2c_argv = argv;
 }
 
+// Lazy fallback: in a mixed build the executable's `main` is provided by
+// the Fortran runtime (the PROGRAM unit stays Fortran), so the converted
+// C++ `main` — which stages args via init_command_args — never runs and
+// the globals above stay empty.  Read the real OS command line instead so
+// IARGC/GETARG/GET_COMMAND_ARGUMENT observe the same arguments a Fortran
+// main sees.  No-op once the globals are already populated.
+inline void ensure_command_args() {
+    if (_f2c_argv != nullptr) return;
+#if defined(__linux__)
+    // /proc/self/cmdline is the running process's argv, NUL-separated and
+    // argv[0] first.  Storage is static so the staged pointers outlive the
+    // whole program (nothing is ever freed, matching main()'s argv).
+    static std::vector<char> raw;
+    static std::vector<char*> argv;
+    raw.clear();
+    argv.clear();
+    FILE* f = std::fopen("/proc/self/cmdline", "rb");
+    if (f == nullptr) return;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
+        raw.insert(raw.end(), buf, buf + n);
+    }
+    std::fclose(f);
+    if (raw.empty()) return;
+    raw.push_back('\0');  // guarantee the last token is NUL-terminated
+    argv.push_back(raw.data());
+    for (size_t i = 0; i + 1 < raw.size(); ++i) {
+        if (raw[i] == '\0' && raw[i + 1] != '\0') {
+            argv.push_back(raw.data() + i + 1);
+        }
+    }
+    _f2c_argc = static_cast<int>(argv.size());
+    _f2c_argv = argv.data();
+#endif
+}
+
 // IARGC() — returns number of command-line arguments (excluding program name)
 inline f2c_integer iargc() {
+    ensure_command_args();
     return static_cast<f2c_integer>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
 }
 

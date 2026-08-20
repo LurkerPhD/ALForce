@@ -41,7 +41,10 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     *is_bare_c_array* marks a cross-file module explicit-shape array whose
     C++ view is a bare C array (whole-array → the array name itself, which
     decays to the data pointer — there is no ``.data()`` member);
-    *callee_is_assumed_char* adds an explicit hidden length;
+    *callee_is_assumed_char* adds an explicit hidden length.  Despite the
+    name, this is True for every CHARACTER dummy — fixed-length
+    (CHARACTER(n)) and assumed-length (CHARACTER*(*)) alike — because the
+    Fortran ABI passes a string length after every CHARACTER argument;
     *is_const_lvalue* marks a scalar actual that is a ``const T&`` alias
     (an INTENT(IN) dummy restored by the ABI deref block): ``&x`` would be
     ``const T*``, which cannot convert to the callee's ``void*`` parameter.
@@ -149,10 +152,11 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
     wrapped = CppDataRef(inner=arg_expr)
     second_arg = None
     if not callee_is_assumed_char:
-        return wrapped, second_arg  # fixed-length callee: no hidden length
+        return wrapped, second_arg  # non-CHARACTER callee dummy: no hidden length
     if char_len > 0:
-        # CHARACTER*(*) callee: pass the element length so resolve_len
-        # uses the correct stride.
+        # Fixed-length callee dummy (CHARACTER(n)): pass the declared
+        # length; CHARACTER*(*) callee dummies receive the element length
+        # so resolve_len uses the correct stride.
         second_arg = CppLiteral(value=str(char_len))
     elif _is_simple_var(ea) and isinstance(arg_expr, CppVariableRef):
         # Assumed-length actual: only the runtime length is known — pass the
@@ -173,6 +177,12 @@ def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
             name=temp_name, type=CppFundamentalType("auto", 0),
             init_expr=CppFunctionCall(
                 name=fstring_type_name(char_len), args=[arg_expr])))
+        # Hidden length slot only when the callee's parameter is a
+        # CHARACTER dummy (fixed-length or CHARACTER*(*)).  A CHARACTER
+        # ARRAY dummy (e.g. ``CHARACTER*1 IFMT(*)``) takes no per-call
+        # length slot — the array ABI carries the element length in the
+        # fstring<1> type.  char_len alone is the actual's length, which
+        # says nothing about the callee's parameter kind.
         second_arg = CppLiteral(value=str(char_len)) \
             if callee_is_assumed_char else None
     else:

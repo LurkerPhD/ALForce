@@ -104,10 +104,21 @@ def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
     from src.lowering.expr_hir import external_module_var_is_bare_array
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 
-def _callee_is_assumed_char(callee_params, i, a) -> bool:
-    """True when the callee declares argument *i* as CHARACTER*(*)."""
+def _callee_param_is_char(callee_params, i, a) -> bool:
+    """True when the callee declares argument *i* as a CHARACTER dummy.
+
+    The Fortran ABI passes a hidden string-length argument after every
+    CHARACTER argument — fixed-length (CHARACTER(14)) and assumed-length
+    (CHARACTER*(*)) alike.  This is the caller-side counterpart of the
+    ``_f2c_len_<name>`` slot that callee signatures reserve for both
+    forms (unit_hir.build_unit_params / entry_hir / CONTAINS lambdas).
+    """
     if callee_params and i < len(callee_params):
-        return callee_params[i].is_assumed_char
+        p = callee_params[i]
+        if p.is_assumed_char:
+            return True
+        from src.cpp_ir.cpp_types import CppStringType as _CppStrT3
+        return isinstance(p.cpp_type, _CppStrT3)  # fixed-length CHARACTER
     if not callee_params and getattr(a, 'arg_abi', '') == 'char_star':
         # Unknown callee (no definition in the conversion, e.g. an
         # external library routine): the forward declaration counts a
@@ -136,7 +147,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         is_raw_ptr = _call_arg_is_raw_ptr(ea, ctx)
         is_descriptor_view = _call_arg_is_descriptor_view(ea, ctx)
         is_bare_c_array = _call_arg_is_bare_c_array(ea, ctx)
-        callee_is_ac = _callee_is_assumed_char(callee_params, i, a)
+        callee_is_assumed_char = _callee_param_is_char(callee_params, i, a)
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
         # const-safe f2c_arg adapter (see wrap_call_arg is_const_lvalue).
@@ -151,7 +162,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             char_len=chl, is_raw_ptr=is_raw_ptr,
             is_descriptor_view=is_descriptor_view,
             is_bare_c_array=is_bare_c_array,
-            callee_is_assumed_char=callee_is_ac,
+            callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
@@ -204,7 +215,13 @@ def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
         real_params = [hp for hp in func_hu_params
                        if hp.name and not hp.is_alternate_return]
         n_visible = len(real_params)
-        n_hidden = sum(1 for hp in real_params if hp.is_assumed_char)
+        # Hidden CHARACTER length slots: assumed-length AND fixed-length
+        # CHARACTER dummies (unit_hir.build_unit_params reserves both).
+        from src.cpp_ir.cpp_types import CppStringType as _CppStrT5
+        n_hidden = sum(1 for hp in real_params
+                       if hp.is_assumed_char
+                       or (isinstance(hp.cpp_type, _CppStrT5)
+                           and hp.cpp_type.length > 0))
         if len(call_args) < n_visible + n_hidden:
             # Pad a short argument list.  Split by the number of visible
             # slots ACTUALLY passed (not the callee's declared param count):

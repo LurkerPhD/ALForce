@@ -40,6 +40,16 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
             hp.cpp_type or CppFundamentalType("void", 0),
             ctx.external_module_use, hu.file_id, hu.name.lower())
         is_ac = hp.is_assumed_char
+        # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
+        # same hidden string-length slot as CHARACTER*(*): the Fortran ABI
+        # passes a length after every CHARACTER argument, and a callee
+        # generated to C++ may be called by a native-Fortran caller (mixed
+        # build) or vice versa — the signature must match gfortran/ifort
+        # either way.  CHARACTER ARRAYS are exempt: their C++ view is an
+        # f2c::arr<fstring<N>> object array with the length carried in the
+        # element type (whole-array ABI, no per-call length slot).
+        _needs_len = is_ac or (
+            isinstance(cpp_type, CppStringType) and cpp_type.length > 0)
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the
         # safe_ident form.  Look up with the Fortran name so renames
@@ -60,7 +70,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
                                is_const=_is_const,
                                is_value=_is_value,
                                is_bind_c_byaddr=_is_byaddr))
-        if is_ac:
+        if _needs_len:
             hidden_len_params.append(CppParam(
                 name=f"_f2c_len_{hp.name.lower()}",
                 type=CppFundamentalType("f2c_len", 4),

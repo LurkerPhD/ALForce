@@ -21,7 +21,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppReferenceType,
-    is_void_cpp_type,
+    CppStringType, is_void_cpp_type,
 )
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
@@ -335,6 +335,12 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
             if ptype is None:
                 ptype = default_implicit_cpp_type(
                     pname, ctx.int_width, ctx.real_width)
+        # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
+        # same hidden string-length slot as CHARACTER*(*) — the Fortran ABI
+        # passes a length after every CHARACTER argument (same rule as
+        # unit_hir.build_unit_params).
+        _needs_len = is_ac or (
+            isinstance(ptype, CppStringType) and ptype.length > 0)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the
@@ -347,7 +353,7 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
                                      is_void_ptr=not _is_value, is_assumed_char=is_ac,
                                      is_const=_is_const, is_value=_is_value,
                                      is_bind_c_byaddr=_is_byaddr))
-        if is_ac:
+        if _needs_len:
             entry_params.append(CppParam(
                 name=f"_f2c_len_{pname}",
                 type=CppFundamentalType("f2c_len", 4),

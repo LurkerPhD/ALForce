@@ -27,7 +27,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppReturn, CppGlobalVar, CppCommonBlock, CppLabel, CppLambda,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppNamedType, CppReferenceType,
+    CppArrayType, CppNamedType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
@@ -1419,13 +1419,15 @@ class LowerToCppIRPass(Pass):
                 name=_cpname, cpp_name=_ccpp_name, type=ptype,
                 is_void_ptr=True, is_optional=hp.is_optional,
                 is_assumed_char=hp.is_assumed_char))
-            if hp.is_assumed_char:
+            if hp.is_assumed_char or (
+                    isinstance(ptype, CppStringType) and ptype.length > 0):
                 # Same hidden-length ABI as top-level units
-                # (unit_hir.build_unit_params): the lambda's void* deref
-                # block rebuilds an fstring_view from the hidden length, and
-                # the host's call site appends the length (call_hir
-                # hidden_args), so the two must agree.  Without the slot the
-                # emitter would generate ``fstring<-1>`` (an invalid
+                # (unit_hir.build_unit_params — fixed-length CHARACTER
+                # dummies included): the lambda's void* deref block
+                # rebuilds the typed view from the hidden length, and the
+                # host's call site appends the length (call_hir
+                # hidden_args), so the two must agree.  Without the slot
+                # the emitter would generate ``fstring<-1>`` (an invalid
                 # instantiation) for the assumed-length dummy.
                 child_params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",

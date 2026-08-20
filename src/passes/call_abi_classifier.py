@@ -249,6 +249,17 @@ class CallABIClassifierPass(Pass):
         # (e.g. substring) → char_star (need fstring<N> temporary).
         if declared_char_len > 0 and not isinstance(expr, HirVariable):
             return "char_star"
+        # Fixed-length CHARACTER dummy (declared length known): a CHARACTER
+        # variable actual also carries a hidden length slot per the Fortran
+        # ABI (gfortran passes a string length after every CHARACTER
+        # argument — fixed-length or CHARACTER*(*)).  A non-CHARACTER
+        # scalar actual keeps the scalar ABI; a whole CHARACTER array keeps
+        # the array ABI (data pointer, no per-element length at the call
+        # site).
+        if declared_char_len > 0 \
+                and not self._is_char_array_arg(expr, gs) \
+                and self._is_character_expr(expr, gs):
+            return "char_star"
         # A CHARACTER argument passed to an unknown/undefinable callee still
         # needs its hidden length parameter — the ABI demands it.  The
         # argument's own type is the authority (not its node kind): a

@@ -23,6 +23,20 @@ from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable
 from src.passes.hir_utils import collect_func_calls
 
+def _hidden_char_len_param(hp) -> bool:
+    """True when a callee parameter reserves a hidden CHARACTER length slot.
+
+    The Fortran ABI passes a string length after every CHARACTER argument
+    — fixed-length (CHARACTER(n)) and assumed-length (CHARACTER*(*))
+    alike — so both forms reserve the ``_f2c_len_<name>`` slot in the
+    callee signature (unit_hir.build_unit_params / entry_hir / CONTAINS
+    lambdas) and in the param-count mirrors here.
+    """
+    from src.cpp_ir.cpp_types import CppStringType
+    if hp.is_assumed_char:
+        return True
+    return isinstance(hp.cpp_type, CppStringType) and hp.cpp_type.length > 0
+
 # Names handled by lowering.call_hir._lower_builtin_runtime() — lowered to
 # direct C++ calls (fflush, std::exit, etc.), not to ABI-wrapped extern "C"
 # functions.  These are listed in INTRINSIC_NAMES in src/intrinsics.py,
@@ -287,7 +301,8 @@ class ForwardDeclPass(Pass):
                 if n not in param_count_by_name:
                     real_params = [hp for hp in hu.params
                                    if hp.name and not hp.is_alternate_return]
-                    hidden = sum(1 for hp in hu.params if hp.name and hp.is_assumed_char)
+                    hidden = sum(1 for hp in hu.params
+                                 if hp.name and _hidden_char_len_param(hp))
                     extra = 0
                     if (hu.kind == HirUnitKind.FUNCTION
                             and isinstance(hu.return_type, CppStringType)
@@ -303,7 +318,8 @@ class ForwardDeclPass(Pass):
                     if n not in param_count_by_name:
                         real_params = [hp for hp in entry.params
                                        if hp.name and not hp.is_alternate_return]
-                        hidden = sum(1 for hp in entry.params if hp.name and hp.is_assumed_char)
+                        hidden = sum(1 for hp in entry.params
+                                     if hp.name and _hidden_char_len_param(hp))
                         param_count_by_name[n] = len(real_params) + hidden
         return (file_id_map, unit_by_name, entry_by_name,
                 impl_type_by_name, param_count_by_name)

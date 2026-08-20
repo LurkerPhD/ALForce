@@ -1682,7 +1682,17 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
             arg_expr = CppLiteral(value="")
 
         _cp_char = _get_callee_param(i)
-        is_char_callee = bool(_cp_char is not None and _cp_char.is_assumed_char)
+        if _cp_char is not None and _cp_char.is_assumed_char:
+            is_char_callee = True
+        else:
+            # Fixed-length CHARACTER dummy too: the Fortran ABI passes a
+            # hidden string length after every CHARACTER argument
+            # (CHARACTER(n) as well as CHARACTER*(*)) — mirror
+            # call_hir._callee_param_is_char.
+            from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+            is_char_callee = bool(
+                _cp_char is not None
+                and isinstance(_cp_char.cpp_type, _CppStrT))
 
         if is_stmt_func:
             args_with_len.append(arg_expr)
@@ -1744,11 +1754,18 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
     routine) a ``char_star`` actual still carries a hidden CHARACTER length
     slot: forward_decls._count_call_args reserves one in the fallback
     declaration, so the call site must pass it too — the same rule
-    call_hir._callee_is_assumed_char applies.
+    call_hir._callee_param_is_char applies.
     """
     # Hidden CHARACTER length parameter (collected, appended at end)
     if is_char_callee:
-        if hasattr(ea, 'name'):
+        if char_len > 0:
+            # ``char_len`` is the classifier's authority (HirCallArg.char_len
+            # — the callee's declared length or the actual's length, incl.
+            # CHARACTER array elements): same value call_hir passes for a
+            # CALL statement, so expression-form calls cannot diverge from
+            # statement-form calls on the same actual.
+            hidden_len_args.append(CppLiteral(value=str(char_len)))
+        elif hasattr(ea, 'name'):
             a_sym = gs.get(ea.name.lower())
             if a_sym and isinstance(a_sym.cpp_type, CppStringType):
                 cpp_len = getattr(a_sym.cpp_type, 'length', 0)

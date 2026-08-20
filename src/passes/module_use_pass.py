@@ -21,7 +21,7 @@ from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppNamedType, CppStringType,
+    CppType, CppFundamentalType, CppArrayType, CppNamedType, CppStringType,
     is_void_cpp_type,
 )
 from src.cpp_ir.nodes import CppStructDef
@@ -669,25 +669,30 @@ class ModuleUsePass(Pass):
         a ``LEN(sym)`` inquiry yields *sym*'s CHARACTER length, a bare *sym*
         yields *sym*'s value (an integer named constant), and a specification
         expression (e.g. ``CHARACTER(7*BYTE)``) is folded over those values.
-        Iterate because length symbols may themselves depend on unresolved
-        lengths.
+        The resolved declaration may be a CHARACTER array
+        (``CHARACTER(LEN(x)) :: a(n,m)``) — its element type carries the
+        length and the array shape is preserved (mirrors
+        ``CharLenResolutionPass._retype_symbol``).  Iterate because length
+        symbols may themselves depend on unresolved lengths.
         """
         changed = True
         while changed:
             changed = False
             for info in exports.values():
-                if not isinstance(info.get("cpp_type"), CppStringType):
-                    continue  # only CHARACTER declarations carry a length spec
+                cur_len = ModuleUsePass._char_len(info.get("cpp_type"))
+                if cur_len is None:
+                    continue  # not a CHARACTER declaration (scalar or array)
                 if info.get("length_expr") is not None:
                     new_len = ModuleUsePass._eval_export_len_expr(
                         info["length_expr"], exports)
                     if not new_len or new_len < 1:
                         continue
-                    if new_len == info["cpp_type"].length:
+                    if new_len == cur_len:
                         # Length agrees — clear the marker to stop re-checking.
                         info["length_expr"] = None
                         continue
-                    info["cpp_type"] = CppStringType(length=new_len)
+                    info["cpp_type"] = ModuleUsePass._with_char_len(
+                        info["cpp_type"], new_len)
                     info["length_expr"] = None  # resolved — clear the marker
                     changed = True
                     continue
@@ -699,14 +704,7 @@ class ModuleUsePass(Pass):
                     continue
                 new_len = None
                 if info.get("length_inquiry"):
-                    ttype = target.get("cpp_type")
-                    if isinstance(ttype, CppStringType):
-                        new_len = ttype.length
-                    elif isinstance(ttype, CppArrayType) \
-                            and isinstance(ttype.element_type, CppStringType):
-                        # LEN() of an array of CHARACTER: the element type
-                        # carries the length (mirrors _length_from_info).
-                        new_len = ttype.element_type.length
+                    new_len = ModuleUsePass._char_len(target.get("cpp_type"))
                 else:
                     init = target.get("init_value")
                     try:
@@ -715,13 +713,51 @@ class ModuleUsePass(Pass):
                         new_len = None
                 if not new_len or new_len < 1:
                     continue
-                if new_len == info["cpp_type"].length:
+                if new_len == cur_len:
                     # Length agrees — clear the marker to stop re-checking.
                     info["length_name"] = ""
                     continue
-                info["cpp_type"] = CppStringType(length=new_len)
+                info["cpp_type"] = ModuleUsePass._with_char_len(
+                    info["cpp_type"], new_len)
                 info["length_name"] = ""  # resolved — clear the marker
                 changed = True
+
+    @staticmethod
+    def _char_len(cpp_type) -> Optional[int]:
+        """CHARACTER length of a scalar or array Cpp type; None if not CHARACTER.
+
+        An array of CHARACTER carries its element length on the element type —
+        the same authority ``CharLenResolutionPass._length_from_info`` reads
+        for a ``LEN()`` inquiry, so a character array and a character scalar
+        resolve identically.
+        """
+        if isinstance(cpp_type, CppStringType):
+            return cpp_type.length
+        if isinstance(cpp_type, CppArrayType) \
+                and isinstance(cpp_type.element_type, CppStringType):
+            return cpp_type.element_type.length
+        return None
+
+    @staticmethod
+    def _with_char_len(cpp_type, new_len: int) -> CppType:
+        """Rewrite a CHARACTER scalar/array type to the given element length.
+
+        Preserves the array shape, replacing only the element type — mirrors
+        ``CharLenResolutionPass._retype_symbol`` so the native-module export
+        set and converted declarations lower byte-identically.
+        """
+        new_scalar = CppStringType(length=new_len)
+        if isinstance(cpp_type, CppArrayType):
+            return CppArrayType(
+                element_type=new_scalar,
+                extents=list(cpp_type.extents),
+                lower_bounds=list(cpp_type.lower_bounds),
+                is_c_array=cpp_type.is_c_array,
+                is_assumed_size=cpp_type.is_assumed_size,
+                is_assumed_shape=cpp_type.is_assumed_shape,
+                view_base=cpp_type.view_base,
+            )
+        return new_scalar
 
     @staticmethod
     def _eval_export_len_expr(expr, exports: Dict[str, Any]) -> Optional[int]:

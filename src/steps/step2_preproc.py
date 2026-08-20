@@ -513,8 +513,11 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
     fname, search_source_dir = parsed
 
     # Search order: source dir first (Fortran INCLUDE and cpp quoted
-    # #include), then include dirs (cpp angle-bracket #include skips the
-    # source dir, mirroring the C preprocessor).
+    # #include), then include dirs.  The preprocess_file entry point puts
+    # the source file's own directory at the head of include_dirs, so the
+    # angle-bracket form (include dirs only, mirroring the C preprocessor)
+    # still resolves sibling files — matching the real build, where the
+    # Fortran compiler's include path covers the source directory.
     candidates = []
     if search_source_dir:
         candidates.append(os.path.join(source_dir, fname))
@@ -582,6 +585,16 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     """
     if include_dirs is None:
         include_dirs = []
+    # The source file's own directory is part of the include search path:
+    # compilers resolve INCLUDE / '#include "..."' there implicitly, and
+    # CMake Fortran targets put CMAKE_CURRENT_SOURCE_DIR on -I, so an
+    # angle-bracket '#include <GEN.inc>' of a sibling generated .inc
+    # resolves too.  Without it the directive passes through into the
+    # generated C++ and g++ compiles the Fortran-syntax .inc (MYSTRAN
+    # PRINT_BUILD_INFO BUILD_FAIL).
+    source_dir = os.path.dirname(os.path.abspath(filepath))
+    if source_dir not in include_dirs:
+        include_dirs = [source_dir] + include_dirs
 
     with open(filepath, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()

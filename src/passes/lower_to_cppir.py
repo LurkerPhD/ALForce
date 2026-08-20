@@ -287,7 +287,8 @@ class LowerToCppIRPass(Pass):
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "blockdata_inits", "blockdata_constructors",
         "callee_signatures", "entry_names",
-        "array_result_functions", "file_id_to_header", "func_def_file",
+        "array_result_functions", "array_result_shapes", "file_id_to_header",
+        "func_def_file",
         "assumed_char_returns", "cray_pointer_names",
         "cray_pointee_names", "cray_ptr_to_pointees",
         "interface_map", "bind_c_interface_names",
@@ -397,6 +398,7 @@ class LowerToCppIRPass(Pass):
             subroutine_entry_names=ctx_pass.entry_names or set(),
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
+            array_result_shapes=ctx_pass.array_result_shapes or {},
         )
 
     def _current_unit_equiv_groups(self, ctx_pass) -> list:
@@ -1379,6 +1381,10 @@ class LowerToCppIRPass(Pass):
         self._current_entry_names = set()
         _c_result_name = getattr(child_hu, 'result_name', '').lower() \
             if hasattr(child_hu, 'result_name') else ''
+        if not _c_result_name and c_name in (ctx.array_result_functions or set()):
+            # No RESULT clause: the contained function name is the result
+            # variable (same authority as ArrayResultPass / _load_unit).
+            _c_result_name = c_name
         if _c_result_name:
             _c_rsym = ctx.global_symbols.get(_c_result_name)
             if _c_rsym and _c_rsym.is_array:
@@ -1527,6 +1533,11 @@ class LowerToCppIRPass(Pass):
         # They need their own declaration as local arrays in the function body.
         # Save the original result name for array-result handling later.
         self._array_result_name = ''
+        _unit_low = hu.name.lower() if hu.name else ''
+        if not raw_result_name and _unit_low in (ctx.array_result_functions or set()):
+            # No RESULT clause: the function name itself is the result
+            # variable (Fortran standard — same authority as ArrayResultPass).
+            raw_result_name = _unit_low
         if raw_result_name:
             _rsym = ctx.global_symbols.get(raw_result_name)
             if _rsym and _rsym.is_array:
@@ -2273,34 +2284,67 @@ class LowerToCppIRPass(Pass):
                 new_body.append(s)
         return new_body
 
+    def _array_result_view_init(self, atype) -> str:
+        """View-init for an array-valued function's result variable.
+
+        The result buffer is recovered from the hidden FIRST ABI argument
+        (``f2c::result_data`` — gfortran descriptor / ifort data-ptr slot),
+        then wrapped in the same ``f2c::arr`` view the rest of the body
+        writes through.
+        """
+        from src.abi.types import type_to_string as _emit_type
+        from src.type_mapping import array_result_data_name as _rdn
+        # Derive the hidden result param's void* name from the ABI authority
+        # (param_void_ptr_name) so a rename in hidden_ret_params can never
+        # drift from the body view.
+        from src.abi.calling import param_void_ptr_name as _pvn
+        from src.cpp_ir.nodes import CppParam as _CP
+        from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
+        _result_ptr = _pvn(_CP(name="_f2c_array_result_",
+                               type=_CFT("void", 0), is_void_ptr=True))
+        _elem_type = _emit_type(atype.element_type)
+        _rank = len(atype.extents)
+        _dim_str = ', '.join(str(e) for e in atype.extents)
+        _lbs = atype.lower_bounds or ["1"] * _rank
+        _lb_str = ', '.join(str(e) for e in _lbs)
+        return (
+            f"{arr_type_name(_elem_type, _rank)}"
+            f"({_rdn(_elem_type, _rank)}({_result_ptr}), "
+            f"std::array<int, {_rank}>{{{_dim_str}}}, "
+            f"std::array<int, {_rank}>{{{_lb_str}}})"
+        )
+
     def _apply_array_result_view(self, body, is_array_ret) -> list:
         """Array-valued function: replace result var with a hidden-param view."""
         if not (is_array_ret and self._array_result_name):
             return body
         _res_name = self._array_result_name
         from src.cpp_ir.cpp_types import CppArrayType as _ArrT
-        from src.abi.types import type_to_string as _emit_type
+        _view_decl = None
         _new_body = []
         for _s in body:
             if isinstance(_s, CppVarDecl) and _s.name.lower() == _res_name:
                 if isinstance(_s.type, _ArrT):
-                    _safe_res_name = _s.name
-                    _elem_type = _emit_type(_s.type.element_type)
-                    _rank = len(_s.type.extents)
-                    _extents = _s.type.extents
-                    _dim_str = ', '.join(str(e) for e in _extents)
-                    _res_view_init = (
-                        f"{arr_type_name(_elem_type, _rank)}"
-                        f"(static_cast<{_elem_type}*>(_p_result), "
-                        f"std::array<int, {_rank}>{{{_dim_str}}})"
-                    )
-                    _new_body.append(CppVarDecl(
-                        name=_safe_res_name, type=_s.type,
-                        init_expr=CppLiteral(value=_res_view_init)))
+                    _view_decl = CppVarDecl(
+                        name=_s.name, type=_s.type,
+                        init_expr=CppLiteral(
+                            value=self._array_result_view_init(_s.type)))
+                    _new_body.append(_view_decl)
                 else:
                     _new_body.append(_s)
             else:
                 _new_body.append(_s)
+        if _view_decl is None:
+            # No RESULT clause: the function-name declaration is skipped by
+            # _decl_should_skip, so the view declaration must be inserted.
+            # The defining-side shape (ctx.array_result_shapes) is the
+            # authority for element type + extents.
+            _shape = (self._ctx.array_result_shapes or {}).get(_res_name)
+            if isinstance(_shape, _ArrT):
+                _new_body.insert(0, CppVarDecl(
+                    name=_res_name, type=_shape,
+                    init_expr=CppLiteral(
+                        value=self._array_result_view_init(_shape))))
         return _new_body
 
     def _build_unit_signature(self, hu, ctx, body, name, is_func, is_prog,

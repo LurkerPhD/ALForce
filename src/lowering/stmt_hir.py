@@ -312,6 +312,14 @@ def _lower_func_ret_call(stmt, ctx) -> Optional[List[CppStatement]]:
     call_expr = _lower_user_call(
         callee, _call_args_exprs(stmt.value.args), ctx,
         ret_target_name=lhs_name)
+    if isinstance(call_expr, CppVariableRef) \
+            and call_expr.name.startswith("_f2c_retbuf_"):
+        # Array-valued function whose element type does not match the LHS:
+        # the call wrote a temporary buffer (pending_char_ret flushes the
+        # declaration + call before this statement); copy it into the LHS
+        # with Fortran's whole-array value-conversion semantics.
+        return [CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=lhs_name), op=" = ", right=call_expr))]
     return [CppExprStmt(expr_obj=call_expr)]
 
 
@@ -1234,6 +1242,10 @@ def _lower_hir_return(stmt, hu, ctx: LowerContext) -> List[CppStatement]:
         if is_assumed_ret:
             return [CppReturn(value="")]
         func_name = ctx.unit_name
+        if func_name in (ctx.array_result_functions or set()):
+            # Array-valued function: the result is written through the hidden
+            # result slot (void return) — a plain return, not a scalar value.
+            return [CppReturn(value="")]
         return [CppReturn(value=f"_ret_{func_name}_")]
     if is_prog:
         return [CppReturn(value="0")]

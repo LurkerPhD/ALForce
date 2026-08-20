@@ -104,6 +104,18 @@ struct arr {
         else std::fill(_data.begin(), _data.end(), T{});
     }
 
+    // Owning: construct with dimensions + lower bounds (Fortran non-1
+    // lower-bound array, e.g. a temporary materializing an array-valued
+    // function result declared ``REAL :: F(-1:1)``).  Element addressing is
+    // 1-based-with-_lb (operator() subtracts _lb), so the caller index maps
+    // to the same storage slot the Fortran callee wrote via its descriptor.
+    arr(std::array<int, N> dims, std::array<int, N> lb) : _dims(dims), _lb(lb) {
+        int s = 1; for (auto d : dims) s *= d;
+        _data.resize(s);
+        if constexpr (_is_arithmetic_elem) _data.setZero();
+        else std::fill(_data.begin(), _data.end(), T{});
+    }
+
     // Owning: variadic dimension constructor
     template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_integral_v<D> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {

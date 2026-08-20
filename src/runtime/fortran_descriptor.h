@@ -515,4 +515,80 @@ inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
 }
 
+// gfortran BT_* (basic type) codes from libgfortran's gfortran.h:
+// BT_UNKNOWN=0, BT_INTEGER=1, BT_LOGICAL=2, BT_REAL=3, BT_COMPLEX=4,
+// BT_CHARACTER=6.  Default to BT_REAL: the aliased integer widths
+// (f2c_integer/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
+// configuration so they cannot all be specialized; a deepf2c-generated
+// callee only addresses the result buffer through data + dim strides and
+// never inspects dtype, and native gfortran callees of the SAME kind
+// (REAL result) read the matching code.  complex structs are still
+// specialized for correctness.
+template <typename T> struct _gfc_bt_code { static const signed char value = 3; };
+template <> struct _gfc_bt_code<f2c_complex> { static const signed char value = 4; };
+template <> struct _gfc_bt_code<f2c_dcomplex> { static const signed char value = 4; };
+
+// ── Array-valued function result slot (compiler-specific ABI) ─────
+// A Fortran array-valued function (explicit-shape RESULT, e.g.
+// ``REAL(8) FUNCTION F(X)`` with ``REAL(8) :: F(3,3)``) returns its result
+// through a hidden FIRST argument — NOT a scalar return register.  The two
+// compilers differ in that argument's shape:
+//   gfortran : void f_(gfc_descriptor* result, ...)  — a dope vector
+//   ifort    : void f_(T** result, ...)              — address of the data ptr
+// ``array_result`` builds the compiler's slot over a caller-owned buffer and
+// exposes it as the opaque ABI argument; ``result_data`` recovers the buffer
+// on the callee side.  This keeps the generated call site a single expression
+// (``f_(f2c::array_result<T,R>(buf, dims, lbounds).abi_arg(), ...)``) while
+// the compiler-specific layout lives here in the runtime — mirror of the
+// descriptor layouts verified against gfortran 13 / ifx 2021 objects above.
+template <typename T, int Rank>
+struct array_result {
+    array_result(T* data, const std::array<int, Rank>& extents,
+                 const std::array<int, Rank>& lower_bounds) {
+#ifdef F2C_ABI_IFORT
+        _data = data;
+#else
+        _desc.data = data;
+        _desc.offset = 0;
+        _desc.dtype.elem_len = sizeof(T);
+        _desc.dtype.version = 0;             // GFC_DESCRIPTOR_VERSION
+        _desc.dtype.rank = static_cast<signed char>(Rank);
+        _desc.dtype.type = _gfc_bt_code<T>::value;  // BT_* code
+        _desc.dtype.attribute = 0;
+        _desc.span = static_cast<ptrdiff_t>(sizeof(T));
+        ptrdiff_t stride = 1;                // column-major
+        for (int k = 0; k < Rank; ++k) {
+            _desc.dim[k].stride = stride;
+            _desc.dim[k].lbound = static_cast<ptrdiff_t>(lower_bounds[k]);
+            _desc.dim[k].ubound = static_cast<ptrdiff_t>(
+                lower_bounds[k] + extents[k] - 1);
+            stride *= static_cast<ptrdiff_t>(extents[k]);
+        }
+#endif
+    }
+    void* abi_arg() {
+#ifdef F2C_ABI_IFORT
+        return static_cast<void*>(&_data);
+#else
+        return static_cast<void*>(&_desc);
+#endif
+    }
+#ifdef F2C_ABI_IFORT
+    T* _data;
+#else
+    fortran_array<T, Rank> _desc;
+#endif
+};
+
+// Callee side of an array-valued function: recover the result buffer from the
+// hidden FIRST argument (descriptor / data-ptr slot above).
+template <typename T, int Rank>
+inline T* result_data(void* p) {
+#ifdef F2C_ABI_IFORT
+    return *static_cast<T**>(p);
+#else
+    return static_cast<fortran_array<T, Rank>*>(p)->base();
+#endif
+}
+
 } // namespace f2c

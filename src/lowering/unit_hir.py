@@ -133,19 +133,25 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
             name=f"_f2c_len__ret_{name}_",
             type=CppFundamentalType("f2c_len", 4),
             is_void_ptr=False, is_assumed_char=False))
-    # ── Array-valued function result: add hidden result pointer param ──
+    # ── Array-valued function result: add hidden result slot param ──
+    # The name is prefixed + suffixed so it can never collide with a user
+    # dummy parameter named ``result`` (a legal Fortran identifier); the
+    # void* deref expands it to ``_p__f2c_array_result_``.
     if is_array_ret:
         params.append(CppParam(
-            name="result",
+            name="_f2c_array_result_",
             type=CppFundamentalType("void", 0),
             is_void_ptr=True, is_assumed_char=False))
-    # gfortran ABI order: the hidden CHARACTER result buffer + length are the
-    # FIRST arguments, before the visible parameters (verified against
-    # gfortran dump-tree: ``f_(char* retbuf, size_t retlen, <visible args>,
-    # <visible hidden lengths>)``).  build_unit_params already places the
+    # gfortran ABI order: the hidden result buffer/slot is the FIRST
+    # argument, before the visible parameters (verified against gfortran
+    # dump-tree: ``f_(char* retbuf, size_t retlen, <visible args>, <visible
+    # hidden lengths>)``; array-valued results pass the compiler-specific
+    # result slot first too — ``f_(gfc_descriptor*, ...)`` on gfortran,
+    # ``f_(T**, ...)`` on ifort).  build_unit_params already places the
     # visible hidden lengths after all visible args; here only the result
-    # buffer + length are moved to the front, in that relative order.
-    ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_"}
+    # params are moved to the front, in that relative order.
+    ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_",
+                       "_f2c_array_result_"}
     params = ([p for p in params if p.name in ret_param_names]
               + [p for p in params if p.name not in ret_param_names])
     finalize_params(params, name, ctx)

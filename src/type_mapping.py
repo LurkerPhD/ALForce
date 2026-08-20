@@ -247,6 +247,26 @@ def fortran_descriptor_type_name(elem_name: str, rank: int) -> str:
     return f"f2c::fortran_array<{elem_name}, {rank}>"
 
 
+def array_result_type_name(elem_name: str, rank: int) -> str:
+    """C++ runtime type name for an array-valued function's result slot.
+
+    The slot carries the compiler-specific hidden FIRST argument of an
+    array-valued function call (gfortran descriptor / ifort data-ptr slot);
+    its layout lives in ``f2c::array_result`` (fortran_descriptor.h).
+    """
+    return f"f2c::array_result<{elem_name}, {rank}>"
+
+
+def array_result_data_name(elem_name: str, rank: int) -> str:
+    """C++ runtime helper recovering the buffer of an array-valued result.
+
+    Callee-side counterpart of ``f2c::array_result``: the hidden FIRST
+    argument is a gfortran descriptor / ifort data-ptr slot, and
+    ``f2c::result_data`` returns the underlying data pointer.
+    """
+    return f"f2c::result_data<{elem_name}, {rank}>"
+
+
 def common_ref_type_name(inner_name: str) -> str:
     """C++ runtime type name for a COMMON block reference member."""
     return f"f2c::common_ref<{inner_name}>"

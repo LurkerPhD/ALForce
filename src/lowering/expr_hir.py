@@ -69,14 +69,16 @@ class LowerContext:
     equiv_groups: list = field(default_factory=list)  # current unit's EQUIVALENCE groups
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
+    array_result_shapes: Dict[str, _CAT] = field(default_factory=dict)  # fn → defining-side result CppArrayType
     param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file)
 
-    # ── Assumed-char-return call materialization (expression context) ──
-    # Per-body list of (temp_name, temp_type, call_expr) registered while
-    # lowering a CHARACTER*(*) return call without an assignment target.
-    # The body lowerers (_lower_body / _lower_hir_body) flush these as
+    # ── Assumed-char/array-return call materialization (expression context) ──
+    # Per-body list of (temp_name, temp_type, call_expr[, init_expr])
+    # registered while lowering a CHARACTER*(*) or array-valued function
+    # return call without an assignment target.  The body lowerers
+    # (_lower_body / _lower_hir_body) flush these as
     # [temp_decl, call_stmt] immediately before the enclosing statement.
-    pending_char_ret: List[Tuple[str, Any, Any]] = field(default_factory=list)
+    pending_char_ret: List[Tuple[str, Any, Any, Optional[Any]]] = field(default_factory=list)
     char_ret_temp_counter: int = 0  # per-unit counter for unique temp names
 
     # ── Alternate return tracking ──
@@ -1863,11 +1865,20 @@ def _char_ret_temp_name(name: str, ctx: LowerContext) -> str:
 
 
 def _char_ret_prelude(pending) -> List[CppStatement]:
-    """Build ``[temp_decl, call_stmt, ...]`` for pending char-ret calls."""
+    """Build ``[temp_decl, call_stmt, ...]`` for pending hidden-ret calls.
+
+    Each entry is ``(temp_name, temp_type, call_expr)`` — an array-valued
+    return may also carry an initializer as a 4th element
+    ``(temp_name, temp_type, call_expr, init_expr)`` so the temporary buffer
+    is constructed with its shape.
+    """
     from src.cpp_ir.nodes import CppVarDecl, CppExprStmt, CppStatement
     stmts: List[CppStatement] = []
-    for temp_name, temp_type, call_expr in pending:
-        stmts.append(CppVarDecl(name=temp_name, type=temp_type))
+    for pending_item in pending:
+        temp_name, temp_type, call_expr = pending_item[0], pending_item[1], pending_item[2]
+        init_expr = pending_item[3] if len(pending_item) > 3 else None
+        stmts.append(CppVarDecl(name=temp_name, type=temp_type,
+                                init_expr=init_expr))
         stmts.append(CppExprStmt(expr_obj=call_expr))
     return stmts
 
@@ -1923,13 +1934,157 @@ def _lower_char_ret_call(name: str, args_with_len, ret_target_name,
          CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)))
     return CppVariableRef(name=temp_name)
 
-def _lower_array_ret_call(name: str, args_with_len, ret_target_name) -> None:
-    """Append hidden result pointer for an array-valued function return."""
+def _array_ret_temp_name(name: str, ctx: LowerContext) -> str:
+    """Unique per-unit temporary buffer name for an array-valued return call."""
+    n = ctx.char_ret_temp_counter
+    ctx.char_ret_temp_counter = n + 1
+    return f"_f2c_retbuf_{name}_{n}"
+
+
+def _array_result_slot_expr(data_expr, extents_shape, lbound_shape) -> CppExpression:
+    """Build the hidden result slot expression for an array-valued return.
+
+    gfortran passes the result through a hidden FIRST descriptor argument
+    (ifort: address of the data pointer).  The runtime's ``f2c::array_result``
+    builds the compiler-specific slot over the caller's buffer; constructing
+    it inline keeps the call site a single expression:
+        ``f_(f2c::array_result<f2c_r8, 2>(e.data(), {3, 3}).abi_arg(), ...)``
+    ``extents_shape`` supplies the buffer dimensions (caller-visible values);
+    ``lbound_shape`` supplies the descriptor lower bounds — always the
+    DEFINING side's, because the native callee addresses its result as
+    ``(i - desc.lbound) * stride`` per its own declaration.
+    """
+    from src.abi.types import type_to_string as _emit_type
+    from src.type_mapping import array_result_type_name as _arn
+    _elem = _emit_type(extents_shape.element_type)
+    _rank = len(extents_shape.extents)
+    _dims = ', '.join(str(e) for e in extents_shape.extents)
+    _lbs = lbound_shape.lower_bounds or ["1"] * _rank
+    _lb_str = ', '.join(str(e) for e in _lbs)
+    return CppMethodCall(
+        target=CppFunctionCall(
+            name=_arn(_elem, _rank),
+            args=[data_expr,
+                  CppLiteral(value=f"std::array<int, {_rank}>{{{_dims}}}"),
+                  CppLiteral(value=f"std::array<int, {_rank}>{{{_lb_str}}}")]),
+        method="abi_arg")
+
+
+def _array_result_static_shape_check(items, what: str, name: str) -> None:
+    """Fail loudly when a descriptor extent/lower bound is not a literal.
+
+    The hidden result descriptor is built in the CALLER's scope, so any
+    extent/lower bound from the callee's defining side that is not a plain
+    integer (e.g. it names the callee's dummy parameters, ``REAL :: F(N:M)``)
+    would render an undeclared identifier in the caller.  An explicit error
+    beats an opaque C++ compile failure.
+    """
+    if not items:
+        raise ValueError(
+            f"array-valued function '{name}': result shape has no {what} — "
+            f"the hidden result descriptor cannot be built")
+    for e in items:
+        try:
+            int(str(e))
+        except (ValueError, TypeError):
+            raise ValueError(
+                f"array-valued function '{name}': result {what} '{e}' is not "
+                f"a compile-time constant in the caller's scope — the hidden "
+                f"result descriptor cannot be built")
+
+
+def _lower_array_ret_call(name: str, args_with_len, ret_target_name,
+                          ctx: LowerContext) -> Optional[CppExpression]:
+    """Prepend the hidden result slot for an array-valued function return.
+
+    The hidden slot is the FIRST argument (compiler-specific layout in the
+    runtime).  With an assignment target the caller's own buffer is used; in
+    an expression context a function-scoped temporary buffer is registered
+    (and returned as the expression value), with the call statement flushed
+    by the enclosing body lowerer — mirror of ``_lower_char_ret_call``.
+
+    Returns an expression value (temporary buffer ref) in the no-target
+    case, None otherwise (void call).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+    shape = (ctx.array_result_shapes or {}).get(name)
+    if not isinstance(shape, _ArrT):
+        # ArrayResultPass populates array_result_functions and
+        # array_result_shapes from the SAME scan, so a name in the former
+        # must have a CppArrayType in the latter.  A missing shape means the
+        # pass regressed — fail loudly rather than emit a scalar-ABI call
+        # that SIGSEGVs against the native array-function ABI.
+        raise ValueError(
+            f"array-valued function '{name}' has no CppArrayType in "
+            f"ctx.array_result_shapes (ArrayResultPass must produce it)")
     if ret_target_name:
-        args_with_len.append(CppDataRef(inner=CppVariableRef(name=ret_target_name)))
-    else:
-        _buf_name = f"_f2c_retbuf_{name}"
-        args_with_len.append(CppVariableRef(name=_buf_name))
+        # The caller's own buffer is the result target.  Its declared shape
+        # (not the callee's — extents may name the callee's dummy parameters,
+        # which do not exist in the caller's scope) is authoritative for the
+        # descriptor the caller must hand to the native function.
+        lhs_shape = shape
+        _lhs_sym = ctx.global_symbols.get(ret_target_name)
+        if _lhs_sym is not None and isinstance(_lhs_sym.cpp_type, _ArrT):
+            lhs_shape = _lhs_sym.cpp_type
+        else:
+            # No caller-side array symbol (defensive): the descriptor would
+            # fall back to the defining-side extents, which may name the
+            # callee's dummies — validate them like the expression path.
+            _array_result_static_shape_check(shape.extents, "extent", name)
+        # Lower bounds always come from the defining side (the native callee
+        # addresses its result as ``(i - desc.lbound) * stride``) — they must
+        # be compile-time literals in the caller's scope.
+        _array_result_static_shape_check(
+            shape.lower_bounds or ["1"] * len(shape.extents),
+            "lower bound", name)
+        from src.abi.types import type_to_string as _emit_type
+        if _emit_type(lhs_shape.element_type) == _emit_type(shape.element_type):
+            data_expr = CppDataRef(inner=CppVariableRef(name=ret_target_name))
+            args_with_len[0:0] = [_array_result_slot_expr(
+                data_expr, lhs_shape, shape)]
+            return None
+        # Element type mismatch (e.g. REAL(4) LHS = REAL(8) array function):
+        # the callee writes its own element width into the buffer, so the
+        # LHS buffer would overflow.  Fall through to the temporary-buffer
+        # path; the enclosing assignment lowerer copies the temporary into
+        # the LHS with Fortran's value-conversion semantics.
+    # Expression context: materialize a function-scoped temporary buffer
+    # (sized to the result shape) and return its reference as the expression
+    # value.  The body lowerer emits the declaration + call immediately
+    # before the enclosing statement (pending_char_ret mechanism).
+    # Note: the temporary is sized from the DEFINING-side shape, so its
+    # extents and lower bounds must be compile-time literals in the caller's
+    # scope (a shape naming the callee's dummy parameters, ``REAL :: F(N)``,
+    # is rejected explicitly below rather than rendered as an undeclared
+    # identifier in the generated C++).
+    _array_result_static_shape_check(shape.extents, "extent", name)
+    _array_result_static_shape_check(
+        shape.lower_bounds or ["1"] * len(shape.extents),
+        "lower bound", name)
+    temp_name = _array_ret_temp_name(name, ctx)
+    temp_type = CppArrayType(
+        element_type=shape.element_type,
+        extents=list(shape.extents),
+        lower_bounds=list(shape.lower_bounds) if shape.lower_bounds else None)
+    from src.type_mapping import arr_type_name as _atn
+    from src.abi.types import type_to_string as _emit_type
+    _elem = _emit_type(shape.element_type)
+    _rank = len(shape.extents)
+    _dims = ', '.join(str(e) for e in shape.extents)
+    _lbs = shape.lower_bounds or ["1"] * _rank
+    _lb_str = ', '.join(str(e) for e in _lbs)
+    temp_init = CppLiteral(
+        value=f"{_atn(_elem, _rank)}("
+              f"std::array<int, {_rank}>{{{_dims}}}, "
+              f"std::array<int, {_rank}>{{{_lb_str}}})")
+    data_expr = CppDataRef(inner=CppVariableRef(name=temp_name))
+    args_with_len[0:0] = [_array_result_slot_expr(data_expr, shape, shape)]
+    mod_name = ctx.module_proc_map.get(name, "")
+    ctx.pending_char_ret.append(
+        (temp_name, temp_type,
+         CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
+         temp_init))
+    return CppVariableRef(name=temp_name)
 
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
                      ret_target_name: str = None) -> CppExpression:
@@ -1990,9 +2145,12 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
         if temp_ref is not None:
             return temp_ref
 
-    # ── Array-valued function return: add hidden result pointer ──
+    # ── Array-valued function return: add hidden result slot (FIRST arg) ──
     if name in ctx.array_result_functions:
-        _lower_array_ret_call(name, args_with_len, ret_target_name)
+        _arr_ref = _lower_array_ret_call(
+            name, args_with_len, ret_target_name, ctx)
+        if _arr_ref is not None:
+            return _arr_ref
 
     # ── Normal ABI call ──
     mod_name = ctx.module_proc_map.get(name, "")

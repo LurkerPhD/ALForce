@@ -88,8 +88,17 @@ struct arr {
             const T* src = other._is_view() ? other._view_ptr : other._data.data();
             std::copy(src, src + total, _view_ptr);
         } else {
-            // Owning: deep-copy data
-            _data = other._data;
+            // Owning: deep-copy data.  A non-owning other keeps its elements
+            // behind _view_ptr (its _data storage is empty), so copy the
+            // pointed-to elements instead of the empty backing storage.
+            if (other._is_view()) {
+                int total = other.capacity();
+                _data.resize(total);
+                std::copy(other._view_ptr, other._view_ptr + total,
+                          _data.data());
+            } else {
+                _data = other._data;
+            }
             _view_ptr = nullptr;
         }
         return *this;

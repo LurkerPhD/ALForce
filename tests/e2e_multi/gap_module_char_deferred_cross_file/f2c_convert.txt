@@ -1,0 +1,8 @@
+# gap_module_char_deferred_cross_file — all three files converted to C++
+# (full-project conversion mode, exactly the MYSTRAN edd pipeline that
+# converts SCONTR.f03 / COUNTER_INIT.f90 / callers together, so the
+# cross-file USE path applies: COUNTER_PREFIX is defined in scontr_m.f90
+# and USEd by counter_init_m.f90).
+scontr_m.f90
+counter_init_m.f90
+driver_m.f90

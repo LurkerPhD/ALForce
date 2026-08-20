@@ -33,6 +33,24 @@ class CalleeSignaturePass(Pass):
     requires: Set[str] = {"hir_units"}
     produces: Set[str] = {"callee_signatures", "entry_names"}
 
+    @staticmethod
+    def _visible_params(params) -> list:
+        """Strip alternate-return placeholders from a callee param list.
+
+        ``HirParam(is_alternate_return=True)`` occupies a position in the
+        callee's declaration (``SUBROUTINE FOO (*,A,B)``) but never in a
+        call site: ``HirCall.args`` holds only the real actuals and stores
+        alternate-return labels separately.  callee_signatures is the
+        authority consumers index by call-site argument position
+        (CallABIClassifierPass char/ac indexes, call_hir, expr_hir), so
+        the registered params must line up 1:1 with call-site actuals —
+        otherwise every index is off by one and an INTEGER literal actual
+        (e.g. the 8 for N in NASTRAN-95 mis/ffread.f CALL K82FP
+        (*3100,SAVE(KK),8,RC(KK),INT)) is misread as the CHARACTER dummy's
+        hidden length slot.
+        """
+        return [hp for hp in params if not hp.is_alternate_return]
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         callee_signatures: Dict[str, dict] = {}
         entry_names: Set[str] = set()
@@ -42,7 +60,7 @@ class CalleeSignaturePass(Pass):
             # Register the unit itself as a callable
             if hu.name:
                 callee_signatures[hu.name.lower()] = {
-                    "params": hu.params,
+                    "params": self._visible_params(hu.params),
                     "is_entry": False,
                     "is_contained": False,
                     "kind": hu.kind,
@@ -55,7 +73,7 @@ class CalleeSignaturePass(Pass):
                 if entry.name:
                     ename = entry.name.lower()
                     callee_signatures[ename] = {
-                        "params": entry.params,
+                        "params": self._visible_params(entry.params),
                         "is_entry": True,
                         "is_contained": False,
                         "kind": HirUnitKind.SUBROUTINE
@@ -71,7 +89,7 @@ class CalleeSignaturePass(Pass):
             for child in getattr(hu, 'contains', []):
                 if child.name:
                     callee_signatures[child.name.lower()] = {
-                        "params": child.params,
+                        "params": self._visible_params(child.params),
                         "is_entry": False,
                         "is_contained": True,
                         "kind": child.kind,
@@ -138,7 +156,7 @@ class CalleeSignaturePass(Pass):
         for child in getattr(hu, 'contains', []):
             if child.name:
                 callee_signatures[child.name.lower()] = {
-                    "params": child.params,
+                    "params": self._visible_params(child.params),
                     "is_entry": False,
                     "is_contained": True,
                     "kind": child.kind,
@@ -148,7 +166,7 @@ class CalleeSignaturePass(Pass):
                 if entry.name:
                     ename = entry.name.lower()
                     callee_signatures[ename] = {
-                        "params": entry.params,
+                        "params": self._visible_params(entry.params),
                         "is_entry": True,
                         "is_contained": False,
                         "kind": HirUnitKind.SUBROUTINE,

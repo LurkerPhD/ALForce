@@ -54,7 +54,7 @@ def purge_build_dirs() -> None:
     for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
         if bd.is_dir():
             shutil.rmtree(bd)
-            log.action(f"purged {bd.name}", action=Action.INFO)
+            log.action(f"{bd.name}", action=Action.PURGE)
 
 
 def _kind_of(name: str) -> str:

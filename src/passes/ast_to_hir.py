@@ -601,6 +601,11 @@ class FortranASTToHIRPass(Pass):
         raw_file = node.get("file", "") or ""
         raw_file, file_expr = self._resolve_io_file_expr(raw_file)
 
+        raw_status = node.get("status", "") or ""
+        status_expr = self._convert_expr(raw_status) \
+            if isinstance(raw_status, dict) else None
+        status = "" if status_expr is not None else raw_status
+
         fmt_expr_raw = node.get("fmt_expr")
         fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
         raw_iostat_var = node.get("iostat_var", "")
@@ -618,7 +623,8 @@ class FortranASTToHIRPass(Pass):
                      if isinstance(i, dict)],
             file=raw_file,
             file_expr=file_expr,
-            status=node.get("status", "") or "",
+            status=status,
+            status_expr=status_expr,
             access=node.get("access", "") or "",
             form=node.get("form", "") or "",
             recl=node.get("recl"),

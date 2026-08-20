@@ -626,11 +626,15 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
     file_raw = getattr(stmt, 'file', '') or ''
     if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
         file_expr = lower_expr(stmt.file_expr, ctx)
+    status_expr = None
+    if getattr(stmt, 'status_expr', None) is not None and ctx is not None:
+        status_expr = lower_expr(stmt.status_expr, ctx)
     return [CppOpenStmt(
         unit=unit,
         file=file_raw,
         file_expr=file_expr,
         status=getattr(stmt, 'status', '') or '',
+        status_expr=status_expr,
         access=getattr(stmt, 'access', '') or '',
         form=getattr(stmt, 'form', '') or '',
         recl=str(getattr(stmt, 'recl', '') or ''),
@@ -651,9 +655,13 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
 
 def _lower_close(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     """Lower CLOSE to CppCloseStmt."""
+    status_expr = None
+    if getattr(stmt, 'status_expr', None) is not None and ctx is not None:
+        status_expr = lower_expr(stmt.status_expr, ctx)
     return [CppCloseStmt(
         unit=unit,
         status=getattr(stmt, 'status', '') or '',
+        status_expr=status_expr,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,
     )]

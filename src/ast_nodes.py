@@ -450,7 +450,7 @@ class IoStatement(ASTNode):
     rec: Any = None
     pos: Any = None  # stream I/O position (POS=)
     file: str = ""
-    status: str = ""
+    status: Any = ""  # string literal, or Identifier dict for a variable reference
     access: str = ""
     form: str = ""
     recl: Any = None

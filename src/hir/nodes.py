@@ -433,7 +433,8 @@ class HirIoStmt(HirStmt):
     # ── OPEN/CLOSE specifiers ──
     file: str = ""  # string literal filename (with Fortran quotes preserved)
     file_expr: Optional[HirExpr] = None  # character expression for FILE=
-    status: str = ""
+    status: str = ""  # STATUS= string literal (e.g. 'DELETE', 'KEEP')
+    status_expr: Optional[HirExpr] = None  # character expression for STATUS=
     access: str = ""
     form: str = ""
     recl: Any = None

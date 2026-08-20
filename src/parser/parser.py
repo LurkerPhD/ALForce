@@ -5099,6 +5099,12 @@ class FortranParser(_ExprMixin):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)
+            elif attr == "status":
+                # STATUS= is a scalar-default-char-expr (F2018 R1209): a bare
+                # identifier is a VARIABLE reference, not a literal — record it
+                # as an expression so lowering emits it unquoted (mirrors the
+                # INQUIRE FILE= handling in _assign_inquire_spec).
+                val = {"__type__": "Identifier", "name": val}
         elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()

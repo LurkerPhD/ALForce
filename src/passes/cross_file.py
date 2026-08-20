@@ -208,7 +208,8 @@ class CrossFileIncludePass(Pass):
                      getattr(stmt, 'fmt_expr', None),
                      getattr(stmt, 'rec', None),
                      getattr(stmt, 'internal_file', None),
-                     getattr(stmt, 'file_expr', None)):
+                     getattr(stmt, 'file_expr', None),
+                     getattr(stmt, 'status_expr', None)):
             self._scan_expr_for_calls(expr, sc)
 
     def _scan_assign_stmt(self, stmt, sc: _ScanContext) -> None:

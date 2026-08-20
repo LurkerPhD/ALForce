@@ -136,7 +136,7 @@ inline void trim_filename(std::string& name) {
 struct open_builder {
     int unit;
     std::string filename_;
-    const char* status_   = "UNKNOWN";
+    std::string status_ = "UNKNOWN";
     const char* access_   = "SEQUENTIAL";
     const char* form_     = nullptr;
     const char* blank_    = nullptr;
@@ -189,7 +189,17 @@ struct open_builder {
         return *this;
     }
 
-    open_builder& status(const char* s) { status_ = s;   return *this; }
+    open_builder& status(const char* s) { status_ = s ? s : "";   return *this; }
+
+    // Overload for fstring<N> — Fortran space-padded strings are not
+    // NUL-terminated; STATUS= values are compared with trailing blanks
+    // ignored (same pattern as the fstring<N> file() overload above).
+    template<size_t N>
+    open_builder& status(const fstring<N>& s) {
+        status_.assign(s.data(), s.capacity());
+        while (!status_.empty() && status_.back() == ' ') status_.pop_back();
+        return *this;
+    }
     open_builder& access(const char* a) { access_ = a;   return *this; }
     open_builder& form(const char* f)   { form_ = f;     return *this; }
     open_builder& blank(const char* b)  { blank_ = b;    return *this; }
@@ -212,12 +222,12 @@ struct open_builder {
         const char* _form = form_ ? form_
                            : (strcasecmp(access_, "DIRECT") == 0 ? "UNFORMATTED" : "FORMATTED");
         _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                access_, _form, status_, action_,
+                                access_, _form, status_.c_str(), action_,
                                 blank_, position_, recl_, delim_, pad_);
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status
-                std::string _s = status_ ? status_ : "";
+                std::string _s = status_;
                 for (auto& _c : _s) _c = toupper((unsigned char)_c);
                 if (_s == "NEW") {
 #ifdef F2C_COMPILER_GFORTRAN
@@ -262,20 +272,30 @@ inline open_builder open() {
 // ═══════════════════════════════════════════════════════════════
 struct close_builder {
     int unit;
-    const char* status_ = nullptr;
+    std::string status_;
     mutable iostat_var iostat_ptr_;
 
     explicit close_builder(int u) : unit(u) {}
     close_builder(const close_builder&) = delete;
     close_builder& operator=(const close_builder&) = delete;
 
-    close_builder& status(const char* s) { status_ = s; return *this; }
+    close_builder& status(const char* s) { status_ = s ? s : ""; return *this; }
+
+    // Overload for fstring<N> — Fortran space-padded strings are not
+    // NUL-terminated; STATUS= values are compared with trailing blanks
+    // ignored (same pattern as the open_builder file()/status() overloads).
+    template<size_t N>
+    close_builder& status(const fstring<N>& s) {
+        status_.assign(s.data(), s.capacity());
+        while (!status_.empty() && status_.back() == ' ') status_.pop_back();
+        return *this;
+    }
 
     template<typename T>
     close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
     ~close_builder() {
-        units().close_unit(unit, status_);
+        units().close_unit(unit, status_.empty() ? nullptr : status_.c_str());
         iostat_ptr_.assign(0);
     }
 };

@@ -80,6 +80,7 @@ class _HirVarCollector:
         self._visit_expr(stmt.fmt_expr)
         self._visit_expr(stmt.rec)
         self._visit_expr(stmt.file_expr)
+        self._visit_expr(stmt.status_expr)
 
     def _visit_do_loop(self, stmt) -> None:
         """Collect the DO loop variable and bound/step/condition expressions.

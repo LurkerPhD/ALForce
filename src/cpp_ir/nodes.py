@@ -419,11 +419,15 @@ class CppOpenStmt(CppStatement):
     ``file`` holds string literal filenames (emitted with quotes).
     ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
     Only one should be set at a time; ``file_expr`` takes precedence.
+
+    ``status`` / ``status_expr`` follow the same literal/expression split for
+    the STATUS= specifier (F2018 R1209: scalar-default-char-expr).
     """
     unit: str = ""
     file: str = ""
     file_expr: Optional['CppExpression'] = None
     status: str = ""
+    status_expr: Optional['CppExpression'] = None
     access: str = ""
     form: str = ""
     recl: Optional[str] = None
@@ -439,9 +443,15 @@ class CppOpenStmt(CppStatement):
 
 @dataclass
 class CppCloseStmt(CppStatement):
-    """CLOSE statement."""
+    """CLOSE statement.
+
+    ``status`` holds the STATUS= string literal (emitted with quotes);
+    ``status_expr`` holds a character expression (emitted without quotes,
+    e.g. a variable).  ``status_expr`` takes precedence.
+    """
     unit: str = ""
     status: str = ""
+    status_expr: Optional['CppExpression'] = None
     iostat_var: Union[str, 'CppExpression'] = ""
     err_label: Optional[int] = None
 

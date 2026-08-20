@@ -596,7 +596,9 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
     elif stmt.file:
         parts.append(f'.file("{stmt.file}")' if '(' not in stmt.file
                      else f".file({stmt.file})")
-    if stmt.status:
+    if stmt.status_expr:
+        parts.append(f".status({stmt.status_expr.render()})")
+    elif stmt.status:
         parts.append(f'.status("{stmt.status}")')
     if stmt.access:
         parts.append(f'.access("{stmt.access}")')
@@ -630,7 +632,9 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
 def _emit_close(stmt: CppCloseStmt, lines: List[str], indent: int) -> None:
     """Emit a CLOSE statement."""
     I = "    " * indent
-    if stmt.status:
+    if stmt.status_expr:
+        lines.append(I + f'{_RN('close')}({stmt.unit}).status({stmt.status_expr.render()});')
+    elif stmt.status:
         lines.append(I + f'{_RN('close')}({stmt.unit}).status("{stmt.status}");')
     else:
         lines.append(I + f"{_RN('close')}({stmt.unit});")

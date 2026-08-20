@@ -1,0 +1,3 @@
+# Only main_sub.f is converted to C++; driver.f and shift_sub.f stay native
+# Fortran (mirrors CC_TITL.f90 converted while CSHIFT.f90 stays native).
+main_sub.f

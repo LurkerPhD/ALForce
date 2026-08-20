@@ -1,0 +1,5 @@
+# Only main.F90 is converted to C++; inc/GEN.F90.inc is a preprocessor include
+# that the pipeline cannot resolve (it lives in the separate inc/ subdirectory,
+# off the source dir and --include-dir) and therefore passes through into the
+# generated C++ verbatim.
+main.F90

@@ -1,0 +1,11 @@
+# gap_char_len_inquiry_3 — all three files converted to C++ (full-project
+# conversion mode, exactly the MYSTRAN edd pipeline that converts all sources
+# together so PENTIUM_II_KIND.f90 / SCONTR.f03 / DOF_TABLES.f90 / WRITE_TSET.f90
+# are all converted and the cross-file USE path applies).
+#
+# File names matter: the pipeline sorts sources by path and CharLenResolutionPass
+# resolves units in that order, so the consumer (dof_m.f90) must sort before
+# the provider (scontr_m.f90) to reproduce the WRITE_TSET DIFF.
+kind_m.f90
+scontr_m.f90
+dof_m.f90

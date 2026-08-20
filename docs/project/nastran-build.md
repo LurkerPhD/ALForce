@@ -21,6 +21,19 @@ pypy3 scripts_v2/edd_loop.py -c f2c_nastran95.json -a edd
 Incrementally replaces `.f` with `.cpp` files, one at a time.
 State tracked in `f2c_state.json`.
 
+> **NASTRAN-95 conversion is COMPLETE** (all 1846 stems PASS in `f2c_state.json`).
+> From now on the standard regression command is:
+>
+> ```bash
+> python3 scripts_v2/edd_loop.py --mode release --resume
+> ```
+>
+> `--resume` continues from the saved all-PASS state (validates the full mixed
+> build + benchmark); `--mode release` builds the release configuration
+> (matches the production benchmark baseline). Do not use `--fresh`/`--reset`
+> for routine regression — they wipe/re-mark state and force a full re-conversion.
+
+
 ### Single-File C++ Test
 
 ```bash

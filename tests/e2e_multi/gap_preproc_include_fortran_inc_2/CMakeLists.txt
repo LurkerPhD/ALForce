@@ -28,17 +28,21 @@ add_dependencies(all_fortran f2c_gap_preproc_include_fortran_inc_2_${FC_COMPILER
 # ── 2) Convert target (only main.F90) ──────────────────────────
 deepf2c_add_convert(gap_preproc_include_fortran_inc_2 main.F90)
 
-# ── 3) C++ executable — compile the generated main.cpp.  The source dir
-#         is on the include path so g++ really reads GEN.inc and fails on
-#         its Fortran syntax (reproduction of the MYSTRAN BUILD_FAIL).
+# ── 3) C++ executable — the pipeline now expands the angle-bracket
+#         #include <GEN.inc> in the preprocessor stage, so the generated
+#         main.cpp is a SUBROUTINE-only unit with no entry point.  The
+#         Fortran PROGRAM in driver.f90 provides the entry (same mixed-link
+#         pattern as gap_pexit / gap_alg11), mirroring how MYSTRAN links
+#         PRINT_BUILD_INFO into the binary.
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
-add_executable(f2c_gap_preproc_include_fortran_inc_2_cpp ${GENERATED_CPP})
+add_executable(f2c_gap_preproc_include_fortran_inc_2_cpp driver.f90 ${GENERATED_CPP})
 set_target_properties(f2c_gap_preproc_include_fortran_inc_2_cpp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_preproc_include_fortran_inc_2_cpp PRIVATE
     "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_gap_preproc_include_fortran_inc_2_cpp PRIVATE m)
+target_link_libraries(f2c_gap_preproc_include_fortran_inc_2_cpp PRIVATE m stdc++)
 add_dependencies(f2c_gap_preproc_include_fortran_inc_2_cpp f2c_gap_preproc_include_fortran_inc_2_convert)
 add_dependencies(all_cpp f2c_gap_preproc_include_fortran_inc_2_cpp)
 

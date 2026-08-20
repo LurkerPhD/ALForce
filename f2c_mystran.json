@@ -43,7 +43,8 @@
   ],
   "include_dirs": [
     "benchmarks/MYSTRAN/Source/INCLUDE",
-    "benchmarks/MYSTRAN/Source/Modules"
+    "benchmarks/MYSTRAN/Source/Modules",
+    "build_mystran/curr/src_overlay/Source/INCLUDE"
   ],
   "fc": "gfortran",
   "module_dirs": [

@@ -1,0 +1,5 @@
+# gap_char_len_inquiry_expr_abi — only consumer.f90 is converted to C++;
+# kind_m.f90 / scontr_m.f90 / dof_m.f90 and driver.f90 stay native Fortran,
+# exactly the WRITE_TSET.f90 / DOF_TABLES.f90 / SCONTR.f03 /
+# PENTIUM_II_KIND.f90 split in the MYSTRAN mixed build.
+consumer.f90

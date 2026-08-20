@@ -1,0 +1,14 @@
+# ALL files are passed to the pipeline conversion batch so that deepf2c
+# "sees" FMT_ES14_6.f90 as a project-internal callee and generates sub.cpp's
+# call to it as a C++->C++ call (no hidden string-length argument) — exactly
+# what happened to MYSTRAN's WRT_REAL_TO_CHAR_VAR.cpp.
+#
+# driver.f90 and sub.f90 are converted to C++; fmt.f90 stays native Fortran,
+# so the C++ caller really talks to the gfortran-compiled FMT_ES14_6_ at
+# runtime (mirrors WRITE_BAR.cpp/WRT_REAL_TO_CHAR_VAR.cpp calling the native
+# Fortran FMT_ES14_6).  ifs.f90 is converted only so the pipeline resolves
+# the explicit interface.
+driver.f90
+sub.f90
+fmt.f90
+ifs.f90

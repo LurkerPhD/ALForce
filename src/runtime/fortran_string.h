@@ -1392,6 +1392,7 @@ inline str_buf as_str_buf(const std::string& s) { return {s.data(), s.size()}; }
 inline str_buf as_str_buf(const char* s) {
     return s ? str_buf{s, std::strlen(s)} : str_buf{"", 0};
 }
+inline str_buf as_str_buf(const char& c) { return {&c, 1}; }
 inline str_buf as_str_buf(const fstring_view& s) { return {s.data(), s.len()}; }
 template<size_t N>
 inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }

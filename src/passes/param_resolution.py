@@ -282,3 +282,14 @@ class ParamTypeResolutionPass(Pass):
         # ── Resolve each param ──
         for hp in hu.params:
             self._resolve_one_param(hp, gs, declared_types, unit_implicit, ctx)
+
+        # ── Resolve ENTRY params too ──
+        # An ENTRY's dummies (e.g. the CHARACTER*8 KC added by
+        # ENTRY A42K8(A,B,KC)) are declared in this same unit scope, so
+        # the declaration-priority chain must resolve them too — otherwise
+        # a caller cannot know to pass the hidden CHARACTER length slot
+        # (NASTRAN-95 mis/bug.f: too few arguments to a42k8_).
+        for entry in getattr(hu, 'entries', []):
+            for hp in getattr(entry, 'params', []):
+                self._resolve_one_param(hp, gs, declared_types,
+                                        unit_implicit, ctx)

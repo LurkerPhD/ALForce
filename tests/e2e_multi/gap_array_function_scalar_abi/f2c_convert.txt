@@ -1,0 +1,10 @@
+# Both caller.f90 and arrfn.f90 are passed to the pipeline, mirroring the
+# MYSTRAN batch conversion where MITC4_CARTESIAN_LOCAL_BASIS.f90 is in the
+# same run_pipeline.py invocation as MITC_TRANSFORM_CONTRAVARIANT_TO_LOCAL.f90.
+# (Without the definition in the batch, the HIR gate rejects the caller with
+# cpp_type=None — a different failure mode than the production CRASHED.)
+#
+# In the mixed build arrfn.f90 stays native Fortran (see CMakeLists.txt), so
+# caller.cpp links against the gfortran array-function ABI and crashes.
+caller.f90
+arrfn.f90

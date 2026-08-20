@@ -291,6 +291,17 @@ struct close_builder {
         return *this;
     }
 
+    // Overload for fstring_view — CHARACTER*(*) assumed-length dummy
+    // argument (F2018 R1209: STATUS= is a scalar-default-char-expr, so a
+    // dummy argument of any length is legal here).  Same trailing-blank
+    // handling as the fstring<N> overload above; null view → empty status
+    // (mirrors the const char* overload and inquire_file_builder).
+    close_builder& status(const fstring_view& s) {
+        if (s.data()) status_.assign(s.data(), s.capacity());
+        while (!status_.empty() && status_.back() == ' ') status_.pop_back();
+        return *this;
+    }
+
     template<typename T>
     close_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 

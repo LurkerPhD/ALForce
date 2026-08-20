@@ -2265,9 +2265,13 @@ class FortranParser(_ExprMixin):
             elif tok.kind in (TokenKind.INTEGER_LIT, TokenKind.IDENTIFIER,
                               TokenKind.KEYWORD, TokenKind.OPERATOR) \
                     or (tok.kind == TokenKind.DELIMITER
-                        and tok.value == "("):
+                        and tok.value in ("(", ":")):
                 # CHARACTER(N) shorthand — the value may be a full
-                # specification expression (e.g. ``CHARACTER(10*JCARD_LEN)``).
+                # specification expression (e.g. ``CHARACTER(10*JCARD_LEN)``),
+                # or the bare ``:`` of a deferred length with the LEN=
+                # specifier omitted (``CHARACTER(:)`` == ``CHARACTER(LEN=:)``,
+                # F2018 7.4.4.2).  Both route through the shared
+                # ``_parse_len_value``, which returns -2 for ``:``.
                 val, ln, li, lx = self._parse_len_value()
                 char_len, length_name, length_inquiry = val, ln, li
                 if lx is not None:

@@ -652,8 +652,8 @@ struct arr {
     arr<T, 1> slice(range r0, range r1) {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int cnt0 = e0 - s0 + 1;
-        int cnt1 = e1 - s1 + 1;
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int cnt1 = (e1 - s1) / r1.step + 1;
         // Contiguous section (full row range, or a single column) → non-owning
         // view: Fortran passes it by reference, so writes (INTENT(OUT)/call
         // actuals) must reach the caller's storage, not a discarded temporary.
@@ -666,8 +666,8 @@ struct arr {
         }
         arr<T, 1> result(cnt0 * cnt1);
         int out_idx = 0;
-        for (int j = s1; j <= e1; ++j) {
-            for (int i = s0; i <= e0; ++i) {
+        for (int j = s1; j <= e1; j += r1.step) {
+            for (int i = s0; i <= e0; i += r0.step) {
                 int idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
                 if (_is_view()) {
                     result(++out_idx) = _view_ptr[idx];
@@ -685,9 +685,9 @@ struct arr {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
         int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
-        int cnt0 = e0 - s0 + 1;
-        int cnt1 = e1 - s1 + 1;
-        int cnt2 = e2 - s2 + 1;
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int cnt1 = (e1 - s1) / r1.step + 1;
+        int cnt2 = (e2 - s2) / r2.step + 1;
         // Contiguous section → non-owning view (see 2D slice).
         const int _starts[3] = {s0, s1, s2}, _ends[3] = {e0, e1, e2},
                   _steps[3] = {r0.step, r1.step, r2.step};
@@ -700,9 +700,9 @@ struct arr {
         }
         arr<T, 1> result(cnt0 * cnt1 * cnt2);
         int out_idx = 0;
-        for (int k = s2; k <= e2; ++k) {
-            for (int j = s1; j <= e1; ++j) {
-                for (int i = s0; i <= e0; ++i) {
+        for (int k = s2; k <= e2; k += r2.step) {
+            for (int j = s1; j <= e1; j += r1.step) {
+                for (int i = s0; i <= e0; i += r0.step) {
                     int idx = (k - _lb[2]) * _dims[1] * _dims[0]
                             + (j - _lb[1]) * _dims[0]
                             + (i - _lb[0]);
@@ -724,10 +724,10 @@ struct arr {
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
         int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
         int s3 = _range_start(r3, 3), e3 = _range_end(r3, 3);
-        int cnt0 = e0 - s0 + 1;
-        int cnt1 = e1 - s1 + 1;
-        int cnt2 = e2 - s2 + 1;
-        int cnt3 = e3 - s3 + 1;
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int cnt1 = (e1 - s1) / r1.step + 1;
+        int cnt2 = (e2 - s2) / r2.step + 1;
+        int cnt3 = (e3 - s3) / r3.step + 1;
         // Contiguous section → non-owning view (see 2D slice).
         const int _starts[4] = {s0, s1, s2, s3}, _ends[4] = {e0, e1, e2, e3},
                   _steps[4] = {r0.step, r1.step, r2.step, r3.step};
@@ -741,10 +741,10 @@ struct arr {
         }
         arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
         int out_idx = 0;
-        for (int l = s3; l <= e3; ++l) {
-            for (int k = s2; k <= e2; ++k) {
-                for (int j = s1; j <= e1; ++j) {
-                    for (int i = s0; i <= e0; ++i) {
+        for (int l = s3; l <= e3; l += r3.step) {
+            for (int k = s2; k <= e2; k += r2.step) {
+                for (int j = s1; j <= e1; j += r1.step) {
+                    for (int i = s0; i <= e0; i += r0.step) {
                         int idx = (l - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
                                 + (k - _lb[2]) * _dims[1] * _dims[0]
                                 + (j - _lb[1]) * _dims[0]

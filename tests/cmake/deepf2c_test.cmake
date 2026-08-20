@@ -153,6 +153,18 @@ function(deepf2c_pipeline_cmd out_var name source_files gen_dir work_dir)
         "--include-dir" "${F2C_PROJ_ROOT}/tests"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/e2e_single"
         "--include-dir" "${F2C_PROJ_ROOT}/tests/include")
+    # Expose the test dir's own include layout to the pipeline, mirroring
+    # the -I paths the Fortran compiler receives (deepf2c_setup adds the
+    # source dir and its include/ subdir; per-test targets declare extra
+    # dirs such as inc/ via target_include_directories).  Without them a
+    # #include of a Fortran-syntax .inc would pass through into the
+    # generated C++ and g++ would compile the Fortran code.
+    if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        list(APPEND cmd "--include-dir" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    endif()
+    if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/inc")
+        list(APPEND cmd "--include-dir" "${CMAKE_CURRENT_SOURCE_DIR}/inc")
+    endif()
     set(${out_var} "${cmd}" PARENT_SCOPE)
 endfunction()
 

@@ -1137,6 +1137,68 @@ inline void getarg(f2c_integer idx, fstring<N>& buf) {
     getarg(idx, fstring_view(buf.data(), buf.capacity()));
 }
 
+// ── GET_COMMAND_ARGUMENT — Fortran 2003 command-line intrinsic ──
+// F2018 16.9.73; semantics verified against gfortran 13
+// (libgfortran/intrinsics/args.c).  NUMBER is 0-based (0 = program name).
+// VALUE is blank-padded with the argument string; LENGTH receives the
+// argument's string length (0 when the argument does not exist); STATUS is
+// 0 on success, -1 when VALUE is too short, or 42 (gfortran's
+// processor-defined failure code) when NUMBER is out of range.
+inline void get_command_argument(f2c_integer number,
+                                 fstring_view value,
+                                 f2c_integer& length,
+                                 f2c_integer& status) {
+    f2c_integer stat = 0;
+    size_t arglen = 0;
+    const bool valid = number >= 0 && number < _f2c_argc && _f2c_argv != nullptr;
+    if (valid) {
+        arglen = std::strlen(_f2c_argv[number]);
+    } else {
+        stat = 42;
+    }
+    if (value.capacity() < 1) {
+        stat = 42;
+    } else {
+        std::memset(value.data(), ' ', value.capacity());
+    }
+    if (valid && value.capacity() >= 1) {
+        const size_t copy = arglen < value.capacity() ? arglen : value.capacity();
+        std::memcpy(value.data(), _f2c_argv[number], copy);
+        if (arglen > value.capacity()) {
+            stat = -1;
+        }
+    }
+    length = static_cast<f2c_integer>(arglen);
+    status = stat;
+}
+
+// fstring<N>& overloads (one per present optional argument, mirroring
+// get_environment_variable): the generated call passes fstring variables
+// directly, so the fixed length N is known at compile time.
+template<size_t N>
+inline void get_command_argument(f2c_integer number,
+                                 fstring<N>& value,
+                                 f2c_integer& length,
+                                 f2c_integer& status) {
+    get_command_argument(number, fstring_view(value.data(), value.capacity()),
+                         length, status);
+}
+
+template<size_t N>
+inline void get_command_argument(f2c_integer number,
+                                 fstring<N>& value,
+                                 f2c_integer& length) {
+    f2c_integer status = 0;
+    get_command_argument(number, value, length, status);
+}
+
+template<size_t N>
+inline void get_command_argument(f2c_integer number, fstring<N>& value) {
+    f2c_integer length = 0;
+    f2c_integer status = 0;
+    get_command_argument(number, value, length, status);
+}
+
 // ── SYSTEM — Fortran SYSTEM intrinsic ────────────────────────────
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().

@@ -193,6 +193,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "CPU_TIME":    "f2c::cpu_time",
     "GETENV":      "f2c::getenv",
     "GET_ENVIRONMENT_VARIABLE": "f2c::get_environment_variable",
+    "GET_COMMAND_ARGUMENT": "f2c::get_command_argument",
     "RANDOM_NUMBER": "f2c::random_number",
     "DATE_AND_TIME": "f2c::date_and_time",
     "ITIME":       "f2c::itime",
@@ -270,6 +271,7 @@ BUILTIN_ARG_STRATEGY = {
     "itime":          "addr_for_scalar",
     "idate":          "addr_for_scalar",
     "getarg":         "passthrough",
+    "get_command_argument": "passthrough",
 }
 
 

@@ -2293,7 +2293,8 @@ class FortranParser(_ExprMixin):
 
         Returns ``(char_len, length_name, length_inquiry, length_expr)``:
           - ``char_len``       — folded integer length (0 = unresolved/absent,
-                                 -1 = assumed length)
+                                 -1 = assumed length, -2 = deferred length
+                                 ``LEN=:`` / ``*(:)``)
           - ``length_name``    — single unresolved length symbol
           - ``length_inquiry`` — True when the value is ``LEN(sym)``
           - ``length_expr``    — unresolved specification expression (an AST
@@ -2303,6 +2304,11 @@ class FortranParser(_ExprMixin):
         if self.peek().kind == TokenKind.OPERATOR and self.peek().value == '*':
             self.advance()  # assumed length
             return -1, "", False, None
+        if self.peek().kind == TokenKind.DELIMITER and self.peek().value == ':':
+            # Deferred length (``LEN=:`` / ``*(:)``) — the length type
+            # parameter is deferred until ALLOCATE(CHARACTER(LEN=expr) :: var).
+            self.advance()
+            return -2, "", False, None
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "LEN":
             # LEN(sym) — the CHARACTER length of sym.
@@ -2520,6 +2526,7 @@ class FortranParser(_ExprMixin):
         if var_type not in _meta_types:
             decl.fortran_type = FortranType.from_decl(
                 var_type, kind, length, decl.dimension,
+                deferred=decl.length_deferred,
             )
             # Also annotate each variable with the declaration-level type
             decl_base = var_type
@@ -2528,6 +2535,7 @@ class FortranParser(_ExprMixin):
             for _vi in decl.variables:
                 _vi.fortran_type = FortranType.from_decl(
                     decl_base, decl_kind, _vi.char_len or decl_len, _vi.dimension,
+                    deferred=decl.length_deferred,
                 )
 
     def parse_declaration(self) -> Declaration:
@@ -2556,16 +2564,23 @@ class FortranParser(_ExprMixin):
         length_name = ""
         length_inquiry = False
         length_expr = None
+        length_deferred = False
         if var_type == "CHARACTER":
             (length, length_name, length_inquiry,
              length_expr) = self._parse_character_length(var_type)
+            if length == -2:
+                # CHARACTER(LEN=:) — deferred length type parameter.  Normalize
+                # to the semantic marker (length stays 0 = not yet allocated).
+                length = 0
+                length_deferred = True
 
         kind, kind_name = self._parse_type_kind(var_type)
 
         decl = Declaration(var_type=var_type, kind=kind, kind_name=kind_name,
                            length=length, length_name=length_name,
                            length_inquiry=length_inquiry,
-                           length_expr=length_expr)
+                           length_expr=length_expr,
+                           length_deferred=length_deferred)
 
         # Handle F90 attributes before ::
         captured_attrs = self._capture_declaration_attributes(decl)
@@ -2707,12 +2722,18 @@ class FortranParser(_ExprMixin):
                 # assumed-length, matching the parenthesized ``(LEN=...)``
                 # path.
                 val, ln, li, lx = self._parse_len_value()
-                var_len = val
-                if lx is not None:
-                    decl.length_expr = lx
+                if val == -2:
+                    # ``*(:)`` — deferred length type parameter (variable-level
+                    # spelling of CHARACTER(LEN=:)).
+                    decl.length_deferred = True
+                    var_len = 0
                 else:
-                    decl.length_name = ln
-                    decl.length_inquiry = li
+                    var_len = val
+                    if lx is not None:
+                        decl.length_expr = lx
+                    else:
+                        decl.length_name = ln
+                        decl.length_inquiry = li
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return var_len
@@ -3771,11 +3792,17 @@ class FortranParser(_ExprMixin):
     # ── ALLOCATE / DEALLOCATE ──────────────────────────────────
 
     def parse_allocate(self) -> Allocate:
-        """Parse ALLOCATE statement: ALLOCATE(var(sizes), ... [, STAT=status])"""
+        """Parse ALLOCATE statement: ALLOCATE(var(sizes), ... [, STAT=status])
+
+        Also handles the type-spec form ``ALLOCATE(CHARACTER(LEN=expr) ::
+        var, ...)`` where the CHARACTER length applies to every allocation
+        target in the list.
+        """
         self.advance()  # consume ALLOCATE
         self.expect(TokenKind.DELIMITER, "(")
         allocations = []
         stat_var = ""
+        char_len = None
         while not self.match(TokenKind.DELIMITER, ")"):
             # Check for STAT=
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD) and \
@@ -3784,10 +3811,17 @@ class FortranParser(_ExprMixin):
                 self.expect(TokenKind.OPERATOR, "=")
                 stat_var = str(self.advance().value)
                 break
+            # ``CHARACTER(LEN=expr) ::`` type-spec: one per ALLOCATE, before
+            # the allocation list; its length applies to every target.
+            if char_len is None:
+                ts_len = self._try_parse_allocate_type_spec()
+                if ts_len is not None:
+                    char_len = ts_len
+                    continue
             item = self._parse_allocate_item()
             if item is not None:
                 allocations.append({"name": item[0], "shape": item[1],
-                                    "target": item[2]})
+                                    "target": item[2], "char_len": char_len})
             elif self._skip_allocate_unknown():
                 break
             else:
@@ -3797,6 +3831,70 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
         return Allocate(allocations=allocations, stat_var=stat_var)
+
+    def _try_parse_allocate_type_spec(self) -> Optional[Any]:
+        """Parse an ALLOCATE type-spec ``CHARACTER(LEN=expr) ::``.
+
+        Returns the CHARACTER length expression AST node when the statement
+        uses the ``type-spec :: alloc-list`` form, or None when the current
+        position is not a CHARACTER type-spec (the caller then falls back to
+        the plain allocation-item path).  On success consumes the type-spec
+        and the ``::``; on failure restores the token position.
+        """
+        tok = self.peek()
+        if tok.kind not in (TokenKind.KEYWORD, TokenKind.IDENTIFIER):
+            return None
+        if tok.value.upper() != "CHARACTER":
+            return None
+        save = self.pos
+        self.advance()  # CHARACTER
+        if not self.match(TokenKind.DELIMITER, "("):
+            self.pos = save
+            return None
+        self.advance()  # (
+        if self.peek().kind in (TokenKind.EOF, TokenKind.EOL):
+            self.pos = save
+            return None
+        length_expr = None
+        if self.peek().kind == TokenKind.KEYWORD \
+                and self.peek().value.upper() == "LEN":
+            self.advance()  # LEN
+            if self.match(TokenKind.OPERATOR, "="):
+                self.advance()  # =
+                length_expr = self.parse_expression()
+            elif self.match(TokenKind.DELIMITER, "("):
+                # LEN(sym) — the CHARACTER length of sym.
+                self.advance()  # (
+                sym = ""
+                if self.peek().kind in (TokenKind.IDENTIFIER,
+                                        TokenKind.KEYWORD):
+                    sym = self.advance().value
+                if self.match(TokenKind.DELIMITER, ")"):
+                    self.advance()
+                length_expr = FunctionCall(
+                    name="len", args=[Identifier(name=sym)])
+            else:
+                self.pos = save
+                return None
+        else:
+            length_expr = self.parse_expression()
+        if length_expr is None:
+            self.pos = save
+            return None
+        if not self.match(TokenKind.DELIMITER, ")"):
+            self.pos = save
+            return None
+        self.advance()  # )
+        # ``::`` — two colon delimiters.
+        if not (self.match(TokenKind.DELIMITER, ":")
+                and self.pos + 1 < len(self.tokens)
+                and self.tokens[self.pos + 1].kind == TokenKind.DELIMITER
+                and self.tokens[self.pos + 1].value == ":"):
+            self.pos = save
+            return None
+        self.advance()
+        self.advance()
+        return length_expr
 
     def _parse_allocate_item(self) -> Optional[tuple]:
         """Parse one ALLOCATE item (varname / varname(shape) / v%name(shape)).

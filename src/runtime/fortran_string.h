@@ -687,7 +687,154 @@ private:
     size_t len_;
 };
 
+// ── Deferred-length (dynamic) Fortran string ──────────────────
+// CHARACTER(LEN=:), ALLOCATABLE — the length type parameter is deferred
+// until the variable is allocated via
+//   ALLOCATE(CHARACTER(LEN=expr) :: var)
+// Fortran semantics: the length is fixed once allocated; assignment copies
+// the source and pads with spaces / truncates to that length, exactly like
+// a fixed-length CHARACTER of the allocated size.  Owning dynamic storage
+// (unlike fstring_view, which is a non-owning view of caller storage).
+
+class fstring_dyn {
+public:
+    fstring_dyn() = default;
+
+    explicit fstring_dyn(size_t n) { resize(n); }
+
+    // ALLOCATE(CHARACTER(LEN=n) :: var) — set the declared length.  The
+    // content is undefined after ALLOCATE; space-fill so LEN_TRIM()/TRIM()
+    // behave like an empty string (Fortran's space-padding convention).
+    void resize(size_t n) { data_.assign(n, ' '); }
+
+    // LEN() — current declared length
+    size_t len() const { return data_.size(); }
+    size_t size() const { return data_.size(); }
+    size_t capacity() const { return data_.size(); }
+
+    // LEN_TRIM() — length without trailing spaces
+    size_t len_trim() const {
+        size_t i = data_.size();
+        while (i > 0 && data_[i-1] == ' ') i--;
+        return i;
+    }
+
+    // TRIM() — trimmed copy (std::string, matching f2c::trim(fstring<N>))
+    std::string trim() const {
+        return std::string(data_.data(), len_trim());
+    }
+
+    const char* data() const { return data_.data(); }
+    char* data() { return &data_[0]; }
+
+    // 1-based indexing (Fortran convention)
+    char& operator()(size_t i) { return data_[i - 1]; }
+    char operator()(size_t i) const { return data_[i - 1]; }
+
+    // 0-based indexing (generated-code compatibility)
+    char& operator[](size_t i) { return data_[i]; }
+    char operator[](size_t i) const { return data_[i]; }
+
+    // Substring: s(i:j) — 1-based, inclusive
+    std::string substr(size_t i, size_t j) const {
+        if (i < 1) i = 1;
+        if (j > data_.size()) j = data_.size();
+        if (i > j) return "";
+        return std::string(data_.data() + (i - 1), j - i + 1);
+    }
+
+    // s(i:) — from i to end
+    std::string substr_from(size_t i) const {
+        return substr(i, data_.size());
+    }
+
+    // ── Fortran assignment: copy src, pad/truncate to this length ──
+
+    void assign(const char* s, size_t n) {
+        size_t copy = n < data_.size() ? n : data_.size();
+        if (copy > 0) std::memcpy(&data_[0], s, copy);
+        if (copy < data_.size())
+            std::memset(&data_[0] + copy, ' ', data_.size() - copy);
+    }
+
+    template<size_t M>
+    fstring_dyn& operator=(const fstring<M>& rhs) {
+        assign(rhs.data(), rhs.capacity());
+        return *this;
+    }
+
+    fstring_dyn& operator=(const fstring_view& rhs) {
+        assign(rhs.data(), rhs.len());
+        return *this;
+    }
+
+    fstring_dyn& operator=(const char* s) {
+        assign(s, s ? std::strlen(s) : 0);
+        return *this;
+    }
+
+    fstring_dyn& operator=(const std::string& s) {
+        assign(s.data(), s.size());
+        return *this;
+    }
+
+    fstring_dyn& operator=(char c) {
+        if (data_.size() > 0) {
+            std::memset(&data_[0], ' ', data_.size());
+            data_[0] = c;
+        }
+        return *this;
+    }
+
+    fstring_dyn& operator=(const fstring_dyn&) = default;
+
+    // ── Substring assignment: s(lo:hi) = src ──
+
+    void write_substr(size_t lo, size_t hi, const char* src, size_t src_len) {
+        if (!src) return;
+        if (lo < 1) lo = 1;
+        if (hi > data_.size()) hi = data_.size();
+        if (lo > hi) return;
+        size_t range = hi - lo + 1;
+        size_t copy = src_len < range ? src_len : range;
+        std::memmove(&data_[lo - 1], src, copy);
+        if (copy < range)
+            std::memset(&data_[lo - 1] + copy, ' ', range - copy);
+    }
+
+    template<size_t M>
+    void write_substr(size_t lo, size_t hi, const fstring<M>& other) {
+        write_substr(lo, hi, other.data(), other.capacity());
+    }
+
+    void write_substr(size_t lo, size_t hi, const std::string& s) {
+        write_substr(lo, hi, s.data(), s.size());
+    }
+
+    // ── Fortran lexical comparison (space-padded) ──
+
+    bool operator==(const fstring_dyn& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data_.data(), rhs.data_.size()) == 0;
+    }
+    bool operator!=(const fstring_dyn& rhs) const { return !(*this == rhs); }
+    bool operator<(const fstring_dyn& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data_.data(), rhs.data_.size()) < 0;
+    }
+    bool operator<=(const fstring_dyn& rhs) const { return !(rhs < *this); }
+    bool operator>(const fstring_dyn& rhs) const { return rhs < *this; }
+    bool operator>=(const fstring_dyn& rhs) const { return !(*this < rhs); }
+
+    // Implicit conversion to const char* (for passing to C functions)
+    operator const char*() const { return data_.data(); }
+
+private:
+    std::string data_;
+};
+
 // ── Assignment from fstring_view to fstring<N> (Fortran: str = char_star_param) ──
+
 template<size_t N>
 inline fstring<N>& assign(fstring<N>& dst, const fstring_view& src) {
     std::memset(dst.data(), ' ', N);
@@ -1011,13 +1158,20 @@ template<size_t N>
 inline size_t len_trim(const fstring<N>& s) {
     return s.len_trim();
 }
+inline size_t len_trim(const fstring_dyn& s) {
+    return s.len_trim();
+}
 
 // ── LEN() — Fortran LEN intrinsic ──
 // Returns the declared/actual length of a character variable.
 // For fstring<N>: compile-time constant N.
+// For fstring_dyn: runtime length set by ALLOCATE.
 // For fstring_view: runtime length from hidden parameter.
 // Fallback for const char*: strlen (for compatibility).
 inline f2c_len len(const fstring_view& s) {
+    return static_cast<f2c_len>(s.capacity());
+}
+inline f2c_len len(const fstring_dyn& s) {
     return static_cast<f2c_len>(s.capacity());
 }
 template<size_t N>
@@ -1372,6 +1526,9 @@ inline void itime(void* m) {
 inline fstring_view trim(const fstring_view& s) {
     return s.trim();
 }
+inline std::string trim(const fstring_dyn& s) {
+    return s.trim();
+}
 template<size_t N>
 inline std::string trim(const fstring<N>& s) {
     return std::string(s.data(), s.len_trim());
@@ -1394,6 +1551,7 @@ inline str_buf as_str_buf(const char* s) {
 }
 inline str_buf as_str_buf(const char& c) { return {&c, 1}; }
 inline str_buf as_str_buf(const fstring_view& s) { return {s.data(), s.len()}; }
+inline str_buf as_str_buf(const fstring_dyn& s) { return {s.data(), s.len()}; }
 template<size_t N>
 inline str_buf as_str_buf(const fstring<N>& s) { return {s.data(), N}; }
 

@@ -207,6 +207,11 @@ def fstring_type_name(length: int) -> str:
     return f"f2c::fstring<{length}>"
 
 
+def fstring_dyn_type_name() -> str:
+    """C++ runtime type name for a deferred-length (dynamic) Fortran string."""
+    return "f2c::fstring_dyn"
+
+
 def fstring_view_type_name() -> str:
     """C++ runtime type name for an assumed-length string view."""
     return "f2c::fstring_view"
@@ -367,6 +372,11 @@ def _map_character_type(ft: FortranType) -> CppStringType:
     m = re.match(r'CHARACTER\*(\d+)', base)
     if m:
         return CppStringType(length=int(m.group(1)))
+    # CHARACTER(LEN=:) — deferred length type parameter (allocatable/pointer):
+    # the length is set at ALLOCATE time, so no compile-time length exists.
+    # Renders f2c::fstring_dyn, whose capacity comes from ALLOCATE.
+    if ft.deferred:
+        return CppStringType(length=0, deferred=True)
     # Bare CHARACTER or CHARACTER*(*) → length from ft or default 1.
     if ft.length < 0:
         # CHARACTER*(*) — assumed-length (dynamic); use length=0 so call_site
@@ -418,7 +428,8 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
             if m_kind:
                 elem_kind = int(m_kind.group(2))
         elem_ft = FortranType(base=clean_base, kind=elem_kind,
-                              length=ft.length)
+                              length=ft.length,
+                              deferred=ft.deferred)
     elem_cpp = _map_type(elem_ft, flags)
     # Convert dimensions to string extents.
     extents = []
@@ -461,6 +472,8 @@ def _cpp_type_to_name(t: CppType) -> str:
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
+        if t.deferred:
+            return fstring_dyn_type_name()
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = _cpp_type_to_name(t.element_type)

@@ -29,10 +29,12 @@ def type_to_string(t: CppType) -> str:
     """
     # Lazy import: abi is imported by cpp_ir.emitter during package init,
     # while type_mapping imports cpp_ir — a module-level import would cycle.
-    from src.type_mapping import fstring_type_name, arr_type_name
+    from src.type_mapping import fstring_type_name, fstring_dyn_type_name, arr_type_name
     if isinstance(t, CppFundamentalType):
         return t.name
     if isinstance(t, CppStringType):
+        if t.deferred:
+            return fstring_dyn_type_name()
         return fstring_type_name(t.length)
     if isinstance(t, CppArrayType):
         elem = type_to_string(t.element_type)

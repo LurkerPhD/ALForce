@@ -331,6 +331,10 @@ class HirDeclaration(HirStmt):
                                            # could not be folded at parse time —
                                            # resolved by CharLenResolutionPass,
                                            # mirroring ``length_name``.
+    length_deferred: bool = False          # True for CHARACTER(LEN=:) — the
+                                           # length type parameter is deferred
+                                           # (allocatable/pointer); the length is
+                                           # set at ALLOCATE(CHARACTER(LEN=expr)).
     # True when var_type is an attribute/statement keyword, NOT a Fortran
     # type (PARAMETER / COMMON / DIMENSION / SAVE / EXTERNAL / NAMELIST /
     # IMPLICIT).  Computed once at AST→HIR time (the single Fortran-keyword
@@ -541,10 +545,16 @@ class HirAllocation:
     to — needed when the allocated object is not a bare name but a member
     chain such as ``eig_params(1)%eigen_val`` (ALLOCATE of a derived-type
     member array).  ``name`` remains the historical bare-name form.
+
+    ``char_len`` (optional) carries the type-spec length of
+    ``ALLOCATE(CHARACTER(LEN=expr) :: var)`` — the allocated CHARACTER
+    length of a deferred-length allocatable string.  Lowering emits it as
+    the ``resize`` argument (the array-shape analogue for characters).
     """
     name: str = ""
     shape: List[HirExpr] = field(default_factory=list)
     target: HirExpr = None
+    char_len: HirExpr = None
 
 
 @dataclass

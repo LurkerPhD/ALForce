@@ -1018,6 +1018,8 @@ class FortranASTToHIRPass(Pass):
                 shape=[self._convert_expr(s) for s in a.get("shape", [])],
                 target=self._convert_expr(a.get("target"))
                 if a.get("target") else None,
+                char_len=self._convert_expr(a.get("char_len"))
+                if a.get("char_len") else None,
             ))
         return HirAllocate(allocations=allocs,
                            stat_var=node.get("stat_var", ""), label=label)
@@ -1403,6 +1405,7 @@ class FortranASTToHIRPass(Pass):
             length_name=node.get("length_name", ""),
             length_inquiry=bool(node.get("length_inquiry", False)),
             length_expr=length_expr,
+            length_deferred=bool(node.get("length_deferred", False)),
             common_name=node.get("common_name", ""),
             implicit_rules=dict(node.get("implicit_rules", {})),
             attributes=list(node.get("attributes", [])),
@@ -1543,6 +1546,7 @@ class FortranASTToHIRPass(Pass):
         )
         kind = node.get("kind", 0) or vi.get("kind", 0)
         raw_length = node.get("length", 0)
+        raw_dims = vi.get("dimension", [])
         if vt_upper == "CHARACTER":
             # Variable-level char_len is authoritative (CHARACTER s*8 /
             # CHARACTER*8 s).  Assumed-length (char_len < 0) has no concrete
@@ -1551,6 +1555,17 @@ class FortranASTToHIRPass(Pass):
             # so a CHARACTER array keeps its rank/extents — the same authority
             # INTEGER/REAL arrays use (gap_module_char_array_index).
             cl = vi.get("char_len", 0) or node.get("length", 0)
+            if node.get("length_deferred") or cl == -2:
+                # CHARACTER(LEN=:) — deferred-length allocatable/pointer
+                # string.  The length is set at ALLOCATE time, so the type
+                # carries the deferred marker (f2c::fstring_dyn) instead of a
+                # compile-time width.  Route through the shared
+                # fortran_to_cpp_type mapping so a CHARACTER array keeps its
+                # rank/extents with a deferred element type.
+                raw_length = 0
+                ft_obj = FortranType.from_decl(
+                    var_type, kind, raw_length, raw_dims, deferred=True)
+                return fortran_to_cpp_type(ft_obj, flags)
             if cl < 0:
                 return None
             raw_length = cl if cl > 0 else 1  # bare CHARACTER → character*1
@@ -1559,7 +1574,6 @@ class FortranASTToHIRPass(Pass):
         # never the raw symbolic dimension list — a non-constexpr extent
         # reference breaks the C++ array declaration (MYSTRAN PARAMS.f90
         # ``EPSIL(MEPSIL)``).
-        raw_dims = vi.get("dimension", [])
         if dims and len(dims) == len(raw_dims):
             # dims are HirDim nodes — convert to the raw-list shape
             # (int, symbolic string, ":" or [lo, hi] range) that

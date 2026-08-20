@@ -1503,6 +1503,15 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
                 stmts.append(CppExprStmt(expr_obj=CppMethodCall(
                     target=tgt, method="resize", args=dim_exprs)))
                 continue
+        # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
+        # deferred-length allocatable string: the type-spec length is the
+        # resize argument, exactly as the array shape is for arrays.
+        if alloc.char_len is not None:
+            len_expr = lower_expr(alloc.char_len, ctx) or CppLiteral(value="0")
+            safe_name = alloc.name.lower().replace('%', '.')
+            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+                name=f"{safe_name}.resize", args=[len_expr])))
+            continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: the defining module stays native Fortran, so the ALLOCATE
         # targets its Fortran array descriptor (f2c::fortran_array).  Lower to

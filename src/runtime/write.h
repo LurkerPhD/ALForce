@@ -1083,6 +1083,15 @@ template<typename T> struct is_fstring : std::false_type {};
 template<size_t N> struct is_fstring<fstring<N>> : std::true_type {};
 template<> struct is_fstring<fstring_view> : std::true_type {};
 
+// fstring_dyn (deferred-length allocatable CHARACTER) has the same
+// read-only surface (data()/capacity()/len()) as fstring<N>, so it shares
+// the output paths.  It is deliberately NOT folded into is_fstring: the
+// I/O READ paths (io.h) write through data() with a fixed capacity, which
+// is safe for fstring<N>'s raw buffer but would overflow a fstring_dyn's
+// owning std::string storage.
+template<typename T> struct is_fstring_dyn : std::false_type {};
+template<> struct is_fstring_dyn<fstring_dyn> : std::true_type {};
+
 // ── Trait: detect types with size() and operator[] ───────────
 template<typename T, typename = void>
 struct has_size_and_bracket : std::false_type {};
@@ -1092,7 +1101,8 @@ struct has_size_and_bracket<T, std::void_t<
     decltype(std::declval<const T&>()[0])
 >> : std::bool_constant<
     !std::is_same_v<std::decay_t<T>, std::string> &&
-    !is_fstring<std::decay_t<T>>::value
+    !is_fstring<std::decay_t<T>>::value &&
+    !is_fstring_dyn<std::decay_t<T>>::value
   > {};
 
 template<typename T>
@@ -1987,7 +1997,8 @@ struct write_builder {
                 else
                     fprintf(fp, fmt_spec.c_str(), val);
             }
-            else if constexpr (is_fstring<std::decay_t<T>>::value) {
+            else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                               is_fstring_dyn<std::decay_t<T>>::value) {
                 // Fortran CHARACTER: respect format width for A format
                 // Extract width from fmt_spec (e.g., "%2s" → width=2)
                 int _spec_w = 0;
@@ -2175,7 +2186,8 @@ struct write_builder {
                 est = strlen(val) + 1;  // string content (bytes) + leading space
             else if constexpr (std::is_same<est_type, std::string>::value)
                 est = val.size() + 1;  // string content (bytes) + leading space
-            else if constexpr (is_fstring<est_type>::value)
+            else if constexpr (is_fstring<est_type>::value ||
+                               is_fstring_dyn<est_type>::value)
                 est = val.len();  // full width including trailing spaces
             else if constexpr (std::is_same<est_type, f2c_real>::value)
 #ifdef F2C_REAL_IS_DOUBLE
@@ -2221,8 +2233,9 @@ struct write_builder {
             } else
                 write_default_fp(fp, val);
             prev_char = true;
-        } else if constexpr (is_fstring<std::decay_t<T>>::value) {
-            // fstring<N>: check DELIM setting from unit info
+        } else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                             is_fstring_dyn<std::decay_t<T>>::value) {
+            // fstring<N> / fstring_dyn: check DELIM setting from unit info
             std::string delim;
             if (unit_num > 0) {
                 try { delim = units().get_info(unit_num).delim; } catch (...) {}
@@ -3366,6 +3379,14 @@ struct sprintf_list_builder {
         return *this;
     }
     sprintf_list_builder& operator,(const f2c::fstring_view& val) {
+        size_t et = val.len_trim();
+        if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
+        if (et > 0) memcpy(_buf + _pos, val.data(), et);
+        _pos += et;
+        _buf[_pos] = '\0';
+        return *this;
+    }
+    sprintf_list_builder& operator,(const f2c::fstring_dyn& val) {
         size_t et = val.len_trim();
         if (et > sizeof(_buf) - _pos - 1) et = sizeof(_buf) - _pos - 1;
         if (et > 0) memcpy(_buf + _pos, val.data(), et);

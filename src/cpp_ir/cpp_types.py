@@ -134,6 +134,8 @@ class CppArrayType(CppType):
 class CppStringType(CppType):
     """Fixed-length C++ string type (``f2c::string<N>``)."""
     length: int = 1  # CHARACTER length (1 by default)
+    deferred: bool = False  # True for CHARACTER(LEN=:) — deferred-length
+                            # allocatable/pointer; renders f2c::fstring_dyn
 
 
 # ── Pointer types ───────────────────────────────────────────────────

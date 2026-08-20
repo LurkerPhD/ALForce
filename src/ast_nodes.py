@@ -167,6 +167,8 @@ class FortranType:
     base: str = ""             # INTEGER, REAL, DOUBLE PRECISION, COMPLEX, LOGICAL, CHARACTER, TYPE(name)
     kind: int = 0              # KIND value (0 = default)
     length: int = 0            # CHARACTER length
+    deferred: bool = False     # True for CHARACTER(LEN=:) — the length type
+                               # parameter is deferred (allocatable/pointer)
     is_array: bool = False
     dimensions: list = field(default_factory=list)
 
@@ -176,6 +178,7 @@ class FortranType:
             "base": self.base,
             "kind": self.kind,
             "length": self.length,
+            "deferred": self.deferred,
             "is_array": self.is_array,
             "dimensions": list(self.dimensions),
         }
@@ -209,13 +212,15 @@ class FortranType:
 
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
-                  dimension: list = None) -> 'FortranType':
+                  dimension: list = None, deferred: bool = False) -> 'FortranType':
         """Create from legacy Declaration fields, returning the best subtype."""
         upper = var_type.upper()
         is_arr = bool(dimension)
         dims = list(dimension) if dimension else []
         if upper == "CHARACTER":
-            return CharacterType(base="CHARACTER", length=length, is_array=is_arr, dimensions=dims)
+            return CharacterType(base="CHARACTER", length=length,
+                                 deferred=deferred, is_array=is_arr,
+                                 dimensions=dims)
         if upper.startswith("TYPE("):
             return DerivedType(base=var_type, is_array=is_arr, dimensions=dims)
         if is_arr:
@@ -292,6 +297,9 @@ class Declaration(ASTNode):
                              # constants, e.g. ``10*JCARD_LEN``) that could not be
                              # folded at parse time.  Resolved by
                              # CharLenResolutionPass, mirroring ``length_name``.
+    length_deferred: bool = False  # True for CHARACTER(LEN=:) — the length type
+                             # parameter is deferred (allocatable/pointer); the
+                             # length is set at ALLOCATE(CHARACTER(LEN=expr)).
     variables: list = field(default_factory=list)  # list of VariableInfo
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block

@@ -24,6 +24,15 @@ This pass is pure analysis + a targeted type fixup, mirroring
 ``KindResolutionPass`` (which does the same for KIND selectors): it reads the
 scoped symbol table / external-module map (the semantic authority for "what does
 this name denote") and never re-derives symbol information from the HIR.
+
+A ``LEN(sym)`` inquiry may depend on *sym*'s own CHARACTER length, which can
+itself be a specification expression resolved by this pass (e.g.
+``CHARACTER(LEN(TSET_CHR_LEN))`` with ``CHARACTER(2*BYTE) :: TSET_CHR_LEN``,
+BYTE a USE-imported named constant).  Because the pipeline visits units in
+path order, the consumer may be processed before the provider; resolution is
+therefore iterated to a fixed point — declarations whose LEN() target is not
+finalized yet keep their marker and are retried on the next round — so the
+resolved lengths never depend on unit processing order.
 """
 
 from __future__ import annotations
@@ -53,26 +62,118 @@ class CharLenResolutionPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         gs = ctx.global_symbols
-        for hu in ctx.hir_units:
-            # ``_retype_symbol`` keeps the scoped symbol table in sync with
-            # the resolved declaration length; it must resolve the
-            # unit-scoped symbols, so set the current unit per unit (same as
-            # KindResolutionPass) — without it ``gs.get`` only sees the
-            # global scope and the length-1 placeholder survives on the
-            # unit symbol, feeding a wrong hidden length to call lowering.
-            gs.set_current_unit(hu.name.lower())
-            self._resolve_unit(hu, ctx)
-            for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower())
-                self._resolve_unit(child, ctx)
+        # A LEN(sym) length specification may depend on a CHARACTER variable
+        # declared in ANOTHER unit whose own length is itself a specification
+        # expression (e.g. CHARACTER(LEN(TSET_CHR_LEN)) with TSET_CHR_LEN
+        # declared CHARACTER(2*BYTE), BYTE a USE-imported named constant).
+        # The pipeline processes units in path order, so a consumer unit may
+        # be visited BEFORE the provider unit: reading the provider's
+        # still-unresolved placeholder length (1) would silently degrade the
+        # consumer to fstring<1>.  Resolve to a fixed point instead —
+        # declarations whose LEN() target is not finalized yet keep their
+        # marker and are retried on the next round.
+        units = self._flatten_units(ctx.hir_units)
+        self._decl_index = self._build_decl_index(units)
+        try:
+            for _round in range(len(units) + 1):
+                progress = False
+                deferred = False
+                for hu in units:
+                    # ``_retype_symbol`` keeps the scoped symbol table in
+                    # sync with the resolved declaration length; it must
+                    # resolve the unit-scoped symbols, so set the current
+                    # unit per unit (same as KindResolutionPass) — without it
+                    # ``gs.get`` only sees the global scope and the length-1
+                    # placeholder survives on the unit symbol, feeding a
+                    # wrong hidden length to call lowering.
+                    gs.set_current_unit(hu.name.lower())
+                    p, d = self._resolve_unit(hu, ctx)
+                    progress = progress or p
+                    deferred = deferred or d
+                if not deferred:
+                    break
+                if not progress:
+                    # A deferred LEN() target that never finalizes (e.g. a
+                    # circular length dependency) — degrade the stragglers so
+                    # no marker survives into lowering.
+                    self._finalize_deferred(units, ctx)
+                    break
+            else:
+                # Round cap reached with a still-open LEN() chain — fall
+                # back to assumed-length for the stragglers.
+                self._finalize_deferred(units, ctx)
+        finally:
+            self._decl_index = None
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
-    def _resolve_unit(self, hu, ctx: PassContext) -> None:
+    @staticmethod
+    def _flatten_units(hir_units) -> list:
+        """Flatten top-level units plus their CONTAINS children, in order."""
+        units = []
+        for hu in hir_units:
+            units.append(hu)
+            for child in getattr(hu, 'contains', []):
+                units.append(child)
+        return units
+
+    def _build_decl_index(self, units) -> dict:
+        """Index variable name → declaring CHARACTER HirDeclaration.
+
+        The scoped symbol table carries each symbol's *current* cpp_type
+        (the parse-time placeholder length 1 until this pass resolves it),
+        so it cannot answer "is this symbol's length finalized yet?".  That
+        answer lives on the declaration's markers (``length_name`` /
+        ``length_expr``): a LEN(sym) inquiry may be resolved only once sym's
+        own declaration has been resolved (markers cleared).
+        """
+        index: dict = {}
+        for hu in units:
+            for stmt in hu.body:
+                if not isinstance(stmt, HirDeclaration):
+                    continue
+                if not (stmt.var_type or "").upper().startswith("CHARACTER"):
+                    continue
+                for sym in stmt.variables:
+                    index.setdefault(sym.name.lower(), []).append(stmt)
+        return index
+
+    def _provider_pending(self, name: str) -> bool:
+        """True when a LEN(sym) target's own length is not finalized yet.
+
+        A converted unit's CHARACTER variable is finalized once its declaring
+        declaration's length markers are cleared (resolved or degraded); a
+        name with no converted-unit declaration is a native/external symbol
+        whose cpp_type comes from the ModuleUsePass snapshot — authoritative.
+        """
+        decls = self._decl_index.get((name or "").lower(), [])
+        return any(d.length_name or d.length_expr is not None
+                   for d in decls)
+
+    def _finalize_deferred(self, units, ctx: PassContext) -> None:
+        """Degrade declarations still carrying an unresolved LEN() marker."""
+        for hu in units:
+            ctx.global_symbols.set_current_unit(hu.name.lower())
+            self._resolve_unit(hu, ctx, force_degrade=True)
+
+    def _resolve_unit(self, hu, ctx: PassContext,
+                      force_degrade: bool = False) -> tuple:
+        """Resolve one unit's CHARACTER length specifiers.
+
+        Returns ``(progress, deferred)``:
+          - ``progress`` — True when at least one declaration was finalized
+            (resolved or degraded) this round.
+          - ``deferred``  — True when at least one LEN() inquiry remains
+            unresolved because its target symbol's own length is not
+            finalized yet; the declaration keeps its marker and is retried
+            on the next round.
+        """
         key = (hu.file_id, hu.name.lower())
         result_names = self._result_var_names(hu)
         dummy_names = {p.name.lower() for p in hu.params
                        if p.name and not p.is_alternate_return}
+        progress = False
+        deferred = False
         for stmt in hu.body:
             if not isinstance(stmt, HirDeclaration):
                 continue
@@ -86,6 +187,15 @@ class CharLenResolutionPass(Pass):
             declares_result = any(
                 sym.name.lower() in result_names for sym in stmt.variables)
             if length is None or length < 1:
+                if (length is None and stmt.length_inquiry
+                        and self._provider_pending(stmt.length_name)
+                        and not force_degrade):
+                    # The LEN() target's own length is not finalized yet
+                    # (its declaring unit is processed later) — keep the
+                    # marker and retry next round instead of reading the
+                    # placeholder width.
+                    deferred = True
+                    continue
                 # The length symbol is not a resolvable named constant — an
                 # automatic-length CHARACTER whose length is a dummy argument,
                 # or an unresolvable name.  Degrade to the assumed-length (-1)
@@ -98,6 +208,7 @@ class CharLenResolutionPass(Pass):
                     # declaration: the automatic-length ABI (hidden result
                     # buffer + length) is exactly the assumed-length one.
                     hu.return_type = CppStringType(length=-1)
+                progress = True
                 continue
             stmt.length = length
             stmt.length_name = ""  # resolved — clear the marker
@@ -106,6 +217,8 @@ class CharLenResolutionPass(Pass):
                 self._retype_symbol(sym, length, ctx, hu.name.lower())
             if declares_result:
                 hu.return_type = CppStringType(length=length)
+            progress = True
+        return progress, deferred
 
     def _resolve_expr_length(self, expr, key, ctx: PassContext
                              ) -> Optional[int]:
@@ -217,6 +330,16 @@ class CharLenResolutionPass(Pass):
         """
         name = (name or "").lower()
         if not name:
+            return None
+
+        if inquiry and self._provider_pending(name):
+            # LEN(sym) where sym's own length is not finalized yet (a
+            # consumer unit is processed before the provider).  sym's
+            # cpp_type is still the parse-time placeholder — both in the
+            # scoped symbol table and in the ModuleUsePass import snapshot
+            # that lowering reads for cross-file ``extern`` declarations —
+            # so defer instead of reading it: the provider unit resolves it
+            # on a later round.
             return None
 
         ext_imports = (ctx.external_module_use or {}).get(key, {})

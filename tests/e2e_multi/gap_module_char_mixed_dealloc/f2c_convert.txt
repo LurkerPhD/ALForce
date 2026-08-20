@@ -1,0 +1,8 @@
+# gap_module_char_mixed_dealloc — scontr_m.f90 is in the convert list so the
+# pipeline resolves COUNTER_PREFIX as f2c::fstring_dyn (deferred-length
+# ALLOCATABLE CHARACTER); in the mixed build scontr_m.f90 stays native
+# Fortran, mirroring Modules/SCONTR.f03 staying native while
+# UTIL/COUNTER_INIT.f90 is converted.  dealloc_m.f90 and driver_m.f90 stay
+# Fortran.
+scontr_m.f90
+counter_init_m.f90

@@ -1,0 +1,10 @@
+! gap_module_char_mixed_dealloc — native Fortran DEALLOCATE of the shared
+! module variable, equivalent of the DEALLOCATE(COUNTER_PREFIX) branch of
+! MYSTRAN UTIL/COUNTER_PROGRESS.f90.  Stays Fortran in the mixed build.
+SUBROUTINE DEALLOC_PREFIX()
+   USE SCONTR_M, ONLY: COUNTER_PREFIX
+   IMPLICIT NONE
+   IF (ALLOCATED(COUNTER_PREFIX)) THEN
+      DEALLOCATE(COUNTER_PREFIX)
+   END IF
+END SUBROUTINE DEALLOC_PREFIX

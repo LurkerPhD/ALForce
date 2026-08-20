@@ -1,0 +1,19 @@
+! gap_module_char_mixed_dealloc — driver.  Sequence mirrors MYSTRAN:
+!   COUNTER_INIT (C++) -> COUNTER_PROGRESS DEALLOCATE (Fortran) -> COUNTER_INIT (C++)
+! The second COUNTER_INIT crashes in the mixed build.
+!
+! Fortran:   PASS (prints OK LEN= 5 PREFIX=WORLD, exit 0)
+! deepf2c:   FAIL (mixed C++ exe aborts in counter_init_m.cpp)
+PROGRAM GAP_DRIVER
+   USE SCONTR_M, ONLY: COUNTER_PREFIX
+   IMPLICIT NONE
+   INTERFACE
+      SUBROUTINE COUNTER_INIT_M(PREFIX)
+         CHARACTER(LEN=*), INTENT(IN) :: PREFIX
+      END SUBROUTINE COUNTER_INIT_M
+   END INTERFACE
+   CALL COUNTER_INIT_M('HELLO')
+   CALL DEALLOC_PREFIX()
+   CALL COUNTER_INIT_M('WORLD')
+   WRITE(*,*) 'OK LEN=', LEN(COUNTER_PREFIX), ' PREFIX=', TRIM(COUNTER_PREFIX)
+END PROGRAM GAP_DRIVER

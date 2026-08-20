@@ -1396,6 +1396,7 @@ class LowerToCppIRPass(Pass):
         from src.lowering.expr_hir import (
             mangle_external_module_extents as _mangle_extents)
         child_params = []
+        hidden_len_params = []
         for hp in child_hu.params:
             # CONTAINS child params go through the same external-module extent
             # mangling as top-level unit params (unit_hir.build_unit_params):
@@ -1425,14 +1426,21 @@ class LowerToCppIRPass(Pass):
                 # (unit_hir.build_unit_params — fixed-length CHARACTER
                 # dummies included): the lambda's void* deref block
                 # rebuilds the typed view from the hidden length, and the
-                # host's call site appends the length (call_hir
+                # host's call site appends the length (call_hir / expr_hir
                 # hidden_args), so the two must agree.  Without the slot
                 # the emitter would generate ``fstring<-1>`` (an invalid
                 # instantiation) for the assumed-length dummy.
-                child_params.append(CppParam(
+                hidden_len_params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",
                     type=CppFundamentalType("f2c_len", 4),
                     is_void_ptr=False, is_assumed_char=False))
+        # Fortran ABI: hidden CHARACTER lengths come after ALL visible
+        # arguments (docs/compatibility.md §3; same layout as
+        # unit_hir.build_unit_params and the call-site side — call_hir /
+        # expr_hir append hidden_args at the end).  Keeping the lengths
+        # interleaved after each CHARACTER dummy would misalign every
+        # following visible argument against the call site.
+        child_params.extend(hidden_len_params)
         return child_params
 
     def _lower_contains_lambdas(self, hu, ctx, body, ret_type):

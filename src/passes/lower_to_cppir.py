@@ -27,11 +27,12 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppReturn, CppGlobalVar, CppCommonBlock, CppLabel, CppLambda,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppNamedType, CppReferenceType, CppStringType,
+    CppArrayType, CppNamedType, CppReferenceType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
+from src.abi.calling import needs_hidden_char_len
 from src.type_mapping import arr_type_name, ARR_TEMPLATE
 
 # ── New lowering modules ──
@@ -1431,8 +1432,7 @@ class LowerToCppIRPass(Pass):
                 name=_cpname, cpp_name=_ccpp_name, type=ptype,
                 is_void_ptr=True, is_optional=hp.is_optional,
                 is_assumed_char=hp.is_assumed_char))
-            if hp.is_assumed_char or (
-                    isinstance(ptype, CppStringType) and ptype.length > 0):
+            if needs_hidden_char_len(hp.is_assumed_char, ptype):
                 # Same hidden-length ABI as top-level units
                 # (unit_hir.build_unit_params — fixed-length CHARACTER
                 # dummies included): the lambda's void* deref block

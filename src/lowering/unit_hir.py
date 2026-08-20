@@ -15,6 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
 )
 from src.abi.mangle import safe_ident
+from src.abi.calling import needs_hidden_char_len
 from src.lowering.expr_hir import mangle_external_module_extents
 
 
@@ -48,8 +49,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
         # either way.  CHARACTER ARRAYS are exempt: their C++ view is an
         # f2c::arr<fstring<N>> object array with the length carried in the
         # element type (whole-array ABI, no per-call length slot).
-        _needs_len = is_ac or (
-            isinstance(cpp_type, CppStringType) and cpp_type.length > 0)
+        _needs_len = needs_hidden_char_len(is_ac, cpp_type)
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the
         # safe_ident form.  Look up with the Fortran name so renames

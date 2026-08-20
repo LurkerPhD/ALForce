@@ -22,6 +22,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
+from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 
 
 # ── Sentinel ──────────────────────────────────────────────────────
@@ -198,7 +199,6 @@ def _empty_call_stmt(name, ctx: LowerContext) -> List[CppStatement]:
         return [CppExprStmt(expr_obj=CppFunctionCall(name=name, args=[]))]
     if not ctx.global_symbols.is_procedure(name) and ctx.global_symbols.is_dummy_param(name):
         # Function pointer parameter with zero args → call through _p_<name>
-        from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
         return [CppExprStmt(expr_obj=CppFunctionPtrCall(
@@ -216,12 +216,11 @@ def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
                        if hp.name and not hp.is_alternate_return]
         n_visible = len(real_params)
         # Hidden CHARACTER length slots: assumed-length AND fixed-length
-        # CHARACTER dummies (unit_hir.build_unit_params reserves both).
-        from src.cpp_ir.cpp_types import CppStringType as _CppStrT5
+        # CHARACTER dummies (same authority as the callee-side reservation
+        # — needs_hidden_char_len).
         n_hidden = sum(1 for hp in real_params
-                       if hp.is_assumed_char
-                       or (isinstance(hp.cpp_type, _CppStrT5)
-                           and hp.cpp_type.length > 0))
+                       if needs_hidden_char_len(hp.is_assumed_char,
+                                                hp.cpp_type))
         if len(call_args) < n_visible + n_hidden:
             # Pad a short argument list.  Split by the number of visible
             # slots ACTUALLY passed (not the callee's declared param count):
@@ -260,7 +259,6 @@ def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:
             or (callee_sym and callee_sym.is_external)):
         # Function-pointer dummy parameter or EXTERNAL procedure → call
         # through the void* ABI parameter / mangled external symbol.
-        from src.abi.calling import param_void_ptr_name
         ptr_name = param_void_ptr_name(CppParam(
             name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
         return CppFunctionPtrCall(

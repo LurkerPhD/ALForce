@@ -21,7 +21,7 @@ from src.cpp_ir.nodes import (
 )
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppReferenceType,
-    CppStringType, is_void_cpp_type,
+    is_void_cpp_type,
 )
 from src.hir.implicit import default_implicit_cpp_type
 from src.hir.nodes import HirEntry, HirDeclaration, HirUnitKind
@@ -32,6 +32,7 @@ from src.lowering.unit_hir import finalize_params
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
+from src.abi.calling import needs_hidden_char_len
 
 
 def _collect_var_refs(node, out: Set[str]) -> None:
@@ -339,8 +340,7 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
         # same hidden string-length slot as CHARACTER*(*) — the Fortran ABI
         # passes a length after every CHARACTER argument (same rule as
         # unit_hir.build_unit_params).
-        _needs_len = is_ac or (
-            isinstance(ptype, CppStringType) and ptype.length > 0)
+        _needs_len = needs_hidden_char_len(is_ac, ptype)
         safe_pname = _safe_ident(pname)
         _cpp_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else safe_pname
         # INTENT(IN): declare the typed alias const so C++ enforces the

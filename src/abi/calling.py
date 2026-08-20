@@ -9,6 +9,25 @@ block expansion used in every generated function body.
 from src.abi.mangle import DEFAULT_TARGET
 
 
+def needs_hidden_char_len(is_assumed_char: bool, cpp_type) -> bool:
+    """True when a dummy parameter reserves a hidden CHARACTER length slot.
+
+    The Fortran ABI passes a string length after every CHARACTER argument
+    — fixed-length (CHARACTER(n)) and assumed-length (CHARACTER*(*))
+    alike — so callee signatures reserve the ``_f2c_len_<name>`` slot
+    (unit_hir.build_unit_params / entry_hir / CONTAINS lambdas) and call
+    sites append the length argument.  This is the SINGLE authority for
+    that ABI rule: every side (declaration, ENTRY, CONTAINS, forward-decl
+    param counters) must call this helper instead of re-implementing the
+    predicate, or the sides drift (NASTRAN-95 mis/bug.o: a42k8_ declared
+    with an f2c_len slot but called with 3 args).
+    """
+    if is_assumed_char:
+        return True
+    from src.cpp_ir.cpp_types import CppStringType
+    return isinstance(cpp_type, CppStringType) and cpp_type.length > 0
+
+
 def param_void_ptr_name(p, used_names: set = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""
     if p.name:

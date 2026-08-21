@@ -210,6 +210,11 @@ struct arr {
     // the original program.  Only the owning storage keeps the negative-index
     // sink: reading before an Eigen buffer is genuine UB that cannot be made
     // reproducible, so it stays a safe zero.
+    // Single-index access on any rank: 1-based with the array's lower
+    // bound (the historical dedicated 1-arg overload's semantics) — this
+    // is the runtime-internal fill idiom ``result(++out)`` on any rank.
+    // The negative-index sink is kept for the owning path, matching the
+    // original 1-D behavior (reading before an Eigen buffer is genuine UB).
     T& operator()(int i) {
         int _idx = i - _lb[0];
         if (_is_view()) return _view_ptr[_idx];
@@ -223,67 +228,36 @@ struct arr {
         return _data.data()[_idx];
     }
 
-    T& operator()(int i, int j) {
-        static_assert(N == 2, "2-arg call requires 2D array");
-        int _idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
+    // Fortran-style N-dimensional access: one variadic template replaces
+    // what would otherwise be a hand-written overload per rank (Fortran
+    // allows up to 7).  The flat offset is computed in column-major order
+    // over the argument dimensions; all indices are integers and their
+    // count must equal the array rank.  The negative-index sink is kept
+    // only for the owning 1-D path, matching the historical behavior of
+    // the dedicated 1-D overload.
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
+                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+    T& operator()(I... idx) {
+        int is[] = {static_cast<int>(idx)...};
+        int _idx = 0, _stride = 1;
+        for (int d = 0; d < (int)sizeof...(I); ++d) {
+            _idx += (is[d] - _lb[d]) * _stride;
+            _stride *= _dims[d];
+        }
         if (_is_view()) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
-    const T& operator()(int i, int j) const {
-        static_assert(N == 2, "2-arg call requires 2D array");
-        int _idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-
-    T& operator()(int i, int j, int k) {
-        static_assert(N == 3, "3-arg call requires 3D array");
-        int _idx = ((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-    const T& operator()(int i, int j, int k) const {
-        static_assert(N == 3, "3-arg call requires 3D array");
-        int _idx = ((k - _lb[2]) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-
-    T& operator()(int i, int j, int k, int l) {
-        static_assert(N == 4, "4-arg call requires 4D array");
-        int _idx = (((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-    const T& operator()(int i, int j, int k, int l) const {
-        static_assert(N == 4, "4-arg call requires 4D array");
-        int _idx = (((l - _lb[3]) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-
-    T& operator()(int i, int j, int k, int l, int m) {
-        static_assert(N == 5, "5-arg call requires 5D array");
-        int _idx = ((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-    const T& operator()(int i, int j, int k, int l, int m) const {
-        static_assert(N == 5, "5-arg call requires 5D array");
-        int _idx = ((((m - _lb[4]) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-
-    T& operator()(int i, int j, int k, int l, int m, int n) {
-        static_assert(N == 6, "6-arg call requires 6D array");
-        int _idx = (((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
-        if (_is_view()) return _view_ptr[_idx];
-        return _data.data()[_idx];
-    }
-    const T& operator()(int i, int j, int k, int l, int m, int n) const {
-        static_assert(N == 6, "6-arg call requires 6D array");
-        int _idx = (((((n - _lb[5]) * _dims[4] + (m - _lb[4])) * _dims[3] + (l - _lb[3])) * _dims[2] + (k - _lb[2])) * _dims[1] + (j - _lb[1])) * _dims[0] + (i - _lb[0]);
+    template<typename... I,
+             std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
+                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+    const T& operator()(I... idx) const {
+        int is[] = {static_cast<int>(idx)...};
+        int _idx = 0, _stride = 1;
+        for (int d = 0; d < (int)sizeof...(I); ++d) {
+            _idx += (is[d] - _lb[d]) * _stride;
+            _stride *= _dims[d];
+        }
         if (_is_view()) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
@@ -387,18 +361,6 @@ struct arr {
         try { _data.resize(n); _dims[0] = n; return 0; }
         catch (...) { return 1; }
     }
-    template<int M = N, std::enable_if_t<M == 2, int> = 0>
-    int resize(int d1, int d2) {
-        if (_is_view()) return 1;
-        try { _data.resize(d1 * d2); _dims = {d1, d2}; return 0; }
-        catch (...) { return 1; }
-    }
-    template<int M = N, std::enable_if_t<M == 3, int> = 0>
-    int resize(int d1, int d2, int d3) {
-        if (_is_view()) return 1;
-        try { _data.resize(d1 * d2 * d3); _dims = {d1, d2, d3}; return 0; }
-        catch (...) { return 1; }
-    }
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); } }
 
     // Fortran NULLIFY: disassociate pointer (view or owning)
@@ -430,6 +392,8 @@ struct arr {
     // ── Multi-dim resize for ALLOCATE(a(5,3,4))
     template<typename... Dims>
     int resize(int first, Dims... rest) {
+        static_assert(sizeof...(Dims) + 1 == N,
+                      "resize arg count must equal array rank");
         if (_is_view()) return 1;
         try {
             int dims[] = {first, static_cast<int>(rest)...};
@@ -653,121 +617,51 @@ struct arr {
         return result;
     }
 
-    // Multi-dimensional slice: arr.slice({1, 3}, {2, 4})
-    // Returns a flat view over the selected region (column-major).
-    // For multi-D slices in write context, emit the full array elements
-    // that fall within the slice ranges.
-    template<int M = N, std::enable_if_t<M >= 2, int> = 0>
-    arr<T, 1> slice(range r0, range r1) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        // Contiguous section (full row range, or a single column) → non-owning
-        // view: Fortran passes it by reference, so writes (INTENT(OUT)/call
-        // actuals) must reach the caller's storage, not a discarded temporary.
-        const int _starts[2] = {s0, s1}, _ends[2] = {e0, e1},
-                  _steps[2] = {r0.step, r1.step};
-        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
-            int start_flat = (s1 - _lb[1]) * _dims[0] + (s0 - _lb[0]);
-            return _contiguous_slice_view(start_flat,
-                                             (long long)cnt0 * cnt1);
+    // ── All-range slice: one variadic template (any rank >= 2) ──
+    // arr.slice({1,3}, {2,4}) / ({1,3},{2,4},{5,6}) / ... — every
+    // subscript is a range, so the section is the whole selected region
+    // flattened into arr<T,1> in column-major order (the historical flat
+    // semantics of the per-rank 2-D/3-D/4-D overloads).  A contiguous run
+    // returns a non-owning view so writes (INTENT(OUT)/call actuals) reach
+    // the caller's storage; a strided or partial section copies.
+    template<typename... R,
+             std::enable_if_t<(sizeof...(R) >= 2) && (sizeof...(R) <= N)
+                 && (std::is_same_v<std::decay_t<R>, range> && ...), int> = 0>
+    arr<T, 1> slice(R... rs) {
+        constexpr int D = sizeof...(R);
+        range rarr[D] = {rs...};
+        int starts[D], ends[D], steps[D], cnts[D];
+        long long total = 1;
+        for (int d = 0; d < D; ++d) {
+            starts[d] = _range_start(rarr[d], d);
+            ends[d] = _range_end(rarr[d], d);
+            steps[d] = rarr[d].step;
+            cnts[d] = (ends[d] - starts[d]) / steps[d] + 1;
+            total *= cnts[d];
         }
-        arr<T, 1> result(cnt0 * cnt1);
-        int out_idx = 0;
-        for (int j = s1; j <= e1; j += r1.step) {
-            for (int i = s0; i <= e0; i += r0.step) {
-                int idx = (j - _lb[1]) * _dims[0] + (i - _lb[0]);
-                if (_is_view()) {
-                    result(++out_idx) = _view_ptr[idx];
-                } else {
-                    result(++out_idx) = _data.data()[idx];
-                }
+        if (_slice_contiguous(starts, ends, steps, _dims, _lb)) {
+            int start_flat = 0, stride = 1;
+            for (int d = 0; d < D; ++d) {
+                start_flat += (starts[d] - _lb[d]) * stride;
+                stride *= _dims[d];
             }
+            return _contiguous_slice_view(start_flat, total);
         }
-        return result;
-    }
-
-    // All-range 3-D slice: arr.slice({1, 3}, {2, 4}, {5, 6}) — flat
-    // arr<T,1> (column-major run), the same flattened semantics as the
-    // 2-D all-range form.  Fixed-index 3-D combinations are served by the
-    // variadic slice() template below.
-    arr<T, 1> slice(range r0, range r1, range r2) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        int cnt2 = (e2 - s2) / r2.step + 1;
-        // Contiguous section → non-owning view (see 2D slice).
-        const int _starts[3] = {s0, s1, s2}, _ends[3] = {e0, e1, e2},
-                  _steps[3] = {r0.step, r1.step, r2.step};
-        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
-            int start_flat = (s2 - _lb[2]) * _dims[1] * _dims[0]
-                           + (s1 - _lb[1]) * _dims[0]
-                           + (s0 - _lb[0]);
-            return _contiguous_slice_view(start_flat,
-                (long long)cnt0 * cnt1 * cnt2);
-        }
-        arr<T, 1> result(cnt0 * cnt1 * cnt2);
-        int out_idx = 0;
-        for (int k = s2; k <= e2; k += r2.step) {
-            for (int j = s1; j <= e1; j += r1.step) {
-                for (int i = s0; i <= e0; i += r0.step) {
-                    int idx = (k - _lb[2]) * _dims[1] * _dims[0]
-                            + (j - _lb[1]) * _dims[0]
-                            + (i - _lb[0]);
-                    if (_is_view()) {
-                        result(++out_idx) = _view_ptr[idx];
-                    } else {
-                        result(++out_idx) = _data.data()[idx];
-                    }
-                }
+        arr<T, 1> result((int)total);
+        T* base = _is_view() ? _view_ptr : _data.data();
+        int out = 0;
+        // Column-major linear walk (dim 0 innermost), mirroring the
+        // compiler's pack of a discontiguous section.
+        for (long long lin = 0; lin < total; ++lin) {
+            long long rem = lin;
+            int src = 0, stride = 1;
+            for (int d = 0; d < D; ++d) {
+                int c = rem % cnts[d];
+                rem /= cnts[d];
+                src += (starts[d] + c * steps[d] - _lb[d]) * stride;
+                stride *= _dims[d];
             }
-        }
-        return result;
-    }
-
-    // 4D slice: arr.slice({1, 3}, {2, 4}, {5, 6}, {7, 8})
-    template<int M = N, std::enable_if_t<M >= 4, int> = 0>
-    arr<T, 1> slice(range r0, range r1, range r2, range r3) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
-        int s3 = _range_start(r3, 3), e3 = _range_end(r3, 3);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        int cnt2 = (e2 - s2) / r2.step + 1;
-        int cnt3 = (e3 - s3) / r3.step + 1;
-        // Contiguous section → non-owning view (see 2D slice).
-        const int _starts[4] = {s0, s1, s2, s3}, _ends[4] = {e0, e1, e2, e3},
-                  _steps[4] = {r0.step, r1.step, r2.step, r3.step};
-        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
-            int start_flat = (s3 - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
-                           + (s2 - _lb[2]) * _dims[1] * _dims[0]
-                           + (s1 - _lb[1]) * _dims[0]
-                           + (s0 - _lb[0]);
-            return _contiguous_slice_view(start_flat,
-                (long long)cnt0 * cnt1 * cnt2 * cnt3);
-        }
-        arr<T, 1> result(cnt0 * cnt1 * cnt2 * cnt3);
-        int out_idx = 0;
-        for (int l = s3; l <= e3; l += r3.step) {
-            for (int k = s2; k <= e2; k += r2.step) {
-                for (int j = s1; j <= e1; j += r1.step) {
-                    for (int i = s0; i <= e0; i += r0.step) {
-                        int idx = (l - _lb[3]) * _dims[2] * _dims[1] * _dims[0]
-                                + (k - _lb[2]) * _dims[1] * _dims[0]
-                                + (j - _lb[1]) * _dims[0]
-                                + (i - _lb[0]);
-                        if (_is_view()) {
-                            result(++out_idx) = _view_ptr[idx];
-                        } else {
-                            result(++out_idx) = _data.data()[idx];
-                        }
-                    }
-                }
-            }
+            result(++out) = base[src];
         }
         return result;
     }
@@ -779,9 +673,11 @@ struct arr {
     // serves every combination with at least one fixed int (2-D/3-D/4-D/
     // 5-D/...), e.g. A(:,K,L,M) → slice(range{1,3}, K, L, M) and
     // A(K,L,M,:) → slice(K, L, M, range{1,7}), replacing what used to be
-    // a 2^N-member overload family.  Only the all-range forms keep their
-    // dedicated members above (flat arr<T,1> semantics) and the 1-D
-    // slice(range) keeps its slice_proxy write path.
+    // a 2^N-member overload family.  The all-range forms (every argument a
+    // range) live in the variadic all-range template above (flat arr<T,1>
+    // semantics) and the 1-D slice(range) keeps its slice_proxy write
+    // path — the enable_if below requires at least one fixed int, so the
+    // two variadic templates never compete for the same call.
     template<typename... Args>
     static constexpr int _slice_range_count =
         (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
@@ -790,7 +686,7 @@ struct arr {
              std::enable_if_t<(sizeof...(Args) >= 1) && (sizeof...(Args) <= N)
                  && ((std::is_same_v<std::decay_t<Args>, range>
                       || std::is_integral_v<std::decay_t<Args>>) && ...)
-                 && (std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
+                 && (std::is_integral_v<std::decay_t<Args>> || ...), int> = 0>
     auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
         return _slice_variadic_impl(std::index_sequence_for<Args...>{}, args...);
     }
@@ -1181,15 +1077,15 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
                               std::initializer_list<int> hi,
                               std::initializer_list<int> step, Fn&& fn) {
     int n = static_cast<int>(extents.size());
-    int e[8] = {1}, b[8] = {1}, l[8] = {1}, h[8] = {1};
-    int s[8];
-    for (int i = 0; i < 8; ++i) s[i] = 1;
-    int k = 0; for (int v : extents) { if (k < 8) e[k] = v; ++k; }
-    k = 0; for (int v : lb) { if (k < 8) b[k] = v; ++k; }
-    k = 0; for (int v : lo) { if (k < 8) l[k] = v; ++k; }
-    k = 0; for (int v : hi) { if (k < 8) h[k] = v; ++k; }
-    k = 0; for (int v : step) { if (k < 8) s[k] = v; ++k; }
-    int idx[8] = {0};
+    // Dynamic per-dimension state: rank is a runtime property of the
+    // section (extents.size()), so no fixed-dimension cap (Fortran allows
+    // up to 7 dims; the old fixed `[8]` arrays were a hard limit).
+    std::vector<int> e(n, 1), b(n, 1), l(n, 1), h(n, 1), s(n, 1), idx(n, 0);
+    int k = 0; for (int v : extents) { if (k < n) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n) s[k] = v; ++k; }
     for (int d = 0; d < n; ++d) {
         if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
         idx[d] = l[d];

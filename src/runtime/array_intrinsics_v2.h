@@ -126,48 +126,221 @@ template<int N> inline f2c_integer count(const arr<f2c_logical, N>& a) {
 }
 
 // ── CSHIFT (circular shift) ─────────────────────────────────────
-template<typename T>
-inline arr<T, 1> cshift(const arr<T, 1>& a, f2c_integer shift) {
-    int n = a.capacity(); auto* d = a.data();
-    arr<T, 1> r; r._dims = a.dims(); r._data.resize(n);
+// No-DIM form (Fortran default DIM=1): legal for any rank.
+template<typename T, int N>
+inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift) {
+    return cshift(a, shift, 1);
+}
+
+// Multi-dimensional CSHIFT along ``dim`` (Fortran allows any rank): the
+// ``dim``-coordinate of every element is shifted by the scalar ``shift``,
+// wrapping around the dimension's extent.  Implemented generically over N
+// via column-major linear decode — no per-rank overloads.
+template<typename T, int N>
+inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift, int dim) {
+    arr<T, N> r;
+    r._dims = a.dims(); r._lb = a._lb;
+    r._data.resize(a.capacity());
+    if (a.capacity() == 0) return r;
+    int d = dim - 1;
+    if (d < 0 || d >= N) { r = a; return r; }
+    int n = a._dims[d];
+    if (n <= 0) return r;
     shift = ((shift % n) + n) % n;
-    for (int i = 0; i < n; i++) r._data[i] = d[(i + static_cast<int>(shift)) % n];
+    long long stride[N]; stride[0] = 1;
+    for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
+    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    long long total = a.capacity();
+    for (long long lin = 0; lin < total; ++lin) {
+        long long rem = lin;
+        int coords[N];
+        for (int k = 0; k < N; ++k) { coords[k] = (int)(rem % a._dims[k]); rem /= a._dims[k]; }
+        int src_d = (coords[d] + (int)shift) % n;
+        long long src_off = 0;
+        for (int k = 0; k < N; ++k) {
+            int c = (k == d) ? src_d : coords[k];
+            src_off += (long long)c * stride[k];
+        }
+        r._data.data()[lin] = src[src_off];
+    }
+    return r;
+}
+
+// CSHIFT with a per-slice shift array: SHIFT is a 1-D array whose length
+// equals the number of columns (product of the extents of all dims except
+// ``dim``); SHIFT(col) applies to the column at column-major column index
+// ``col`` (Fortran: SHIFT has the shape of ARRAY with dim removed).
+template<typename T, int N>
+inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+                        int dim) {
+    arr<T, N> r;
+    r._dims = a.dims(); r._lb = a._lb;
+    r._data.resize(a.capacity());
+    if (a.capacity() == 0) return r;
+    int d = dim - 1;
+    if (d < 0 || d >= N) { r = a; return r; }
+    int n = a._dims[d];
+    if (n <= 0) return r;
+    long long stride[N]; stride[0] = 1;
+    for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
+    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const f2c_integer* sh = shift.data();
+    long long total = a.capacity();
+    for (long long lin = 0; lin < total; ++lin) {
+        long long rem = lin;
+        int coords[N];
+        for (int k = 0; k < N; ++k) { coords[k] = (int)(rem % a._dims[k]); rem /= a._dims[k]; }
+        long long col = 0, cs = 1;
+        for (int k = 0; k < N; ++k) {
+            if (k == d) continue;
+            col += (long long)coords[k] * cs;
+            cs *= a._dims[k];
+        }
+        f2c_integer s = sh[col];
+        int src_d = (int)(((coords[d] + s) % n + n) % n);
+        long long src_off = 0;
+        for (int k = 0; k < N; ++k) {
+            int c = (k == d) ? src_d : coords[k];
+            src_off += (long long)c * stride[k];
+        }
+        r._data.data()[lin] = src[src_off];
+    }
     return r;
 }
 
 // ── EOSHIFT (end-off shift) ─────────────────────────────────────
-template<typename T>
-inline arr<T, 1> eoshift(const arr<T, 1>& a, f2c_integer shift) {
-    int n = a.capacity(); auto* d = a.data();
-    arr<T, 1> r; r._dims = a.dims(); r._data.resize(n); r._data.setZero();
-    if (shift > 0 && shift < n)
-        for (int i = 0; i < n - shift; i++) r._data[i] = d[i + static_cast<int>(shift)];
-    else if (shift < 0 && -shift < n)
-        for (int i = static_cast<int>(-shift); i < n; i++) r._data[i] = d[i - static_cast<int>(-shift)];
-    else if (shift == 0) std::copy(d, d + n, r._data.data());
+// No-DIM form (Fortran default DIM=1): legal for any rank.
+template<typename T, int N>
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift) {
+    return eoshift(a, shift, 1, T(0));
+}
+
+// Multi-dimensional EOSHIFT along ``dim``: out(i) = in(i + shift) with the
+// vacated tail filled by ``boundary`` (default 0).  Generic over N via
+// column-major linear decode.
+template<typename T, int N, typename B>
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim,
+                         B boundary) {
+    arr<T, N> r;
+    r._dims = a.dims(); r._lb = a._lb;
+    r._data.resize(a.capacity());
+    if (a.capacity() == 0) return r;
+    int d = dim - 1;
+    if (d < 0 || d >= N) { r = a; return r; }
+    int n = a._dims[d];
+    if (n <= 0) return r;
+    if constexpr (std::is_arithmetic_v<T>)
+        r._data.setConstant(static_cast<T>(boundary));
+    else
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
+    long long stride[N]; stride[0] = 1;
+    for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
+    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    long long total = a.capacity();
+    for (long long lin = 0; lin < total; ++lin) {
+        long long rem = lin;
+        int coords[N];
+        for (int k = 0; k < N; ++k) { coords[k] = (int)(rem % a._dims[k]); rem /= a._dims[k]; }
+        int src_d = coords[d] + (int)shift;
+        if (src_d < 0 || src_d >= n) continue;  // boundary already filled
+        long long src_off = 0;
+        for (int k = 0; k < N; ++k) {
+            int c = (k == d) ? src_d : coords[k];
+            src_off += (long long)c * stride[k];
+        }
+        r._data.data()[lin] = src[src_off];
+    }
     return r;
+}
+template<typename T, int N>
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim) {
+    return eoshift(a, shift, dim, T(0));
+}
+
+// EOSHIFT with a per-slice shift array (same column-index convention as
+// the CSHIFT array overload).
+template<typename T, int N, typename B>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+                         int dim, B boundary) {
+    arr<T, N> r;
+    r._dims = a.dims(); r._lb = a._lb;
+    r._data.resize(a.capacity());
+    if (a.capacity() == 0) return r;
+    int d = dim - 1;
+    if (d < 0 || d >= N) { r = a; return r; }
+    int n = a._dims[d];
+    if (n <= 0) return r;
+    if constexpr (std::is_arithmetic_v<T>)
+        r._data.setConstant(static_cast<T>(boundary));
+    else
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
+    long long stride[N]; stride[0] = 1;
+    for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
+    const T* src = a._is_view() ? a._view_ptr : a._data.data();
+    const f2c_integer* sh = shift.data();
+    long long total = a.capacity();
+    for (long long lin = 0; lin < total; ++lin) {
+        long long rem = lin;
+        int coords[N];
+        for (int k = 0; k < N; ++k) { coords[k] = (int)(rem % a._dims[k]); rem /= a._dims[k]; }
+        long long col = 0, cs = 1;
+        for (int k = 0; k < N; ++k) {
+            if (k == d) continue;
+            col += (long long)coords[k] * cs;
+            cs *= a._dims[k];
+        }
+        int src_d = coords[d] + (int)sh[col];
+        if (src_d < 0 || src_d >= n) continue;
+        long long src_off = 0;
+        for (int k = 0; k < N; ++k) {
+            int c = (k == d) ? src_d : coords[k];
+            src_off += (long long)c * stride[k];
+        }
+        r._data.data()[lin] = src[src_off];
+    }
+    return r;
+}
+template<typename T, int N>
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+                         int dim) {
+    return eoshift(a, shift, dim, T(0));
 }
 
 // ── PACK (masked selection) ─────────────────────────────────────
-template<typename T>
-inline arr<T, 1> pack(const arr<T, 1>& a, const arr<f2c_logical, 1>& mask) {
-    int na = a.capacity();
+// Multi-dimensional PACK: the mask has the same shape as the array; the
+// elements where the mask is true are collected in column-major order into
+// a 1-D result.  Generic over N via linear scan.
+template<typename T, int N>
+inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_logical, N>& mask) {
+    long long na = a.capacity();
     f2c_integer cnt = 0;
-    for (int i = 0; i < na; i++) if (mask.data()[i]) cnt++;
+    const auto* md = mask.data();
+    for (long long i = 0; i < na; i++) if (md[i]) cnt++;
     arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt));
+    const T* ad = a._is_view() ? a._view_ptr : a._data.data();
     f2c_integer j = 0;
-    for (int i = 0; i < na; i++) if (mask.data()[i]) r._data[j++] = a.data()[i];
+    for (long long i = 0; i < na; i++) if (md[i]) r._data[j++] = ad[i];
     return r;
 }
 
 // ── UNPACK (scatter with fill) ─────────────────────────────────
-template<typename T, typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<T, 1> unpack(const arr<T, 1>& vec, const arr<f2c_logical, 1>& mask, S fill_val) {
+// Multi-dimensional UNPACK: result has the mask's shape; the 1-D ``vec``
+// elements land in the mask-true positions (column-major order), all other
+// positions are filled with ``fill_val``.  Generic over N.
+template<typename T, typename S, int N,
+         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_logical, N>& mask,
+                        S fill_val) {
     T fill = static_cast<T>(fill_val);
-    int nm = mask.capacity();
-    arr<T, 1> r; r._dims = mask.dims(); r._data.resize(nm); r._data.setConstant(fill);
+    long long nm = mask.capacity();
+    arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
+    r._data.resize((int)nm);
+    if constexpr (std::is_arithmetic_v<T>) r._data.setConstant(fill);
+    else std::fill(r._data.begin(), r._data.end(), fill);
+    const auto* md = mask.data();
+    const T* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
     f2c_integer j = 0;
-    for (int i = 0; i < nm; i++) if (mask.data()[i]) r._data[i] = vec.data()[j++];
+    for (long long i = 0; i < nm; i++) if (md[i]) r._data.data()[i] = vd[j++];
     return r;
 }
 
@@ -196,6 +369,125 @@ inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {
 }
 
 // ── RESHAPE ────────────────────────────────────────────────────
+// Rank-generic RESHAPE: the result rank R is an explicit template
+// parameter (first, so calls spell ``f2c::reshape<R>(...)`` with T deduced
+// from the source).  Lowering derives R from the compile-time SHAPE
+// literal length; the 2-D overloads below keep the historical path.
+// Supports the optional PAD (fill for short SOURCE) and ORDER (dimension
+// permutation, Fortran's 4th argument) for any R.  The ORDER mapping is
+// generic: source flat = Σ coords[k]·stride[k], where stride[k] is the
+// product of the SHAPE dims whose ORDER position precedes k's (verified
+// against gfortran for ORDER=[2,1] and identity).
+template<int R, typename T, typename P>
+inline arr<T, R> _reshape_r(const arr<T, 1>& source,
+                            std::initializer_list<int> shape, P pad,
+                            const int* order) {
+    arr<T, R> r;
+    if ((int)shape.size() != R) return r;
+    int dims[R]; long long total = 1; int i = 0;
+    for (auto d : shape) { dims[i] = d; total *= d; ++i; }
+    r._dims = {};
+    for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
+    r._lb.fill(1);
+    r._data.resize((int)total);
+    if constexpr (std::is_arithmetic_v<T>)
+        r._data.setConstant(static_cast<T>(pad));
+    else
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
+    const T* sd = source._is_view() ? source._view_ptr : source._data.data();
+    long long m = source.capacity();
+    if (order) {
+        int pos[R + 1] = {0};
+        for (int k = 0; k < R; ++k) pos[order[k] - 1] = k + 1;
+        long long stride[R];
+        for (int d = 0; d < R; ++d) {
+            long long s = 1;
+            for (int d2 = 0; d2 < R; ++d2)
+                if (pos[d2] < pos[d]) s *= dims[d2];
+            stride[d] = s;
+        }
+        for (long long lin = 0; lin < total; ++lin) {
+            long long rem = lin;
+            int coords[R];
+            for (int k = 0; k < R; ++k) { coords[k] = (int)(rem % dims[k]); rem /= dims[k]; }
+            long long f = 0;
+            for (int k = 0; k < R; ++k) f += (long long)coords[k] * stride[k];
+            r._data.data()[lin] = (f < m) ? sd[f] : static_cast<T>(pad);
+        }
+    } else {
+        for (long long lin = 0; lin < total; ++lin)
+            r._data.data()[lin] = (lin < m) ? sd[lin] : static_cast<T>(pad);
+    }
+    return r;
+}
+template<int R, typename T>
+inline arr<T, R> reshape(const arr<T, 1>& source,
+                         std::initializer_list<int> shape) {
+    return _reshape_r<R>(source, shape, T(0), nullptr);
+}
+template<int R, typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>,
+                                          std::initializer_list<int>>, int> = 0>
+inline arr<T, R> reshape(const arr<T, 1>& source,
+                         std::initializer_list<int> shape, P pad) {
+    return _reshape_r<R>(source, shape, pad, nullptr);
+}
+template<int R, typename T>
+inline arr<T, R> reshape(const arr<T, 1>& source,
+                         std::initializer_list<int> shape,
+                         std::initializer_list<int> order) {
+    int o[R]; int k = 0;
+    for (auto x : order) if (k < R) o[k++] = x;
+    return _reshape_r<R>(source, shape, T(0), o);
+}
+template<int R, typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>,
+                                          std::initializer_list<int>>, int> = 0>
+inline arr<T, R> reshape(const arr<T, 1>& source,
+                         std::initializer_list<int> shape, P pad,
+                         std::initializer_list<int> order) {
+    int o[R]; int k = 0;
+    for (auto x : order) if (k < R) o[k++] = x;
+    return _reshape_r<R>(source, shape, pad, o);
+}
+
+// Rank-generic RESHAPE with a braced-init-list SOURCE (mirror of the 2-D
+// initializer_list overloads): {v1, v2, ...} materializes a 1-D arr first.
+template<int R, typename T>
+inline arr<T, R> reshape(std::initializer_list<T> source,
+                         std::initializer_list<int> shape) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape<R>(static_cast<const arr<T, 1>&>(src), shape);
+}
+template<int R, typename T>
+inline arr<T, R> reshape(std::initializer_list<T> source,
+                         std::initializer_list<int> shape,
+                         std::initializer_list<int> arg3) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape<R>(static_cast<const arr<T, 1>&>(src), shape, arg3);
+}
+template<int R, typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>,
+                                          std::initializer_list<int>>, int> = 0>
+inline arr<T, R> reshape(std::initializer_list<T> source,
+                         std::initializer_list<int> shape, P pad) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape<R>(static_cast<const arr<T, 1>&>(src), shape, pad);
+}
+template<int R, typename T, typename P,
+         std::enable_if_t<!std::is_same_v<std::decay_t<P>,
+                                          std::initializer_list<int>>, int> = 0>
+inline arr<T, R> reshape(std::initializer_list<T> source,
+                         std::initializer_list<int> shape, P pad,
+                         std::initializer_list<int> order) {
+    arr<T, 1> src(std::array<int, 1>{static_cast<int>(source.size())});
+    src = source;
+    return reshape<R>(static_cast<const arr<T, 1>&>(src), shape, pad, order);
+}
+
 // Runtime shape vector overload (rank-1 integer array, e.g. the result
 // of a SHAPE() inquiry call): RESHAPE(SOURCE, SHAPE) with a computed shape.
 template<typename T>

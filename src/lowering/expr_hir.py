@@ -1643,6 +1643,14 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
         return CppFunctionCall(name="present_", args=present_args, is_intrinsic=True)
 
     if c_name:
+        # Rank-generic RESHAPE: derive the result rank R from the
+        # compile-time SHAPE literal length (CppInitializerList), so the
+        # runtime can return any rank — Fortran RESHAPE supports arbitrary
+        # result rank, not just 2-D.  A computed (runtime) SHAPE keeps the
+        # historical 2-D overload.
+        if c_name == "f2c::reshape" and len(args_exprs) >= 2 \
+                and isinstance(args_exprs[1], CppInitializerList):
+            c_name = f"f2c::reshape<{len(args_exprs[1].elements)}>"
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
     return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
 

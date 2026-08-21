@@ -2419,6 +2419,14 @@ class LowerToCppIRPass(Pass):
             module = info.get("module")
             if not module:
                 continue
+            # The alias is declared as ``auto &<alias> = ...`` and every
+            # reference is rewritten to it.  CppVarDecl emits ``name`` raw
+            # while the rewritten refs render ``safe_name`` (safe_ident), so
+            # both must carry the escaped spelling — otherwise a USE-imported
+            # variable whose Fortran name is a C++ keyword (e.g. TEMPLATE)
+            # declares ``auto &template`` and fails to compile
+            # (gap: DEALLOCATE_TEMPLATE).
+            local = _safe_ident(local)
             bindings[(module, orig)] = local
             alias_decls.append(CppVarDecl(
                 name=local, type=CppFundamentalType("auto", 0),

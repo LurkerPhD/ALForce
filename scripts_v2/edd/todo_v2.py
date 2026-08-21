@@ -394,7 +394,12 @@ def sync_with_results(entries: list[Entry], results: list,
                 e.fail_type = 'OTHER'
                 e.configs = []
             else:
-                fails = [r for r in by_test[t] if r.status != 'PASS']
+                # Only REAL failures shape the remaining-failure set —
+                # SKIP (blacklisted) / NOT_FOUND are not failures and
+                # must not leak into configs/fail_type (same filter as
+                # the `real` outcome above).
+                fails = [r for r in by_test[t]
+                         if r.status not in ('PASS', 'SKIP', 'NOT_FOUND')]
                 if fails:
                     e.fail_type = fails[0].status
                     e.configs = sorted({r.config for r in fails})
@@ -432,6 +437,11 @@ def apply_incremental_results(entries: list[Entry], results: list,
         entry moves to ``done`` and ``fail_type`` is cleared.
       - non-PASS on ``config`` re-opens the entry (or keeps it open),
         records the config and the failing status.
+      - SKIP on ``config`` (blacklisted) drops that config from
+        ``configs`` too — the runner SKIPs it unconditionally, so it can
+        never be fixed by src/ and must not block the entry (sizeRev:
+        the gfortran blacklist kept the historical open entry alive
+        forever).  Empty ``configs`` converges to ``done`` like PASS.
       - entries with no result in this run are left untouched (partial
         runs must never clobber other tests' progress).
       - blacklisted tests with no real result become ``skip``; newly
@@ -444,7 +454,7 @@ def apply_incremental_results(entries: list[Entry], results: list,
     touched: set[str] = set()
 
     for r in results:
-        if getattr(r, 'status', '') in ('SKIP', 'NOT_FOUND'):
+        if getattr(r, 'status', '') == 'NOT_FOUND':
             continue
         t = r.test
         e = by_id.get(t)
@@ -455,8 +465,21 @@ def apply_incremental_results(entries: list[Entry], results: list,
                 stem='', test='', fail_type='OTHER', configs=[],
                 log_path='', created=now, retries=0, body='')
             by_id[t] = e
-        touched.add(t)
         cfg = r.config
+        if r.status == 'SKIP':
+            # Blacklisted config: the runner SKIPs it unconditionally, so
+            # it can never be fixed by src/ — drop it from the
+            # remaining-failure set instead of blocking the entry forever
+            # (sizeRev: the gfortran blacklist left the historical open
+            # entry untouched on every sync).  A real failure on another
+            # config re-opens it on the next run.
+            if cfg in e.configs:
+                e.configs.remove(cfg)
+            if not e.configs and e.status == 'open':
+                e.status = 'done'
+                e.fail_type = 'OTHER'
+            continue
+        touched.add(t)
         if r.status == 'PASS':
             if cfg in e.configs:
                 e.configs.remove(cfg)

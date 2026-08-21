@@ -30,6 +30,11 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
       no baseline to compare against (the failure lives outside deepf2c).
       Extraction rejects them (edd/verify.py::verify_test_fails) and the
       TDD loop skips them the same way.
+    - blacklisted tests: the runner SKIPs their configs unconditionally,
+      so verify_regression (all PASS) can never pass — dispatching one
+      would retry the agent forever (the sizeRev incident: 2 SKIP + 2
+      PASS → "still failing" on every loop).  Same class as
+      FORTRAN_BUILD_FAIL: unreachable by any src/ change.
     - stale entries whose test no longer exists: the suite answers
       NOT_FOUND no matter what src/ does.  They are left behind when an
       invalid gap test is removed from tests/ (e.g. the
@@ -39,11 +44,14 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
       suite; their test field is not a discoverable test name.
     """
     known = set(runner.discover_tests())
+    blacklist = runner.load_blacklist()
+    bl_all = set().union(*blacklist.values()) if blacklist else set()
     for e in entries:
         if e.status == 'open' \
                 and e.fail_type != runner.FORTRAN_BUILD_FAIL \
                 and (e.kind not in todo_v2.MANAGED_KINDS
-                     or (e.test or e.id) in known):
+                     or (e.test or e.id) in known) \
+                and (e.test or e.id) not in bl_all:
             return e
     return None
 

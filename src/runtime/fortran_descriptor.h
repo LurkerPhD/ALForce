@@ -302,7 +302,7 @@ struct fortran_array {
     template<typename... Args,
              std::enable_if_t<(sizeof...(Args) >= 2) && (sizeof...(Args) == Rank)
                  && ((std::is_same_v<std::decay_t<Args>, range>
-                      || std::is_integral_v<std::decay_t<Args>>) && ...)
+                      || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
                  && (std::is_same_v<std::decay_t<Args>, range> || ...)
                  && (!std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
     auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
@@ -411,7 +411,7 @@ struct fortran_array {
     // argument count (column-major).
     template<typename... D,
              std::enable_if_t<(sizeof...(D) >= 1) && (sizeof...(D) <= Rank)
-                 && (std::is_integral_v<D> && ...), int> = 0>
+                 && (std::is_convertible_v<D, ptrdiff_t> && ...), int> = 0>
     int resize(D... ds) {
         ptrdiff_t dims[sizeof...(D)] = {static_cast<ptrdiff_t>(ds)...};
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
@@ -450,7 +450,7 @@ struct fortran_array {
     // offset sums (index - lbound) * stride over the argument dimensions.
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
-                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
         ptrdiff_t off = 0;
@@ -460,7 +460,7 @@ struct fortran_array {
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
-                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};
         ptrdiff_t off = 0;

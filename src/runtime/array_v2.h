@@ -126,7 +126,7 @@ struct arr {
     }
 
     // Owning: variadic dimension constructor
-    template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_integral_v<D> && ...), int> = 0>
+    template<typename... D, std::enable_if_t<(sizeof...(D) == N) && (std::is_convertible_v<D, int> && ...), int> = 0>
     explicit arr(D... dims) : _dims{static_cast<int>(dims)...} {
         int s = 1; for (auto d : _dims) s *= d;
         _data.resize(s);
@@ -231,13 +231,15 @@ struct arr {
     // Fortran-style N-dimensional access: one variadic template replaces
     // what would otherwise be a hand-written overload per rank (Fortran
     // allows up to 7).  The flat offset is computed in column-major order
-    // over the argument dimensions; all indices are integers and their
-    // count must equal the array rank.  The negative-index sink is kept
-    // only for the owning 1-D path, matching the historical behavior of
-    // the dedicated 1-D overload.
+    // over the argument dimensions; all indices must be convertible to
+    // int (a scalar COMMON reference ``common_ref<T>`` converts implicitly
+    // via ``operator T&()`` — the pre-template overloads accepted it, so
+    // the variadic form must too) and their count must equal the array
+    // rank.  The negative-index sink is kept only for the owning 1-D path,
+    // matching the historical behavior of the dedicated 1-D overload.
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
-                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     T& operator()(I... idx) {
         int is[] = {static_cast<int>(idx)...};
         int _idx = 0, _stride = 1;
@@ -250,7 +252,7 @@ struct arr {
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == N)
-                 && (std::is_integral_v<std::decay_t<I>> && ...), int> = 0>
+                 && (std::is_convertible_v<std::decay_t<I>, int> && ...), int> = 0>
     const T& operator()(I... idx) const {
         int is[] = {static_cast<int>(idx)...};
         int _idx = 0, _stride = 1;
@@ -685,8 +687,8 @@ struct arr {
     template<typename... Args,
              std::enable_if_t<(sizeof...(Args) >= 1) && (sizeof...(Args) <= N)
                  && ((std::is_same_v<std::decay_t<Args>, range>
-                      || std::is_integral_v<std::decay_t<Args>>) && ...)
-                 && (std::is_integral_v<std::decay_t<Args>> || ...), int> = 0>
+                      || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
+                 && (std::is_convertible_v<std::decay_t<Args>, int> || ...), int> = 0>
     auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
         return _slice_variadic_impl(std::index_sequence_for<Args...>{}, args...);
     }

@@ -131,6 +131,17 @@ def _filter_build_output(text: str) -> str:
 
 def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags) for the given build mode."""
+    # C++ diagnostic suppressions (third-party / known-false-positive only):
+    #   -Wno-ignored-attributes  — Eigen's SIMD packet traits emit this under
+    #                              g++ on every arr instantiation (~10k lines
+    #                              in a full build); Eigen headers are third
+    #                              party and the warning is a g++ quirk.
+    #   -Wno-stringop-overflow   — g++'s static analyzer cannot see through
+    #                              F2C COMMON-buffer aliasing (gnfiat.cpp
+    #                              dsname_[7120] access via common_ref offset
+    #                              is flagged as a 80-byte overflow); it is a
+    #                              false positive on valid generated code.
+    _warn_suppress = ' -Wno-ignored-attributes -Wno-stringop-overflow'
     if mode == "release":
         fflags = ' '.join([
             '-O2', '-w', '-fno-range-check', '-fno-automatic', '-fcray-pointer', '-finit-local-zero',
@@ -156,7 +167,7 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-fno-strict-aliasing',
         ])
     fflags += ' -g'
-    cxxflags += ' -g'
+    cxxflags += ' -g' + _warn_suppress
     return fflags, cxxflags
 
 
@@ -260,7 +271,7 @@ PCH_D = $(PCH:.gch=.d)
 PCHFLAGS = {cxxflags} -DF2C_COMPILER_GFORTRAN= -DF2C_ABI_GFORTRAN= -DF2C_FC_GFORTRAN= -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime
 
 $(PCH): $(BUILD_DIR)/pch/runtime/common.h
-\t$(CXX) $(PCHFLAGS) -x c++-header -c $< -o $@
+\t$(CXX) $(PCHFLAGS) -w -x c++-header -c $< -o $@
 
 -include $(PCH_D)
 

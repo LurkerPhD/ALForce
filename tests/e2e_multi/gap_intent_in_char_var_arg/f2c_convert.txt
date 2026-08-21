@@ -1,0 +1,9 @@
+# gap_intent_in_char_var_arg — all three files converted to C++.
+# Mirrors the MYSTRAN edd pipeline: CALC_ELEM_STRAINS.f90 (caller,
+# INTENT(IN) CHARACTER(1) dummies forwarded to sibling subroutines)
+# and ONE_D_STRAIN_OUTPUTS.f90 / SHELL_STRAIN_OUTPUTS.f90 /
+# SOLID_STRAIN_OUTPUTS.f90 (callees) are converted together, so the
+# callee's generated header declares `void*` parameters.
+main.f90
+caller.f90
+callee.f90

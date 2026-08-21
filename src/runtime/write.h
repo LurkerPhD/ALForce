@@ -1385,6 +1385,49 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
     }
 }
 
+// ── List-directed character output with Fortran column wrapping ──
+// The target compiler (ifort) wraps list-directed records at line_width
+// columns (80) and splits character values mid-string onto continuation
+// records; each continuation record begins with a single separator space.
+// col_pos (in/out) tracks the current column, including separators and
+// wrapping.  leading_space emits the item separator (or the carriage-control
+// space for the first item) before the value.
+inline void write_list_chars_wrapped(FILE* fp, const char* data, size_t total,
+                                     int& col_pos, int line_width,
+                                     bool leading_space) {
+    if (leading_space) {
+        fputc(' ', fp);
+        col_pos += 1;
+    }
+    size_t off = 0;
+    while (off < total) {
+        int remain = line_width - col_pos;
+        if (remain <= 0) {
+            fputc('\n', fp);
+            fputc(' ', fp);          // continuation-record separator
+            col_pos = 1;
+            remain = line_width - 1;
+        }
+        size_t chunk = static_cast<size_t>(remain);
+        if (chunk > total - off) chunk = total - off;
+        // Embedded newlines (ACHAR(10)/Hollerith) reset the column, matching
+        // the legacy const char* accounting (column = chars after last '\n').
+        size_t written = 0;
+        while (written < chunk) {
+            const char* nl = static_cast<const char*>(
+                memchr(data + off + written, '\n', chunk - written));
+            if (!nl) break;
+            size_t seg = static_cast<size_t>(nl - (data + off + written)) + 1;
+            fwrite(data + off + written, 1, seg, fp);
+            col_pos = 0;
+            written += seg;
+        }
+        fwrite(data + off + written, 1, chunk - written, fp);
+        col_pos += static_cast<int>(chunk - written);
+        off += chunk;
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════
 // Unified WRITE builder — handles all Fortran WRITE variants
 //
@@ -2354,13 +2397,29 @@ struct write_builder {
         // Track whether we used nospace for char (for col_pos calculation below)
         bool _wrote_char_nospace = false;
         if constexpr (is_char) {
-            bool _use_nospace = (!first && prev_char);
-            if (_use_nospace) {
-                write_default_nospace_fp(fp, val);
-                _wrote_char_nospace = true;
-            } else
-                write_default_fp(fp, val);
-            prev_char = true;
+            if constexpr (std::is_same_v<std::decay_t<decltype(val)>, char>) {
+                bool _use_nospace = (!first && prev_char);
+                if (_use_nospace) {
+                    write_default_nospace_fp(fp, val);
+                    _wrote_char_nospace = true;
+                } else
+                    write_default_fp(fp, val);
+                prev_char = true;
+            } else {
+                // const char* / char* / std::string: wrap at line_width like
+                // the target compiler (ifort splits long character values
+                // across records at 80 columns).
+                bool _leading = !first ? (col_pos == 0 || !prev_char) : true;
+                if constexpr (std::is_same_v<std::decay_t<decltype(val)>, std::string>) {
+                    write_list_chars_wrapped(fp, val.data(), val.size(),
+                                             col_pos, line_width, _leading);
+                } else {
+                    write_list_chars_wrapped(fp, val ? val : "",
+                                             val ? std::strlen(val) : 0,
+                                             col_pos, line_width, _leading);
+                }
+                prev_char = true;
+            }
         } else if constexpr (is_fstring<std::decay_t<T>>::value ||
                              is_fstring_dyn<std::decay_t<T>>::value) {
             // fstring<N> / fstring_dyn: check DELIM setting from unit info
@@ -2370,25 +2429,32 @@ struct write_builder {
             }
             bool is_apostrophe = (delim == "APOSTROPHE" || delim == "apostrophe");
             bool is_quote = (delim == "QUOTE" || delim == "quote");
-            // Add separator space between items on the same record.
-            // Fortran list-directed output: no separator before the first item
-            // on a record, no separator between consecutive character items,
-            // separator space between non-character and character items.
-            if (!first && (col_pos == 0 || !prev_char))
-                fprintf(fp, " ");
-            // Record-leading space for the first item (Fortran carriage control)
-            if (first)
-                fprintf(fp, " ");
             if (is_apostrophe || is_quote) {
+                // Add separator space between items on the same record.
+                // Fortran list-directed output: no separator before the first
+                // item on a record, no separator between consecutive character
+                // items, separator space between non-character and character.
+                if (!first && (col_pos == 0 || !prev_char))
+                    fprintf(fp, " ");
+                // Record-leading space for the first item (Fortran carriage
+                // control)
+                if (first)
+                    fprintf(fp, " ");
                 char q = is_apostrophe ? '\'' : '"';
                 fputc(q, fp);
-                // Write full content including trailing spaces (Fortran includes
-                // the full field width when delim is set)
+                // Write full content including trailing spaces (Fortran
+                // includes the full field width when delim is set)
                 fwrite(val.data(), 1, val.capacity(), fp);
                 fputc(q, fp);
+                // Legacy column accounting (content length only)
+                col_pos += static_cast<int>(val.capacity());
             } else {
-                // Fortran list-directed: output full width including trailing spaces
-                fwrite(val.data(), 1, val.capacity(), fp);
+                // Fortran list-directed: output full width including trailing
+                // spaces, wrapping at line_width columns like the target
+                // compiler (ifort splits long character values mid-record).
+                bool _leading = !first ? (col_pos == 0 || !prev_char) : true;
+                write_list_chars_wrapped(fp, val.data(), val.capacity(),
+                                         col_pos, line_width, _leading);
             }
             prev_char = true;
         } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
@@ -2457,34 +2523,21 @@ struct write_builder {
         else if constexpr (std::is_same<col_type, f2c_double>::value)
             col_pos += 24;
         else {
-            // For variable-width types (char, string, fstring), compute
-            // column position from content rather than absolute ftell.
-            // The ftell approach is wrong because it gives the absolute
-            // file position, not the column on the current line.
-            if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
-                          std::is_same<std::decay_t<T>, char*>::value) {
-                if (val) {
-                    const char* s = val;
-                    const char* last_nl = nullptr;
-                    for (const char* p = s; *p; ++p) {
-                        if (*p == '\n') last_nl = p;
-                    }
-                    if (last_nl) {
-                        col_pos = strlen(last_nl + 1);
-                    } else {
-                        // Fortran treats each byte as one character (no UTF-8 awareness),
-                        // so use byte count, not Unicode char count.
-                        col_pos += strlen(s);
-                        // Also account for the leading space added by write_default_fp
-                        col_pos += 1;
-                    }
-                }
-            } else if constexpr (is_fstring<std::decay_t<T>>::value) {
-                col_pos += val.len();
-            } else if constexpr (std::is_same<std::decay_t<T>, char>::value) {
+            // Character values (const char*, char*, std::string, fstring<N>,
+            // fstring_dyn) updated col_pos inside their output branch:
+            // write_list_chars_wrapped tracks exact columns incl. wrapping,
+            // and the fstring DELIM branch accounts for content length there.
+            // The char (single) case below keeps its legacy accounting.
+            if constexpr (std::is_same<std::decay_t<T>, char>::value) {
                 // char: write_default_fp prints " %c" (2 chars: space + char)
                 // or write_default_nospace_fp prints "%c" (1 char, no leading space)
                 col_pos += _wrote_char_nospace ? 1 : 2;
+            } else if constexpr (std::is_same<std::decay_t<T>, const char*>::value ||
+                                 std::is_same<std::decay_t<T>, char*>::value ||
+                                 std::is_same<std::decay_t<T>, std::string>::value ||
+                                 is_fstring<std::decay_t<T>>::value ||
+                                 is_fstring_dyn<std::decay_t<T>>::value) {
+                // col_pos already updated in the output branch
             } else {
                 // Variable-width types: track the absolute stream position.
                 // With batching fp is a memstream (statement-relative offset);

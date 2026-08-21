@@ -241,6 +241,14 @@ struct UnitInfo {
     int internal_len = 0;
     std::string action;  // READ / WRITE / READWRITE
     std::string delim;   // NONE / APOSTROPHE / QUOTE
+    // True when fp was adopted from the Fortran runtime (dup+fdopen of the
+    // runtime's fd).  The C++ side must not advance the shared kernel file
+    // offset while reading such a stream — the gfortran runtime tracks its
+    // own logical position and would REWIND/BACKSPACE against a stale view
+    // (REWIND becomes a no-op, subsequent Fortran reads start mid-file).
+    // Reads on adopted streams use pread at a tracked offset instead.
+    bool is_adopted = false;
+    int64_t read_offset = 0;   // pread offset for adopted streams
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
 };
@@ -802,6 +810,8 @@ public:
                 _restore_fortran_position(fp, position);
                 units_[unit] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
+                units_[unit].is_adopted = true;
+                units_[unit].read_offset = 0;
             }
             // INQUIRE named a real Fortran-owned file: a failed inode
             // adoption is a process-level anomaly, not a retryable state
@@ -817,6 +827,8 @@ public:
             if (fp) {
                 units_[unit] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
+                units_[unit].is_adopted = true;
+                units_[unit].read_offset = 0;
             }
         }
         // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
@@ -1053,6 +1065,18 @@ public:
         auto it = units_.find(unit);
         if (it != units_.end()) return it->second;
         return empty;
+    }
+
+    bool is_adopted_unit(int unit) {
+        return get_info(unit).is_adopted;
+    }
+
+    int64_t adopted_read_offset(int unit) {
+        return get_info(unit).read_offset;
+    }
+
+    void set_adopted_read_offset(int unit, int64_t off) {
+        get_info(unit).read_offset = off;
     }
 
     // ── Is unit connected? ──

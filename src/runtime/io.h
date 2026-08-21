@@ -710,6 +710,49 @@ struct read_builder {
     // Unlike fgets()+strlen(), this counts NUL bytes, so the true record
     // length is known for binary (Hollerith A4/A8) data.
     int _read_sequential_record() {
+        end_of_file = false;
+        if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
+            // Adopted Fortran-runtime stream (dup+fdopen of the runtime's
+            // fd): read via pread at a tracked offset WITHOUT moving the
+            // shared kernel file offset.  The gfortran runtime tracks its
+            // own logical position; if C++ advanced the fd offset, a later
+            // Fortran REWIND would be a no-op against the stale runtime
+            // state and subsequent Fortran reads would start mid-file
+            // (gap_mixed_io_rewind / MYSTRAN IS_THIS_A_RESTART → ERROR
+            // 1011 NO CEND ENTRY).  Re-align the tracked offset whenever
+            // the Fortran side moved the fd (REWIND → 0, its own reads).
+            int fd = fileno(fp);
+            int64_t off = units().adopted_read_offset(unit_num);
+            // NEVER move the shared kernel file offset while reading an
+            // adopted stream: the gfortran runtime tracks its own logical
+            // position and REWIND/BACKSPACE act on it.  If C++ advanced
+            // the fd offset, a Fortran REWIND is a no-op against the stale
+            // runtime state and later Fortran reads start mid-file
+            // (gap_mixed_io_rewind / MYSTRAN IS_THIS_A_RESTART → ERROR
+            // 1011 NO CEND ENTRY).  pread reads at a tracked offset; the
+            // fd offset stays exactly where the Fortran runtime left it.
+            bool saw_nl = false;
+            int n = 0;
+            while (n < (int)sizeof(_record_buf) - 1) {
+                char c;
+                ssize_t r = pread(fd, &c, 1, off + n);
+                if (r <= 0) break;
+                if (c == '\n') { saw_nl = true; break; }
+                _record_buf[n++] = (char)c;
+            }
+            _record_buf[n] = '\0';
+            // Advance past the record INCLUDING its newline (fgetc consumes
+            // the '\n'; pread must too).
+            units().set_adopted_read_offset(unit_num, off + n + (saw_nl ? 1 : 0));
+            // Distinguish EOF from an empty line: a probe read at the
+            // tracked offset returns 0 bytes only past the file end.
+            end_of_file = false;
+            if (n == 0 && !saw_nl) {
+                char probe;
+                end_of_file = (pread(fd, &probe, 1, off) <= 0);
+            }
+            return n;
+        }
         int n = 0;
         int c;
         while (n < (int)sizeof(_record_buf) - 1) {
@@ -749,7 +792,7 @@ struct read_builder {
             }
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && feof(fp)) {
+            if (_record_len == 0 && (feof(fp) || end_of_file)) {
                 end_of_file = true;
             } else if (ferror(fp)) {
                 read_error = true;
@@ -787,7 +830,7 @@ struct read_builder {
             clearerr(fp);
         } else {
             _record_len = _read_sequential_record();
-            if (_record_len == 0 && feof(fp)) {
+            if (_record_len == 0 && (feof(fp) || end_of_file)) {
                 end_of_file = true;
                 iostat_ptr.assign(-1);
                 return false;
@@ -1037,7 +1080,7 @@ struct read_builder {
                     clearerr(fp);
                 } else {
                     _record_len = _read_sequential_record();
-                    if (_record_len == 0 && feof(fp)) {
+                    if (_record_len == 0 && (feof(fp) || end_of_file)) {
                         // EOF or error: set end_of_file for was_eof() check
                         end_of_file = true;
                         iostat_ptr.assign(-1);
@@ -1443,6 +1486,18 @@ struct read_builder {
                     fseeko(fp, (off_t)rec_num * _rd_info.recl, SEEK_SET);
                 clearerr(fp);
             } else if (fmt) {
+                // Adopted Fortran-runtime stream: the pread record path
+                // (_read_sequential_record) already advanced past the record
+                // including its newline and synced the shared fd offset, so
+                // no record-boundary fixup is needed here.  The look-ahead
+                // below would corrupt the shared offset anyway: libc fseeko
+                // on the unbuffered adopted stream uses a stale SEEK_CUR
+                // base and mis-rewinds (observed lseek to the record start
+                // instead of -1 — gap_mixed_io_rewind).
+                if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
+                    clearerr(fp);
+                    return;
+                }
                 // For empty-format READ (just advance record), consume until newline
                 std::string sf = fortran_format_to_scanf(fmt);
                 if (sf.empty()) {

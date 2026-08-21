@@ -778,7 +778,12 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
         else:
             s = lower_expr(i, ctx)
             ss = s.render() if s else "1"
-            slice_args.append(f"{{{ss}, {ss}}}")
+            # Scalar (non-range) subscript: a fixed-index dimension, not a
+            # slice — emit the bare index (no braces).  On a 3-D array a
+            # scalar last index selects a 2-D plane and the runtime returns
+            # arr<T,2> (gap_3d_partial_slice / MITC8_B: A(:,:,K)); a scalar
+            # FIRST index is handled by the parser's multi-dim expansion.
+            slice_args.append(ss)
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).
     if is_bare_array_view(ext_cat):

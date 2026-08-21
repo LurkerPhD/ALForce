@@ -888,7 +888,29 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
             name=ext_info["name"], module_name=ext_info["module"],
             indices=_flatten_adj(adj, extents))
     else:
-        tgt_ref = CppFortranArrayRef(name=tgt_name, indices=refs)
+        # Non-bare (f2c::arr) target: build the full index list — ranged
+        # dims use their loop variables, scalar (non-range) dims keep their
+        # fixed subscript (a(:,:,POINT) → b_1(_lv0, _lv1, point); dropping
+        # the scalar dim makes a 3-D array receive a 2-arg operator() call,
+        # gap_3d_partial_slice / MITC8_B static-assert failure).
+        full_indices: List[CppExpression] = []
+        for d, idx in enumerate(tgt.indices):
+            matched = False
+            for (ri, _), lv in zip(range_indices, refs):
+                if ri == d:
+                    full_indices.append(lv)
+                    matched = True
+                    break
+            if not matched:
+                if isinstance(idx, (list, tuple)):
+                    # ranged dim with no loop var (should not happen —
+                    # range_indices covers every range) — fall back to 1
+                    full_indices.append(CppLiteral(value="1"))
+                else:
+                    ie = lower_expr(idx, ctx)
+                    full_indices.append(
+                        ie if ie is not None else CppLiteral(value="1"))
+        tgt_ref = CppFortranArrayRef(name=tgt_name, indices=full_indices)
     inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 

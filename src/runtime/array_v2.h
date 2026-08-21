@@ -653,6 +653,24 @@ struct arr {
         return result;
     }
 
+    // Fixed second-dimension slice: arr.slice({1, 3}, 1) on a 2-D array
+    // selects column 1 — Fortran ``A(:,K)`` lowers to this when the second
+    // index is a scalar subscript.  Returns a 1-D array (rank reduction);
+    // used as an OUTER_PRODUCT/vector operand (MITC8_B: G_CONTRA(:,1)).
+    template<int M = N, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
+    arr<T, 1> slice(range r0, int fixed1) {
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int j = fixed1 - _lb[1];
+        T* base = _is_view() ? _view_ptr : _data.data();
+        int start_flat = j * _dims[0] + (s0 - _lb[0]);
+        arr<T, 1> result(cnt0);
+        int out = 0;
+        for (int i = s0; i <= e0; i += r0.step)
+            result(++out) = base[start_flat + (i - s0)];
+        return result;
+    }
+
     // Multi-dimensional slice: arr.slice({1, 3}, {2, 4})
     // Returns a flat view over the selected region (column-major).
     // For multi-D slices in write context, emit the full array elements
@@ -689,7 +707,48 @@ struct arr {
     }
 
     // 3D slice: arr.slice({1, 3}, {2, 4}, {5, 6})
-    template<int M = N, std::enable_if_t<M >= 3, int> = 0>
+    // Fixed last-dimension slice: arr.slice({1, 6}, {1, 6*elgp}, K) on a 3-D
+    // array selects the 2-D plane at index K — Fortran ``A(:,:,K)`` lowers to
+    // this when the last index is a scalar subscript.  Returns a 2-D
+    // (non-owning view when contiguous) array, matching the Fortran rank
+    // reduction; the generic 3-range overload returns a flat arr<T,1> which
+    // would not type-check against arr<T,2> operands (gap_3d_partial_slice /
+    // MYSTRAN MITC8_B: B = B + B_1(:,:,POINT) * H_IS(POINT)).
+    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
+    arr<T, 2> slice(range r0, range r1, int fixed2) {
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int cnt1 = (e1 - s1) / r1.step + 1;
+        int k = fixed2 - _lb[2];
+        const int _starts[2] = {s0, s1}, _ends[2] = {e0, e1},
+                  _steps[2] = {r0.step, r1.step};
+        // Contiguous 2-D plane (full row/col ranges) → non-owning 2-D view.
+        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
+            T* base = _is_view() ? _view_ptr : _data.data();
+            int start_flat = k * _dims[1] * _dims[0]
+                           + (s1 - _lb[1]) * _dims[0]
+                           + (s0 - _lb[0]);
+            return arr<T, 2>(base + start_flat,
+                             std::array<int, 2>{cnt0, cnt1});
+        }
+        arr<T, 2> result(cnt0, cnt1);
+        int out_idx = 0;
+        for (int j = s1; j <= e1; j += r1.step) {
+            for (int i = s0; i <= e0; i += r0.step) {
+                int idx = k * _dims[1] * _dims[0]
+                        + (j - _lb[1]) * _dims[0]
+                        + (i - _lb[0]);
+                if (_is_view()) {
+                    result(++out_idx) = _view_ptr[idx];
+                } else {
+                    result(++out_idx) = _data.data()[idx];
+                }
+            }
+        }
+        return result;
+    }
+
     arr<T, 1> slice(range r0, range r1, range r2) {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);

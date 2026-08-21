@@ -1,0 +1,9 @@
+      PROGRAM GAP_DYN_LEN_INTERNAL_WRITE
+      IMPLICIT NONE
+      CHARACTER*8 NAME
+      CHARACTER(LEN=LEN(NAME)+7+LEN(": writing row")) :: COUNTER_TEMPLATE
+      NAME = 'KLL'
+      WRITE(COUNTER_TEMPLATE, 100) NAME
+ 100  FORMAT('       ', A, ': writing row')
+      PRINT *, 'T=[', COUNTER_TEMPLATE, ']'
+      END

@@ -26,7 +26,7 @@ class ParamCollectPass(Pass):
     description = "Collect PARAMETER constants for file-scope emission"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "global_symbols"}
+    requires: Set[str] = {"hir_units", "global_symbols", "external_module_use"}
     produces: Set[str] = {"param_globals"}
 
     def __init__(self) -> None:
@@ -50,6 +50,31 @@ class ParamCollectPass(Pass):
         seen_by_file: Dict[str, set] = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(hu.name.lower())
+            # Seed the constant table with THIS unit's USE-imported module
+            # PARAMETERs so a local PARAMETER initializer that references one
+            # (REAL*8, PARAMETER :: ALPHA = ONE, where ONE is USE CONSTANTS_1)
+            # resolves — otherwise ALPHA's init renders empty and the whole
+            # PARAMETER is dropped, leaving bare alpha/beta references
+            # (gap_param_refs_module_param / MYSTRAN EPSCALC).
+            ext_use = (ctx.external_module_use or {}).get(
+                (hu.file_id, hu.name.lower()), {})
+            for local, info in ext_use.items():
+                if info is None or not info.get("is_parameter"):
+                    continue
+                init = info.get("init_value")
+                if init is None:
+                    continue
+                # External-module PARAMETERs carry the already-rendered C++
+                # literal string; converted-module ones carry the HIR init
+                # expression.  Accept both.
+                if isinstance(init, str):
+                    rendered = init
+                else:
+                    rendered = self._resolve_hir_expr(init, flags, None)
+                if rendered:
+                    self._param_values.setdefault(local.lower(), rendered)
+                    orig = (info.get("name") or local).lower()
+                    self._param_values.setdefault(orig, rendered)
             self._scan_hir_unit(hu, result, flags, ctx, seen_by_file)
         ctx.global_symbols.set_current_unit(None)
 

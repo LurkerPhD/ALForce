@@ -1427,6 +1427,14 @@ template<size_t N>
 inline f2c_len len(const fstring<N>&) {
     return static_cast<f2c_len>(N);
 }
+// Fortran LEN(CHAR_ARRAY) — declared element length of a character array
+// (CHARACTER(LEN=n) :: A(m) → LEN(A) = n).  The generated CHARACTER
+// array is f2c::arr<f2c::fstring<N>> (gap: BD_PARAM0/BD_PCOMP10
+// 'no matching function for call to len(...)').
+template<size_t N, int ND>
+inline f2c_len len(const arr<fstring<N>, ND>&) {
+    return static_cast<f2c_len>(N);
+}
 inline f2c_len len(const char* s) {
     return static_cast<f2c_len>(std::strlen(s));
 }

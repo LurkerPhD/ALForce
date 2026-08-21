@@ -653,54 +653,6 @@ struct arr {
         return result;
     }
 
-    // Fixed second-dimension slice: arr.slice({1, 3}, 1) on a 2-D array
-    // selects column 1 — Fortran ``A(:,K)`` lowers to this when the second
-    // index is a scalar subscript.  Returns a 1-D array (rank reduction);
-    // used as an OUTER_PRODUCT/vector operand (MITC8_B: G_CONTRA(:,1)).
-    // A single column is a contiguous run of the column-major backing
-    // store, so a stride-1 column returns a non-owning view — Fortran
-    // passes a contiguous section by reference, so a write through such an
-    // actual (e.g. an INTENT(OUT) column slice) must land in the caller's
-    // storage, never in a discarded temporary (gap_column_slice_out_arg).
-    // Strided columns (A(1:5:2,K)) stay a copy — discontiguous actuals are
-    // packed by the compiler (flang ArrayRepacking / gfortran repack).
-    template<int M = N, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
-    arr<T, 1> slice(range r0, int fixed1) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int j = fixed1 - _lb[1];
-        int start_flat = j * _dims[0] + (s0 - _lb[0]);
-        if (r0.step == 1) {
-            return _contiguous_slice_view(start_flat, cnt0);
-        }
-        T* base = _is_view() ? _view_ptr : _data.data();
-        arr<T, 1> result(cnt0);
-        int out = 0;
-        for (int i = s0; i <= e0; i += r0.step)
-            result(++out) = base[start_flat + (i - s0)];
-        return result;
-    }
-
-    // Fixed first-dimension slice: arr.slice(1, {1, 3}) on a 2-D array
-    // selects row 1 — Fortran ``A(K,:)`` lowers to this when the first
-    // index is a scalar subscript.  Returns a 1-D array (rank reduction);
-    // mirror of ``slice(range, int)`` for a scalar first index.  A fixed
-    // row is discontiguous in column-major storage (elements stride-d1
-    // apart), so the result is always a copy, never a non-owning view.
-    template<int M = N, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
-    arr<T, 1> slice(int fixed0, range r1) {
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        int i = fixed0 - _lb[0];
-        T* base = _is_view() ? _view_ptr : _data.data();
-        int start_flat = i + (s1 - _lb[1]) * _dims[0];
-        arr<T, 1> result(cnt1);
-        int out = 0;
-        for (int j = s1; j <= e1; j += r1.step)
-            result(++out) = base[start_flat + (j - s1) * _dims[0]];
-        return result;
-    }
-
     // Multi-dimensional slice: arr.slice({1, 3}, {2, 4})
     // Returns a flat view over the selected region (column-major).
     // For multi-D slices in write context, emit the full array elements
@@ -736,133 +688,10 @@ struct arr {
         return result;
     }
 
-    // 3D slice: arr.slice({1, 3}, {2, 4}, {5, 6})
-    // Fixed last-dimension slice: arr.slice({1, 6}, {1, 6*elgp}, K) on a 3-D
-    // array selects the 2-D plane at index K — Fortran ``A(:,:,K)`` lowers to
-    // this when the last index is a scalar subscript.  Returns a 2-D
-    // (non-owning view when contiguous) array, matching the Fortran rank
-    // reduction; the generic 3-range overload returns a flat arr<T,1> which
-    // would not type-check against arr<T,2> operands (gap_3d_partial_slice /
-    // MYSTRAN MITC8_B: B = B + B_1(:,:,POINT) * H_IS(POINT)).
-    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
-    arr<T, 2> slice(range r0, range r1, int fixed2) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        int k = fixed2 - _lb[2];
-        const int _starts[2] = {s0, s1}, _ends[2] = {e0, e1},
-                  _steps[2] = {r0.step, r1.step};
-        // Contiguous 2-D plane (full row/col ranges) → non-owning 2-D view.
-        if (_slice_contiguous(_starts, _ends, _steps, _dims, _lb)) {
-            T* base = _is_view() ? _view_ptr : _data.data();
-            int start_flat = k * _dims[1] * _dims[0]
-                           + (s1 - _lb[1]) * _dims[0]
-                           + (s0 - _lb[0]);
-            return arr<T, 2>(base + start_flat,
-                             std::array<int, 2>{cnt0, cnt1});
-        }
-        arr<T, 2> result(cnt0, cnt1);
-        int out_idx = 0;
-        for (int j = s1; j <= e1; j += r1.step) {
-            for (int i = s0; i <= e0; i += r0.step) {
-                int idx = k * _dims[1] * _dims[0]
-                        + (j - _lb[1]) * _dims[0]
-                        + (i - _lb[0]);
-                if (_is_view()) {
-                    result(++out_idx) = _view_ptr[idx];
-                } else {
-                    result(++out_idx) = _data.data()[idx];
-                }
-            }
-        }
-        return result;
-    }
-
-    // Fixed first-dimension slice (3-D): arr.slice(1, {1, 3}, {1, 4}) on a
-    // 3-D array selects plane i=1 — Fortran ``A(K,:,:)`` lowers to this
-    // when the first index is a scalar subscript.  Returns a 2-D array
-    // (rank reduction).  A fixed first dim is discontiguous in column-major
-    // storage, so the result is always a copy.
-    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
-    arr<T, 2> slice(int fixed0, range r1, range r2) {
-        int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
-        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
-        int cnt1 = (e1 - s1) / r1.step + 1;
-        int cnt2 = (e2 - s2) / r2.step + 1;
-        int i = fixed0 - _lb[0];
-        arr<T, 2> result(cnt1, cnt2);
-        int out_idx = 0;
-        for (int k = s2; k <= e2; k += r2.step) {
-            for (int j = s1; j <= e1; j += r1.step) {
-                int idx = i + (j - _lb[1]) * _dims[0]
-                        + (k - _lb[2]) * _dims[1] * _dims[0];
-                if (_is_view()) {
-                    result(++out_idx) = _view_ptr[idx];
-                } else {
-                    result(++out_idx) = _data.data()[idx];
-                }
-            }
-        }
-        return result;
-    }
-
-    // Fixed second-dimension slice (3-D): arr.slice({1, 2}, 3, {1, 4}) —
-    // Fortran ``A(:,K,:)`` lowers to this when the middle index is a scalar
-    // subscript.  Returns a 2-D array (rank reduction); the remaining dims
-    // (i contiguous, k stride-d1*d2) are not one contiguous run, so the
-    // result is always a copy.
-    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
-    arr<T, 2> slice(range r0, int fixed1, range r2) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int s2 = _range_start(r2, 2), e2 = _range_end(r2, 2);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int cnt2 = (e2 - s2) / r2.step + 1;
-        int j = fixed1 - _lb[1];
-        arr<T, 2> result(cnt0, cnt2);
-        int out_idx = 0;
-        for (int k = s2; k <= e2; k += r2.step) {
-            for (int i = s0; i <= e0; i += r0.step) {
-                int idx = (i - _lb[0]) + j * _dims[0]
-                        + (k - _lb[2]) * _dims[1] * _dims[0];
-                if (_is_view()) {
-                    result(++out_idx) = _view_ptr[idx];
-                } else {
-                    result(++out_idx) = _data.data()[idx];
-                }
-            }
-        }
-        return result;
-    }
-
-    // Fixed second- and third-dimension slice (3-D): arr.slice({1, 3}, K, L)
-    // on a 3-D array selects the 1-D vector at plane (K, L) — Fortran
-    // ``A(:,K,L)`` lowers to this when the last two indices are scalar
-    // subscripts (e.g. a Cray-pointee column ``U(1:3) = V(1:3,I,J)``).
-    // Returns a 1-D array (rank reduction, mirror of the 2-D
-    // ``slice(range, int)`` column path).  The vector is a contiguous run
-    // of the column-major backing store, so a stride-1 slice returns a
-    // non-owning view; strided slices stay a copy.
-    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
-    arr<T, 1> slice(range r0, int fixed1, int fixed2) {
-        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
-        int cnt0 = (e0 - s0) / r0.step + 1;
-        int j = fixed1 - _lb[1];
-        int k = fixed2 - _lb[2];
-        int start_flat = k * _dims[1] * _dims[0]
-                       + j * _dims[0]
-                       + (s0 - _lb[0]);
-        if (r0.step == 1) {
-            return _contiguous_slice_view(start_flat, cnt0);
-        }
-        T* base = _is_view() ? _view_ptr : _data.data();
-        arr<T, 1> result(cnt0);
-        int out = 0;
-        for (int i = s0; i <= e0; i += r0.step)
-            result(++out) = base[start_flat + (i - s0)];
-        return result;
-    }
-
+    // All-range 3-D slice: arr.slice({1, 3}, {2, 4}, {5, 6}) — flat
+    // arr<T,1> (column-major run), the same flattened semantics as the
+    // 2-D all-range form.  Fixed-index 3-D combinations are served by the
+    // variadic slice() template below.
     arr<T, 1> slice(range r0, range r1, range r2) {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);
@@ -943,18 +772,16 @@ struct arr {
         return result;
     }
 
-    // ── Variadic slice: one template for every remaining combination ──
+    // ── Variadic slice: the ONE implementation for every fixed-index ──
     // Each argument is a `range` (lowered as ``range{lo, hi[, step]}``) or
     // a scalar ``int`` (fixed subscript, folded into the flat offset).
-    // Output rank = number of range arguments.  The per-dimension overload
-    // family above would need 2^N members (3-D: 5 of 8 today, 4-D: only the
-    // all-range case) — a single template covers 4-D/5-D/... sections with
-    // scalar subscripts, e.g. A(:,K,L,M) → slice(range{1,3}, K, L, M) and
-    // A(K,L,M,:) → slice(K, L, M, range{1,7}), with no further overloads.
-    // Overload resolution keeps the exact-signature members above preferred
-    // (gap_slice_variadic pins the combinations this template serves), so
-    // their semantics — including the flat arr<T,1> result of the all-range
-    // forms — are unchanged.
+    // Output rank = number of range arguments.  This single template
+    // serves every combination with at least one fixed int (2-D/3-D/4-D/
+    // 5-D/...), e.g. A(:,K,L,M) → slice(range{1,3}, K, L, M) and
+    // A(K,L,M,:) → slice(K, L, M, range{1,7}), replacing what used to be
+    // a 2^N-member overload family.  Only the all-range forms keep their
+    // dedicated members above (flat arr<T,1> semantics) and the 1-D
+    // slice(range) keeps its slice_proxy write path.
     template<typename... Args>
     static constexpr int _slice_range_count =
         (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
@@ -962,7 +789,7 @@ struct arr {
     template<typename... Args,
              std::enable_if_t<(sizeof...(Args) >= 1) && (sizeof...(Args) <= N)
                  && ((std::is_same_v<std::decay_t<Args>, range>
-                      || std::is_same_v<std::decay_t<Args>, int>) && ...)
+                      || std::is_integral_v<std::decay_t<Args>>) && ...)
                  && (std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
     auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
         return _slice_variadic_impl(std::index_sequence_for<Args...>{}, args...);
@@ -1012,12 +839,12 @@ struct arr {
         // constant offset and never break contiguity.
         bool contig = prefix_ranges
                       && _slice_contiguous(starts, ends, steps, _dims, _lb);
-        return _slice_finish<R>(start_flat, cnts, range_stride, contig,
+        return _slice_finish<R>(start_flat, cnts, steps, range_stride, contig,
                                 std::make_index_sequence<R>{});
     }
 
     template<int R, size_t... Rs>
-    arr<T, R> _slice_finish(int start_flat, const int* cnts,
+    arr<T, R> _slice_finish(int start_flat, const int* cnts, const int* steps,
                             const int* range_stride, bool contig,
                             std::index_sequence<Rs...>) {
         T* base = _is_view() ? _view_ptr : _data.data();
@@ -1044,7 +871,11 @@ struct arr {
             for (int r = 0; r < R; ++r) {
                 int c = rem % cnts[r];
                 rem /= cnts[r];
-                src += c * range_stride[r];
+                // Each output index c maps to source index
+                // start_of_dim + c * step (the range's own step, e.g.
+                // A(1, 2:8:2) → c-th element at j = 2 + c*2), times the
+                // dimension's column-major stride.
+                src += c * steps[r] * range_stride[r];
             }
             result(++out) = base[src];
         }

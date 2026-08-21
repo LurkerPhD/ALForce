@@ -781,8 +781,11 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             # Scalar (non-range) subscript: a fixed-index dimension, not a
             # slice — emit the bare index (no braces).  On a 3-D array a
             # scalar last index selects a 2-D plane and the runtime returns
-            # arr<T,2> (gap_3d_partial_slice / MITC8_B: A(:,:,K)); a scalar
-            # FIRST index is handled by the parser's multi-dim expansion.
+            # arr<T,2> (gap_3d_partial_slice / MITC8_B: A(:,:,K)); the
+            # runtime slice() overload family covers a scalar at any
+            # position — slice(int, range), slice(int, range, range),
+            # slice(range, int, range) — each rank-reducing (A(K,:) /
+            # A(K,:,:) / A(:,K,:), array_intrinsics / gap_3d_partial_slice).
             slice_args.append(ss)
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).

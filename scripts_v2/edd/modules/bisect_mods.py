@@ -51,6 +51,35 @@ def _split(keys, n_batches):
     return [keys[i:i + size] for i in range(0, len(keys), size)]
 
 
+def _batch_stems_verified(ctx, batch) -> bool:
+    """True when every batch stem actually compiled as C++ this build.
+
+    A batch build is only meaningful if its stems were compiled from
+    their .cpp.  If the overlay apply silently failed (stem still .f90,
+    or no .cpp destination), the stem falls back to native Fortran, the
+    build may still succeed, and the batch is judged clean without ever
+    testing the C++ — a false clean (the all-cpp bisect bug family).
+    Check the overlay state (stem present as .cpp, no .f90 remaining)
+    and the produced object (.cpp.o in the CMake build dir).
+    """
+    overlay = ctx.build_curr / 'src_overlay' / 'Source'
+    build_out = ctx.build_curr / '_build'
+    if not overlay.is_dir() or not build_out.is_dir():
+        # No real build artifacts (a builder mock, or the build never
+        # produced them): the check is not applicable — a real builder
+        # always materializes both directories before reporting success.
+        return True
+    for stem in batch:
+        stem_name = Path(stem).stem
+        if not any(overlay.rglob(f"{stem_name}.cpp")):
+            return False
+        if any(overlay.rglob(f"{stem_name}.[fF]*")):
+            return False
+        if not any(build_out.rglob(f"{stem_name}.cpp.o")):
+            return False
+    return True
+
+
 def _build_line_counts(all_sources, stem_to_subdir) -> dict[str, int]:
     """Map each stem key to its Fortran source line count.
 
@@ -453,6 +482,19 @@ def bisect_batch_classify(ctx) -> str:
         return event
 
     if passed:
+        # Guard against false clean: a green build whose batch stems never
+        # compiled as C++ (overlay apply failure → silent Fortran fallback)
+        # must not promote the batch to clean.  Abort instead of recording
+        # an unverified result — the bisect output would be meaningless.
+        if not _batch_stems_verified(ctx, batch):
+            missing = [k for k in batch
+                       if not _batch_stems_verified(ctx, [k])]
+            log.action(
+                f"batch judged clean but {len(missing)} stem(s) have no "
+                f".cpp build artifact (overlay/apply failure): "
+                f"{', '.join(missing[:5])} — aborting to avoid a false "
+                f"clean", action=Action.ERROR)
+            return ABORT
         ctx.clean |= set(batch)
         ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
         for key in batch:

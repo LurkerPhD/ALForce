@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional, Union
 
@@ -197,10 +198,15 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
         path = Path(log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('w', encoding='utf-8', buffering=1) as lf:
-            lf.write(f"# profile: {profile['name']}\n"
+            lf.write(f"# start: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                     f"# profile: {profile['name']}\n"
                      f"# cmd: {' '.join(cmd)}\n\n")
             lf.flush()
-            return _stream_process(proc, lf)
+            rc = _stream_process(proc, lf)
+            lf.write(f"\n# end: {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                     f"(rc={rc})\n")
+            lf.flush()
+            return rc
     print(f"Running {profile['name']} with cmd: {' '.join(cmd)}")
     return _stream_process(proc, sys.stdout)
 

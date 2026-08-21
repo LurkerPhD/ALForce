@@ -414,7 +414,10 @@ public:
     char* data() { return data_; }
 
 private:
-    char data_[N];
+    // N=0 (Fortran CHARACTER(LEN=0), e.g. the '' literal) must stay valid
+    // standard C++: a zero-size member array is a GNU extension, so keep
+    // one backing byte (never read — size()/len() still report 0).
+    char data_[N ? N : 1];
 };
 
 // ── fstring_view: non-owning view for CHARACTER*(*) (assumed-length) ──

@@ -15,7 +15,7 @@ from typing import List, Optional, Tuple
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
-    CppFunctionCall, CppMethodCall,
+    CppFunctionCall, CppMethodCall, CppStringLiteral,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
@@ -172,7 +172,10 @@ def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
     tc = temp_counter + 1
     temp_name = f"_f2c_cat_{tc}"
     extra_stmts: List[CppStatement] = []
-    if char_len > 0:
+    if char_len > 0 or isinstance(arg_expr, CppStringLiteral):
+        # Fixed-length CHARACTER actual: a compile-time string literal's
+        # length is known even when it is zero (''), so both `'hello'` and
+        # `''` take the fstring<N> path (CHARACTER(LEN=0) is legal Fortran).
         extra_stmts.append(CppVarDecl(
             name=temp_name, type=CppFundamentalType("auto", 0),
             init_expr=CppFunctionCall(

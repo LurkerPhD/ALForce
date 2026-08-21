@@ -3114,16 +3114,16 @@ inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr
 // Formats each value into a temp buffer, then assigns to the
 // target fstring<N> (which space-pads).  No trailing newline.
 
-template<size_t N>
+template<typename Target>
 struct sprintf_builder {
-    fstring<N>& target;
+    Target& target;
     const char* fmt;
     char _buf[512];
     size_t _pos;
     bool parsed = false;
     bool is_range = false;            // true → write to substring range
     size_t _range_lo = 1;             // substring start (1-based)
-    size_t _range_hi = N;             // substring end (1-based, inclusive)
+    size_t _range_hi;                 // substring end (1-based, inclusive)
     int nspec = 0;
     int spec_idx = 0;
     std::vector<std::string> specs;
@@ -3188,10 +3188,10 @@ struct sprintf_builder {
         _buf[_pos > _max_pos ? _pos : _max_pos] = '\0';
     }
 
-    sprintf_builder(fstring<N>& t, const char* f)
-        : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
+    sprintf_builder(Target& t, const char* f)
+        : target(t), fmt(f), _pos(0), _range_hi(t.capacity()) { _buf[0] = '\0'; }
 
-    sprintf_builder(fstring<N>& t, size_t lo, size_t hi, const char* f)
+    sprintf_builder(Target& t, size_t lo, size_t hi, const char* f)
         : target(t), fmt(f), _pos(0), is_range(true), _range_lo(lo), _range_hi(hi) { _buf[0] = '\0'; }
 
     sprintf_builder(const sprintf_builder&) = delete;
@@ -3486,38 +3486,38 @@ struct sprintf_builder {
             target.write_substr(_range_lo, _range_hi, _buf, copy);
         } else {
             // Whole-variable mode: space-pad then copy formatted content
-            std::memset(target.data(), ' ', N);
+            std::memset(target.data(), ' ', target.capacity());
             size_t copy = _pos > _max_pos ? _pos : _max_pos;
-            if (copy > N) copy = N;
+            if (copy > target.capacity()) copy = target.capacity();
             std::memcpy(target.data(), _buf, copy);
         }
     }
 };
 
-template<size_t N>
-inline sprintf_builder<N> sprintf(fstring<N>& target, const char* fmt) {
-    return sprintf_builder<N>(target, fmt);
+template<typename Target>
+inline sprintf_builder<Target> sprintf(Target& target, const char* fmt) {
+    return sprintf_builder<Target>(target, fmt);
 }
 
 // Substring range sprintf: f2c::sprintf(buf, lo, hi, "(i3)"), val;
 // Overwrites only target[lo..hi] (1-based, inclusive), preserving
 // characters outside the range.
-template<size_t N>
-inline sprintf_builder<N> sprintf(fstring<N>& target, size_t lo, size_t hi, const char* fmt) {
-    return sprintf_builder<N>(target, lo, hi, fmt);
+template<typename Target>
+inline sprintf_builder<Target> sprintf(Target& target, size_t lo, size_t hi, const char* fmt) {
+    return sprintf_builder<Target>(target, lo, hi, fmt);
 }
 
 // ── List-directed sprintf (no format string) ──
 // For internal WRITE with list-directed formatting.
 // Formats each value using write_default_fp into a temp buffer,
 // then copies result to the target fstring.
-template<size_t N>
+template<typename Target>
 struct sprintf_list_builder {
-    fstring<N>& target;
+    Target& target;
     char _buf[512];
     size_t _pos;
 
-    sprintf_list_builder(fstring<N>& t) : target(t), _pos(0) { _buf[0] = '\0'; }
+    sprintf_list_builder(Target& t) : target(t), _pos(0) { _buf[0] = '\0'; }
 
     sprintf_list_builder(const sprintf_list_builder&) = delete;
     sprintf_list_builder& operator=(const sprintf_list_builder&) = delete;
@@ -3600,9 +3600,9 @@ struct sprintf_list_builder {
     }
 };
 
-template<size_t N>
-inline sprintf_list_builder<N> sprintf(fstring<N>& target) {
-    return sprintf_list_builder<N>(target);
+template<typename Target>
+inline sprintf_list_builder<Target> sprintf(Target& target) {
+    return sprintf_list_builder<Target>(target);
 }
 
 // ── Helper: normalise char → const char* for snprintf ──

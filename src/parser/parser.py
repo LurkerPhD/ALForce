@@ -2315,11 +2315,31 @@ class FortranParser(_ExprMixin):
             return -2, "", False, None
         if self.peek().kind == TokenKind.KEYWORD \
                 and self.peek().value.upper() == "LEN":
-            # LEN(sym) — the CHARACTER length of sym.
+            # LEN(sym) — the CHARACTER length of sym.  But ``LEN(sym)+7`` is a
+            # specification EXPRESSION: only treat LEN(sym) as the whole
+            # length when it ends the specifier (next token is ')' or ',').
+            # When a binary operator follows, restore the position and parse
+            # the full expression so the LEN(sym) term survives
+            # (gap_dyn_len_internal_write: LEN(NAME)+7+LEN(\": writing row\")
+            # lost the LEN(NAME) term → wrong auto-length resize).
+            saved = self.pos
             self.advance()  # consume LEN
             if self.match(TokenKind.DELIMITER, "("):
                 self.advance()
             ln, li = self._parse_len_call_arg()
+            nxt = self.peek()
+            if nxt is not None and nxt.kind == TokenKind.OPERATOR \
+                    and nxt.value in ('+', '-', '*', '/'):
+                self.pos = saved
+                expr = self.parse_expression()
+                if expr is None:
+                    return 0, "", False, None
+                value = self._eval_param_expr(expr)
+                if value is not None:
+                    return value, "", False, None
+                if isinstance(expr, Identifier):
+                    return 0, expr.name, False, None
+                return 0, "", False, expr
             return 0, ln, li, None
         expr = self.parse_expression()
         if expr is None:

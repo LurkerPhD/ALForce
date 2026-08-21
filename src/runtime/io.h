@@ -1231,19 +1231,18 @@ struct read_builder {
                                 val = static_cast<T>(v);
                                 n = 1;
                                 _record_offset += w;
+                            } else if (processed[0] == '\0') {
+                                // Fortran standard: with blank nullification
+                                // (BN, the default for formatted input), an
+                                // all-blank numeric field reads as zero — not
+                                // an input error (gfortran/ifort: iostat=0,
+                                // internal and external files alike).
+                                val = static_cast<T>(0);
+                                n = 1;
+                                _record_offset += w;
                             } else {
-                                // gfortran internal files: all-blank field from
-                                // padding is treated as zero, not an error.
-#if defined(F2C_COMPILER_GFORTRAN)
-                                if (unit_num == 0 && processed[0] == '\0') {
-                                    val = static_cast<T>(0);
-                                    n = 1;
-                                } else
-#endif
-                                {
-                                    _record_offset += w;
-                                    if (item_index == 0) read_error = true;
-                                }
+                                _record_offset += w;
+                                if (item_index == 0) read_error = true;
                             }
                         }
                     } else if constexpr (std::is_floating_point_v<T>) {
@@ -1338,6 +1337,15 @@ struct read_builder {
                                     val = static_cast<T>(dval * ps);  // negative kP: value * 10^(|k|)
                                 }
                             }
+                        } else if (processed[0] == '\0') {
+                            // Fortran standard: with blank nullification
+                            // (BN, the default for formatted input), an
+                            // all-blank numeric field reads as zero — not
+                            // an input error (gfortran/ifort: iostat=0,
+                            // internal and external files alike).
+                            val = static_cast<T>(0);
+                            n = 1;
+                            _record_offset += w;
                         } else {
                             _record_offset += w;
                             if (item_index == 0) read_error = true;

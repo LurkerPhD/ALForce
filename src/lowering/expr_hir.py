@@ -770,11 +770,11 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                 step = lower_expr(i[2], ctx)
                 step_s = step.render() if step else "1"
                 if step_s != "1":
-                    slice_args.append(f"{{{lo_s}, {hi_s}, {step_s}}}")
+                    slice_args.append(f"f2c::range{{{lo_s}, {hi_s}, {step_s}}}")
                 else:
-                    slice_args.append(f"{{{lo_s}, {hi_s}}}")
+                    slice_args.append(f"f2c::range{{{lo_s}, {hi_s}}}")
             else:
-                slice_args.append(f"{{{lo_s}, {hi_s}}}")
+                slice_args.append(f"f2c::range{{{lo_s}, {hi_s}}}")
         else:
             s = lower_expr(i, ctx)
             ss = s.render() if s else "1"
@@ -790,9 +790,17 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).
     if is_bare_array_view(ext_cat):
+        # raw_array_slice parses each slice string as {lo, hi[, step]}, so
+        # range entries must revert to the bare brace form (the f2c::range{}
+        # spelling is only for the arr::slice() member path).
+        raw_slices = []
+        for s in slice_args:
+            if s.startswith("f2c::range{"):
+                s = "{" + s[len("f2c::range{"):]
+            raw_slices.append(s)
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
-            slices=slice_args,
+            slices=raw_slices,
             raw_array=_emit_type_str(ext_cat.element_type),
             raw_extents=[str(e) for e in extents],
             raw_lower_bounds=[str(b) for b in (ext_cat.lower_bounds
@@ -2472,7 +2480,7 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
                     hi = lower_expr(i[1], ctx) if len(i) > 1 and i[1] is not None else lo
                     lo_s = lo.render() if lo else "1"
                     hi_s = hi.render() if hi else "1"
-                    slices.append(f"{{{lo_s}, {hi_s}}}")
+                    slices.append(f"f2c::range{{{lo_s}, {hi_s}}}")
                 else:
                     s = lower_expr(i, ctx)
                     ss = s.render() if s else "1"

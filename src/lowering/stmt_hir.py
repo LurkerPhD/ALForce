@@ -494,11 +494,11 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
     if isinstance(stmt.value, HirArrayConstructor):
         val_expr = lower_expr(stmt.value, ctx)
         if val_expr is not None:
-            slice_ref = CppSliceRef(name=sname, slices=[f"{{{lo_s}, {hi_s}}}"])
+            slice_ref = CppSliceRef(name=sname, slices=[f"f2c::range{{{lo_s}, {hi_s}}}"])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val_expr))]
     # Use slice() assignment — runtime handles element-by-element via slice_proxy
-    slice_ref = CppSliceRef(name=sname, slices=[f"{{{lo_s}, {hi_s}}}"])
+    slice_ref = CppSliceRef(name=sname, slices=[f"f2c::range{{{lo_s}, {hi_s}}}"])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
 def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -540,7 +540,7 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
                                CppLiteral(value=f"({hi_s}) - ({lo_s}) + 1")])
                 return [CppExprStmt(expr_obj=CppBinaryOp(
                     left=view, op=" = ", right=val))]
-            slice_ref = CppSliceRef(name=base, slices=[f"{{{lo_s}, {hi_s}}}"])
+            slice_ref = CppSliceRef(name=base, slices=[f"f2c::range{{{lo_s}, {hi_s}}}"])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val))]
 
@@ -627,7 +627,7 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
             los, his = ["0"], [hi_s]       # a(:hi)
         else:
             los, his = [lo_s], [hi_s]      # a(lo:hi)
-        slice_args = [f"{{{l}, {h}}}" for l, h in zip(los, his)]
+        slice_args = [f"f2c::range{{{l}, {h}}}" for l, h in zip(los, his)]
         target = CppSliceRef(
             name=info["name"], module_name=info["module"],
             slices=slice_args)
@@ -762,8 +762,8 @@ def _lower_descriptor_array_slice_assign(
                 if step_s != "1":
                     all_full = False
             slice_args.append(
-                f"{{{lo_s}, {hi_s}}}" if step_s == "1"
-                else f"{{{lo_s}, {hi_s}, {step_s}}}")
+                f"f2c::range{{{lo_s}, {hi_s}}}" if step_s == "1"
+                else f"f2c::range{{{lo_s}, {hi_s}, {step_s}}}")
         else:
             # Scalar dimension (``a(i, :)``) — fixed at its own value.
             ie = lower_expr(idx, ctx)
@@ -1000,7 +1000,7 @@ def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
-    slice_ref = CppSliceRef(name=tgt_name, slices=[f"{{{lo_s}, {hi_s}}}"])
+    slice_ref = CppSliceRef(name=tgt_name, slices=[f"f2c::range{{{lo_s}, {hi_s}}}"])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
 

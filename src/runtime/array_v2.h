@@ -943,6 +943,114 @@ struct arr {
         return result;
     }
 
+    // ── Variadic slice: one template for every remaining combination ──
+    // Each argument is a `range` (lowered as ``range{lo, hi[, step]}``) or
+    // a scalar ``int`` (fixed subscript, folded into the flat offset).
+    // Output rank = number of range arguments.  The per-dimension overload
+    // family above would need 2^N members (3-D: 5 of 8 today, 4-D: only the
+    // all-range case) — a single template covers 4-D/5-D/... sections with
+    // scalar subscripts, e.g. A(:,K,L,M) → slice(range{1,3}, K, L, M) and
+    // A(K,L,M,:) → slice(K, L, M, range{1,7}), with no further overloads.
+    // Overload resolution keeps the exact-signature members above preferred
+    // (gap_slice_variadic pins the combinations this template serves), so
+    // their semantics — including the flat arr<T,1> result of the all-range
+    // forms — are unchanged.
+    template<typename... Args>
+    static constexpr int _slice_range_count =
+        (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
+
+    template<typename... Args,
+             std::enable_if_t<(sizeof...(Args) >= 1) && (sizeof...(Args) <= N)
+                 && ((std::is_same_v<std::decay_t<Args>, range>
+                      || std::is_same_v<std::decay_t<Args>, int>) && ...)
+                 && (std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
+    auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
+        return _slice_variadic_impl(std::index_sequence_for<Args...>{}, args...);
+    }
+
+    template<typename... Args, size_t... Is>
+    arr<T, _slice_range_count<Args...>> _slice_variadic_impl(
+        std::index_sequence<Is...>, Args... args) {
+        constexpr int R = _slice_range_count<Args...>;
+        // Column-major flat stride of each argument's dimension.
+        int stride_src[sizeof...(Args)] = {};
+        {
+            int acc = 1;
+            for (int d = 0; d < (int)sizeof...(Args); ++d) {
+                stride_src[d] = acc;
+                acc *= _dims[d];
+            }
+        }
+        // Normalize each argument: a range (0-bound markers resolved via
+        // _range_start/_range_end) → one output dim (start/end/step, count,
+        // source stride); an int → fixed offset only.
+        int starts[R] = {}, ends[R] = {}, steps[R] = {};
+        int cnts[R] = {}, range_stride[R] = {};
+        int start_flat = 0;
+        int r_idx = 0;
+        // A section is a single contiguous run only when the range dims are
+        // the INNERMOST ones (dim 0..R-1); a fixed dim below a range dim
+        // breaks the run (e.g. A(2,:,L): flat stride-d0 steps) even though
+        // _slice_contiguous over the range dims alone says "contiguous".
+        bool prefix_ranges = true;
+        auto norm = [&](auto arg, int dim, int stride) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(arg)>, range>) {
+                if (dim != r_idx) prefix_ranges = false;
+                int s = _range_start(arg, dim), e = _range_end(arg, dim);
+                starts[r_idx] = s; ends[r_idx] = e; steps[r_idx] = arg.step;
+                cnts[r_idx] = (e - s) / arg.step + 1;
+                range_stride[r_idx] = stride;
+                start_flat += (s - _lb[dim]) * stride;
+                ++r_idx;
+            } else {
+                start_flat += (arg - _lb[dim]) * stride;
+            }
+        };
+        int _unused[] = {0, (norm(args, Is, stride_src[Is]), 0)...};
+        (void)_unused;
+        // Contiguity over the RANGE dims only — fixed dims contribute a
+        // constant offset and never break contiguity.
+        bool contig = prefix_ranges
+                      && _slice_contiguous(starts, ends, steps, _dims, _lb);
+        return _slice_finish<R>(start_flat, cnts, range_stride, contig,
+                                std::make_index_sequence<R>{});
+    }
+
+    template<int R, size_t... Rs>
+    arr<T, R> _slice_finish(int start_flat, const int* cnts,
+                            const int* range_stride, bool contig,
+                            std::index_sequence<Rs...>) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        if (contig) {
+            // Contiguous section → non-owning view (write-through actuals).
+            if constexpr (R == 1) {
+                return _contiguous_slice_view(start_flat, (long long)cnts[0]);
+            } else {
+                return arr<T, R>(base + start_flat,
+                                 std::array<int, R>{cnts[Rs]...});
+            }
+        }
+        // Non-contiguous (strided / discontiguous section) → copy, mirroring
+        // the compiler pack/unpack of discontiguous actuals.  Output order
+        // is column-major (innermost = first range dim), matching Fortran
+        // section order; mixed-base decoding walks the output ranks.
+        arr<T, R> result(std::array<int, R>{cnts[Rs]...});
+        long long total = 1;
+        for (int r = 0; r < R; ++r) total *= cnts[r];
+        int out = 0;
+        for (long long lin = 0; lin < total; ++lin) {
+            long long rem = lin;
+            int src = start_flat;
+            for (int r = 0; r < R; ++r) {
+                int c = rem % cnts[r];
+                rem /= cnts[r];
+                src += c * range_stride[r];
+            }
+            result(++out) = base[src];
+        }
+        return result;
+    }
+
     // Fortran 1-based row/column access (2D only)
     template<int M = N, std::enable_if_t<M == 2, int> = 0>
     row_proxy row(int i) {

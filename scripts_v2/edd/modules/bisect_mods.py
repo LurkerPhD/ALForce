@@ -25,6 +25,7 @@ from .. import bench
 from .. import build
 from .. import count
 from .. import decision
+from .. import reconcile
 from .. import state as st
 from .. import log
 from ..log import C
@@ -191,6 +192,15 @@ def bisect_prepare(ctx) -> str:
     # flat layer and consumer-before-producer bisection is lost.
     edd_mods.edd_ensure_candidates(ctx)
     ctx.stem_status = st.load_state(ctx.state_path)
+    # edd_ensure_candidates only guarantees cpp_candidates *presence*; a
+    # candidates dir left over from an earlier src/ change is still stale.
+    # The dependency index below is read from cpp_candidates/parse.json, so
+    # an outdated parse.json misclassifies module producers whose USE edges
+    # predate the reconvert as consumer-free — the producer lands in layer 0
+    # next to its own consumer and producer_ready gating is bypassed (the
+    # BD_PARAM_USE_IFs bug).  Reconcile now so the index is built from the
+    # same parse.json the probe will build from.
+    reconcile.check_and_reconcile(ctx)
     try:
         all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
     except ValueError as exc:

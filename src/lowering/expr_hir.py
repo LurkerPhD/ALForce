@@ -2062,7 +2062,7 @@ def _lower_array_ret_call(name: str, args_with_len, ret_target_name,
         shape.lower_bounds or ["1"] * len(shape.extents),
         "lower bound", name)
     temp_name = _array_ret_temp_name(name, ctx)
-    temp_type = CppArrayType(
+    temp_type = _ArrT(
         element_type=shape.element_type,
         extents=list(shape.extents),
         lower_bounds=list(shape.lower_bounds) if shape.lower_bounds else None)

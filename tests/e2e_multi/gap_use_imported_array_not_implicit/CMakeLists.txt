@@ -16,7 +16,7 @@ target_link_libraries(f2c_gap_use_imported_array_not_implicit_cpp PRIVATE m stdc
 add_dependencies(all_fortran f2c_gap_use_imported_array_not_implicit_${FC_COMPILER})
 add_dependencies(all_cpp f2c_gap_use_imported_array_not_implicit_cpp)
 add_test(NAME "gap_use_imported_array_not_implicit"
-    COMMAND ${Python3_EXECABLE}
+    COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
         --name "gap_use_imported_array_not_implicit" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}" ${_int8_flag})

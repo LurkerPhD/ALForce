@@ -1559,7 +1559,7 @@ struct write_builder {
     // Formatted sequential WRITEs accumulate into a memory stream and are
     // flushed to the real fp in ONE fwrite at statement end.  The unit
     // stream itself stays unbuffered — its file offset is shared with the
-    // gfortran runtime (see _sync_fortran_stdout), so buffering the FILE*
+    // gfortran runtime (see _sync_fortran_unit), so buffering the FILE*
     // would let a later Fortran write hit disk before earlier C++ output.
     // Batching the whole statement keeps the write order exact while
     // replacing N per-value write() syscalls with one per statement.

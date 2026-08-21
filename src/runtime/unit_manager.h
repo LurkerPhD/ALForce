@@ -614,7 +614,15 @@ public:
                     return it->second.fp;
             }
             if (unit == 6 && it->second.fp == stdout) {
-                _sync_fortran_stdout();
+                // Fortran may have redirected unit 6 via OPEN(UNIT=6,
+                // FILE=...) (NASTRAN: OPEN(6, FILE='basename.out')).
+                // Query the Fortran runtime for the real connection —
+                // never guess from fd 6: gfortran/ifort allocate fds
+                // sequentially (lowest free), so a regular file on fd 6
+                // is NOT evidence that unit 6 was redirected (a scratch
+                // file opened by C++ can land on fd 6 and would swallow
+                // WRITE(6) output).
+                _sync_fortran_unit(6);
                 // Re-check after sync
                 it = units_.find(unit);
                 if (it != units_.end() && it->second.is_open)
@@ -730,7 +738,7 @@ public:
     // know about those connections, so get_fp() would return nullptr and
     // the converted I/O statement would silently drop the record.  Adopt
     // the Fortran-runtime connection lazily on first access, mirroring
-    // _sync_fortran_stdin/_sync_fortran_stdout:
+    // _sync_fortran_stdin (unit 6's sync in get_fp delegates here too):
     //   - gfortran: query the unit via the _gfortran_st_inquire bridge
     //     (public ABI) and share the runtime's own fd by inode.
     //   - ifort: no public unit→file query ABI; fall back to the same
@@ -740,8 +748,7 @@ public:
     // Guarded by the weak-symbol checks so pure-C++ programs (no Fortran
     // runtime linked) never adopt an unrelated file.
     void _sync_fortran_unit(int unit) {
-        if (_sync_attempted_units.count(unit)) return;  // try once per unit
-        _sync_attempted_units.insert(unit);
+        if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
         std::string nm;
         std::string position;  // Fortran logical position (REWIND/ASIS/APPEND)
         if (_gfortran_st_inquire) {
@@ -762,6 +769,8 @@ public:
             iq.position = pos_buf;
             iq.position_len = sizeof(pos_buf);
             _gfortran_st_inquire(&iq);
+            // Not connected → keep retrying: a later Fortran OPEN may
+            // connect the unit before the next converted I/O statement.
             if (!opened) return;
             size_t len = iq.name_len;
             while (len > 0 && name_buf[len - 1] == ' ') --len;
@@ -771,6 +780,8 @@ public:
             position.assign(pos_buf, len);
             // Preconnected standard units point at the console → nothing to
             // adopt (stdin/stdout/stderr are already wired in init_defaults).
+            // Do NOT cache: the Fortran side may redirect the unit later
+            // (e.g. OPEN(6, FILE=...)), so re-check on the next access.
             if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
         } else if (!_ifort_runtime_present()) {
             return;  // pure-C++ program: no Fortran runtime to sync with
@@ -783,6 +794,11 @@ public:
                 units_[unit] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
             }
+            // INQUIRE named a real Fortran-owned file: a failed inode
+            // adoption is a process-level anomaly, not a retryable state
+            // (the file would still not match on the next attempt), so
+            // settle permanently rather than re-query on every get_fp().
+            _sync_attempted_units.insert(unit);  // settled (adopted or failed)
             return;
         }
         // ifort path: descriptor-table scan (same heuristics as unit 5).
@@ -794,6 +810,9 @@ public:
                 units_[unit].is_open = true;
             }
         }
+        // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
+        // not repeated on every get_fp() call.
+        _sync_attempted_units.insert(unit);
 #endif
     }
 
@@ -893,34 +912,6 @@ public:
             }
         }
         return nullptr;
-    }
-
-    // ── Sync C stdout with Fortran's unit 6 ──
-    // NASTRAN does OPEN(UNIT=6, FILE='basename.out'), redirecting
-    // Fortran writes. C++ stdout still points to the pipe.
-    // This function finds the Fortran-opened file and creates a
-    // new FILE* for it that the C++ unit manager can use.
-    void _sync_fortran_stdout() {
-        #ifndef _WIN32
-        // After Fortran OPEN(6, FILE='xxx.out'), the Fortran runtime
-        // opens fd 6 for the output file (standard unit-to-fd mapping).
-        // Check fd 6 first — it's the most specific match.
-        struct stat st6;
-        if (fstat(6, &st6) == 0 && S_ISREG(st6.st_mode)) {
-            // Use the existing fd directly to avoid FILE* duplication
-            // conflicts with the gfortran runtime's stdio buffer.
-            FILE* fp = fdopen(6, "a");
-            if (fp) {
-                // Disable buffering to avoid conflicts with Fortran's
-                // separate stdio buffer on the same file descriptor.
-                setbuf(fp, NULL);
-                units_[6] = UnitInfo{fp, "fortran_unit_6",
-                                     "SEQUENTIAL", "FORMATTED", "OLD"};
-                units_[6].is_open = true;
-                return;
-            }
-        }
-        #endif
     }
 
     // ── REWIND ──
@@ -1079,9 +1070,13 @@ private:
     UnitManager() { init_defaults(); }
     std::unordered_map<int, UnitInfo> units_;
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
-    // was already attempted, so a failed/ambiguous sync is not re-scanned
-    // on every get_fp() call.  A connection adopted later by C++ (open_unit)
-    // replaces the entry, so the cache stays consistent.
+    // has SETTLED — the connection was adopted, or the gfortran INQUIRE
+    // named a real file that could not be adopted, or the ifort fd-table
+    // scan ran (possibly ambiguous).  Units still connected to the
+    // preconnected console (stdin/stdout/stderr) or not opened by Fortran
+    // are deliberately NOT cached: the Fortran side may redirect them
+    // later, so the next get_fp() re-queries.  A connection adopted later
+    // by C++ (open_unit) replaces the entry, so the cache stays consistent.
     std::unordered_set<int> _sync_attempted_units;
     // Set after the first ifort unit-5 fd-table scan, so a failed/ambiguous
     // sync is not re-scanned on every READ(5).  The Fortran main opens

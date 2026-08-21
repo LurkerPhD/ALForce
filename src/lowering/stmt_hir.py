@@ -443,8 +443,16 @@ def _lower_simple_substring_assign(stmt, tgt, ctx: LowerContext, lo, hi,
         is_string = isinstance(_ret_type, _CppStrType)
 
     if is_string:
-        # String: s.write_substr(lo, hi, rhs) — bulk substring write
+        # String: s.write_substr(lo, hi, rhs) — bulk substring write.
+        # An omitted upper bound (Fortran s(lo:)) runs to the end of the
+        # target string, whose length the runtime exposes as .len()
+        # (compile-time N for fstring<N>, runtime value for fstring_view /
+        # fstring_dyn / fortran_char).
+        from src.cpp_ir.expressions import CppMethodCall as _CppMethodCall
         from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
+        from src.cpp_ir.expressions import CppVariableRef as _CppVariableRef
+        if tgt.end is None:
+            hi = _CppMethodCall(target=_CppVariableRef(name=sname), method="len")
         return [CppExprStmt(expr_obj=_CppSubstringWrite(
             name=sname, lo=lo, hi=hi, value=val_expr))]
     return _lower_nonstring_substring_assign(

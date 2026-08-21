@@ -281,6 +281,9 @@ public:
         write_substr(lo, hi, s.data(), s.size());
     }
 
+    // Assign from fstring_view (CHARACTER*(*) parameter) — defined out-of-line below
+    void write_substr(size_t lo, size_t hi, const fstring_view& other);
+
     // ── Comparison (Fortran lexical: LLT, LLE, LGT, LGE based on ASCII) ──
 
     // Static helper: compare two buffers with Fortran space-padding semantics
@@ -1417,6 +1420,14 @@ inline fstring<N>& fstring<N>::operator=(const fstring_view& other) {
     size_t copy = other.len() < N ? other.len() : N;
     if (copy > 0) std::memcpy(data_, other.data(), copy);
     return *this;
+}
+
+// Out-of-line fstring<N>::write_substr(lo, hi, const fstring_view&) — substring
+// assignment from a CHARACTER*(*) parameter, symmetric with operator= above.
+
+template<size_t N>
+inline void fstring<N>::write_substr(size_t lo, size_t hi, const fstring_view& other) {
+    write_substr(lo, hi, other.data(), other.len());
 }
 
 // ── GETENV — Fortran getenv intrinsic ────────────────────────────

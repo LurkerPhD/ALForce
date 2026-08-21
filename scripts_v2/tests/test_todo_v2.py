@@ -295,3 +295,30 @@ def test_incremental_blacklist_real_result_wins():
     assert out[0].status == 'done'
 
 
+def test_incremental_blacklisted_skip_drop_does_not_block():
+    """A blacklisted config is SKIPped by the runner unconditionally, so
+    it can never be fixed by src/ — its SKIP result must drop the config
+    from the remaining-failure set.  Otherwise a historical open entry
+    (configs recorded before the blacklist entry was added) survives every
+    incremental sync and the TDD loop retries the blacklisted test forever
+    (the sizeRev incident: 2 SKIP + 2 PASS left it open, 2 FAIL + 2 SKIP
+    on the loop's own gate)."""
+    from edd import runner
+    entries = [todo_v2.Entry(id='bl', kind='e2e_single', status='open',
+                             fail_type='CPP_BUILD_FAIL',
+                             configs=['i4_gfortran', 'i8_gfortran'])]
+    results = [
+        runner.RunResult('bl', 'gfortran', False, 'SKIP',
+                         detail='blacklisted'),
+        runner.RunResult('bl', 'gfortran', True, 'SKIP',
+                         detail='blacklisted'),
+        runner.RunResult('bl', 'ifort', False, 'PASS'),
+        runner.RunResult('bl', 'ifort', True, 'PASS'),
+    ]
+    out = todo_v2.apply_incremental_results(
+        entries, results, {'bl': 'e2e_single'}, {'bl'})
+    assert out[0].status == 'done'
+    assert out[0].configs == []
+    assert out[0].fail_type == 'OTHER'
+
+

@@ -103,6 +103,22 @@ def _agent_report_sequence(root, entry_id, steps):
     return fake
 
 
+def test_blacklisted_entry_not_dispatched(flow_env, monkeypatch):
+    """A blacklisted test's configs are unconditionally SKIPped by the
+    runner, so verify_regression (all PASS) can never pass and dispatching
+    it would retry the agent forever (the sizeRev incident: 2 SKIP + 2
+    PASS → "still failing" on every loop).  The dispatch selector must
+    treat blacklisted entries like FORTRAN_BUILD_FAIL — unreachable by
+    any src/ change — and never hand them to the agent."""
+    from edd import runner as runner_mod
+    # gap_demo is blacklisted in the gfortran group (entry is open in
+    # todo_v2.md from the flow_env fixture)
+    monkeypatch.setattr(runner_mod, 'load_blacklist',
+                        lambda: {'gfortran': {'gap_demo'}})
+    entries = todo_v2.parse(flow_env[1] / 'todo_v2.md')
+    assert tdd_mods._dispatchable_open(entries) is None
+
+
 def test_focus_entry_not_found(flow_env):
     ctx, _ = flow_env
     ctx.args.entry = 'no_such'

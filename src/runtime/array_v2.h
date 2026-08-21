@@ -657,13 +657,23 @@ struct arr {
     // selects column 1 — Fortran ``A(:,K)`` lowers to this when the second
     // index is a scalar subscript.  Returns a 1-D array (rank reduction);
     // used as an OUTER_PRODUCT/vector operand (MITC8_B: G_CONTRA(:,1)).
+    // A single column is a contiguous run of the column-major backing
+    // store, so a stride-1 column returns a non-owning view — Fortran
+    // passes a contiguous section by reference, so a write through such an
+    // actual (e.g. an INTENT(OUT) column slice) must land in the caller's
+    // storage, never in a discarded temporary (gap_column_slice_out_arg).
+    // Strided columns (A(1:5:2,K)) stay a copy — discontiguous actuals are
+    // packed by the compiler (flang ArrayRepacking / gfortran repack).
     template<int M = N, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
     arr<T, 1> slice(range r0, int fixed1) {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int cnt0 = (e0 - s0) / r0.step + 1;
         int j = fixed1 - _lb[1];
-        T* base = _is_view() ? _view_ptr : _data.data();
         int start_flat = j * _dims[0] + (s0 - _lb[0]);
+        if (r0.step == 1) {
+            return _contiguous_slice_view(start_flat, cnt0);
+        }
+        T* base = _is_view() ? _view_ptr : _data.data();
         arr<T, 1> result(cnt0);
         int out = 0;
         for (int i = s0; i <= e0; i += r0.step)

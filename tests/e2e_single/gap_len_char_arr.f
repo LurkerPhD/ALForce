@@ -1,0 +1,12 @@
+      PROGRAM GAP_LEN_CHAR_ARR
+      IMPLICIT NONE
+      CHARACTER*16 JCARD(10)
+      CHARACTER(LEN=LEN(JCARD)) CHARINP
+      INTEGER I
+      DO I = 1, 10
+        JCARD(I) = 'FIELD'
+      ENDDO
+      CHARINP = JCARD(3)
+      PRINT *, 'LEN(JCARD) =', LEN(JCARD)
+      PRINT *, 'CHARINP = [', CHARINP, ']'
+      END

@@ -57,7 +57,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
     if abi == "char_star":
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
-                               callee_is_assumed_char)
+                               callee_is_assumed_char, is_const_lvalue)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -126,6 +126,7 @@ def _wrap_external_dummy(ea) -> CppExpression:
 
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     char_len: int, callee_is_assumed_char: bool,
+                    is_const_lvalue: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -140,16 +141,24 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         return arg_expr, extra_stmts, tc, None
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
-            arg_expr, ea, char_len, callee_is_assumed_char)
+            arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue)
         return wrapped, extra_stmts, tc, second_arg
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
 
 
 def _wrap_char_star_lvalue(arg_expr, ea, char_len,
-                           callee_is_assumed_char) -> tuple:
+                           callee_is_assumed_char, is_const_lvalue=False) -> tuple:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
-    wrapped = CppDataRef(inner=arg_expr)
+    if is_const_lvalue:
+        # INTENT(IN) CHARACTER dummy forwarded to a callee: the ABI deref
+        # block restored it as const fstring<N>&, so .data() yields a
+        # const char* — the void* ABI needs the const-safe f2c_arg adapter
+        # (same treatment as the scalar path in wrap_call_arg; f2c_arg
+        # strips cv-qualifiers and, for fstring, forwards the data buffer).
+        wrapped = CppF2CArg(inner=arg_expr)
+    else:
+        wrapped = CppDataRef(inner=arg_expr)
     second_arg = None
     if not callee_is_assumed_char:
         return wrapped, second_arg  # non-CHARACTER callee dummy: no hidden length

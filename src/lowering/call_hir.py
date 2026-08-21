@@ -152,8 +152,11 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
         # INTENT(IN) dummies are restored by the ABI deref block as const T&
         # aliases; forwarding one through the void* ABI needs the
         # const-safe f2c_arg adapter (see wrap_call_arg is_const_lvalue).
+        # Applies to scalar AND CHARACTER (char_star) actuals — a
+        # CHARACTER(1) INTENT(IN) dummy lowers to const fstring<1>&, whose
+        # .data() is const char*, also rejected by the callee's void*.
         is_const_lvalue = False
-        if abi == "scalar" and hasattr(ea, 'name'):
+        if abi in ("scalar", "char_star") and hasattr(ea, 'name'):
             _a_sym = ctx.global_symbols.get(ea.name.lower())
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":

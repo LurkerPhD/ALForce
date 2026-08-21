@@ -835,6 +835,34 @@ struct arr {
         return result;
     }
 
+    // Fixed second- and third-dimension slice (3-D): arr.slice({1, 3}, K, L)
+    // on a 3-D array selects the 1-D vector at plane (K, L) — Fortran
+    // ``A(:,K,L)`` lowers to this when the last two indices are scalar
+    // subscripts (e.g. a Cray-pointee column ``U(1:3) = V(1:3,I,J)``).
+    // Returns a 1-D array (rank reduction, mirror of the 2-D
+    // ``slice(range, int)`` column path).  The vector is a contiguous run
+    // of the column-major backing store, so a stride-1 slice returns a
+    // non-owning view; strided slices stay a copy.
+    template<int M = N, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
+    arr<T, 1> slice(range r0, int fixed1, int fixed2) {
+        int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
+        int cnt0 = (e0 - s0) / r0.step + 1;
+        int j = fixed1 - _lb[1];
+        int k = fixed2 - _lb[2];
+        int start_flat = k * _dims[1] * _dims[0]
+                       + j * _dims[0]
+                       + (s0 - _lb[0]);
+        if (r0.step == 1) {
+            return _contiguous_slice_view(start_flat, cnt0);
+        }
+        T* base = _is_view() ? _view_ptr : _data.data();
+        arr<T, 1> result(cnt0);
+        int out = 0;
+        for (int i = s0; i <= e0; i += r0.step)
+            result(++out) = base[start_flat + (i - s0)];
+        return result;
+    }
+
     arr<T, 1> slice(range r0, range r1, range r2) {
         int s0 = _range_start(r0, 0), e0 = _range_end(r0, 0);
         int s1 = _range_start(r1, 1), e1 = _range_end(r1, 1);

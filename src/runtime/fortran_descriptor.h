@@ -288,6 +288,138 @@ struct fortran_array {
         return slice_view<4>(this, {r0, r1, r2, r3});
     }
 
+    // ── Scalar-dimension slices (rank reduction) ────────────────
+    // A scalar (non-range) subscript is a fixed index, not a slice, and
+    // expr_hir emits it as a bare index: ``a(k, :)`` → ``.slice(k, {0, 0})``
+    // (``{0, 0}`` = runtime full range, as above).  Each overload fixes one
+    // dimension and returns a rank-reduced arr in column-major element
+    // order — the descriptor mirror of arr's slice(range, int) family in
+    // array_v2.h (audit 3.14/3.14a: mirror every operation on BOTH array
+    // types).  A fixed row / plane-through-the-first-dims is discontiguous
+    // in column-major storage and always copies; a fixed column / plane
+    // spanning full stride-1 ranges is a contiguous run of the backing
+    // store and returns a non-owning view — exactly like the arr side.
+    template <int M = Rank, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
+    arr<T, 1> slice(ptrdiff_t fixed0, range r1) {
+        ptrdiff_t lb0 = _lbound(0), lb1 = _lbound(1);
+        ptrdiff_t s1 = r1.start == 0 ? lb1 : r1.start;
+        ptrdiff_t e1 = r1.end == 0 ? lb1 + _extent(1) - 1 : r1.end;
+        arr<T, 1> result((int)((e1 - s1) / r1.step + 1));
+        T* b = base();
+        int out = 0;
+        for (ptrdiff_t j = s1; j <= e1; j += r1.step)
+            result(++out) = b[(fixed0 - lb0) * _stride_elems(0)
+                            + (j - lb1) * _stride_elems(1)];
+        return result;
+    }
+    template <int M = Rank, std::enable_if_t<(M >= 2) && (M <= 2), int> = 0>
+    arr<T, 1> slice(range r0, ptrdiff_t fixed1) {
+        ptrdiff_t lb0 = _lbound(0), lb1 = _lbound(1);
+        ptrdiff_t s0 = r0.start == 0 ? lb0 : r0.start;
+        ptrdiff_t e0 = r0.end == 0 ? lb0 + _extent(0) - 1 : r0.end;
+        int cnt = (int)((e0 - s0) / r0.step + 1);
+        T* b = base();
+        // A fixed column is a contiguous run of the column-major backing
+        // store when the row stride is 1 — return a non-owning view so a
+        // write through the section lands in the descriptor's storage
+        // (mirror of the arr side, gap_column_slice_out_arg).  Strided or
+        // partial columns keep the copy.
+        ptrdiff_t first = (s0 - lb0) * _stride_elems(0)
+                        + (fixed1 - lb1) * _stride_elems(1);
+        ptrdiff_t last = (e0 - lb0) * _stride_elems(0)
+                       + (fixed1 - lb1) * _stride_elems(1);
+        if (r0.step == 1 && last - first + 1 == cnt)
+            return arr<T, 1>(b + first, cnt);
+        arr<T, 1> result(cnt);
+        int out = 0;
+        for (ptrdiff_t i = s0; i <= e0; i += r0.step)
+            result(++out) = b[(i - lb0) * _stride_elems(0)
+                            + (fixed1 - lb1) * _stride_elems(1)];
+        return result;
+    }
+    template <int M = Rank, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
+    arr<T, 2> slice(ptrdiff_t fixed0, range r1, range r2) {
+        ptrdiff_t lb0 = _lbound(0), lb1 = _lbound(1), lb2 = _lbound(2);
+        ptrdiff_t s1 = r1.start == 0 ? lb1 : r1.start;
+        ptrdiff_t e1 = r1.end == 0 ? lb1 + _extent(1) - 1 : r1.end;
+        ptrdiff_t s2 = r2.start == 0 ? lb2 : r2.start;
+        ptrdiff_t e2 = r2.end == 0 ? lb2 + _extent(2) - 1 : r2.end;
+        arr<T, 2> result((int)((e1 - s1) / r1.step + 1),
+                         (int)((e2 - s2) / r2.step + 1));
+        T* b = base();
+        int out = 0;
+        for (ptrdiff_t k = s2; k <= e2; k += r2.step)
+            for (ptrdiff_t j = s1; j <= e1; j += r1.step)
+                result(++out) = b[(fixed0 - lb0) * _stride_elems(0)
+                                + (j - lb1) * _stride_elems(1)
+                                + (k - lb2) * _stride_elems(2)];
+        return result;
+    }
+    template <int M = Rank, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
+    arr<T, 2> slice(range r0, ptrdiff_t fixed1, range r2) {
+        ptrdiff_t lb0 = _lbound(0), lb1 = _lbound(1), lb2 = _lbound(2);
+        ptrdiff_t s0 = r0.start == 0 ? lb0 : r0.start;
+        ptrdiff_t e0 = r0.end == 0 ? lb0 + _extent(0) - 1 : r0.end;
+        ptrdiff_t s2 = r2.start == 0 ? lb2 : r2.start;
+        ptrdiff_t e2 = r2.end == 0 ? lb2 + _extent(2) - 1 : r2.end;
+        int cnt0 = (int)((e0 - s0) / r0.step + 1);
+        int cnt2 = (int)((e2 - s2) / r2.step + 1);
+        T* b = base();
+        // A full plane through the fixed middle dim is a contiguous run of
+        // the column-major backing store when both ranges are stride-1 —
+        // non-owning view, mirror of the arr side; otherwise copy.
+        ptrdiff_t first = (s0 - lb0) * _stride_elems(0)
+                        + (fixed1 - lb1) * _stride_elems(1)
+                        + (s2 - lb2) * _stride_elems(2);
+        ptrdiff_t last = (e0 - lb0) * _stride_elems(0)
+                       + (fixed1 - lb1) * _stride_elems(1)
+                       + (e2 - lb2) * _stride_elems(2);
+        if (r0.step == 1 && r2.step == 1
+                && last - first + 1 == (ptrdiff_t)cnt0 * cnt2)
+            return arr<T, 2>(b + first, std::array<int, 2>{cnt0, cnt2});
+        arr<T, 2> result(cnt0, cnt2);
+        int out = 0;
+        for (ptrdiff_t k = s2; k <= e2; k += r2.step)
+            for (ptrdiff_t i = s0; i <= e0; i += r0.step)
+                result(++out) = b[(i - lb0) * _stride_elems(0)
+                                + (fixed1 - lb1) * _stride_elems(1)
+                                + (k - lb2) * _stride_elems(2)];
+        return result;
+    }
+    template <int M = Rank, std::enable_if_t<(M >= 3) && (M <= 3), int> = 0>
+    arr<T, 2> slice(range r0, range r1, ptrdiff_t fixed2) {
+        ptrdiff_t lb0 = _lbound(0), lb1 = _lbound(1), lb2 = _lbound(2);
+        ptrdiff_t s0 = r0.start == 0 ? lb0 : r0.start;
+        ptrdiff_t e0 = r0.end == 0 ? lb0 + _extent(0) - 1 : r0.end;
+        ptrdiff_t s1 = r1.start == 0 ? lb1 : r1.start;
+        ptrdiff_t e1 = r1.end == 0 ? lb1 + _extent(1) - 1 : r1.end;
+        int cnt0 = (int)((e0 - s0) / r0.step + 1);
+        int cnt1 = (int)((e1 - s1) / r1.step + 1);
+        T* b = base();
+        // A plane at the fixed last dim covers a contiguous run of the
+        // column-major backing store when both ranges are stride-1 and span
+        // whole dimensions (on a regular descriptor: full dim-0 range, so
+        // each of the cnt1 columns is complete) — non-owning view, mirror
+        // of the arr side; partial-row or strided planes keep the copy.
+        ptrdiff_t first = (s0 - lb0) * _stride_elems(0)
+                        + (s1 - lb1) * _stride_elems(1)
+                        + (fixed2 - lb2) * _stride_elems(2);
+        ptrdiff_t last = (e0 - lb0) * _stride_elems(0)
+                       + (e1 - lb1) * _stride_elems(1)
+                       + (fixed2 - lb2) * _stride_elems(2);
+        if (r0.step == 1 && r1.step == 1
+                && last - first + 1 == (ptrdiff_t)cnt0 * cnt1)
+            return arr<T, 2>(b + first, std::array<int, 2>{cnt0, cnt1});
+        arr<T, 2> result(cnt0, cnt1);
+        int out = 0;
+        for (ptrdiff_t j = s1; j <= e1; j += r1.step)
+            for (ptrdiff_t i = s0; i <= e0; i += r0.step)
+                result(++out) = b[(i - lb0) * _stride_elems(0)
+                                + (j - lb1) * _stride_elems(1)
+                                + (fixed2 - lb2) * _stride_elems(2)];
+        return result;
+    }
+
     // ── ALLOCATE / DEALLOCATE on a native-Fortran descriptor ──
     // Generated C++ lowers ``ALLOCATE me(d1, ..., dn)`` (where the defining
     // module stays native Fortran) to ``me.resize(d1, ..., dn)`` and

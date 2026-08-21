@@ -1195,6 +1195,26 @@ inline f2c_integer index(const fstring_view& s, const char* sub, bool back = fal
     return index(haystack, sub, back);
 }
 
+// Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
+// ``fstring<N>::data()`` is NOT NUL-terminated, so the const char* overload
+// above would strlen() past the buffer and read garbage — INDEX then misses
+// the needle and returns 0 (gap_cshift: INDEX('SPC = 1', '=') → 0).  Use the
+// fixed string's explicit length instead.
+template<size_t N>
+inline f2c_integer index(const std::string& s, const fstring<N>& sub, bool back = false) {
+    std::string needle(sub.data(), sub.len_trim());
+    size_t pos = back ? s.rfind(needle) : s.find(needle);
+    if (pos == std::string::npos) return 0;
+    return static_cast<f2c_integer>(pos + 1);
+}
+
+// Overload: fstring_view + fixed string
+template<size_t N>
+inline f2c_integer index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, sub, back);
+}
+
 // Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
 inline f2c_integer index(const fstring_view& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);

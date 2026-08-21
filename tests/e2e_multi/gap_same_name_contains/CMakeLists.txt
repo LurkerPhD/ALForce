@@ -16,7 +16,7 @@ target_link_libraries(f2c_gap_same_name_contains_cpp PRIVATE m stdc++)
 add_dependencies(all_fortran f2c_gap_same_name_contains_${FC_COMPILER})
 add_dependencies(all_cpp f2c_gap_same_name_contains_cpp)
 add_test(NAME "gap_same_name_contains"
-    COMMAND ${Python3_EXECABLE}
+    COMMAND ${Python3_EXECUTABLE}
         "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
         --name "gap_same_name_contains" --fc "${FC_COMPILER}"
         --build-dir "${CMAKE_BINARY_DIR}" ${_int8_flag})

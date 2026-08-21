@@ -581,6 +581,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     passed: set[str] = set()
     diffed: set[str] = set()
     timed_out: set[str] = set()
+    not_run: set[str] = set()
     ctest_seen: set[str] = set()
     _ctest_done = getattr(getattr(on_result, '__self__', None),
                           'phase_done', None)
@@ -600,7 +601,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             # unordered).  Forward each completed test to on_result so the
             # progress bar updates in real time; each completed ctest is
             # one diff target on the bar.
-            nonlocal passed, diffed, timed_out, ctest_seen
+            nonlocal passed, diffed, timed_out, not_run, ctest_seen
             m = re.search(r'Test\s+#\d+:\s+(\S+)', line)
             if not m:
                 return
@@ -618,6 +619,16 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
             elif '***Timeout' in line:
                 timed_out.add(name)
                 r = RunResult(name, fc, int8, TIMEOUT, detail='ctest timeout')
+            elif '***Not Run' in line:
+                # A test ctest could not execute (BAD_COMMAND, missing
+                # dependency, ...) must surface as a failure, never as
+                # PASS — registering it in ctest_seen alone would make the
+                # assembly below report it green (the gap_same_name_contains
+                # BAD_COMMAND incident: the test never ran, yet the summary
+                # showed 0 FAIL).
+                not_run.add(name)
+                r = RunResult(name, fc, int8, BUILD_FAIL,
+                              detail='ctest not run')
             elif ' Passed ' in line:
                 passed.add(name)
                 r = RunResult(name, fc, int8, PASS)
@@ -653,6 +664,8 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                 status, detail = TIMEOUT, 'ctest timeout'
             elif t in diffed:
                 status, detail = DIFF, 'output diff'
+            elif t in not_run:
+                status, detail = BUILD_FAIL, 'ctest not run'
             else:
                 status, detail = PASS, ''
         elif t in timed_out:

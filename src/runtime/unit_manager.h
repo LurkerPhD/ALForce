@@ -524,6 +524,15 @@ public:
 
     // ── CLOSE ──
     void close_unit(int unit, const char* del_status = nullptr) {
+        // The unit's Fortran-runtime connection is being torn down (either
+        // path below), so any settled-sync cache entry is stale: a later
+        // Fortran OPEN of the same unit creates a fresh connection that the
+        // next get_fp() must adopt again (mixed build: Fortran OPEN →
+        // C++ WRITE after C++ CLOSE, MYSTRAN WRITE_L1M reopen).  This is
+        // the close-side mirror of the open_unit comment "A connection
+        // adopted later by C++ replaces the entry, so the cache stays
+        // consistent": open_unit refreshes the entry, close_unit drops it.
+        _sync_attempted_units.erase(unit);
         auto it = units_.find(unit);
         if (it == units_.end()) {
             // Unknown to the C++ UnitManager: the connection may be owned

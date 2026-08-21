@@ -367,13 +367,22 @@ class CharLenResolutionPass(Pass):
             return self._length_from_info(info, inquiry, ctx)
 
         gs = ctx.global_symbols
-        sym = gs.lookup_global(name)
+        # LEN(sym) target is usually a unit-local CHARACTER (JCARD) or a
+        # USE-imported name; lookup() resolves unit scope first, then
+        # non-COMMON globals — lookup_global() would miss the unit-local
+        # declaration and leave LEN(char array) unresolved (fstring<1>).
+        sym = gs.lookup(name)
         if sym is None:
             return None
         if inquiry:
             cpp_type = getattr(sym, 'cpp_type', None)
             if isinstance(cpp_type, CppStringType):
                 return cpp_type.length
+            # LEN() of a CHARACTER array: the element type carries the
+            # declared length (mirror of _length_from_info).
+            if isinstance(cpp_type, CppArrayType) \
+                    and isinstance(cpp_type.element_type, CppStringType):
+                return cpp_type.element_type.length
             return None
         if not sym.is_parameter:
             # A bare length specifier names an integer named constant.  A

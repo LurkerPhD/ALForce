@@ -956,6 +956,29 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p++;
                         break;
                     }
+                    case 'T': case 't': {
+                        // Position edit descriptors: Tn (absolute to column n),
+                        // TLn (left n positions), TRn (right n positions).
+                        // Positioning is resolved at OUTPUT time because the
+                        // current column depends on the runtime width of the
+                        // values written so far.  Encode as a control marker
+                        // (0x08 + op + column) kept in the literal prefix text;
+                        // write_builder/sprintf_builder interpret it lazily.
+                        p++;  // skip T
+                        char tab_op = 'T';
+                        if (*p == 'L' || *p == 'l') { tab_op = 'L'; p++; }
+                        else if (*p == 'R' || *p == 'r') { tab_op = 'R'; p++; }
+                        p = skip_blanks(p);
+                        int tab_col = 0;
+                        while (*p >= '0' && *p <= '9') { tab_col = tab_col * 10 + (*p - '0'); p++; }
+                        if (tab_col <= 0) tab_col = 1;
+                        for (int r = 0; r < repeat; r++) {
+                            result += '\x08';
+                            result += tab_op;
+                            result += std::to_string(tab_col);
+                        }
+                        break;
+                    }
                     case 'H': case 'h': {
                         // Hollerith: nH followed by n literal characters
                         int hcount = repeat;  // repeat has the count from nH
@@ -1497,6 +1520,18 @@ struct write_builder {
     int colon_spec = -1;
     bool colon_satisfied = false;
 
+    // ── Position edit descriptors (Tn/TLn/TRn) ──
+    // T/TL/TR are encoded by fortran_format_to_printf as control markers
+    // (\x08 + 'T'/'L'/'R' + column) inside the literal prefix text.  They are
+    // resolved lazily at OUTPUT time because the current column depends on the
+    // runtime width of values written so far.  Pending tab position (0-based
+    // column, -1 = none) is consumed by the next emitted character (prefix
+    // literal, value, or trailing text); a record-ending newline cancels it
+    // (gfortran: FORMAT(I1,T80) outputs "1", no 79 trailing blanks).
+    int _fmt_tab_col = -1;             // pending target column (0-based), -1 none
+    long _fmt_line_base = 0;           // memstream offset of current record start
+    long _ms_high_water = 0;           // max memstream offset before tab overwrite
+
     // ── IOSTAT ──
     iostat_var iostat_ptr;
 
@@ -1545,11 +1580,17 @@ struct write_builder {
     void _flush_batched() {
         if (_batched) {
             fflush(fp);   // updates _ms_buf/_ms_size to the final buffer
-            if (_real_fp && _ms_buf && _ms_size > 0)
-                fwrite(_ms_buf, 1, _ms_size, _real_fp);
+            // A Tn overwrite may have retreated the memstream write position
+            // (fseek in _fmt_resolve_tab); the buffer still holds the full
+            // record up to _ms_high_water, so emit that many bytes.
+            size_t out_len = _ms_size;
+            if ((long)out_len < _ms_high_water) out_len = (size_t)_ms_high_water;
+            if (_real_fp && _ms_buf && out_len > 0)
+                fwrite(_ms_buf, 1, out_len, _real_fp);
             fclose(fp);   // frees _ms_buf
             fp = _real_fp; _real_fp = nullptr; _ms_buf = nullptr; _ms_size = 0;
             _batched = false;
+            _ms_high_water = 0;
             if (active_batched_write == this) active_batched_write = nullptr;
         }
     }
@@ -1704,6 +1745,85 @@ struct write_builder {
             // Right-justify with leading spaces: pad = w - n
             for (int i = n; i < w; i++) fputc(' ', fp);
             fputs(buf, fp);
+        }
+    }
+
+    // ── Position edit descriptors (Tn/TLn/TRn): lazy resolution ──
+    // fortran_format_to_printf encodes T/TL/TR as "\x08" + op + column inside
+    // the literal prefix text.  The marker only RECORDS the target column; the
+    // actual spacing is deferred until the next character is emitted (a prefix
+    // literal, a formatted value, or trailing text).  This matches Fortran
+    // (and gfortran/ifort): a positioning descriptor with no following output
+    // produces nothing — FORMAT(I1,T80) prints "1", not "1"+79 blanks.
+    //
+    // Resolution rules (F90 10.6.1.3 / gfortran observed):
+    //   * target > current column → emit (target - current) blanks
+    //   * target < current column → overwrite: rewind within the batched
+    //     memstream so subsequent output replaces already-emitted chars
+    //     (gfortran: FORMAT(I5,T1,I5) prints "12345", the second I5
+    //     overwrites the first)
+    void _fmt_resolve_tab(FILE* f) {
+        if (_fmt_tab_col < 0 || !f) return;
+        int target = _fmt_tab_col;
+        _fmt_tab_col = -1;
+        long cur = ftell(f) - _fmt_line_base;   // current column, 0-based
+        if (target > cur) {
+            for (long i = cur; i < target; i++) fputc(' ', f);
+        } else if (target < cur && _batched) {
+            // Overwrite: seek back inside the statement buffer.  Keep track of
+            // the high-water mark so the record-ending newline (and flush)
+            // still lands at the record end.
+            if (ftell(f) > _ms_high_water) _ms_high_water = ftell(f);
+            fseek(f, _fmt_line_base + target, SEEK_SET);
+        }
+        // target == cur: no-op
+    }
+
+    // Emit a record-ending newline.  After a backward Tn/TLn overwrite the
+    // memstream write position sits inside the record; the newline must be
+    // written at the record end (the high-water mark), otherwise it would
+    // corrupt the already-emitted characters.
+    void _fmt_end_record(FILE* f) {
+        if (!f) return;
+        if (_batched && _ms_high_water > 0 && ftell(f) < _ms_high_water)
+            fseek(f, _ms_high_water, SEEK_SET);
+        fprintf(f, "\n");
+        _fmt_line_base = ftell(f);
+        _fmt_tab_col = -1;
+    }
+
+    // ── Emit a literal prefix/trailing run, resolving T/TL/TR markers ──
+    // Ordinary characters are written verbatim; "\x08" markers set the
+    // pending tab column.  A newline ends the record: the column restarts at
+    // 0 and any pending tab is cancelled (no trailing blanks).
+    void _emit_fmt_text(FILE* f, const char* text) {
+        if (!f || !text) return;
+        for (const char* s = text; *s; ) {
+            if (static_cast<unsigned char>(*s) == 0x08) {
+                s++;
+                char op = *s++;
+                int col = 0;
+                while (*s >= '0' && *s <= '9') { col = col * 10 + (*s - '0'); s++; }
+                if (op == 'T') {
+                    _fmt_tab_col = col - 1;               // absolute column (1-based → 0-based)
+                } else if (op == 'L') {
+                    long cur = ftell(f) - _fmt_line_base;
+                    _fmt_tab_col = (int)(cur - col);      // left by col
+                    if (_fmt_tab_col < 0) _fmt_tab_col = 0;
+                } else { // 'R'
+                    long cur = ftell(f) - _fmt_line_base;
+                    _fmt_tab_col = (int)(cur + col);      // right by col
+                }
+                continue;
+            }
+            if (*s == '\n') {
+                _fmt_end_record(f);
+                s++;
+                continue;
+            }
+            _fmt_resolve_tab(f);   // pending tab applies before this char
+            fputc(*s, f);
+            s++;
         }
     }
 
@@ -1897,12 +2017,13 @@ struct write_builder {
                 colon_satisfied = true;
             if (!skip_prefix) {
                 if (item_index == 0 && !spec_prefixes[0].empty())
-                    fprintf(fp, "%s", spec_prefixes[0].c_str());
+                    _emit_fmt_text(fp, spec_prefixes[0].c_str());
                 else if (item_index > 0 && !spec_prefixes[item_index].empty())
-                    fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                    _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
             } else {
                 skip_prefix = false;
             }
+            _fmt_resolve_tab(fp);   // a Tn in the prefix positions THIS value
             auto fmt_spec = specs[item_index];
 
             // Custom Fortran G / Z / E / D / ES / EN format markers:
@@ -2076,12 +2197,12 @@ struct write_builder {
             // Wrap around: end current line, start new line with data format
             // Output the trailing literal text before advancing to new record
             if (!trailing.empty() && !trailing_emitted) {
-                fprintf(fp, "%s", trailing.c_str());
+                _emit_fmt_text(fp, trailing.c_str());
                 trailing_emitted = true;
             }
             ever_wrapped = true;
             item_index = data_spec_start;
-            fprintf(fp, "\n");
+            _fmt_end_record(fp);
             // Next call will process through normal flow, but we need to
             // output the value immediately. Call recursively with a flag
             // that suppresses prefix output ONLY IF the trailing text
@@ -2098,7 +2219,7 @@ struct write_builder {
                 spec_prefixes[data_spec_start].find(_outer_prefix) == 0) {
                 std::string intra = spec_prefixes[data_spec_start].substr(_outer_prefix.length());
                 if (!intra.empty()) {
-                    fprintf(fp, "%s", intra.c_str());
+                    _emit_fmt_text(fp, intra.c_str());
                 }
                 skip_prefix = true;
             }
@@ -2113,7 +2234,10 @@ struct write_builder {
             return;
         } else {
             // No format specifiers — print literal text + newline
-            fprintf(fp, "%s\n", pf_full.c_str());
+            _emit_fmt_text(fp, pf_full.c_str());
+            fprintf(fp, "\n");
+            _fmt_line_base = ftell(fp);
+            _fmt_tab_col = -1;
         }
         item_index++;
     }
@@ -2786,7 +2910,7 @@ struct write_builder {
                 // (literal text only, no % specifiers) as trailing text.
                 // The trailing text already includes record-boundary newlines
                 // from the format (e.g. // at the start), so no extra \n needed.
-                if (!trailing.empty()) fprintf(fp, "%s", trailing.c_str());
+                if (!trailing.empty()) _emit_fmt_text(fp, trailing.c_str());
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
                 // Colon check: if we consumed up to the colon but no items
@@ -2816,7 +2940,7 @@ struct write_builder {
                             spec_prefixes[item_index] == iter_trailing &&
                             group_size > 0;
                         if (!_is_iter_literal)
-                            fprintf(fp, "%s", spec_prefixes[item_index].c_str());
+                            _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
                     }
                     // Output trailing text only if the group iteration is
                     // complete (consumed items = group_size when applicable,
@@ -2826,19 +2950,19 @@ struct write_builder {
                         (group_size == 0 && item_index < nspec)
                     );
                     if (!trailing.empty() && !trailing_emitted && !incomplete_iter)
-                        fprintf(fp, "%s", trailing.c_str());
+                        _emit_fmt_text(fp, trailing.c_str());
                 }
             } else if (fmt_parsed && !trailing.empty() && item_index >= nspec) {
-                fprintf(fp, "%s", trailing.c_str());
+                _emit_fmt_text(fp, trailing.c_str());
             } else if (ever_wrapped && group_size > 0 && !iter_trailing.empty()) {
                 int consumed = item_index - data_spec_start;
                 if (consumed > 0 && consumed % group_size == 0) {
-                    fprintf(fp, "%s", iter_trailing.c_str());
+                    _emit_fmt_text(fp, iter_trailing.c_str());
                 }
             }
             if (!advance_val || strcasecmp(advance_val, "NO") != 0) {
                 // Formatted with ADVANCE='YES': emit newline
-                fprintf(fp, "\n");
+                _fmt_end_record(fp);
             }
         }
         // Flush the batched statement output to the real fp (one fwrite), then
@@ -3011,6 +3135,58 @@ struct sprintf_builder {
     // NUL-terminated %s read of a non-NUL-terminated fstring.
     std::vector<std::string> spec_prefixes;
     std::string trailing;
+    // Position edit descriptors (Tn/TLn/TRn): pending target column
+    // (0-based, -1 = none), resolved lazily before the next emitted char.
+    int _tab_col = -1;
+    size_t _max_pos = 0;   // highest _pos reached (overwrite may retreat _pos)
+
+    // Resolve a pending Tn/TLn/TRn positioning against the current _pos.
+    // Internal WRITE builds into the _buf array, so overwrite = rewind _pos
+    // and let the next memcpy overwrite the old bytes.
+    void _sf_resolve_tab() {
+        if (_tab_col < 0) return;
+        int target = _tab_col;
+        _tab_col = -1;
+        if (target > (int)_pos) {
+            while (_pos < (size_t)target && _pos + 1 < sizeof(_buf)) _buf[_pos++] = ' ';
+            if (_pos > _max_pos) _max_pos = _pos;
+        } else if (target < (int)_pos) {
+            if (_pos > _max_pos) _max_pos = _pos;  // keep pre-overwrite extent
+            _pos = (size_t)target;   // overwrite from here
+        }
+        // no NUL write here: overwrite may target the middle of _buf, and the
+        // caller (value/prefix/trailing emitter) terminates _buf itself
+    }
+
+    // Emit a literal prefix/trailing run, resolving T/TL/TR markers.
+    void _emit_sf_text(const char* text) {
+        if (!text) return;
+        for (const char* s = text; *s; ) {
+            if (static_cast<unsigned char>(*s) == 0x08) {
+                s++;
+                char op = *s++;
+                int col = 0;
+                while (*s >= '0' && *s <= '9') { col = col * 10 + (*s - '0'); s++; }
+                if (op == 'T') {
+                    _tab_col = col - 1;
+                } else if (op == 'L') {
+                    _tab_col = (int)_pos - col;
+                    if (_tab_col < 0) _tab_col = 0;
+                } else { // 'R'
+                    _tab_col = (int)_pos + col;
+                }
+                continue;
+            }
+            _sf_resolve_tab();
+            if (_pos + 1 < sizeof(_buf)) _buf[_pos++] = *s;
+            if (_pos > _max_pos) _max_pos = _pos;
+            s++;
+        }
+        // Terminate at the far end of the buffer.  After a backward Tn/TLn
+        // overwrite _pos may sit inside the buffer while _max_pos holds the
+        // true end; a NUL at _pos would clobber a meaningful character.
+        _buf[_pos > _max_pos ? _pos : _max_pos] = '\0';
+    }
 
     sprintf_builder(fstring<N>& t, const char* f)
         : target(t), fmt(f), _pos(0) { _buf[0] = '\0'; }
@@ -3117,13 +3293,9 @@ struct sprintf_builder {
         // kept out of the spec itself (see parse_format) so the spec-based
         // dispatch below always sees a pure conversion / marker.
         if (used_idx < (int)spec_prefixes.size() && !spec_prefixes[used_idx].empty()) {
-            const std::string& pre = spec_prefixes[used_idx];
-            size_t plen = pre.size();
-            if (plen > sizeof(_buf) - _pos - 1) plen = sizeof(_buf) - _pos - 1;
-            std::memcpy(_buf + _pos, pre.data(), plen);
-            _pos += plen;
-            _buf[_pos] = '\0';
+            _emit_sf_text(spec_prefixes[used_idx].c_str());
         }
+        _sf_resolve_tab();   // a Tn in the prefix positions THIS value
         // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]".
         // Dispatch the marker to the shared formatter (same semantics as the
         // external-WRITE path).  The marker is the whole spec — any literal
@@ -3306,19 +3478,17 @@ struct sprintf_builder {
         // to the last spec (that would break the spec dispatch), so it is
         // appended here after all values have been formatted.
         if (!trailing.empty()) {
-            size_t tlen = trailing.size();
-            if (tlen > sizeof(_buf) - _pos - 1) tlen = sizeof(_buf) - _pos - 1;
-            std::memcpy(_buf + _pos, trailing.data(), tlen);
-            _pos += tlen;
-            _buf[_pos] = '\0';
+            _emit_sf_text(trailing.c_str());
         }
         if (is_range) {
             // Substring mode: only overwrite target[_range_lo.._range_hi]
-            target.write_substr(_range_lo, _range_hi, _buf, _pos);
+            size_t copy = _pos > _max_pos ? _pos : _max_pos;
+            target.write_substr(_range_lo, _range_hi, _buf, copy);
         } else {
             // Whole-variable mode: space-pad then copy formatted content
             std::memset(target.data(), ' ', N);
-            size_t copy = _pos < N ? _pos : N;
+            size_t copy = _pos > _max_pos ? _pos : _max_pos;
+            if (copy > N) copy = N;
             std::memcpy(target.data(), _buf, copy);
         }
     }

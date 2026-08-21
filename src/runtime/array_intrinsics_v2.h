@@ -78,6 +78,32 @@ inline arr<T, 2> matmul(const arr<T, 2>& a, const arr<T, 2>& b) {
     r._dims = {static_cast<int>(cm.rows()), static_cast<int>(cm.cols())}; r._lb.fill(1); return r;
 }
 
+// Fortran MATMUL(matrix, vector) → vector: A(m,n) * x(n) = y(m).
+template<typename T>
+inline arr<T, 1> matmul(const arr<T, 2>& a, const arr<T, 1>& b) {
+    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+    using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+    Eigen::Map<const Mat> am(a.data(), a.extent(0), a.extent(1));
+    Eigen::Map<const Vec> bv(b.data(), b.extent(0));
+    Vec rv = am * bv;
+    arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
+    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
+}
+
+// Fortran MATMUL(vector, matrix) → vector: x(1,n) * A(n,m) = y(1,m).
+template<typename T>
+inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
+    using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+    using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+    Eigen::Map<const Vec> av(a.data(), a.extent(0));
+    Eigen::Map<const Mat> bm(b.data(), b.extent(0), b.extent(1));
+    // Row-vector × matrix: a^T is (n,1); (a^T * B)^T = B^T * a.
+    Eigen::Map<const Mat> bmt(b.data(), b.extent(1), b.extent(0));
+    Vec rv = bmt * av;
+    arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
+    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
+}
+
 // ── TRANSPOSE ───────────────────────────────────────────────────
 template<typename T>
 inline arr<T, 2> transpose(const arr<T, 2>& a) {

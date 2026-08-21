@@ -314,8 +314,13 @@ class FortranASTToHIRPass(Pass):
                         vname = vi.get("name", "").lower()
                         if has_dim_attr or vi.get("dimension", []) or dimensions:
                             self._known_arrays.add(vname)
-                            # Track array element count for DATA distribution
+                            # Track array rank (dimension count) to
+                            # disambiguate ``a(1:)`` (1-D slice) from the
+                            # parser's ``a(1,:)`` shorthand (2-D: scalar
+                            # first index + ``:`` second) in
+                            # ``_convert_array_ref_expr``.
                             dims = vi.get("dimension", []) or dimensions
+                            self._array_ranks[vname] = len(dims)
                             elem_count = self._compute_array_size(dims)
                             if elem_count is None:
                                 total = 1
@@ -459,6 +464,7 @@ class FortranASTToHIRPass(Pass):
         """
         host_arrays = self._known_arrays
         host_sizes = self._known_array_sizes
+        host_ranks = self._array_ranks
         host_stmt_funcs = self._unit_stmt_funcs
         host_params = dict(self._param_values)
         for child in unit.get("contains", []):
@@ -466,6 +472,7 @@ class FortranASTToHIRPass(Pass):
                 child, source_file, file_id,
                 inherited_arrays=host_arrays,
                 inherited_sizes=host_sizes,
+                inherited_ranks=host_ranks,
                 inherited_stmt_funcs=host_stmt_funcs,
                 inherited_params=host_params,
             )
@@ -475,6 +482,7 @@ class FortranASTToHIRPass(Pass):
     def _convert_unit(self, unit: dict, source_file: str, file_id: str = "",
                       inherited_arrays: Optional[Set[str]] = None,
                       inherited_sizes: Optional[Dict[str, int]] = None,
+                      inherited_ranks: Optional[Dict[str, int]] = None,
                       inherited_stmt_funcs: Optional[Set[str]] = None,
                       inherited_params: Optional[Dict[str, Any]] = None) -> Optional[HirUnit]:
         utype = unit.get("__type__", "")
@@ -494,6 +502,7 @@ class FortranASTToHIRPass(Pass):
         # variables); their own declarations are added on top below.
         self._known_arrays: set = set(inherited_arrays or ())
         self._known_array_sizes: dict = dict(inherited_sizes or {})
+        self._array_ranks: dict = dict(inherited_ranks or {})
         self._unit_stmt_funcs: set = set(inherited_stmt_funcs or ())
         body_nodes = unit.get("body", [])
 
@@ -1700,9 +1709,14 @@ class FortranASTToHIRPass(Pass):
                 # Fortran section shorthand: a(1,:) → parser emits [[Literal(1), None]]
                 # (single range with start=scalar, end=None).  For known arrays, expand
                 # to proper multi-dim HirArrayRef: [scalar, [None, None]].
+                # A rank-1 array's a(1:) / a(:) is a plain 1-D slice and must
+                # NOT be expanded (it would become a 2-arg .slice({1,1},{1,1})
+                # on a 1-D runtime array — gap_matvec).  rank unknown → keep
+                # the historical expansion.
                 if (name in self._known_arrays
                         and range_pair[0] is not None
-                        and range_pair[1] is None):
+                        and range_pair[1] is None
+                        and self._array_ranks.get(name, 2) > 1):
                     # a(scalar, :) → HirArrayRef(name, [scalar, [None, None]])
                     first_idx = self._convert_expr(range_pair[0])
                     return HirArrayRef(

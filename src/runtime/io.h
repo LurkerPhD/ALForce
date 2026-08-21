@@ -1276,9 +1276,9 @@ struct read_builder {
                         _record_offset += (w > 0 ? w : _cpy_sz);
                         } else {
                         // Apply BN/BZ processing: BN skips blanks, BZ replaces with '0'
-                        char processed[128];
+                        char processed[256];
                         int pi = 0;
-                        for (int fi = 0; field[fi] && pi < (int)sizeof(processed) - 1; fi++) {
+                        for (int fi = 0; field[fi] && pi < (int)sizeof(processed) - 2; fi++) {
                             if (field[fi] == ' ') {
                                 if (_blank_mode == 2) processed[pi++] = '0'; // BZ
                                 // BN or default: skip blank
@@ -1302,6 +1302,29 @@ struct read_builder {
                         for (int i = 0; processed[i]; i++)
                             if (processed[i] == 'd' || processed[i] == 'D')
                                 processed[i] = 'E';
+                        // Fortran F/E input editing also accepts a trailing
+                        // sign exponent without an exponent letter — the
+                        // signed integer after the mantissa IS the exponent
+                        // ('2.5+1' == 2.5e1, '3.0-2' == 3.0e-2). strtod does
+                        // not accept that form, so insert the exponent letter
+                        // when no E/D marker is present: '2.5+1' → '2.5E+1'.
+                        // A sign at field[0] is the value's own sign, not an
+                        // exponent. Mark has_exponent so a P-scale factor is
+                        // not applied to a field that does carry an exponent.
+                        if (!has_exponent) {
+                            for (int i = 1; processed[i]; i++) {
+                                if ((processed[i] == '+' || processed[i] == '-') &&
+                                    (processed[i - 1] == '.' ||
+                                     (processed[i - 1] >= '0' && processed[i - 1] <= '9'))) {
+                                    int plen = (int)std::strlen(processed);
+                                    for (int j = plen + 1; j > i; j--)
+                                        processed[j] = processed[j - 1];
+                                    processed[i] = 'E';
+                                    has_exponent = true;
+                                    break;
+                                }
+                            }
+                        }
                         char* end = nullptr;
                         double v = std::strtod(processed, &end);
                         bool complete = true;

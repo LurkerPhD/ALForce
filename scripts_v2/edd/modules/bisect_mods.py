@@ -816,6 +816,7 @@ def bisect_baseline(ctx) -> str:
 
 def bisect_flow(ctx) -> list:
     return [
+        'edd_git_critical',
         'bisect_ensure_origin',
         'bisect_prepare',
         'bisect_all_cpp_probe',

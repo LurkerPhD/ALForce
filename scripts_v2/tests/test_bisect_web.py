@@ -106,6 +106,29 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     assert any(c['parent'] in parent_seqs for c in children)
 
 
+def test_all_clean_fast_path_writes_checkpoint(tmp_path):
+    """An --all-cpp run whose probe passes immediately (nothing to bisect)
+    must still write bisect_ckpt.json — the web page reads it and would
+    otherwise fall back to empty clean/suspect/bad (clean 0, all yellow)."""
+    from edd import config
+    from edd.context import EddContext
+
+    root = tmp_path / 'dummy'
+    generate_dummy_project(root, n_files=40, bad_stems=[])  # all clean
+
+    cfg = config.load_config(root / 'dummy.json')
+    ctx = EddContext(cfg, _Args())
+    sig = run_flow(ctx, bm.bisect_flow(ctx))
+
+    assert sig == NEXT
+    ckpt_path = root / 'bisect_ckpt.json'
+    assert ckpt_path.exists(), 'fast-path run must persist a checkpoint'
+    ckpt = json.loads(ckpt_path.read_text())
+    assert len(ckpt['clean']) == 40
+    assert ckpt['suspect'] == []
+    assert ckpt['bad'] == []
+
+
 def test_web_daemon_start_status_stop(tmp_path):
     """The daemon serves static files and can be queried/stopped."""
     (tmp_path / 'index.html').write_text('hello-bisect')

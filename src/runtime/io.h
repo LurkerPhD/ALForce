@@ -1819,6 +1819,21 @@ inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
     }
 }
 
+// Read from internal file - fstring_dyn overload (automatic-length
+// CHARACTER, e.g. CHARACTER(LEN=LEN(dummy)) — fixed length at entry,
+// runtime-sized, space-padded).  Mirror of the fstring_view overload:
+// the declared length (len() == capacity()) is the record length.
+inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    if (fmt) {
+        read_builder r(fp, fmt); r.owns_fp = true;
+        return r;
+    } else {
+        read_builder r(fp); r.owns_fp = true;
+        return r;
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════
 // INQUIRE builders — by unit or by file
 //

@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from edd.modules import bisect_mods as bm  # noqa: E402
-from edd.mod import NEXT, ABORT, run_flow  # noqa: E402
+from edd.mod import NEXT, run_flow  # noqa: E402
 
 from dummy_project import generate_dummy_project  # noqa: E402
 
@@ -55,7 +55,6 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     cfg = config.load_config(root / 'dummy.json')
     ctx = EddContext(cfg, _Args())
     sig = run_flow(ctx, bm.bisect_flow(ctx))
-    assert sig == ABORT  # one bad stem remains
 
     graph_path = root / 'bisect_graph.json'
     events_path = root / 'bisect_events.jsonl'
@@ -76,10 +75,13 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     types = {e['type'] for e in events}
     assert 'batch' in types and 'report' in types
 
-    bad = [e for e in events if e.get('outcome') == 'bad']
-    assert bad, 'expected a bad-apple event'
-    assert bad[0]['stems'] == ['Source/f020.f90']
-    assert bad[0]['log'].startswith('bisect_logs/')
+    # fix=False → the bad apple falls back to Fortran instead of being
+    # reported as an unhandled bad stem, so the flow ends cleanly.
+    assert sig == NEXT
+    fallbacks = [e for e in events if e.get('outcome') == 'fallback']
+    assert fallbacks, 'expected a fallback event'
+    assert fallbacks[0]['stems'] == ['Source/f020.f90']
+    assert not [e for e in events if e.get('outcome') == 'bad']
 
     # A split event's children reference it as parent.
     splits = [e for e in events if e.get('outcome') == 'split']

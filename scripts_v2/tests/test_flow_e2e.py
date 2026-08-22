@@ -24,7 +24,7 @@ from edd import build  # noqa: E402
 from edd import config  # noqa: E402
 from edd import state as st  # noqa: E402
 from edd.context import EddContext  # noqa: E402
-from edd.mod import ABORT, EXIT, NEXT, run_flow  # noqa: E402
+from edd.mod import EXIT, NEXT, run_flow  # noqa: E402
 from edd.modules import bisect_mods as bm  # noqa: E402
 from edd.modules import edd_mods  # noqa: E402
 
@@ -77,13 +77,19 @@ def test_find_bad_apples_all_cpp_isolates_bad_stems(tmp_path):
     ctx = _ctx(root)
     sig = run_flow(ctx, bm.bisect_flow(ctx))
 
-    # The final full-C++ probe is authoritative and must fail while any bad
-    # stem remains.
-    assert sig == ABORT
+    # fix=False → nothing is in the fix target: every bad apple falls back
+    # to Fortran (its .cpp retired) and the final probe stays green.
+    assert sig == NEXT
     state = _state(root)
+    assert all(v == "PASS" for v in state.values())
+    # The retired stems' .cpp are gone; every other stem keeps its .cpp.
     for key in bad:
-        assert state[key] == "F2C_FAIL"
-    assert sum(1 for v in state.values() if v == "PASS") == 197
+        stem = Path(key).stem
+        assert not (root / "cpp_candidates" / "Source" /
+                    f"{stem}.cpp").exists()
+    kept = [k for k in state if k not in bad]
+    assert all((root / "cpp_candidates" / "Source" /
+                f"{Path(k).stem}.cpp").exists() for k in kept)
 
 
 def test_find_bad_apples_fix_then_final_probe_passes(tmp_path, monkeypatch):
@@ -119,12 +125,14 @@ def test_find_bad_apples_syncs_state_as_it_progresses(tmp_path):
     ctx = _ctx(root)
     sig = run_flow(ctx, bm.bisect_flow(ctx))
 
-    assert sig == ABORT
+    assert sig == NEXT
     state = _state(root)
-    assert state["Source/f020.f90"] == "F2C_FAIL"
-    # Everything else was proven clean during the layered DFS and must have
-    # been synced to PASS.
-    assert sum(1 for v in state.values() if v == "PASS") == 199
+    # The bad apple fell back to Fortran (PASS) rather than staying a
+    # failure; everything else was proven clean during the layered DFS and
+    # must have been synced to PASS.
+    assert all(v == "PASS" for v in state.values())
+    assert not (root / "cpp_candidates" / "Source" /
+                "f020.cpp").exists()
 
 
 def test_stale_module_purge_is_invoked_by_flow(tmp_path, monkeypatch):

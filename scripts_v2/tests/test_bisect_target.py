@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from edd.modules import bisect_mods as bm  # noqa: E402
 from edd.mod import ABORT, NEXT  # noqa: E402
 from edd import dependency  # noqa: E402
+from edd.config import Tuning  # noqa: E402
 
 
 def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
@@ -365,6 +366,7 @@ def test_bisect_single_bad_fix_done_requeues(tmp_path, monkeypatch):
     ctx.stem_status = dict(status)
     ctx.deps = deps
     ctx.args = Args()
+    ctx.tuning = Tuning()  # default: BUILD_FAIL/CRASHED/DIFF/SLOW/TIMEOUT
     ctx.log_path = tmp_path / 'bad.log'
     ctx.batch_queue = []
 

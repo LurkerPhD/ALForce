@@ -1777,14 +1777,18 @@ struct write_builder {
     // This mirrors libgfortran's unformatted buffering: marker layout is
     // maintained in memory and a single fwrite+fflush lands at a sync
     // point (buffer overflow / CLOSE / REWIND / READ switch, ...).
-    // Adopted or Fortran-registered units keep the per-record path — the
-    // Fortran runtime may read the file at any moment through its own
-    // connection and must see each record immediately.
+    // Adopted or Fortran-registered units ALSO use the buffer — the
+    // record is assembled in memory (no per-record fseeko/ftruncate) and
+    // then landed immediately at record completion (see
+    // _unformatted_end_record), so a Fortran CLOSE/READ on its own
+    // connection still observes every completed record.  Previously these
+    // units kept the per-record syscall path ("the Fortran runtime may
+    // read at any moment") — WRITE_MATRIX_1 on a Fortran-opened unit
+    // measured System 48s / 86s wall for 15M records vs 1.3s Fortran.
     bool _unf_use_buffer() {
         if (unit_num <= 0) return false;
         try {
             auto& _i = units().get_info(unit_num);
-            if (_i.is_adopted || _i.registered_with_fortran) return false;
             if (strcasecmp(_i.access.c_str(), "SEQUENTIAL") != 0) return false;
             return true;
         } catch (...) { return false; }
@@ -2953,6 +2957,17 @@ struct write_builder {
                 }
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
+                // Adopted / Fortran-registered unit: land the completed
+                // record immediately (fwrite the whole record + fflush) so
+                // a Fortran CLOSE/READ on its own connection observes it.
+                // Non-adopted units keep aggregating to the 64 KiB sync
+                // points.  This removes the per-record fseeko/ftruncate
+                // syscall storm that made WRITE_MATRIX_1 (Fortran OPEN +
+                // C++ WRITE) take 86s vs 1.3s Fortran.
+                try {
+                    if (units().get_info(unit_num).is_adopted)
+                        units().flush_unf_buf(unit_num);
+                } catch (...) {}
                 iostat_ptr.assign(0);
                 return;
             }

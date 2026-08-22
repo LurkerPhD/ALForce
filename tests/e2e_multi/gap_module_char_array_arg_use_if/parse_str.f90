@@ -1,0 +1,16 @@
+! gap_module_char_array_arg_use_if — native-Fortran callee (stays native,
+! provides the PARSE_STR_ symbol the converted caller links against).
+SUBROUTINE PARSE_STR ( CHAR_STRING, STRING_LEN, MAX_WORDS, MWLEN, NUM_WORDS, WORDS, IERR )
+  IMPLICIT NONE
+  INTEGER, INTENT(IN) :: MAX_WORDS, MWLEN, STRING_LEN
+  INTEGER, INTENT(OUT) :: NUM_WORDS, IERR
+  CHARACTER(LEN=*), INTENT(IN) :: CHAR_STRING
+  CHARACTER(LEN=MWLEN), INTENT(OUT) :: WORDS(MAX_WORDS)
+  INTEGER :: I
+  DO I = 1, MAX_WORDS
+    WORDS(I)(1:) = ' '
+  ENDDO
+  WORDS(1) = 'HELLO'
+  NUM_WORDS = 1
+  IERR = 0
+END SUBROUTINE

@@ -1,0 +1,9 @@
+# All four files are converted to C++ in one pipeline run — the pipeline
+# must survey the callee's implementation (parse_str.f90) for the USE_IFs
+# interface path to lower the whole-array argument to <c array>.data(),
+# mirroring the MYSTRAN project-wide survey where PARSE_CHAR_STRING.f90 is
+# visible while CC_OUTPUTS.f90 is the only stem converted.
+scontr_like.f90
+parse_str_iface.f90
+parse_str.f90
+main.f90

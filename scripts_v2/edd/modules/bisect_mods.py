@@ -832,6 +832,7 @@ def bisect_flow(ctx) -> list:
              'bisect_batch_classify',
              'bisect_checkpoint',
          ]},
+        'bisect_checkpoint',
         'bisect_report',
         'bisect_final_probe',
     ]

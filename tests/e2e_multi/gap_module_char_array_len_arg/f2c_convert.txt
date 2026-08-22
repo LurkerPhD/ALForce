@@ -1,0 +1,6 @@
+# Module and caller are converted in the SAME pipeline run (the module must
+# be surveyed so its CHARACTER array enters the using unit's header as a bare
+# C array — mirrors CC_OUTPUTS.f90 converted while SCONTR.f03 is surveyed but
+# stays native Fortran).  parse.f90 (the callee) stays native Fortran.
+scontr_like.f90
+main.f90

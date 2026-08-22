@@ -1317,6 +1317,41 @@ public:
         get_info(unit).read_offset = off;
     }
 
+    // Re-query the Fortran runtime's CURRENT logical position on an adopted
+    // unit and republish it as the tracked pread offset.  The FSEEK bridge
+    // (f2c_sync_fortran_logical_position) publishes the offset AFTER a
+    // converted read to the runtime — one direction of the shared-position
+    // contract.  The reverse direction, a native Fortran READ advancing the
+    // runtime between two converted reads, is only visible by asking the
+    // runtime again, so every converted READ re-seeds its pread offset from
+    // the runtime's current logical position instead of the offset the
+    // previous converted read published (gap_unf_alt_read_cpp_fortran:
+    // round 2 reads at the stale offset, hitting the middle of the previous
+    // data record; the native side then fails with IOSTAT 5016).
+    //   - gfortran: FTELL is a pure query (stell() reports the pending
+    //     unix_stream.logical_offset) — no FLUSH, which would drop the
+    //     runtime's read-ahead block on every converted read.
+    //   - ifort: no FTELL bridge; FLUSH itself lseek(2)s the descriptor to
+    //     the logical position (same pattern as _sync_fortran_unit), so
+    //     ftell() answers it.
+    // Pure-C++ programs (no Fortran runtime) keep the tracked offset.
+    int64_t resync_adopted_read_offset(int unit) {
+        auto& info = get_info(unit);
+        if (!info.is_adopted) return info.read_offset;
+#ifndef _WIN32
+        int64_t logical = -1;
+        if (_gfortran_ftell_i8_sub) {
+            _gfortran_ftell_i8_sub(&unit, &logical);
+        } else if (_ifort_runtime_present() && info.fp) {
+            f2c_flush_fortran_unit(unit);
+            long pos = ftell(info.fp);
+            if (pos >= 0) logical = pos;
+        }
+        if (logical >= 0) info.read_offset = logical;
+#endif
+        return info.read_offset;
+    }
+
     // ── Is unit connected? ──
     bool is_connected(int unit) {
         auto it = units_.find(unit);

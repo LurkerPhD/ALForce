@@ -505,13 +505,19 @@ struct read_builder {
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
 
     // Adopted streams: start the tracked pread offset at the position the
-    // Fortran runtime left (seeded by unit_manager._sync_fortran_unit after
-    // its FLUSH resync); formatted reads reuse the same offset.
+    // Fortran runtime CURRENTLY is.  resync_adopted_read_offset() re-queries
+    // the runtime's logical position (FTELL/FLUSH+ftell) so a native
+    // Fortran READ that advanced the unit between two converted reads is
+    // picked up — the offset the previous converted read published is only
+    // authoritative while no native I/O intervened (gap_unf_alt_read_cpp_
+    // fortran: two interleaved rounds).  Seeded by
+    // unit_manager._sync_fortran_unit on adoption; formatted reads reuse the
+    // same republished offset.
     void _init_pread_base() {
         if (unit_num > 0) {
             try {
                 if (units().is_adopted_unit(unit_num))
-                    _pread_base = units().adopted_read_offset(unit_num);
+                    _pread_base = units().resync_adopted_read_offset(unit_num);
             } catch (...) {}
         }
     }

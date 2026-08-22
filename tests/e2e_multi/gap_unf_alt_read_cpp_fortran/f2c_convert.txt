@@ -1,0 +1,2 @@
+# Only rigid.f is converted to C++; main.f, prepare.f and rbe2_proc.f stay native Fortran.
+rigid.f

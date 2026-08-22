@@ -10,10 +10,14 @@
 # record buffer for adopted / Fortran-registered units ("the Fortran runtime
 # may read at any moment").  A unit opened by Fortran FILE_OPEN and then
 # written by converted C++ therefore keeps the per-record syscall path:
-# measured 15000000 (INTEGER,INTEGER,REAL*8) records = 1.3s pure Fortran vs
-# 86s mixed (System 48s) -> exceeds the 60s f2c_diff timeout.  gap test
-# writes 15M records through a Fortran OPEN + C++ WRITE_RECORDS and reads
-# them back to verify content.
+# measured 13000000 (INTEGER,INTEGER,REAL*8) records = 1.1s pure Fortran vs
+# 75s mixed (System 42s) -> exceeds the 60s f2c_diff timeout.
+#
+# The converted writer aggregates records in the user-space buffer and must
+# land them through a converted CLOSE (close_unit -> flush_unf_buf) — a
+# Fortran CLOSE on its own fd cannot see the buffer.  WRITE_RECORDS closes
+# the unit itself (mirrors FILE_CLOSE being converted), then MAIN reopens
+# and reads back to verify content.
 #
 # Fortran: PASS (~2s, verify OK)
 # deepf2c: FAIL (mixed exe TIMEOUT >60s before the fix; buffered after)

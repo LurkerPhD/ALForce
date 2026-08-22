@@ -6,4 +6,5 @@
          V = DBLE(I) * 1.5D0
          WRITE(UNT) I, J, V
       ENDDO
+      CLOSE(UNT)
       END

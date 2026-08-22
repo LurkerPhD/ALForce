@@ -1,10 +1,9 @@
       PROGRAM MAIN
       INTEGER UNT, N, I, J, K
       REAL(8) V
-      N = 15000000
+      N = 13000000
       OPEN(10, FILE='d.dat', FORM='UNFORMATTED', STATUS='REPLACE')
       CALL WRITE_RECORDS(10, N)
-      CLOSE(10)
       K = 0
       OPEN(10, FILE='d.dat', FORM='UNFORMATTED', STATUS='OLD')
       DO

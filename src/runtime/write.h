@@ -409,6 +409,15 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     char buf[128];
     double absv = std::fabs(val);
 
+    // Handle NaN before any scale-factor logic: gfortran ignores the P scale
+    // factor (including its overflow rule) for NaN and prints right-justified
+    // "NaN" (no sign, even for negative NaN); fields narrower than 3 get
+    // asterisks.  Same convention as the list-directed formatters above.
+    if (std::isnan(val)) {
+        if (width < 3) return std::string(width, '*');
+        return std::string(width - 3, ' ') + "NaN";
+    }n
+
     // Check for scale factor overflow BEFORE handling zero:
     // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)
     if (scale_factor >= decimals + 2) return std::string(width, '*');

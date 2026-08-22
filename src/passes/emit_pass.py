@@ -40,6 +40,20 @@ class EmitPass(Pass):
             for hu in getattr(ctx, 'hir_units', [])
         }
 
+        # Whether the conversion session (all units of this pipeline run,
+        # i.e. the whole executable in the deepf2c test/build flow) converted
+        # a PROGRAM unit.  This drives F2C_MIXED_BUILD per unit: a session
+        # with a PROGRAM is a pure-C++ executable (plain C++ link, no Fortran
+        # runtime) so no unit may take strong references to Fortran-runtime
+        # symbols; a session without one keeps a native Fortran PROGRAM and is
+        # linked with the Fortran runtime present.
+        session_has_program = any(
+            f.is_program
+            for tu in cpp_units
+            for blk in tu.extern_c_blocks
+            for f in blk.functions
+        )
+
         for tu in cpp_units:
             sp = tu.source_path
             file_flags = flags_for_file(ctx, file_id_by_source.get(sp, ''))
@@ -49,6 +63,7 @@ class EmitPass(Pass):
                 int_width=file_flags.int_width,
                 real_width=file_flags.real_width,
                 source_map=ctx.source_map,
+                session_has_program=session_has_program,
             )
             emitted[sp] = {
                 "cpp": cpp_src,

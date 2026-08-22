@@ -219,11 +219,15 @@ extern "C" void _gfortran_flush_i4(int* unit) __attribute__((weak));
 // flushqq_ would stay NULL in the mixed executable.  Use a strong
 // reference in MIXED builds (a converted library unit linked against a
 // native Fortran main — the emitter defines F2C_MIXED_BUILD for units
-// with no PROGRAM): the strong reference forces libifcore's for_portlib.o
+// of a conversion session that contains no PROGRAM unit, i.e. the
+// PROGRAM stays native Fortran and the link command carries the Fortran
+// runtime): the strong reference forces libifcore's for_portlib.o
 // (flushqq_ + curpos) to be linked.  flushqq_ is the ifort FLUSH entry —
 // verified via strace to lseek(2) the descriptor to the runtime's logical
-// position.  Pure-C++ programs (PROGRAM unit, no F2C_MIXED_BUILD) link no
-// libifcore and keep the weak declaration.
+// position.  When the conversion session converts the PROGRAM itself the
+// executable is pure C++ (plain g++ link, no Fortran runtime) and no unit
+// defines F2C_MIXED_BUILD, so flushqq_ stays weak and the pure-C++
+// link succeeds without libifcore.
 extern "C" void flushqq_(int* unit);
 #else
 extern "C" void flushqq_(int* unit) __attribute__((weak));

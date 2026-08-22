@@ -432,12 +432,21 @@ inline arr<T, R> reshape(const arr<T, 1>& source,
                          std::initializer_list<int> shape, P pad) {
     return _reshape_r<R>(source, shape, pad, nullptr);
 }
+// 3-arg overload — same dispatch as the historical 2-D path: with an
+// f2c_integer source both PAD (init_list<T>) and ORDER (init_list<int>)
+// have the same type, so C++ overload resolution cannot tell them apart.
+// arg3.size() distinguishes them: <= 1 element → PAD (fill after SOURCE is
+// consumed), otherwise ORDER (dimension permutation, size == R).
 template<int R, typename T>
 inline arr<T, R> reshape(const arr<T, 1>& source,
                          std::initializer_list<int> shape,
-                         std::initializer_list<int> order) {
+                         std::initializer_list<int> arg3) {
+    if (arg3.size() <= 1) {
+        T pad_val = arg3.size() > 0 ? static_cast<T>(*arg3.begin()) : T(0);
+        return _reshape_r<R>(source, shape, pad_val, nullptr);
+    }
     int o[R]; int k = 0;
-    for (auto x : order) if (k < R) o[k++] = x;
+    for (auto x : arg3) if (k < R) o[k++] = x;
     return _reshape_r<R>(source, shape, T(0), o);
 }
 template<int R, typename T, typename P,

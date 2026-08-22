@@ -1435,6 +1435,15 @@ template<size_t N, int ND>
 inline f2c_len len(const arr<fstring<N>, ND>&) {
     return static_cast<f2c_len>(N);
 }
+// Bare C-array view of a module explicit-shape CHARACTER array — the
+// cross-file linker symbol is emitted as ``f2c::fstring<N> ...[M]`` (no
+// f2c::arr wrapper, to stay byte-identical with the native-Fortran
+// object).  LEN() over that view returns the same declared element
+// length (gap_module_char_array_len_arg).
+template<size_t N, size_t M>
+inline f2c_len len(const fstring<N> (&)[M]) {
+    return static_cast<f2c_len>(N);
+}
 inline f2c_len len(const char* s) {
     return static_cast<f2c_len>(std::strlen(s));
 }

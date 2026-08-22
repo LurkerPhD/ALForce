@@ -483,6 +483,15 @@ struct read_builder {
     long _unformatted_rec_start_pos = -1;     // ftell at start of record (for header marker)
     bool _unformatted_rec_marker_read = false; // have we read the header marker?
 
+    // Adopted Fortran-runtime stream: pread at this tracked offset so the
+    // shared kernel file offset stays exactly where the Fortran runtime
+    // left it (same contract as the formatted _read_sequential_record
+    // path — see unit_manager._sync_fortran_unit).  -1 = not adopted,
+    // use plain stdio reads.  Seeded from units().adopted_read_offset()
+    // (= the Fortran logical position after the FLUSH resync) and written
+    // back by ~read_builder() after the record-boundary fixup.
+    int64_t _pread_base = -1;
+
     bool _is_stream() const {
         if (unit_num <= 0) return false;
         try { auto& _i = units().get_info(unit_num); return strcasecmp(_i.access.c_str(), "STREAM") == 0; }
@@ -490,10 +499,22 @@ struct read_builder {
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _init_pread_base(); }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; }
+    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
+
+    // Adopted streams: start the tracked pread offset at the position the
+    // Fortran runtime left (seeded by unit_manager._sync_fortran_unit after
+    // its FLUSH resync); formatted reads reuse the same offset.
+    void _init_pread_base() {
+        if (unit_num > 0) {
+            try {
+                if (units().is_adopted_unit(unit_num))
+                    _pread_base = units().adopted_read_offset(unit_num);
+            } catch (...) {}
+        }
+    }
 
     read_builder(const read_builder&) = delete;
     read_builder& operator=(const read_builder&) = delete;
@@ -509,7 +530,7 @@ struct read_builder {
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
-          _reversion_start(other._reversion_start) {
+          _reversion_start(other._reversion_start), _pread_base(other._pread_base) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
         r_decimals = std::move(other.r_decimals);
@@ -520,6 +541,7 @@ struct read_builder {
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
+        other._pread_base = -1; // source must not write the offset back
     }
     read_builder& operator=(read_builder&& other) noexcept {
         if (this != &other) {
@@ -544,6 +566,8 @@ struct read_builder {
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
             _reversion_start = other._reversion_start;
+            _pread_base = other._pread_base;
+            other._pread_base = -1; // source must not write the offset back
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
             r_decimals = std::move(other.r_decimals);
@@ -861,14 +885,40 @@ struct read_builder {
         if (!fp || rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_rec_marker_read = true; return; }
         _unformatted_rec_marker_read = true;
-        size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
-        if (_got != 1) {
-            _unformatted_rec_data_size = 0;
-            if (feof(fp)) end_of_file = true;
-            return;
+        if (_unf_pread()) {
+            // Adopted Fortran-runtime stream: pread the marker at the tracked
+            // offset — never move the shared kernel offset (see _unf_pread).
+            if (_unf_pread_bytes(&_unformatted_rec_data_size, sizeof(int32_t)) != sizeof(int32_t)) {
+                _unformatted_rec_data_size = 0;
+                end_of_file = true;  // pread past EOF returns 0 bytes
+                return;
+            }
+        } else {
+            size_t _got = fread(&_unformatted_rec_data_size, sizeof(int32_t), 1, fp);
+            if (_got != 1) {
+                _unformatted_rec_data_size = 0;
+                if (feof(fp)) end_of_file = true;
+                return;
+            }
         }
-        _unformatted_rec_start_pos = ftell(fp);  // position right after header marker
+        _unformatted_rec_start_pos = _unf_pread() ? _pread_base : ftell(fp);  // right after header marker
         if (_unformatted_rec_start_pos < 0) _unformatted_rec_start_pos = 0;
+    }
+
+    // True when this builder reads an adopted Fortran-runtime stream via
+    // pread at the tracked offset.  The Fortran runtime owns the logical
+    // position; reading through stdio would advance the SHARED kernel file
+    // offset, desyncing a later Fortran REWIND/READ on the same descriptor
+    // (same contract as the formatted _read_sequential_record path).
+    bool _unf_pread() const { return _pread_base >= 0 && fp; }
+
+    // pread `n` bytes at the tracked offset and advance it.  Returns bytes
+    // actually read (0 at EOF / on error) — the shared kernel offset is
+    // never touched.
+    size_t _unf_pread_bytes(void* buf, size_t n) {
+        ssize_t r = pread(fileno(fp), buf, n, _pread_base);
+        if (r > 0) _pread_base += r;
+        return r < 0 ? 0 : static_cast<size_t>(r);
     }
     read_builder&& end(int lbl) { end_label = lbl; return std::move(*this); }
     read_builder&& err(int lbl) { err_label = lbl; return std::move(*this); }
@@ -880,7 +930,13 @@ struct read_builder {
         if (rec_num != 0 && fp) {
             auto& info = units().get_info(unit_num);
             if (info.recl > 0) {
-                fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
+                if (_unf_pread()) {
+                    // Adopted stream: reposition the TRACKED offset, never the
+                    // shared kernel offset (see _unf_pread).
+                    _pread_base = (int64_t)(rec_num - 1) * info.recl;
+                } else {
+                    fseeko(fp, (off_t)(rec_num - 1) * info.recl, SEEK_SET);
+                }
             }
         }
     }
@@ -928,9 +984,16 @@ struct read_builder {
             // as "record does not exist" (_direct_record_oob).  Short-circuit
             // the request before calling fread.
             if (N == 0) return *this;
-            size_t _got = fread(arr, sizeof(T), N, fp);
-            if (_got == 0) _direct_record_oob();
-            else if (_got < N) _direct_record_short();
+            if (_unf_pread()) {
+                size_t _want = sizeof(T) * N;
+                size_t _got = _unf_pread_bytes(arr, _want);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
+            } else {
+                size_t _got = fread(arr, sizeof(T), N, fp);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < N) _direct_record_short();
+            }
         } else {
             for (size_t _i = 0; _i < N; ++_i) {
                 (*this), arr[_i];
@@ -949,9 +1012,16 @@ struct read_builder {
             size_t _want = static_cast<size_t>(arr.capacity());
             // Zero-size array: no-op success (see the T(&)[N] branch above).
             if (_want == 0) return *this;
-            size_t _got = fread(arr.data(), sizeof(T), _want, fp);
-            if (_got == 0) _direct_record_oob();
-            else if (_got < _want) _direct_record_short();
+            if (_unf_pread()) {
+                size_t _bytes = sizeof(T) * _want;
+                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _bytes) _direct_record_short();
+            } else {
+                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
+            }
         } else {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
                 (*this), arr[_i];
@@ -993,8 +1063,13 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            if (fread(&val, sizeof(T), 1, fp) == 0)
-                _direct_record_oob();
+            if (_unf_pread()) {
+                if (_unf_pread_bytes(&val, sizeof(T)) != sizeof(T))
+                    _direct_record_oob();
+            } else {
+                if (fread(&val, sizeof(T), 1, fp) == 0)
+                    _direct_record_oob();
+            }
         } else if (fmt) {
             // Formatted read: parse format once, then use record-based approach
             // (one fgets line = one Fortran formatted record)
@@ -1526,22 +1601,40 @@ struct read_builder {
             }
             // Unformatted sequential: handle record boundary (skip remaining bytes + end marker)
             if (is_unformatted && rec_num == 0 && _unformatted_rec_marker_read) {
-                long _cur = ftell(fp);
-                if (_cur >= 0 && _unformatted_rec_data_size > 0) {
-                    long _consumed = _cur - _unformatted_rec_start_pos;
-                    if (_consumed < _unformatted_rec_data_size) {
-                        // Under-consumed: skip remaining bytes of the record
-                        fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+                if (_unf_pread()) {
+                    // Adopted stream: do the boundary fixup on the tracked
+                    // offset via pread (skip remaining data + end marker) so
+                    // the shared kernel offset is never moved, then publish
+                    // the offset back to the unit — a later Fortran READ on
+                    // this descriptor resumes at the physical next record.
+                    if (_unformatted_rec_data_size > 0) {
+                        long _consumed = _pread_base - _unformatted_rec_start_pos;
+                        if (_consumed < _unformatted_rec_data_size)
+                            _pread_base = _unformatted_rec_start_pos + _unformatted_rec_data_size;
                     }
-                    // Read and verify end marker
                     int32_t _end_marker = 0;
-                    auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
+                    _unf_pread_bytes(&_end_marker, sizeof(int32_t));
                     // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
-                }
-                // Record position for boundary tracking
-                long _pos = ftell(fp);
-                if (_pos >= 0) {
-                    try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    try { units().get_info(unit_num).unformatted_rec_end = _pread_base; } catch (...) {}
+                    units().set_adopted_read_offset(unit_num, _pread_base);
+                } else {
+                    long _cur = ftell(fp);
+                    if (_cur >= 0 && _unformatted_rec_data_size > 0) {
+                        long _consumed = _cur - _unformatted_rec_start_pos;
+                        if (_consumed < _unformatted_rec_data_size) {
+                            // Under-consumed: skip remaining bytes of the record
+                            fseeko(fp, _unformatted_rec_start_pos + _unformatted_rec_data_size, SEEK_SET);
+                        }
+                        // Read and verify end marker
+                        int32_t _end_marker = 0;
+                        auto _ = fread(&_end_marker, sizeof(int32_t), 1, fp);
+                        // _end_marker should equal _unformatted_rec_data_size; ignore mismatch silently
+                    }
+                    // Record position for boundary tracking
+                    long _pos = ftell(fp);
+                    if (_pos >= 0) {
+                        try { units().get_info(unit_num).unformatted_rec_end = _pos; } catch (...) {}
+                    }
                 }
             }
 

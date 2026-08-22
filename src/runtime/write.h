@@ -18,6 +18,7 @@
 #include <mutex>
 #include <unistd.h>
 #include "f2c_data.h"
+#include "unit_manager.h"
 
 namespace f2c {
 
@@ -3188,16 +3189,9 @@ struct write_builder {
 
 // ── Factory functions ──────────────────────────────────────────
 
-// Flush the gfortran runtime buffer for the given unit before C++ writes,
-// to prevent interleaving when both C++ and Fortran write to the same unit.
-// Declared weak — if gfortran is not linked, the symbol resolves to NULL.
-extern "C" void _gfortran_flush_i4(int* unit) __attribute__((weak));
-
-inline void f2c_flush_fortran_unit(int unit) {
-    if (_gfortran_flush_i4) {
-        _gfortran_flush_i4(&unit);
-    }
-}
+// f2c_flush_fortran_unit() (declared in unit_manager.h) flushes the
+// Fortran runtime's buffer before C++ writes, preventing interleaving
+// when both C++ and Fortran write to the same unit.
 
 inline __attribute__((noinline)) write_builder write(int unit) {
     f2c_flush_fortran_unit(unit);

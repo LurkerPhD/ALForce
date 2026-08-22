@@ -197,6 +197,56 @@ extern "C" int for_open(void* params, int unit, uint64_t flags,
 extern "C" int for_close(void* params, int unit, uint64_t flags,
                          uint32_t* litpack, void* str_zone) __attribute__((weak));
 
+// ── Fortran runtime FLUSH bridge ──
+// Both runtimes prefetch whole blocks on unformatted reads (observed
+// read(2) of 128KB/8KB for a 60-byte file), so the shared descriptor's
+// kernel offset lags the LOGICAL record position, and INQUIRE(POSITION=)
+// cannot answer where the runtime actually is (gfortran returns
+// UNSPECIFIED for unformatted connections).  FLUSH has a DIFFERENT effect
+// per runtime, verified via strace:
+//   - ifort (flushqq_): discards read-ahead AND lseek(2)s the descriptor
+//     to the logical position — the kernel offset becomes usable.
+//   - gfortran (_gfortran_flush_i4): discards read-ahead only; the
+//     logical position is obtained via FTELL (_gfortran_ftell_i8_sub,
+//     below) instead.
+// Both entries share the `int*` unit signature (verified by disassembly).
+// The i4 form is used even in -i8 builds — the unit number always fits in
+// 32 bits, matching f2c_flush_fortran_unit.
+extern "C" void _gfortran_flush_i4(int* unit) __attribute__((weak));
+#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
+// ifort statically links libifcore.a; a weak reference does NOT pull a
+// member out of a static archive (only strong undefined symbols do), so
+// flushqq_ would stay NULL in the mixed executable.  Use a strong
+// reference in MIXED builds (a converted library unit linked against a
+// native Fortran main — the emitter defines F2C_MIXED_BUILD for units
+// with no PROGRAM): the strong reference forces libifcore's for_portlib.o
+// (flushqq_ + curpos) to be linked.  flushqq_ is the ifort FLUSH entry —
+// verified via strace to lseek(2) the descriptor to the runtime's logical
+// position.  Pure-C++ programs (PROGRAM unit, no F2C_MIXED_BUILD) link no
+// libifcore and keep the weak declaration.
+extern "C" void flushqq_(int* unit);
+#else
+extern "C" void flushqq_(int* unit) __attribute__((weak));
+#endif
+
+// gfortran FTELL bridge — returns the runtime's LOGICAL file position
+// (the FTELL statement entry; gfortran's stell() reports the pending
+// unix_stream.logical_offset).  The Fortran runtime prefetches whole
+// blocks on unformatted reads, so the shared descriptor's KERNEL offset
+// is a prefetch position, not the record position; FTELL is the only
+// public ABI that answers where Fortran actually is.  The i8 form takes
+// an int64_t output — used regardless of the -i4/-i8 build, since the
+// position is a byte offset that can exceed 2GB.
+extern "C" void _gfortran_ftell_i8_sub(int* unit, int64_t* pos) __attribute__((weak));
+
+inline void f2c_flush_fortran_unit(int unit) {
+    if (_gfortran_flush_i4) {
+        _gfortran_flush_i4(&unit);
+    } else if (flushqq_) {
+        flushqq_(&unit);
+    }
+}
+
 inline bool _ifort_runtime_present() {
     return for_open != nullptr;
 }
@@ -849,10 +899,30 @@ public:
     //     Fortran runtime at this moment; otherwise keep the unit unknown.
     // Guarded by the weak-symbol checks so pure-C++ programs (no Fortran
     // runtime linked) never adopt an unrelated file.
+    //
+    // After adopting the fd:
+    //   - Write direction: INQUIRE(POSITION=) answers the current position
+    //     STATE for formatted connections ('REWIND' after a REWIND
+    //     statement, 'APPEND' at EOF, 'ASIS' otherwise); _restore_fortran_
+    //     position() realigns the kernel offset so a converted C++ WRITE
+    //     honors it (gap_fortran_open_cpp_write).
+    //   - Read direction: seed the tracked pread offset at the Fortran
+    //     runtime's LOGICAL position.  Both runtimes buffer/prefetch reads,
+    //     so the shared descriptor's kernel offset is a prefetch position,
+    //     not the record position:
+    //       - gfortran: FTELL (_gfortran_ftell_i8_sub) reports the logical
+    //         position (INQUIRE POSITION= is UNSPECIFIED for unformatted
+    //         connections).
+    //       - ifort: FLUSH itself lseek(2)s the descriptor to the logical
+    //         position (verified via strace), so ftell() answers it.
+    // The tracked offset starts there, so a converted C++ READ continues
+    // from the record the Fortran side consumed last
+    // (gap_unf_read_after_fortran_rewind: Fortran READs the STIME record,
+    // converted C++ must read the next data record).
     void _sync_fortran_unit(int unit) {
         if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
         std::string nm;
-        std::string position;  // Fortran logical position (REWIND/ASIS/APPEND)
+        std::string position;  // current position state (REWIND/APPEND/ASIS)
         if (_gfortran_st_inquire) {
             char name_buf[512];
             memset(name_buf, ' ', sizeof(name_buf));
@@ -892,11 +962,36 @@ public:
         if (!nm.empty()) {
             FILE* fp = _adopt_fortran_fd(nm);
             if (fp) {
+                // Write direction: INQUIRE(POSITION=) answers the current
+                // position STATE for formatted files ('REWIND' after a
+                // REWIND statement, 'APPEND' at EOF), which a converted
+                // C++ WRITE must honor — the Fortran runtime's buffered
+                // write data is flushed by the write_builder before get_fp,
+                // leaving the kernel offset at the flushed position, so the
+                // REWIND/APPEND fixup below realigns it (gap_fortran_open_
+                // cpp_write: Fortran REWIND, converted C++ WRITE must
+                // overwrite from the file start).
                 _restore_fortran_position(fp, position);
+                // Read direction: the gfortran runtime prefetches whole
+                // blocks on unformatted reads, so the shared descriptor's
+                // KERNEL offset is a prefetch position, not the record
+                // position, and INQUIRE(POSITION=) is UNSPECIFIED for
+                // unformatted connections.  FTELL answers the runtime's
+                // LOGICAL position (its stell() reports the pending
+                // unix_stream.logical_offset).  Seed the tracked pread
+                // offset there so converted reads continue from where the
+                // Fortran side actually is — gap_unf_read_after_fortran_
+                // rewind: Fortran READs the STIME record (logical position
+                // 12), converted C++ must read the next data record.
+                f2c_flush_fortran_unit(unit);
+                int64_t _logical_pos = -1;
+                if (_gfortran_ftell_i8_sub)
+                    _gfortran_ftell_i8_sub(&unit, &_logical_pos);
+                long _kpos = ftell(fp);
                 units_[unit] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
                 units_[unit].is_adopted = true;
-                units_[unit].read_offset = 0;
+                units_[unit].read_offset = _logical_pos >= 0 ? _logical_pos : (_kpos >= 0 ? _kpos : 0);
             }
             // INQUIRE named a real Fortran-owned file: a failed inode
             // adoption is a process-level anomaly, not a retryable state
@@ -910,10 +1005,12 @@ public:
         if (!candidate.empty()) {
             FILE* fp = _adopt_fortran_fd(candidate);
             if (fp) {
+                f2c_flush_fortran_unit(unit);
+                long _pos = ftell(fp);
                 units_[unit] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
                 units_[unit].is_adopted = true;
-                units_[unit].read_offset = 0;
+                units_[unit].read_offset = _pos >= 0 ? _pos : 0;
             }
         }
         // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
@@ -923,14 +1020,15 @@ public:
     }
 
     // Realign a shared (dup'd) stream's kernel file offset with the Fortran
-    // runtime's LOGICAL position.  The gfortran runtime keeps its own
-    // position state and only pushes it to the kernel on flush/read, so
-    // after REWIND the kernel offset still points past the flushed buffer
-    // while Fortran's logical position is 0.  A converted C++ WRITE on the
-    // adopted stream would then append at the wrong place.  POSITION=
-    // ('REWIND'/'APPEND'/'ASIS') is the only logical-position info the
-    // runtime exposes; for ASIS the flush in f2c_flush_fortran_unit has
-    // already made the kernel offset match the sequential write position.
+    // runtime's LOGICAL position state.  INQUIRE(POSITION=) answers the
+    // current position STATE for formatted connections ('REWIND' after a
+    // REWIND statement, 'APPEND' after the file was fully written/read,
+    // 'ASIS' otherwise), which is exactly what a converted C++ WRITE must
+    // honor after the write_builder flushed the Fortran runtime's buffered
+    // data.  For unformatted connections gfortran reports UNSPECIFIED
+    // (no-op here) — the read direction uses FTELL (see _sync_fortran_unit)
+    // instead, because the runtime's prefetch desyncs the kernel offset
+    // from the record position.
     static void _restore_fortran_position(FILE* fp, const std::string& position) {
         if (!fp) return;
         if (position == "REWIND") {

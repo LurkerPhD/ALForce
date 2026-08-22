@@ -1301,6 +1301,21 @@ def _emit_translation_header(tu, compiler: str, int_width: int, real_width: int,
     lines.append("")
     for macro in compiler_header_macros(compiler, int_width, real_width):
         lines.append(macro)
+    # A translation unit with no PROGRAM unit is a library unit (SUBROUTINE/
+    # FUNCTION/BLOCK_DATA) — in the deepf2c test/build flow such files are
+    # converted while a Fortran main stays native, i.e. a MIXED build where
+    # the Fortran runtime (libgfortran/libifcore) is linked and the C++ side
+    # may read units the Fortran side opened.  Mark it so the runtime can
+    # take strong references to Fortran-runtime symbols (a weak reference
+    # does not pull a member out of a statically-linked libifcore.a).
+    # Pure-C++ programs (PROGRAM unit converted) define no such macro and
+    # link without any Fortran runtime.
+    if not any(
+        f.is_program
+        for blk in tu.extern_c_blocks
+        for f in blk.functions
+    ):
+        lines.append('#define F2C_MIXED_BUILD')
     lines.append('#include "runtime/common.h"')
     lines.append('#include "runtime/abi_mangle.h"')
     for inc in sorted(tu.cpp_includes):

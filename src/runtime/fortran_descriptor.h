@@ -513,27 +513,35 @@ private:
         }
 #else
         data = mem;
-        // gfortran convention: data points at the array base, offset is the
-        // negative of (total element count - 1).  Native gfortran reads
-        // element (i,j) as data[(offset + (i-1)*stride0 + (j-1)*stride1) +
-        // 1] - 1 — i.e. the +1/-1 pair cancels and the effective address is
-        // data[offset + flat] — so offset MUST be -(total-1) for a native
-        // reader to see the same element the C++ side wrote (verified
-        // empirically against gfortran 13: ALLOCATE(g(2,2)) sets offset=-3;
-        // the descriptor-diff bug showed grid(1,1)=40 instead of 10).
-        offset = -static_cast<ptrdiff_t>(total - 1);
         dtype.elem_len = sizeof(T);
         dtype.version = 0;
         dtype.rank = static_cast<signed char>(rank);
         dtype.type = static_cast<signed char>(_dtype_type_code());
         dtype.attribute = 0;
         span = static_cast<ptrdiff_t>(sizeof(T));
+        // gfortran convention: data points at the first element and the
+        // descriptor offset is the negative of SUM(lbound(k)*stride(k)) over
+        // the allocated dimensions — native gfortran addresses element
+        // (k1..kn) as data[offset + k1*stride0 + ... + kn*stride(n-1)], so
+        // the lower bounds are folded into offset and data[offset + flat] is
+        // the first element (verified against gfortran 13 emitted code:
+        // ALLOCATE(a(4)) sets offset=-1, ALLOCATE(g(3,2)) -4,
+        // ALLOCATE(g(2,3,4)) -9, ALLOCATE(a(-1:2)) +1).  With the default
+        // lbound == 1 this is offset = -(1 + e0 + e0*e1 + ...) over the rank
+        // extents; the earlier -(total-1) formula coincided with the true
+        // value only for shapes like 2x2 where 1+e0+... == total-1 and
+        // shifted every other descriptor — the rank-1 descriptor-diff bug
+        // (and the historical grid(1,1)=40 bug, when offset was 0, are the
+        // same class: a native reader always sees data[offset + flat]).
+        ptrdiff_t offset_base = 0;
         for (int k = 0; k < Rank; ++k) {
             dim[k].stride = (k == 0) ? 1
                 : dim[k - 1].stride * ((k - 1 < rank) ? dims[k - 1] : 1);
             dim[k].lbound = 1;
             dim[k].ubound = (k < rank) ? dims[k] : 0;
+            if (k < rank) offset_base += dim[k].stride;  // lbound == 1
         }
+        offset = -offset_base;
 #endif
         return 0;
     }

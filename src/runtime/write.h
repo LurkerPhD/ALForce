@@ -416,7 +416,7 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     if (std::isnan(val)) {
         if (width < 3) return std::string(width, '*');
         return std::string(width - 3, ' ') + "NaN";
-    }n
+    }
 
     // Check for scale factor overflow BEFORE handling zero:
     // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)

@@ -1588,6 +1588,13 @@ struct write_builder {
 
     // ── Unformatted record markers ──
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
+    // Offset of the current record's header-marker placeholder inside the
+    // unit's user-space buffer (UnitInfo::unf_buf); -1 = unbuffered path
+    // (direct/stream/adopted/Fortran-registered units, and formatted mode).
+    long _unf_record_start = -1;
+    // Flush threshold for the user-space unformatted record buffer
+    // (mirrors libgfortran's GFORTRAN_UNFORMATTED_BUFFER_SIZE default).
+    static constexpr size_t _unf_buf_cap = 1 << 16;  // 64 KiB
 
     bool _moved_out = false;  // true after move construction — destructor skips file ops
     bool _suppressed = false;  // nested write (depth>1) — suppress output per ifort convention
@@ -1671,6 +1678,9 @@ struct write_builder {
         // reach the file in program order (write_stmt_1 nested-write case).
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
+        // Formatted output on a unit with buffered unformatted records must
+        // land after them (the buffer is invisible to the FILE* position).
+        if (!is_unformatted) units().flush_unf_buf(u);
         _maybe_start_batching();
     }
 
@@ -1684,6 +1694,7 @@ struct write_builder {
         }
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
+        if (!is_unformatted) units().flush_unf_buf(u);
         _maybe_start_batching();
     }
 
@@ -1697,7 +1708,13 @@ struct write_builder {
         }
         if (_suppressed && active_batched_write && active_batched_write != this)
             active_batched_write->_flush_batched();
-        if (!uf) _maybe_start_batching();
+        if (!uf) {
+            // Formatted-mode construction on a unit with buffered
+            // unformatted records must land after them (mirrors the other
+            // two constructors); the unformatted path accumulates instead.
+            units().flush_unf_buf(u);
+            _maybe_start_batching();
+        }
     }
 
     write_builder(const write_builder&) = delete;
@@ -1733,6 +1750,7 @@ struct write_builder {
           rec_num(other.rec_num),
           direct_seek_done(other.direct_seek_done),
           _unformatted_data_start(other._unformatted_data_start),
+          _unf_record_start(other._unf_record_start),
           _suppressed(other._suppressed)
     {
         // Move remaining fixed-size member arrays
@@ -1752,6 +1770,39 @@ struct write_builder {
     write_builder& iostat(T& v) { iostat_ptr.bind(v); return *this; }
     write_builder& rec(int r)             { _discard_batching(); rec_num = r; return *this; }
 
+    // ── Sequential-unformatted record buffering ──
+    // Records for sequential (non-direct, non-stream) UNFORMATTED units NOT
+    // shared with the Fortran runtime accumulate in the unit's user-space
+    // buffer (UnitInfo::unf_buf) instead of hitting the FILE* per record.
+    // This mirrors libgfortran's unformatted buffering: marker layout is
+    // maintained in memory and a single fwrite+fflush lands at a sync
+    // point (buffer overflow / CLOSE / REWIND / READ switch, ...).
+    // Adopted or Fortran-registered units keep the per-record path — the
+    // Fortran runtime may read the file at any moment through its own
+    // connection and must see each record immediately.
+    bool _unf_use_buffer() {
+        if (unit_num <= 0) return false;
+        try {
+            auto& _i = units().get_info(unit_num);
+            if (_i.is_adopted || _i.registered_with_fortran) return false;
+            if (strcasecmp(_i.access.c_str(), "SEQUENTIAL") != 0) return false;
+            return true;
+        } catch (...) { return false; }
+    }
+
+    // Append raw bytes of the current record.  Buffered units append to
+    // the unit buffer (growing it for records larger than the flush
+    // threshold — a record must never straddle the buffer/file boundary,
+    // since its header marker is fixed up in memory); unbuffered units
+    // fwrite straight to the stream as before.
+    void _unf_append_bytes(const void* data, size_t size) {
+        if (size == 0) return;
+        if (_unf_record_start < 0) { fwrite(data, 1, size, fp); return; }
+        auto& info = units().get_info(unit_num);
+        const char* p = static_cast<const char*>(data);
+        info.unf_buf.insert(info.unf_buf.end(), p, p + size);
+    }
+
     // ── Begin an unformatted record: write header marker (4-byte length placeholder) ──
     void _unformatted_begin_record() {
         if (_unformatted_data_start >= 0) return;  // already started
@@ -1759,6 +1810,26 @@ struct write_builder {
         _seek_to_record();  // handle direct access positioning (no-op for sequential)
         if (rec_num != 0) return;  // direct access doesn't use markers
         if (_is_stream()) { _unformatted_data_start = ftell(fp); if (_unformatted_data_start < 0) _unformatted_data_start = 0; return; }
+        if (_unf_use_buffer()) {
+            auto& info = units().get_info(unit_num);
+            // Flush only at record boundaries: a partially assembled record
+            // must never straddle the buffer/file boundary (its header
+            // marker fixup happens in memory).  Oversized records simply
+            // grow the buffer.
+            if (info.unf_buf.size() + sizeof(int32_t) > _unf_buf_cap)
+                units().flush_unf_buf(unit_num);
+            if (info.unf_buf.empty()) {
+                long _pos = ftell(fp);
+                info.unf_buf_file_pos = (_pos < 0) ? 0 : _pos;
+            }
+            _unf_record_start = (long)info.unf_buf.size();
+            int32_t _zero = 0;
+            const char* _zp = reinterpret_cast<const char*>(&_zero);
+            info.unf_buf.insert(info.unf_buf.end(), _zp, _zp + sizeof(int32_t));
+            _unformatted_data_start = _unf_record_start + (long)sizeof(int32_t);
+            info.unf_record_active = true;  // half record in flight: no flush
+            return;
+        }
         int32_t _zero = 0;
         fwrite(&_zero, sizeof(int32_t), 1, fp);     // placeholder header marker
         _unformatted_data_start = ftell(fp);
@@ -2568,7 +2639,7 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(arr, sizeof(T), N, fp);
+            _unf_append_bytes(arr, sizeof(T) * N);
         } else if (fmt) {
             for (size_t _i = 0; _i < N; ++_i) {
                 write_one_fmt(arr[_i]);
@@ -2587,7 +2658,7 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(vec.data(), sizeof(T), vec.size(), fp);
+            _unf_append_bytes(vec.data(), sizeof(T) * vec.size());
         } else if (fmt) {
             for (size_t _i = 0; _i < vec.size(); ++_i) {
                 write_one_fmt(vec[_i]);
@@ -2606,7 +2677,7 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(arr.data(), sizeof(T), static_cast<size_t>(arr.capacity()), fp);
+            _unf_append_bytes(arr.data(), sizeof(T) * static_cast<size_t>(arr.capacity()));
         } else if (fmt) {
             for (int _i = 0; _i < arr.capacity(); ++_i) {
                 write_one_fmt(arr[_i]);
@@ -2626,7 +2697,7 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(parr.data(), sizeof(T), parr.size(), fp);
+            _unf_append_bytes(parr.data(), sizeof(T) * parr.size());
         } else if (fmt) {
             for (size_t _i = 0; _i < parr.size(); ++_i) {
                 write_one_fmt(parr[_i]);
@@ -2647,7 +2718,7 @@ struct write_builder {
         const T& val = *static_cast<const T*>(ptr.data());
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(&val, sizeof(T), 1, fp);
+            _unf_append_bytes(&val, sizeof(T));
         } else if (fmt) {
             write_one_fmt(val);
         } else {
@@ -2662,7 +2733,7 @@ struct write_builder {
         if (!fp || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            ido.for_each([this](const T& val) { fwrite(&val, sizeof(T), 1, fp); });
+            ido.for_each([this](const T& val) { _unf_append_bytes(&val, sizeof(T)); });
         } else if (fmt) {
             ido.for_each([this](const T& val) { write_one_fmt(val); });
         } else {
@@ -2680,7 +2751,7 @@ struct write_builder {
         if (is_unformatted) {
             _unformatted_begin_record();
             ido.for_each([this](const auto& val) {
-                fwrite(&val, sizeof(std::decay_t<decltype(val)>), 1, fp);
+                _unf_append_bytes(&val, sizeof(std::decay_t<decltype(val)>));
             });
         } else if (fmt) {
             ido.for_each([this](const auto& val) {
@@ -2726,23 +2797,23 @@ struct write_builder {
             _unformatted_begin_record();
             if constexpr (std::is_array_v<std::decay_t<T>>) {
                 for (auto& _elem : val) {
-                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                    _unf_append_bytes(&_elem, sizeof(_elem));
                 }
             } else if constexpr (is_common_arr<std::decay_t<T>>::value) {
                 for (int _i = 0; _i < val.capacity(); _i++) {
-                    fwrite(val.data() + _i, sizeof(val.data()[0]), 1, fp);
+                    _unf_append_bytes(val.data() + _i, sizeof(val.data()[0]));
                 }
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
                     auto _elem = val[_i];
-                    fwrite(&_elem, sizeof(_elem), 1, fp);
+                    _unf_append_bytes(&_elem, sizeof(_elem));
                 }
             } else if constexpr (is_common_ref<std::decay_t<T>>::value) {
                 using _VT = typename std::decay_t<T>::value_type;
                 _VT _v = static_cast<_VT>(val);
-                fwrite(&_v, sizeof(_VT), 1, fp);
+                _unf_append_bytes(&_v, sizeof(_VT));
             } else {
-                fwrite(&val, sizeof(T), 1, fp);
+                _unf_append_bytes(&val, sizeof(T));
             }
         } else if (fmt) {
             if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
@@ -2778,7 +2849,7 @@ struct write_builder {
         if (!fp || write_error || _suppressed) return *this;
         if (is_unformatted) {
             _unformatted_begin_record();
-            fwrite(val, 1, N - 1, fp);
+            _unf_append_bytes(val, N - 1);
         } else if (fmt) {
             if (rec_num != 0 && !direct_seek_done) { _seek_to_record(); direct_seek_done = true; }
             write_one_fmt(val);
@@ -2807,10 +2878,31 @@ struct write_builder {
             // but skip all other finalization.  This matches ifort behavior
             // where I/O statements inside function calls within WRITE create
             // a record break without outputting values.
-            if (fp && !fmt) {
-                write_end_record_fp(fp);
+            //
+            // When the nested write targets a unit whose outer record is
+            // still mid-assembly in the user-space buffer (unformatted
+            // WRITE with a same-unit WRITE inside its item list), the break
+            // belongs INSIDE that record — append it to the buffer so the
+            // outer builder finalizes it with correct markers.  Writing it
+            // to the FILE* would strand it before the buffered record and
+            // break the record-marker chain.
+            if (fp && unit_num > 0) {
+                bool _appended = false;
+                try {
+                    auto& _i = units().get_info(unit_num);
+                    if (_i.unf_record_active) {
+                        const char _nl = '\n';
+                        _i.unf_buf.insert(_i.unf_buf.end(), &_nl, &_nl + 1);
+                        _appended = true;
+                    }
+                } catch (...) {}
+                if (!_appended) {
+                    if (!fmt) write_end_record_fp(fp);
+                    else fprintf(fp, "\n");
+                }
             } else if (fp) {
-                fprintf(fp, "\n");
+                if (!fmt) write_end_record_fp(fp);
+                else fprintf(fp, "\n");
             }
             _flush_batched();
             if (fp) fflush(fp);
@@ -2827,9 +2919,43 @@ struct write_builder {
             iostat_ptr.assign(5007);
 #endif
             _discard_batching();
+            // Drop the partially assembled buffered record (it was never
+            // finalized); keep any earlier complete records.
+            if (_unf_record_start >= 0) {
+                try {
+                    units().get_info(unit_num).unf_buf.resize((size_t)_unf_record_start);
+                    units().get_info(unit_num).unf_record_active = false;
+                } catch (...) {}
+                _unf_record_start = -1;
+                _unformatted_data_start = -1;
+            }
             return;  // silently skip writes to read-only units
         }
         if (is_unformatted) {
+            if (_unf_record_start >= 0 && rec_num == 0) {
+                // Buffered sequential record: finalize the markers entirely
+                // in memory — append the end marker and fix up the header
+                // placeholder with a memcpy.  No syscalls: the record hits
+                // the file at the next sync point (buffer overflow / CLOSE
+                // / REWIND / READ switch / formatted write on the unit).
+                auto& info = units().get_info(unit_num);
+                long _data_size = (long)info.unf_buf.size() - _unformatted_data_start;
+                int32_t _sz = (int32_t)_data_size;
+                const char* _sp = reinterpret_cast<const char*>(&_sz);
+                info.unf_buf.insert(info.unf_buf.end(), _sp, _sp + sizeof(int32_t));
+                std::memcpy(info.unf_buf.data() + _unf_record_start, &_sz, sizeof(int32_t));
+                info.unf_record_active = false;  // record complete; flushable
+                // Logical end-of-data position for boundary tracking
+                long _end = (info.unf_buf_file_pos >= 0)
+                                ? info.unf_buf_file_pos + (long)info.unf_buf.size() : -1;
+                if (_end >= 0) {
+                    try { units().get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
+                }
+                _unf_record_start = -1;
+                _unformatted_data_start = -1;
+                iostat_ptr.assign(0);
+                return;
+            }
             if (_unformatted_data_start >= 0 && rec_num == 0) {
                 // Finalize record markers: write end marker, then fix up header marker
                 // STREAM access has no record markers — just record the file position.

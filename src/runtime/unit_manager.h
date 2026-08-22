@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -251,13 +252,41 @@ struct UnitInfo {
     int64_t read_offset = 0;   // pread offset for adopted streams
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
+    // ── Sequential-UNFORMATTED write buffer ──
+    // Records accumulate in this user-space buffer (mirroring libgfortran's
+    // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
+    // FILE* only at sync points — buffer overflow, CLOSE/REWIND/BACKSPACE/
+    // ENDFILE/FLUSH, or a following READ/formatted-WRITE on the unit.
+    // Without it every unformatted record forced an fflush (a write(2)
+    // syscall per record), a ~100x regression on record-heavy sequential
+    // output (gap_unformatted_write).
+    std::vector<unsigned char> unf_buf;
+    long unf_buf_file_pos = -1;  // real file offset of unf_buf[0]; -1 = unknown
+    // True while an unformatted record is mid-assembly in unf_buf (between
+    // a write_builder's begin_record and its destructor finalize).  While
+    // active, flush_unf_buf must NOT land the buffer — a half-assembled
+    // record must never reach the file (nested I/O on the same unit inside
+    // a WRITE item list would otherwise flush it mid-record and corrupt
+    // the marker chain).  The outer builder finalizes the record; the next
+    // sync point lands it.
+    bool unf_record_active = false;
+    // True when this C++-opened unit was registered in the Fortran
+    // runtime's unit table (register_with_fortran_runtime).  The Fortran
+    // runtime may then read/write the file at any moment through its own
+    // connection, which cannot see C++-side buffered bytes — such units
+    // keep the per-record (immediately visible) write path.
+    bool registered_with_fortran = false;
 };
 
 class UnitManager {
 public:
     static UnitManager& instance() {
-        static UnitManager mgr;
-        return mgr;
+        // Heap-allocated on purpose: never destroyed at exit.  The
+        // process-exit flush (_f2c_flush_unf_bufs_at_exit) runs after the
+        // main-program static teardown would have destroyed a stack/Meyers
+        // singleton, so the manager must outlive every exit hook.
+        static UnitManager* mgr = new UnitManager();
+        return *mgr;
     }
 
     // ── Default units (always available) ──
@@ -527,6 +556,15 @@ public:
         register_with_fortran_runtime(unit, info.filename.c_str(),
                                       info.access.c_str(), info.form.c_str(),
                                       info.status.c_str(), recl);
+        // The Fortran runtime now owns a connection for this unit, so a
+        // later Fortran I/O statement may touch the file at any moment
+        // through it.  Flag the connection so unformatted writes stay
+        // per-record-visible instead of buffering (flush_unf_buf has no
+        // hook into the Fortran runtime's I/O).  Pure-C++ programs link
+        // no runtime → no registration; SCRATCH files are never registered.
+        if ((_gfortran_st_open || for_open) &&
+            strcasecmp(info.status.c_str(), "SCRATCH") != 0)
+            units_[unit].registered_with_fortran = true;
         return true;
     }
 
@@ -566,6 +604,10 @@ public:
             return;
         }
 
+        // Land any buffered unformatted records before the stream closes —
+        // fclose alone cannot see data still sitting in the user-space
+        // record buffer.
+        flush_unf_buf(unit);
         if (it->second.fp && it->second.fp != stdin
             && it->second.fp != stdout && it->second.fp != stderr) {
             fclose(it->second.fp);
@@ -614,6 +656,41 @@ public:
             (del_status && strcasecmp(del_status, "DELETE") == 0)) {
             if (!it->second.filename.empty() && ::access(it->second.filename.c_str(), F_OK) == 0)
                 remove(it->second.filename.c_str());
+        }
+    }
+
+    // ── Flush pending unformatted write buffer ──
+    // Push a unit's buffered sequential-unformatted records to its FILE*
+    // (one fwrite + one fflush, then clear).  No-op when nothing is
+    // buffered.  Every sync point that must observe the buffered bytes —
+    // buffer overflow, CLOSE/REWIND/BACKSPACE/ENDFILE/FLUSH, a following
+    // READ or formatted WRITE on the same unit — calls this so no record
+    // is stranded in user memory.
+    void flush_unf_buf(int unit) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        UnitInfo& info = it->second;
+        if (info.unf_buf.empty()) return;
+        // A record is mid-assembly (nested I/O on this unit inside a WRITE
+        // item list): never land a half record.  Skip; the outer builder
+        // finalizes the record and a later sync point lands it.
+        if (info.unf_record_active) return;
+        if (info.fp) {
+            fwrite(info.unf_buf.data(), 1, info.unf_buf.size(), info.fp);
+            fflush(info.fp);
+        }
+        info.unf_buf.clear();
+        info.unf_buf_file_pos = -1;
+    }
+
+    // ── Flush every open unit's buffered unformatted records ──
+    // Fortran runtimes flush all open units at program termination; the
+    // user-space unformatted buffer must land too, or records written
+    // without an explicit CLOSE are silently lost.  Idempotent — a second
+    // pass finds every buffer empty.
+    void flush_all_unf_bufs() {
+        for (auto& kv : units_) {
+            if (kv.second.is_open) flush_unf_buf(kv.first);
         }
     }
 
@@ -939,6 +1016,7 @@ public:
     // Fortran REWIND: position to beginning of file.
     // Returns true on success, false on error.
     bool rewind_unit(int unit) {
+        flush_unf_buf(unit);  // buffered records must precede the reposition
         FILE* fp = get_fp(unit);
         if (!fp) return false;
         clearerr(fp);
@@ -963,6 +1041,7 @@ public:
     // re-reads it from its header marker.
     // Returns true on success, false on error.
     bool backspace_unit(int unit) {
+        flush_unf_buf(unit);  // buffered records must be on disk to re-walk
         FILE* fp = get_fp(unit);
         if (!fp) return false;
         clearerr(fp);
@@ -1032,6 +1111,9 @@ public:
     // is preserved; data after is discarded (truncation).
     // After ENDFILE, a REWIND or BACKSPACE must precede any READ.
     void endfile_unit(int unit) {
+        // Land buffered records first: the truncate below would otherwise
+        // discard data still sitting in the user-space record buffer.
+        flush_unf_buf(unit);
         FILE* fp = get_fp(unit);
         if (!fp) return;
         long pos = ftell(fp);
@@ -1120,5 +1202,17 @@ private:
 
 // Convenience global accessor
 inline UnitManager& units() { return UnitManager::instance(); }
+
+// ── Process-exit flush ──
+// Fortran runtimes flush all open units when the program terminates; the
+// user-space unformatted write buffer must land at exit too, or records
+// written without an explicit CLOSE are silently lost (real programs END
+// without CLOSE; the old per-record path flushed on every write).  A
+// static destructor runs once per TU (the header is included in every
+// translation unit) and is idempotent — later passes find every buffer
+// already empty.
+static __attribute__((destructor)) void _f2c_flush_unf_bufs_at_exit() {
+    UnitManager::instance().flush_all_unf_bufs();
+}
 
 } // namespace f2c

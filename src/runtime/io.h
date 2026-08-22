@@ -412,6 +412,7 @@ inline endfile_builder endfile(int unit) {
 // FLUSH — Fortran CALL FLUSH(unit) → fflush(fp)
 // ═══════════════════════════════════════════════════════════════
 inline void flush(int unit) {
+    units().flush_unf_buf(unit);  // FLUSH must observe buffered records too
     FILE* fp = units().get_fp(unit);
     if (fp) fflush(fp);
 }
@@ -1589,10 +1590,16 @@ struct read_builder {
 
 // ── Factory functions ──
 inline read_builder read(int unit, const char* fmt) {
+    // C++-buffered unformatted records must land before a read of the same
+    // unit (the read stream cannot see user-space buffered bytes).
+    units().flush_unf_buf(unit);
     return read_builder(units().get_fp(unit), fmt, unit);
 }
 
 inline read_builder read(int unit) {
+    // C++-buffered unformatted records must land before a read of the same
+    // unit (the read stream cannot see user-space buffered bytes).
+    units().flush_unf_buf(unit);
     // Mixed build: a Fortran WRITE/READ on this unit may still hold data in
     // the gfortran runtime's own stdio buffer (DIRECT UNFORMATTED writes
     // are buffered and only flushed to disk on FLUSH/CLOSE/overflow —

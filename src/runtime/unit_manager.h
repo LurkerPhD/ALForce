@@ -251,6 +251,52 @@ inline void f2c_flush_fortran_unit(int unit) {
     }
 }
 
+// ── Fortran runtime FSEEK bridge ──
+// A converted C++ READ on an adopted unit consumes records via pread at
+// the tracked offset, but the Fortran runtime's LOGICAL position is
+// untouched — a later native Fortran READ on the same unit would resume
+// at the already-consumed record and fail (gap_unf_fortran_read_after_
+// cpp: converted RIGID reads the RTYPE record, native RBE2_PROC must
+// read the NEXT data record; gfortran IOSTAT 5016 / ifort 67).  Both
+// runtimes expose the FSEEK statement entry, which repositions the
+// runtime's logical position to an absolute byte offset:
+//   - gfortran: _gfortran_fseek_sub(unit, offset, whence, iostat) —
+//     public GFORTRAN_8 ABI; the 4th argument is optional (NULL-safe,
+//     verified by disassembly of libgfortran.so.5).
+//   - ifort: FSEEK lowers to a compiler-emitted fseek_/fseeki8_ wrapper
+//     (not a library symbol), which forwards BY VALUE to the exported
+//     __msportlib_d_fseek_i8(unit, offset, whence).  Same strong/weak
+//     reference pattern as flushqq_ below: MIXED_BUILD links libifcore.a
+//     where only strong undefined symbols pull members out of the
+//     static archive.
+extern "C" void _gfortran_fseek_sub(int* unit, int64_t* offset, int* whence, int* iostat) __attribute__((weak));
+#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
+extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t whence);
+#else
+extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t whence) __attribute__((weak));
+#endif
+
+// Reposition the Fortran runtime's LOGICAL file position to `offset` (a
+// byte offset in the file) so a subsequent native Fortran READ on the
+// same unit continues after the record the converted C++ side consumed.
+// Only regular files are repositioned: pipes/ttys are not seekable and
+// the runtime's sseek would corrupt its logical position there.  Failure
+// is harmless — the runtime keeps its stale position and the next native
+// read re-reads the consumed record, exactly the pre-fix behavior.
+inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
+    if (offset < 0 || !fp) return;
+    if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    if (_gfortran_fseek_sub) {
+        int whence = 0;  // SEEK_SET
+        int iostat = 0;
+        _gfortran_fseek_sub(&unit, &offset, &whence, &iostat);
+    } else if (__msportlib_d_fseek_i8) {
+        __msportlib_d_fseek_i8((int64_t)unit, offset, 0);
+    }
+}
+
 inline bool _ifort_runtime_present() {
     return for_open != nullptr;
 }

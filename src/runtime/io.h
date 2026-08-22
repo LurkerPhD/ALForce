@@ -1572,6 +1572,11 @@ struct read_builder {
                 // instead of -1 — gap_mixed_io_rewind).
                 if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
                     clearerr(fp);
+                    // Publish the post-record offset to the Fortran runtime
+                    // (see the destructor tail): the pread path advanced past
+                    // the record including its newline, and a native Fortran
+                    // READ on this unit must continue at the next record.
+                    f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
                     return;
                 }
                 // For empty-format READ (just advance record), consume until newline
@@ -1667,6 +1672,17 @@ struct read_builder {
             } else {
                 iostat_ptr.assign(0);
             }
+            // Adopted Fortran-runtime stream: publish the byte offset where
+            // this read stopped so the Fortran runtime's LOGICAL position
+            // advances past the consumed record — a later native Fortran
+            // READ on the same unit must continue at the next record
+            // (gap_unf_fortran_read_after_cpp).  Covers unformatted,
+            // list-directed and stream reads (the formatted path below
+            // returns early and syncs inline).  The tracked offset lives
+            // on the unit (the formatted/list-directed paths update it
+            // without touching the member _pread_base).
+            if (unit_num > 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num))
+                f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
             if (owns_fp) fclose(fp);
         } else {
             // Unopened unit: use compiler-specific iostat codes

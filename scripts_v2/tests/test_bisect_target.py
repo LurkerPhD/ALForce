@@ -401,10 +401,26 @@ def test_bisect_ensure_origin_aborts_when_missing(tmp_path, monkeypatch):
     assert bm.bisect_ensure_origin(ctx) == ABORT
 
 
-def test_bisect_flow_starts_with_ensure_origin():
+def test_bisect_flow_starts_with_git_check():
     flow = bm.bisect_flow(None)
-    assert flow[0] == 'bisect_ensure_origin'
+    assert flow[0] == 'edd_git_critical'
+    assert 'bisect_ensure_origin' in flow
     assert 'bisect_prepare' in flow
+
+
+def test_bisect_git_critical_aborts_on_dirty(tmp_path, monkeypatch):
+    """bisect_flow aborts when critical paths (src/, tests/) are dirty —
+    same guard as edd_loop, so uncommitted code never pollutes a bisect."""
+    from edd.modules import edd_mods
+    monkeypatch.setattr(
+        edd_mods, 'check_critical_clean',
+        lambda root: ['src/runtime/write.h'])
+    monkeypatch.setattr(edd_mods, 'git_status_all',
+                        lambda root: {'all': ['src/runtime/write.h'],
+                                      'untracked': [], 'deleted': [],
+                                      'staged': []})
+    assert bm.bisect_flow(None)[0] == 'edd_git_critical'
+    assert edd_mods.edd_git_critical(None) == ABORT
 
 
 # ── baseline: clean set as one version before N-way split (resume only) ──

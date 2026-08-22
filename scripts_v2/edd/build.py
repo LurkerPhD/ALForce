@@ -90,7 +90,8 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     exe_path = ctx.build_curr / 'bin' / builder.BINARY_NAME
     bench_start = time.monotonic()
     bench_output, bench_ok = bench.run_benchmark_suite(
-        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir)
+        exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
+        keep_going=True)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
 

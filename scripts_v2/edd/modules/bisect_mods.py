@@ -75,8 +75,23 @@ def _batch_stems_verified(ctx, batch) -> bool:
             return False
         if any(overlay.rglob(f"{stem_name}.[fF]*")):
             return False
-        if not any(build_out.rglob(f"{stem_name}.cpp.o")):
+        objs = list(build_out.rglob(f"{stem_name}.cpp.o"))
+        if not objs:
             return False
+        # Freshness gate: the compiled .cpp.o must be no older than the
+        # candidate .cpp it was built from.  A .cpp.o left over from an
+        # earlier batch/probe (or an older cpp_candidates generation)
+        # passes the existence check while this build never compiled the
+        # stem — a false clean that reuses untested or obsolete code.
+        # Skipped when cpp_candidates is unavailable (unit-test mocks).
+        cpp_candidates = getattr(ctx, 'cpp_candidates', None)
+        if cpp_candidates is not None:
+            cpp_src = cpp_candidates / Path(stem).parent / \
+                (stem_name + '.cpp')
+            if cpp_src.exists():
+                obj_mtime = max(o.stat().st_mtime for o in objs)
+                if obj_mtime < cpp_src.stat().st_mtime:
+                    return False
     return True
 
 
@@ -308,6 +323,7 @@ def bisect_prepare(ctx) -> str:
     ctx.pending = []
     ctx.all_cpp_probe_passed = False
     ctx.batch_queue = []
+    ctx.timeout_retried = set()
     ctx.layer_queue = _build_layer_queue(ctx)
     if ctx.bisect_log_dir.exists():
         shutil.rmtree(ctx.bisect_log_dir)
@@ -460,6 +476,30 @@ def _fix_bad_stem(ctx, key: str) -> str:
     return ctx.fix_outcome
 
 
+def _fallback_to_fortran(ctx, key: str) -> None:
+    """Retire a stem's C++ artifacts so the build compiles it as Fortran.
+
+    A confirmed bad apple that is not in the fix target goes back to PASS,
+    but with no .cpp/.h anywhere the build contract (PASS+WIP use .cpp,
+    everything else .f) falls back to the original Fortran source and the
+    mixed tree stays green.  Artifacts are regenerated only by the next
+    reconvert (src/ change), never hand-restored.
+    """
+    stem = Path(key.split('/', 1)[1]).stem
+    roots = [getattr(ctx, 'cpp_candidates', None),
+             ctx.build_curr / 'src_overlay' / 'Source']
+    for root in roots:
+        if root is None:
+            continue
+        for pat in (f'{stem}.cpp', f'{stem}.h'):
+            for p in list(root.rglob(pat)):
+                p.unlink(missing_ok=True)
+    build_out = ctx.build_curr / '_build'
+    if build_out.is_dir():
+        for o in list(build_out.rglob(f'{stem}.cpp.o')):
+            o.unlink(missing_ok=True)
+
+
 @register
 def bisect_batch_classify(ctx) -> str:
     """Batch PASS → clean; FAIL → split deeper (single stem → bad apple)."""
@@ -480,6 +520,32 @@ def bisect_batch_classify(ctx) -> str:
         }
         event.update(extra)
         return event
+
+    # A pure-TIMEOUT failure is frequently environment timing variance: a
+    # deck whose runtime sits at the per-deck timeout flips PASS/FAIL with
+    # machine load (observed: mitc8 Raasch hook 16-32s on quiet runs vs
+    # 60.0s > 60s timeout under load — the batch stems were unrelated).
+    # Splitting such a batch — or judging a single stem bad — off one flaky
+    # timeout burns an expensive error-to-test/fix flow on an innocent
+    # stem.  Retry the same batch once before splitting / declaring a bad
+    # apple; the rebuild is incremental so the retry mostly re-runs the
+    # benchmark.
+    timeout_only = (
+        ctx.build_ok and bc.crash == 0 and bc.diff == 0
+        and bc.timeout > 0 and ctx.fail_details
+        and all(l.startswith(('TIMEOUT', 'SLOW'))
+                for l in ctx.fail_details.split('; '))
+    )
+    retry_key = (tuple(sorted(batch)), ctx.batch_level)
+    if timeout_only and retry_key not in ctx.timeout_retried:
+        ctx.timeout_retried.add(retry_key)
+        ctx.batch_queue.append(
+            (batch, ctx.batch_level, getattr(ctx, 'cur_parent', None)))
+        _emit_event(ctx, _batch_event('timeout_retry'))
+        log.action(
+            f"— {len(batch)} stems failed by TIMEOUT only — retrying once "
+            f"to rule out timing variance", action=Action.WARN)
+        return NEXT
 
     if passed:
         # Guard against false clean: a green build whose batch stems never
@@ -507,7 +573,16 @@ def bisect_batch_classify(ctx) -> str:
     else:
         if len(batch) == 1:
             key = batch[0]
-            if getattr(ctx.args, 'fix', False):
+            # Gate the fix flow on config.json edd.fix_trigger_states, exactly
+            # like edd_loop's stem_apply_fail: a state absent from that list
+            # (e.g. TIMEOUT removed by the user) never burns an expensive
+            # error-to-test/fix flow on the stem.
+            status = decision.classify(
+                ctx.build_ok, ctx.fail_details, bc)
+            fix_triggered = False
+            if getattr(ctx.args, 'fix', False) \
+                    and status in ctx.tuning.fix_trigger_states:
+                fix_triggered = True
                 log.action(f"{key} confirmed bad — running EDD fix flow ...",
                            action=Action.AGENT)
                 outcome = _fix_bad_stem(ctx, key)
@@ -538,6 +613,23 @@ def bisect_batch_classify(ctx) -> str:
                     ctx.layer_queue = _build_layer_queue(ctx)
                     return NEXT
                 log.action(f"{key} fix gave up", action=Action.FAIL)
+            if not fix_triggered:
+                # Not in the fix target (no --fix, or the failure state was
+                # removed from edd.fix_trigger_states): fall back to Fortran.
+                # The stem keeps PASS so the mixed tree stays green, but its
+                # .cpp/.h are retired so the build compiles the Fortran
+                # source instead of the failing C++.
+                _fallback_to_fortran(ctx, key)
+                ctx.clean |= {key}
+                ctx.suspect = [k for k in ctx.suspect if k != key]
+                ctx.stem_status[key] = st.STATE_PASS
+                _save_state(ctx)
+                _emit_event(ctx, _batch_event(
+                    'fallback', detail='not in fix target — fallback to Fortran'))
+                log.action(f"{key} not in fix target — fallback to Fortran "
+                           f"(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})",
+                           action=Action.WARN)
+                return NEXT
             ctx.bad |= set(batch)
             ctx.suspect = [k for k in ctx.suspect if k not in set(batch)]
             for bad_key in batch:

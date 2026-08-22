@@ -639,10 +639,18 @@ public:
         } else if (for_close) {
             // ifort internal ABI — same shape as for_open: params, unit,
             // flags, litpack (status keyword, terminator), value zone.
-            uint32_t litpack[2] = {0xc0438, 1};  // status, terminator
+            // CLOSE without an explicit STATUS keyword passes only the
+            // terminator (ifort defaults to KEEP); passing the status
+            // keyword with an empty value triggers forrtl severe (115)
+            // "keyword value error in a CLOSE statement".
+            uint32_t litpack[2] = {1, 0};  // terminator
             alignas(8) int64_t params[8] = {0};
             alignas(8) int64_t zone[2] = {0, 0};
+            int lit_len = 1;
             if (del_status && *del_status) {
+                litpack[0] = 0xc0438;  // status
+                litpack[1] = 1;        // terminator
+                lit_len = 2;
                 zone[0] = (int64_t)strlen(del_status);
                 zone[1] = (int64_t)(intptr_t)del_status;
             }

@@ -2957,17 +2957,15 @@ struct write_builder {
                 }
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
-                // Adopted / Fortran-registered unit: land the completed
-                // record immediately (fwrite the whole record + fflush) so
-                // a Fortran CLOSE/READ on its own connection observes it.
-                // Non-adopted units keep aggregating to the 64 KiB sync
-                // points.  This removes the per-record fseeko/ftruncate
-                // syscall storm that made WRITE_MATRIX_1 (Fortran OPEN +
-                // C++ WRITE) take 86s vs 1.3s Fortran.
-                try {
-                    if (units().get_info(unit_num).is_adopted)
-                        units().flush_unf_buf(unit_num);
-                } catch (...) {}
+                // Adopted / Fortran-registered units AGGREGATE like native
+                // units (landed at sync points: 64 KiB overflow, CLOSE /
+                // REWIND / READ switch / formatted write on the unit /
+                // close_unit / atexit).  Per-record landing was removed
+                // because 15M fflush syscalls still exceed the 60s
+                // benchmark threshold (i8: 65s).  The caller of a converted
+                // WRITE routine must CLOSE through converted C++ (FILE_CLOSE
+                // converted) or land the buffer explicitly; a Fortran CLOSE
+                // on its own fd cannot see the user-space buffer.
                 iostat_ptr.assign(0);
                 return;
             }

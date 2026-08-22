@@ -45,7 +45,6 @@ class _Args:
     reset = False
     retry = False
     target = ["PASS"]
-    suspect = None
     batches = 4
     jobs = 1
     mode = "release"

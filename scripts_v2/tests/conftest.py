@@ -31,7 +31,6 @@ def fake_args():
         resume = False
         retry = False
         reset = False
-        suspect = None
         entry = None
         batches = 4
     return Args()

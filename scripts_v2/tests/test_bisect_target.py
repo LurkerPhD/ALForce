@@ -1,8 +1,7 @@
 """Tests for find_bad_apples --target state filtering (edd/modules/bisect_mods.py).
 
 The suspect set is selected from f2c_state.json stems whose state is in the
---target list (default PASS, preserving the historical behavior).  --suspect
-keys still override --target entirely.
+--target list (default PASS, preserving the historical behavior).
 """
 import sys
 import json
@@ -18,14 +17,13 @@ from edd import dependency  # noqa: E402
 from edd.config import Tuning  # noqa: E402
 
 
-def _ctx(tmp_path, monkeypatch, states=None, suspect=None, bfs=False,
+def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
          resume=False):
     from edd.modules import edd_mods
 
     class Args:
         def __init__(self):
             self.target = states
-            self.suspect = suspect
             self.bfs = bfs
             self.batches = 4
             self.resume = resume
@@ -100,17 +98,6 @@ def test_target_normalizes_case_and_alias(tmp_path, monkeypatch):
     ctx = _ctx(tmp_path, monkeypatch, states=['build_fail', 'diff'])
     assert bm.bisect_prepare(ctx) == NEXT
     assert sorted(ctx.suspect) == ['b.f', 'c.f']
-
-
-def test_target_suspect_overrides(tmp_path, monkeypatch):
-    """Explicit --suspect keys win over --target filtering."""
-    from edd import state as st
-    import json
-    (tmp_path / 'f2c_state.json').write_text(json.dumps(
-        {'stem_status': {'a.f': st.STATE_PASS, 'b.f': st.STATE_TODO}}))
-    ctx = _ctx(tmp_path, monkeypatch, states=['PASS'], suspect=['b.f'])
-    assert bm.bisect_prepare(ctx) == NEXT
-    assert ctx.suspect == ['b.f']
 
 
 def test_target_unknown_ignored(tmp_path, monkeypatch):

@@ -27,7 +27,6 @@ def _ctx(tmp_path, monkeypatch):
 
     class Args:
         target = None
-        suspect = None
         batches = 4
         resume = False
 

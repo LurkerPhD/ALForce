@@ -57,7 +57,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
 
     if abi == "char_star":
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
-                               callee_is_assumed_char, is_const_lvalue)
+                               callee_is_assumed_char, is_const_lvalue,
+                               is_bare_c_array)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -127,6 +128,7 @@ def _wrap_external_dummy(ea) -> CppExpression:
 def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     char_len: int, callee_is_assumed_char: bool,
                     is_const_lvalue: bool = False,
+                    is_bare_c_array: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -141,16 +143,26 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         return arg_expr, extra_stmts, tc, None
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
-            arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue)
+            arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
+            is_bare_c_array)
         return wrapped, extra_stmts, tc, second_arg
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
 
 
 def _wrap_char_star_lvalue(arg_expr, ea, char_len,
-                           callee_is_assumed_char, is_const_lvalue=False) -> tuple:
+                           callee_is_assumed_char, is_const_lvalue=False,
+                           is_bare_c_array=False) -> tuple:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
-    if is_const_lvalue:
+    if is_bare_c_array:
+        # Cross-file module explicit-shape CHARACTER array: the C++ view is
+        # a bare C array (``extern f2c::fstring<N> ...[M]``, no ``.data()``
+        # member) — the array name itself decays to the data pointer, the
+        # same view the ``array`` ABI uses for these symbols.  The hidden
+        # element length is still passed (the Fortran ABI appends a string
+        # length after every CHARACTER argument, array actuals included).
+        wrapped = arg_expr
+    elif is_const_lvalue:
         # INTENT(IN) CHARACTER dummy forwarded to a callee: the ABI deref
         # block restored it as const fstring<N>&, so .data() yields a
         # const char* — the void* ABI needs the const-safe f2c_arg adapter

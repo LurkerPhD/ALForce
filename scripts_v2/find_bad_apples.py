@@ -10,7 +10,7 @@ then each layer is bisected depth-first.
 
 Usage:
   python3 scripts_v2/find_bad_apples.py [-c f2c_nastran95.json]
-      [--batches N] [--suspect mis/a.f mis/b.f ...] [--resume]
+      [--batches N] [--resume]
       [--fix] [--agent PROFILE] [-j N] [-m debug|release]
 """
 
@@ -39,13 +39,10 @@ def main() -> None:
                     help='Path to project JSON config')
     ap.add_argument('--batches', type=int, default=3,
                     help='Batches per level (default 3)')
-    ap.add_argument('--suspect', nargs='*', default=None,
-                    help='Suspect stem keys (default: stems whose state is '
-                         'in --target)')
     ap.add_argument('--target', '-t', nargs='*', default=['PASS'],
                     help='Stem states to bisect (default: PASS).  Use e.g. '
                          'TODO BUILD_FAIL DIFF to target all stems in those '
-                         'states.  Overridden by --suspect.')
+                         'states.')
     ap.add_argument('--all-cpp', action='store_true',
                     help='Start by testing ALL stems as C++, then bisect on '
                          'failure.  Overrides --target; ignored with --resume.')

@@ -226,8 +226,8 @@ def _normalize_states(states) -> set[str]:
 @register
 def bisect_prepare(ctx) -> str:
     """Build the full stem set (scan sources), then the initial suspect set
-    from f2c_state.json stems whose state is in --target (default PASS) or
-    --suspect keys; checkpoint resume when --resume given."""
+    from f2c_state.json stems whose state is in --target (default PASS);
+    checkpoint resume when --resume given."""
     from . import edd_mods
     # The MODULE/USE dependency index is read from the pipeline parse.json,
     # which exists only after conversion.  Convert first (mirroring
@@ -307,12 +307,6 @@ def bisect_prepare(ctx) -> str:
         # The full-C++ probe runs after this module; if it fails, bisect
         # splits every stem, exactly like v1's all-PASS start.
         ctx.suspect = list(ctx.stem_status)
-    elif getattr(ctx.args, 'suspect', None):
-        ctx.suspect = [k for k in ctx.args.suspect if k in ctx.stem_status]
-        missing = [k for k in ctx.args.suspect if k not in ctx.stem_status]
-        if missing:
-            log.action(f"{C['yellow']}WARN:{C['reset']} unknown suspect "
-                       f"keys: {missing}", action=Action.INFO)
     else:
         states = _normalize_states(getattr(ctx.args, 'target', ['PASS']))
         ctx.suspect = [k for k, v in ctx.stem_status.items()

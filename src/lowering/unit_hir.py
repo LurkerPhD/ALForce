@@ -46,9 +46,13 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
         # passes a length after every CHARACTER argument, and a callee
         # generated to C++ may be called by a native-Fortran caller (mixed
         # build) or vice versa — the signature must match gfortran/ifort
-        # either way.  CHARACTER ARRAYS are exempt: their C++ view is an
-        # f2c::arr<fstring<N>> object array with the length carried in the
-        # element type (whole-array ABI, no per-call length slot).
+        # either way.  CHARACTER ARRAYS reserve the slot too, carrying the
+        # ELEMENT length (verified against gfortran dump-tree
+        # ``callee(toktyp, errtok, thru, 8, 20, 3)`` for
+        # ``CHARACTER(8) TOKTYP(3)``); the callee's f2c::arr view keeps
+        # the element length in its fstring<N> element type, and the
+        # hidden length parameter is simply not referenced by the deref
+        # block (the ABI slot still must exist for the caller side).
         _needs_len = needs_hidden_char_len(is_ac, cpp_type)
         _pname = safe_ident(hp.name.lower())
         # Symbol table keys are the Fortran names (lowercased), not the

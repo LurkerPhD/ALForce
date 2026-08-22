@@ -1713,12 +1713,17 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
         else:
             # Fixed-length CHARACTER dummy too: the Fortran ABI passes a
             # hidden string length after every CHARACTER argument
-            # (CHARACTER(n) as well as CHARACTER*(*)) — mirror
+            # (CHARACTER(n) as well as CHARACTER*(*), CHARACTER ARRAYS
+            # carrying the element length) — mirror
             # call_hir._callee_param_is_char.
             from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+            from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
             is_char_callee = bool(
                 _cp_char is not None
-                and isinstance(_cp_char.cpp_type, _CppStrT))
+                and (isinstance(_cp_char.cpp_type, _CppStrT)
+                     or (isinstance(_cp_char.cpp_type, _CppArrT)
+                         and isinstance(_cp_char.cpp_type.element_type,
+                                        _CppStrT))))
 
         if is_stmt_func:
             args_with_len.append(arg_expr)
@@ -1793,8 +1798,14 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
             hidden_len_args.append(CppLiteral(value=str(char_len)))
         elif hasattr(ea, 'name'):
             a_sym = gs.get(ea.name.lower())
-            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
-                cpp_len = getattr(a_sym.cpp_type, 'length', 0)
+            _st = getattr(a_sym, 'cpp_type', None) if a_sym else None
+            from src.cpp_ir.cpp_types import CppArrayType as _CppArrT4
+            if _st is not None and isinstance(_st, _CppArrT4):
+                # Whole CHARACTER array actual (hidden element length):
+                # the element type carries the per-element length.
+                _st = _st.element_type
+            if a_sym and isinstance(_st, CppStringType):
+                cpp_len = getattr(_st, 'length', 0)
                 if isinstance(cpp_len, int) and cpp_len > 0:
                     hidden_len_args.append(CppLiteral(value=str(cpp_len)))
                 elif _is_unit_param(ea.name.lower(), ctx):

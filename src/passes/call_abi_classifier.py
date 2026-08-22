@@ -15,7 +15,7 @@ from typing import Dict, Set, Optional
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
-from src.cpp_ir.cpp_types import CppStringType as _CppStringType
+from src.cpp_ir.cpp_types import CppStringType as _CppStringType, CppArrayType
 from src.hir.entries import entry_names_of
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
@@ -72,6 +72,14 @@ class CallABIClassifierPass(Pass):
             for i, hp in enumerate(params):
                 if isinstance(hp.cpp_type, _CppStringType):
                     char_param_dict[i] = hp.cpp_type.length
+                elif isinstance(hp.cpp_type, CppArrayType) \
+                        and isinstance(hp.cpp_type.element_type, _CppStringType):
+                    # CHARACTER array dummy (CHARACTER(n) :: A(m)): the
+                    # hidden length slot carries the ELEMENT length (the
+                    # Fortran ABI passes a string length after every
+                    # CHARACTER argument, array actuals included — see
+                    # needs_hidden_char_len).
+                    char_param_dict[i] = hp.cpp_type.element_type.length
             if char_param_dict:
                 char_index[name] = char_param_dict
             # Dummy-arg detection looks at each unit's OWN params — ENTRY
@@ -252,12 +260,15 @@ class CallABIClassifierPass(Pass):
         # Fixed-length CHARACTER dummy (declared length known): a CHARACTER
         # variable actual also carries a hidden length slot per the Fortran
         # ABI (gfortran passes a string length after every CHARACTER
-        # argument — fixed-length or CHARACTER*(*)).  A non-CHARACTER
-        # scalar actual keeps the scalar ABI; a whole CHARACTER array keeps
-        # the array ABI (data pointer, no per-element length at the call
-        # site).
+        # argument — fixed-length or CHARACTER*(*), and CHARACTER arrays
+        # carry the ELEMENT length, verified against gfortran dump-tree
+        # ``callee(&toktyp, &errtok, &thru, 8, 20, 3)``).  A non-CHARACTER
+        # scalar actual keeps the scalar ABI.  The ``char_star`` path
+        # lowers a whole CHARACTER array actual to its data pointer
+        # (CppDataRef — the same view the array ABI produces) plus the
+        # hidden element length, so the two ABIs agree with the callee's
+        # reserved slot (needs_hidden_char_len).
         if declared_char_len > 0 \
-                and not self._is_char_array_arg(expr, gs) \
                 and self._is_character_expr(expr, gs):
             return "char_star"
         # A CHARACTER argument passed to an unknown/undefinable callee still
@@ -268,25 +279,9 @@ class CallABIClassifierPass(Pass):
         # any other expression falls back to its resolved HIR type.
         # Classifying all of them as char_star keeps the call site's hidden
         # length slot in sync with the fallback declaration's arg count.
-        if declared_char_len <= 0 and not self._is_char_array_arg(expr, gs) \
-                and self._is_character_expr(expr, gs):
+        if declared_char_len <= 0 and self._is_character_expr(expr, gs):
             return "char_star"
         return None
-
-    @staticmethod
-    def _is_char_array_arg(expr, gs) -> bool:
-        """True when *expr* is a CHARACTER ARRAY variable (not a scalar).
-
-        A CHARACTER array (incl. assumed-size ``CHARACTER*1 IFMT(*)``) is
-        passed as its data pointer — the ``array`` ABI — not as a scalar
-        ``char_star`` with a hidden length (NASTRAN mds/wrtfmt.f: the
-        prologue derefs _p_ifmt to ``f2c::fstring<1>*``, so a char_star
-        ``.data()`` on the pointer is a build error).
-        """
-        if not isinstance(expr, HirVariable):
-            return False
-        _sym = gs.lookup(expr.name.lower()) if gs is not None else None
-        return _sym is not None and bool(getattr(_sym, 'is_array', False))
 
     @staticmethod
     def _is_character_expr(expr, gs) -> bool:

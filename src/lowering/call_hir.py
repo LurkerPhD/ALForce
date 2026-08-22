@@ -109,17 +109,25 @@ def _callee_param_is_char(callee_params, i, a) -> bool:
     """True when the callee declares argument *i* as a CHARACTER dummy.
 
     The Fortran ABI passes a hidden string-length argument after every
-    CHARACTER argument — fixed-length (CHARACTER(14)) and assumed-length
-    (CHARACTER*(*)) alike.  This is the caller-side counterpart of the
-    ``_f2c_len_<name>`` slot that callee signatures reserve for both
-    forms (unit_hir.build_unit_params / entry_hir / CONTAINS lambdas).
+    CHARACTER argument — fixed-length (CHARACTER(n)) and assumed-length
+    (CHARACTER*(*)) alike, CHARACTER ARRAYS included (the element
+    length; see needs_hidden_char_len).  This is the caller-side
+    counterpart of the ``_f2c_len_<name>`` slot that callee signatures
+    reserve for all three forms (unit_hir.build_unit_params / entry_hir
+    / CONTAINS lambdas).
     """
     if callee_params and i < len(callee_params):
         p = callee_params[i]
         if p.is_assumed_char:
             return True
         from src.cpp_ir.cpp_types import CppStringType as _CppStrT3
-        return isinstance(p.cpp_type, _CppStrT3)  # fixed-length CHARACTER
+        if isinstance(p.cpp_type, _CppStrT3):  # fixed-length CHARACTER
+            return True
+        from src.cpp_ir.cpp_types import CppArrayType as _CppArrT3
+        # Fixed-length CHARACTER ARRAY dummy (CHARACTER(n) :: A(m)): the
+        # hidden length slot carries the element length.
+        return (isinstance(p.cpp_type, _CppArrT3)
+                and isinstance(p.cpp_type.element_type, _CppStrT3))
     if not callee_params and getattr(a, 'arg_abi', '') == 'char_star':
         # Unknown callee (no definition in the conversion, e.g. an
         # external library routine): the forward declaration counts a

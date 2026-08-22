@@ -58,7 +58,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     if abi == "char_star":
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
-                               is_bare_c_array)
+                               is_bare_c_array, is_raw_ptr)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -129,6 +129,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     char_len: int, callee_is_assumed_char: bool,
                     is_const_lvalue: bool = False,
                     is_bare_c_array: bool = False,
+                    is_raw_ptr: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -144,7 +145,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
             arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
-            is_bare_c_array)
+            is_bare_c_array, is_raw_ptr)
         return wrapped, extra_stmts, tc, second_arg
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
@@ -152,9 +153,15 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
 
 def _wrap_char_star_lvalue(arg_expr, ea, char_len,
                            callee_is_assumed_char, is_const_lvalue=False,
-                           is_bare_c_array=False) -> tuple:
+                           is_bare_c_array=False, is_raw_ptr=False) -> tuple:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
-    if is_bare_c_array:
+    if is_raw_ptr:
+        # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the
+        # ABI deref block restored it as a raw T* pointer (no .data()
+        # member on a pointer) — pass it through, and still append the
+        # hidden element length below.
+        wrapped = arg_expr
+    elif is_bare_c_array:
         # Cross-file module explicit-shape CHARACTER array: the C++ view is
         # a bare C array (``extern f2c::fstring<N> ...[M]``, no ``.data()``
         # member) — the array name itself decays to the data pointer, the
@@ -201,12 +208,13 @@ def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
             name=temp_name, type=CppFundamentalType("auto", 0),
             init_expr=CppFunctionCall(
                 name=fstring_type_name(char_len), args=[arg_expr])))
-        # Hidden length slot only when the callee's parameter is a
-        # CHARACTER dummy (fixed-length or CHARACTER*(*)).  A CHARACTER
-        # ARRAY dummy (e.g. ``CHARACTER*1 IFMT(*)``) takes no per-call
-        # length slot — the array ABI carries the element length in the
-        # fstring<1> type.  char_len alone is the actual's length, which
-        # says nothing about the callee's parameter kind.
+        # Hidden length slot whenever the callee's parameter is a
+        # CHARACTER dummy (fixed-length or CHARACTER*(*)), CHARACTER
+        # ARRAY dummies included (element length — the Fortran ABI passes
+        # a length after every CHARACTER argument, array actuals
+        # included; see needs_hidden_char_len).  char_len is the
+        # actual's element length, which for a whole CHARACTER array
+        # actual is exactly the value the callee's hidden slot expects.
         second_arg = CppLiteral(value=str(char_len)) \
             if callee_is_assumed_char else None
     else:

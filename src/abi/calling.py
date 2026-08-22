@@ -14,17 +14,28 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type) -> bool:
 
     The Fortran ABI passes a string length after every CHARACTER argument
     — fixed-length (CHARACTER(n)) and assumed-length (CHARACTER*(*))
-    alike — so callee signatures reserve the ``_f2c_len_<name>`` slot
-    (unit_hir.build_unit_params / entry_hir / CONTAINS lambdas) and call
-    sites append the length argument.  This is the SINGLE authority for
-    that ABI rule: every side (declaration, ENTRY, CONTAINS, forward-decl
-    param counters) must call this helper instead of re-implementing the
-    predicate, or the sides drift (NASTRAN-95 mis/bug.o: a42k8_ declared
-    with an f2c_len slot but called with 3 args).
+    alike, CHARACTER ARRAYS included (verified against gfortran
+    dump-tree: ``callee(toktyp, errtok, thru, 8, 20, 3)`` passes the
+    element length for the ``CHARACTER(8) TOKTYP(3)`` dummy; ifort
+    disassembly matches) — so callee signatures reserve the
+    ``_f2c_len_<name>`` slot (unit_hir.build_unit_params / entry_hir /
+    CONTAINS lambdas) and call sites append the length argument.  This is
+    the SINGLE authority for that ABI rule: every side (declaration,
+    ENTRY, CONTAINS, forward-decl param counters) must call this helper
+    instead of re-implementing the predicate, or the sides drift
+    (NASTRAN-95 mis/bug.o: a42k8_ declared with an f2c_len slot but
+    called with 3 args).
     """
     if is_assumed_char:
         return True
-    from src.cpp_ir.cpp_types import CppStringType
+    from src.cpp_ir.cpp_types import CppStringType, CppArrayType
+    if isinstance(cpp_type, CppArrayType):
+        # CHARACTER array dummy (CHARACTER(n) :: A(m)): the ABI length
+        # slot carries the ELEMENT length — the same value the call site
+        # passes for a CHARACTER scalar — and the callee's f2c::arr view
+        # carries the element length in its fstring<N> element type.
+        elem = cpp_type.element_type
+        return isinstance(elem, CppStringType) and elem.length > 0
     return isinstance(cpp_type, CppStringType) and cpp_type.length > 0
 
 

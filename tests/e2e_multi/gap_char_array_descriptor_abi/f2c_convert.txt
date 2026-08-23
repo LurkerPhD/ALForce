@@ -1,0 +1,9 @@
+# All three files go through deepf2c — mirrors the MYSTRAN pipeline run where
+# MODEL_STUF.f03 (module), SORT_INT3_CHAR2.f90 (callee, PASS) and ELESORT.f90
+# (caller, current stem) are all converted.  The generated DRIVER.h declares
+# the USE-imported module arrays as f2c::fortran_array<f2c::fstring<N>,1>, and
+# DRIVER.cpp calls F2C_ABI_PROC(sorti)(..., etype.data(), eoff.data(), ...)
+# which fails to compile — same BUILD_FAIL as ELESORT.cpp:52.
+MOD_STUF.f90
+SORTI.f90
+DRIVER.f90

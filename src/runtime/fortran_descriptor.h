@@ -577,6 +577,19 @@ inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
 #endif
 }
 
+// ── SIZE intrinsic for a native-Fortran array descriptor ──
+// Mirror of f2c::size(const arr<T, N>&, int) in array_intrinsics_v2.h (audit
+// 3.14/3.14a: mirror every operation on BOTH array types).  A deferred-shape
+// array's extents exist only at runtime, in the descriptor's own dimension
+// entries — SIZE(ARR) is the total element count, SIZE(ARR, DIM=k) the extent
+// of the k-th dimension (DIM is 1-based in Fortran, the extent lookup is
+// 0-based, matching the arr overload's dim-1 indexing).
+template<typename T, int Rank>
+inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
+    return dim > 0 ? static_cast<f2c_integer>(a._extent(dim - 1))
+                   : static_cast<f2c_integer>(a.size());
+}
+
 // ── Unary minus over a native-Fortran array descriptor ──
 // ``-a`` (whole-array elementwise negation) materializes a contiguous 1-based
 // f2c::arr — the mirror of f2c::arr's unary operator- (audit 3.14/3.14a:

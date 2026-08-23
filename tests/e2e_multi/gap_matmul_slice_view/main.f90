@@ -1,0 +1,49 @@
+PROGRAM GAP_PROG
+  USE GAP_MM_MOD
+  IMPLICIT NONE
+  REAL(8) :: DPSHG(3,4)
+  REAL(8) :: JAC(3,3)
+  REAL(8) :: EXPECT(3,3)
+  INTEGER :: I, J
+  LOGICAL :: OK
+
+  ELGP = 4
+  ALLOCATE(XEL(4,3))
+  DO J = 1, 3
+    DO I = 1, 4
+      XEL(I,J) = I + J*10.0D0
+    ENDDO
+  ENDDO
+  DO J = 1, 4
+    DO I = 1, 3
+      DPSHG(I,J) = I*1.0D0 + J*0.1D0
+    ENDDO
+  ENDDO
+
+  JAC = MATMUL(DPSHG, XEL(:ELGP,1:3))
+
+  EXPECT(1,1) = 63.0D0
+  EXPECT(1,2) = 113.0D0
+  EXPECT(1,3) = 163.0D0
+  EXPECT(2,1) = 113.0D0
+  EXPECT(2,2) = 203.0D0
+  EXPECT(2,3) = 293.0D0
+  EXPECT(3,1) = 163.0D0
+  EXPECT(3,2) = 293.0D0
+  EXPECT(3,3) = 423.0D0
+
+  OK = .TRUE.
+  DO J = 1, 3
+    DO I = 1, 3
+      IF (ABS(JAC(I,J) - EXPECT(I,J)) > 1.0D-9) OK = .FALSE.
+    ENDDO
+  ENDDO
+  IF (OK) THEN
+    WRITE(*,*) 'PASS'
+  ELSE
+    WRITE(*,*) 'FAIL'
+    DO J = 1, 3
+      WRITE(*, '(3F12.4)') (JAC(I,J), I=1,3)
+    ENDDO
+  ENDIF
+END PROGRAM GAP_PROG

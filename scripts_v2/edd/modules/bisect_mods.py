@@ -807,7 +807,7 @@ def bisect_baseline(ctx) -> str:
         and not fail_details
     if passed:
         log.action(f"baseline clean-set build+bench OK "
-              f"({len(ctx.clean)} stems)", action=Action.BUILD)
+              f"({len(ctx.clean)} stems)", action=Action.OK)
         return NEXT
     log.action(f"baseline clean-set FAILED: "
                f"{fail_details or 'build failed'} — aborting bisect",

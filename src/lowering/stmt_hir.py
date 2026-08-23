@@ -2324,6 +2324,29 @@ def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
             and (stmt.length_name or stmt.length_expr is not None))
 
 
+def _is_auto_len_char_arr(cpp_type, sym, stmt) -> bool:
+    """True for an automatic-length CHARACTER array declaration.
+
+    The array analogue of ``_is_auto_len_char``: ``CHARACTER(LEN=<run-time
+    expr>) :: A(n)`` — every element's length is the same run-time value
+    (e.g. LEN(dummy)) fixed at procedure entry.  Lowering emits
+    ``arr<f2c::fstring_dyn> a(n); a.resize_each(<len-expr>);``.  Distinct
+    from deferred-length allocatables/pointers (``CHARACTER(LEN=:)``),
+    whose element length is set at ALLOCATE time.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
+    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+    if not isinstance(cpp_type, _CppArrT):
+        return False
+    elem = cpp_type.element_type
+    return (isinstance(elem, _CppStrT) and elem.deferred
+            and not sym.is_dummy
+            and not sym.is_allocatable
+            and not sym.is_f90_pointer
+            and not stmt.length_deferred
+            and (stmt.length_name or stmt.length_expr is not None))
+
+
 def _auto_len_expr(stmt, ctx) -> CppExpression:
     """Lower the run-time length expression of an automatic CHARACTER.
 
@@ -2370,6 +2393,14 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
         declared[vname] = arr_type
         # Array with initial value — fill all elements via scalar assignment.
         _decl_append_init(safe_name, sym, ctx, stmts)
+        # Automatic-length CHARACTER array: every element's length is a
+        # run-time value (e.g. LEN(dummy)) fixed at procedure entry.  The
+        # element type is fstring_dyn; resize each element before use —
+        # mirrors the scalar ``fstring_dyn v; v.resize(...)`` path above.
+        if _is_auto_len_char_arr(arr_type, sym, stmt):
+            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=CppVariableRef(name=safe_name), method="resize_each",
+                args=[_auto_len_expr(stmt, ctx)])))
     elif sym.is_parameter:
         stmts.append(CppVarDecl(
             name=safe_name, type=cpp_type, is_constexpr=True,

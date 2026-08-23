@@ -363,6 +363,17 @@ struct arr {
         try { _data.resize(n); _dims[0] = n; return 0; }
         catch (...) { return 1; }
     }
+    // Fortran automatic-length CHARACTER array
+    // (``CHARACTER(LEN=<run-time expr>) :: A(n)``): every element's declared
+    // length is the same run-time value fixed at procedure entry.  Applies
+    // that length to each element (the element type must provide
+    // ``resize(n)``, e.g. f2c::fstring_dyn); the template body is
+    // instantiated only where called, so arithmetic element types are
+    // unaffected.
+    void resize_each(size_t n) {
+        T* p = data();
+        for (int i = 0, c = capacity(); i < c; ++i) p[i].resize(n);
+    }
     void clear() { if (!_is_view()) { _data.resize(0); _dims.fill(0); } }
 
     // Fortran NULLIFY: disassociate pointer (view or owning)

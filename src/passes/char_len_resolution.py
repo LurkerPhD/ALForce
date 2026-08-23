@@ -342,14 +342,32 @@ class CharLenResolutionPass(Pass):
             # because lowering needs the run-time length expression for the
             # ``resize(...)`` initializer; CharLenPass classifies assumed
             # dummies from ``stmt.length == -1`` alone, never the markers.
-            # Arrays keep their current type — an automatic-length
-            # CHARACTER array is a separate concern.
-            if (isinstance(sym.cpp_type, CppStringType)
-                    and not sym.cpp_type.deferred):
-                sym.cpp_type = CppStringType(length=0, deferred=True)
+            # Arrays (``CHARACTER(LEN=expr) :: A(n)``) get the same
+            # element type — every element is a fstring_dyn resized to the
+            # run-time length at procedure entry.
+            scalar_type = sym.cpp_type
+            if isinstance(scalar_type, CppArrayType):
+                scalar_type = scalar_type.element_type
+            if (isinstance(scalar_type, CppStringType)
+                    and not scalar_type.deferred):
+                new_scalar = CppStringType(length=0, deferred=True)
+                if isinstance(sym.cpp_type, CppArrayType):
+                    arr_type = sym.cpp_type
+                    new_type = CppArrayType(
+                        element_type=new_scalar,
+                        extents=list(arr_type.extents),
+                        lower_bounds=list(arr_type.lower_bounds),
+                        is_c_array=arr_type.is_c_array,
+                        is_assumed_size=arr_type.is_assumed_size,
+                        is_assumed_shape=arr_type.is_assumed_shape,
+                        view_base=arr_type.view_base,
+                    )
+                else:
+                    new_type = new_scalar
+                sym.cpp_type = new_type
                 gsym = gs.get(sym.name.lower())
                 if gsym is not None:
-                    gsym.cpp_type = sym.cpp_type
+                    gsym.cpp_type = new_type
 
     def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
                         ) -> Optional[int]:

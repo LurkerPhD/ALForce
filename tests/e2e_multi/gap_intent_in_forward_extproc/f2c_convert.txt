@@ -1,0 +1,4 @@
+# gap_intent_in_forward_extproc — caller.f90 and callee.f90 are converted;
+# driver.f stays native Fortran (provides the program).
+caller.f90
+callee.f90

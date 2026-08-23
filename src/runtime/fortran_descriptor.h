@@ -48,6 +48,14 @@
 
 namespace f2c {
 
+// Forward declaration of the fixed-length Fortran string element type — the
+// CHARACTER-array LEN overload below parameterizes fortran_array by
+// fstring<N> but needs only its (compile-time) length N, not its definition;
+// the full type is always visible at instantiation (common.h includes
+// fortran_descriptor.h before fortran_string.h, and generated code includes
+// common.h).
+template <size_t N> class fstring;
+
 template <typename T, int Rank>
 struct fortran_array {
 #ifdef F2C_ABI_IFORT
@@ -588,6 +596,18 @@ template<typename T, int Rank>
 inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
     return dim > 0 ? static_cast<f2c_integer>(a._extent(dim - 1))
                    : static_cast<f2c_integer>(a.size());
+}
+
+// ── LEN intrinsic for a native-Fortran CHARACTER array descriptor ──
+// LEN(CHAR_ARRAY) is the DECLARED element length — a compile-time type
+// parameter of the fstring<N> element, valid even before ALLOCATE (LEN
+// queries the type parameter, not storage).  Mirror of
+// f2c::len(const arr<fstring<N>, ND>&) in fortran_string.h (audit
+// 3.14/3.14a: mirror every operation on BOTH array types;
+// gap_module_alloc_char_array_len).
+template <size_t N, int Rank>
+inline f2c_len len(const fortran_array<fstring<N>, Rank>&) {
+    return static_cast<f2c_len>(N);
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──

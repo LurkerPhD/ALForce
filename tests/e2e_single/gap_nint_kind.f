@@ -1,0 +1,8 @@
+      PROGRAM GAP_NINT_KIND
+      IMPLICIT NONE
+      REAL(8) :: M
+      INTEGER :: IM
+      M = 3.14159D0
+      IM = NINT(M * 1.0D6, KIND=4)
+      WRITE(*, '(I10)') IM
+      END PROGRAM GAP_NINT_KIND

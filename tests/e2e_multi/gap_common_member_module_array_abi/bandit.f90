@@ -1,0 +1,9 @@
+      SUBROUTINE BANDIT_X
+      IMPLICIT NONE
+      INTEGER :: NTYPE
+      INTEGER :: ME(160)
+      COMMON /ELEM/ NTYPE, ME
+      NTYPE = 0
+      ME(1) = 7
+      RETURN
+      END SUBROUTINE BANDIT_X

@@ -910,11 +910,12 @@ public:
             // the first READ(5).
             if (_unit5_sync_attempted) return;
             _unit5_sync_attempted = true;
-            std::string candidate = _scan_ifort_fortran_fd();
-            if (!candidate.empty()) {
-                FILE* fp = _adopt_fortran_fd(candidate);
+            int cand_fd = _scan_fortran_runtime_fd();
+            if (cand_fd >= 0) {
+                FILE* fp = _adopt_fortran_fd_fd(cand_fd);
                 if (fp) {
-                    units_[5] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
+                    units_[5] = UnitInfo{fp, _fd_path(cand_fd),
+                                         "SEQUENTIAL", "FORMATTED", "OLD"};
                     units_[5].is_open = true;
                     return;
                 }
@@ -1011,6 +1012,20 @@ public:
 #ifndef _WIN32
         if (!nm.empty()) {
             FILE* fp = _adopt_fortran_fd(nm);
+            if (!fp) {
+                // Path → inode match failed: the INQUIRE name is only the
+                // CURRENT pathname, and after OPEN the file may have been
+                // unlinked/replaced while the Fortran runtime's fd still
+                // points at the OPEN-time file (the runtimes' REPLACE
+                // creates a fresh inode, leaving the old one alive under
+                // the open fd).  Fall back to the same conservative
+                // fd-table scan used for ifort: the one external regular
+                // file owned by the runtime right now is this unit's
+                // connection (ambiguous → keep the unit unknown).
+                int cand_fd = _scan_fortran_runtime_fd();
+                if (cand_fd >= 0)
+                    fp = _adopt_fortran_fd_fd(cand_fd);
+            }
             if (fp) {
                 // Write direction: INQUIRE(POSITION=) answers the current
                 // position STATE for formatted files ('REWIND' after a
@@ -1051,13 +1066,14 @@ public:
             return;
         }
         // ifort path: descriptor-table scan (same heuristics as unit 5).
-        std::string candidate = _scan_ifort_fortran_fd();
-        if (!candidate.empty()) {
-            FILE* fp = _adopt_fortran_fd(candidate);
+        int cand_fd = _scan_fortran_runtime_fd();
+        if (cand_fd >= 0) {
+            FILE* fp = _adopt_fortran_fd_fd(cand_fd);
             if (fp) {
                 f2c_flush_fortran_unit(unit);
                 long _pos = ftell(fp);
-                units_[unit] = UnitInfo{fp, candidate, "SEQUENTIAL", "FORMATTED", "OLD"};
+                units_[unit] = UnitInfo{fp, _fd_path(cand_fd),
+                                        "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[unit].is_open = true;
                 units_[unit].is_adopted = true;
                 units_[unit].read_offset = _pos >= 0 ? _pos : 0;
@@ -1089,27 +1105,38 @@ public:
         // ASIS: keep the kernel offset (already aligned after flush).
     }
 
-    // Locate the one external file owned by the ifort runtime but not by
-    // the C++ UnitManager, by scanning the descriptor table.  Returns the
-    // filename when the fd table is unambiguous (exactly one candidate),
-    // empty otherwise — a later Fortran I/O statement still owns the real
-    // streams, so guessing would break the connection it relies on.
-    std::string _scan_ifort_fortran_fd() {
-        std::string candidate;
+    // Locate the one external regular file owned by the Fortran runtime
+    // but not by the C++ UnitManager, by scanning the descriptor table.
+    // Returns the fd when the table is unambiguous (exactly one
+    // candidate), -1 otherwise — a later Fortran I/O statement still owns
+    // the real streams, so guessing would break the connection it relies
+    // on.  The fd (matched by st_dev/st_ino) is authoritative: the
+    // pathname a runtime INQUIRE reports may already be stale (the file
+    // can have been unlinked/replaced while the fd stayed valid), so the
+    // scan yields the fd itself, never a re-stat'ed path.
+    int _scan_fortran_runtime_fd() {
+        int candidate = -1;
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
             if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
-            char link[512];
-            ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(),
-                                 link, sizeof(link) - 1);
-            if (n <= 0) continue;
-            link[n] = '\0';
-            if (!candidate.empty()) return "";  // ambiguous → keep unit unknown
-            candidate.assign(link, n);
+            if (candidate != -1) return -1;  // ambiguous → keep unit unknown
+            candidate = fd;
         }
         return candidate;
+    }
+
+    // Best-effort pathname of an open fd (from /proc/self/fd; may carry a
+    // " (deleted)" suffix after the file was unlinked — kept verbatim so a
+    // stale name can never be access()'d as a live path).
+    std::string _fd_path(int fd) {
+        char link[512];
+        ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(),
+                             link, sizeof(link) - 1);
+        if (n <= 0) return std::string();
+        link[n] = '\0';
+        return std::string(link, n);
     }
 
     // True when `fd` belongs to a file the C++ UnitManager already opened
@@ -1129,41 +1156,45 @@ public:
         return false;
     }
 
-    // Locate the file descriptor the Fortran runtime opened for `nm`
-    // (matched by st_dev/st_ino) and return a shared, unbuffered FILE*
-    // over a dup() of it.  Both runtimes then read through one kernel
-    // file offset, so a C++ READ(5) advances the position a later
-    // Fortran READ(5) continues from.  Returns nullptr when no match.
+    // Shared, unbuffered FILE* over a dup() of the Fortran runtime's fd
+    // `fd`.  Both runtimes then read through one kernel file offset, so a
+    // C++ READ(5) advances the position a later Fortran READ(5) continues
+    // from.  Returns nullptr when no match.
     // The fdopen mode mirrors the descriptor's real access mode
     // (O_RDONLY/O_WRONLY/O_RDWR): a converted WRITE on an adopted unit
     // must actually reach the file (a hardcoded "r" would make glibc
     // silently drop the output, and "w" would truncate an O_WRONLY
     // descriptor).  fdopen never truncates — it only sets stream flags
     // on the already-open fd.
+    FILE* _adopt_fortran_fd_fd(int fd) {
+        struct stat fst;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) return nullptr;
+        int dupfd = dup(fd);
+        if (dupfd < 0) return nullptr;
+        int acc = fcntl(fd, F_GETFL) & O_ACCMODE;
+        const char* mode = (acc == O_WRONLY) ? "w"
+                             : (acc == O_RDWR) ? "r+"
+                                               : "r";
+        FILE* fp = fdopen(dupfd, mode);
+        if (!fp) { close(dupfd); return nullptr; }
+        setbuf(fp, NULL);  // no stdio pre-read: keep the shared offset exact
+        return fp;
+    }
+
+    // Locate the Fortran runtime's fd for `nm` (matched by st_dev/st_ino)
+    // and return a shared, unbuffered FILE* over a dup() of it (see
+    // _adopt_fortran_fd_fd).  gfortran/ifort open external units on the
+    // lowest free fd (not the unit number), so the match is by inode.
+    // Returns nullptr when no fd points at the file.
     FILE* _adopt_fortran_fd(const std::string& nm) {
         struct stat st;
         if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
-        // Scan the descriptor table for an fd pointing at the same file.
-        // gfortran/ifort open external units on the lowest free fd (not the
-        // unit number), so the match is by st_dev/st_ino.  1024 covers any
-        // realistic fd count (RLIMIT_NOFILE default) at ~1µs per fstat,
-        // once per unit-5 adoption.
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
-            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) {
-                int dupfd = dup(fd);
-                if (dupfd < 0) return nullptr;
-                int acc = fcntl(fd, F_GETFL) & O_ACCMODE;
-                const char* mode = (acc == O_WRONLY) ? "w"
-                                 : (acc == O_RDWR)   ? "r+"
-                                                     : "r";
-                FILE* fp = fdopen(dupfd, mode);
-                if (!fp) { close(dupfd); return nullptr; }
-                setbuf(fp, NULL);  // no stdio pre-read: keep the shared offset exact
-                return fp;
-            }
+            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino)
+                return _adopt_fortran_fd_fd(fd);
         }
         return nullptr;
     }

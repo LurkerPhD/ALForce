@@ -1,0 +1,6 @@
+# Both files are converted by the pipeline (cross-file analysis needs the
+# module definition), but the C++ executable below links ONLY main.cpp —
+# mod.f90 stays native Fortran so the module storage (XEL) comes from the
+# Fortran object, exactly like MYSTRAN's MODEL_STUF.f03.
+mod.f90
+main.f90

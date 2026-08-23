@@ -98,3 +98,32 @@ def test_prepare_reconciles_before_index(tmp_path, monkeypatch):
     assert bm.bisect_prepare(ctx) == NEXT
     assert calls.index('reconcile') < calls.index('index'), \
         "reconcile must run before the dependency index is built"
+
+
+def test_prepare_resume_initializes_timeout_retried(tmp_path, monkeypatch):
+    """--resume with an existing checkpoint must initialize the timeout
+    retry bookkeeping.  The fresh-path init (``ctx.timeout_retried = set()``)
+    sits below the resume early-return, so a resumed bisect never created the
+    attribute — bisect_batch_classify reads it under a short-circuit that
+    only fires on a pure-TIMEOUT batch, crashing hours into a run on the
+    first timeout-only failure (observed: UTIL/FMT_ES14_6.f90 at 11h in)."""
+    ctx = _ctx(tmp_path, monkeypatch)
+    ctx.args.resume = True
+    (tmp_path / 'f2c_state.json').write_text(json.dumps(
+        {'stem_status': {'a.f': st.STATE_PASS}}))
+
+    class Deps:
+        def conversion_layers(self):
+            return {}, []
+
+        module_uses = {}
+        module_to_stem = {}
+        module_defs = {}
+
+    ctx.deps = Deps()
+    (tmp_path / 'bisect_ckpt.json').write_text(json.dumps(
+        {'clean': [], 'suspect': ['a.f'], 'bad': [],
+         'log_seq': 3, 'pending': []}))
+
+    assert bm.bisect_prepare(ctx) == NEXT
+    assert ctx.timeout_retried == set()

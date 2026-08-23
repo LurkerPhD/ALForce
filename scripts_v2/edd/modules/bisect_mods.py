@@ -293,6 +293,7 @@ def bisect_prepare(ctx) -> str:
             # incremental object cleanup resumes from iteration 2 on.
             ctx.cur_converted = None
             ctx.batch_queue = []
+            ctx.timeout_retried = set()
             ctx.layer_queue = _build_layer_queue(ctx)
             ctx.all_cpp_probe_passed = False
             _save_state(ctx)

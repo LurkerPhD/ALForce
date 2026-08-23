@@ -292,8 +292,13 @@ inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset
         int whence = 0;  // SEEK_SET
         int iostat = 0;
         _gfortran_fseek_sub(&unit, &offset, &whence, &iostat);
+        // FSEEK failure is harmless (documented above): the runtime keeps
+        // its stale logical position and the next native read re-reads the
+        // consumed record — exactly the pre-fix behavior.
+        (void)iostat;
     } else if (__msportlib_d_fseek_i8) {
-        __msportlib_d_fseek_i8((int64_t)unit, offset, 0);
+        int64_t whence = 0;  // SEEK_SET — same absolute-position semantics
+        __msportlib_d_fseek_i8((int64_t)unit, offset, whence);
     }
 }
 

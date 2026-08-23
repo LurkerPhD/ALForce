@@ -44,6 +44,10 @@ inline f2c_len resolve_len(const char* ptr, f2c_len hint) noexcept {
 
 // ── Forward declaration of fstring_view (defined after fstring<N>) ──
 class fstring_view;
+// fstring_dyn is defined after fstring_view; fstring_view declares an
+// assignment operator taking it (a local automatic-length CHARACTER
+// variable writing into an assumed-length CHARACTER array element).
+class fstring_dyn;
 
 // ── Fixed-length Fortran string ────────────────────────────────
 
@@ -534,6 +538,12 @@ public:
         return *this;
     }
 
+    // Assign from fstring_dyn (a local automatic-length CHARACTER variable
+    // ``CHARACTER(LEN=LEN(dummy))`` writing into an assumed-length
+    // CHARACTER array element, e.g. ``CARRAY(NSIZE) = CDUM``).  Defined
+    // out-of-line after fstring_dyn.
+    fstring_view& operator=(const fstring_dyn& rhs);
+
     // Assign from char literal / single char: str = 'x'
     fstring_view& operator=(char c) {
         std::memset(data_, ' ', len_);
@@ -838,6 +848,16 @@ public:
 private:
     std::string data_;
 };
+
+// fstring_view::operator=(const fstring_dyn&) — a local automatic-length
+// CHARACTER (``CHARACTER(LEN=LEN(dummy))``, lowered to fstring_dyn) writing
+// into an assumed-length CHARACTER array element view.  Same Fortran
+// assignment semantics as the other fstring_view overloads: copy, pad with
+// spaces / truncate to the element length.
+inline fstring_view& fstring_view::operator=(const fstring_dyn& rhs) {
+    assign(rhs.data(), rhs.len());
+    return *this;
+}
 
 // ── Native-Fortran deferred-length ALLOCATABLE CHARACTER binding ──
 // The scalar-character analogue of ``f2c::fortran_array``

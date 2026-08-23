@@ -947,16 +947,27 @@ def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
         return CppArrayRef(name=safe_name,
                            indices=_flatten_adj(adj_indices, _ext))
     # Assumed-length CHARACTER array param (``CHARACTER(LEN=MWLEN) ::
-    # words(nmax)`` — automatic length from a dummy): the ABI passes a flat
-    # char buffer + per-element hidden length, and the void* deref block
-    # exposes it as a single ``fstring_view`` whose 0-based ``operator[]``
-    # yields the i-th element view (``words[i-1]``).  Without this the
-    # element access degrades to ``words(i)`` → ``fstring_view::operator()``
-    # (a char&), so ``words(i) = word`` fails with an ambiguous fstring<1>/char
-    # conversion (MYSTRAN PARSE_CHAR_STRING).
+    # words(nmax)`` — automatic length from a dummy, or ``CHARACTER(LEN=*) ::
+    # carray(nsize)`` — assumed length): the ABI passes a flat char buffer +
+    # per-element hidden length, and the void* deref block exposes it as a
+    # single ``fstring_view`` whose 0-based ``operator[]`` yields the i-th
+    # element view (``words[i-1]``).  Without this the element access
+    # degrades to ``words(i)`` → ``fstring_view::operator()`` (a char&), so
+    # ``words(i) = word`` fails with an ambiguous fstring<1>/char conversion
+    # (MYSTRAN PARSE_CHAR_STRING) and ``carray(i) = cdum`` with an invalid
+    # fstring_dyn → char assignment (MYSTRAN SORT_INT3_CHAR2).
+    #
+    # The assumed-length element is signalled by a dynamic length marker on
+    # the element type — ``-1`` (CHARACTER(LEN=dummy) degraded by
+    # CharLenResolutionPass) or ``0`` (CHARACTER*(*) mapped by
+    # type_mapping._map_character_type) — both render through the
+    # fstring_view ABI, so the subscript must match.  Deferred-length
+    # elements (ALLOCATABLE/POINTER CHARACTER, fstring_dyn) are excluded:
+    # those arrays are native descriptors addressed via 1-based operator().
     if (isinstance(_cpp_t, _CAT)
             and isinstance(_cpp_t.element_type, CppStringType)
-            and _cpp_t.element_type.length < 0):
+            and not _cpp_t.element_type.deferred
+            and _cpp_t.element_type.length <= 0):
         return CppArrayRef(name=safe_name, indices=adj_indices)
     # Non-assumed-size array params are wrapped in f2c::arr by the void* deref
     # block → use operator() via CppFortranArrayRef (the unit's own dummy

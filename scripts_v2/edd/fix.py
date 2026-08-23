@@ -57,7 +57,8 @@ def _run_tdd(ctx) -> int:
     flow's job is to clear the whole table, and the gap entry just
     extracted by error-to-test is one of them (no entry name is passed:
     the fix must not be scoped to the new case alone). Returns exit code."""
-    loop_cmd = [sys.executable, str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
+    loop_cmd = [sys.executable, '-u',
+                str(PROJECT_ROOT / 'scripts_v2' / 'tdd_loop.py')]
     if ctx.args.agent:
         loop_cmd += ['--agent', ctx.args.agent]
     # Inherit the parent's elapsed clock so tdd_loop output (banner, agent
@@ -71,7 +72,11 @@ def _run_tdd(ctx) -> int:
     # output straight to the log file and nothing would reach the screen.
     # Reading the child's stdout PIPE and re-emitting it via sys.stdout (a
     # _Tee) sends each line to both the console and the log without
-    # double-writing the log.
+    # double-writing the log.  ``-u`` matters: with stdout a PIPE (not a
+    # tty) the child's Python opens it block-buffered, so its framework
+    # lines would sit in the 8KB buffer — the pump only sees them in bursts
+    # when the child exits, which read as "output not real-time" across
+    # long agent iterations.
     proc = subprocess.Popen(loop_cmd, cwd=PROJECT_ROOT,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, bufsize=1, env=env)

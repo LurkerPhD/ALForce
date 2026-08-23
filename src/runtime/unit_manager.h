@@ -302,6 +302,32 @@ inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset
     }
 }
 
+// ── Fortran runtime BACKSPACE bridge ──
+// Mixed build: a unit adopted from the Fortran runtime owns its LOGICAL
+// record position and its read-ahead buffer (a gfortran formatted READ
+// prefetches whole blocks, so the shared descriptor's KERNEL offset is a
+// prefetch position, not the record position).  Rewinding the kernel
+// offset from the C++ side would not move the runtime's logical position
+// — the BACKSPACE would be a no-op for the next native Fortran READ and
+// the record stream shifts (gap_read_ahead_backspace, the NEXTC0
+// pattern).  delegate_backspace() rewinds through the runtime that owns
+// the position:
+//   - gfortran: _gfortran_st_backspace(st_parameter_filepos*) — public
+//     GFORTRAN_8 ABI; st_parameter_filepos is exactly
+//     st_parameter_common (verified by gfortran 13 codegen: flags=0,
+//     unit set, filename/line set for error messages).
+//   - ifort: for_backspace(params, unit, flags) is NOT callable from C++
+//     — it reads the compiler-emitted stack-argument area below the call
+//     frame (verified by disassembly: lea 0x10(%rbp) walks the caller's
+//     stack, where ifort places the litpack value zone; a C++ caller
+//     has no such zone and the walk corrupts the stack).  ifort exposes
+//     no public BACKSPACE entry, so the ifort path uses the FLUSH bridge
+//     (flushqq_ discards read-ahead AND lseek(2)s the descriptor to the
+//     logical position) to make the kernel offset answer the logical
+//     position, then publishes the rewound target through the FSEEK
+//     bridge (__msportlib_d_fseek_i8) below.
+extern "C" void _gfortran_st_backspace(F2cGfcStParameterCommon*) __attribute__((weak));
+
 inline bool _ifort_runtime_present() {
     return for_open != nullptr;
 }
@@ -1237,62 +1263,25 @@ public:
         FILE* fp = get_fp(unit);
         if (!fp) return false;
         clearerr(fp);
+        UnitInfo& info = get_info(unit);
+        // Mixed build — a unit adopted from the Fortran runtime: the
+        // runtime owns the LOGICAL record position and the read-ahead
+        // buffer (a gfortran formatted READ prefetches whole blocks, so
+        // the shared descriptor's kernel offset is a prefetch position,
+        // not the record position).  Repositioning the kernel offset from
+        // here would not move the runtime's logical position — the
+        // BACKSPACE would be a no-op for the next native Fortran READ and
+        // the record stream shifts (gap_read_ahead_backspace, the NEXTC0
+        // pattern).  Delegate the rewind to the Fortran runtime that owns
+        // the position (see delegate_backspace / the BACKSPACE bridge).
+        if (info.is_adopted) {
+            return delegate_backspace(unit, info, fp);
+        }
         long pos = ftell(fp);
         if (pos <= 0) return true;  // At BOF is not an error
-        UnitInfo& info = get_info(unit);
-        if (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0 &&
-            strcasecmp(info.access.c_str(), "SEQUENTIAL") == 0) {
-            long target = 0;
-            long rec_start = 0;   // start of the record being walked
-            long prev_start = 0;  // start of the preceding record
-            bool found = false;
-            fseeko(fp, 0, SEEK_SET);
-            for (;;) {
-                int32_t size = 0;
-                if (fread(&size, sizeof(int32_t), 1, fp) != 1) break;  // EOF
-                if (size < 0) break;  // corrupt marker → stop scanning
-                if (fseeko(fp, (off_t)size, SEEK_CUR) != 0) break;
-                int32_t end_marker = 0;
-                if (fread(&end_marker, sizeof(int32_t), 1, fp) != 1) break;
-                long next_start = ftell(fp);
-                if (next_start < 0) break;
-                if (pos <= next_start) {
-                    // `pos` lies within this record, or exactly at its start:
-                    // reposition before this record, or before the preceding
-                    // one when already at the record start.
-                    target = (pos == rec_start) ? prev_start : rec_start;
-                    found = true;
-                    break;
-                }
-                prev_start = rec_start;
-                rec_start = next_start;
-            }
-            if (!found) target = rec_start;  // past the last record → before it
-            fseeko(fp, target, SEEK_SET);
-            clearerr(fp);
-            return true;
-        }
-        // Step 1: scan backwards from pos-1 to find the trailing newline
-        // of the current record (if any)
-        long first_nl = -1;
-        long i;
-        for (i = pos - 1; i >= 0; i--) {
-            fseek(fp, i, SEEK_SET);
-            int c = fgetc(fp);
-            if (c == '\n') { first_nl = i; break; }
-            if (ferror(fp)) { clearerr(fp); return false; }
-        }
-        // Step 2: continue scanning backwards from first_nl-1 to find
-        // the preceding newline (start of this record's boundary)
-        long second_nl = -1;
-        for (i = first_nl - 1; i >= 0; i--) {
-            fseek(fp, i, SEEK_SET);
-            int c = fgetc(fp);
-            if (c == '\n') { second_nl = i; break; }
-            if (ferror(fp)) { clearerr(fp); return false; }
-        }
-        // Position just after the preceding newline (or at beginning)
-        fseek(fp, second_nl + 1, SEEK_SET);
+        long target = rewind_target(fp, pos, info, false);
+        if (target < 0) return false;
+        fseek(fp, target, SEEK_SET);
         clearerr(fp);  // prevent ferror from triggering on err= branches
         return true;
     }
@@ -1410,6 +1399,149 @@ public:
 
 private:
     UnitManager() { init_defaults(); }
+
+    // Byte offset of the record start one record before the LOGICAL
+    // position `pos`, or -1 on a scan error.  Shared by the pure-C++
+    // backspace path (pos = ftell) and the ifort adopted-unit path
+    // (pos = the logical position after a FLUSH resync): the caller
+    // repositions the stream to the returned offset.
+    //
+    // `raw_fd` selects the scan primitive: an adopted stream is an
+    // unbuffered dup of the Fortran runtime's descriptor, whose KERNEL
+    // offset is the single source of truth — glibc caches the FILE*
+    // position internally, so ftell/fseek report a stale offset once the
+    // shared kernel offset moves behind our back (a native ifort READ on
+    // the same descriptor between two converted BACKSPACEs).  Direct
+    // fd lseek/read bypass that cache.  Pure-C++ FILE* streams keep the
+    // stdio fseek/fgetc primitives, which track their own buffering.
+    static long rewind_target(FILE* fp, long pos, const UnitInfo& info, bool raw_fd) {
+        if (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0 &&
+            strcasecmp(info.access.c_str(), "SEQUENTIAL") == 0) {
+            long target = 0;
+            long rec_start = 0;   // start of the record being walked
+            long prev_start = 0;  // start of the preceding record
+            bool found = false;
+            int fd = raw_fd ? fileno(fp) : -1;
+            if (raw_fd) lseek(fd, 0, SEEK_SET);
+            else fseeko(fp, 0, SEEK_SET);
+            for (;;) {
+                int32_t size = 0;
+                long next_start = -1;
+                if (raw_fd) {
+                    if (read(fd, &size, sizeof(int32_t)) != (ssize_t)sizeof(int32_t)) break;  // EOF
+                    if (lseek(fd, (off_t)size, SEEK_CUR) < 0) break;
+                    int32_t end_marker = 0;
+                    if (read(fd, &end_marker, sizeof(int32_t)) != (ssize_t)sizeof(int32_t)) break;
+                    next_start = lseek(fd, 0, SEEK_CUR);
+                    if (next_start < 0) break;
+                    if (pos <= next_start) {
+                        target = (pos == rec_start) ? prev_start : rec_start;
+                        found = true;
+                        break;
+                    }
+                } else {
+                    if (fread(&size, sizeof(int32_t), 1, fp) != 1) break;  // EOF
+                    if (fseeko(fp, (off_t)size, SEEK_CUR) != 0) break;
+                    int32_t end_marker = 0;
+                    if (fread(&end_marker, sizeof(int32_t), 1, fp) != 1) break;
+                    next_start = ftell(fp);
+                    if (next_start < 0) break;
+                    if (pos <= next_start) {
+                        target = (pos == rec_start) ? prev_start : rec_start;
+                        found = true;
+                        break;
+                    }
+                }
+                prev_start = rec_start;
+                rec_start = next_start;
+            }
+            if (!found) target = rec_start;  // past the last record → before it
+            return target;
+        }
+        // Formatted: scan backwards from pos-1 to find the trailing newline
+        // of the current record (if any), then the preceding newline that
+        // starts the record boundary; target is just after that newline.
+        int fd = raw_fd ? fileno(fp) : -1;
+        long first_nl = -1;
+        long i;
+        for (i = pos - 1; i >= 0; i--) {
+            if (raw_fd) {
+                if (lseek(fd, i, SEEK_SET) < 0) return -1;
+                char c = 0;
+                if (read(fd, &c, 1) != 1) return -1;
+                if (c == '\n') { first_nl = i; break; }
+            } else {
+                fseek(fp, i, SEEK_SET);
+                int c = fgetc(fp);
+                if (c == '\n') { first_nl = i; break; }
+                if (ferror(fp)) { clearerr(fp); return -1; }
+            }
+        }
+        long second_nl = -1;
+        for (i = first_nl - 1; i >= 0; i--) {
+            if (raw_fd) {
+                if (lseek(fd, i, SEEK_SET) < 0) return -1;
+                char c = 0;
+                if (read(fd, &c, 1) != 1) return -1;
+                if (c == '\n') { second_nl = i; break; }
+            } else {
+                fseek(fp, i, SEEK_SET);
+                int c = fgetc(fp);
+                if (c == '\n') { second_nl = i; break; }
+                if (ferror(fp)) { clearerr(fp); return -1; }
+            }
+        }
+        return second_nl + 1;  // position just after the preceding newline
+    }
+
+    // Delegate BACKSPACE to the Fortran runtime that owns an adopted
+    // unit's LOGICAL record position (see the BACKSPACE bridge above).
+    // Returns true when the rewind was performed.  gfortran exposes its
+    // public BACKSPACE entry; ifort's for_backspace reads the compiler-
+    // emitted stack-argument area below the call frame, so it is not
+    // callable from C++ — the ifort path instead uses the FLUSH bridge
+    // (flushqq_ lseek(2)s the shared descriptor to the logical position)
+    // to make the kernel offset answer the logical position, rewinds one
+    // record from there, and publishes the target through the FSEEK
+    // bridge so the next native ifort READ resumes after the rewound
+    // record.  After either delegate the tracked pread offset is
+    // refreshed so a later converted C++ READ resumes correctly too.
+    static bool delegate_backspace(int unit, UnitInfo& info, FILE* fp) {
+        if (_gfortran_st_backspace) {
+            F2cGfcStParameterCommon fpp;
+            memset(&fpp, 0, sizeof(fpp));
+            fpp.flags = 0;  // no IOSTAT: the C++ backspace_builder owns it
+            fpp.unit = unit;
+            // filename/line feed the runtime's error reporting if the unit
+            // turns out unconnected (gfortran 13 codegen sets both).
+            static const char kF2cName[] = "f2c";
+            fpp.filename = kF2cName;
+            fpp.line = 0;
+            _gfortran_st_backspace(&fpp);
+            int64_t logical = -1;
+            if (_gfortran_ftell_i8_sub)
+                _gfortran_ftell_i8_sub(&unit, &logical);
+            if (logical >= 0) info.read_offset = logical;
+            return true;
+        }
+        f2c_flush_fortran_unit(unit);
+        // Raw fd query: glibc caches the FILE* position, which goes stale
+        // once the SHARED kernel offset moves behind our back (a native
+        // ifort READ on the same descriptor between converted BACKSPACEs).
+        // After the FLUSH the kernel offset IS the logical position.
+        long pos = lseek(fileno(fp), 0, SEEK_CUR);
+        if (pos <= 0) return true;  // at BOF: nothing to rewind
+        long target = rewind_target(fp, pos, info, true);
+        if (target < 0) return false;
+        // fseek (not lseek): on the unbuffered adopted stream it maps to
+        // the same lseek but also re-syncs glibc's cached FILE* position.
+        fseek(fp, target, SEEK_SET);
+        clearerr(fp);
+        info.read_offset = target;
+        f2c_sync_fortran_logical_position(unit, fp, target);
+        return true;
+    }
+
     std::unordered_map<int, UnitInfo> units_;
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
     // has SETTLED — the connection was adopted, or the gfortran INQUIRE

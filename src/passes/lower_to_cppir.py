@@ -299,7 +299,7 @@ class LowerToCppIRPass(Pass):
         "cray_pointee_names", "cray_ptr_to_pointees",
         "interface_map", "bind_c_interface_names",
     }
-    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits"}
+    produces: Set[str] = {"_cpp_units", "_shared_headers", "_lower_errors", "_common_data_init", "_local_data_inits", "_array_data_inits", "_equiv_data_inits", "external_module_use"}
 
     def __init__(self) -> None:
         self._dc = DiagnosticCollector()
@@ -495,6 +495,12 @@ class LowerToCppIRPass(Pass):
             ctx._lower_errors = [("<pipeline>", "No HIR units")]
             return PassResult.failure(self._dc, partial_output=input_data)
 
+        # Fold every USE-imported array's extents once, before any lowering
+        # consumer reads them (subscript stride, slice extents, I/O fills,
+        # extern declarations) — they must all see the same shape the defining
+        # module's own .cpp emits (gap_module_param_cross_module_shape).
+        self._fold_imported_array_extents(ctx)
+
         cpp_units, errors = self._lower_hir_units(ctx, input_data)
 
         if errors:
@@ -514,6 +520,56 @@ class LowerToCppIRPass(Pass):
         if errors:
             return PassResult.failure(self._dc, partial_output=input_data)
         return PassResult.success(input_data, diagnostics=self._dc)
+
+    def _fold_imported_array_extents(self, ctx: PassContext) -> None:
+        """Fold USE-imported array extents on the authoritative import records.
+
+        An explicit-shape array's extent is captured as a raw expression
+        string (``CppArrayType.extents``).  A USE-imported array whose extent
+        references a named constant of ANOTHER module — ``EMG_IFE(MEFE,MEFEI)``
+        with MEFE/MEFEI PARAMETERs re-exported through the defining module —
+        therefore carries the bare constant name in the using unit's record.
+        The defining module's own .cpp folds that shape (module-body path);
+        every consumer of the using unit's record (subscript stride, slice
+        extents, I/O fills, extern declarations) must see the SAME folded
+        shape — otherwise a bare identifier is emitted where the constant is
+        not declared in the generated TU (BUILD_FAIL,
+        gap_module_param_cross_module_shape).
+
+        This is a lowering-time (transform) concern — Fortran-semantic shape
+        names become C++ references — so it runs here, at the start of the
+        orchestrating lowering pass, exactly once.  The fold reuses the single
+        lowering authority ``mangle_external_module_extents`` (the
+        dummy/automatic-array and module-body paths), so the records can never
+        diverge from the shapes the module's own .cpp and the local-array
+        paths emit.  It queries the DEFINING module unit's USE-import table
+        (the same authority the module-body path folds against); a
+        native-Fortran defining module has no unit record here, so its arrays
+        fall back to the using unit's table (the historical behavior).
+        """
+        from src.lowering.expr_hir import \
+            mangle_external_module_extents as _fold_extents
+        module_file_map = {hu.name.lower(): hu.file_id
+                           for hu in (ctx.hir_units or []) if hu.name}
+        ext_use = ctx.external_module_use or {}
+        for (fid, uname), imports in ext_use.items():
+            for info in imports.values():
+                if info is None:
+                    continue
+                cpp_type = info.get("cpp_type")
+                if not isinstance(cpp_type, CppArrayType) \
+                        or not cpp_type.extents:
+                    continue
+                owner = info.get("module")
+                owner_fid = module_file_map.get(owner) if owner else None
+                if owner_fid is not None:
+                    folded = _fold_extents(
+                        cpp_type, ext_use, owner_fid, owner)
+                else:
+                    folded = _fold_extents(
+                        cpp_type, ext_use, fid, uname)
+                if folded is not cpp_type:
+                    info["cpp_type"] = folded
 
     @staticmethod
     def _fix_common_symbolic_sizes(ctx) -> None:

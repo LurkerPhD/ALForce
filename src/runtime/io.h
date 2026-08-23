@@ -1611,7 +1611,16 @@ struct read_builder {
                 }
             }
             // Unformatted sequential: handle record boundary (skip remaining bytes + end marker)
-            if (is_unformatted && rec_num == 0 && _unformatted_rec_marker_read) {
+            // An empty READ (no I/O list — Fortran `READ(unit)` skips the next
+            // record) never reaches the operator, overloads, so the header
+            // marker is still unread.  Fortran semantics: the empty unformatted
+            // read discards the ENTIRE next record (header marker + data +
+            // trailer marker); consume the marker here so the fixup below
+            // advances past data + trailer.  STREAM access has no record
+            // markers — an empty read is a no-op there.
+            if (is_unformatted && rec_num == 0 && (_unformatted_rec_marker_read || !_is_stream())) {
+                if (!_unformatted_rec_marker_read)
+                    _unformatted_read_marker();
                 if (_unf_pread()) {
                     // Adopted stream: do the boundary fixup on the tracked
                     // offset via pread (skip remaining data + end marker) so

@@ -1069,7 +1069,22 @@ struct read_builder {
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
-            if (_unf_pread()) {
+            if constexpr (is_fstring<T>::value || is_fstring_dyn<T>::value) {
+                // CHARACTER (any declared length): the unformatted record
+                // holds LEN bytes of string buffer; read them into data()
+                // (mirrors the WRITE side in write.h — sizeof(fstring_view)
+                // is 16, not the string length).
+                size_t _want = val.capacity();
+                if (_unf_pread()) {
+                    size_t _got = _unf_pread_bytes(val.data(), _want);
+                    if (_got == 0) _direct_record_oob();
+                    else if (_got < _want) _direct_record_short();
+                } else {
+                    size_t _got = fread(val.data(), 1, _want, fp);
+                    if (_got == 0) _direct_record_oob();
+                    else if (_got < _want) _direct_record_short();
+                }
+            } else if (_unf_pread()) {
                 if (_unf_pread_bytes(&val, sizeof(T)) != sizeof(T))
                     _direct_record_oob();
             } else {

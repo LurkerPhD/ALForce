@@ -2817,6 +2817,14 @@ struct write_builder {
                 for (int _i = 0; _i < val.capacity(); _i++) {
                     _unf_append_bytes(val.data() + _i, sizeof(val.data()[0]));
                 }
+            } else if constexpr (is_fstring<std::decay_t<T>>::value ||
+                                 is_fstring_dyn<std::decay_t<T>>::value) {
+                // CHARACTER (any declared length): the unformatted record
+                // carries LEN bytes of the string buffer (trailing spaces
+                // included) — never the C++ object itself.  sizeof(fstring<N>)
+                // happens to equal N, but fstring_view / fstring_dyn /
+                // fortran_char do not (gap_unf_write_charstar_arg).
+                _unf_append_bytes(val.data(), val.capacity());
             } else if constexpr (has_size_and_bracket<T>::value) {
                 for (int _i = 0; _i < static_cast<int>(val.size()); ++_i) {
                     auto _elem = val[_i];

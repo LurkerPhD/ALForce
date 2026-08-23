@@ -95,7 +95,15 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
             wrapped = arg_expr
         else:
             wrapped = CppDataRef(inner=arg_expr)
-        return wrapped, extra_stmts, tc, None
+        # A whole CHARACTER array actual carries a hidden ELEMENT length
+        # slot (the Fortran ABI passes a string length after every
+        # CHARACTER argument, array actuals included — see
+        # needs_hidden_char_len): wrap_call_arg receives it via char_len
+        # from the classifier and appends it, so the call site matches the
+        # callee's reserved slot.  Non-CHARACTER array actuals have
+        # char_len == 0 and append nothing.
+        second_arg = CppLiteral(value=str(char_len)) if char_len > 0 else None
+        return wrapped, extra_stmts, tc, second_arg
     if abi == "external_func":
         return _wrap_external_func(ea), extra_stmts, tc, None
     if abi == "external_dummy":

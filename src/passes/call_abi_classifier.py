@@ -190,7 +190,16 @@ class CallABIClassifierPass(Pass):
                 current_name=current_name,
                 entry_names=entry_names,
                 local_var_refs=local_var_refs)
-            if a.arg_abi == "char_star":
+            if a.arg_abi == "char_star" \
+                    or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)):
+                # The Fortran ABI passes a hidden length after every
+                # CHARACTER argument — scalars AND whole CHARACTER arrays
+                # (element length).  char_star carries it for scalar /
+                # element / expression actuals; a whole CHARACTER array
+                # actual keeps the morphological ``array`` ABI (data
+                # pointer) and carries the element length here — the
+                # array branch of wrap_call_arg appends it when char_len
+                # > 0.
                 a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
@@ -279,9 +288,40 @@ class CallABIClassifierPass(Pass):
         # any other expression falls back to its resolved HIR type.
         # Classifying all of them as char_star keeps the call site's hidden
         # length slot in sync with the fallback declaration's arg count.
-        if declared_char_len <= 0 and self._is_character_expr(expr, gs):
+        # A whole CHARACTER ARRAY actual is the one exception: it keeps its
+        # morphological ``array`` ABI (data pointer) and carries the hidden
+        # element length through ``HirCallArg.char_len`` instead (the array
+        # branch of wrap_call_arg appends it — same encoding as char_star,
+        # verified against gfortran ``foo(&ifmt, 1)``).
+        if declared_char_len <= 0 \
+                and not self._is_char_array_arg(expr, gs) \
+                and self._is_character_expr(expr, gs):
             return "char_star"
         return None
+
+    @staticmethod
+    def _is_char_array_arg(expr, gs) -> bool:
+        """True when *expr* is a CHARACTER ARRAY variable (not a scalar).
+
+        A whole CHARACTER array actual (incl. assumed-size ``CHARACTER*1
+        IFMT(*)``) keeps the ``array`` ABI: it is passed as its data
+        pointer, and the Fortran ABI appends the ELEMENT length after it
+        (gfortran passes a string length after every CHARACTER argument,
+        array actuals included — see needs_hidden_char_len).  The element
+        length travels via ``HirCallArg.char_len``; wrap_call_arg's array
+        branch appends it, so the call site and the callee's reserved slot
+        stay in sync.  The element type is checked too: a non-CHARACTER
+        array (e.g. INTEGER) is not a char case.
+        """
+        if not isinstance(expr, HirVariable):
+            return False
+        _sym = gs.lookup(expr.name.lower()) if gs is not None else None
+        if _sym is None or not bool(getattr(_sym, 'is_array', False)):
+            return False
+        _ct = getattr(_sym, 'cpp_type', None)
+        if _ct is None or not isinstance(_ct, CppArrayType):
+            return False
+        return isinstance(_ct.element_type, _CppStringType)
 
     @staticmethod
     def _is_character_expr(expr, gs) -> bool:

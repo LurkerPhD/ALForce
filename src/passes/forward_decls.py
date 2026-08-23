@@ -567,10 +567,12 @@ class ForwardDeclPass(Pass):
 
         Reuses the ABI classification CallABIClassifierPass wrote onto
         ``HirCallArg.arg_abi`` (single authority): a ``char_star`` /
-        ``char_star_null`` actual carries one hidden CHARACTER length slot
-        at the call site, so the fallback declaration must reserve it.
-        Counting here must NOT re-derive that classification from the
-        symbol table.  *gs* (optional) filters array-element references
+        ``char_star_null`` actual — or a whole CHARACTER array actual
+        classified ``array`` with a positive ``char_len`` (element
+        length) — carries one hidden CHARACTER length slot at the call
+        site, so the fallback declaration must reserve it.  Counting
+        here must NOT re-derive that classification from the symbol
+        table.  *gs* (optional) filters array-element references
         modeled as HirFunctionCall (same disambiguation as
         ``hir_utils.collect_func_calls``).
         """
@@ -585,7 +587,9 @@ class ForwardDeclPass(Pass):
                         return  # array element disguised as a call
                 cnt = len(n.args) + sum(
                     1 for a in n.args
-                    if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null"))
+                    if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null")
+                    or (getattr(a, 'arg_abi', '') == "array"
+                        and getattr(a, 'char_len', 0) > 0))
                 if nm not in result or cnt > result[nm]:
                     result[nm] = cnt
             if hasattr(n, 'args'):

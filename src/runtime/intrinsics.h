@@ -56,10 +56,18 @@ inline f2c_integer modulo_int(f2c_integer a, f2c_integer b) {
     return r;
 }
 
-// ── NINT(x) — nearest integer ──────────────────────────────────
+// ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 
 inline f2c_integer nint(f2c_real a)    { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
 inline f2c_integer nint_double(f2c_double a) { return (f2c_integer)(a >= 0 ? a + 0.5 : a - 0.5); }
+// NINT(x, KIND) — the KIND selector only chooses INTEGER(KIND); the runtime
+// integer type already matches the file's default INTEGER kind, so accept
+// (and ignore) the selector the way REAL(A, KIND) does.  This keeps the
+// generated call shape identical to the Fortran source.
+inline f2c_integer nint(f2c_real a, int)        { return nint(a); }
+#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+inline f2c_integer nint(f2c_double a, int)      { return nint_double(a); }
+#endif
 
 // ── AINT(x [, kind]) — truncation toward zero (returns real) ──
 

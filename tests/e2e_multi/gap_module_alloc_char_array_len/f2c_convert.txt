@@ -1,0 +1,5 @@
+# Only sub_check.f90 is converted to C++; mod_a.f90 (the module declaring
+# CROW) and driver.f90 stay native Fortran — exactly the
+# ALLOCATE_TEMPLATE.f90 / STF_TEMPLATE_ARRAYS.f90 split in the MYSTRAN
+# mixed build.
+sub_check.f90

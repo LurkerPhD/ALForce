@@ -221,7 +221,19 @@ struct fortran_array {
         }
 
         // Element-wise write-back (column-major; src is a 1-based arr).
+        // A rank-1 source (rank-reducing RHS slice, e.g. a(i,:) = vec)
+        // writes in linear column-major order — the view's own order.
         slice_view& operator=(const arr<T, 1>& src) {
+            ptrdiff_t n = 1;
+            _each([&](T* p) { *p = src(n); ++n; });
+            return *this;
+        }
+        // A rank-R source (whole-section arithmetic, e.g. a(:,:) = b(:,:)+c)
+        // writes shape-for-shape in column-major order.  Distinct from the
+        // rank-1 overload only when R > 1 (a rank-1 view has no separate
+        // shaped form).
+        template <int R2, std::enable_if_t<R2 == R && (R != 1), int> = 0>
+        slice_view& operator=(const arr<T, R2>& src) {
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = src(n); ++n; });
             return *this;
@@ -239,48 +251,56 @@ struct fortran_array {
             return *this;
         }
 
-        // Read as a flat 1-based arr<T,1> (column-major element order).
-        arr<T, 1> to_arr() const {
-            arr<T, 1> result((int)size());
+        // Read as a 1-based owning arr<T,R> in column-major element order —
+        // the rank-R mirror of fortran_array::to_arr() (audit 3.14/3.14a:
+        // both array types materialize shape-preserving).  A rank-1 slice
+        // behaves exactly as the previous flat form; a rank-2 slice
+        // (a(i:j,k:l)) keeps its shape so rank-aware intrinsics (matmul)
+        // and arithmetic see a proper matrix, not a flattened vector.
+        arr<T, R> to_arr() const {
+            std::array<int, R> dims;
+            for (int k = 0; k < R; ++k)
+                dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
+            arr<T, R> result(dims);
             ptrdiff_t n = 1;
             _each([&](T* p) { result(n) = *p; ++n; });
             return result;
         }
 
-        friend arr<T, 1> operator+(const slice_view& a, const slice_view& b) {
+        friend arr<T, R> operator+(const slice_view& a, const slice_view& b) {
             return a.to_arr() + b.to_arr();
         }
-        friend arr<T, 1> operator-(const slice_view& a, const slice_view& b) {
+        friend arr<T, R> operator-(const slice_view& a, const slice_view& b) {
             return a.to_arr() - b.to_arr();
         }
-        friend arr<T, 1> operator*(const slice_view& a, const slice_view& b) {
+        friend arr<T, R> operator*(const slice_view& a, const slice_view& b) {
             return a.to_arr() * b.to_arr();
         }
-        friend arr<T, 1> operator/(const slice_view& a, const slice_view& b) {
+        friend arr<T, R> operator/(const slice_view& a, const slice_view& b) {
             return a.to_arr() / b.to_arr();
         }
         template <typename S>
-        friend arr<T, 1> operator+(const slice_view& a, S s) {
+        friend arr<T, R> operator+(const slice_view& a, S s) {
             return a.to_arr() + static_cast<T>(s);
         }
         template <typename S>
-        friend arr<T, 1> operator-(const slice_view& a, S s) {
+        friend arr<T, R> operator-(const slice_view& a, S s) {
             return a.to_arr() - static_cast<T>(s);
         }
         template <typename S>
-        friend arr<T, 1> operator*(const slice_view& a, S s) {
+        friend arr<T, R> operator*(const slice_view& a, S s) {
             return a.to_arr() * static_cast<T>(s);
         }
         template <typename S>
-        friend arr<T, 1> operator/(const slice_view& a, S s) {
+        friend arr<T, R> operator/(const slice_view& a, S s) {
             return a.to_arr() / static_cast<T>(s);
         }
         template <typename S>
-        friend arr<T, 1> operator+(S s, const slice_view& a) {
+        friend arr<T, R> operator+(S s, const slice_view& a) {
             return static_cast<T>(s) + a.to_arr();
         }
         template <typename S>
-        friend arr<T, 1> operator*(S s, const slice_view& a) {
+        friend arr<T, R> operator*(S s, const slice_view& a) {
             return static_cast<T>(s) * a.to_arr();
         }
     };

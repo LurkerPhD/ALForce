@@ -104,6 +104,20 @@ inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
     r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
 }
 
+// ── MATMUL over any materializable array operand (descriptor slices) ──
+// A section of a deferred-shape module array (XEL(:ELGP,1:3)) is a
+// fortran_array::slice_view<R>, not an f2c::arr, so the arr overloads above
+// do not match (gap_matmul_slice_view / MYSTRAN JAC3D).  Materialize every
+// operand through to_arr() — arr returns itself, slice views materialize
+// shape-preserving in column-major element order, the same layout the arr
+// overloads map — then dispatch to the arr overloads.  SFINAE-bound to
+// operands exposing to_arr(), so the arr overloads stay unambiguous.
+template <typename A, typename B>
+inline auto matmul(const A& a, const B& b)
+    -> decltype(f2c::matmul(a.to_arr(), b.to_arr())) {
+    return f2c::matmul(a.to_arr(), b.to_arr());
+}
+
 // ── TRANSPOSE ───────────────────────────────────────────────────
 template<typename T>
 inline arr<T, 2> transpose(const arr<T, 2>& a) {

@@ -202,6 +202,14 @@ struct arr {
     // ── Ownership query ──
     bool _is_view() const { return _view_ptr != nullptr; }
 
+    // ── Materialization hook ──
+    // An f2c::arr is already the materialized form: return itself.  Generic
+    // intrinsic overloads (e.g. matmul over native-Fortran descriptor slice
+    // views) call to_arr() on every operand so arr and slice_view can be
+    // treated uniformly — the shape-preserving mirror of
+    // fortran_array::to_arr() / slice_view::to_arr() (audit 3.14/3.14a).
+    const arr& to_arr() const { return *this; }
+
     // ── 1-based Fortran indexing (also provides flat access for any ND) ──
     // A view is a window over real memory (COMMON buffer, actual argument
     // storage): Fortran compilers without bounds checking treat an

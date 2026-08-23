@@ -232,7 +232,26 @@ inline f2c_double dreal(const f2c_dcomplex& z)        { return z.r; }
 // ── CEILING / FLOOR — integer-returning ───────────────────────
 
 inline f2c_integer ceiling(f2c_real x)   { return static_cast<f2c_integer>(std::ceil(x)); }
-inline f2c_integer floor(f2c_real x)     { return static_cast<f2c_integer>(std::floor(x)); }
+
+// gfortran's FLOOR emits truncation (cvttsd2si) followed by a decrement
+// when the comparison "x < (double)t" is taken; comisd reports unordered
+// operands (NaN, -inf) with CF set, so INT_MIN - 1 wraps to INT_MAX.
+// Replicating that instruction sequence matches gfortran's non-finite
+// results exactly (FLOOR(NaN) = FLOOR(-inf) = INT_MAX, FLOOR(+inf) =
+// INT_MIN) instead of the hardware integer-indefinite (INT_MIN) that the
+// plain cast yields.  `!(x >= t)` is the C++ spelling of that unordered
+// comparison (`x < t` alone is false for NaN).  ifort leaves every
+// non-finite input at INT_MIN — exactly what the #else branch produces.
+inline f2c_integer floor(f2c_real x) {
+#ifdef F2C_COMPILER_GFORTRAN
+    f2c_integer t = static_cast<f2c_integer>(x);
+    if (!(x >= static_cast<f2c_real>(t)))
+        t = static_cast<f2c_integer>(static_cast<std::uint64_t>(t) - 1);
+    return t;
+#else
+    return static_cast<f2c_integer>(std::floor(x));
+#endif
+}
 
 // ── EXP / LOG / LOG10 / SQRT — type-overloaded ─────────────────
 // (Thin wrappers — C standard library already provides these,
@@ -467,7 +486,13 @@ template<typename T>
 inline constexpr T pow_int(T x, f2c_integer m) {
     if (m == 0) return static_cast<T>(1.0);
     bool neg = m < 0;
-    f2c_integer n = (neg ? -m : m);
+    // |INT_MIN| is not representable in f2c_integer: negating it would
+    // overflow (UB) and the resulting negative n never reaches 0 via
+    // arithmetic shift, so the binary-exponentiation loop would spin
+    // forever.  Widen to uint64_t so x**INT_MIN terminates with the same
+    // underflow/overflow result as gfortran/ifort (no hang).
+    std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
+                          : static_cast<std::uint64_t>(m);
     T y = (n & 1) ? x : static_cast<T>(0);
     n >>= 1;
     while (n) {
@@ -483,7 +508,9 @@ template<>
 inline f2c_complex pow_int(f2c_complex x, f2c_integer m) {
     if (m == 0) return f2c_complex{1.0f, 0.0f};
     bool neg = m < 0;
-    f2c_integer n = (neg ? -m : m);
+    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_integer.
+    std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
+                          : static_cast<std::uint64_t>(m);
     f2c_complex y = (n & 1) ? x : f2c_complex{0.0f, 0.0f};
     n >>= 1;
     while (n) {
@@ -501,7 +528,9 @@ template<>
 inline f2c_dcomplex pow_int(f2c_dcomplex x, f2c_integer m) {
     if (m == 0) return f2c_dcomplex{1.0, 0.0};
     bool neg = m < 0;
-    f2c_integer n = (neg ? -m : m);
+    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_integer.
+    std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
+                          : static_cast<std::uint64_t>(m);
     f2c_dcomplex y = (n & 1) ? x : f2c_dcomplex{0.0, 0.0};
     n >>= 1;
     while (n) {

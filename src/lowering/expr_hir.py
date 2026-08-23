@@ -27,6 +27,7 @@ from src.cpp_ir.cpp_types import (
     is_integer_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
+from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
@@ -1790,13 +1791,19 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                     else:
                         args_with_len.append(CppDataRef(inner=arg_expr))
                 else:
-                    # Array element/slice → f2c_arg (pass by address)
-                    args_with_len.append(CppF2CArg(inner=arg_expr))
+                    # Array element/slice → f2c_arg (pass by address).
+                    # A USE-imported module ALLOCATABLE/POINTER slice
+                    # (slice_view — no data()) is packed to a contiguous
+                    # temporary first (Fortran copy-in; see
+                    # pack_descriptor_slice).
+                    args_with_len.append(CppF2CArg(
+                        inner=_pack_descriptor_slice(arg_expr)))
                 _collect_assumed_shape_dims(ea, i, _get_callee_param, args_with_len)
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:
-                args_with_len.append(CppF2CArg(inner=arg_expr))
+                args_with_len.append(CppF2CArg(
+                    inner=_pack_descriptor_slice(arg_expr)))
         else:
             args_with_len.append(CppF2CArg(inner=arg_expr))
 

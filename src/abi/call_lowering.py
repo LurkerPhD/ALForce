@@ -16,10 +16,30 @@ from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
+    CppSliceRef,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
 from src.type_mapping import fstring_type_name
+
+
+def pack_descriptor_slice(arg_expr: CppExpression) -> CppExpression:
+    """Pack a native-Fortran descriptor slice for ABI passing.
+
+    A non-contiguous section of a USE-imported module ALLOCATABLE/POINTER
+    array lowers to ``slice_view`` — a writeable view with NO ``data()``
+    member.  Passed as an actual argument, Fortran packs the section into
+    a contiguous temporary (copy-in); ``to_arr()`` materializes that
+    temporary in the same column-major element order the dummy expects,
+    so ``f2c_arg`` can hand its data buffer to the callee (mirror of the
+    ``f2c::arr`` slice_proxy path, which already exposes ``data()``).
+    ``raw_array`` slices return a contiguous ``f2c::arr`` already and are
+    left untouched, as are all non-slice expressions.
+    """
+    if isinstance(arg_expr, CppSliceRef) and arg_expr.module_name \
+            and not arg_expr.raw_array:
+        return CppMethodCall(target=arg_expr, method="to_arr", args=[])
+    return arg_expr
 
 
 def wrap_call_arg(abi: str, arg_expr: CppExpression,
@@ -110,6 +130,11 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # Dummy function-pointer argument — pass the void* param directly.
         return _wrap_external_dummy(ea), extra_stmts, tc, None
     if abi == "literal":
+        # A non-contiguous section of a native-Fortran descriptor array
+        # (USE-imported module ALLOCATABLE/POINTER) must be packed into a
+        # contiguous temporary before f2c_arg (Fortran copy-in of a
+        # non-contiguous section — see pack_descriptor_slice).
+        arg_expr = pack_descriptor_slice(arg_expr)
         return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
     if abi == "subroutine_dummy":
         return arg_expr, extra_stmts, tc, None

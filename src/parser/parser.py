@@ -4413,7 +4413,10 @@ class FortranParser(_ExprMixin):
         self.expect(TokenKind.DELIMITER, "(")
         expr = self.parse_expression()
         self.expect(TokenKind.DELIMITER, ")")
-        self.skip_to_eol()
+        # Do NOT skip to EOL: the SELECT CASE header may be followed on the
+        # same line by semicolon-separated CASE headers (e.g. "SELECT CASE
+        # (1); CASE (1); I=1"). The branch loop's skip_eol() handles EOL/';'
+        # separators, mirroring IF/DO construct bodies.
 
         select_node = SelectCase(expression=expr)
         self._parse_select_branches(select_node)
@@ -4528,7 +4531,11 @@ class FortranParser(_ExprMixin):
                 current_selectors = self._parse_case_selector()
                 current_body = []
                 is_default = len(current_selectors) == 1 and current_selectors[0].get('is_default', False)
-                self.skip_to_eol()
+                # Do NOT skip to EOL here: the CASE header may be followed on
+                # the same line by semicolon-separated body statements
+                # (e.g. "CASE (1); I=1; J=1"). The loop's skip_eol() handles
+                # EOL/';' separators, and body statements fall through to the
+                # generic statement branch below.
             elif kw == "DEFAULT":
                 self._flush_case(select_node, current_selectors, current_body, is_default)
                 if lbl:
@@ -4537,7 +4544,8 @@ class FortranParser(_ExprMixin):
                 current_selectors = [{'is_default': True}]
                 current_body = []
                 is_default = True
-                self.skip_to_eol()
+                # Same as CASE: do not skip to EOL so that semicolon-separated
+                # body statements on the DEFAULT line are parsed.
             elif kw == "ENDSELECT":
                 self._flush_case(select_node, current_selectors, current_body, is_default)
                 if lbl:

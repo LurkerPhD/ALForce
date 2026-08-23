@@ -129,10 +129,29 @@ class ModuleUsePass(Pass):
                 # vs the module's ``real(8), allocatable :: me(:,:)``) must
                 # never be installed into the using unit's scope — the COMMON
                 # member's shape/type would pollute every per-unit lookup
-                # (gap_common_var_pollutes_module_array).  The using unit's
-                # references resolve through ``external_module_use`` instead.
+                # (gap_common_var_pollutes_module_array).
+                #
+                # The COMMON collision only blocks the GLOBAL slot (the layout
+                # entity holds it, so ``_record_module_var`` cannot register
+                # the module variable there).  The USE-imported entity is the
+                # module variable itself, whose declaration lives in the
+                # module's own scope — ``external_module_use`` (this pass'
+                # authoritative USE-import record) carries the owning module,
+                # so the module's scope symbol is installed instead.  Without
+                # it the using unit's per-unit lookup resolves nothing and a
+                # CALL actual argument is misclassified as ``scalar``, passing
+                # the descriptor address where the callee expects the data
+                # pointer (gap_common_member_module_array_abi).
                 if gsym.is_common and not gsym.is_procedure:
-                    continue
+                    ext = (external_module_use or {}).get(
+                        (fid, uname), {}).get(vn)
+                    if ext is None:
+                        continue
+                    mod_sym = gs.lookup_in_unit(
+                        ext.get("module"), ext.get("name"))
+                    if mod_sym is None:
+                        continue
+                    gsym = mod_sym
                 cur = gs.lookup_current(vn)
                 if cur is None or (cur.cpp_type is None
                                    and not cur.fortran_type

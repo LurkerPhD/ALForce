@@ -1,0 +1,7 @@
+# mod.f90 is listed so the pipeline collects gap_size_mod's variables (ARR
+# becomes an array global → SIZE() lowers to f2c::size(arr)).  In the mixed
+# build mod.f90 stays native Fortran (its linker symbol is a Fortran
+# descriptor), mirroring Modules/COL_VECS.f90 being in the MYSTRAN conversion
+# set while its stem stays native.
+mod.f90
+sub.f90

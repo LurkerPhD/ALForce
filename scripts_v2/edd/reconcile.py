@@ -68,10 +68,22 @@ def check_and_reconcile(ctx) -> bool:
                                           ctx.fflags, ctx.cxxflags)
         return True
     if rt_stale:
+        # A runtime .h edit needs a recompile, not a reconvert: the
+        # generated .cpp #include the headers, so the objects must be
+        # rebuilt against the new headers, but the candidate sources stay
+        # valid.  Record the handled generation, else the check re-fires on
+        # every call — cpp_candidates mtime is untouched by a .h edit, so
+        # ``newest_rt_h > oldest_cpp`` stays true forever and every
+        # build_and_bench (prepare + each build) purges all .o again (the
+        # repeat-message / always-full-rebuild bug).
+        marker = cpp_candidates / '_runtime_rebuild_done'
+        if marker.exists() and marker.stat().st_mtime >= newest_rt_h:
+            return False
         log.raw(f"    {log.C['yellow']}runtime .h newer than cpp_candidates → purging all .o{log.C['reset']}")
         for sub in ('mis', 'mds', 'bd'):
             d = ctx.build_curr / sub
             for f in d.glob('*.o'):
                 f.unlink(missing_ok=True)
+        marker.write_text('')
         return True
     return False

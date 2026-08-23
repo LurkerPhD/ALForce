@@ -223,3 +223,58 @@ def test_reconcile_reconverts_when_src_newer(tmp_path, monkeypatch):
     assert reconcile.check_and_reconcile(Ctx()) is True
     assert calls == ['f2c', 'makefiles']
     assert not cpp.exists()  # purged before reconvert
+
+
+def test_rt_h_stale_purges_once_not_forever(tmp_path, monkeypatch):
+    """A runtime .h newer than cpp_candidates purges the stale .o exactly
+    once per header generation.  The predicate compares the .h against
+    cpp_candidates mtime, which a .h edit does not change, so without a
+    handled-marker every check_and_reconcile call (bisect_prepare + each
+    build_and_bench) would re-report and re-purge — the repeat-message /
+    always-full-rebuild bug (find_bad_apples showed the purge on every
+    build)."""
+    from edd import config as cfg_mod
+
+    root = tmp_path / 'proj'
+    rt = root / 'src' / 'runtime'
+    rt.mkdir(parents=True)
+    (rt / 'common.h').write_text('x')
+    (rt / 'common.h').touch()  # now — newer than the candidates below
+    monkeypatch.setattr(cfg_mod, 'PROJECT_ROOT', root)
+
+    cpp = root / 'cpp_candidates'
+    cpp.mkdir()
+    (cpp / 'a.cpp').write_text('int a;')
+    (cpp / '_pipeline_done').touch()
+    old = time.time() - 1000
+    for p in (cpp / 'a.cpp', cpp / '_pipeline_done'):
+        os.utime(p, (old, old))
+
+    class Args:
+        pass
+
+    class Ctx:
+        build_curr = root / 'curr'
+        cpp_candidates = cpp
+        fflags = []
+        cxxflags = []
+        args = Args()
+
+        def pass_wip_set(self):
+            return set()
+
+    mis = Ctx.build_curr / 'mis'
+    mis.mkdir(parents=True)
+    obj = mis / 'a.o'
+    obj.write_text('')
+    os.utime(obj, (old, old))
+
+    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert not obj.exists()  # stale object purged
+
+    # The same header generation must not re-fire on any later check.
+    assert reconcile.check_and_reconcile(Ctx()) is False
+
+    # A *new* header generation does trigger again.
+    os.utime(rt / 'common.h', (time.time() + 100, time.time() + 100))
+    assert reconcile.check_and_reconcile(Ctx()) is True

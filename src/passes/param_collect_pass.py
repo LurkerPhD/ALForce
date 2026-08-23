@@ -11,7 +11,8 @@ from typing import Dict, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.cpp_ir.cpp_types import CppType, CppFundamentalType, CppStringType
+from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppStringType,
+                                  CppArrayType)
 from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral,
@@ -60,6 +61,12 @@ class ParamCollectPass(Pass):
                 (hu.file_id, hu.name.lower()), {})
             for local, info in ext_use.items():
                 if info is None or not info.get("is_parameter"):
+                    continue
+                # A PARAMETER ARRAY cannot seed the scalar constant table:
+                # its initializer is an array literal (``{...}``), and folding
+                # a whole-array reference to that string would corrupt a local
+                # PARAMETER initializer.  Scalar constants only.
+                if isinstance(info.get("cpp_type"), CppArrayType):
                     continue
                 init = info.get("init_value")
                 if init is None:

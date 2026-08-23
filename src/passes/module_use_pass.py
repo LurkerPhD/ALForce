@@ -1122,10 +1122,14 @@ class ModuleUsePass(Pass):
             # ``CONV_RAD_DEG = ONE80/PI`` against these values, so a
             # cross-file USE imports the inlined literal instead of lowering
             # the name to a zero-initialized local static
-            # (gap_module_param_value_zero_static).
+            # (gap_module_param_value_zero_static).  PARAMETER ARRAYs are
+            # excluded: their ``{...}`` initializer is not a scalar constant,
+            # and folding a whole-array reference to that string would corrupt
+            # a chained scalar definition.
             param_values: Dict[str, str] = {
                 var: info["init_value"] for var, info in reexports.items()
                 if info.get("is_parameter")
+                and not isinstance(info.get("cpp_type"), CppArrayType)
                 and isinstance(info.get("init_value"), str)
             }
             for mv in module_vars.get(mname, []):
@@ -1142,7 +1146,11 @@ class ModuleUsePass(Pass):
                     if init_str is not None:
                         info["init_value"] = init_str
                         info["lit_type"] = lit_type
-                        param_values[vname] = init_str
+                        # Scalar constants seed the folding table; a PARAMETER
+                        # ARRAY's ``{...}`` initializer is not a scalar value
+                        # and must not be foldable as one.
+                        if not isinstance(info.get("cpp_type"), CppArrayType):
+                            param_values[vname] = init_str
                 result[vname] = info
             for var, info in reexports.items():
                 result.setdefault(var, info)

@@ -387,13 +387,22 @@ def _external_module_param_literal(info: Optional[Dict]) -> Optional[str]:
     and array-extent mangling (``mangle_external_module_extents``) both consult
     it, so the two paths can never diverge on inline-vs-reference.
 
+    Only a SCALAR PARAMETER inlines as a literal.  A PARAMETER ARRAY is also
+    a named constant with no link symbol, but it materializes as a local
+    const array in the using file (``_build_external_module_var_globals``),
+    so its references go through the bare identifier — never a literal
+    (``{...}`` is not an expression) and never a mangled link symbol.
+
     Returns the inlined C++ literal string, or ``None`` for a plain variable
-    (which must reference the mangled ``F2C_ABI_MODULE`` linker symbol instead).
+    (which must reference the mangled ``F2C_ABI_MODULE`` linker symbol instead)
+    or a PARAMETER array (local const-array reference).
     """
-    if info is not None and info.get("is_parameter") \
-            and info.get("init_value") is not None:
-        return info["init_value"]
-    return None
+    if info is None or not info.get("is_parameter") \
+            or info.get("init_value") is None:
+        return None
+    if isinstance(info.get("cpp_type"), _CAT):
+        return None
+    return info["init_value"]
 
 
 def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
@@ -423,6 +432,16 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     lit = _external_module_param_literal(info)
     if lit is not None:
         return CppLiteral(value=lit, lit_type=info.get("lit_type", ""))
+    # A converted-module PARAMETER ARRAY carries its rendered initializer and
+    # materializes as a LOCAL const array in this file
+    # (``_build_external_module_var_globals``) — the whole-array reference is
+    # a bare identifier, never the mangled F2C_ABI_MODULE symbol (which would
+    # not link: no symbol exists for a PARAMETER).  An EXTERNAL (unconverted)
+    # module's PARAMETER array carries no initializer here and links against
+    # the native-Fortran read-only storage via the mangled symbol instead.
+    if isinstance(info.get("cpp_type"), _CAT) \
+            and info.get("init_value") is not None:
+        return CppVariableRef(name=info["name"])
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
@@ -951,18 +970,29 @@ def _lower_external_module_array(ext_info: Dict, indices: List[CppExpression]) -
     addressed via ``operator()`` with the original 1-based indices;
     explicit-shape arrays are flat column-major storage addressed via C-style
     ``[]`` (0-based, lower-bound-adjusted).
+
+    A USE-imported PARAMETER ARRAY is the exception: it is a named constant
+    with no link symbol, materialized as a local const array in the using
+    file (``_build_external_module_var_globals``), so its subscript is a bare
+    identifier (same C-style ``[]`` addressing), never ``F2C_ABI_MODULE``.
     """
     cat = ext_info["cpp_type"]
+    # Converted-module PARAMETER array: local const array in this file, so the
+    # subscript is a bare identifier.  External-module PARAMETER array (no
+    # initializer here) and plain module variables keep the mangled symbol.
+    is_const = bool(ext_info.get("is_parameter")
+                    and ext_info.get("init_value") is not None)
+    module = "" if is_const else ext_info["module"]
     if is_descriptor_view(cat):
         return CppFortranArrayRef(
-            name=ext_info["name"], module_name=ext_info["module"],
+            name=ext_info["name"], module_name=module,
             indices=indices)
     lbs = cat.lower_bounds or (["1"] * len(cat.extents))
     adj = [CppLiteral(value=f"({idx.render()} - {lbs[k] if k < len(lbs) else '1'})")
            for k, idx in enumerate(indices)]
     flat = _flatten_adj(adj, cat.extents)
     return CppArrayRef(
-        name=ext_info["name"], module_name=ext_info["module"], indices=flat)
+        name=ext_info["name"], module_name=module, indices=flat)
 
 
 def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:

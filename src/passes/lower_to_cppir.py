@@ -784,9 +784,24 @@ class LowerToCppIRPass(Pass):
             gs = getattr(ctx, 'global_symbols', {})
             gs_sym = gs.get(pname)
             resolved_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else pname
+            # A PARAMETER array renders as a raw C array (is_c_array) so the
+            # initializer list ``{e1, e2, ...}`` attaches directly; the
+            # f2c::arr form has no public initializer-list ctor.  Same
+            # internal-linkage static as a scalar PARAMETER (ABI-compatible
+            # ``void*`` address, one copy per file).
+            emit_type = ptype
+            if isinstance(ptype, CppArrayType) and ptype.extents:
+                emit_type = CppArrayType(
+                    element_type=ptype.element_type,
+                    extents=list(ptype.extents),
+                    lower_bounds=list(ptype.lower_bounds),
+                    is_c_array=True,
+                    is_assumed_size=ptype.is_assumed_size,
+                    is_assumed_shape=ptype.is_assumed_shape,
+                    view_base=ptype.view_base)
             global_vars.append(CppGlobalVar(
                 name=resolved_name,
-                type=ptype,
+                type=emit_type,
                 is_static=True,     # internal linkage: this file's own copy
                 init=pinit,         # definition in this file's .cpp
             ))
@@ -820,10 +835,33 @@ class LowerToCppIRPass(Pass):
                 name = info["name"]
                 module = info["module"]
                 cpp_type = info["cpp_type"]
-                # A PARAMETER constant inlines at its use sites and emits no
-                # link-time symbol, so it must NOT get an extern declaration
-                # (that would be an unresolved reference at link time).
+                # A scalar PARAMETER constant inlines at its use sites and
+                # emits no link-time symbol, so it must NOT get an extern
+                # declaration (that would be an unresolved reference at link
+                # time).  A PARAMETER ARRAY is a named constant too — no link
+                # symbol — but it cannot inline as a literal: it materializes
+                # as a LOCAL static array in this file (internal linkage,
+                # exactly like the file's own scalar PARAMETERs in
+                # ``_build_param_globals``), so the using unit's bare-identifier
+                # subscripts resolve.  Never a mangled extern: no symbol
+                # exists for a PARAMETER.
                 if info.get("is_parameter") and info.get("init_value") is not None:
+                    if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
+                        local_type = CppArrayType(
+                            element_type=cpp_type.element_type,
+                            extents=list(cpp_type.extents),
+                            lower_bounds=list(cpp_type.lower_bounds),
+                            is_c_array=True,
+                            is_assumed_size=cpp_type.is_assumed_size,
+                            is_assumed_shape=cpp_type.is_assumed_shape,
+                            view_base=cpp_type.view_base)
+                        if ("__param_arr__", name) in seen:
+                            continue
+                        seen.add(("__param_arr__", name))
+                        global_vars.append(CppGlobalVar(
+                            name=name, module_name="", type=local_type,
+                            is_extern=False, is_static=True,
+                            init=info["init_value"]))
                     continue
                 if is_void_cpp_type(cpp_type):
                     continue

@@ -38,6 +38,7 @@ from typing import Any, Dict, Optional
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
+    HirArrayConstructor,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
@@ -64,7 +65,30 @@ def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
         return _resolve_unary(expr, param_values)
     if isinstance(expr, HirFunctionCall):
         return _resolve_call(expr, param_values)
+    if isinstance(expr, HirArrayConstructor):
+        return _resolve_array_constructor(expr, param_values)
     return None
+
+
+def _resolve_array_constructor(expr, param_values: Optional[Dict[str, str]]
+                               ) -> Optional[str]:
+    """Resolve a PARAMETER array constructor to a C++ initializer list.
+
+    A PARAMETER array is a compile-time named constant with no link-time
+    symbol; it materializes as a file-scope constant array whose initializer
+    renders as ``{e1, e2, ...}`` (one element per constructor element).
+    Every element must itself be a renderable constant — a single
+    non-constant element (e.g. an implied-DO or a runtime variable) returns
+    ``None`` so the caller keeps its loud fallback instead of emitting a
+    wrong constant.
+    """
+    parts = []
+    for elem in expr.elements:
+        s = resolve_hir_param_expr(elem, param_values)
+        if s is None:
+            return None
+        parts.append(s)
+    return "{" + ", ".join(parts) + "}"
 
 
 def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:

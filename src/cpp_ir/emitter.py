@@ -336,9 +336,16 @@ def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int) -> None:
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         dim_args = ", ".join(cpp_type.extents)
         if cpp_type.is_c_array:
-            # Raw C array syntax for global byte buffers.
+            # Raw C array syntax for global byte buffers, and for PARAMETER
+            # arrays whose initializer list ``{e1, e2, ...}`` attaches
+            # directly (the f2c::arr form has no public initializer-list ctor).
             elem_str = emit_type(cpp_type.element_type)
-            lines.append("    " * indent + f"{prefix}{elem_str} {stmt.name}[{dim_args}];")
+            if stmt.init and stmt.init != "{0}":
+                lines.append("    " * indent +
+                             f"{prefix}{elem_str} {stmt.name}[{dim_args}] = {stmt.init};")
+            else:
+                lines.append("    " * indent +
+                             f"{prefix}{elem_str} {stmt.name}[{dim_args}];")
             return
         if stmt.init and stmt.init != "{0}":
             init = f" = {stmt.init}"

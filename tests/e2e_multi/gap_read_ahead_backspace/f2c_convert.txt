@@ -1,0 +1,4 @@
+# gap_read_ahead_backspace: only NEXT_OR_BACK (nextc_sim.f90) -> C++.
+# driver.f90 / readline.f90 stay native Fortran so the BACKSPACE acts on a
+# unit whose reads go through the gfortran runtime (MYSTRAN READ_BDF_LINE).
+nextc_sim.f90

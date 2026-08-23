@@ -46,7 +46,8 @@ class SaveParamPass(Pass):
 
         for child in getattr(hu, 'contains', []):
             if getattr(child, 'name', None):
-                ctx.global_symbols.set_current_unit(child.name.lower())
+                ctx.global_symbols.set_current_unit(
+                    child.name.lower(), host_name=hu.name.lower())
                 self._scan_hir(child, ctx)
                 ctx.global_symbols.set_current_unit(hu.name.lower() if hu.name else None)
             else:

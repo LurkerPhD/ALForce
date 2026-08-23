@@ -45,7 +45,8 @@ class ArrayResultPass(Pass):
             gs.set_current_unit(hu.name.lower())
             self._scan(hu, array_results, array_shapes, gs)
             for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower())
+                gs.set_current_unit(child.name.lower(),
+                                    host_name=hu.name.lower())
                 self._scan(child, array_results, array_shapes, gs)
         gs.set_current_unit(None)
 

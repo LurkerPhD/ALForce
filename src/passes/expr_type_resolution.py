@@ -135,7 +135,7 @@ class ExprTypeResolutionPass(Pass):
         self._unit_params = collect_unit_param_decls(ctx.hir_units)
         self._unresolved = 0
         for hu in ctx.hir_units or []:
-            self._resolve_unit(hu, hosts=[])
+            self._resolve_unit(hu)
         return PassResult.success(input_data)
 
     # ── Struct member type index ─────────────────────────────────
@@ -157,19 +157,22 @@ class ExprTypeResolutionPass(Pass):
 
     # ── Unit / statement walk ────────────────────────────────────
 
-    def _resolve_unit(self, hu: HirUnit, hosts: list) -> None:
+    def _resolve_unit(self, hu: HirUnit, host_name: Optional[str] = None) -> None:
         gs = self._ctx.global_symbols
         self._current_unit = hu.name.lower()
         self._current_key = (hu.file_id, hu.name.lower())
-        self._host_chain = hosts
-        gs.set_current_unit(hu.name.lower())
+        # *host_name* is this unit's direct host when it is a CONTAINS child
+        # — the same host-association authority lookup() uses, so a
+        # same-named child under a different host resolves exactly
+        # (gap_same_name_contains).
+        gs.set_current_unit(hu.name.lower(), host_name=host_name)
         try:
             for stmt in hu.body:
                 self._walk(stmt)
         finally:
             gs.set_current_unit(None)
         for child in getattr(hu, 'contains', []):
-            self._resolve_unit(child, hosts + [hu.name.lower()])
+            self._resolve_unit(child, host_name=hu.name.lower())
 
     def _walk(self, node) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
@@ -244,11 +247,14 @@ class ExprTypeResolutionPass(Pass):
         if sym is None:
             # USE-imported name of an external (unconverted) module: the
             # type lives in external_module_use (ModuleUsePass), not the
-            # scoped symbol table.
+            # scoped symbol table.  Hosts see the same USE imports via host
+            # association, so the whole host chain is probed (chain from the
+            # symbol table's authoritative record).
             ext = {}
             for key in ([getattr(self, '_current_key', None)]
                         + [(getattr(self, '_current_key', (None, None))[0],
-                            h) for h in (self._host_chain or [])]):
+                            h) for h in gs.host_chain_names(
+                                self._current_unit)]):
                 ext = {**ext, **(self._ctx.external_module_use or {}).get(
                     key, {})}
             info = ext.get(low)
@@ -313,14 +319,16 @@ class ExprTypeResolutionPass(Pass):
         return None
 
     def _lookup_in_hosts(self, low: str):
-        """Look *low* up in the host-association chain's unit scopes."""
+        """Look *low* up in the host-association chain's unit scopes.
+
+        The host chain is the symbol table's authoritative fact
+        (symbol_collector recorded child → host during collection) — this
+        pass reads it, it does not re-derive it from the HIR (single source
+        of truth; AGENTS.md §5).
+        """
         gs = self._ctx.global_symbols
-        for host in self._host_chain or []:
-            gs.set_current_unit(host)
-            try:
-                sym = gs.lookup_current(low)
-            finally:
-                gs.set_current_unit(self._current_unit)
+        for host in gs.host_chain_names(self._current_unit):
+            sym = gs.lookup_in_unit(host, low)
             if sym is not None:
                 return sym
         return None

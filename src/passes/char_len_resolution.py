@@ -72,7 +72,7 @@ class CharLenResolutionPass(Pass):
         # consumer to fstring<1>.  Resolve to a fixed point instead —
         # declarations whose LEN() target is not finalized yet keep their
         # marker and are retried on the next round.
-        units = self._flatten_units(ctx.hir_units)
+        units, host_map = self._flatten_units(ctx.hir_units)
         self._decl_index = self._build_decl_index(units)
         try:
             for _round in range(len(units) + 1):
@@ -86,7 +86,9 @@ class CharLenResolutionPass(Pass):
                     # ``gs.get`` only sees the global scope and the length-1
                     # placeholder survives on the unit symbol, feeding a
                     # wrong hidden length to call lowering.
-                    gs.set_current_unit(hu.name.lower())
+                    gs.set_current_unit(
+                        hu.name.lower(),
+                        host_name=host_map.get(hu.name.lower()))
                     p, d = self._resolve_unit(hu, ctx)
                     progress = progress or p
                     deferred = deferred or d
@@ -96,26 +98,34 @@ class CharLenResolutionPass(Pass):
                     # A deferred LEN() target that never finalizes (e.g. a
                     # circular length dependency) — degrade the stragglers so
                     # no marker survives into lowering.
-                    self._finalize_deferred(units, ctx)
+                    self._finalize_deferred(units, ctx, host_map)
                     break
             else:
                 # Round cap reached with a still-open LEN() chain — fall
                 # back to assumed-length for the stragglers.
-                self._finalize_deferred(units, ctx)
+                self._finalize_deferred(units, ctx, host_map)
         finally:
             self._decl_index = None
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
     @staticmethod
-    def _flatten_units(hir_units) -> list:
-        """Flatten top-level units plus their CONTAINS children, in order."""
+    def _flatten_units(hir_units) -> tuple:
+        """Flatten top-level units plus their CONTAINS children, in order.
+
+        Returns ``(units, host_map)`` where *host_map* records each child's
+        direct host (lowercased names) so per-unit resolution can pass the
+        host-association parent explicitly (same-named children under
+        different hosts stay distinct).
+        """
         units = []
+        host_map = {}
         for hu in hir_units:
             units.append(hu)
             for child in getattr(hu, 'contains', []):
                 units.append(child)
-        return units
+                host_map[child.name.lower()] = hu.name.lower()
+        return units, host_map
 
     def _build_decl_index(self, units) -> dict:
         """Index variable name → declaring CHARACTER HirDeclaration.
@@ -150,10 +160,13 @@ class CharLenResolutionPass(Pass):
         return any(d.length_name or d.length_expr is not None
                    for d in decls)
 
-    def _finalize_deferred(self, units, ctx: PassContext) -> None:
+    def _finalize_deferred(self, units, ctx: PassContext,
+                           host_map: dict = None) -> None:
         """Degrade declarations still carrying an unresolved LEN() marker."""
+        host_map = host_map or {}
         for hu in units:
-            ctx.global_symbols.set_current_unit(hu.name.lower())
+            ctx.global_symbols.set_current_unit(
+                hu.name.lower(), host_name=host_map.get(hu.name.lower()))
             self._resolve_unit(hu, ctx, force_degrade=True)
 
     def _resolve_unit(self, hu, ctx: PassContext,

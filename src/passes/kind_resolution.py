@@ -124,7 +124,8 @@ class KindResolutionPass(Pass):
             gs.set_current_unit(hu.name.lower())
             self._resolve_unit(hu, gs, flags, ctx)
             for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower())
+                gs.set_current_unit(child.name.lower(),
+                                    host_name=hu.name.lower())
                 self._resolve_unit(child, gs, flags, ctx)
 
         gs.set_current_unit(None)

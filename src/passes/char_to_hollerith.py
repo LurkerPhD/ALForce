@@ -266,7 +266,8 @@ class CharToHollerithPass(Pass):
             transformed += self._walk_body(hu.body, global_symbols)
             # Walk contained subprograms
             for contained in getattr(hu, 'contains', []):
-                global_symbols.set_current_unit(contained.name.lower())
+                global_symbols.set_current_unit(
+                    contained.name.lower(), host_name=hu.name.lower())
                 transformed += self._walk_body(contained.body, global_symbols)
         global_symbols.set_current_unit(None)
 

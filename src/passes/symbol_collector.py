@@ -139,12 +139,14 @@ class SymbolCollectorPass(Pass):
                             names.add(local.lower())
             return names
 
-        def _annotate(hu, inherited=None) -> None:
-            self._symbols.set_current_unit(hu.name.lower() if hu.name else None)
+        def _annotate(hu, inherited=None, host_name=None) -> None:
+            self._symbols.set_current_unit(
+                hu.name.lower() if hu.name else None, host_name=host_name)
             imported = _use_imported_local_names(hu, inherited)
             self._annotate_unit_usage(hu, imported)
             for child in getattr(hu, 'contains', []):
-                _annotate(child, imported)
+                _annotate(child, imported,
+                          hu.name.lower() if hu.name else None)
         for hu in ctx.hir_units:
             _annotate(hu)
 
@@ -382,7 +384,15 @@ class SymbolCollectorPass(Pass):
         # (Moved to a post-collection phase in run(); see _annotate_unit_usage.)
 
         # ── Recurse into CONTAINS ──
+        # Record the host-association parent BEFORE descending: the child's
+        # scope is entered inside _collect_from_hir_unit, and lookup() later
+        # follows child → host to resolve the host unit's locals (Fortran
+        # host association — e.g. an INTENT(IN) dummy forwarded from the
+        # internal subprogram keeps its const-ness, gap_intent_in_forward_contains).
         for child in getattr(hu, 'contains', []):
+            _cname = child.name.lower() if child.name else ""
+            if uname and _cname:
+                self._symbols.set_host(_cname, uname)
             self._collect_from_hir_unit(child, flags)
     def _annotate_unit_usage(self, hu, use_imported: Set[str] = None) -> None:
         """Mark scope symbols with how this unit uses each name.

@@ -37,6 +37,8 @@ class ScopedSymbolTable:
         self._scope_units: List[str] = [""]
         self._unit_scope: Dict[str, Dict[str, HirSymbol]] = {}
         self._current_unit: Optional[str] = None
+        self._current_host: Optional[str] = None  # current unit's direct host
+        self._host_unit: Dict[str, str] = {}  # CONTAINS child unit → host unit
         self._intrinsics: Dict[str, HirSymbol] = {}
         self._load_intrinsics()
 
@@ -85,9 +87,63 @@ class ScopedSymbolTable:
         self._current_unit = unit_name.lower() or self._current_unit
 
 
-    def set_current_unit(self, unit_name: Optional[str]) -> None:
-        """Set the current unit (used by per-unit passes / lowering)."""
+    def set_current_unit(self, unit_name: Optional[str],
+                         host_name: Optional[str] = None) -> None:
+        """Set the current unit (used by per-unit passes / lowering).
+
+        *host_name* is the current unit's direct host when it is a CONTAINS
+        child (host association).  It is authoritative over the registered
+        child→host map: same-named CONTAINS children under different hosts
+        (e.g. two units both containing ``INNER1``) would overwrite each
+        other in the name-keyed map, so the lowering/pass that ENTERS the
+        child scope supplies the real host explicitly.
+        """
         self._current_unit = unit_name.lower() if unit_name else None
+        self._current_host = host_name.lower() if host_name else None
+
+    def set_host(self, child_name: str, host_name: str) -> None:
+        """Record the host-association parent of a CONTAINS child unit.
+
+        An internal (CONTAINS) subprogram sees its host unit's locals via
+        host association: ``lookup()`` follows the child → host chain when
+        the child's own scope does not answer (Fortran host association).
+        """
+        if child_name and host_name:
+            self._host_unit[child_name.lower()] = host_name.lower()
+
+    def host_chain_names(self, unit_name: str) -> List[str]:
+        """Host-association chain of the current context's *unit_name*: the
+        direct host, then that host's host, and so on (innermost host first).
+
+        Empty for a top-level unit (no CONTAINS ancestor).  The direct host
+        is the explicit ``_current_host`` when the caller entered a CONTAINS
+        child scope with ``set_current_unit(..., host_name=...)`` — the
+        authoritative record for same-named children under different hosts
+        (a name-keyed child→host map would overwrite).  Otherwise it falls
+        back to the registered child→host map.
+
+        The chain is the single authoritative host-association fact — every
+        consumer (lookup, type resolution, ...) reads it from here instead
+        of re-deriving it from the HIR (single source of truth; AGENTS.md §5).
+        """
+        result: List[str] = []
+        seen: Set[str] = set()
+        cur = self._current_host or self._host_unit.get(unit_name.lower())
+        while cur and cur not in seen:
+            seen.add(cur)  # guard against a malformed cyclic host map
+            result.append(cur)
+            cur = self._host_unit.get(cur)
+        return result
+
+    def lookup_in_unit(self, unit_name: str, name: str) -> Optional[HirSymbol]:
+        """Look *name* up in *unit_name*'s OWN scope only (no host/global
+        fallback).
+
+        Host-association consumers read a host's locals through this
+        accessor instead of switching the current unit.
+        """
+        sc = self._unit_scope.get(unit_name.lower())
+        return sc.get(name.lower()) if sc else None
 
     def register_function(self, name: str) -> None:
         """Mark *name* as a subroutine/function/ENTRY.
@@ -119,14 +175,32 @@ class ScopedSymbolTable:
         procedure identity — the COMMON registration must not shadow the
         procedure (NASTRAN mis/ai.f, audit gate H007).  Non-COMMON globals
         (procedures, module variables, Cray pointers) stay visible: they are
-        legitimately cross-unit.  With no current unit set (layout /
-        cross-unit passes), returns the raw global scope.
+        legitimately cross-unit.
+
+        A CONTAINS child unit additionally resolves through the
+        host-association chain: the child's own scope, then each enclosing
+        host's scope (innermost host first), then the global scope — an
+        internal subprogram sees its host unit's locals (Fortran host
+        association).  The host chain keeps the same COMMON-member
+        exclusion as the global scope (storage layout, not resolution
+        entities).
+
+        With no current unit set (layout / cross-unit passes), returns the
+        raw global scope.
         """
         local = self.lookup_current(name)
         if local is not None:
             return local
         low = name.lower()
         if self._current_unit:
+            # Host association: an internal (CONTAINS) subprogram sees the
+            # enclosing host unit's locals.  A child-local declaration
+            # shadows the host's (lookup_current already returned it).
+            for host_name in self.host_chain_names(self._current_unit):
+                sym = self.lookup_in_unit(host_name, low)
+                if sym is not None and not (sym.is_common
+                                            and not sym.is_procedure):
+                    return sym
             sym = self._scopes[0].get(low)
             if sym is not None and not (sym.is_common
                                         and not sym.is_procedure):

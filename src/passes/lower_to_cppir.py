@@ -1473,7 +1473,11 @@ class LowerToCppIRPass(Pass):
         """Switch the lowering context to a CONTAINS child subprogram."""
         c_name = child_hu.name.lower()
         self._current_unit_name = c_name
-        ctx.global_symbols.set_current_unit(c_name)
+        # The child's direct host is the lowering context's current parent —
+        # passed explicitly so host-association lookup is exact even when a
+        # same-named child exists under another host (gap_same_name_contains).
+        ctx.global_symbols.set_current_unit(
+            c_name, host_name=self._current_parent_unit_name)
         self._current_optional_params = {
             hp.name.lower() for hp in child_hu.params if hp.is_optional}
         self._current_unit_param_names = {

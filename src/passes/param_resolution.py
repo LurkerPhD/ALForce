@@ -83,7 +83,8 @@ class ParamTypeResolutionPass(Pass):
             self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
             # Also resolve params for contained functions
             for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower())
+                gs.set_current_unit(child.name.lower(),
+                                    host_name=hu.name.lower())
                 self._resolve_unit_params(child, file_id, gs, impl_types, ctx)
 
         gs.set_current_unit(None)

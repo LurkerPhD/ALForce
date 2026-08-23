@@ -1,0 +1,5 @@
+# Only sub.f90 (the slice-calling unit) and callee.f90 (its callee) are
+# converted to C++; mod.f90 and driver.f90 stay native Fortran (mirrors
+# PARAM_CORDS_ACT_CORDS converted while MODEL_STUF / SHP2DQ stay native).
+sub.f90
+callee.f90

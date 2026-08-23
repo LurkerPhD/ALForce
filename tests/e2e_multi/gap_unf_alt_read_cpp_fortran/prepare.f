@@ -8,7 +8,8 @@ c     Two rounds so the C++/Fortran interleaved read happens twice.
       integer :: stime
       character(8) :: rtype
       stime = 12345
-      open(L1F, file='test.dat', status='replace', form='unformatted')
+      open(L1F, file='gap_unf_alt_read_cpp_fortran.dat',
+     &     status='replace', form='unformatted')
       write(L1F) stime
       rtype = 'RBE2    '
       write(L1F) rtype
@@ -17,7 +18,8 @@ c     Two rounds so the C++/Fortran interleaved read happens twice.
       write(L1F) rtype
       write(L1F) 402, 33, 654321, 30
       close(L1F)
-      open(L1F, file='test.dat', status='old', form='unformatted',
+      open(L1F, file='gap_unf_alt_read_cpp_fortran.dat',
+     &     status='old', form='unformatted',
      &     action='read', position='rewind')
       read(L1F) stime
       end

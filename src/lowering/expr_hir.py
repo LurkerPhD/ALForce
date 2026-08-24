@@ -1599,6 +1599,45 @@ def _elemental_call_args(raw_args, ctx, loop_var) -> list:
     return call_args
 
 
+def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
+                                    ctx: LowerContext) -> CppExpression:
+    """Elemental intrinsic with array args → f2c::ido implied-DO expansion.
+
+    Mirrors ``_lower_elemental_expr_call`` (user elemental procs) but emits
+    the runtime intrinsic call (``c_name``) with array args subscripted by
+    the loop variable.  The runtime has no ``arr<fstring<N>,ND>`` overload
+    for elemental string intrinsics like INDEX; the ido wrapper applies
+    the scalar overload elementwise.
+    """
+    from src.hir.nodes import HirVariable as _HirVar
+    gs = ctx.global_symbols
+    loop_var = CppVariableRef(name="_i")
+    array_size = _elemental_loop_size(raw_args, gs)
+    call_args = []
+    for a in raw_args:
+        if isinstance(a, _HirVar) and a.name:
+            sym = gs.get(a.name.lower())
+            if sym and sym.is_array:
+                call_args.append(CppFortranArrayRef(name=a.name,
+                                                   indices=[loop_var]))
+                continue
+        call_args.append(lower_expr(a, ctx) or CppLiteral(value="0"))
+    call_expr = CppFunctionCall(name=c_name, args=call_args, is_intrinsic=True)
+    lambda_body = CppLambdaExpr(
+        capture="&",
+        params=["int _i"],
+        body=call_expr,
+        return_type="auto",
+    )
+    return CppFunctionCall(
+        name=_rn("ido"),
+        args=[CppLiteral(value="1"),
+              CppLiteral(value=str(array_size)),
+              lambda_body],
+        is_intrinsic=True,
+    )
+
+
 def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower an elemental function call with array args → f2c::ido wrapper."""
     gs = ctx.global_symbols
@@ -1671,6 +1710,15 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
 
     c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+
+    # Elemental string intrinsic with array args — e.g. INDEX(char_array,
+    # 'ET') applies the search to EVERY element.  The runtime has scalar
+    # fstring/fstring_view overloads but no arr<fstring<N>,ND> overload, so
+    # the call must go through the same f2c::ido implied-DO expansion as
+    # user elemental procs (铁律 0: elemental semantics are the authority,
+    # not a per-intrinsic array overload).
+    if expr.name.upper() == "INDEX" and _has_array_arg(raw_args, ctx):
+        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
 
     # Inquiry intrinsics dispatch on the type of their argument, not its
     # value.  A bare C++ integer literal is always int (4 bytes), even under

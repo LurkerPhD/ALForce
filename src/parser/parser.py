@@ -643,6 +643,12 @@ class FortranParser(_ExprMixin):
                     cont = ASTNode(NodeType.CONTINUE)
                     cont.label = label
                     body.append(cont)
+            elif isinstance(stmt, DoLoop):
+                # "55 DO I=1,N" — the label sits ON the DO statement, a
+                # GOTO target that RESTARTS the loop.  It is a statement
+                # label, NOT the loop's terminal label (which the "else"
+                # below would conflate it with).
+                stmt.stmt_label = label
             else:
                 stmt.label = label
         if construct_name and isinstance(stmt, DoLoop):

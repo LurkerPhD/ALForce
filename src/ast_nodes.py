@@ -385,7 +385,8 @@ class DoLoop(ASTNode):
     end: Any = None
     step: Any = None
     body: list = field(default_factory=list)
-    label: int = 0
+    label: int = 0          # terminal label (DO 55 I=1,N — label-terminated)
+    stmt_label: int = 0     # label ON the DO statement (55 DO I=1,N — GOTO target)
     is_do_while: bool = False
     while_condition: Any = None
     construct_name: str = ""  # F90 construct name: "outer" in "outer: do i=1,5"

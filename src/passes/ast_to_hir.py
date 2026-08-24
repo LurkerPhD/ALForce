@@ -1153,6 +1153,7 @@ class FortranASTToHIRPass(Pass):
                 is_do_while=node.get("is_do_while", False),
                 while_condition=self._convert_expr(node.get("while_condition")),
                 terminal_label=label,
+                label=node.get("stmt_label", 0),   # statement label (restart target)
                 construct_name=node.get("construct_name", ""),
             )
 

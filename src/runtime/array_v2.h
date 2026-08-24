@@ -1006,6 +1006,51 @@ template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
 
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator>=(const arr<T,N>& a, S s) {
+    arr<f2c_logical, N> r;
+    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() >= static_cast<T>(s))
+              .template cast<f2c_logical>() * (-1);
+    r._dims = a.dims(); r._lb.fill(1); return r;
+}
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator<=(const arr<T,N>& a, S s) {
+    arr<f2c_logical, N> r;
+    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() <= static_cast<T>(s))
+              .template cast<f2c_logical>() * (-1);
+    r._dims = a.dims(); r._lb.fill(1); return r;
+}
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator==(const arr<T,N>& a, S s) {
+    arr<f2c_logical, N> r;
+    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() == static_cast<T>(s))
+              .template cast<f2c_logical>() * (-1);
+    r._dims = a.dims(); r._lb.fill(1); return r;
+}
+template<typename T, int N, typename S,
+         std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator!=(const arr<T,N>& a, S s) {
+    arr<f2c_logical, N> r;
+    r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() != static_cast<T>(s))
+              .template cast<f2c_logical>() * (-1);
+    r._dims = a.dims(); r._lb.fill(1); return r;
+}
+template<typename T, int N, typename S,
+         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
+template<typename T, int N, typename S,
+         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
+template<typename T, int N, typename S,
+         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
+template<typename T, int N, typename S,
+         std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+inline arr<f2c_logical, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
+
 // ── Vector subscript: gather elements at positions from idx array ──
 // Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
 template<typename T, int N>

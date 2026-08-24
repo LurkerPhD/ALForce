@@ -1094,7 +1094,12 @@ public:
         if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
         std::string nm;
         std::string position;  // current position state (REWIND/APPEND/ASIS)
-        std::string form;      // connection FORM= (FORMATTED/UNFORMATTED)
+        // Connection FORM= (FORMATTED/UNFORMATTED).  Default "FORMATTED":
+        // the ifort path has no form query before the fd-table scan, and
+        // the gfortran INQUIRE below overwrites this with the REAL answer
+        // for every connected unit (including nameless SCRATCH — verified
+        // gfortran answers "UNFORMATTED" for a SCRATCH UNFORMATTED unit).
+        std::string form = "FORMATTED";
         if (_gfortran_st_inquire) {
             char name_buf[512];
             memset(name_buf, ' ', sizeof(name_buf));
@@ -1258,8 +1263,16 @@ public:
             if (fp) {
                 f2c_flush_fortran_unit(unit);
                 long _pos = ftell(fp);
+                // Carry the form queried above (gfortran INQUIRE answers
+                // FORM= for nameless SCRATCH connections too): the fd-scan
+                // adoption is the SCRATCH path, and UnitInfo.form is the
+                // authority f2c::write/read auto-detection + INQUIRE(FORM=)
+                // read — dropping it here defaults a SCRATCH UNFORMATTED
+                // connection to "FORMATTED" (gap_unf_fortran_open_scratch_
+                // variant: converted INQUIRE(FORM=) must answer
+                // "UNFORMATTED" on an adopted SCRATCH unit).
                 _record_adopted_unit(unit, fp, _fd_path(cand_fd),
-                                     _pos >= 0 ? _pos : 0, false);
+                                     _pos >= 0 ? _pos : 0, false, form);
             }
         }
         // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is

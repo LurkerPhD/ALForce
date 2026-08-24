@@ -30,7 +30,7 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref
-from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR, f2c_len_type_name
+from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR, f2c_len_type_name, int_type_name
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR, F2C_LOGICAL_CTOR, F2C_DOUBLE_CTOR)
@@ -1870,6 +1870,7 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
     declaration, so the call site must pass it too — the same rule
     call_hir._callee_param_is_char applies.
     """
+    from src.abi.calling import hidden_len_safe_name
     # Hidden CHARACTER length parameter (collected, appended at end)
     if is_char_callee:
         if char_len > 0:

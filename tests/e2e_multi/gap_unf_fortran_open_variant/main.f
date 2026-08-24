@@ -1,0 +1,8 @@
+      PROGRAM MAIN
+      INTEGER N
+      N = 1000
+      OPEN(10, FILE='d.dat', FORM='UNFORMATTED', STATUS='REPLACE')
+      CALL WRITE_RECORDS(10, N)
+      CALL CHECK_FORM(10)
+      CLOSE(10)
+      END

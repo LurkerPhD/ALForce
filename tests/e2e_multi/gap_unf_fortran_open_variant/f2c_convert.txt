@@ -1,0 +1,3 @@
+# Files converted to C++ (main.f stays native Fortran → mixed build).
+writer.f
+checker.f

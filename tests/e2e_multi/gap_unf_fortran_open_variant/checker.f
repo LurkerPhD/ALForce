@@ -1,0 +1,6 @@
+      SUBROUTINE CHECK_FORM(UNT)
+      INTEGER UNT
+      CHARACTER*20 F
+      INQUIRE(UNT, FORM=F)
+      WRITE(*,*) 'FORM=', F
+      END

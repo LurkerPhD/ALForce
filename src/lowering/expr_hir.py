@@ -491,25 +491,36 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
 
 
 def param_global_is_bare_array(name: str, ctx: LowerContext) -> bool:
-    """True when *name* is THIS file's own PARAMETER array constant.
+    """True when *name* resolves — in the CURRENT unit — to a PARAMETER
+    array constant, which is emitted as a file-scope static bare C array.
 
     A PARAMETER array is emitted as a file-scope static bare C array
     (``static T name[N]`` — ``is_c_array=True`` in ``_build_param_globals``,
     because the ``{...}`` initializer list requires raw C array syntax).  It
     has no ``.data()`` member, so a whole-array actual argument must pass the
-    array name itself (which decays to the data pointer).  ``ctx.param_globals``
-    is the same authority the emitter reads, and the discriminator — a
-    ``CppArrayType`` with non-empty extents — is exactly the emitter's, so
-    argument classification can never diverge from emission
+    array name itself (which decays to the data pointer).
+
+    The scoped symbol table is the semantic authority: a PARAMETER is
+    program-unit scoped, so the bare-array classification holds only when
+    *name*'s symbol in THIS unit (its own scope, or a host unit via
+    association) is a PARAMETER array.  A same-named local array in another
+    unit is an independent entity and must pass ``.data()`` — the
+    project-wide ``ctx.param_globals`` name set cannot discriminate the two
+    (gap_param_global_name_shadow; the same lesson as
+    decl_hir._should_skip_implicit_decl / gap_parameter_global_conflict).
+    The type check (a ``CppArrayType`` with non-empty extents) mirrors the
+    emitter's ``is_c_array`` discriminator, so argument classification can
+    never diverge from emission
     (gap_param_array_data_call: ``idx.data()`` on ``static f2c_i4 idx[4]``).
     """
     if not name:
         return False
     from src.cpp_ir.cpp_types import CppArrayType as _CppArr
-    for _pn, _pt, _pi, _psrc in (ctx.param_globals or []):
-        if _pn == name.lower() and isinstance(_pt, _CppArr) and _pt.extents:
-            return True
-    return False
+    sym = ctx.global_symbols.get(name.lower())  # unit scope → host chain → global
+    if sym is None or not sym.is_parameter:
+        return False
+    pt = sym.cpp_type
+    return isinstance(pt, _CppArr) and bool(pt.extents)
 
 
 def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:

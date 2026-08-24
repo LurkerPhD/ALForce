@@ -88,8 +88,15 @@ struct F2cGfcStParameterInquire {
 
 // IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
 #define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
+#define F2C_IOPARM_INQUIRE_HAS_NUMBER (1 << 9)
 #define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
 #define F2C_IOPARM_INQUIRE_HAS_POSITION (1 << 18)
+// HAS_FILE answers INQUIRE(FILE=...): given a pathname, libgfortran
+// reports whether a connected unit owns that file and (with HAS_NUMBER)
+// which unit number — the runtime-side authority that lets the fd-table
+// scan tell "this fd belongs to another named unit" from "this fd is a
+// nameless SCRATCH connection" (gap_unf_scratch_rewind_cpp_read_2).
+#define F2C_IOPARM_INQUIRE_HAS_FILE   (1 << 14)
 
 extern "C" void _gfortran_st_inquire(F2cGfcStParameterInquire*) __attribute__((weak));
 
@@ -196,6 +203,55 @@ extern "C" int for_open(void* params, int unit, uint64_t flags,
 // the same unit does not hit the already_open path.
 extern "C" int for_close(void* params, int unit, uint64_t flags,
                          uint32_t* litpack, void* str_zone) __attribute__((weak));
+
+// ifort INQUIRE bridge — same internal ABI shape as for_open/for_close
+// (verified against ifort 2021.4 codegen, -O0): the compiler lowers
+// INQUIRE to for_inquire(params, unit, flags, litpack, str_zone) with
+// the SAME flags constant as for_open (0x12083a4ff03) and one 4-byte
+// descriptor per queried keyword in statement order (terminated by 1),
+// where descriptor = (keyword_id << 16) | type_code.  Type codes
+// verified by disassembly: 0x0310 = 4-byte value output (OPENED,
+// NAMED), 0x0438 = CHARACTER output (len+ptr pair in str_zone).
+// libifcore's INQUIRE answers the unit's NAME even for a SCRATCH
+// connection (named=.FALSE. yet NAME=/tmp/fortXXXXXX), unlike gfortran
+// which leaves the name blank — so the ifort adoption path can match
+// the runtime's own fd by inode exactly like a named file.
+// (gap_unf_scratch_rewind_cpp_read_2: ifort SCRATCH under a second
+// open file was ambiguous for the fd scan.)
+// Strong reference in MIXED builds: like flushqq_, the Fortran main
+// only pulls for_inquire into a static libifcore link when a Fortran
+// INQUIRE statement references it — a mixed program whose Fortran side
+// never INQUIREs would leave the weak symbol NULL and the SCRATCH
+// adoption silent (IOSTAT=29 on every read).
+#if defined(F2C_COMPILER_IFORT) && defined(F2C_MIXED_BUILD)
+extern "C" int for_inquire(void* params, int unit, uint64_t flags,
+                           uint32_t* litpack, void* str_zone);
+#else
+extern "C" int for_inquire(void* params, int unit, uint64_t flags,
+                           uint32_t* litpack, void* str_zone) __attribute__((weak));
+#endif
+
+// Query an ifort-runtime unit's NAME via the for_inquire bridge.
+// Returns false when no ifort runtime is linked or the unit is not
+// connected (NAME blank, iostat != 0).  The keyword descriptor
+// 0x2B0438 is NAME (keyword id 0x2B, character-output type 0x0438);
+// str_zone carries the [len, ptr] pair, mirroring the compiler's own
+// lowering of INQUIRE(UNIT=, NAME=).
+inline bool _ifort_inquire_name(int unit, std::string& out) {
+    if (!for_inquire) return false;
+    alignas(8) int64_t params[8] = {0};
+    uint32_t litpack[2] = {0x2B0438, 1};  // NAME descriptor + terminator
+    char name_buf[512];
+    memset(name_buf, ' ', sizeof(name_buf));
+    alignas(8) int64_t zone[2] = {(int64_t)sizeof(name_buf),
+                                  (int64_t)(intptr_t)name_buf};
+    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
+        return false;
+    size_t len = sizeof(name_buf);
+    while (len > 0 && (name_buf[len - 1] == ' ' || name_buf[len - 1] == '\0')) --len;
+    out.assign(name_buf, len);
+    return true;
+}
 
 // ── Fortran runtime FLUSH bridge ──
 // Both runtimes prefetch whole blocks on unformatted reads (observed
@@ -941,7 +997,7 @@ public:
             // the first READ(5).
             if (_unit5_sync_attempted) return;
             _unit5_sync_attempted = true;
-            int cand_fd = _scan_fortran_runtime_fd();
+            int cand_fd = _scan_fortran_runtime_fd(5);
             if (cand_fd >= 0) {
                 FILE* fp = _adopt_fortran_fd_fd(cand_fd);
                 if (fp) {
@@ -1061,7 +1117,7 @@ public:
                 // fd-table scan used for ifort: the one external regular
                 // file owned by the runtime right now is this unit's
                 // connection (ambiguous → keep the unit unknown).
-                int cand_fd = _scan_fortran_runtime_fd();
+                int cand_fd = _scan_fortran_runtime_fd(unit);
                 if (cand_fd >= 0)
                     fp = _adopt_fortran_fd_fd(cand_fd);
             }
@@ -1092,10 +1148,10 @@ public:
                 if (_gfortran_ftell_i8_sub)
                     _gfortran_ftell_i8_sub(&unit, &_logical_pos);
                 long _kpos = ftell(fp);
-                units_[unit] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
-                units_[unit].is_open = true;
-                units_[unit].is_adopted = true;
-                units_[unit].read_offset = _logical_pos >= 0 ? _logical_pos : (_kpos >= 0 ? _kpos : 0);
+                _record_adopted_unit(unit, fp, nm,
+                                     _logical_pos >= 0 ? _logical_pos
+                                                       : (_kpos >= 0 ? _kpos : 0),
+                                     false);
             }
             // INQUIRE named a real Fortran-owned file: a failed inode
             // adoption is a process-level anomaly, not a retryable state
@@ -1104,24 +1160,70 @@ public:
             _sync_attempted_units.insert(unit);  // settled (adopted or failed)
             return;
         }
-        // ifort path: descriptor-table scan (same heuristics as unit 5).
-        int cand_fd = _scan_fortran_runtime_fd();
+        // Nameless-connection / ifort path: a gfortran SCRATCH (empty
+        // INQUIRE name) falls through to here too; for ifort there is no
+        // gfortran-style INQUIRE bridge, but the INQUIRE statement's own
+        // entry (for_inquire) answers the unit's NAME — even for a SCRATCH
+        // connection (named=.FALSE. yet NAME= gives the real /tmp path,
+        // verified against ifort 2021.4).  Adopt the runtime's fd by
+        // inode like any named file; fall back to the descriptor-table
+        // scan (same heuristics as unit 5) when the unit is nameless or
+        // not connected.
+        std::string inq_name;
+        if (_ifort_inquire_name(unit, inq_name) && !inq_name.empty()) {
+            // Preconnected console names (mirror of the gfortran guard
+            // above): a unit still wired to the console must keep its
+            // default stream — never adopt a file that merely shares the
+            // name "stdout" etc.  Not cached, so a later Fortran
+            // OPEN(6, FILE=...) is still seen.
+            if (inq_name == "stdin" || inq_name == "stdout"
+                || inq_name == "stderr")
+                return;
+            FILE* fp = _adopt_fortran_fd(inq_name);
+            if (fp) {
+                f2c_flush_fortran_unit(unit);
+                long _pos = ftell(fp);
+                _record_adopted_unit(unit, fp, inq_name,
+                                     _pos >= 0 ? _pos : 0, true);
+                return;
+            }
+        }
+        // Preconnected console units (0/5/6) keep their default wiring when
+        // the runtime reports no redirect — never guess them from the fd
+        // table: an unrelated Fortran file left open by the program would
+        // become the "one external candidate" and swallow WRITE(6) output
+        // (gap_unf_scratch_rewind_cpp_read_2: after the SCRATCH unit is
+        // adopted, sidefile.bin was the only remaining fd and got adopted
+        // as unit 6).  Mirrors the gfortran nm.empty() guard above; also
+        // NOT cached, so a later Fortran OPEN(6, FILE=...) is still seen.
+        if (unit == 5 || unit == 6 || unit == 0) return;
+        int cand_fd = _scan_fortran_runtime_fd(unit);
         if (cand_fd >= 0) {
             FILE* fp = _adopt_fortran_fd_fd(cand_fd);
             if (fp) {
                 f2c_flush_fortran_unit(unit);
                 long _pos = ftell(fp);
-                units_[unit] = UnitInfo{fp, _fd_path(cand_fd),
-                                        "SEQUENTIAL", "FORMATTED", "OLD"};
-                units_[unit].is_open = true;
-                units_[unit].is_adopted = true;
-                units_[unit].read_offset = _pos >= 0 ? _pos : 0;
+                _record_adopted_unit(unit, fp, _fd_path(cand_fd),
+                                     _pos >= 0 ? _pos : 0, false);
             }
         }
         // The scan ran (possibly ambiguous): settle so the 1024-fd sweep is
         // not repeated on every get_fp() call.
         _sync_attempted_units.insert(unit);
 #endif
+    }
+
+    // Record an adopted Fortran-runtime connection in the unit registry
+    // (shared by the gfortran and ifort adoption paths).  settle=true
+    // also marks the sync as attempted so the 1024-fd sweep is not
+    // repeated on every get_fp() call.
+    void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
+                              int64_t read_off, bool settle) {
+        units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", "FORMATTED", "OLD"};
+        units_[unit].is_open = true;
+        units_[unit].is_adopted = true;
+        units_[unit].read_offset = read_off;
+        if (settle) _sync_attempted_units.insert(unit);
     }
 
     // Realign a shared (dup'd) stream's kernel file offset with the Fortran
@@ -1153,17 +1255,54 @@ public:
     // pathname a runtime INQUIRE reports may already be stale (the file
     // can have been unlinked/replaced while the fd stayed valid), so the
     // scan yields the fd itself, never a re-stat'ed path.
-    int _scan_fortran_runtime_fd() {
+    //
+    // `target_unit` (or -1 to disable) sharpens the scan for gfortran:
+    // a candidate fd whose file INQUIRE(FILE=) identifies as ANOTHER
+    // connected unit is a named file owned by that unit, not the
+    // nameless SCRATCH connection being adopted — exclude it.
+    // gap_unf_scratch_rewind_cpp_read_2: Fortran holds the SCRATCH unit
+    // AND a second named file open at once; without the exclusion the
+    // scan sees two candidates and keeps the unit unknown, so every
+    // converted READ reports IOSTAT=-1.  libgfortran cannot match the
+    // SCRATCH fd by INQUIRE(FILE=) (its pathname is a deleted temp, no
+    // connected unit claims it), so the nameless connection stays the
+    // one remaining candidate and is adopted.
+    int _scan_fortran_runtime_fd(int target_unit = -1) {
         int candidate = -1;
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
             if (_fd_owned_by_us(fd)) continue;  // C++ UnitManager's own file
+            if (target_unit >= 0 && _fd_is_other_named_unit(fd, target_unit))
+                continue;  // gfortran: another connected unit owns this file
             if (candidate != -1) return -1;  // ambiguous → keep unit unknown
             candidate = fd;
         }
         return candidate;
+    }
+
+    // gfortran-only: is `fd`'s file claimed by a connected unit OTHER
+    // than `target_unit`?  Asks the runtime itself (INQUIRE(FILE=...,
+    // OPENED=, NUMBER=)) rather than guessing from the pathname — the
+    // runtime is the authority on unit→file ownership.  A SCRATCH fd
+    // (open-time-unlinked temp) matches no unit and stays a candidate.
+    bool _fd_is_other_named_unit(int fd, int target_unit) {
+        if (!_gfortran_st_inquire) return false;  // ifort: no such query
+        std::string path = _fd_path(fd);
+        if (path.empty()) return false;
+        int32_t opened = 0, number = -1;
+        F2cGfcStParameterInquire iq;
+        memset(&iq, 0, sizeof(iq));
+        iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
+                        | F2C_IOPARM_INQUIRE_HAS_NUMBER
+                        | F2C_IOPARM_INQUIRE_HAS_FILE;
+        iq.opened = &opened;
+        iq.number = &number;
+        iq.file = const_cast<char*>(path.c_str());
+        iq.file_len = path.size();
+        _gfortran_st_inquire(&iq);
+        return opened && number != target_unit;
     }
 
     // Best-effort pathname of an open fd (from /proc/self/fd; may carry a

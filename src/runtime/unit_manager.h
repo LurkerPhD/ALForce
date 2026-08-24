@@ -89,6 +89,15 @@ struct F2cGfcStParameterInquire {
 // IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
 #define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
 #define F2C_IOPARM_INQUIRE_HAS_NUMBER (1 << 9)
+// HAS_ACCESS / HAS_FORM answer the connection's ACCESS= / FORM= value
+// strings.  An adopted (Fortran-opened) unit must carry its REAL form:
+// `f2c::write(u)` / `f2c::read(u)` auto-detect unformatted mode from
+// UnitInfo.form, and a hardcoded "FORMATTED" on an UNFORMATTED
+// connection fell into the list-directed constructor whose
+// construction-time flush_unf_buf() ran once per record (13M records
+// → per-record syscall, gap_unf_fortran_open TIMEOUT).
+#define F2C_IOPARM_INQUIRE_HAS_ACCESS (1 << 15)
+#define F2C_IOPARM_INQUIRE_HAS_FORM   (1 << 16)
 #define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
 #define F2C_IOPARM_INQUIRE_HAS_POSITION (1 << 18)
 // HAS_FILE answers INQUIRE(FILE=...): given a pathname, libgfortran
@@ -250,6 +259,30 @@ inline bool _ifort_inquire_name(int unit, std::string& out) {
     size_t len = sizeof(name_buf);
     while (len > 0 && (name_buf[len - 1] == ' ' || name_buf[len - 1] == '\0')) --len;
     out.assign(name_buf, len);
+    return true;
+}
+
+// Query an ifort-runtime unit's FORM= value via the for_inquire bridge
+// (FORM keyword descriptor 0x0F0438 — keyword id 0x0F, character-output
+// type 0x0438; verified by disassembling ifort's own lowering of
+// INQUIRE(UNIT=, FORM=), which emits exactly this descriptor in the
+// litpack).  An adopted unit's UnitInfo.form must reflect the real
+// connection: `f2c::write(u)` auto-detects UNFORMATTED mode from it,
+// and the hardcoded "FORMATTED" fallback broke buffered unformatted
+// writes on Fortran-opened units (see _sync_fortran_unit).
+inline bool _ifort_inquire_form(int unit, std::string& out) {
+    if (!for_inquire) return false;
+    alignas(8) int64_t params[8] = {0};
+    uint32_t litpack[2] = {0x0F0438, 1};  // FORM descriptor + terminator
+    char form_buf[64];
+    memset(form_buf, ' ', sizeof(form_buf));
+    alignas(8) int64_t zone[2] = {(int64_t)sizeof(form_buf),
+                                  (int64_t)(intptr_t)form_buf};
+    if (for_inquire(params, unit, 0x12083a4ff03, litpack, zone) != 0)
+        return false;
+    size_t len = sizeof(form_buf);
+    while (len > 0 && (form_buf[len - 1] == ' ' || form_buf[len - 1] == '\0')) --len;
+    out.assign(form_buf, len);
     return true;
 }
 
@@ -1061,6 +1094,7 @@ public:
         if (_sync_attempted_units.count(unit)) return;  // adopted / scan settled
         std::string nm;
         std::string position;  // current position state (REWIND/APPEND/ASIS)
+        std::string form;      // connection FORM= (FORMATTED/UNFORMATTED)
         if (_gfortran_st_inquire) {
             char name_buf[512];
             memset(name_buf, ' ', sizeof(name_buf));
@@ -1069,7 +1103,8 @@ public:
             memset(&iq, 0, sizeof(iq));
             iq.common.flags = F2C_IOPARM_INQUIRE_HAS_OPENED
                             | F2C_IOPARM_INQUIRE_HAS_NAME
-                            | F2C_IOPARM_INQUIRE_HAS_POSITION;
+                            | F2C_IOPARM_INQUIRE_HAS_POSITION
+                            | F2C_IOPARM_INQUIRE_HAS_FORM;
             iq.common.unit = unit;
             iq.opened = &opened;
             iq.name = name_buf;
@@ -1078,6 +1113,10 @@ public:
             memset(pos_buf, ' ', sizeof(pos_buf));
             iq.position = pos_buf;
             iq.position_len = sizeof(pos_buf);
+            char form_buf[32];
+            memset(form_buf, ' ', sizeof(form_buf));
+            iq.form = form_buf;
+            iq.form_len = sizeof(form_buf);
             _gfortran_st_inquire(&iq);
             // Not connected → keep retrying: a later Fortran OPEN may
             // connect the unit before the next converted I/O statement.
@@ -1088,6 +1127,18 @@ public:
             len = iq.position_len;
             while (len > 0 && pos_buf[len - 1] == ' ') --len;
             position.assign(pos_buf, len);
+            // Real FORM= of the connection: the authoritative answer for
+            // `f2c::write(u)` / `f2c::read(u)` auto-detection and for
+            // unformatted record-walking on BACKSPACE (rewind_target).
+            // INQUIRE always answers for a connected unit, so the
+            // fallback never kicks in on this path.
+            len = iq.form_len;
+            while (len > 0 && form_buf[len - 1] == ' ') --len;
+            form.assign(form_buf, len);
+            // Guard against an unexpected runtime answer: only the two
+            // legal values are meaningful, anything else keeps the
+            // pre-fix default.
+            if (form != "FORMATTED" && form != "UNFORMATTED") form = "FORMATTED";
             // Preconnected standard units point at the console → nothing to
             // adopt (stdin/stdout/stderr are already wired in init_defaults).
             // Do NOT cache: the Fortran side may redirect the unit later
@@ -1151,7 +1202,7 @@ public:
                 _record_adopted_unit(unit, fp, nm,
                                      _logical_pos >= 0 ? _logical_pos
                                                        : (_kpos >= 0 ? _kpos : 0),
-                                     false);
+                                     false, form);
             }
             // INQUIRE named a real Fortran-owned file: a failed inode
             // adoption is a process-level anomaly, not a retryable state
@@ -1183,8 +1234,12 @@ public:
             if (fp) {
                 f2c_flush_fortran_unit(unit);
                 long _pos = ftell(fp);
+                // FORM= comes from the same for_inquire bridge (keyword
+                // descriptor 0x0F0438); a failed query keeps the default
+                // "FORMATTED" UnitInfo (pre-fix behavior).
+                _ifort_inquire_form(unit, form);
                 _record_adopted_unit(unit, fp, inq_name,
-                                     _pos >= 0 ? _pos : 0, true);
+                                     _pos >= 0 ? _pos : 0, true, form);
                 return;
             }
         }
@@ -1218,8 +1273,9 @@ public:
     // also marks the sync as attempted so the 1024-fd sweep is not
     // repeated on every get_fp() call.
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
-                              int64_t read_off, bool settle) {
-        units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", "FORMATTED", "OLD"};
+                              int64_t read_off, bool settle,
+                              const std::string& form = "FORMATTED") {
+        units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", form, "OLD"};
         units_[unit].is_open = true;
         units_[unit].is_adopted = true;
         units_[unit].read_offset = read_off;

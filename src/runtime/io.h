@@ -1907,6 +1907,8 @@ struct inquire_unit_builder {
     int   blank_len    = 0;
     char* formatted_    = nullptr;
     int   formatted_len = 0;
+    char* form_         = nullptr;
+    int   form_len      = 0;
     int*  recl_    = nullptr;
     int*  nextrec_ = nullptr;
     iostat_var iostat_ptr_;
@@ -1941,6 +1943,7 @@ struct inquire_unit_builder {
     inquire_unit_builder& direct(char* buf, int len) { direct_ = buf; direct_len = len; return *this; }
     inquire_unit_builder& blank(char* buf, int len)  { blank_ = buf; blank_len = len; return *this; }
     inquire_unit_builder& formatted(char* buf, int len) { formatted_ = buf; formatted_len = len; return *this; }
+    inquire_unit_builder& form(char* buf, int len)      { form_ = buf; form_len = len; return *this; }
     template<typename T>
     inquire_unit_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
@@ -2007,6 +2010,16 @@ struct inquire_unit_builder {
             auto& info3 = units().get_info(unit);
             std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
             _inq_copy(formatted_, formatted_len, val);
+        }
+        if (form_ && form_len > 0) {
+            // FORM= of the connection, from UnitInfo.form — the same
+            // authority `f2c::write(u)` / `f2c::read(u)` auto-detection
+            // reads, so an adopted UNFORMATTED unit answers "UNFORMATTED"
+            // (gap_unf_fortran_open_variant).  Uppercase-normalized like
+            // the access_/direct_ derivations above.
+            std::string f = units().get_info(unit).form;
+            for (auto& c : f) c = toupper((unsigned char)c);
+            _inq_copy(form_, form_len, (f == "UNFORMATTED") ? "UNFORMATTED" : "FORMATTED");
         }
         if (iostat_ptr_.is_bound()) {
             iostat_ptr_.assign(_ok ? 0 : 5001);

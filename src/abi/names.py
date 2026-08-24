@@ -31,3 +31,14 @@ def real_cast_type_name(width: int) -> str:
     ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_real8>``.
     """
     return f"static_cast<f2c_real{width}>"
+
+
+def complex_ctor_name(is_double: bool) -> str:
+    """C++ runtime COMPLEX constructor name for a COMPLEX literal.
+
+    ``(1.0, 2.0)`` → ``f2c_complex(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
+    ``f2c_dcomplex(...)``.  The runtime complex type names are the ABI
+    authority here (type_mapping's COMPLEX/DOUBLE COMPLEX base map); this
+    helper is the single place lowering asks for the literal ctor name.
+    """
+    return "f2c_dcomplex" if is_double else "f2c_complex"

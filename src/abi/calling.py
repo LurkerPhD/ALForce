@@ -50,6 +50,16 @@ def is_hidden_len_param(p) -> bool:
     return bool(getattr(p, "name", "").startswith("_f2c_len_"))
 
 
+def hidden_len_safe_name(raw_name: str) -> str:
+    """Name of the resolved hidden-CHARACTER-length slot for *raw_name*.
+
+    ``_f2c_len_<name>_safe`` — the safe (per-call) resolved length slot
+    the runtime fills for an unknown/assumed CHARACTER callee.  The
+    spelling is owned here; consumers must not re-concatenate it (铁律 6d).
+    """
+    return f"_f2c_len_{raw_name}_safe"
+
+
 def param_void_ptr_name(p, used_names: set = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""
     if p.name:

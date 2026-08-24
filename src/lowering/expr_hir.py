@@ -31,7 +31,8 @@ from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slic
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
-from src.abi.names import int_cast_type_name, real_cast_type_name
+from src.abi.names import (int_cast_type_name, real_cast_type_name,
+                           complex_ctor_name, F2C_REAL_CTOR)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -231,7 +232,7 @@ def _get_hollerith_template_type(expr) -> str:
             name = cpp_type.name or ""
             if name:
                 return name
-    return "f2c_integer"
+    return F2C_INTEGER_CTOR
 
 
 def _strip_kind_suffix(v: str) -> str:
@@ -254,8 +255,7 @@ def _lower_char_literal(value) -> CppStringLiteral:
 def _lower_complex_literal(value, lit_type: str, ctx) -> CppExpression:
     """Lower a COMPLEX literal to ``f2c_complex(real, imag)``."""
     if isinstance(value, list) and len(value) >= 2:
-        func_name = "f2c_dcomplex" if lit_type == "DOUBLE_COMPLEX" \
-            else "f2c_complex"
+        func_name = complex_ctor_name(lit_type == "DOUBLE_COMPLEX")
         re_expr = lower_expr(value[0], ctx)
         im_expr = lower_expr(value[1], ctx)
         if re_expr and im_expr:
@@ -697,7 +697,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
 
 def _lower_optional_param_ref(name, ctx) -> CppExpression:
     """Lower an OPTIONAL param reference as an inline void* deref cast."""
-    from src.abi.calling import param_void_ptr_name as _pvn
+    from src.abi.calling import param_void_ptr_name as _pvn, hidden_len_safe_name
     from src.abi.mangle import safe_ident as _si
     from src.cpp_ir.nodes import CppParam as _CppParam
     from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
@@ -705,7 +705,7 @@ def _lower_optional_param_ref(name, ctx) -> CppExpression:
     if sym and sym.cpp_type:
         target_type = _emit_type_str(sym.cpp_type)
     else:
-        target_type = "f2c_integer"  # fallback; actual type unknown
+        target_type = F2C_INTEGER_CTOR  # fallback; actual type unknown
     ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0),
                               is_void_ptr=True))
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
@@ -1708,7 +1708,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             a_name = a.name.lower() if hasattr(a, 'name') else None
             if a_name and a_name in ctx.optional_params:
                 # Use void* pointer name (_p_<name>) directly
-                from src.abi.calling import param_void_ptr_name as _pvn
+                from src.abi.calling import param_void_ptr_name as _pvn, hidden_len_safe_name
                 from src.abi.mangle import safe_ident as _si
                 from src.cpp_ir.nodes import CppParam as _CppParam
                 from src.cpp_ir.cpp_types import CppFundamentalType as _CFT
@@ -1892,7 +1892,7 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
                     hidden_len_args.append(CppLiteral(value=str(cpp_len)))
                 elif _is_unit_param(ea.name.lower(), ctx):
                     hidden_len_args.append(CppVariableRef(
-                        name=f"_f2c_len_{ea.name.lower()}_safe"))
+                        name=hidden_len_safe_name(ea.name.lower())))
                 else:
                     hidden_len_args.append(CppLiteral(value="0"))
             else:
@@ -1940,13 +1940,13 @@ def _lower_entry_call(name: str, args_with_len, ctx: LowerContext) -> CppExpress
 
 def _lower_func_ptr_call(name: str, args_with_len, ctx: LowerContext) -> CppExpression:
     """Function pointer parameter → call through its void* slot."""
-    from src.abi.calling import param_void_ptr_name as _pvn
+    from src.abi.calling import param_void_ptr_name as _pvn, hidden_len_safe_name
     from src.cpp_ir.nodes import CppParam as _CppParam
     from src.cpp_ir.expressions import CppFunctionPtrCall
     ptr_name = _pvn(_CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
     # Determine return type from the function's declared type
     sym = ctx.global_symbols.get(name)
-    ret_type = "f2c_real"  # Fortran default (I-N → integer, else real)
+    ret_type = F2C_REAL_CTOR  # Fortran default real fallback
     if sym and sym.cpp_type:
         ret_type = _emit_type_str(sym.cpp_type)
     return CppFunctionPtrCall(

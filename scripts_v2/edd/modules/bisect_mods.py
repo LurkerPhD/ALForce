@@ -425,7 +425,8 @@ def bisect_batch_build(ctx) -> str:
         ctx.build_ok, ctx.output, ctx.fail_details, ctx.bench_elapsed = \
             build.build_and_bench(ctx, clean=False,
                                   prev_converted=ctx.prev_converted,
-                                  incremental_override=False)
+                                  incremental_override=False,
+                                  keep_going=False)
     finally:
         ctx.stem_status = saved_status
     ctx.bisect_log_seq += 1
@@ -799,7 +800,8 @@ def bisect_baseline(ctx) -> str:
         if k in ctx.stem_status:
             ctx.stem_status[k] = st.STATE_PASS
     try:
-        ok, output, fail_details, _elapsed = build.build_and_bench(ctx)
+        ok, output, fail_details, _elapsed = build.build_and_bench(
+            ctx, keep_going=False)
     finally:
         ctx.stem_status = saved_status
     bc = count.BenchCounts.parse(output)

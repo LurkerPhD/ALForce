@@ -50,7 +50,8 @@ def _purge_stale_module_files(ctx) -> None:
 
 
 def build_and_bench(ctx, clean: bool = False, prev_converted=None,
-                    incremental_override=None) -> tuple[bool, str, str, float]:
+                    incremental_override=None,
+                    keep_going: bool = True) -> tuple[bool, str, str, float]:
     """Build the current mixed tree and run the benchmark suite.
 
     Returns ``(ok, output, fail_details, bench_elapsed)``.
@@ -91,7 +92,7 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     bench_start = time.monotonic()
     bench_output, bench_ok = bench.run_benchmark_suite(
         exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,
-        keep_going=True)
+        keep_going=keep_going)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
 

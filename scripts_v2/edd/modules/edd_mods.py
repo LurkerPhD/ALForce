@@ -329,7 +329,7 @@ def stem_reconcile_setup(ctx) -> str:
 def stem_build_bench(ctx) -> str:
     log.reset_step_ts()
     ctx.build_ok, ctx.output, ctx.fail_details, ctx.bench_elapsed = \
-        build.build_and_bench(ctx)
+        build.build_and_bench(ctx, keep_going=False)
     ctx.log_path = build.write_stem_log(ctx, ctx.key, ctx.output)
     ctx.n_processed += 1
     return NEXT

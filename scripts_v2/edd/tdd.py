@@ -42,19 +42,23 @@ def build_task(entry: todo_v2.Entry, root: Path) -> str:
 # ── Post-checks ───────────────────────────────────────────────
 def git_guard_check(root: Path, entry: todo_v2.Entry,
                     head_before: str) -> list[str]:
-    """Script-side git guard: no commit, tests/ untouched, src/ changed.
+    """Script-side git guard: no commit, tests/ not weakened, src/ changed.
 
     Returns error list (empty = ok).
+
+    ``tests/`` policy: MODIFYING or DELETING an existing test is forbidden
+    (weakening).  ADDING a new (untracked) test file is ALLOWED — that is
+    the fixer's discriminating variant (a new test that a proxy fix would
+    fail on, committed separately via commit-gap).
     """
     errs: list[str] = []
     if git_head(root) != head_before:
         errs.append('agent made a git commit — forbidden')
     gs = git_status_all(root)
     t = gs['by_type']
-    tests_dirty = (t['modified']['tests']['all'] + t['untracked']['tests']['all']
-                   + t['deleted']['tests']['all'])
-    if tests_dirty:
-        errs.append(f'tests/ was modified: {tests_dirty[:10]}')
+    tests_weakened = (t['modified']['tests']['all'] + t['deleted']['tests']['all'])
+    if tests_weakened:
+        errs.append(f'tests/ was modified/deleted: {tests_weakened[:10]}')
     src_dirty = t['modified']['src']['all'] + t['untracked']['src']['all']
     if not src_dirty:
         errs.append('no src/ changes found')

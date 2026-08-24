@@ -187,14 +187,15 @@ def check_git_guard(ctx) -> str:
         for e in errs:
             log.action(f"{e}", action=Action.FAIL)
         gs = git_status_all(ctx.root)
-        tests_dirty = (gs['by_type']['modified']['tests']['all']
-                       + gs['by_type']['untracked']['tests']['all'])
-        if tests_dirty:
-            log.action(f"restoring tests/ ...", action=Action.WARN)
+        # Restore only MODIFIED/DELETED tests (weakening).  Untracked test
+        # files are the fixer's NEW discriminating variants — preserve them
+        # for the commit_gap_variant step.
+        tests_weakened = (gs['by_type']['modified']['tests']['all']
+                          + gs['by_type']['deleted']['tests']['all'])
+        if tests_weakened:
+            log.action(f"restoring modified/deleted tests/ ...", action=Action.WARN)
             from git_utils import git_checkout
-            git_checkout(ctx.root, ['tests/'])
-            from ..gap import cleanup_invalid_tests
-            cleanup_invalid_tests(set(tests_dirty))
+            git_checkout(ctx.root, list(tests_weakened))
         return _retry_reopen(ctx)   # guard failure — entry stays open, retry
     return NEXT
 
@@ -254,6 +255,34 @@ def commit_src(ctx) -> str:
     return NEXT
 
 
+@register
+def commit_gap_variant(ctx) -> str:
+    """Commit the fixer's NEW (untracked) discriminating-variant test files.
+
+    The fixer may ADD test files (a variant a proxy fix would fail on) but
+    never modify/delete existing ones (git_guard_check).  This step commits
+    any untracked tests/ files left by the fix as a ``gap:`` commit — the
+    test-side half of the fix, matching the one-commit-one-layer rule.
+    """
+    gs = git_status_all(ctx.root)
+    untracked_tests = gs['by_type']['untracked']['tests']['all']
+    if not untracked_tests:
+        return NEXT
+    from git_utils import git_commit, git_config_user_name
+    me = git_config_user_name(ctx.root)
+    agent_name = agent_mod.agent_name(ctx.args.agent)
+    msg = f"gap: {ctx.entry.id} — discriminating variant"
+    rc, out = git_commit(ctx.root, untracked_tests, msg,
+                         author=f"{me}/{agent_name}")
+    if rc == 0:
+        log.action(f"git commit gap variant: {msg} "
+                   f"({len(untracked_tests)} file(s))", action=Action.COMMIT)
+    else:
+        log.action(f"git commit gap variant failed: {out[-200:]}",
+                   action=Action.COMMIT)
+    return NEXT
+
+
 # ── flow factory ──────────────────────────────────────────────
 def tdd_flow(args) -> list:
     """TDD flow: fix every open todo_v2 entry, looping until none remain.
@@ -282,7 +311,8 @@ def tdd_flow(args) -> list:
               'selector': entry_kind,
               'cases': {'unit': ['unit_pytest'],
                         'default': ['verify_regression']}},
-             'verify_full_regression',
-             'commit_src',
-         ]},
+              'verify_full_regression',
+              'commit_src',
+              'commit_gap_variant',
+          ]},
     ]

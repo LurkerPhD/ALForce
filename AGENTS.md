@@ -410,7 +410,7 @@ files exist at any moment; everything else is committed.
 | After error-to-test  | Agent must not modify`src/`, NASTRAN source, `build_nastran/`, or existing `tests/` files | `_git_status_all()` → Verify A block (rollback + retry) |
 | Invalid test cleanup | All`gap_{stem}*` files removed on verify fail                                                 | Glob cleanup in retry loop + after exhaustion              |
 | Gap commit           | Only`tests/gap_{stem}*` files are committed                                                   | `git add` scoped to gap paths                            |
-| After tdd            | `tests/` must be unchanged (tdd only touches `src/`)                                        | `_git_status_all()` check, rollback if dirty             |
+| After tdd            | `tests/` must not be modified/deleted (no weakening); **NEW variant test files allowed** — the fixer's discriminating variant, committed separately via `commit_gap_variant` | `git_guard_check` rejects modified/deleted, preserves untracked |
 | Fix commit           | Only`src/` changes are committed                                                              | `git add` scoped to `src/` paths                       |
 | Reconvert            | Triggered automatically when`src/` content changes                                            | `_snapshot_src_files()` mtime diff                       |
 

@@ -533,17 +533,31 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
 def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple[str, List[dict]]:
     """Resolve and inline INCLUDE directives in preprocessed text.
 
+    Nested includes are expanded recursively (a .inc may itself
+    ``INCLUDE``/#include another file) with a chain-based cycle guard —
+    the C preprocessor's nested-``#include`` semantics are the authority.
+    The previous single-level pass left an inner directive verbatim in the
+    preprocessed text (gap_preproc_nested_include).
+
     Returns (new_text, included_file_infos) where included_file_infos is a
     list of dicts with keys: included_path, resolved_path.
     """
     source_dir = os.path.dirname(os.path.abspath(filepath))
     resolved = []
-    lines = text.split("\n")
-    new_lines = []
 
-    for line in lines:
-        inc_path = _resolve_include_line(line, source_dir, include_dirs)
-        if inc_path:
+    def _inline_lines(lines, chain) -> List[str]:
+        out: List[str] = []
+        for line in lines:
+            inc_path = _resolve_include_line(line, source_dir, include_dirs)
+            if not inc_path:
+                out.append(line)
+                continue
+            abs_inc = os.path.abspath(inc_path)
+            if abs_inc in chain:
+                # include cycle (A includes B includes A) — stop; keep the
+                # directive rather than loop forever.
+                out.append(line)
+                continue
             try:
                 with open(inc_path, "r", encoding="utf-8", errors="replace") as f:
                     inc_text = f.read()
@@ -553,24 +567,23 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
                     "resolved_path": inc_path,
                     "content": inc_text,
                 })
-                # Insert included content, preserving empty line count
                 inc_lines = inc_text.split("\n")
                 # Strip trailing empty line from inc_lines (the file may or may not
                 # end with a newline — the split produces a trailing '' for files
                 # that end with '\n')
                 if inc_lines and inc_lines[-1] == '':
                     inc_lines = inc_lines[:-1]
-                new_lines.extend(inc_lines)
+                out.extend(_inline_lines(inc_lines, chain | {abs_inc}))
             except (OSError, IOError) as e:
                 # If include file can't be read, keep the original line
                 resolved.append({
                     "resolved_path": None,
                     "error": str(e),
                 })
-                new_lines.append(line)
-        else:
-            new_lines.append(line)
+                out.append(line)
+        return out
 
+    new_lines = _inline_lines(text.split("\n"), set())
     return "\n".join(new_lines), resolved
 
 

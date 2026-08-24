@@ -48,6 +48,20 @@
 
 namespace f2c {
 
+// Array-shaped operand for slice_view arithmetic: any type exposing data()
+// (element pointer) and capacity() (element count) — f2c::arr<T,N> (incl.
+// the FLAT arr<T,1> an f2c::arr multi-range slice returns) and
+// f2c::arr<T,N>::slice_proxy (the 1-D slice view).  All pack elements in
+// the same column-major order as slice_view::to_arr(), so slice_view's
+// array-operand operators can consume them with a single flat loop.
+template <typename A, typename = void>
+struct _is_arr_operand : std::false_type {};
+template <typename A>
+struct _is_arr_operand<A,
+                       std::void_t<decltype(std::declval<const A&>().data()),
+                                   decltype(std::declval<const A&>().capacity())>>
+    : std::true_type {};
+
 // Forward declaration of the fixed-length Fortran string element type — the
 // CHARACTER-array LEN overload below parameterizes fortran_array by
 // fstring<N> but needs only its (compile-time) length N, not its definition;
@@ -279,31 +293,114 @@ struct fortran_array {
         friend arr<T, R> operator/(const slice_view& a, const slice_view& b) {
             return a.to_arr() / b.to_arr();
         }
-        template <typename S>
+        // Scalar operands only — an array operand must never fall into the
+        // scalar overload (static_cast<T>(arr) is invalid); the
+        // array-operand overloads below are selected instead.
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator+(const slice_view& a, S s) {
             return a.to_arr() + static_cast<T>(s);
         }
-        template <typename S>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator-(const slice_view& a, S s) {
             return a.to_arr() - static_cast<T>(s);
         }
-        template <typename S>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator*(const slice_view& a, S s) {
             return a.to_arr() * static_cast<T>(s);
         }
-        template <typename S>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator/(const slice_view& a, S s) {
             return a.to_arr() / static_cast<T>(s);
         }
-        template <typename S>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator+(S s, const slice_view& a) {
             return static_cast<T>(s) + a.to_arr();
         }
-        template <typename S>
+        template <typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
         friend arr<T, R> operator*(S s, const slice_view& a) {
             return static_cast<T>(s) * a.to_arr();
         }
+
+        // ── Array-operand arithmetic (mixed slice expressions) ──
+        // A whole-section expression mixing a native-Fortran descriptor
+        // array with a converted f2c::arr lowers to ``slice_view op arr``
+        // (either direction): f2c::arr's multi-range slice is a FLAT
+        // column-major arr<T,1> (and its 1-D slice a slice_proxy) while
+        // this view keeps its shape, so no single arr<T,N> overload
+        // matches.  Every array representation packs elements in the same
+        // column-major order as this view's to_arr(), so the flat
+        // element-wise loop below is shape-exact and the result keeps this
+        // view's shape (arr<T,R>) — the mirror of the
+        // slice_view op slice_view overloads.
+        template <typename A, typename Op,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        arr<T, R> _arr_binop(const A& b, Op op) const {
+            arr<T, R> av = to_arr();
+            arr<T, R> r(av.dims());
+            const T* ap = av.data();
+            const auto* bp = b.data();
+            for (int i = 0; i < av.capacity(); ++i)
+                r.data()[i] = op(ap[i], static_cast<T>(bp[i]));
+            return r;
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator+(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](T x, T y) { return x + y; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator-(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](T x, T y) { return x - y; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator*(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](T x, T y) { return x * y; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator/(const slice_view& a, const A& b) {
+            return a._arr_binop(b, [](T x, T y) { return x / y; });
+        }
+        // Reversed direction: the array operand is on the left of the
+        // operator (``krot(:,:) - ke(:,:)`` → arr<T,1> - slice_view).
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator+(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](T x, T y) { return y + x; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator-(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](T x, T y) { return y - x; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator*(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](T x, T y) { return y * x; });
+        }
+        template <typename A,
+                  std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+        friend arr<T, R> operator/(const A& b, const slice_view& a) {
+            return a._arr_binop(b, [](T x, T y) { return y / x; });
+        }
     };
+
+    // ── 1-D slice: fixed range parameter (mirror of f2c::arr::slice) ──
+    // A rank-1 section ``a(lo:hi)`` lowers to ``a.slice({lo, hi})`` — a
+    // brace-init-list, exactly the call shape f2c::arr's 1-D slice takes.
+    // The variadic all-range template below cannot deduce its R... from a
+    // braced list, so the fixed parameter binds it implicitly (range is an
+    // aggregate with range(int, int)); ``slice(f2c::range{...})`` still
+    // prefers this non-template overload with identical behavior.  This
+    // keeps the descriptor's slice call convention identical to arr's, so
+    // one mixed expression (``ke(1:n) + v1(1:n)``) compiles on both sides.
+    template <int M = Rank, std::enable_if_t<M == 1, int> = 0>
+    slice_view<1> slice(range r) {
+        range rs[1] = {r};
+        return slice_view<1>(this, rs);
+    }
 
     // ── All-range slice: one variadic template (any rank up to Rank) ──
     template<typename... R,

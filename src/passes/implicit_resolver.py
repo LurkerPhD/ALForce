@@ -29,6 +29,7 @@ from src.hir.nodes import (
 )
 from src.hir.implicit import (
     _DEFAULT_IMPLICIT,
+    collect_implicit_rules,
 )
 from src.intrinsics import intrinsic_module_entity
 
@@ -282,20 +283,8 @@ class ImplicitResolverPass(Pass):
 
     @staticmethod
     def _collect_implicit_rules(hu) -> tuple:
-        """Collect IMPLICIT rules from HIR declarations."""
-        rules = dict(_DEFAULT_IMPLICIT)
-        is_implicit_none = False
-        for stmt in hu.body:
-            if not isinstance(stmt, HirDeclaration):
-                continue
-            if stmt.var_type == "IMPLICIT":
-                ir = stmt.implicit_rules
-                if isinstance(ir, (list, dict)) and len(ir) == 0:
-                    is_implicit_none = True
-                    rules = {}
-                elif isinstance(ir, dict) and ir:
-                    rules.update(ir)
-        return rules, is_implicit_none
+        """Collect IMPLICIT rules from HIR declarations (single shared walk)."""
+        return collect_implicit_rules(hu)
 
     @staticmethod
     def _collect_declared_names(hu) -> tuple:

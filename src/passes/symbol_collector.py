@@ -56,7 +56,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.cpp_ir.emitter import emit_abi_func_name
-from src.hir.implicit import default_implicit_rules
+from src.hir.implicit import default_implicit_rules, collect_implicit_rules
 
 
 class SymbolCollectorPass(Pass):
@@ -253,12 +253,12 @@ class SymbolCollectorPass(Pass):
             self._register_function_symbols(hu, uname)
 
     def _collect_implicit_rules(self, hu) -> None:
-        """Collect this unit's IMPLICIT declaration rules."""
-        # ── Collect IMPLICIT rules ──
-        self._implicit_rules = default_implicit_rules()
-        for stmt in hu.body:
-            if isinstance(stmt, HirDeclaration) and stmt.var_type == "IMPLICIT":
-                self._implicit_rules.update(stmt.implicit_rules)
+        """Collect this unit's IMPLICIT declaration rules (shared walk)."""
+        # Shared single traversal in src/hir/implicit.py.  This consumer
+        # keeps the DEFAULT rules even under IMPLICIT NONE: the rules here
+        # are only a last-resort fallback for declared-but-untyped names.
+        rules, _is_none = collect_implicit_rules(hu)
+        self._implicit_rules = rules or default_implicit_rules()
 
     def _pre_register_external_symbols(self, hu) -> None:
         """Pre-register EXTERNAL-declared names in the global scope."""

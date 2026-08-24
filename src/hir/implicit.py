@@ -35,6 +35,35 @@ def default_implicit_rules() -> Dict[str, str]:
     return dict(_DEFAULT_IMPLICIT)
 
 
+def collect_implicit_rules(hu) -> tuple:
+    """Walk a unit's IMPLICIT declarations once — shared authority.
+
+    Returns ``(rules, is_implicit_none)``.  ``rules`` starts from the F77
+    defaults and applies every explicit IMPLICIT statement; an ``IMPLICIT
+    NONE`` clears it (``is_implicit_none=True``).  Consumers:
+      - implicit_resolver — the unit's ACTUAL rules (NONE clears).
+      - symbol_collector — default-rule fallback for declared-but-untyped
+        names (keeps defaults when NONE, via ``rules or default`` at the
+        call site).
+    The single traversal lives here (the src/hir/params.py precedent) so
+    no pass re-implements the walk.
+    """
+    from src.hir.nodes import HirDeclaration
+    rules = default_implicit_rules()
+    is_implicit_none = False
+    for stmt in hu.body:
+        if not isinstance(stmt, HirDeclaration):
+            continue
+        if stmt.var_type == "IMPLICIT":
+            ir = stmt.implicit_rules
+            if isinstance(ir, (list, dict)) and len(ir) == 0:
+                is_implicit_none = True
+                rules = {}
+            elif isinstance(ir, dict) and ir:
+                rules.update(ir)
+    return rules, is_implicit_none
+
+
 def default_implicit_base(name: str) -> str:
     """F77 default implicit type (base string) for a variable name.
 

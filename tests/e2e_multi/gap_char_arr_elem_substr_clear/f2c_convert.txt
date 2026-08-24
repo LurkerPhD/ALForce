@@ -1,0 +1,10 @@
+# mod.f90 and bd_like.f90 go through deepf2c together — mirrors the MYSTRAN
+# pipeline run where MODEL_STUF.f03 (module) is already converted before
+# BD_CPENTA.f90 (current stem), so the ETYPE symbol is known to be an array
+# (no statement-function misjudgement).  driver.f90 stays native Fortran.
+# Only bd_like.cpp participates in the C++ executable; mod.f90 is compiled
+# natively to provide the module symbol (same mixed layout as MYSTRAN where
+# MODEL_STUF.h declares extern fortran_array while the module variable is
+# defined by the native-fortran-compiled module object).
+mod.f90
+bd_like.f90

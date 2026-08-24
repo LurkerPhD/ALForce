@@ -17,6 +17,7 @@ Populates:
 
 from __future__ import annotations
 import os
+import re
 from typing import Dict, List, Tuple, Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
@@ -988,7 +989,11 @@ class ModuleUsePass(Pass):
                     var_type = stmt.var_type or ""
                     if var_type.upper().startswith("TYPE(") \
                             and var_type.upper().endswith(")"):
-                        var_type = f"TYPE({var_type[5:-1].strip().lower()})"
+                        # Inner name extraction — no magic indices on the
+                        # TYPE(...) spelling.
+                        _tname = re.match(r'TYPE\((.*)\)', var_type, re.I)
+                        if _tname:
+                            var_type = f"TYPE({_tname.group(1).strip().lower()})"
                     try:
                         cpp_type = fortran_to_cpp_type(
                             FortranType.from_decl(var_type, stmt.kind,

@@ -237,6 +237,15 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
         # view's .size() so the callee's resolve_len restores the length.
         second_arg = CppFunctionCall(
             name=f"{arg_expr.safe_name}.size", args=[])
+    elif _is_array_elem_var(ea):
+        # Assumed-length CHARACTER array element
+        # (CHARACTER(LEN=*) :: A(N) element) as the actual: its length is
+        # a runtime value, not the compile-time 0 the classifier can
+        # resolve — pass the ELEMENT VIEW's .size() (Fortran
+        # LEN(A(I))), so the callee's resolve_len restores it.  A true
+        # CHARACTER(LEN=0) element yields .size() == 0, so the
+        # empty-string case stays correct.
+        second_arg = CppMethodCall(target=arg_expr, method="size", args=[])
     return wrapped, second_arg
 
 

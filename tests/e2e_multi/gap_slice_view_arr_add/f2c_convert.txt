@@ -1,0 +1,7 @@
+# All three files converted to C++ so the mixed-slice expression
+# (module fortran_array slice_view + local arr slice) reproduces in
+# sub.cpp; mod.cpp defines the module array storage, driver.cpp the
+# entry point.
+mod.f90
+sub.f90
+driver.f90

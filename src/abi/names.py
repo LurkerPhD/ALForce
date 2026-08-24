@@ -12,3 +12,22 @@ F2C_INTEGER_CTOR = "f2c_integer"
 F2C_REAL_CTOR = "f2c_real"
 F2C_DOUBLE_CTOR = "f2c_double"
 F2C_LOGICAL_CTOR = "f2c_logical"
+
+
+def int_cast_type_name(width: int) -> str:
+    """C++ static_cast target for a kind-parameterized INTEGER intrinsic.
+
+    ``INT(x, 8)`` → ``static_cast<f2c_i8>``.  The kind-suffixed ABI integer
+    type name (``f2c_i<width>``) is owned here; lowering builds the cast
+    call name from this single authority (铁律 6c — never re-spell the
+    f2c_i width naming in lowering).
+    """
+    return f"static_cast<f2c_i{width}>"
+
+
+def real_cast_type_name(width: int) -> str:
+    """C++ static_cast target for a kind-parameterized REAL intrinsic.
+
+    ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_real8>``.
+    """
+    return f"static_cast<f2c_real{width}>"

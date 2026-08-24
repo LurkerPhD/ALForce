@@ -255,13 +255,6 @@ def test_no_intrinsic_table_value_keying():
     ``FORTRAN_INTRINSIC_TO_C``.  A table value can be renamed (proof:
     ``"LEN": "strlen"`` → ``"f2c::len"``) and the branch silently dies.
     """
-    # Known backlog — INT(x,KIND) cast-family metadata refactor pending;
-    # prefix-inspects the static_cast<...> C++ spelling from the table.
-    ALLOWED = {
-        "lowering/expr_hir.py:1689",
-        "lowering/expr_hir.py:1693",
-        "lowering/expr_hir.py:1695",
-    }
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
         for pyfile in _get_py_files(layer):
@@ -269,11 +262,10 @@ def test_no_intrinsic_table_value_keying():
             for lineno, line in enumerate(text.splitlines(), 1):
                 if re.search(r'c_name\s*==\s*"|c_name\.startswith\("', line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
-    new = [v for v in violations if v.split(":")[0] + ":" + v.split(":")[1] not in ALLOWED]
-    assert not new, (
+    assert not violations, (
         f"Intrinsic special-cases must key on the Fortran name, not the "
-        f"resolved table value (铁律 6c).  New violations:\n"
-        + "\n".join(new)
+        f"resolved table value (铁律 6c).  Violations:\n"
+        + "\n".join(violations)
     )
 
 
@@ -310,19 +302,21 @@ def test_no_abi_convention_prefix_matching():
     Consumers must call the exposed helpers (is_hidden_len_param /
     is_equiv_buffer_name / is_retbuf_name), not re-encode the prefix.
     """
-    ALLOWED = {
-        "lowering/equiv_hir.py:41",   # is_equiv_buffer_name — the owner
-        "lowering/expr_hir.py:1987",  # is_retbuf_name — the owner
+    # The owners' own helper bodies are the single place the prefix lives.
+    # Matched by content so line shifts don't break the guard.
+    ALLOWED_BODY = {
+        "return name.startswith(\"_f2c_equiv_\")",   # equiv_hir.is_equiv_buffer_name
+        "return name.startswith(\"_f2c_retbuf_\")",  # expr_hir.is_retbuf_name
+        "return bool(getattr(p, \"name\", \"\").startswith(\"_f2c_len_\"))",
     }
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
         for pyfile in _get_py_files(layer):
             text = pyfile.read_text()
             for lineno, line in enumerate(text.splitlines(), 1):
-                if '.startswith("_f2c_' in line:
+                if '.startswith("_f2c_' in line and line.strip() not in ALLOWED_BODY:
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
-    new = [v for v in violations if v.split(":")[0] + ":" + v.split(":")[1] not in ALLOWED]
-    assert not new, (
+    assert not violations, (
         f"No ABI-convention prefix matching (铁律 6d) — use the naming "
-        f"owner's helper.  New violations:\n" + "\n".join(new)
+        f"owner's helper.  Violations:\n" + "\n".join(violations)
     )

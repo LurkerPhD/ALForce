@@ -31,6 +31,7 @@ from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slic
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
+from src.abi.names import int_cast_type_name, real_cast_type_name
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1681,19 +1682,22 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             for a in args_exprs
         ]
 
-    # INT(x, KIND) — the kind selector picks the cast target type; it is NOT
-    # a second cast operand (rendering ``static_cast<T>(x, kind)`` is a C++
-    # comma expression that compiles to the wrong value).  Resolve the kind
-    # from an intrinsic-module selector (C_INT → 4), a literal, or a named
-    # constant, then retype the cast.
-    if c_name and c_name.startswith("static_cast<") and len(raw_args) >= 2:
+    # INT(x, KIND) / FLOAT(x, KIND) — the kind selector picks the cast target
+    # type; it is NOT a second cast operand (rendering ``static_cast<T>(x,
+    # kind)`` is a C++ comma expression that compiles to the wrong value).
+    # Resolve the kind from an intrinsic-module selector (C_INT → 4), a
+    # literal, or a named constant, then retype the cast.  Keyed on the
+    # Fortran intrinsic name (铁律 6c), not the resolved table value; the
+    # kind-suffixed cast target spelling comes from abi/names.
+    _CAST_INTRINSICS = ("INT", "IFIX", "IDINT", "FLOAT")
+    if expr.name.upper() in _CAST_INTRINSICS and len(raw_args) >= 2:
         kind_val = _intrinsic_kind_arg(raw_args[1], ctx)
         if kind_val is not None:
             args_exprs = [args_exprs[0]]
-            if c_name.startswith("static_cast<f2c_i"):
-                c_name = f"static_cast<f2c_i{kind_val}>"
-            elif c_name.startswith("static_cast<f2c_real"):
-                c_name = f"static_cast<f2c_real{kind_val}>"
+            if expr.name.upper() in ("INT", "IFIX", "IDINT"):
+                c_name = int_cast_type_name(kind_val)
+            else:
+                c_name = real_cast_type_name(kind_val)
 
     # PRESENT intrinsic: pass the void* pointer directly, not the dereferenced
     # typed reference (which doesn't exist for optional params).  Keyed on the

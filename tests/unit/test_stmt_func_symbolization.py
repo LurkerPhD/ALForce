@@ -51,7 +51,11 @@ class TestStmtFuncSymbolization:
     def test_sidecar_set_still_populated(self):
         ctx = _make_ctx_with_stmt_func()
         StatementFunctionPass().run(ctx, {})
-        assert "f" in ctx.stmt_func_names
+        gs = ctx.global_symbols
+        gs.set_current_unit("p")
+        sym = gs.lookup_current("f")
+        assert sym is not None and sym.is_stmt_func is True
+        gs.set_current_unit(None)
 
     def test_array_target_not_marked(self):
         # A known-array target must not be mis-detected as a statement function.
@@ -65,5 +69,9 @@ class TestStmtFuncSymbolization:
         ctx.global_symbols.declare_current("a", type("A", (), {"is_array": True})())
         ctx.global_symbols.set_current_unit(None)
         StatementFunctionPass().run(ctx, {})
-        assert "a" not in ctx.stmt_func_names
+        gs = ctx.global_symbols
+        gs.set_current_unit("p")
+        sym = gs.lookup_current("a")
+        assert sym is None or getattr(sym, 'is_stmt_func', False) is False
+        gs.set_current_unit(None)
         assert stmt.is_stmt_func is False

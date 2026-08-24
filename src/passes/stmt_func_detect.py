@@ -19,7 +19,8 @@ before ``f(x) = ...``), so we do NOT require the name to be undeclared.
 
 After this pass:
   - Affected HirAssignment nodes have ``is_stmt_func = True``
-  - ``ctx.stmt_func_names`` contains the set of statement function names
+  - statement function names are marked ``is_stmt_func`` on unit-scope
+    symbols and collected per-unit during lowering (self._stmt_func_names)
   - Each statement function name is registered as a symbol with
     ``is_stmt_func=True`` and ``stmt_func_params`` (audit finding #3), so the
     function's category and dummy-argument list are queryable from the symbol
@@ -37,7 +38,7 @@ class StatementFunctionPass(Pass):
     """Detect Fortran statement functions and mark them on HirAssignment nodes.
 
     Input:  ctx.hir_units (typed HIR nodes)
-    Output: same (side effect: HirAssignment.is_stmt_func, ctx.stmt_func_names,
+    Output: same (side effect: HirAssignment.is_stmt_func, symbol is_stmt_func,
     plus statement-function symbols registered in the unit scope)
     """
 
@@ -46,7 +47,7 @@ class StatementFunctionPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
-    produces: Set[str] = {"stmt_func_names", "hir_units", "global_symbols"}
+    produces: Set[str] = {"hir_units", "global_symbols"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         h_units = ctx.hir_units or []
@@ -73,10 +74,7 @@ class StatementFunctionPass(Pass):
                 stmt_func_names.add(name)
                 self._symbolize_stmt_func(s, name, gs)
 
-        # Store in context for lowering to use
         gs.set_current_unit(None)
-        ctx.stmt_func_names = stmt_func_names
-
         return PassResult.success(input_data)
 
     def _is_stmt_func_assignment(self, s, gs) -> bool:

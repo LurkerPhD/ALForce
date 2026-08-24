@@ -329,7 +329,7 @@ class ForwardDeclPass(Pass):
         # (ctx._external_fwd_decls is keyed by source path — a file emits one
         # declaration per name).  Same-file multi-unit name collisions (unit A
         # defines stmt func F while unit B calls an external F) fall back to
-        # first-unit-wins; the pre-existing project-wide ctx.stmt_func_names
+        # first-unit-wins
         # set was wrong across ALL files, so per-file is strictly closer to
         # Fortran semantics.
         #

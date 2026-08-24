@@ -288,7 +288,7 @@ class LowerToCppIRPass(Pass):
     requires: Set[str] = {
         "hir_units", "global_symbols", "common_blocks_ir", "file_common_blocks", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
-        "stmt_func_names", "implicit_types", "module_vars", "module_use_map",
+        "implicit_types", "module_vars", "module_use_map",
         "module_proc_map", "module_rename_map", "module_visibility",
         "external_module_use", "external_struct_defs",
         "_external_fwd_decls", "format_labels",
@@ -2854,7 +2854,7 @@ class LowerToCppIRPass(Pass):
         if is_stmt_func:
             name = stmt.target.name.lower()
             self._stmt_func_names.add(name)
-            self._lctx_cache_dirty = True  # ctx.stmt_func_names must refresh
+            self._lctx_cache_dirty = True  # per-unit stmt_func set must refresh
 
         # Pre-process: function return value renaming for direct assignments
         # The HIR-level lowering handles the rest

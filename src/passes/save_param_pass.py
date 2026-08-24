@@ -78,26 +78,34 @@ class SaveParamPass(Pass):
         return bare_save
 
     def _mark_bare_save_locals(self, hu, ctx) -> None:
-        """Mark all of the unit's locals SAVE (bare SAVE statement)."""
-        unit_name = hu.name.lower() if hu.name else ""
+        """Mark all of the unit's locals SAVE (bare SAVE statement).
+
+        Read the unit-scope symbol table (the authority) exactly like
+        ``_mark_fno_automatic_save`` — the HIR declaration walk misses
+        implicitly-typed locals (never-declared names referenced in the
+        body), which a bare SAVE must save too.  The scope holds params,
+        COMMON members and USE-imported names as well; they are filtered
+        exactly as the -fno-automatic sibling does.
+        """
         param_names = {p.name.lower() for p in hu.params if p.name}
+        entry_param_names = {
+            ep.name.lower() for e in hu.entries for ep in e.params if ep.name
+        }
+        unit_name = hu.name.lower() if hu.name else ""
         result_name = hu.result_name.lower() if hu.result_name else ""
-        local_var_names = set()
-        for stmt in hu.body:
-            if not isinstance(stmt, HirDeclaration):
-                continue
-            if stmt.is_meta:
-                continue
-            for sym in stmt.variables:
-                vname = sym.name.lower()
-                if vname:
-                    local_var_names.add(vname)
-        local_var_names -= param_names
-        local_var_names.discard(unit_name)
-        local_var_names.discard(result_name)
-        for vname in local_var_names:
-            sym = ctx.global_symbols.get(vname)
+        unit_key = (hu.file_id, hu.name.lower())
+        use_imported = set((ctx.module_use_map or {}).get(unit_key, []))
+        use_imported |= set((ctx.external_module_use or {}).get(
+            unit_key, {}).keys())
+        for vname in ctx.global_symbols.current_scope_keys():
+            sym = ctx.global_symbols.lookup_current(vname)
             if sym is None:
+                continue
+            if vname in param_names or vname in entry_param_names:
+                continue
+            if vname in use_imported:
+                continue  # module-defined — never a unit-local SAVE
+            if vname == unit_name or vname == result_name:
                 continue
             if sym.is_parameter or sym.is_common or sym.is_external:
                 continue

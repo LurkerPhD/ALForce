@@ -89,7 +89,7 @@ def _replace_hollerith_tokens(fmt: str) -> str:
         result = result[:start] + chars + result[after_h + count:]
     return result
 
-def _finalize_hollerith_format(result: str) -> str:
+def _finalize_hollerith_format(result: str, original: str) -> str:
     """Strip one outer paren pair, preserve pure numbers, quote plain strings."""
     # Strip ONE outer pair of parentheses
     if result.startswith('(') and result.endswith(')'):
@@ -97,9 +97,13 @@ def _finalize_hollerith_format(result: str) -> str:
     else:
         inner = result
 
-    # If the result is purely a number (from 1H1 → 1), preserve original
+    # If the content is purely a number (from ``1H1`` → ``1``), the
+    # converted form collides with a format repeat count (``(1)`` prints
+    # nothing).  Keep the ORIGINAL ``nH`` form so the runtime H-format
+    # parser prints the digit — the runtime is the authority for nH
+    # content (铁律 0).
     if inner.lstrip('-').isdigit():
-        return result
+        return original
 
     # If there are still format edit descriptors, return as quoted string
     has_fmt = bool(re.search(r'\d+[ifedalgx]|[ifedalg]\d+', inner, re.IGNORECASE))
@@ -135,7 +139,7 @@ def convert_hollerith_format(fmt: str) -> str:
             return fmt
 
     result = _replace_hollerith_tokens(fmt)
-    return _finalize_hollerith_format(result)
+    return _finalize_hollerith_format(result, fmt)
 
 
 # ═══════════════════════════════════════════════════════════════════

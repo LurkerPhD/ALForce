@@ -1,0 +1,2 @@
+# Only checker.f is converted to C++; main.f stays native Fortran → mixed build.
+checker.f

@@ -32,7 +32,7 @@ from src.lowering.unit_hir import finalize_params
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
-from src.abi.calling import needs_hidden_char_len
+from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
 
 
 def _collect_var_refs(node, out: Set[str]) -> None:
@@ -417,8 +417,8 @@ def _entry_body_start(hu, body_index) -> int:
 
 def _finalize_entry_params(entry_params, ename, ctx) -> list:
     """Move hidden ``_f2c_len_`` params last, then pad to max call args."""
-    entry_params = ([p for p in entry_params if not p.name.startswith("_f2c_len_")]
-                    + [p for p in entry_params if p.name.startswith("_f2c_len_")])
+    entry_params = ([p for p in entry_params if not is_hidden_len_param(p)]
+                    + [p for p in entry_params if is_hidden_len_param(p)])
     finalize_params(entry_params, ename, ctx)
     return entry_params
 
@@ -670,7 +670,7 @@ def _emit_entry_equiv_aliases(b: _EntryBuild) -> None:
     if not b.equiv_groups:
         return
     _seed_entry_equiv_bases(b)
-    from src.lowering.equiv_hir import emit_equiv_aliases
+    from src.lowering.equiv_hir import emit_equiv_aliases, is_equiv_buffer_name
     _redirected, _static_inited = emit_equiv_aliases(
         b.entry_body, b.equiv_groups,
         b.entry_declared,
@@ -692,7 +692,7 @@ def _emit_entry_equiv_aliases(b: _EntryBuild) -> None:
     # and keep the views bound to the file-scope buffer.
     b.entry_body = [s for s in b.entry_body
                     if not (isinstance(s, CppVarDecl)
-                            and s.name.startswith('_f2c_equiv_')
+                            and is_equiv_buffer_name(s.name)
                             and isinstance(s.type, CppArrayType)
                             and s.type.is_c_array)]
 

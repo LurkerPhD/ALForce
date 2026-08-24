@@ -39,6 +39,17 @@ def needs_hidden_char_len(is_assumed_char: bool, cpp_type) -> bool:
     return isinstance(cpp_type, CppStringType) and cpp_type.length > 0
 
 
+def is_hidden_len_param(p) -> bool:
+    """True when a param is the hidden CHARACTER length slot.
+
+    The generated slot is named ``_f2c_len_<name>`` (this module owns the
+    convention — see the module docstring).  Consumers must call this
+    helper instead of prefix-matching the name (铁律 6d): the spelling is a
+    single authority here, not re-encoded at every ENTRY/unit-hir site.
+    """
+    return bool(getattr(p, "name", "").startswith("_f2c_len_"))
+
+
 def param_void_ptr_name(p, used_names: set = None) -> str:
     """Return the void* parameter name (with _p_ prefix)."""
     if p.name:

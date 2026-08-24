@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import needs_hidden_char_len
@@ -1273,7 +1273,7 @@ class LowerToCppIRPass(Pass):
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope."""
         if not equiv_groups:
             return body, set()
-        from src.lowering.equiv_hir import emit_equiv_aliases, \
+        from src.lowering.equiv_hir import emit_equiv_aliases, is_equiv_buffer_name, \
             _common_anchored_names
         _, static_data_inited = emit_equiv_aliases(
             body, equiv_groups, declared,
@@ -1354,7 +1354,7 @@ class LowerToCppIRPass(Pass):
         _new_body = []
         _hoisted_names: set = set()
         for _s in body:
-            if isinstance(_s, CppVarDecl) and _s.name.startswith('_f2c_equiv_'):
+            if isinstance(_s, CppVarDecl) and is_equiv_buffer_name(_s.name):
                 _init_s = _s.init_expr.render() \
                     if _s.init_expr is not None else ""
                 file_static_vars.append(CppGlobalVar(
@@ -2074,16 +2074,15 @@ class LowerToCppIRPass(Pass):
                     if '(' in dinit.lstrip():
                         continue  # skip — will remain in body
                 has_nonzero_init = s.init_expr is not None \
-                    and s.init_expr.render() not in ("", "{0}")
+                    and not is_zero_init(s.init_expr)
                 if has_data_init or has_nonzero_init:
                     save_vars_with_init.add(s.name.lower())
                 # Collect F90 declaration init values for redundant-assignment
                 # removal.
                 if has_nonzero_init and not has_data_init and s.init_expr is not None:
-                    r = s.init_expr.render()
-                    if r not in ("", "{0}") \
+                    if not is_zero_init(s.init_expr) \
                             and s.name.lower() not in local_data_inits_early:
-                        save_var_init_vals[s.name.lower()] = r
+                        save_var_init_vals[s.name.lower()] = s.init_expr.render()
         # Remove shared var declarations from main body
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl)

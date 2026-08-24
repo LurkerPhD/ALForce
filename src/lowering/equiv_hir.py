@@ -30,6 +30,17 @@ from src.type_mapping import fstring_type_name, ARR_TEMPLATE
 ALIGNAS_CHAR_BUF = 16
 
 
+def is_equiv_buffer_name(name: str) -> bool:
+    """True for a synthetic EQUIVALENCE storage buffer (``_f2c_equiv_*``).
+
+    The buffer spelling is owned here (this module generates it — see
+    ``_f2c_equiv_<root>`` at the buffer emission sites).  Consumers must
+    call this helper instead of prefix-matching the name (铁律 6d) so the
+    naming convention has a single authority.
+    """
+    return name.startswith("_f2c_equiv_")
+
+
 def _prepare_equiv_groups(equiv_groups, symtab):
     """Reorder/sort EQUIVALENCE groups and compute alias metadata.
 

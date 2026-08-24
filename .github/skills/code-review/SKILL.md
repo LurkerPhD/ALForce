@@ -54,10 +54,14 @@ user-invocable: true
   ```
 
 ### 🔴 铁律 6 — 不对渲染文本做 regex 匹配
-- **检测模式：** `.render()` 后紧跟 `re.match()` / `re.search()` / `re.findall()`。正确做法是用 `isinstance` 判断 CppIR 节点
+- **检测模式：** `.render()` 后紧跟 `re.match()` / `re.search()` / `re.findall()`，以及
+  `.render()` 输出参与**等值/包含判断**（`.render() not in ("", "{0}")`、`.render() == "..."`）。
+  正确做法是用 `isinstance` / 结构化谓词判断 CppIR 节点（如 `.render() not in ("", "{0}")`
+  应改为 `is_zero_init(expr)` 谓词，检查 `CppLiteral(value="0")` / 空节点，绝不比对渲染文本）。
 - **检测命令：**
   ```bash
   grep -nE '\.render\(\).*re\.(match|search|findall|sub)' src/ --include="*.py"
+  grep -nE '\.render\(\)\s*(not )?in \(|\.render\(\)\s*==' src/ --include="*.py"
   ```
 
 ### 🔴 铁律 6b — 不对类型 name 文本做子串判断 / 不把 C++ 语法拼进类型 name
@@ -78,6 +82,28 @@ user-invocable: true
   grep -rnE "'[a-z_]+' in .*\.type\.name" src/ --include="*.py"
   grep -rnE "Cpp(Fundamental|Named)Type\(f?\"[^\"]*[&*<]" src/ --include="*.py"
   python3 -m pytest tests/unit/test_type_name_judgment_guards.py -q
+  ```
+
+### 🔴 铁律 6c — 内建特判键在 Fortran 内建名上，不键在解析后的 C++ 运行时名上
+- **检测模式：** `c_name == "strlen"`、`c_name == "present_"`、`c_name == "f2c::reshape"`、
+  `c_name.startswith("static_cast<")` —— 分支键用 `FORTRAN_INTRINSIC_TO_C` **解析后的运行时值**。
+  正确做法：用 Fortran 内建名（`expr.name.upper() == "PRESENT"`）。表值一旦改名
+  （实证：`"LEN": "strlen"` → `"f2c::len"`，`c_name == "strlen"` 分支**静默死亡**），
+  键在表值上的分支会无声失效。
+- **检测命令：**
+  ```bash
+  grep -rnE 'c_name\s*==\s*"|c_name\.startswith\("' src/lowering/ --include="*.py"
+  ```
+
+### 🔴 铁律 6d — 不按 ABI 命名约定的文本前缀匹配
+- **检测模式：** `name.startswith("_f2c_len_")`、`name.startswith("_f2c_equiv_")` ——
+  用运行时变量名的前缀约定反推其语义角色。正确做法：在生成处打标记属性
+  （`CppParam.is_hidden_len` / `CppVarDecl.is_equiv_buffer`），或在拥有命名约定的模块
+  （`src/abi/calling.py` / `src/lowering/equiv_hir.py`）暴露 `is_hidden_len_param()` /
+  `is_equiv_buffer_name()` 帮助函数，消费方调用它——命名约定只有一个权威。
+- **检测命令：**
+  ```bash
+  grep -rnE '\.startswith\("_f2c_' src/lowering/ src/passes/ --include="*.py"
   ```
 
 ### 🔴 铁律 7 — 不静默吞异常

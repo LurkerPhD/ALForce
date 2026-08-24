@@ -603,6 +603,24 @@ class CppInitializerList(CppExpression):
         return "{" + ", ".join(vals) + "}"
 
 
+def is_zero_init(expr) -> bool:
+    """True for a trivial zero/empty initializer.
+
+    Structured replacement for render-output text judgments (铁律 6):
+    matches the empty render (None / empty literal) and the single-zero
+    brace-init (an initializer list of one zero literal).  Any other node
+    is a non-trivial initializer.
+    """
+    if expr is None:
+        return True
+    if isinstance(expr, CppLiteral):
+        return expr.value in ("", "0")
+    if isinstance(expr, CppInitializerList):
+        return all(isinstance(e, CppLiteral) and e.value in ("", "0")
+                   for e in expr.elements)
+    return False
+
+
 @dataclass
 class CppParenExpr(CppExpression):
     """Parenthesized expression: (expr)."""

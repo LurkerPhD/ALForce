@@ -17,7 +17,7 @@ from src.cpp_ir.expressions import (
     CppF2CAbiCall, CppArrayRef, CppStringLiteral,
     CppMemberAccess, CppSubstringRef, CppSliceRef, CppSliceRange,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
-    CppReinterpretCast, CppStringLen, CppFortranArrayRef,
+    CppReinterpretCast, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
 )
 from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
@@ -1695,20 +1695,10 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             elif c_name.startswith("static_cast<f2c_real"):
                 c_name = f"static_cast<f2c_real{kind_val}>"
 
-    # strlen special case: CHARACTER*(*) → .len()
-    if c_name == "strlen":
-        if raw_args:
-            a_expr = raw_args[0]
-            a_name = a_expr.name.lower() if hasattr(a_expr, 'name') else None
-            if a_name:
-                a_sym = ctx.global_symbols.get(a_name)
-                if a_sym and a_sym.is_assumed_char:
-                    return CppStringLen(inner=lower_expr(a_expr, ctx) or CppVariableRef(name=a_name))
-        return CppFunctionCall(name="strlen", args=args_exprs, is_intrinsic=True)
-
     # PRESENT intrinsic: pass the void* pointer directly, not the dereferenced
-    # typed reference (which doesn't exist for optional params).
-    if c_name == "present_":
+    # typed reference (which doesn't exist for optional params).  Keyed on the
+    # Fortran intrinsic name (铁律 6c) — the resolved table value may change.
+    if expr.name.upper() == "PRESENT":
         present_args = []
         for i, a in enumerate(raw_args):
             a_name = a.name.lower() if hasattr(a, 'name') else None
@@ -1722,7 +1712,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
                 present_args.append(CppVariableRef(name=ptr_name))
             else:
                 present_args.append(args_exprs[i])
-        return CppFunctionCall(name="present_", args=present_args, is_intrinsic=True)
+        return CppFunctionCall(name=c_name, args=present_args, is_intrinsic=True)
 
     if c_name:
         # Rank-generic RESHAPE: derive the result rank R from the
@@ -1985,6 +1975,16 @@ def _char_ret_temp_name(name: str, ctx: LowerContext) -> str:
     n = ctx.char_ret_temp_counter
     ctx.char_ret_temp_counter = n + 1
     return f"_f2c_retbuf_{name}_{n}"
+
+
+def is_retbuf_name(name: str) -> bool:
+    """True for a CHARACTER-return temporary buffer (``_f2c_retbuf_*``).
+
+    The spelling is owned here (this module generates it).  Consumers
+    (stmt_hir) call this helper instead of prefix-matching the name
+    (铁律 6d) so the naming convention has a single authority.
+    """
+    return name.startswith("_f2c_retbuf_")
 
 
 def _char_ret_prelude(pending) -> List[CppStatement]:

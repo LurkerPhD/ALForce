@@ -308,12 +308,12 @@ def _lower_func_ret_call(stmt, ctx) -> Optional[List[CppStatement]]:
     if not isinstance(stmt.target, HirVariable):
         return None
     lhs_name = stmt.target.name.lower()
-    from src.lowering.expr_hir import _call_args_exprs, _lower_user_call
+    from src.lowering.expr_hir import _call_args_exprs, _lower_user_call, is_retbuf_name
     call_expr = _lower_user_call(
         callee, _call_args_exprs(stmt.value.args), ctx,
         ret_target_name=lhs_name)
     if isinstance(call_expr, CppVariableRef) \
-            and call_expr.name.startswith("_f2c_retbuf_"):
+            and is_retbuf_name(call_expr.name):
         # Array-valued function whose element type does not match the LHS:
         # the call wrote a temporary buffer (pending_char_ret flushes the
         # declaration + call before this statement); copy it into the LHS

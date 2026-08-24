@@ -15,7 +15,7 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
 )
 from src.abi.mangle import safe_ident
-from src.abi.calling import needs_hidden_char_len
+from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
 from src.lowering.expr_hir import mangle_external_module_extents
 
 
@@ -104,7 +104,7 @@ def finalize_params(params: list, name: str, ctx) -> list:
     """
     # Set default values for trailing char len params
     for pi in range(len(params) - 1, -1, -1):
-        if params[pi].name.startswith("_f2c_len_"):
+        if is_hidden_len_param(params[pi]):
             params[pi].default_value = "-1"
         else:
             break

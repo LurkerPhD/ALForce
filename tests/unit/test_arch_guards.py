@@ -243,3 +243,86 @@ def test_no_hardcoded_f2c_runtime_strings():
         f"(铁律 2) — route through intrinsics.py / type_mapping.py.  "
         f"Violations:\n" + "\n".join(violations)
     )
+
+
+# ── Guard 11: Intrinsic special-cases key on the Fortran name ──
+
+def test_no_intrinsic_table_value_keying():
+    """Ironclad 6c — no ``c_name == "..."`` / ``c_name.startswith("...")``.
+
+    Intrinsic special-cases must key on the Fortran intrinsic identity
+    (``expr.name.upper()``), never on the C++ runtime value resolved from
+    ``FORTRAN_INTRINSIC_TO_C``.  A table value can be renamed (proof:
+    ``"LEN": "strlen"`` → ``"f2c::len"``) and the branch silently dies.
+    """
+    # Known backlog — INT(x,KIND) cast-family metadata refactor pending;
+    # prefix-inspects the static_cast<...> C++ spelling from the table.
+    ALLOWED = {
+        "lowering/expr_hir.py:1689",
+        "lowering/expr_hir.py:1693",
+        "lowering/expr_hir.py:1695",
+    }
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if re.search(r'c_name\s*==\s*"|c_name\.startswith\("', line):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    new = [v for v in violations if v.split(":")[0] + ":" + v.split(":")[1] not in ALLOWED]
+    assert not new, (
+        f"Intrinsic special-cases must key on the Fortran name, not the "
+        f"resolved table value (铁律 6c).  New violations:\n"
+        + "\n".join(new)
+    )
+
+
+# ── Guard 12: No .render() output comparison (extended 铁律 6) ──
+
+def test_no_render_output_comparison():
+    """Ironclad 6 — no ``.render()`` output in equality/inclusion tests.
+
+    Extends the regex guard: ``.render() not in ("", "{0}")`` and
+    ``.render() == "..."`` are the same second-source-of-truth judgment as
+    regex-on-render.  Use structured predicates (``is_zero_init`` etc.).
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if re.search(r"\.render\(\)\s*(not )?in \(|\.render\(\)\s*==", line) \
+                        and not line.strip().startswith("#"):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"No .render() output comparison (铁律 6) — use structured "
+        f"predicates.  Violations:\n" + "\n".join(violations)
+    )
+
+
+# ── Guard 13: No ABI-convention prefix matching ──
+
+def test_no_abi_convention_prefix_matching():
+    """Ironclad 6d — no ``.startswith("_f2c_*")`` name-convention matching.
+
+    ``_f2c_len_``/``_f2c_equiv_``/``_f2c_retbuf_`` spellings are owned by
+    their generating modules (abi/calling.py, equiv_hir.py, expr_hir.py).
+    Consumers must call the exposed helpers (is_hidden_len_param /
+    is_equiv_buffer_name / is_retbuf_name), not re-encode the prefix.
+    """
+    ALLOWED = {
+        "lowering/equiv_hir.py:41",   # is_equiv_buffer_name — the owner
+        "lowering/expr_hir.py:1987",  # is_retbuf_name — the owner
+    }
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if '.startswith("_f2c_' in line:
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    new = [v for v in violations if v.split(":")[0] + ":" + v.split(":")[1] not in ALLOWED]
+    assert not new, (
+        f"No ABI-convention prefix matching (铁律 6d) — use the naming "
+        f"owner's helper.  New violations:\n" + "\n".join(new)
+    )

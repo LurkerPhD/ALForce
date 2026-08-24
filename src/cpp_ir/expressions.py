@@ -18,6 +18,7 @@ from src.abi.names import (
 )
 from src.abi.target import DEFAULT_TARGET
 from src.intrinsics import runtime_name as _runtime_name
+from src.type_mapping import range_type_name
 
 
 if TYPE_CHECKING:
@@ -465,6 +466,27 @@ class CppSubstringWrite(CppExpression):
 
 
 @dataclass
+class CppSliceRange:
+    """One dimension of a Fortran array-section operand.
+
+    Fortran sections take exactly two shapes:
+      - ``kind == "range"`` → ``a(lo:hi[:step])`` → runtime
+        ``f2c::range{lo, hi[, step]}`` on the ``arr::slice()`` member path;
+        the ``raw_array_slice`` parse path reads lo/hi/step directly.
+      - ``kind == "index"`` → a fixed scalar subscript ``a(i)``: bare ``i``
+        on the mixed ``slice()`` overload (rank-reducing, ``A(K,:)``), and
+        lo == hi == i on the all-range / raw paths.
+
+    Lowering builds these; the emitter spells the C++ via
+    ``type_mapping.range_type_name()`` — no ``f2c::`` strings in lowering.
+    """
+    kind: str = "range"                  # "range" | "index"
+    lo: str = ""
+    hi: Optional[str] = None
+    step: Optional[str] = None
+
+
+@dataclass
 class CppSliceRef(CppExpression):
     """Array slice: name.slice({lo1, hi1}, {lo2, hi2}, ...).
 
@@ -482,7 +504,7 @@ class CppSliceRef(CppExpression):
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
-    slices: List[str] = field(default_factory=list)  # Pre-formatted "{lo, hi}" strings
+    slices: List[CppSliceRange] = field(default_factory=list)
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     raw_array: str = ""                  # bare C array element type (no .slice())
     raw_extents: List[str] = field(default_factory=list)  # per-dim extents
@@ -493,6 +515,15 @@ class CppSliceRef(CppExpression):
             from src.abi.mangle import safe_ident
             self.safe_name = safe_ident(self.name)
 
+    def _range_text(self, r: CppSliceRange) -> str:
+        """Render one slice dimension for the arr::slice() member path."""
+        if r.kind == "index":
+            return r.lo
+        inner = f"{r.lo}, {r.hi}" if r.hi is not None else r.lo
+        if r.step is not None:
+            inner += f", {r.step}"
+        return f"{range_type_name()}{{{inner}}}"
+
     def render(self, emit_type: EmitTypeFn = None) -> str:
         base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
                 if self.module_name else self.safe_name)
@@ -502,18 +533,22 @@ class CppSliceRef(CppExpression):
             los: List[str] = []
             his: List[str] = []
             steps: List[str] = []
-            for s in self.slices:
-                parts = [p.strip() for p in s.strip("{}").split(",")]
-                los.append(parts[0])
-                his.append(parts[1] if len(parts) > 1 else parts[0])
-                steps.append(parts[2] if len(parts) > 2 else "1")
+            for r in self.slices:
+                if r.kind == "index":
+                    los.append(r.lo)
+                    his.append(r.lo)
+                    steps.append("1")
+                else:
+                    los.append(r.lo)
+                    his.append(r.hi if r.hi is not None else r.lo)
+                    steps.append(r.step if r.step is not None else "1")
             lbs = self.raw_lower_bounds or (["1"] * len(self.raw_extents))
             return (f"{_raw}<{self.raw_array}>({base}, "
                     f"{{{', '.join(self.raw_extents)}}}, "
                     f"{{{', '.join(lbs)}}}, "
                     f"{{{', '.join(los)}}}, {{{', '.join(his)}}}, "
                     f"{{{', '.join(steps)}}})")
-        return f"{base}.slice({', '.join(self.slices)})"
+        return f"{base}.slice({', '.join(self._range_text(r) for r in self.slices)})"
 
 
 @dataclass

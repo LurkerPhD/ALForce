@@ -5,7 +5,7 @@ Each test is a grep/ast-based assertion that fails if a forbidden
 pattern appears in the codebase.
 """
 
-import ast, pathlib
+import ast, pathlib, re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
@@ -144,4 +144,102 @@ def test_no_hir_units_reassignment():
     assert not violations, (
         f"Passes must not reassign ctx.hir_units (set by ast_to_hir.py).  "
         f"Violations: {violations}"
+    )
+
+
+# ── Guard 7: No hardcoded name/path/file/stem equality branches ──
+
+def test_no_hardcoded_name_branches():
+    """Ironclad 1 — no ``if <name|path|file|stem> == 'literal'`` branches.
+
+    Branching on a specific identifier/file/path is a per-variant special
+    case that hard-codes Fortran-program knowledge into the transpiler.
+    The semantic authorities (intrinsics.py / type_mapping.py tables) and
+    the lexer/parser keyword matching live outside passes/ + lowering/ +
+    cpp_ir/, so scoping this guard to those three layers has no false
+    positives: any hit there is a proxy fix.
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if re.search(r"if\s+.*\b(name|path|file|stem)\b\s*==\s*['\"]", line):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"No hardcoded name/path/file/stem equality branches in "
+        f"passes/lowering/cpp_ir (铁律 1).  Violations:\n"
+        + "\n".join(violations)
+    )
+
+
+# ── Guard 8: No manual ``name + "_"`` mangling ──
+
+def test_no_manual_name_mangling():
+    """Ironclad 3 — no ``name + "_"`` / ``f"{name}_"`` identifier assembly.
+
+    Every Fortran→C++ name mapping must route through
+    ``AbiTarget.safe_ident()`` / the ABI mangling authority (abi/target.py),
+    which owns the C++-keyword/collision escaping.  Hand-assembling the
+    trailing underscore in passes/lowering/cpp_ir bypasses that authority.
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if re.search(r"\bname\s*\+\s*[\"']_", line) or re.search(r"f\"\{name\}_", line):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"No manual name mangling (name + \"_\") outside the ABI authority "
+        f"(铁律 3).  Violations:\n" + "\n".join(violations)
+    )
+
+
+# ── Guard 9: No regex over rendered C++ text ──
+
+def test_no_regex_on_render():
+    """Ironclad 6 — no ``.render()`` output fed to a regex.
+
+    Judging CppIR semantics by pattern-matching the rendered C++ text is a
+    second, weaker source of truth that drifts from the typed node tree.
+    Structure checks must use isinstance / typed fields on the CppIR nodes.
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if re.search(r"\.render\(\).*re\.(match|search|findall|sub)", line):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"No regex over .render() output (铁律 6).  "
+        f"Use isinstance / typed node fields.  Violations:\n"
+        + "\n".join(violations)
+    )
+
+
+# ── Guard 10: No hardcoded ``f2c::`` runtime strings in lowering ──
+
+def test_no_hardcoded_f2c_runtime_strings():
+    """Ironclad 2 — no ``"f2c::..."`` string literals in lowering.
+
+    Runtime name/type spelling must come from the authorities
+    (src/intrinsics.py function table, src/type_mapping.py type-name
+    helpers), never from hand-written ``f2c::`` strings.  A slice range is
+    a runtime ``f2c::range{lo, hi}`` *value* — lowering must build the
+    structured CppSliceRange and let the emitter spell it via
+    type_mapping.range_type_name().
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if '"f2c::' in line and not line.strip().startswith("#"):
+                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
+        f"(铁律 2) — route through intrinsics.py / type_mapping.py.  "
+        f"Violations:\n" + "\n".join(violations)
     )

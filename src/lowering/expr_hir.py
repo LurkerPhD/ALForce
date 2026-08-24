@@ -15,7 +15,7 @@ from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall,
     CppF2CAbiCall, CppArrayRef, CppStringLiteral,
-    CppMemberAccess, CppSubstringRef, CppSliceRef,
+    CppMemberAccess, CppSubstringRef, CppSliceRef, CppSliceRange,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppStringLen, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
@@ -758,7 +758,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     full-range marker ``{0, 0}`` (end==0 → ubound, start==0 → lbound) because
     no compile-time extent exists to expand it to a literal.
     """
-    slice_args: List[str] = []
+    slice_args: List[CppSliceRange] = []
     name = resolve_rename(expr.name.lower(), ctx)
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
@@ -836,11 +836,11 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                 step = lower_expr(i[2], ctx)
                 step_s = step.render() if step else "1"
                 if step_s != "1":
-                    slice_args.append(f"f2c::range{{{lo_s}, {hi_s}, {step_s}}}")
+                    slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s, step=step_s))
                 else:
-                    slice_args.append(f"f2c::range{{{lo_s}, {hi_s}}}")
+                    slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s))
             else:
-                slice_args.append(f"f2c::range{{{lo_s}, {hi_s}}}")
+                slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s))
         else:
             s = lower_expr(i, ctx)
             ss = s.render() if s else "1"
@@ -852,21 +852,15 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             # position — slice(int, range), slice(int, range, range),
             # slice(range, int, range) — each rank-reducing (A(K,:) /
             # A(K,:,:) / A(:,K,:), array_intrinsics / gap_3d_partial_slice).
-            slice_args.append(ss)
+            slice_args.append(CppSliceRange(kind="index", lo=ss))
     # USE-imported external-module explicit-shape array: bare C array — the
     # flattened slice is a runtime helper over the raw storage (no .slice()).
     if is_bare_array_view(ext_cat):
-        # raw_array_slice parses each slice string as {lo, hi[, step]}, so
-        # range entries must revert to the bare brace form (the f2c::range{}
-        # spelling is only for the arr::slice() member path).
-        raw_slices = []
-        for s in slice_args:
-            if s.startswith("f2c::range{"):
-                s = "{" + s[len("f2c::range{"):]
-            raw_slices.append(s)
+        # raw_array_slice reads the structured lo/hi/step directly — the
+        # emitter spells the range; lowering never touches f2c:: strings.
         return CppSliceRef(
             name=ext_info["name"], module_name=ext_info["module"],
-            slices=raw_slices,
+            slices=slice_args,
             raw_array=_emit_type_str(ext_cat.element_type),
             raw_extents=[str(e) for e in extents],
             raw_lower_bounds=[str(b) for b in (ext_cat.lower_bounds
@@ -1736,9 +1730,9 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
         # runtime can return any rank — Fortran RESHAPE supports arbitrary
         # result rank, not just 2-D.  A computed (runtime) SHAPE keeps the
         # historical 2-D overload.
-        if c_name == "f2c::reshape" and len(args_exprs) >= 2 \
+        if expr.name.upper() == "RESHAPE" and len(args_exprs) >= 2 \
                 and isinstance(args_exprs[1], CppInitializerList):
-            c_name = f"f2c::reshape<{len(args_exprs[1].elements)}>"
+            c_name = f"{c_name}<{len(args_exprs[1].elements)}>"
         return CppFunctionCall(name=c_name, args=args_exprs, is_intrinsic=True)
     return CppFunctionCall(name=name, args=args_exprs, is_intrinsic=True)
 
@@ -2586,18 +2580,18 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
         if has_range:
             # Multi-dimensional member slice: obj%member(1:n, 1:m)
             # → obj.member.slice({1, n}, {1, m}) (runtime slice_proxy).
-            slices = []
+            slices: List[CppSliceRange] = []
             for i in expr.indices:
                 if isinstance(i, (list, tuple)):
                     lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
                     hi = lower_expr(i[1], ctx) if len(i) > 1 and i[1] is not None else lo
                     lo_s = lo.render() if lo else "1"
                     hi_s = hi.render() if hi else "1"
-                    slices.append(f"f2c::range{{{lo_s}, {hi_s}}}")
+                    slices.append(CppSliceRange(lo=lo_s, hi=hi_s))
                 else:
                     s = lower_expr(i, ctx)
                     ss = s.render() if s else "1"
-                    slices.append(f"{{{ss}, {ss}}}")
+                    slices.append(CppSliceRange(lo=ss, hi=ss))
             if target is not None:
                 return CppSliceRef(
                     name=f"{target.render()}.{expr.member}", slices=slices)

@@ -11,7 +11,8 @@ from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef, CppVoidPtrRef, CppPtrDeref,
     CppF2CArg, CppBinaryOp, CppUnaryOp, CppFunctionCall, CppF2CAbiCall,
     CppArrayRef, CppStringLiteral, CppMemberAccess,
-    CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef, CppColRef,
+    CppSubstringRef, CppSubstringWrite, CppSliceRef, CppSliceRange,
+    CppRowRef, CppColRef,
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf,
     CppReinterpretCast, CppStaticCast, CppStringLen, CppFortranArrayRef,
     CppF2CCommonBind, CppDeref, CppPtrAdd, CppLambdaExpr, CppCommaExpr,
@@ -227,8 +228,18 @@ class TestSubstringWrite:
 
 class TestSliceRef:
     def test_render(self):
-        e = CppSliceRef(name="a", slices=["{1, 3}"])
-        assert e.render() == "a.slice({1, 3})"
+        e = CppSliceRef(name="a", slices=[CppSliceRange(lo="1", hi="3")])
+        assert e.render() == "a.slice(f2c::range{1, 3})"
+
+    def test_render_index_dim(self):
+        # Scalar subscript → bare index on the mixed slice() overload.
+        e = CppSliceRef(name="a", slices=[CppSliceRange(kind="index", lo="2"),
+                                          CppSliceRange(lo="1", hi="3")])
+        assert e.render() == "a.slice(2, f2c::range{1, 3})"
+
+    def test_render_strided(self):
+        e = CppSliceRef(name="a", slices=[CppSliceRange(lo="1", hi="9", step="2")])
+        assert e.render() == "a.slice(f2c::range{1, 9, 2})"
 
 
 class TestRowRef:

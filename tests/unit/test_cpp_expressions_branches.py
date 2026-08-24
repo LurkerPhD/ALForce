@@ -11,7 +11,7 @@ import pytest
 from src.cpp_ir.expressions import (
     CppF2CArg, CppLiteral, CppUnaryOp, CppBinaryOp, CppParenExpr,
     CppVariableRef, CppSubstringRef, CppSubstringWrite, CppSliceRef,
-    CppRowRef, CppColRef, CppReinterpretCast, CppFortranArrayRef,
+    CppSliceRange, CppRowRef, CppColRef, CppReinterpretCast, CppFortranArrayRef,
     CppF2CCommonBind, CppStringLen,
 )
 
@@ -196,8 +196,9 @@ class TestSafeNameShortCircuit:
         assert e.render() == 's_x.write_substr(1, 2, "z")'
 
     def test_slice_ref_explicit_safe_name(self):
-        e = CppSliceRef(name="a", safe_name="a_x", slices=["{1, 2}"])
-        assert e.render() == "a_x.slice({1, 2})"
+        e = CppSliceRef(name="a", safe_name="a_x",
+                        slices=[CppSliceRange(lo="1", hi="2")])
+        assert e.render() == "a_x.slice(f2c::range{1, 2})"
 
     def test_row_ref_explicit_safe_name(self):
         e = CppRowRef(name="a", safe_name="a_x", row_index=CppLiteral(value="2"))

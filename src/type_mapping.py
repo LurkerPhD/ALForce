@@ -202,6 +202,17 @@ def double_precision_size(flags: TypeMappingFlags = None) -> int:
 ARR_TEMPLATE = "f2c::arr"
 
 
+def range_type_name() -> str:
+    """C++ runtime slice-range type (f2c::range).
+
+    ``arr::slice()`` takes one ``range`` per sliced dimension; a scalar
+    subscript is passed bare.  Single authority for the ``f2c::range``
+    spelling — lowering builds structured CppSliceRange nodes, the emitter
+    spells them via this helper.
+    """
+    return "f2c::range"
+
+
 def fstring_type_name(length: int) -> str:
     """C++ runtime type name for a fixed-length Fortran string."""
     return f"f2c::fstring<{length}>"

@@ -432,16 +432,24 @@ class CppSubstringWrite(CppExpression):
     The correct way to assign to a substring range (unlike CppSubstringRef
     which is read-only).  Renders as: name.write_substr(lo, hi, value).
     With array indices: arr[i-1].write_substr(lo, hi, value) for a 1D
-    character array element, or arr(i, j).write_substr(lo, hi, value) for a
+    character array element, arr(i, j).write_substr(lo, hi, value) for a
     multi-dim element (the runtime ``arr<T,N>`` wrapper only supports
-    ``operator()`` for N >= 2).
+    ``operator()`` for N >= 2), or arr(i).write_substr(lo, hi, value) when
+    ``fortran_style_indices`` is set (a USE-imported native-Fortran
+    descriptor array exposes only 1-based ``operator()`` — the mirror of
+    ``CppSubstringRef``'s same-named flag, so element substring WRITES can
+    never diverge from element substring READS on how an imported character
+    array is subscripted).  ``module_name`` set → the base renders as the
+    Fortran-mangled module symbol (``F2C_ABI_MODULE(mod, name)``).
     """
     name: str = ""
     safe_name: str = ""
+    module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     lo: Optional[CppExpression] = None
     hi: Optional[CppExpression] = None
     value: CppExpression = None
     indices: List[CppExpression] = field(default_factory=list)
+    fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -452,16 +460,19 @@ class CppSubstringWrite(CppExpression):
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else "1"
         val_s = self.value.render(emit_type) if self.value else ""
-        prefix = self.safe_name
+        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
+                if self.module_name else self.safe_name)
+        prefix = base
         if self.indices:
             idx_strs = [idx.render(emit_type) for idx in self.indices]
-            if len(self.indices) == 1:
-                # 1D character array element: flat 0-based `[]` access.
-                prefix = f"{prefix}[({idx_strs[0]}) - 1]"
+            if self.fortran_style_indices or len(self.indices) > 1:
+                # native-Fortran descriptor (1-based operator()) / multi-dim
+                # character array element: the runtime wrappers only expose
+                # `operator()` here.
+                prefix = f"{base}({', '.join(idx_strs)})"
             else:
-                # Multi-dim character array element: the runtime `arr<T,N>`
-                # wrapper only supports `operator()` for N >= 2 (1-based).
-                prefix = f"{prefix}({', '.join(idx_strs)})"
+                # 1D character array element: flat 0-based `[]` access.
+                prefix = f"{base}[({idx_strs[0]}) - 1]"
         return f"{prefix}.write_substr({lo_s}, {hi_s}, {val_s})"
 
 

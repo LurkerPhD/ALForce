@@ -562,9 +562,41 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
             ie = lower_expr(_idx, ctx)
             if ie is not None:
                 idx_exprs.append(ie)
+        if not idx_exprs:
+            # Unlowerable element subscripts: fall through (no valid LHS).
+            return None
+        raw_name = tgt.name.lower()
+        # Same authority as the read path (_lower_substring_ref): a
+        # USE-imported external-module ALLOCATABLE/POINTER array is a
+        # native-Fortran descriptor whose only subscript operator is 1-based
+        # operator() — an element substring write must render arr(i), never
+        # arr[i-1] (gap_char_arr_elem_substr_clear / gap_module_char_substr_index).
+        mod = ""
+        fortran_style = False
+        ext_info = external_module_var_info(
+            raw_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+            ctx.parent_unit_name)
+        if ext_info is not None and is_descriptor_view(ext_info.get("cpp_type")):
+            mod = ext_info["module"]
+            fortran_style = True
+        # An omitted upper bound (Fortran s(lo:)) runs to the end of the
+        # element — resolve it to the element's declared length, mirroring
+        # the plain-string branch in _lower_simple_substring_assign.  Using
+        # lo alone would clear only the first character.
+        if tgt.end is None:
+            if fortran_style or len(idx_exprs) > 1:
+                elem = CppFortranArrayRef(
+                    name=raw_name, module_name=mod, indices=idx_exprs)
+            else:
+                elem = CppArrayRef(
+                    name=raw_name, module_name=mod,
+                    indices=[CppLiteral(
+                        value=f"({idx_exprs[0].render()}) - 1")])
+            hi = CppMethodCall(target=elem, method="len")
         from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
         return [CppExprStmt(expr_obj=_CppSubstringWrite(
-            name=tgt.name.lower(), lo=lo, hi=hi, value=val, indices=idx_exprs))]
+            name=raw_name, module_name=mod, lo=lo, hi=hi, value=val,
+            indices=idx_exprs, fortran_style_indices=fortran_style))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, lo_s, hi_s)
 
@@ -593,6 +625,16 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
       ``[start, None]`` range) on a rank>=2 array — is the multi-dim section
       with dim-0 fixed at the scalar and the remaining dims full range.
     """
+    # An element-substring write (arr(i)(lo:hi) = rhs) carries the element
+    # subscripts in ``tgt.indices`` — the range applies to ONE element, not
+    # to the array, so it is NOT a section write: the element is selected
+    # first, then the substring range writes into it.  Only subscript-free
+    # sections (arr(lo:hi) = rhs) belong on this path; anything else falls
+    # through to _lower_substring_assign's element branch
+    # (gap_char_arr_elem_substr_clear: `etype(nele)(1:) = ' '` was lowered to
+    # a whole-array ``etype.slice({1, 0}) = " "``, wiping every element).
+    if tgt.indices:
+        return None
     name = tgt.name.lower()
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,

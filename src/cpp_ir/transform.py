@@ -38,7 +38,9 @@ from src.cpp_ir.expressions import (
     CppVariableRef, CppLiteral, CppF2CCommonBind, CppLambdaExpr,
     CppF2CAbiCall,
 )
-from src.cpp_ir.expressions import CppSubstringRef, CppSliceRef
+from src.cpp_ir.expressions import (
+    CppSubstringRef, CppSubstringWrite, CppSliceRef,
+)
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
@@ -51,7 +53,7 @@ from src.type_mapping import (
 # ── Module-alias binding ──────────────────────────────────────────
 
 _MODULE_NAMED_REFS = (CppVariableRef, CppArrayRef, CppSubstringRef,
-                      CppSliceRef, CppFortranArrayRef)
+                      CppSubstringWrite, CppSliceRef, CppFortranArrayRef)
 
 
 def bind_module_aliases(stmts: List[CppStatement],

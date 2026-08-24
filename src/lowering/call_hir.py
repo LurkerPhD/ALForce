@@ -23,6 +23,7 @@ from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 # ── Sentinel ──────────────────────────────────────────────────────
@@ -297,7 +298,7 @@ def _build_alt_return_stmts(call_expr, alt_returns, extra_stmts,
     ret_var = "_f2c_ret"
     ret_decl = CppVarDecl(
         name=ret_var,
-        type=CppFundamentalType("f2c_integer", ctx.int_width),
+        type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width),
         init_expr=call_expr)
     alt_stmts: List[CppStatement] = [ret_decl]
     for idx, lbl in enumerate(alt_returns, start=1):
@@ -494,7 +495,7 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     # is a lazy implied-DO (it only executes when consumed by for_each),
     # so emit a plain for loop over the element indices instead.
     return [CppFor(
-        init="f2c_integer _i = 1",
+        init=f"{F2C_INTEGER_CTOR} _i = 1",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),
             op=" <= ",

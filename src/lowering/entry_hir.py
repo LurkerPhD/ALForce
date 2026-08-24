@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
+from src.abi.names import F2C_INTEGER_CTOR
+from src.type_mapping import f2c_len_type_name
 
 
 def _collect_var_refs(node, out: Set[str]) -> None:
@@ -356,7 +358,7 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
         if _needs_len:
             entry_params.append(CppParam(
                 name=f"_f2c_len_{pname}",
-                type=CppFundamentalType("f2c_len", 4),
+                type=CppFundamentalType(f2c_len_type_name(), 4),
                 is_void_ptr=False, is_assumed_char=False))
 
     return entry_params
@@ -775,7 +777,7 @@ def _add_entry_assign_tracking(b: _EntryBuild) -> None:
                    for s in b.entry_body):
             b.entry_body.insert(0, CppVarDecl(
                 name=safe,
-                type=CppFundamentalType("f2c_integer", b.ctx.int_width),
+                type=CppFundamentalType(F2C_INTEGER_CTOR, b.ctx.int_width),
                 init="{0}",
             ))
 
@@ -802,7 +804,7 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
         # via AbiTarget.proc_symbol/module_symbol (single mangling authority).
         func_name = b.ename
     if b.has_alt_return:
-        b.ret_type = CppFundamentalType("f2c_integer", b.ctx.int_width)
+        b.ret_type = CppFundamentalType(F2C_INTEGER_CTOR, b.ctx.int_width)
     return CppFunction(
         name=func_name,
         return_type=b.ret_type,

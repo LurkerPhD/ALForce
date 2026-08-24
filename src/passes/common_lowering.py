@@ -26,6 +26,7 @@ from src.cpp_ir.cpp_types import (
     is_i8_cpp_type,
 )
 from src.type_mapping import TypeMappingFlags, double_precision_size
+from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
 
 
 class CommonLoweringPass(Pass):
@@ -249,19 +250,19 @@ class CommonLoweringPass(Pass):
         if kind_type is not None:
             return kind_type
         if fort_type in ("INTEGER",):
-            return CppFundamentalType("f2c_integer", flags.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, flags.int_width)
         if fort_type in ("REAL",):
-            return CppFundamentalType("f2c_real", flags.real_width)
+            return CppFundamentalType(F2C_REAL_CTOR, flags.real_width)
         if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-            return CppFundamentalType("f2c_double", double_precision_size(flags))
+            return CppFundamentalType(F2C_DOUBLE_CTOR, double_precision_size(flags))
         if fort_type in ("COMPLEX",):
             # Bare COMPLEX follows the real width: promoted to COMPLEX*16
             # (f2c_dcomplex) under -r8, COMPLEX*8 (f2c_complex) otherwise.
             if flags.real_width >= 8:
-                return CppFundamentalType("f2c_dcomplex", 16)
-            return CppFundamentalType("f2c_complex", 8)
+                return CppFundamentalType(complex_ctor_name(True), 16)
+            return CppFundamentalType(complex_ctor_name(False), 8)
         if fort_type in ("LOGICAL",):
-            return CppFundamentalType("f2c_logical", flags.int_width)
+            return CppFundamentalType(F2C_LOGICAL_CTOR, flags.int_width)
         if fort_type.startswith("CHARACTER"):
             import re
             m = re.search(r'\*(\d+)', fort_type)
@@ -274,7 +275,7 @@ class CommonLoweringPass(Pass):
             if vname in unit_types:
                 return unit_types[vname]
 
-        return CppFundamentalType("f2c_real", flags.real_width)
+        return CppFundamentalType(F2C_REAL_CTOR, flags.real_width)
 
     @staticmethod
     def _kind_suffixed_type(fort_type: str) -> Optional[CppType]:

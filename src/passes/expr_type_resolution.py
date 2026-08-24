@@ -40,10 +40,10 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppArrayType, CppStringType,
     CppNamedType, is_void_cpp_type,
 )
-from src.abi.names import (
-    F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
-)
-from src.type_mapping import TypeMappingFlags, double_precision_size
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
+                           F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
+                           complex_ctor_name)
+from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
 from src.cpp_ir.cpp_types import is_integer_cpp_type
 
 
@@ -51,7 +51,7 @@ _REAL_FUNDAMENTAL_NAMES = frozenset({
     "f2c_real", "f2c_r4", "f2c_r8", "f2c_double", "f2c_r16",
 })
 _COMPLEX_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_complex", "f2c_dcomplex", "f2c_c8", "f2c_c16", "f2c_c32",
+    complex_ctor_name(False), complex_ctor_name(True), "f2c_c8", "f2c_c16", "f2c_c32",
 })
 
 
@@ -377,7 +377,7 @@ class ExprTypeResolutionPass(Pass):
             # (INTEGER(KIND=8) = 8 bytes), so the C++ type is ``f2c_i<kind>``.
             # 0 = default kind follows the build.
             if expr.kind:
-                return CppFundamentalType(f"f2c_i{expr.kind}", expr.kind)
+                return CppFundamentalType(int_type_name(expr.kind), expr.kind)
             return CppFundamentalType(F2C_INTEGER_CTOR, iw)
         if lt == "REAL":
             return CppFundamentalType(F2C_REAL_CTOR, rw)
@@ -392,9 +392,9 @@ class ExprTypeResolutionPass(Pass):
                 s = s[1:-1].replace(s[0] * 2, s[0])
             return CppStringType(length=len(s))
         if lt == "COMPLEX":
-            return CppFundamentalType("f2c_complex", rw * 2)
+            return CppFundamentalType(complex_ctor_name(False), rw * 2)
         if lt == "DOUBLE_COMPLEX":
-            return CppFundamentalType("f2c_dcomplex", 16)
+            return CppFundamentalType(complex_ctor_name(True), 16)
         if lt == "HOLLERITH":
             # Hollerith is a typeless integer constant in Fortran: default
             # integer kind.  The target type (REAL*8 etc.) is written by

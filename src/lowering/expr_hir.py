@@ -30,9 +30,10 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref
-from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR
+from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR, f2c_len_type_name
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
-                           complex_ctor_name, F2C_REAL_CTOR)
+                           complex_ctor_name, F2C_REAL_CTOR,
+                           F2C_INTEGER_CTOR, F2C_LOGICAL_CTOR, F2C_DOUBLE_CTOR)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -288,7 +289,7 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
             # name comes from expr.cpp_type (ExprTypeResolutionPass, the
             # semantic authority), never a hand-written string.
             ct = getattr(expr, 'cpp_type', None)
-            tname = _emit_type_str(ct) if ct is not None else f"f2c_i{expr.kind}"
+            tname = _emit_type_str(ct) if ct is not None else int_type_name(expr.kind)
             return CppLiteral(value=f"{tname}({str(value)})", lit_type="INTEGER")
         return CppLiteral(value=_strip_kind_suffix(str(value)),
                           lit_type="INTEGER")
@@ -2029,7 +2030,7 @@ def _lower_char_ret_call(name: str, args_with_len, ret_target_name,
             _CppStaticCast(
                 inner=CppFunctionCall(
                     name=f"{ret_target_name}.capacity", args=[]),
-                target_type="f2c_len"),
+                target_type=f2c_len_type_name()),
         ]
         args_with_len[0:0] = ret_args
         return None
@@ -2052,7 +2053,7 @@ def _lower_char_ret_call(name: str, args_with_len, ret_target_name,
         CppDataRef(inner=CppVariableRef(name=temp_name)),
         _CppStaticCast(
             inner=CppFunctionCall(name=f"{temp_name}.capacity", args=[]),
-            target_type="f2c_len"),
+            target_type=f2c_len_type_name()),
     ]
     args_with_len[0:0] = ret_args
     mod_name = ctx.module_proc_map.get(name, "")

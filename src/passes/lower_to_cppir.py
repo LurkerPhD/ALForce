@@ -33,7 +33,7 @@ from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import needs_hidden_char_len
-from src.type_mapping import arr_type_name, ARR_TEMPLATE
+from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
@@ -51,6 +51,7 @@ from src.lowering.unit_hir import (
     finalize_params as _finalize_params,
 )
 from src.hir.entries import entry_names_of
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -1542,7 +1543,7 @@ class LowerToCppIRPass(Pass):
                 # instantiation) for the assumed-length dummy.
                 hidden_len_params.append(CppParam(
                     name=f"_f2c_len_{hp.name.lower()}",
-                    type=CppFundamentalType("f2c_len", 4),
+                    type=CppFundamentalType(f2c_len_type_name(), 4),
                     is_void_ptr=False, is_assumed_char=False))
         # Fortran ABI: hidden CHARACTER lengths come after ALL visible
         # arguments (docs/compatibility.md §3; same layout as
@@ -2267,7 +2268,7 @@ class LowerToCppIRPass(Pass):
                         file_static_vars.append(CppGlobalVar(
                             name=assign_var,
                             type=CppFundamentalType(
-                                "f2c_integer", ctx.int_width),
+                                F2C_INTEGER_CTOR, ctx.int_width),
                             is_static=True,
                             init="{0}",
                         ))

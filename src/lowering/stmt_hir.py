@@ -49,6 +49,7 @@ from src.intrinsics import runtime_name as _rn
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 from src.pipeline_utils import PipelineError
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -260,7 +261,7 @@ def _lower_external_array_whole_assign(
         return body if body else None
     body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
     return [CppFor(
-        init=f"f2c_integer {loop_var} = 0",
+        init=f"{F2C_INTEGER_CTOR} {loop_var} = 0",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name=loop_var),
             op=" < ",
@@ -394,7 +395,7 @@ def _lower_hir_stmt_func(stmt, ctx: LowerContext) -> Optional[List[CppStatement]
         return None
 
     lambda_params = [
-        CppParam(name=p, type=param_types.get(p, CppFundamentalType("f2c_integer", ctx.int_width)), is_void_ptr=False)
+        CppParam(name=p, type=param_types.get(p, CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)), is_void_ptr=False)
         for p in params
     ]
     return [CppLambda(
@@ -481,7 +482,7 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
             op=" = ",
             right=val_expr))]
         return [CppFor(
-            init=f"f2c_integer {loop_var} = {lo_s}",
+            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
                 op=" <= ",
@@ -711,7 +712,7 @@ def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
         incr = f"{loop_var} += {step_s}" if step_s != "1" else f"++{loop_var}"
         loop = CppFor(
-            init=f"f2c_integer {loop_var} = {lo_s}",
+            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
                 op=" <= ",
@@ -1233,7 +1234,7 @@ def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
                   incr=incr, body=body)
     if is_common_loop_var:
         return _wrap_construct_name_for([loop], stmt.construct_name)
-    decl = CppVarDecl(name=var, type=CppFundamentalType("f2c_integer", ctx.int_width))
+    decl = CppVarDecl(name=var, type=CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width))
     return _wrap_construct_name_for([decl, loop], stmt.construct_name)
 
 
@@ -1348,7 +1349,7 @@ def _lower_select_case_as_if_chain(stmt, expr_obj: CppExpression,
     emit an if-else chain instead.
     """
     temp_name = "_f2c_sw_val"
-    temp_type = CppFundamentalType("f2c_integer", ctx.int_width)
+    temp_type = CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
     temp_decl = CppVarDecl(name=temp_name, type=temp_type, init_expr=expr_obj)
     expr_ref = CppVariableRef(name=temp_name)
 

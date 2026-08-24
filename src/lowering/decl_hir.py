@@ -13,6 +13,8 @@ from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import LowerContext
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
+from src.abi.names import F2C_INTEGER_CTOR
+from src.type_mapping import int_type_name
 
 
 def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
@@ -70,7 +72,7 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
         else _safe_ident(vname.lower())
     if vname.lower() in cray_ptr_names:
         return ("cray_ptr", CppVarDecl(
-            name=safe_name, type=CppFundamentalType("f2c_i8", 8), init="{0}"))
+            name=safe_name, type=CppFundamentalType(int_type_name(8), 8), init="{0}"))
     if vname.lower() in cray_pointee_names:
         if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
             return ("pointee", CppVarDecl(name=safe_name, type=cpp_type))
@@ -86,7 +88,7 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
                        for d in gs_sym.dimensions]
             arr_type = CppArrayType(
                 element_type=cpp_type or CppFundamentalType(
-                    "f2c_integer", ctx.int_width),
+                    F2C_INTEGER_CTOR, ctx.int_width),
                 extents=extents)
         return ("other", CppVarDecl(name=safe_name, type=arr_type))
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
@@ -120,7 +122,7 @@ def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,
         pointees = ptr_to_pointees.get(ptr_lower, set())
         if pointees & all_unit_vars:
             cray_ptr_decls.append(CppVarDecl(
-                name=safe_name, type=CppFundamentalType("f2c_i8", 8),
+                name=safe_name, type=CppFundamentalType(int_type_name(8), 8),
                 init="{0}"))
 
 

@@ -54,7 +54,7 @@ def _cpp_type_to_fort(tp) -> str:
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, int_type_name
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.hir.implicit import default_implicit_rules, collect_implicit_rules
 
@@ -316,10 +316,10 @@ class SymbolCollectorPass(Pass):
                     if ptr_name not in self._symbols:
                         self._symbols[ptr_name] = HirSymbol(
                             name=ptr_name, cpp_name=ptr_name,
-                            cpp_type=CppFundamentalType("f2c_i8", 8),
+                            cpp_type=CppFundamentalType(int_type_name(8), 8),
                         )
                     elif ptr_name in self._symbols:
-                        self._symbols[ptr_name].cpp_type = CppFundamentalType("f2c_i8", 8)
+                        self._symbols[ptr_name].cpp_type = CppFundamentalType(int_type_name(8), 8)
                 if pname and ptr_name:
                     # Key by (unit, pointee): the same pointee name can exist in
                     # several program units (e.g. `a` in different subroutines),

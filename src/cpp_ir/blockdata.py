@@ -21,6 +21,9 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
+                       F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
+                       complex_ctor_name)
 from src.type_mapping import (
     TypeMappingFlags, hollerith_chars, hollerith_type_name,
     fstring_type_name, double_precision_size,
@@ -215,7 +218,7 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     """Emit the write statements for one DATA variable's values."""
     base_name, indices = parse_var_name(var_name)
     var_offset = offsets.get(base_name, 0)
-    cpp_type_str = "f2c_integer"
+    cpp_type_str = F2C_INTEGER_CTOR
     var_dims = None
     elem_size = flags.int_width
     for vn, vt, vd in vars_list:
@@ -300,11 +303,11 @@ def type_size(ftype: str, flags: TypeMappingFlags = None) -> int:
 
 def cpp_type(ftype: str) -> str:
     upper = ftype.upper()
-    if upper == "INTEGER": return "f2c_integer"
-    if upper == "REAL": return "f2c_real"
-    if upper in ("DOUBLE PRECISION", "DOUBLE"): return "f2c_double"
-    if upper == "COMPLEX": return "f2c_complex"
-    if upper == "LOGICAL": return "f2c_logical"
+    if upper == "INTEGER": return F2C_INTEGER_CTOR
+    if upper == "REAL": return F2C_REAL_CTOR
+    if upper in ("DOUBLE PRECISION", "DOUBLE"): return F2C_DOUBLE_CTOR
+    if upper == "COMPLEX": return complex_ctor_name(False)
+    if upper == "LOGICAL": return F2C_LOGICAL_CTOR
     m = re.match(r'CHARACTER\*(\d+)', upper)
     if m:
         return fstring_type_name(int(m.group(1)))
@@ -317,9 +320,9 @@ def cpp_type(ftype: str) -> str:
         if base == "REAL":
             return {4: 'f2c_r4', 8: 'f2c_r8'}.get(sz, 'f2c_real')
         if base == "COMPLEX":
-            return 'f2c_complex' if sz == 8 else 'f2c_dcomplex'
-        return 'f2c_logical'
-    return "f2c_integer"
+            return complex_ctor_name(sz != 8)
+        return F2C_LOGICAL_CTOR
+    return F2C_INTEGER_CTOR
 
 
 def is_char_ftype(ftype: str) -> bool:

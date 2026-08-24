@@ -292,6 +292,56 @@ def test_no_render_output_comparison():
     )
 
 
+# ── Guard 12b: No bare ``f2c_`` runtime type-name strings in lowering ──
+
+def test_no_bare_f2c_type_name_strings():
+    """Ironclad 2-extension — no ``"f2c_..."`` string literals in
+    passes/lowering except in type-vocabulary membership sets.
+
+    Construction / return / fallback of runtime type names must route
+    through the ABI constants (F2C_*_CTOR) and type_mapping helpers
+    (int_type_name / real_type_name / complex_ctor_name / f2c_len_type_name).
+    Exceptions — legitimately keyed on the ABI type vocabulary:
+      - membership tuples ``name in ("f2c_real", "f2c_r8", ...)``
+      - reverse maps ``"f2c_integer": "INTEGER"``
+      - prefix predicates ``name.startswith("f2c_i")``
+    """
+    violations = []
+    for layer in ("passes", "lowering", "cpp_ir"):
+        for pyfile in _get_py_files(layer):
+            text = pyfile.read_text()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if '"f2c_' not in line and 'f2c_i{' not in line:
+                    continue
+                stripped = line.strip()
+                if stripped.startswith("#") or stripped.startswith('"""'):
+                    continue
+                # type-identity predicate (t.name == "f2c_i8") — vocab check
+                if re.search(r'(\.name\s*==\s*"f2c_)|(==\s*"f2c_i8"|==\s*"f2c_integer")', line):
+                    continue
+                # allow vocab membership / reverse-map / prefix predicate
+                if re.search(r'\b(in\s*\(|":\s*")|startswith\("f2c_', line):
+                    continue
+                # allow tuple-element-only lines (type-vocabulary lists)
+                if re.match(r'^("f2c_[a-z0-9]+",?\s*)+$', stripped) \
+                        or re.match(r'^(complex_ctor_name\((True|False)\),\s*)+'
+                                    r'("f2c_[a-z0-9]+",?\s*)+$', stripped):
+                    continue
+                # generated identifiers (f2c_continue_/f2c_retbuf_/...) are
+                # gated by 铁律 6d helpers, not type-name strings
+                if re.search(r'f2c_(continue|retbuf|equiv|len|exit)_', line):
+                    continue
+                # an f2c_ string inside a trailing comment is an example, not code
+                if '#' in line and '"f2c_' in line.split('#', 1)[1]:
+                    continue
+                violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
+    assert not violations, (
+        f"No bare \"f2c_\" runtime type-name strings (铁律 2) — use "
+        f"F2C_*_CTOR / type_mapping helpers.  Violations:\n"
+        + "\n".join(violations)
+    )
+
+
 # ── Guard 13: No ABI-convention prefix matching ──
 
 def test_no_abi_convention_prefix_matching():

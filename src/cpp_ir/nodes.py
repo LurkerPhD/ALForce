@@ -12,6 +12,7 @@ from typing import List, Optional, Any, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -30,7 +31,7 @@ class CppStructDef:
 class CppStructMember:
     """A single field in a C++ struct."""
     name: str = ""
-    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     array_extents: List[str] = field(default_factory=list)  # e.g. ["3"] or ["2", "3"]
     init: Optional[str] = None
 
@@ -135,7 +136,7 @@ class CppVarDecl(CppStatement):
     for backward compatibility (architecture audit M-1b).
     """
     name: str = ""
-    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     init: Optional[str] = None           # raw string (auto-converted to init_expr)
     init_expr: Optional['CppExpression'] = None  # canonical typed initializer
     is_static: bool = False
@@ -282,7 +283,7 @@ class CppCase:
 class CppGlobalVar:
     """A global variable declaration (extern or definition)."""
     name: str = ""
-    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     is_extern: bool = True
     is_static: bool = False  # file-scope static (for entry shared locals)
     is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
@@ -318,7 +319,7 @@ class CppCommonBlock:
 class CppCommonMember:
     """A single variable within a COMMON block."""
     name: str = ""
-    type: CppType = field(default_factory=lambda: CppFundamentalType("f2c_integer", 4))
+    type: CppType = field(default_factory=lambda: CppFundamentalType(F2C_INTEGER_CTOR, 4))
     offset: int = 0
     is_array: bool = False
     array_extents: List[str] = field(default_factory=list)

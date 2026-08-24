@@ -233,6 +233,24 @@ def f2c_len_type_name() -> str:
     return "f2c_len"
 
 
+def int_type_name(width: int) -> str:
+    """C++ runtime integer type name for a byte width (``f2c_i8``, ...).
+
+    Delegates to ``_BASE_MAP`` (INTEGER*N → f2c_iN); falls back to the
+    default ``f2c_integer`` for widths without an explicit entry.
+    """
+    return _BASE_MAP.get(f"INTEGER*{width}", F2C_INTEGER_CTOR)
+
+
+def real_type_name(width: int) -> str:
+    """C++ runtime real type name for a byte width (``f2c_r16``, ...).
+
+    Delegates to ``_BASE_MAP`` (REAL*N → f2c_rN); falls back to the
+    default ``f2c_real``.
+    """
+    return _BASE_MAP.get(f"REAL*{width}", F2C_REAL_CTOR)
+
+
 def resolve_len_name() -> str:
     """C++ runtime helper that resolves a hidden CHARACTER length."""
     return "::f2c::resolve_len"

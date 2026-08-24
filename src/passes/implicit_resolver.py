@@ -15,7 +15,7 @@ from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppStringType,
 )
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, int_type_name
 from src.ast_nodes import FortranType
 from src.abi.mangle import safe_ident
 from src.hir.nodes import (
@@ -32,6 +32,7 @@ from src.hir.implicit import (
     collect_implicit_rules,
 )
 from src.intrinsics import intrinsic_module_entity
+from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR
 
 
 class ImplicitResolverPass(Pass):
@@ -190,10 +191,10 @@ class ImplicitResolverPass(Pass):
             first = hu.name[0].lower()
             ft = _DEFAULT_IMPLICIT.get(first, "REAL")
             if ft == "INTEGER":
-                hu.return_type = CppFundamentalType("f2c_integer",
+                hu.return_type = CppFundamentalType(F2C_INTEGER_CTOR,
                                                     flags.int_width)
             elif ft == "REAL":
-                hu.return_type = CppFundamentalType("f2c_real",
+                hu.return_type = CppFundamentalType(F2C_REAL_CTOR,
                                                     flags.real_width)
             elif ft == "COMPLEX":
                 # Bare COMPLEX follows the real width (single source of truth
@@ -201,14 +202,14 @@ class ImplicitResolverPass(Pass):
                 hu.return_type = fortran_to_cpp_type(
                     FortranType.from_decl("COMPLEX", 0, 0), flags)
             elif ft in ("DOUBLE PRECISION", "DOUBLE"):
-                hu.return_type = CppFundamentalType("f2c_double", 8)
+                hu.return_type = CppFundamentalType(F2C_DOUBLE_CTOR, 8)
             elif ft == "LOGICAL":
-                hu.return_type = CppFundamentalType("f2c_logical",
+                hu.return_type = CppFundamentalType(F2C_LOGICAL_CTOR,
                                                     flags.int_width)
             elif ft.startswith("CHARACTER"):
                 hu.return_type = CppStringType(length=1)
             else:
-                hu.return_type = CppFundamentalType("f2c_real",
+                hu.return_type = CppFundamentalType(F2C_REAL_CTOR,
                                                     flags.real_width)
 
     def _resolve_hir_unit(self, hu,
@@ -336,7 +337,7 @@ class ImplicitResolverPass(Pass):
                 continue
             if vname in cray_ptr_names:
                 # Cray pointer: stores an address, always INTEGER*8.
-                unit_types[vname] = CppFundamentalType("f2c_i8", 8)
+                unit_types[vname] = CppFundamentalType(int_type_name(8), 8)
                 continue
             first_letter = vname[0] if vname else 'i'
             fort_type = rules.get(first_letter, "REAL")
@@ -566,18 +567,18 @@ class ImplicitResolverPass(Pass):
     @staticmethod
     def _fort_str_to_cpp(fort_type: str, flags: TypeMappingFlags) -> CppType:
         if fort_type == "INTEGER":
-            return CppFundamentalType("f2c_integer", flags.int_width)
+            return CppFundamentalType(F2C_INTEGER_CTOR, flags.int_width)
         if fort_type == "REAL":
-            return CppFundamentalType("f2c_real", flags.real_width)
+            return CppFundamentalType(F2C_REAL_CTOR, flags.real_width)
         if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
-            return CppFundamentalType("f2c_double", 8)
+            return CppFundamentalType(F2C_DOUBLE_CTOR, 8)
         if fort_type == "COMPLEX":
             # Bare COMPLEX follows the real width: f2c_dcomplex under -r8,
             # f2c_complex otherwise (delegates to the single type-mapping
             # source of truth in src/type_mapping.py).
             return fortran_to_cpp_type(FortranType.from_decl("COMPLEX", 0, 0), flags)
         if fort_type == "LOGICAL":
-            return CppFundamentalType("f2c_logical", flags.int_width)
+            return CppFundamentalType(F2C_LOGICAL_CTOR, flags.int_width)
         if fort_type == "CHARACTER":
             return CppFundamentalType("char", 1)
         ft = FortranType.from_decl(fort_type, kind=0, length=0)

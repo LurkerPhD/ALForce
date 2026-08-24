@@ -17,6 +17,7 @@ from src.cpp_ir.cpp_types import (
 from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 def _block_lead_comment(first_decl: bool, cb) -> str:
@@ -69,7 +70,7 @@ def _common_member_elem_type(m, per_unit_type, default_int_width) -> CppType:
         return m.type
     if isinstance(m.type, (CppFundamentalType, CppTemplateType, CppNamedType)):
         return m.type
-    return CppFundamentalType("f2c_integer", default_int_width)
+    return CppFundamentalType(F2C_INTEGER_CTOR, default_int_width)
 
 
 def _common_member_ref_type_name(m, per_unit_type) -> str:
@@ -82,12 +83,12 @@ def _common_member_ref_type_name(m, per_unit_type) -> str:
         if isinstance(per_unit_type,
                       (CppFundamentalType, CppTemplateType, CppNamedType)):
             return type_to_string(per_unit_type)
-        return "f2c_integer"
+        return F2C_INTEGER_CTOR
     if isinstance(m.type, _CppStringType):
         return fstring_type_name(m.type.length)
     if isinstance(m.type, (CppFundamentalType, CppTemplateType, CppNamedType)):
         return type_to_string(m.type)
-    return "f2c_integer"
+    return F2C_INTEGER_CTOR
 
 
 def _emit_common_member_decl(m, safe_mname, extents, per_unit_type,

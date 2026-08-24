@@ -12,6 +12,7 @@ F2C_INTEGER_CTOR = "f2c_integer"
 F2C_REAL_CTOR = "f2c_real"
 F2C_DOUBLE_CTOR = "f2c_double"
 F2C_LOGICAL_CTOR = "f2c_logical"
+F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
 
 def int_cast_type_name(width: int) -> str:

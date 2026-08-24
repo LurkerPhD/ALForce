@@ -17,6 +17,8 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
 from src.lowering.expr_hir import mangle_external_module_extents
+from src.abi.names import F2C_INTEGER_CTOR
+from src.type_mapping import f2c_len_type_name
 
 
 def is_assumed_char_return(hu, is_func) -> bool:
@@ -77,7 +79,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
         if _needs_len:
             hidden_len_params.append(CppParam(
                 name=f"_f2c_len_{hp.name.lower()}",
-                type=CppFundamentalType("f2c_len", 4),
+                type=CppFundamentalType(f2c_len_type_name(), 4),
                 is_void_ptr=False, is_assumed_char=False))
         # Assumed-shape: add hidden dimension parameters
         if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_shape:
@@ -135,7 +137,7 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
         # Hidden length param: expand_void_params expects `_f2c_len__ret_{name}_`
         params.append(CppParam(
             name=f"_f2c_len__ret_{name}_",
-            type=CppFundamentalType("f2c_len", 4),
+            type=CppFundamentalType(f2c_len_type_name(), 4),
             is_void_ptr=False, is_assumed_char=False))
     # ── Array-valued function result: add hidden result slot param ──
     # The name is prefixed + suffixed so it can never collide with a user
@@ -169,7 +171,7 @@ def unit_signature(hu, ctx, name, is_func, is_prog, has_alt_return,
         and not is_void_cpp_type(hu.return_type) \
         else CppFundamentalType("void", 0)
     if has_alt_return:
-        ret_type = CppFundamentalType("f2c_integer", ctx.int_width)
+        ret_type = CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
     if is_assumed_char_ret or is_array_ret:
         ret_type = CppFundamentalType("void", 0)
     if is_prog:

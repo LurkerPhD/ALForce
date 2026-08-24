@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
+from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
@@ -126,15 +127,15 @@ class GenericInterfaceResolvePass(Pass):
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
                 if lit_type == 'INTEGER':
-                    arg_types.append("f2c_integer")
+                    arg_types.append(F2C_INTEGER_CTOR)
                 elif lit_type == 'REAL':
-                    arg_types.append("f2c_real")
+                    arg_types.append(F2C_REAL_CTOR)
                 elif lit_type == 'COMPLEX':
-                    arg_types.append("f2c_dcomplex")
+                    arg_types.append(complex_ctor_name(True))
                 elif lit_type == 'LOGICAL':
-                    arg_types.append("f2c_logical")
+                    arg_types.append(F2C_LOGICAL_CTOR)
                 else:
-                    arg_types.append("f2c_integer")
+                    arg_types.append(F2C_INTEGER_CTOR)
             else:
                 return None  # Complex expression — can't resolve
         return arg_types

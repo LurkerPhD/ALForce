@@ -44,6 +44,7 @@ from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
 from src.type_mapping import (
     common_ref_type_name,
+    int_type_name,
 )
 
 
@@ -294,6 +295,7 @@ def match_equiv_assignment(expr: CppExpression, equiv_name: str) -> bool:
 # ── DATA initialization rewrite ────────────────────────────────
 
 from typing import Dict
+from src.abi.names import F2C_INTEGER_CTOR, F2C_PTR_INT
 
 
 def dedup_cpp_var_decls(body: List[CppStatement],
@@ -507,7 +509,7 @@ def insert_assign_tracking_var(
             return body  # already present
     body.insert(0, CppVarDecl(
         name=safe,
-        type=CppFundamentalType("f2c_integer", 4),
+        type=CppFundamentalType(F2C_INTEGER_CTOR, 4),
         init="{0}",
     ))
     return body
@@ -607,7 +609,7 @@ def common_member_decls(cb, common_data_names: set,
         if mn not in common_data_names or mn in existing_names:
             continue
         if m.is_array and m.array_extents:
-            elem = m.type or CppFundamentalType("f2c_integer", int_width)
+            elem = m.type or CppFundamentalType(F2C_INTEGER_CTOR, int_width)
             decls.append(CppVarDecl(
                 name=mn,
                 type=CppArrayType(element_type=elem,
@@ -620,7 +622,7 @@ def common_member_decls(cb, common_data_names: set,
                            m.type,
                            (CppFundamentalType, CppTemplateType,
                             CppNamedType))
-                       else "f2c_integer")
+                       else F2C_INTEGER_CTOR)
             decls.append(CppVarDecl(
                 name=mn,
                 type=CppTemplateType(kind=KIND_COMMON_REF,
@@ -783,12 +785,12 @@ def is_target_array(gs, target_name: str) -> bool:
 def build_scalar_deref_expr(safe_ptr: str,
                             pointee_type: Optional[str] = None) -> CppExpression:
     """Build *reinterpret_cast<T*>(static_cast<f2c_ptr_int>(p))."""
-    elem_name = pointee_type or "f2c_integer"
+    elem_name = pointee_type or F2C_INTEGER_CTOR
     return CppDeref(
         inner=CppReinterpretCast(
             target_type=f"{elem_name}*",
             inner=CppStaticCast(
-                target_type="f2c_ptr_int",
+                target_type=F2C_PTR_INT,
                 inner=CppVariableRef(name=safe_ptr))))
 
 
@@ -805,7 +807,7 @@ def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
         return "char"
     if hasattr(ct, 'name') and ct.name:
         return ct.name
-    return "f2c_integer"
+    return F2C_INTEGER_CTOR
 
 
 def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
@@ -865,7 +867,7 @@ def pointee_elem_type_name(sym) -> str:
         elem_type = pointee_type
     if elem_type is not None:
         return _type_to_str(elem_type)
-    return "f2c_integer"
+    return F2C_INTEGER_CTOR
 
 
 def pointee_extents(gs, sym, raw_extents) -> list:
@@ -989,7 +991,7 @@ def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
     s.expr_obj = CppBinaryOp(
         left=CppVariableRef(name=safe_ptr),
         op=" = ",
-        right=CppReinterpretCast(target_type="f2c_i8",
+        right=CppReinterpretCast(target_type=int_type_name(8),
                                  inner=inner_expr))
 
 

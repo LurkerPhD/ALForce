@@ -68,6 +68,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.abi.mangle import safe_ident
 from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
+from src.abi.names import F2C_INTEGER_CTOR
 
 
 class DeclResolutionPass(Pass):
@@ -248,7 +249,7 @@ class DeclResolutionPass(Pass):
                 if isinstance(elem, CppArrayType):
                     elem = elem.element_type
                 if elem is None:
-                    elem = CppFundamentalType("f2c_integer", ctx.int_width)
+                    elem = CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
                 extents = []
                 if sym.dimensions:
                     for d in sym.dimensions:

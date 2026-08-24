@@ -828,6 +828,11 @@ public:
     }
 
     // ── Fortran lexical comparison (space-padded) ──
+    // Full operator family, mirroring fstring_view: without the const char*
+    // / char / fstring_view / fstring<M> overloads, `s != "Y"` would bind
+    // to the built-in pointer comparison through operator const char*()
+    // (always true), silently breaking CHARACTER(LEN=LEN(dummy)) vs
+    // literal/dummy comparisons (gap_fstring_dyn_literal_cmp).
 
     bool operator==(const fstring_dyn& rhs) const {
         return fortran_str_compare(data_.data(), data_.size(),
@@ -841,6 +846,96 @@ public:
     bool operator<=(const fstring_dyn& rhs) const { return !(rhs < *this); }
     bool operator>(const fstring_dyn& rhs) const { return rhs < *this; }
     bool operator>=(const fstring_dyn& rhs) const { return !(*this < rhs); }
+
+    // Compare with const char* (e.g. `IF (S == 'Y')` → s == "Y")
+    bool operator==(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_.data(), data_.size(), s, std::strlen(s)) == 0;
+    }
+    bool operator!=(const char* s) const { return !(*this == s); }
+    bool operator<(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_.data(), data_.size(), s, std::strlen(s)) < 0;
+    }
+    bool operator<=(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_.data(), data_.size(), s, std::strlen(s)) <= 0;
+    }
+    bool operator>(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_.data(), data_.size(), s, std::strlen(s)) > 0;
+    }
+    bool operator>=(const char* s) const {
+        if (!s) s = "";
+        return fortran_str_compare(data_.data(), data_.size(), s, std::strlen(s)) >= 0;
+    }
+
+    // Compare with single char (1-char string padded to the dyn length)
+    bool operator==(char c) const {
+        return fortran_str_compare(data_.data(), data_.size(), &c, 1) == 0;
+    }
+    bool operator!=(char c) const { return !(*this == c); }
+    bool operator<(char c) const {
+        return fortran_str_compare(data_.data(), data_.size(), &c, 1) < 0;
+    }
+    bool operator<=(char c) const {
+        return fortran_str_compare(data_.data(), data_.size(), &c, 1) <= 0;
+    }
+    bool operator>(char c) const {
+        return fortran_str_compare(data_.data(), data_.size(), &c, 1) > 0;
+    }
+    bool operator>=(char c) const {
+        return fortran_str_compare(data_.data(), data_.size(), &c, 1) >= 0;
+    }
+
+    // Compare with assumed-length CHARACTER(LEN=*) (fstring_view)
+    bool operator==(const fstring_view& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data(), rhs.len()) == 0;
+    }
+    bool operator!=(const fstring_view& rhs) const { return !(*this == rhs); }
+    bool operator<(const fstring_view& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data(), rhs.len()) < 0;
+    }
+    bool operator<=(const fstring_view& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data(), rhs.len()) <= 0;
+    }
+    bool operator>(const fstring_view& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data(), rhs.len()) > 0;
+    }
+    bool operator>=(const fstring_view& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(),
+                                   rhs.data(), rhs.len()) >= 0;
+    }
+
+    // Compare with fixed-length CHARACTER*n (fstring<M>) — uses M directly,
+    // never the implicit const char* conversion (strlen over non-null-
+    // terminated storage is undefined behavior).
+    template<size_t M>
+    bool operator==(const fstring<M>& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) == 0;
+    }
+    template<size_t M>
+    bool operator!=(const fstring<M>& rhs) const { return !(*this == rhs); }
+    template<size_t M>
+    bool operator<(const fstring<M>& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) < 0;
+    }
+    template<size_t M>
+    bool operator<=(const fstring<M>& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) <= 0;
+    }
+    template<size_t M>
+    bool operator>(const fstring<M>& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) > 0;
+    }
+    template<size_t M>
+    bool operator>=(const fstring<M>& rhs) const {
+        return fortran_str_compare(data_.data(), data_.size(), rhs.data(), M) >= 0;
+    }
 
     // Implicit conversion to const char* (for passing to C functions)
     operator const char*() const { return data_.data(); }
@@ -1717,6 +1812,49 @@ template<size_t N>
 inline bool operator> (const fstring<N>& fs, const fstring_view& v) { return v <  fs; }
 template<size_t N>
 inline bool operator>=(const fstring<N>& fs, const fstring_view& v) { return v <= fs; }
+
+// ── Free comparison operators: const char* <cmp> fstring_dyn ───
+inline bool operator==(const char* s, const fstring_dyn& d) { return d == s; }
+inline bool operator!=(const char* s, const fstring_dyn& d) { return d != s; }
+inline bool operator< (const char* s, const fstring_dyn& d) { return d >  s; }
+inline bool operator<=(const char* s, const fstring_dyn& d) { return d >= s; }
+inline bool operator> (const char* s, const fstring_dyn& d) { return d <  s; }
+inline bool operator>=(const char* s, const fstring_dyn& d) { return d <= s; }
+
+// ── Free comparison operators: char <cmp> fstring_dyn ──────────
+inline bool operator==(char c, const fstring_dyn& d) { return d == c; }
+inline bool operator!=(char c, const fstring_dyn& d) { return d != c; }
+inline bool operator< (char c, const fstring_dyn& d) { return d >  c; }
+inline bool operator<=(char c, const fstring_dyn& d) { return d >= c; }
+inline bool operator> (char c, const fstring_dyn& d) { return d <  c; }
+inline bool operator>=(char c, const fstring_dyn& d) { return d <= c; }
+
+// ── Free comparison operators: fstring<N> <cmp> fstring_dyn ───
+// (reverse of fstring_dyn::operator==(const fstring<M>&) — always uses
+// the known fixed length, never the implicit const char* conversion.)
+template<size_t N>
+inline bool operator==(const fstring<N>& fs, const fstring_dyn& d) { return d == fs; }
+template<size_t N>
+inline bool operator!=(const fstring<N>& fs, const fstring_dyn& d) { return d != fs; }
+template<size_t N>
+inline bool operator< (const fstring<N>& fs, const fstring_dyn& d) { return d >  fs; }
+template<size_t N>
+inline bool operator<=(const fstring<N>& fs, const fstring_dyn& d) { return d >= fs; }
+template<size_t N>
+inline bool operator> (const fstring<N>& fs, const fstring_dyn& d) { return d <  fs; }
+template<size_t N>
+inline bool operator>=(const fstring<N>& fs, const fstring_dyn& d) { return d <= fs; }
+
+// ── Free comparison operators: fstring_view <cmp> fstring_dyn ───
+// (reverse of fstring_dyn::operator==(const fstring_view&) — without these,
+// `fstring_view <cmp> fstring_dyn` would compare through the implicit
+// const char* conversions, i.e. a pointer comparison.)
+inline bool operator==(const fstring_view& v, const fstring_dyn& d) { return d == v; }
+inline bool operator!=(const fstring_view& v, const fstring_dyn& d) { return d != v; }
+inline bool operator< (const fstring_view& v, const fstring_dyn& d) { return d >  v; }
+inline bool operator<=(const fstring_view& v, const fstring_dyn& d) { return d >= v; }
+inline bool operator> (const fstring_view& v, const fstring_dyn& d) { return d <  v; }
+inline bool operator>=(const fstring_view& v, const fstring_dyn& d) { return d <= v; }
 
 // ── Fortran DATE/TIME intrinsic subroutines (fstring overloads) ──
 template<std::size_t N>

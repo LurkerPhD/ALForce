@@ -89,14 +89,13 @@ struct F2cGfcStParameterInquire {
 // IOPARM_INQUIRE_HAS_OPENED / HAS_NAME flag bits (gfortran io/io.h)
 #define F2C_IOPARM_INQUIRE_HAS_OPENED (1 << 8)
 #define F2C_IOPARM_INQUIRE_HAS_NUMBER (1 << 9)
-// HAS_ACCESS / HAS_FORM answer the connection's ACCESS= / FORM= value
-// strings.  An adopted (Fortran-opened) unit must carry its REAL form:
-// `f2c::write(u)` / `f2c::read(u)` auto-detect unformatted mode from
-// UnitInfo.form, and a hardcoded "FORMATTED" on an UNFORMATTED
-// connection fell into the list-directed constructor whose
-// construction-time flush_unf_buf() ran once per record (13M records
-// → per-record syscall, gap_unf_fortran_open TIMEOUT).
-#define F2C_IOPARM_INQUIRE_HAS_ACCESS (1 << 15)
+// HAS_FORM answers the connection's FORM= value string.  An adopted
+// (Fortran-opened) unit must carry its REAL form: `f2c::write(u)` /
+// `f2c::read(u)` auto-detect unformatted mode from UnitInfo.form, and
+// a hardcoded "FORMATTED" on an UNFORMATTED connection fell into the
+// list-directed constructor whose construction-time flush_unf_buf()
+// ran once per record (13M records → per-record syscall,
+// gap_unf_fortran_open TIMEOUT).
 #define F2C_IOPARM_INQUIRE_HAS_FORM   (1 << 16)
 #define F2C_IOPARM_INQUIRE_HAS_NAME   (1 << 22)
 #define F2C_IOPARM_INQUIRE_HAS_POSITION (1 << 18)

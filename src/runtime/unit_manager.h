@@ -1036,7 +1036,15 @@ public:
             // adopt (stdin/stdout/stderr are already wired in init_defaults).
             // Do NOT cache: the Fortran side may redirect the unit later
             // (e.g. OPEN(6, FILE=...)), so re-check on the next access.
-            if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+            // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
+            // blank) yet IS a real file connection — do NOT return here;
+            // fall through to the fd-table scan (conservative: adopts only
+            // when exactly one external regular file is owned by the Fortran
+            // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
+            // SCRATCH unformatted unit, writes + REWINDs; the converted C++
+            // READ must adopt it by fd, not by name.
+            if (nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+            if (nm.empty() && (unit == 5 || unit == 6 || unit == 0)) return;
         } else if (!_ifort_runtime_present()) {
             return;  // pure-C++ program: no Fortran runtime to sync with
         }

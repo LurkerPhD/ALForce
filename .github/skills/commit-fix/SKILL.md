@@ -28,16 +28,29 @@ user-invocable: true
 
 1. **Inspect** — `git status --porcelain` and `git diff --name-only` to see what
    changed under `paths`. Only commit fix-related changes.
-2. **Stage** — `git add -- <paths>`.
-3. **Verify staged set** — check `git status`; if unrelated files are staged,
+2. **Authority check (mandatory gate)** — a TDD fix is only committable when it
+   changed the authoritative structure for the failure (single source of
+   truth), not a per-instance side path:
+   - Read the fix's root cause (tdd_log/ report or the diff itself) and name
+     the authority: the layer/structure that defines the behavior (HIR
+     representation, ABI rule, symbol table, intrinsics.py / type_mapping.py,
+     emitter rule, runtime header).
+   - The staged diff MUST include that authority file, OR the commit body must
+     explicitly explain why the authority could not be touched.
+   - A diff that only touches readers/special-case branches while the authority
+     is untouched is a symptom fix — reject it and send it back to the TDD
+     loop.
+3. **Stage** — `git add -- <paths>`.
+4. **Verify staged set** — check `git status`; if unrelated files are staged,
    unstage them with `git reset -- <path>`.
-4. **Commit** —
+5. **Commit** —
    - Subject: `fix: <stem>` (optionally append a short description:
      `fix: <stem> — <short description>`).
+   - Body: state the authority changed and any proxy hypotheses rejected.
    - **The commit message MUST be in English** — both subject and body. No
      Chinese in commit messages (repo hard rule).
    - When `author` is provided, use `git -c user.name=<author> commit -m "..."`.
-5. **No-op handling** — if nothing changed under `paths`, do NOT create an
+6. **No-op handling** — if nothing changed under `paths`, do NOT create an
    empty commit; report `no changes to commit` and stop.
 
 ## Constraints

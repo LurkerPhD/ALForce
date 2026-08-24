@@ -1,0 +1,33 @@
+include(../../cmake/deepf2c_test.cmake)
+set(FORT_SRCS main.F90)
+set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_preproc_nested_include")
+# Fortran executable — gfortran preprocesses .F90 and expands nested #include
+add_executable(f2c_gap_preproc_nested_include_${FC_COMPILER} ${FORT_SRCS})
+set_target_properties(f2c_gap_preproc_nested_include_${FC_COMPILER} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+# Convert target
+deepf2c_add_convert(gap_preproc_nested_include main.F90)
+# C++ executable — compile the generated main.cpp
+set(GENERATED_CPP "${GEN_DIR}/main.cpp")
+set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
+add_executable(f2c_gap_preproc_nested_include_cpp ${GENERATED_CPP})
+set_target_properties(f2c_gap_preproc_nested_include_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+target_include_directories(f2c_gap_preproc_nested_include_cpp PRIVATE
+    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" "${F2C_PROJ_ROOT}/src")
+target_link_libraries(f2c_gap_preproc_nested_include_cpp PRIVATE m)
+add_dependencies(all_fortran f2c_gap_preproc_nested_include_${FC_COMPILER})
+add_dependencies(all_cpp     f2c_gap_preproc_nested_include_cpp)
+# CTest
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
+add_test(NAME "gap_preproc_nested_include"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
+        --name "gap_preproc_nested_include" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
+        ${_int8_flag})
+set_tests_properties("gap_preproc_nested_include" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

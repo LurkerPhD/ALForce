@@ -57,8 +57,15 @@ class EntryExpanderPass(Pass):
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]) -> None:
-        """Scan a HIR unit for ENTRY points."""
-        if hu.kind != HirUnitKind.SUBROUTINE:
+        """Scan a HIR unit for ENTRY points.
+
+        Both SUBROUTINE and FUNCTION units can declare ENTRY points
+        (FUNCTION ENTRYs are alternative value-returning entries).  Only
+        processing SUBROUTINE meant a cross-file reference to a FUNCTION
+        ENTRY name resolved as a local variable instead of a callable
+        target (铁律 0: ``hu.entries`` is the authority for both kinds).
+        """
+        if hu.kind not in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION):
             # Recurse into modules and other containers
             for child in hu.contains:
                 self._scan_hir_unit(child, result)

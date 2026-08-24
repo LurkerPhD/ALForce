@@ -1,0 +1,4 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors MITC_STUF staying native while MITC_INITIALIZE.f90 is
+# converted).  Both subroutines in sub.f90 are converted together.
+sub.f90

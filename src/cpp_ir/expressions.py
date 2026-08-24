@@ -604,20 +604,25 @@ class CppInitializerList(CppExpression):
 
 
 def is_zero_init(expr) -> bool:
-    """True for a trivial zero/empty initializer.
+    """True for a trivial empty/zero initializer.
 
-    Structured replacement for render-output text judgments (铁律 6):
-    matches the empty render (None / empty literal) and the single-zero
-    brace-init (an initializer list of one zero literal).  Any other node
-    is a non-trivial initializer.
+    Structured replacement for render-output text judgments (铁律 6): the
+    original ``.render() not in ("", "{0}")`` check treated only the empty
+    render (None / empty literal) and the single-zero brace-init ``{0}`` as
+    zero.  A plain ``0`` literal renders ``"0"`` and is a REAL initializer
+    value (F90 ``integer :: x = 0``) — it must be preserved, NOT treated as
+    zero-init.  Match those two exact shapes structurally:
+      - None / CppLiteral(value="")  → renders ""
+      - CppInitializerList of exactly one ``0`` literal → renders "{0}"
     """
     if expr is None:
         return True
     if isinstance(expr, CppLiteral):
-        return expr.value in ("", "0")
+        return expr.value == ""
     if isinstance(expr, CppInitializerList):
-        return all(isinstance(e, CppLiteral) and e.value in ("", "0")
-                   for e in expr.elements)
+        return (len(expr.elements) == 1
+                and isinstance(expr.elements[0], CppLiteral)
+                and expr.elements[0].value == "0")
     return False
 
 

@@ -1351,6 +1351,7 @@ class LowerToCppIRPass(Pass):
             Fortran storage persists across calls, so the C++ carrier must
             be a file-scope static too.
         """
+        from src.lowering.equiv_hir import is_equiv_buffer_name
         _new_body = []
         _hoisted_names: set = set()
         for _s in body:

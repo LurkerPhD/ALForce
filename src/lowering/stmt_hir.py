@@ -2430,6 +2430,32 @@ def _decl_append_init(safe_name, sym, ctx, stmts) -> None:
             left=CppVariableRef(name=safe_name), op=" = ", right=val_expr)))
 
 
+def _is_deferred_char_object(cpp_type, sym) -> bool:
+    """True for a deferred-length CHARACTER object (array or scalar).
+
+    The element/type renders ``f2c::fstring_dyn`` (the ``deferred`` flag).
+    Deferred-length ``CHARACTER(LEN=:)`` locals are legal only with the
+    ALLOCATABLE or POINTER attribute (or as dummies), so a deferred
+    character object with neither attribute is by definition an
+    automatic-length object — its length is fixed by a run-time
+    specification expression at procedure entry (e.g. ``LEN(dummy)``).
+    Shared predicate for the declaration lowering (which emits
+    ``resize_each``/``resize``) and the SAVE-hoist gate (which must not
+    hoist automatic objects: gfortran ``-fno-automatic`` does not SAVE
+    them).  ``sym`` is None for a symbol not in the table — conservatively
+    treat the object as automatic-length.
+    """
+    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
+    if isinstance(cpp_type, _CppArrT):
+        cpp_type = cpp_type.element_type
+    if not isinstance(cpp_type, _CppStrT) or not cpp_type.deferred:
+        return False
+    if sym is None:
+        return True
+    return not (sym.is_dummy or sym.is_allocatable or sym.is_f90_pointer)
+
+
 def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
     """True for an automatic-length CHARACTER local object.
 
@@ -2440,12 +2466,8 @@ def _is_auto_len_char(cpp_type, sym, stmt) -> bool:
     deferred-length allocatables/pointers (``CHARACTER(LEN=:)``), whose
     length is set at ALLOCATE time by a different lowering path.
     """
-    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
-    return (isinstance(cpp_type, _CppStrT) and cpp_type.deferred
-            and not sym.is_dummy
+    return (_is_deferred_char_object(cpp_type, sym)
             and not sym.is_array
-            and not sym.is_allocatable
-            and not sym.is_f90_pointer
             and not stmt.length_deferred
             and (stmt.length_name or stmt.length_expr is not None))
 
@@ -2461,14 +2483,9 @@ def _is_auto_len_char_arr(cpp_type, sym, stmt) -> bool:
     whose element length is set at ALLOCATE time.
     """
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrT
-    from src.cpp_ir.cpp_types import CppStringType as _CppStrT
     if not isinstance(cpp_type, _CppArrT):
         return False
-    elem = cpp_type.element_type
-    return (isinstance(elem, _CppStrT) and elem.deferred
-            and not sym.is_dummy
-            and not sym.is_allocatable
-            and not sym.is_f90_pointer
+    return (_is_deferred_char_object(cpp_type.element_type, sym)
             and not stmt.length_deferred
             and (stmt.length_name or stmt.length_expr is not None))
 

@@ -38,6 +38,7 @@ from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
 from src.lowering.stmt_hir import lower_stmt as _lower_stmt
+from src.lowering.stmt_hir import _is_deferred_char_object
 from src.lowering.call_hir import lower_call as _lower_call
 from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
 from src.lowering.common_hir import build_common_bindings as _build_common_bindings
@@ -2041,6 +2042,18 @@ class LowerToCppIRPass(Pass):
             # plain automatic array (see _extent_is_constant).
             if isinstance(cpp_type, CppArrayType) and cpp_type.extents \
                     and not _extent_is_constant(cpp_type.extents, ctx):
+                continue
+            # Automatic-length CHARACTER object (LEN depends on a run-time
+            # spec expression, e.g. LEN(dummy)): an automatic object too —
+            # gfortran -fno-automatic does not SAVE it.  Keep the body
+            # declaration: the non-static path emits set_lbound +
+            # resize_each correctly, while hoisting drops the lbound
+            # normalisation and indexes the static buffer with raw Fortran
+            # subscripts (gap_fno_automatic_char_array_lbound).
+            # Authority: _is_deferred_char_object (stmt_hir) — deferred
+            # CHARACTER(LEN=:) is legal only for ALLOCATABLE/POINTER/dummy,
+            # so a deferred char with neither attribute is automatic-length.
+            if _is_deferred_char_object(cpp_type, gs_sym):
                 continue
             if safe_vname in shared_var_names:
                 continue  # already hoisted by an earlier scope/unit pass

@@ -52,6 +52,37 @@ namespace detail {
     }
 } // namespace detail
 
+// ── Multi-dim slice contiguity (column-major) ──
+// A section is a contiguous run of the backing store iff its elements
+// in Fortran (column-major) order occupy a consecutive block: the flat
+// distance between first and last element equals the element count,
+// with all ranges stride-1.  Contiguous sections are returned as a
+// non-owning view — Fortran passes a contiguous array section to an
+// explicit-shape dummy by reference (no copy), so a write through such
+// an actual (e.g. an INTENT(OUT) column slice) must land in the
+// caller's storage, never in a temporary that is discarded after the
+// call.  Non-contiguous sections (multi-column + partial rows, strided)
+// keep the copy — mirroring the compiler pack/unpack of discontiguous
+// actuals (flang ArrayRepacking / gfortran -frepack-arrays).
+//
+// Single authority shared by f2c::arr::slice (its own storage) and
+// raw_array_slice (bare C array storage) — the two slice entry points
+// must never diverge on what "contiguous" means.  ``R`` is the number of
+// sectioned dims (a runtime value for initializer-list based callers).
+template<typename S, typename E, typename ST, typename D, typename L>
+bool _slice_contiguous(int R, const S& start, const E& end, const ST& step,
+                       const D& dims, const L& lb) {
+    long long first = 0, last = 0, count = 1, stride = 1;
+    for (int k = 0; k < R; ++k) {
+        if (step[k] != 1) return false;
+        first += (long long)(start[k] - lb[k]) * stride;
+        last += (long long)(end[k] - lb[k]) * stride;
+        count *= (long long)(end[k] - start[k] + 1);
+        stride *= dims[k];
+    }
+    return count >= 1 && (last - first + 1 == count);
+}
+
 // ═══════════════════════════════════════════════════════════════
 //  arr<T, N> — unified Fortran array (owning or non-owning view)
 //
@@ -578,33 +609,9 @@ struct arr {
     }
 
     // ── Multi-dim slice contiguity (column-major) ──
-    // A section is a contiguous run of the backing store iff its elements
-    // in Fortran (column-major) order occupy a consecutive block: the flat
-    // distance between first and last element equals the element count,
-    // with all ranges stride-1.  Contiguous sections are returned as a
-    // non-owning view below — Fortran passes a contiguous array section to
-    // an explicit-shape dummy by reference (no copy), so a write through
-    // such an actual (e.g. an INTENT(OUT) column slice) must land in the
-    // caller's storage, never in a temporary that is discarded after the
-    // call.  Non-contiguous sections (multi-column + partial rows, strided)
-    // keep the copy — mirroring the compiler pack/unpack of discontiguous
-    // actuals (flang ArrayRepacking / gfortran -frepack-arrays).
-    template <int R>
-    static bool _slice_contiguous(const int (&start)[R], const int (&end)[R],
-                                  const int (&step)[R],
-                                  const std::array<int, N>& dims,
-                                  const std::array<int, N>& lb) {
-        long long first = 0, last = 0, count = 1, stride = 1;
-        for (int k = 0; k < R; ++k) {
-            if (step[k] != 1) return false;
-            first += (long long)(start[k] - lb[k]) * stride;
-            last += (long long)(end[k] - lb[k]) * stride;
-            count *= (long long)(end[k] - start[k] + 1);
-            stride *= dims[k];
-        }
-        return count >= 1 && (last - first + 1 == count);
-    }
-
+    // The shared _slice_contiguous free function is defined above the
+    // struct; these slice entry points pass their per-dimension
+    // start/end/step/dims/lb lists to it.
     // Non-owning 1D view of a contiguous section (column-major run of the
     // backing store starting at flat offset ``start_flat``).
     arr<T, 1> _contiguous_slice_view(int start_flat, long long count) {
@@ -660,7 +667,7 @@ struct arr {
             cnts[d] = (ends[d] - starts[d]) / steps[d] + 1;
             total *= cnts[d];
         }
-        if (_slice_contiguous(starts, ends, steps, _dims, _lb)) {
+        if (_slice_contiguous(D, starts, ends, steps, _dims, _lb)) {
             int start_flat = 0, stride = 1;
             for (int d = 0; d < D; ++d) {
                 start_flat += (starts[d] - _lb[d]) * stride;
@@ -755,7 +762,7 @@ struct arr {
         // Contiguity over the RANGE dims only — fixed dims contribute a
         // constant offset and never break contiguity.
         bool contig = prefix_ranges
-                      && _slice_contiguous(starts, ends, steps, _dims, _lb);
+                      && _slice_contiguous(R, starts, ends, steps, _dims, _lb);
         return _slice_finish<R>(start_flat, cnts, steps, range_stride, contig,
                                 std::make_index_sequence<R>{});
     }
@@ -1135,7 +1142,11 @@ inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
 // Fortran) visits nothing.  ``step`` (per-dimension, default 1) selects
 // strided sections ``a(1:5:2)``; strided writes are NOT supported (a
 // strided section is a value, not a writable view — the write paths only
-// ever pass step=1).
+// ever pass step=1).  A contiguous section (all stride-1, one flat run —
+// e.g. a column slice ``a(:, k)``) returns a NON-OWNING view over the raw
+// storage so writes through it (INTENT(OUT) call actuals) land in the
+// caller's array; a non-contiguous section copies — the compiler
+// pack/unpack of a discontiguous actual.  Both rules match arr::slice.
 template<typename T, typename Fn>
 inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
                               std::initializer_list<int> lb,
@@ -1172,11 +1183,32 @@ inline arr<T, 1> raw_array_slice(T* base, std::initializer_list<int> extents,
                                  std::initializer_list<int> lo,
                                  std::initializer_list<int> hi,
                                  std::initializer_list<int> step = {1}) {
-    int cnt = 1;
     int n = static_cast<int>(extents.size());
-    const int* h = hi.begin();
-    const int* l = lo.begin();
-    const int* s = step.begin();
+    // Normalize per-dimension lists (missing step → 1), mirroring
+    // _raw_section_walk's defaulting.
+    std::vector<int> e(n, 1), b(n, 1), l(n, 1), h(n, 1), s(n, 1);
+    int k = 0; for (int v : extents) { if (k < n) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n) s[k] = v; ++k; }
+    // Contiguous section (all stride-1, one flat run of the storage — e.g.
+    // a column slice ``a(:, k)`` of an explicit-shape array): return a
+    // non-owning view so a write-through actual (an INTENT(OUT) argument,
+    // a slice-assignment LHS) lands in the caller's storage — the same
+    // rule as f2c::arr::slice.  Non-contiguous sections (multi-column +
+    // partial rows, strided) keep the owning copy — the compiler pack of
+    // a discontiguous actual.
+    if (_slice_contiguous(n, l, h, s, e, b)) {
+        long long start_flat = 0, stride = 1, cnt = 1;
+        for (int d = 0; d < n; ++d) {
+            start_flat += (long long)(l[d] - b[d]) * stride;
+            cnt *= (long long)(h[d] - l[d] + 1);
+            stride *= e[d];
+        }
+        return arr<T, 1>(base + start_flat, (int)cnt);
+    }
+    int cnt = 1;
     for (int d = 0; d < n; ++d) {
         int c = (h[d] - l[d]) / (s[d] > 0 ? s[d] : 1) + 1;
         if (c < 0) c = 0;   // empty section a(1:0) — legal Fortran

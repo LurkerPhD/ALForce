@@ -15,13 +15,19 @@
 ! .data() member (its first gfortran-descriptor field is a `void* data` data
 ! member) -> "expression cannot be used as a function" BUILD_FAIL.
       SUBROUTINE SORTI ( CALLING_SUBR, MESSAG, NSIZE, IARRAY1, IARRAY2, IARRAY3, CARRAY1, CARRAY2 )
+      USE GAP_CHAR_ARR_MOD, ONLY: LONG
       IMPLICIT NONE
       CHARACTER(LEN=*), INTENT(IN)    :: CALLING_SUBR
       CHARACTER(LEN=*), INTENT(IN)    :: MESSAG
-      INTEGER, INTENT(IN)             :: NSIZE
-      INTEGER, INTENT(INOUT)          :: IARRAY1(NSIZE)
-      INTEGER, INTENT(INOUT)          :: IARRAY2(NSIZE)
-      INTEGER, INTENT(INOUT)          :: IARRAY3(NSIZE)
+! Integer dummies are INTEGER(LONG) to match the INTEGER(LONG=4) actuals in
+! GAP_CHAR_ARR_MOD — the MYSTRAN original SORT_INT3_CHAR2.f90 declares them
+! INTEGER(LONG).  A default-INTEGER dummy would be 8 bytes under -i8 while
+! the actual is 4 bytes (KIND mismatch, Fortran undefined behavior) and the
+! sort reads/writes out of bounds -> garbage output in the i8 reference.
+      INTEGER(LONG), INTENT(IN)       :: NSIZE
+      INTEGER(LONG), INTENT(INOUT)    :: IARRAY1(NSIZE)
+      INTEGER(LONG), INTENT(INOUT)    :: IARRAY2(NSIZE)
+      INTEGER(LONG), INTENT(INOUT)    :: IARRAY3(NSIZE)
       CHARACTER(LEN=*), INTENT(INOUT) :: CARRAY1(NSIZE)
       CHARACTER(LEN=*), INTENT(INOUT) :: CARRAY2(NSIZE)
       INTEGER :: I, J

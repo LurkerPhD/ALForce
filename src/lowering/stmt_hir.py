@@ -968,6 +968,32 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         if (sym and hasattr(sym, 'dimensions') and sym.dimensions) else 0
     if ndims < 2 or len(tgt.indices) < 2:
         return None
+    # ``.row()``/``.col()`` are f2c::arr members.  A USE-imported
+    # external-module array is never an f2c::arr: an EXPLICIT-shape array is
+    # a bare C array (flat column-major storage — no member functions) and an
+    # ALLOCATABLE/POINTER array is a native-Fortran descriptor
+    # (``f2c::fortran_array``).  A single-range section (``a(:, j)`` /
+    # ``a(i, :)``) over a bare array lowers to the runtime raw-storage helper
+    # ``f2c::raw_array_slice_write`` (the same authority/pattern as the 1-D
+    # substring path ``_lower_external_array_slice_assign``) so the generated
+    # code stays a single statement close to the Fortran source; a descriptor
+    # falls through to the general loop path, which delegates to its own
+    # ``.slice()`` write.  An array-constructor / implied-DO RHS
+    # (initializer-list / ``f2c::ido`` value) has no ``raw_array_slice_write``
+    # overload → also falls through to the loop path (element-wise, correct
+    # for every representation).
+    ext_info = external_module_var_info(
+        tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
+    if is_bare_array_view(ext_cat):
+        from src.hir.nodes import HirArrayConstructor, HirImpliedDo
+        if isinstance(stmt.value, (HirArrayConstructor, HirImpliedDo)):
+            return None
+        return _lower_external_row_col_slice(
+            tgt, tgt_name, range_indices, stmt, ctx, ext_info, ext_cat)
+    if is_descriptor_view(ext_cat):
+        return None
     (ri, (_lo_expr, _hi_expr)) = range_indices[0]
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
@@ -987,6 +1013,63 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
                 left=CppColRef(name=tgt_name, col_index=scalar_expr),
                 op=" = ", right=val_expr))]
     return None
+
+
+def _lower_external_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx,
+                                  ext_info, ext_cat
+                                  ) -> Optional[List[CppStatement]]:
+    """Lower a 2D+ single-range section write on a bare external-module array.
+
+    A USE-imported external-module EXPLICIT-shape array is flat column-major
+    storage (``extern T F2C_ABI_MODULE(mod, name)[N]``) — it has no
+    ``.row()``/``.col()`` members, so ``a(:, j) = rhs`` / ``a(i, :) = rhs``
+    lower to a single runtime call ``f2c::raw_array_slice_write(base,
+    {extents}, {lbs}, {los}, {his}, rhs)`` over the mangled symbol, mirroring
+    the 1-D section-write path ``_lower_external_array_slice_assign``.  The
+    runtime column-major walk writes exactly the Fortran section; ``:`` widens
+    to the imported array's own extent (the raw helper offsets by lb).
+    """
+    val_expr = lower_expr(stmt.value, ctx)
+    if val_expr is None:
+        return None
+    extents = [str(e) for e in (ext_cat.extents or [])]
+    lbs = [str(b) for b in (ext_cat.lower_bounds or (["1"] * len(extents)))]
+    base = CppVariableRef(name=ext_info["name"], module_name=ext_info["module"])
+    (ri, (lo_expr, hi_expr)) = range_indices[0]
+    los: List[str] = []
+    his: List[str] = []
+    for d, idx in enumerate(tgt.indices):
+        if d == ri:
+            # Ranged dimension: lo/hi come from the range itself; a bare ':'
+            # (or 'lo:') widens to the imported array's own extent.
+            lo_s = "1"
+            if lo_expr is not None:
+                le = lower_expr(lo_expr, ctx)
+                lo_s = le.render() if le else "1"
+            elif d < len(lbs):
+                lo_s = lbs[d]
+            hi_s = lo_s
+            if hi_expr is not None:
+                he = lower_expr(hi_expr, ctx)
+                hi_s = he.render() if he else "1"
+            elif d < len(extents) and str(extents[d]):
+                hi_s = f"({extents[d]})+({lo_s})-1"
+            los.append(lo_s)
+            his.append(hi_s)
+        else:
+            # Scalar dimension (a(i, :) / a(:, j)) — fixed at its own value.
+            ie = lower_expr(idx, ctx)
+            ss = ie.render() if ie else "1"
+            los.append(ss)
+            his.append(ss)
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"),
+        args=[base,
+              CppLiteral(value="{" + ", ".join(extents) + "}"),
+              CppLiteral(value="{" + ", ".join(lbs) + "}"),
+              CppLiteral(value="{" + ", ".join(los) + "}"),
+              CppLiteral(value="{" + ", ".join(his) + "}"),
+              val_expr]))]
 
 
 def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:

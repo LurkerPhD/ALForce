@@ -90,18 +90,28 @@ def _call_arg_is_descriptor_view(ea, ctx: LowerContext) -> bool:
     return external_module_var_is_descriptor(ea.name.lower(), ctx)
 
 def _call_arg_is_bare_c_array(ea, ctx: LowerContext) -> bool:
-    """True when *ea* is a whole-array reference to a cross-file module
-    explicit-shape (non-ALLOCATABLE/non-POINTER) array.
+    """True when *ea* is a whole-array reference whose C++ view is a bare C
+    array (no ``.data()`` member): the array name itself decays to the data
+    pointer.
 
-    The variable's C++ view is a bare C array (``extern T ... [N]`` — the
-    header path for a mangled F2C_ABI_MODULE symbol) with no ``.data()``
-    member: the array name itself decays to the data pointer.  Same
-    authority as ``_call_arg_is_descriptor_view`` (external_module_use →
-    ``is_assumed_shape``), so the two branches can never diverge on how a
-    cross-file module array is passed.
+    Covers every symbol emitted as a bare C array (``is_c_array=True``):
+      - this file's own PARAMETER array constants (``ctx.param_globals``
+        → file-scope static ``T name[N]``, see
+        ``param_global_is_bare_array``);
+      - cross-file module explicit-shape arrays (``extern T ... [N]`` — the
+        header path for a mangled F2C_ABI_MODULE symbol), which the
+        ``external_module_use`` branch covers; module PARAMETER arrays fall
+        under it too (their cpp_type is a non-assumed-shape CppArrayType).
+    Each branch mirrors the emitter's discriminator for its symbol class
+    (``_build_param_globals`` / ``_build_external_module_var_globals``), so
+    classification and emission can never diverge on how an array actual is
+    passed.
     """
     if not hasattr(ea, 'name'):
         return False
+    from src.lowering.expr_hir import param_global_is_bare_array
+    if param_global_is_bare_array(ea.name.lower(), ctx):
+        return True
     from src.lowering.expr_hir import external_module_var_is_bare_array
     return external_module_var_is_bare_array(ea.name.lower(), ctx)
 

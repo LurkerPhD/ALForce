@@ -490,6 +490,28 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     return is_descriptor_view(info.get("cpp_type"))
 
 
+def param_global_is_bare_array(name: str, ctx: LowerContext) -> bool:
+    """True when *name* is THIS file's own PARAMETER array constant.
+
+    A PARAMETER array is emitted as a file-scope static bare C array
+    (``static T name[N]`` — ``is_c_array=True`` in ``_build_param_globals``,
+    because the ``{...}`` initializer list requires raw C array syntax).  It
+    has no ``.data()`` member, so a whole-array actual argument must pass the
+    array name itself (which decays to the data pointer).  ``ctx.param_globals``
+    is the same authority the emitter reads, and the discriminator — a
+    ``CppArrayType`` with non-empty extents — is exactly the emitter's, so
+    argument classification can never diverge from emission
+    (gap_param_array_data_call: ``idx.data()`` on ``static f2c_i4 idx[4]``).
+    """
+    if not name:
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType as _CppArr
+    for _pn, _pt, _pi, _psrc in (ctx.param_globals or []):
+        if _pn == name.lower() and isinstance(_pt, _CppArr) and _pt.extents:
+            return True
+    return False
+
+
 def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
     """True when *name* is a USE-imported cross-file module explicit-shape
     (non-ALLOCATABLE/non-POINTER) array.

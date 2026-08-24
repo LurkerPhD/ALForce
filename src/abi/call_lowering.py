@@ -78,7 +78,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     if abi == "char_star":
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
-                               is_bare_c_array, is_raw_ptr)
+                               is_bare_c_array, is_raw_ptr,
+                               is_descriptor_view)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -163,6 +164,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_const_lvalue: bool = False,
                     is_bare_c_array: bool = False,
                     is_raw_ptr: bool = False,
+                    is_descriptor_view: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -178,7 +180,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
             arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
-            is_bare_c_array, is_raw_ptr)
+            is_bare_c_array, is_raw_ptr, is_descriptor_view)
         return wrapped, extra_stmts, tc, second_arg
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
@@ -186,7 +188,8 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
 
 def _wrap_char_star_lvalue(arg_expr, ea, char_len,
                            callee_is_assumed_char, is_const_lvalue=False,
-                           is_bare_c_array=False, is_raw_ptr=False) -> tuple:
+                           is_bare_c_array=False, is_raw_ptr=False,
+                           is_descriptor_view=False) -> tuple:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
     if is_raw_ptr:
         # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the
@@ -202,6 +205,16 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
         # element length is still passed (the Fortran ABI appends a string
         # length after every CHARACTER argument, array actuals included).
         wrapped = arg_expr
+    elif is_descriptor_view:
+        # Cross-file module ALLOCATABLE/POINTER (deferred-shape) CHARACTER
+        # array: its linker symbol is a native-Fortran descriptor
+        # (``f2c::fortran_array``), whose raw-pointer accessor is ``.base()``
+        # — not ``.data()`` (``void* data`` is a descriptor FIELD).  Same
+        # view the ``array`` ABI uses for these symbols (wrap_call_arg's
+        # is_descriptor_view branch), so whole-CHARACTER-array actuals and
+        # non-CHARACTER-array actuals pass their data identically.  The
+        # hidden element length is still appended below.
+        wrapped = CppMethodCall(target=arg_expr, method="base", args=[])
     elif is_const_lvalue:
         # INTENT(IN) CHARACTER dummy forwarded to a callee: the ABI deref
         # block restored it as const fstring<N>&, so .data() yields a

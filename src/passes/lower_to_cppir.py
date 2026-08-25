@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppNamedType, CppReferenceType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, is_zero_init
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.calling import needs_hidden_char_len
@@ -1596,14 +1596,21 @@ class LowerToCppIRPass(Pass):
             # SAVE-hoisted local keeps its initializer assignment at the
             # position of its (removed) declaration — `name = "HELLO"` or
             # `x = 1.0f / 3.0f` — which may precede other locals'
-            # declarations (gap_contains_host_local_array).  A scan that
-            # stops at the first non-declaration would place the lambdas
-            # before those later declarations and the host-association
-            # reference fails to compile.  Scan the prologue as:
-            # declarations + initializer assignments whose target storage
-            # is declared nowhere in this body (file-scope SAVE static /
-            # COMMON / EQUIV carrier) + COMMON bind statements; stop at
-            # the first executable statement.
+            # declarations (gap_contains_host_local_array); an
+            # automatic-length CHARACTER object's declaration-lowering
+            # companion `resize()`/`resize_each()` call (CHARACTER(LEN=
+            # <run-time expr>) — length fixed at procedure entry) sits
+            # right after its CppVarDecl and may precede later locals'
+            # declarations (gap_contains_host_char_len_dummy).  A scan
+            # that stops at the first non-declaration would place the
+            # lambdas before those later declarations and the
+            # host-association reference fails to compile.  Scan the
+            # prologue as: declarations + declaration-lowering companion
+            # initializers (resize/resize_each on a body-declared object)
+            # + initializer assignments whose target storage is declared
+            # nowhere in this body (file-scope SAVE static / COMMON /
+            # EQUIV carrier) + COMMON bind statements; stop at the first
+            # executable statement.
             from src.cpp_ir.transform import _ASSIGN_OP as _assign_op
             body_decl_names = {s.name.lower() for s in body
                                if isinstance(s, CppVarDecl)}
@@ -1616,6 +1623,12 @@ class LowerToCppIRPass(Pass):
                     eo = getattr(s, 'expr_obj', None)
                     if isinstance(eo, CppF2CCommonBind):
                         continue
+                    if (isinstance(eo, CppMethodCall)
+                            and eo.method in ("resize", "resize_each")
+                            and isinstance(getattr(eo, 'target', None),
+                                           CppVariableRef)
+                            and eo.target.name.lower() in body_decl_names):
+                        continue  # declaration-lowering companion initializer
                     if (isinstance(eo, CppBinaryOp)
                             and eo.op == _assign_op
                             and isinstance(getattr(eo, 'left', None),

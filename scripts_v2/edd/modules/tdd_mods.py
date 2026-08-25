@@ -172,6 +172,40 @@ def check_report_contract(ctx) -> str:
         for e in errs:
             log.action(f"{e}", action=Action.FAIL)
         return _retry_reopen(ctx)   # no valid report — entry stays open, retry
+    if rep['conclusion'] == 'need_help':
+        # The fixer declared the committed test case itself is broken
+        # (build config / infra) — outside the reach of any src/ fix.
+        # Blindly retrying burns agent cycles forever (the incident: a
+        # fixer improvised by editing the tracked test and hit the git
+        # guard).  Move the entry to skip (human review): repair the
+        # test case via the repair-test-case skill, then reopen it for
+        # TDD.  EXIT stops the loop so the later verify/sync steps cannot
+        # flip the skip entry back to open (sync would, by its result).
+        #
+        # Because the loop stops here, check_git_guard never runs — a
+        # need_help report must not smuggle edits past it.  Roll back
+        # anything the fixer left modified/deleted (tests/ edits are never
+        # legitimate — the skill commits its own repair later — and the
+        # fixer's uncommitted src/ work on an abandoned attempt is not
+        # final), so the parked state is a clean transaction.
+        gs = git_status_all(ctx.root)
+        dirty = (gs['by_type']['modified']['tests']['all']
+                 + gs['by_type']['deleted']['tests']['all']
+                 + gs['by_type']['modified']['src']['all']
+                 + gs['by_type']['deleted']['src']['all'])
+        if dirty:
+            log.action(f"need_help with uncommitted edits — restoring "
+                       f"{dirty[:10]}", action=Action.WARN)
+            from git_utils import git_checkout
+            git_checkout(ctx.root, dirty)
+        todo_v2.mark_skip(ctx.todo_path, ctx.entry.id)
+        log.action(
+            f"conclusion=need_help — {ctx.entry.id} moved to skip "
+            f"(human review). Repair the test case (skill: "
+            f"repair-test-case), then reopen: python3 scripts_v2/tdd_loop.py "
+            f"--reopen {ctx.entry.id}",
+            action=Action.WARN)
+        return EXIT
     if rep['conclusion'] != 'fixed':
         log.action(f"conclusion={rep['conclusion']} "
                    f"— not fixed, entry stays open", action=Action.WARN)

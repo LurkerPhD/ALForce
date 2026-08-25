@@ -306,10 +306,15 @@ class TestKeywordSplit:
         assert any(t.kind == TokenKind.INTEGER_LIT and t.value == "150" for t in toks)
 
     def test_keyword_plus_ident_no_space(self):
-        # DIMENSION + NUMS run together
+        # A fixed-format continuation rejoins 'DIMENSION' + 'NUMS(2)'
+        # into DIMENSIONNUMS(2).  The lexer keeps it ONE identifier —
+        # Fortran has no reserved words, so keyword-vs-identifier
+        # disambiguation (a continued DIMENSION declaration here) is a
+        # parser-level decision via the bare-reference backtrace.
         toks = tokenize("DIMENSIONNUMS(2)", free_format=True)
         kinds = [t.kind.name for t in toks]
-        assert kinds[0] == "KEYWORD"
+        assert kinds[0] == "IDENTIFIER"
+        assert toks[0].value == "DIMENSIONNUMS"
 
     def test_underscore_ident_not_split(self):
         toks = tokenize("X = dot_product(A, B)", free_format=True)

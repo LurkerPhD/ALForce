@@ -2025,7 +2025,31 @@ class FortranParser(_ExprMixin):
             tok = self.tokens[self.pos]
             value = tok.value.upper()
             if tok.kind != TokenKind.KEYWORD:
-                return self.parse_assignment_or_call()
+                # Fortran has no reserved words: a run of alphanumerics is ONE
+                # identifier, so a leading name is parsed as an assignment/call
+                # first.  A bare identifier/array/member reference is not a
+                # valid statement, but it can be the fixed-format preprocessor
+                # rejoining a keyword and an identifier without a space (e.g.
+                # "DIMENSION" + "NUMS(2)" → DIMENSIONNUMS(2)).  Backtrace:
+                # when the leading identifier has a statement-keyword prefix,
+                # retry as the keyword statement — the same syntax-level
+                # disambiguation gfortran performs (verified: single-line
+                # INTEGERS/DIMENSIONNUMS stay names, a continued
+                # DIMENSION+NUMS(2) is a DIMENSION declaration).
+                saved = self.pos
+                stmt = self.parse_assignment_or_call()
+                if not self._is_bare_reference(stmt):
+                    return stmt
+                end = self.pos
+                split = self._split_statement_keyword(value)
+                if split is not None:
+                    kw, rest = split
+                    kw_stmt = self._backtrace_keyword_statement(
+                        saved, kw, rest, label)
+                    if kw_stmt is not None:
+                        return kw_stmt
+                    self.pos = end
+                return stmt
 
         # Handle INTERFACE blocks
         if value == "INTERFACE":
@@ -2040,6 +2064,59 @@ class FortranParser(_ExprMixin):
 
         # Keyword statements
         return self._parse_keyword_statement(value, label)
+
+    @staticmethod
+    def _is_bare_reference(node) -> bool:
+        """True when *node* is a bare identifier/array/member/substring
+        reference — not an assignment, pointer assignment or call — i.e. not
+        a valid statement on its own."""
+        return isinstance(node, (Identifier, ArrayRef, MemberAccess,
+                                 SubstringRef))
+
+    @staticmethod
+    def _split_statement_keyword(value: str) -> Optional[Tuple[str, str]]:
+        """Longest keyword prefix of *value* that leaves an identifier suffix.
+
+        Used by the bare-reference backtrace: the fixed-format preprocessor
+        rejoins a continued keyword and identifier without a space, and
+        Fortran (having no reserved words) leaves the keyword/name
+        disambiguation to the syntax level.  Returns ``(keyword, suffix)``
+        or None when *value* has no statement-keyword prefix.
+        """
+        upper = value.upper()
+        for kw_len in range(min(len(upper), 12), 1, -1):
+            kw = upper[:kw_len]
+            suffix = upper[kw_len:]
+            if kw in FORTRAN_KEYWORDS and suffix \
+                    and (suffix[0].isalpha() or suffix[0] == '_'):
+                return kw, value[kw_len:]
+        return None
+
+    def _backtrace_keyword_statement(self, saved: int, kw: str, rest: str,
+                                     label: int):
+        """Rewrite ``tokens[saved]`` from one identifier into ``KEYWORD kw``
+        + ``IDENTIFIER rest`` and parse as the keyword statement.
+
+        Returns the statement, or None (restoring the token stream and the
+        parser position) when the keyword parse fails.
+        """
+        tok0 = self.tokens[saved]
+        self.tokens[saved] = Token(
+            TokenKind.KEYWORD, kw, line=tok0.line, col=tok0.col,
+            source_file=tok0.source_file)
+        self.tokens.insert(saved + 1, Token(
+            TokenKind.IDENTIFIER, rest, line=tok0.line,
+            col=tok0.col + len(kw), source_file=tok0.source_file))
+        self.pos = saved
+        try:
+            stmt = self._parse_keyword_statement(kw, label)
+        except ParseError:
+            stmt = None
+        if stmt is None:
+            del self.tokens[saved + 1]
+            self.tokens[saved] = tok0
+            self.pos = saved
+        return stmt
 
     def _keyword_is_assignment(self, value: str) -> bool:
         """True when a keyword is used as a variable name in an assignment.

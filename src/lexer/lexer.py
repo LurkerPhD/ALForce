@@ -526,12 +526,13 @@ class FortranLexer:
         return word, upper, j
 
     def _emit_keyword_split(self, upper, word, line, col, i, j) -> int:
-        """Split a keyword prefix from an identifier (fixed-format joins).
+        """Split a fixed-form DO label from an identifier.
 
-        e.g. 'dimensionnums(2)' → DIMENSION + nums.  When DO is split from a
-        number (DO150I → DO + 150I), the label number is extracted and the
-        remaining identifier is reprocessed.  Returns the new index, or -1
-        when no split applies.
+        The only lexical split in Fortran is a DO statement written
+        without spaces (``DO150I = 1, 10`` → DO + 150 + I): the digits
+        after DO are the statement label and are extracted as an
+        INTEGER_LIT, and any remaining identifier is reprocessed.
+        Returns the new index, or -1 when no split applies.
         """
         split_pos = self._find_keyword_split(upper)
         if not split_pos:
@@ -719,63 +720,27 @@ class FortranLexer:
                 i = op
                 continue
             i = self._lex_delimiter(text, i, line, col)
-    # Short operator keywords that commonly appear as identifier prefixes.
-    # These should never trigger a keyword/identifier split because they
-    # are Fortran logical/relational operators (EQ, NE, LT, LE, GT, GE,
-    # NOT, AND, OR, EQV, NEQV) that cannot start a Fortran statement and
-    # frequently appear at the start of longer identifiers (e.g. 'equal',
-    # 'anderson', 'origin', 'equiv', 'notify').
-    _OPERATOR_KEYWORDS = {"EQ", "NE", "LT", "LE", "GT", "GE",
-                          "NOT", "AND", "OR", "EQV", "NEQV"}
-
-    # Fortran keywords that should never participate in continuation-artifact
-    # keyword/identifier splitting, because they commonly appear as the prefix
-    # of valid Fortran identifiers (e.g. ENTRYS for "entries", or FORMATTER).
-    # Splitting them causes false entries in the AST (ENTRYS → ENTRY + S).
-    _NON_SPLIT_KEYWORDS = {"ENTRY", "FORMAT", "PRINT", "WRITE", "CLOSE", "CYCLE"}
-
     @staticmethod
     def _find_keyword_split(upper: str) -> int:
-        """Find a split point where a keyword prefix meets an identifier suffix.
+        """Find a fixed-format DO-label split point, or 0.
 
-        When fixed-format continuation lines join without a space, a keyword
-        and identifier can run together (e.g. 'DIMENSIONNUMS(2)').
-        This checks if the first part of the word is a known keyword and the
-        remainder is a valid identifier start.
+        A run of alphanumerics is ONE token in Fortran — the language has
+        no reserved words, so ``INTEGERS``, ``DIMENSIONNUMS``, ``CYCLES``
+        are single identifiers, never a keyword prefix plus a suffix
+        (verified against gfortran: single-line ``INTEGERS`` / ``DIMENSIONNUMS``
+        lex as one name).  The only legitimate lexical split is the
+        fixed-form DO-loop written without spaces (``DO150I = 1, 10``), where
+        the digits are the statement label.  Keyword-vs-identifier
+        disambiguation for statement keywords (e.g. a continued
+        ``DIMENSION`` + ``NUMS(2)`` rejoined by the fixed-format
+        preprocessor) is a parser-level concern — see the bare-reference
+        backtrace in ``_parse_statement_inner``.
 
-        SOFT_KEYWORDS (like IN, OUT, END, CASE) are excluded from splitting
-        because they commonly appear as identifier prefixes (e.g. 'inside',
-        'output', 'ending', 'casement') rather than separate keywords.
-
-        Only keywords with length >= 4 are considered for splitting.
-        Short keywords (IF, DO, TO, GO, OR, IN, etc.) are excluded because
-        they commonly appear as the prefix of valid Fortran identifiers
-        (e.g. ifeat, iflag, double, token, order, input).
-
-        Exception: DO followed by digits (e.g. DO150) is split as DO + label
-        (the label number), which is a common Fortran pattern for "DOnnn ...".
-
-        Returns the split position (length of keyword), or 0 if no split found.
+        Returns the split position (length of keyword), or 0 if no split
+        found.
         """
-        # Skip words containing underscores — they are deliberate compound
-        # identifiers like dot_product, max_value, etc., not keyword+identifier
-        # run-together artifacts from fixed-format line joining.
-        if '_' in upper:
-            return 0
-        # Special case: DO + digits (e.g. DO150 I = ...)
-        if upper.startswith("DO") and len(upper) > 2 and upper[2].isdigit():
-            return 2  # split as DO + remainder (will be lexed as label)
-        # Try longest keywords first to avoid false splits
-        # Minimum keyword length is 4 to avoid splitting short keywords like
-        # IF, DO, TO, GO, OR, IN that commonly prefix valid identifiers.
-        for kw_len in range(min(len(upper), 12), 4, -1):
-            prefix = upper[:kw_len]
-            if (prefix in FORTRAN_KEYWORDS and prefix not in SOFT_KEYWORDS
-                    and prefix not in FortranLexer._OPERATOR_KEYWORDS
-                    and prefix not in FortranLexer._NON_SPLIT_KEYWORDS):
-                suffix = upper[kw_len:]
-                if suffix and (suffix[0].isalpha() or suffix[0] == '_'):
-                    return kw_len
+        if len(upper) > 2 and upper.startswith("DO") and upper[2].isdigit():
+            return 2  # split as DO + label digits
         return 0
 
     def _lex_number(self, text: str, start: int, line: int, col: int) -> tuple[Token, int]:

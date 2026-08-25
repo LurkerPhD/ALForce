@@ -540,6 +540,43 @@ struct arr {
         const T& operator[](int i) const { return _col_start[i]; }
     };
 
+    // ── Partial row/column range proxy ──
+    // Fortran a(i, lo:hi) = rhs / a(lo:hi, j) = rhs write only the
+    // lo..hi section of a row/column (row strides by _dims[0], column
+    // is contiguous) — mirroring row_proxy/col_proxy but keeping the
+    // range bounds.  Assignment from a 1D array (matmul / element-wise
+    // result), a scalar (broadcast) or an initializer list.
+    struct range_proxy {
+        T* _start;      // first element of the section
+        int _stride;    // flat-storage step between section elements
+        int _count;     // number of section elements
+        range_proxy(T* start, int stride, int count)
+            : _start(start), _stride(stride), _count(count) {}
+        range_proxy& operator=(std::initializer_list<T> il) {
+            int n = static_cast<int>(il.size()) < _count ? static_cast<int>(il.size()) : _count;
+            auto it = il.begin();
+            for (int i = 0; i < n; i++) _start[i * _stride] = *it++;
+            return *this;
+        }
+        // Assign from a 1D array (result of an element-wise expression
+        // like a(i, 2:5) = matmul(...) / b(i, 2:5) * c) — writes the
+        // section in Fortran order.
+        range_proxy& operator=(const arr<T, 1>& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _start[i * _stride] = src(i + 1);
+            return *this;
+        }
+        // Scalar assignment: a(i, 2:5) = val → broadcasts to all elements
+        range_proxy& operator=(T val) {
+            for (int i = 0; i < _count; i++) _start[i * _stride] = val;
+            return *this;
+        }
+        int size() const { return _count; }
+        int capacity() const { return _count; }
+        T& operator[](int i) { return _start[i * _stride]; }
+        const T& operator[](int i) const { return _start[i * _stride]; }
+    };
+
     // ── Slice proxy for range assignment ──
     struct slice_proxy {
         T* _start;
@@ -816,6 +853,30 @@ struct arr {
     col_proxy col(int j) {
         T* base = _is_view() ? _view_ptr : _data.data();
         return col_proxy(base + (j - _lb[1]) * _dims[0], _dims[0]);
+    }
+    // Partial row/column section write: a(i, lo:hi) = rhs /
+    // a(lo:hi, j) = rhs → the range_proxy keeps the lo..hi bounds
+    // (a plain row(i)/col(j) would write from the section's first
+    // column/row onward and land in the wrong place).
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    range_proxy row(int i, range r) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        int lo = _range_start(r, 1);
+        int hi = _range_end(r, 1);
+        int cnt = (hi - lo) / r.step + 1;
+        return range_proxy(
+            base + (i - _lb[0]) + (lo - _lb[1]) * _dims[0],
+            _dims[0] * r.step, cnt);
+    }
+    template<int M = N, std::enable_if_t<M == 2, int> = 0>
+    range_proxy col(int j, range r) {
+        T* base = _is_view() ? _view_ptr : _data.data();
+        int lo = _range_start(r, 0);
+        int hi = _range_end(r, 0);
+        int cnt = (hi - lo) / r.step + 1;
+        return range_proxy(
+            base + (j - _lb[1]) * _dims[0] + (lo - _lb[0]),
+            r.step, cnt);
     }
 
     // Compound assignment (arithmetic types only)

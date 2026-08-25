@@ -1037,25 +1037,54 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
             tgt, tgt_name, range_indices, stmt, ctx, ext_info, ext_cat)
     if is_descriptor_view(ext_cat):
         return None
-    (ri, (_lo_expr, _hi_expr)) = range_indices[0]
+    ri = range_indices[0][0]
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
     if ri == 1:
-        # Row slice: arr(scalar_row, :) → arr.row(scalar_row).
+        # Row slice: arr(scalar_row, :) → arr.row(scalar_row); a partial
+        # row arr(scalar_row, lo:hi) keeps its bounds →
+        # arr.row(scalar_row, {lo, hi[, step]}) (runtime range_proxy).
         scalar_expr = lower_expr(tgt.indices[0], ctx)
         if scalar_expr is not None:
+            left = CppRowRef(name=tgt_name, row_index=scalar_expr)
+            left.slice_range = _lower_partial_slice_range(
+                range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=CppRowRef(name=tgt_name, row_index=scalar_expr),
-                op=" = ", right=val_expr))]
+                left=left, op=" = ", right=val_expr))]
     elif ri == 0:
-        # Col slice: arr(:, scalar_col) → arr.col(scalar_col).
+        # Col slice: arr(:, scalar_col) → arr.col(scalar_col); a partial
+        # col arr(lo:hi, scalar_col) → arr.col(scalar_col, {lo, hi[, step]}).
         scalar_expr = lower_expr(tgt.indices[1], ctx)
         if scalar_expr is not None:
+            left = CppColRef(name=tgt_name, col_index=scalar_expr)
+            left.slice_range = _lower_partial_slice_range(
+                range_indices[0][1], ctx)
             return [CppExprStmt(expr_obj=CppBinaryOp(
-                left=CppColRef(name=tgt_name, col_index=scalar_expr),
-                op=" = ", right=val_expr))]
+                left=left, op=" = ", right=val_expr))]
     return None
+
+
+def _lower_partial_slice_range(idx, ctx) -> Optional[CppSliceRange]:
+    """Build the CppSliceRange of a section dimension's lo:hi[:step].
+
+    Returns None for a full ``:`` section (no explicit lo/hi) — the caller
+    then keeps the whole-row/column ``.row(i)``/``.col(j)`` form.  A
+    one-sided open range (``lo:`` / ``:hi``) emits the runtime full-range
+    marker 0 for the missing bound — the same convention the ``arr::slice()``
+    read path uses (runtime ``_range_start``/``_range_end`` resolve 0 to
+    the array's own lbound/ubound, which the compile-time loop path cannot
+    know for deferred-shape arrays).
+    """
+    lo_expr = idx[0] if idx else None
+    hi_expr = idx[1] if len(idx) > 1 else None
+    step_expr = idx[2] if len(idx) > 2 else None
+    if lo_expr is None and hi_expr is None:
+        return None
+    lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "0"
+    hi_s = expr_to_str(hi_expr, ctx) if hi_expr else "0"
+    step_s = expr_to_str(step_expr, ctx) if step_expr else None
+    return CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
 
 
 def _lower_external_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx,

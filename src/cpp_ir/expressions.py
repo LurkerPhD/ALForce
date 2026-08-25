@@ -568,10 +568,14 @@ class CppRowRef(CppExpression):
 
     Writable row proxy — Fortran ``arr(i, :)`` maps to ``arr.row(i)``.
     Runtime ``row_proxy`` supports assignment from initializer list and 1D arrays.
+    ``slice_range`` set → a partial-row section write ``arr(i, lo:hi)``
+    renders ``arr.row(i, f2c::range{lo, hi[, step]})`` (runtime
+    ``range_proxy`` keeps the bounds).
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
     row_index: Optional[CppExpression] = None
+    slice_range: Optional[CppSliceRange] = None
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -580,6 +584,12 @@ class CppRowRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx = self.row_index.render(emit_type) if self.row_index else "1"
+        if self.slice_range is not None:
+            inner = f"{self.slice_range.lo}, {self.slice_range.hi}" \
+                if self.slice_range.hi is not None else self.slice_range.lo
+            if self.slice_range.step is not None:
+                inner += f", {self.slice_range.step}"
+            return f"{self.safe_name}.row({idx}, {range_type_name()}{{{inner}}})"
         return f"{self.safe_name}.row({idx})"
 
 
@@ -589,10 +599,14 @@ class CppColRef(CppExpression):
 
     Writable column proxy — Fortran ``arr(:, j)`` maps to ``arr.col(j)``.
     Runtime ``col_proxy`` supports assignment from initializer list and 1D arrays.
+    ``slice_range`` set → a partial-column section write ``arr(lo:hi, j)``
+    renders ``arr.col(j, f2c::range{lo, hi[, step]})`` (runtime
+    ``range_proxy`` keeps the bounds).
     """
     name: str = ""
     safe_name: str = ""                  # precomputed in __post_init__
     col_index: Optional[CppExpression] = None
+    slice_range: Optional[CppSliceRange] = None
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -601,6 +615,12 @@ class CppColRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx = self.col_index.render(emit_type) if self.col_index else "1"
+        if self.slice_range is not None:
+            inner = f"{self.slice_range.lo}, {self.slice_range.hi}" \
+                if self.slice_range.hi is not None else self.slice_range.lo
+            if self.slice_range.step is not None:
+                inner += f", {self.slice_range.step}"
+            return f"{self.safe_name}.col({idx}, {range_type_name()}{{{inner}}})"
         return f"{self.safe_name}.col({idx})"
 
 

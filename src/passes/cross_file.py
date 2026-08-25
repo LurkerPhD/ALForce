@@ -238,6 +238,11 @@ class CrossFileIncludePass(Pass):
         self._scan_expr_for_calls(getattr(stmt, 'expression', None), sc)
         for case in stmt.cases:
             self._scan_hir_body(case.body, sc)
+        # CASE DEFAULT body lives in HirSelectCase.default_body, not in
+        # cases[].body (see ast_to_hir._convert_select_case) — it is a body
+        # container just like a named branch, so cross-file CALLs inside it
+        # need their #include too.
+        self._scan_hir_body(getattr(stmt, 'default_body', None) or [], sc)
 
     def _scan_expr_for_calls(self, expr, sc: _ScanContext) -> None:
         """Recursively scan a HIR expression tree for HirFunctionCall nodes."""

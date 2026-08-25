@@ -135,8 +135,12 @@ class CallABIClassifierPass(Pass):
 
         # Recurse into children (including ELSE IF chains: each HirElseIf
         # carries its own `body`, so descending into `else_if_blocks` reaches
-        # CALL statements nested inside an ELSE IF branch).
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
+        # CALL statements nested inside an ELSE IF branch; SELECT CASE
+        # branches are reached the same way through `cases` — each HirCase
+        # carries its own `body` — and `default_body` holds the CASE DEFAULT
+        # block, so CALL statements there are classified too).
+        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
+                     'cases', 'default_body'):
             for s in getattr(node, attr, []) or []:
                 self._classify_stmt(s, gs, unit_names,
                                     current_params, current_name, all_params,

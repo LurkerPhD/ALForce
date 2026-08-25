@@ -809,9 +809,12 @@ def _lower_descriptor_array_slice_assign(
                 else CppSliceRange(lo=lo_s, hi=hi_s, step=step_s))
         else:
             # Scalar dimension (``a(i, :)``) — fixed at its own value.
+            # Emitted as a bare index (``a.slice(i, {0, 0})``), the same
+            # kind="index" rendering the read path ``_lower_array_slice``
+            # uses, so read and write sections lower identically.
             ie = lower_expr(idx, ctx)
             ss = ie.render() if ie else "1"
-            slice_args.append(CppSliceRange(lo=ss, hi=ss))
+            slice_args.append(CppSliceRange(kind="index", lo=ss))
             all_full = False
     if all_full:
         target = CppVariableRef(name=name, module_name=module)
@@ -1036,7 +1039,16 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         return _lower_external_row_col_slice(
             tgt, tgt_name, range_indices, stmt, ctx, ext_info, ext_cat)
     if is_descriptor_view(ext_cat):
-        return None
+        # A USE-imported external-module ALLOCATABLE/POINTER array is a
+        # native-Fortran descriptor (``f2c::fortran_array``) — it has no
+        # ``.row()``/``.col()`` members.  A single-range section write
+        # (``a(:, j) = rhs`` / ``a(i, :) = rhs``) delegates to the same
+        # descriptor section-write authority as the multi-range path
+        # (``_lower_descriptor_array_slice_assign`` — ``.slice(...) = rhs``
+        # with 0-bound full-range markers, the exact mirror of the read path
+        # ``_lower_array_slice``), so the single-range and multi-range
+        # sections can never diverge.
+        return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
     ri = range_indices[0][0]
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
@@ -1148,6 +1160,14 @@ def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[
     """Lower a 1D slice with array-constructor RHS via ``slice()``."""
     from src.hir.nodes import HirArrayConstructor
     if not isinstance(stmt.value, HirArrayConstructor):
+        return None
+    # A section with MORE indices than ranged dimensions is not a 1-D slice:
+    # ``a(:, j) = (/.../)`` has one range plus a scalar column index — the
+    # scalar index selects the column and must be part of the slice, so the
+    # 1-D constructor path (which emits only the ranged dimension) would
+    # drop it.  Such mixed sections fall through to the general
+    # slice/loop paths (row/col slice, descriptor section write).
+    if len(tgt.indices) != 1:
         return None
     (ri, (lo_expr, hi_expr)) = range_indices[0]
     lo_s = expr_to_str(lo_expr, ctx) if lo_expr else "1"

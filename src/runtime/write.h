@@ -2455,7 +2455,11 @@ struct write_builder {
             } else if constexpr (std::is_same<est_type, f2c_l8>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
+#ifdef F2C_COMPILER_IFORT
+                est = 22;  // ifort i8: " %21lld" = 22 chars total
+#else
                 est = 21;  // " %20ld" = 21 chars total
+#endif
             } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
                 est = 7;
             } else if constexpr (std::is_same<est_type, char>::value)
@@ -2485,8 +2489,13 @@ struct write_builder {
             else if constexpr (std::is_same<est_type, f2c_double>::value)
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<est_type, f2c_integer>::value)
+            else if constexpr (std::is_same<est_type, f2c_integer>::value) {
+#ifdef F2C_COMPILER_IFORT
+                est = 22;  // ifort i8: " %21lld" = 22 chars total
+#else
                 est = 21;  // " %20lld" = 21 chars total
+#endif
+            }
 #endif
 #ifndef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<est_type, f2c_integer>::value)
@@ -2579,14 +2588,19 @@ struct write_builder {
             }
             prev_char = false;
         } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-            // List-directed integer: match ifort output field width.
-            // ifort uses 12-char fields for i4 (1 separator + 11-digit value),
-            // 21-char fields for i8 (1 separator + 20-digit value).
+            // List-directed integer: match the target compiler's field width.
+            // ifort uses 12-char fields for i4 (1 separator + 11-digit value)
+            // and 22-char fields for i8 (1 separator + 21-digit value);
+            // gfortran uses 21-char i8 fields (1 separator + 20-digit value).
 #ifdef F2C_INTEGER_IS_I8
             // int64_t is `long` on LP64 but `long long` on LLP64 — cast to the
             // fixed-width `long long` and use %lld so the specifier matches on
             // both (same portable pattern as _write_fortran_int above).
+#ifdef F2C_COMPILER_IFORT
+            fprintf(fp, " %21lld", (long long)(int64_t)val);
+#else
             fprintf(fp, " %20lld", (long long)(int64_t)val);
+#endif
 #else
             fprintf(fp, " %11d", (int)val);
 #endif
@@ -2601,11 +2615,19 @@ struct write_builder {
         // Handle wrapper types (common_ref, data_var) by unwrapping
         // and updating col_pos based on the underlying type.
         using col_type = typename detail::unwrap_common_ref<std::decay_t<T>>::type;
-        if constexpr (std::is_same<col_type, f2c_i8>::value)
+        if constexpr (std::is_same<col_type, f2c_i8>::value) {
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 22;  // " %21lld" = 22 chars total (ifort i8 field)
+#else
             col_pos += 21;  // " %20ld" = 21 chars total
-        else if constexpr (std::is_same<col_type, f2c_integer>::value) {
+#endif
+        } else if constexpr (std::is_same<col_type, f2c_integer>::value) {
 #ifdef F2C_INTEGER_IS_I8
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 22;  // " %21lld" = 22 chars total (ifort i8 field)
+#else
             col_pos += 21;  // " %20lld" = 21 chars total
+#endif
 #else
             col_pos += 12;  // " %11d" = 12 chars total
 #endif

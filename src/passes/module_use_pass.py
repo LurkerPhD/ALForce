@@ -125,24 +125,30 @@ class ModuleUsePass(Pass):
                 if gsym is None:
                     continue
                 # A module variable's declaration is its semantic authority.
-                # A same-named global symbol that is a pure COMMON member of a
-                # DIFFERENT program unit (e.g. a BLOCK DATA's ``INTEGER ME``
-                # vs the module's ``real(8), allocatable :: me(:,:)``) must
-                # never be installed into the using unit's scope — the COMMON
-                # member's shape/type would pollute every per-unit lookup
-                # (gap_common_var_pollutes_module_array).
+                # A same-named global symbol that is NOT the imported entity
+                # itself — a pure COMMON member of a DIFFERENT program unit
+                # (e.g. a BLOCK DATA's ``INTEGER ME`` vs the module's
+                # ``real(8), allocatable :: me(:,:)``), or a global procedure
+                # (e.g. another module's CONTAINS ``SUBROUTINE GRID`` vs this
+                # module's ``INTEGER, ALLOCATABLE :: grid(:,:)``) — must never
+                # be installed into the using unit's scope: the global
+                # entity's shape/type/role would pollute every per-unit lookup
+                # (gap_common_var_pollutes_module_array /
+                # gap_proc_name_shadows_module_array).
                 #
-                # The COMMON collision only blocks the GLOBAL slot (the layout
-                # entity holds it, so ``_record_module_var`` cannot register
-                # the module variable there).  The USE-imported entity is the
-                # module variable itself, whose declaration lives in the
-                # module's own scope — ``external_module_use`` (this pass'
-                # authoritative USE-import record) carries the owning module,
-                # so the module's scope symbol is installed instead.  Without
-                # it the using unit's per-unit lookup resolves nothing and a
-                # CALL actual argument is misclassified as ``scalar``, passing
+                # The collision only blocks the GLOBAL slot (the layout /
+                # procedure entity holds it, so ``_record_module_var`` cannot
+                # register the module variable there).  The USE-imported
+                # entity is the module variable itself, whose declaration
+                # lives in the module's own scope — ``external_module_use``
+                # (this pass' authoritative USE-import record) carries the
+                # owning module, so the module's scope symbol is installed
+                # instead.  Without it the using unit's per-unit lookup
+                # resolves to the global COMMON/procedure entity and the
+                # module array is misclassified (``is_array=False``), passing
                 # the descriptor address where the callee expects the data
-                # pointer (gap_common_member_module_array_abi).
+                # pointer (gap_common_member_module_array_abi /
+                # gap_proc_name_shadows_module_array).
                 if gsym.is_common and not gsym.is_procedure:
                     ext = (external_module_use or {}).get(
                         (fid, uname), {}).get(vn)
@@ -153,6 +159,21 @@ class ModuleUsePass(Pass):
                     if mod_sym is None:
                         continue
                     gsym = mod_sym
+                elif gsym.is_procedure:
+                    # A USE-imported name that is recorded in
+                    # ``external_module_use`` is a module VARIABLE import (the
+                    # record only carries module variables, never module
+                    # procedures) — the global procedure merely shares its
+                    # name, so the module's own scope symbol is the semantic
+                    # authority.  A USE-imported module procedure (no record)
+                    # keeps the global procedure symbol.
+                    ext = (external_module_use or {}).get(
+                        (fid, uname), {}).get(vn)
+                    if ext is not None:
+                        mod_sym = gs.lookup_in_unit(
+                            ext.get("module"), ext.get("name"))
+                        if mod_sym is not None:
+                            gsym = mod_sym
                 cur = gs.lookup_current(vn)
                 if cur is None or (cur.cpp_type is None
                                    and not cur.fortran_type

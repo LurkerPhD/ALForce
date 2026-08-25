@@ -908,7 +908,7 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression], sym,
                        for idx in indices]
         return CppArrayRef(name=name, indices=adj_indices)
 
-    if not _use_cstyle_subscript(sym, is_param):
+    if not _use_cstyle_subscript(sym, is_param, name, ctx):
         return None
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     lbs, _param_extents, _param_is_arr, is_assumed_ptr = \
@@ -947,14 +947,26 @@ def _param_subscript_info(_cpp_t, is_param) -> tuple:
     return lbs, _param_extents, _param_is_arr, is_assumed_ptr
 
 
-def _use_cstyle_subscript(sym, is_param) -> bool:
+def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
     """True when C-style ``[]`` subscripting applies to this variable.
 
     Applies only to types that are NOT runtime array wrappers: scalar
     fundamental types and non-array templates (e.g. common_ref / scalar_ptr)
-    passed through the void* ABI, plus assumed-size array params.  Decided
-    structurally (isinstance / kind), never by matching the rendered name.
+    passed through the void* ABI, plus assumed-size array params, plus
+    PARAMETER array constants.  Decided structurally (isinstance / kind /
+    the named param-bare-array authority), never by matching the rendered
+    name.
     """
+    # PARAMETER array constant → file-scope static bare C array
+    # (``is_c_array`` in ``_build_param_globals``): C-style ``[]`` applies.
+    # The classification reuses the SAME named authority as the whole-array
+    # actual-argument path (param_global_is_bare_array), so the subscript
+    # path can never diverge from emission — a proxy re-derivation here
+    # would silently break on the next shape variant
+    # (gap_param_array_subscript: ``id(k)`` on ``static f2c_i4 id[4]``).
+    if name is not None and ctx is not None \
+            and param_global_is_bare_array(name, ctx):
+        return True
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     _has_name = (isinstance(_cpp_t, (CppFundamentalType, CppTemplateType,
                                      CppNamedType))

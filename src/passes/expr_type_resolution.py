@@ -33,7 +33,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
     HirExpr, HirLiteral, HirVariable, HirArrayRef, HirSubstringRef,
     HirBinaryOp, HirUnaryOp, HirFunctionCall, HirMemberAccess,
-    HirImpliedDo, HirArrayConstructor, HirUnit,
+    HirImpliedDo, HirArrayConstructor, HirUnit, HirSymbol,
 )
 from src.hir.params import collect_unit_param_decls
 from src.cpp_ir.cpp_types import (
@@ -223,12 +223,17 @@ class ExprTypeResolutionPass(Pass):
             return self._first_element_type(expr.elements)
         return None
 
-    def _symbol_type(self, name: str) -> Optional[CppType]:
+    def _symbol(self, name: str) -> Optional[HirSymbol]:
+        """Resolve *name* to its HirSymbol via the scoped symbol table.
+
+        Per-unit scope, then global scope, then the host-association chain.
+        USE-renamed aliases (``use m, only: n => long_name``) are unwrapped
+        first — the alias itself is never a symbol.  Returns None for names
+        that only exist in non-symbol authorities (external_module_use,
+        unit PARAMETER tables); callers consult those separately.
+        """
         gs = self._ctx.global_symbols
         low = (name or "").lower()
-        # USE-rename alias (``use m, only: n => long_name``): resolve to the
-        # original module name before lookup — the alias itself is never a
-        # symbol (module_use_rename.f90).
         rkey = (getattr(self, '_current_key', (None, None))[0],
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
@@ -244,6 +249,20 @@ class ExprTypeResolutionPass(Pass):
             # Host association: a CONTAINS subprogram sees its host's local
             # variables through the host's unit scope.
             sym = self._lookup_in_hosts(low)
+        return sym
+
+    def _symbol_type(self, name: str) -> Optional[CppType]:
+        gs = self._ctx.global_symbols
+        low = (name or "").lower()
+        # USE-rename alias (``use m, only: n => long_name``): resolve to the
+        # original module name before lookup — the alias itself is never a
+        # symbol (module_use_rename.f90).
+        rkey = (getattr(self, '_current_key', (None, None))[0],
+                self._current_unit)
+        alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
+        if alias:
+            low = alias.lower()
+        sym = self._symbol(low)
         if sym is None:
             # USE-imported name of an external (unconverted) module: the
             # type lives in external_module_use (ModuleUsePass), not the
@@ -486,7 +505,23 @@ class ExprTypeResolutionPass(Pass):
         # A derived-type constructor call (``type(point) :: p = point(1,2)``)
         # has no callee signature; struct_defs is the authority.
         t = self._symbol_type(expr.name)
-        if isinstance(t, (CppNamedType, CppArrayType)):
+        if isinstance(t, CppNamedType):
+            return t
+        if isinstance(t, CppArrayType):
+            # Fortran ``name(args)`` ambiguity: when *name* is an ARRAY
+            # VARIABLE, the HIR models the array-element reference as a call
+            # (ast_to_hir's _known_arrays only sees THIS unit's declared
+            # arrays; a USE-imported module array is not visible there, so
+            # ``names(i)`` becomes HirFunctionCall instead of HirArrayRef).
+            # The semantic type of an array element is the ELEMENT type —
+            # typing it as the whole array would mislead static-length
+            # consumers (e.g. _char_ret_result_len for a CHARACTER*(*)
+            # return) into "unknown length".  The symbol table's
+            # is_array/is_procedure facts are the authority here, the same
+            # ones lowering's _lower_array_as_call branch keys on.
+            sym = self._symbol(expr.name)
+            if sym is not None and sym.is_array and not sym.is_procedure:
+                return t.element_type
             return t
         if self._is_struct_name(expr.name.lower()):
             return CppNamedType(name=expr.name.lower())

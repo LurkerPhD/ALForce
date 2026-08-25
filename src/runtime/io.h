@@ -189,6 +189,17 @@ struct open_builder {
         return *this;
     }
 
+    // Overload for fstring_view — CHARACTER*(*) assumed-length dummy
+    // argument (F2018 R1209: FILE= is a scalar-default-char-expr, so a
+    // dummy argument of any length is legal here).  Same trim semantics
+    // as the fstring<N> overload above; null view → empty filename
+    // (mirrors the close_builder / inquire_file_builder overloads).
+    open_builder& file(const fstring_view& s) {
+        if (s.data()) filename_.assign(s.data(), s.capacity());
+        trim_filename(filename_);
+        return *this;
+    }
+
     open_builder& status(const char* s) { status_ = s ? s : "";   return *this; }
 
     // Overload for fstring<N> — Fortran space-padded strings are not
@@ -197,6 +208,17 @@ struct open_builder {
     template<size_t N>
     open_builder& status(const fstring<N>& s) {
         status_.assign(s.data(), s.capacity());
+        while (!status_.empty() && status_.back() == ' ') status_.pop_back();
+        return *this;
+    }
+
+    // Overload for fstring_view — CHARACTER*(*) assumed-length dummy
+    // argument (F2018 R1209: STATUS= is a scalar-default-char-expr, so a
+    // dummy argument of any length is legal here).  Same trailing-blank
+    // handling as the fstring<N> overload above; null view → empty status
+    // (mirrors the close_builder fstring_view overload).
+    open_builder& status(const fstring_view& s) {
+        if (s.data()) status_.assign(s.data(), s.capacity());
         while (!status_.empty() && status_.back() == ' ') status_.pop_back();
         return *this;
     }

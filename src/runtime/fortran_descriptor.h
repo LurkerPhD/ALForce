@@ -619,8 +619,16 @@ private:
     int _resize_impl(const ptrdiff_t* dims, int rank) {
         ptrdiff_t total = 1;
         for (int k = 0; k < rank; ++k) total *= dims[k];
-        if (total <= 0) return 1;
-        void* mem = std::malloc(static_cast<size_t>(total) * sizeof(T));
+        if (total < 0) return 1;
+        // A zero-size ALLOCATE (e.g. ALLOCATE(a(0))) is legal Fortran: it
+        // succeeds (STAT=0) and leaves the array ALLOCATED with SIZE()==0
+        // (native gfortran writes data!=null, offset=-1, dim[0]={1,1,0} for
+        // a(0) — verified against gfortran 13).  malloc(0) may return null,
+        // which native ALLOCATED() would read as "not allocated", so always
+        // materialize at least one byte.
+        size_t bytes = static_cast<size_t>(total) * sizeof(T);
+        if (bytes == 0) bytes = sizeof(T);
+        void* mem = std::malloc(bytes);
         if (!mem) return 1;
 #ifdef F2C_ABI_IFORT
         base_addr = mem;

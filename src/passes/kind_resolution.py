@@ -30,7 +30,7 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp,
-    HirUnitKind,
+    HirUnitKind, HirStructureDef,
 )
 from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
@@ -134,6 +134,23 @@ class KindResolutionPass(Pass):
     def _resolve_unit(self, hu, gs, flags: TypeMappingFlags, ctx: PassContext) -> None:
         unit_name = hu.name.lower()
         for stmt in hu.body:
+            if isinstance(stmt, HirStructureDef):
+                # A derived-type member may carry a USE-imported kind selector
+                # (REAL(DOUBLE)) exactly like a module variable: the parser
+                # folds only local PARAMETERs, so ``member.kind_name`` holds
+                # the symbol and this pass resolves it against the global
+                # symbol table.  TypeDeclPass maps the member AFTER this
+                # pass, so rewriting ``member.kind`` here gives the struct
+                # body the correct element width (f2c_r8, not f2c_real).
+                for member in stmt.members:
+                    if not member.kind_name:
+                        continue
+                    kind = _eval_kind_constant(
+                        HirVariable(name=member.kind_name), gs)
+                    if kind is None:
+                        continue
+                    member.kind = kind
+                continue
             if not isinstance(stmt, HirDeclaration):
                 continue
             if not stmt.kind_name:

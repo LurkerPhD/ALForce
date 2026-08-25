@@ -707,6 +707,12 @@ class TypeMember:
     name: str = ""
     var_type: str = ""       # INTEGER, REAL, etc.
     kind: int = 0
+    kind_name: str = ""      # KIND selector symbol when the kind could not be
+                             # resolved at parse time (e.g. a USE-imported
+                             # PARAMETER named constant like REAL(DOUBLE)).
+                             # Mirrors ``Declaration.kind_name``; resolved by
+                             # KindResolutionPass / ModuleUsePass before the
+                             # member is mapped to a CppStructMember.
     char_len: int = 0
     dimension: list = field(default_factory=list)
     initial_value: Any = None

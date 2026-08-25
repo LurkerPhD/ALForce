@@ -630,6 +630,9 @@ class ModuleUsePass(Pass):
                 return ({}, {})
             mod_info = self._scan_module_file(
                 path, ctx, warn=True).get(mname, {})
+            flags = TypeMappingFlags(int_width=ctx.int_width,
+                                     real_width=ctx.real_width,
+                                     compiler=ctx.fortran_compiler)
             exports: Dict[str, Any] = {}
             structs: Dict[str, CppStructDef] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
@@ -657,6 +660,12 @@ class ModuleUsePass(Pass):
                         # module's name.
                         exports.setdefault(var, info)
             self._resolve_char_lengths(exports)
+            # A derived-type member may use a USE-imported kind selector
+            # (REAL(DOUBLE)); the single-file scanner cannot fold it, but the
+            # assembled export set can — the native-module analogue of
+            # KindResolutionPass (mirrors ``_resolve_char_lengths`` above).
+            self._resolve_struct_kinds(
+                structs, mod_info.get("struct_kinds") or {}, exports, flags)
             # Only PUBLIC entities belong to the module's export set — a
             # PRIVATE variable is inaccessible to USE association (F2018
             # 8.4.1.2), so it must never be imported by a bare ``USE`` and
@@ -741,6 +750,55 @@ class ModuleUsePass(Pass):
                     info["cpp_type"], new_len)
                 info["length_name"] = ""  # resolved — clear the marker
                 changed = True
+
+    @staticmethod
+    def _resolve_struct_kinds(structs, struct_kinds, exports, flags) -> None:
+        """Resolve USE-imported kind selectors in derived-type members.
+
+        A native module may declare ``REAL(DOUBLE) :: x`` inside a ``TYPE``
+        block where ``DOUBLE`` is imported via USE.  The single-file scanner
+        (``_scan_module_file``) maps such a member to the default-width type
+        (``f2c_real``) because it cannot see ``DOUBLE``; here the full export
+        set is assembled, so the kind symbol resolves the same way
+        ``_resolve_char_lengths`` resolves a CHARACTER length symbol: the
+        value is the target PARAMETER's ``init_value`` (the same authority
+        ``KindResolutionPass`` reads for converted-module declarations).
+        The resolved member is re-mapped with ``derived_type_member_to_cpp_member``
+        so the struct body and the converted-module representation lower
+        byte-identically.
+        """
+        from src.ast_nodes import TypeMember as _ASTTypeMember
+        for sname, m_map in (struct_kinds or {}).items():
+            sdef = structs.get(sname)
+            if sdef is None:
+                continue
+            for member in sdef.members:
+                info = m_map.get(member.name)
+                if info is None:
+                    continue
+                kname = info.get("kind_name")
+                if not kname:
+                    continue
+                target = exports.get(kname)
+                if target is None:
+                    continue
+                init = target.get("init_value")
+                try:
+                    kind = int(init) if init is not None else None
+                except (ValueError, TypeError):
+                    kind = None
+                if not kind:
+                    continue
+                tm = _ASTTypeMember(
+                    name=member.name, var_type=info["var_type"], kind=kind,
+                    char_len=info["char_len"], dimension=info["dimension"],
+                    initial_value=info["initial_value"],
+                    is_pointer=info["is_pointer"],
+                    is_allocatable=info["is_allocatable"])
+                new_member = derived_type_member_to_cpp_member(tm, flags)
+                member.type = new_member.type
+                member.array_extents = new_member.array_extents
+                member.init = new_member.init
 
     @staticmethod
     def _char_len(cpp_type) -> Optional[int]:
@@ -933,6 +991,11 @@ class ModuleUsePass(Pass):
             vars_: Dict[str, Any] = {}
             uses: List[Any] = []
             structs: Dict[str, CppStructDef] = {}
+            # Unresolved kind selectors (REAL(DOUBLE)) of derived-type members
+            # — the single-file scanner cannot fold a USE-imported symbol, so
+            # it records the raw member info here and the caller resolves it
+            # against the assembled export set (see ``_resolve_struct_kinds``).
+            struct_kinds: Dict[str, Dict[str, Dict[str, Any]]] = {}
             # Per-name PRIVATE/PUBLIC visibility (the AST analogue of the
             # converted-module ``module_visibility`` computed by
             # ``_collect_module_vars``) — the external-module export set
@@ -966,6 +1029,9 @@ class ModuleUsePass(Pass):
                         sdef = None
                     if sdef is not None:
                         structs[sdef.name.lower()] = sdef
+                        sk = self._ast_struct_kinds(stmt)
+                        if sk:
+                            struct_kinds[sdef.name.lower()] = sk
                     continue
                 if not isinstance(stmt, _ASTDeclaration):
                     continue
@@ -1057,8 +1123,36 @@ class ModuleUsePass(Pass):
                         "length_expr": getattr(stmt, 'length_expr', None),
                     }
             result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
+                             "struct_kinds": struct_kinds,
                              "visibility": visibility}
         return result
+
+    @staticmethod
+    def _ast_struct_kinds(tdecl) -> Dict[str, Dict[str, Any]]:
+        """Collect derived-type members whose kind selector is a symbol.
+
+        The single-file scanner cannot fold a USE-imported kind (``REAL(DOUBLE)``),
+        so it records every such member's raw declaration info here; the
+        caller (``_resolve_struct_kinds``) resolves the kind against the
+        assembled export set and re-maps the member with
+        ``derived_type_member_to_cpp_member``.  Returns ``{member_name →
+        info}`` — empty when no member carries an unresolved kind symbol.
+        """
+        kinds: Dict[str, Dict[str, Any]] = {}
+        for m in getattr(tdecl, 'members', []) or []:
+            kn = (getattr(m, 'kind_name', '') or '').lower()
+            if not kn:
+                continue
+            kinds[(getattr(m, 'name', '') or '').lower()] = {
+                "kind_name": kn,
+                "var_type": getattr(m, 'var_type', ''),
+                "char_len": getattr(m, 'char_len', 0),
+                "dimension": list(getattr(m, 'dimension', []) or []),
+                "initial_value": getattr(m, 'initial_value', None),
+                "is_pointer": bool(getattr(m, 'is_pointer', False)),
+                "is_allocatable": bool(getattr(m, 'is_allocatable', False)),
+            }
+        return kinds
 
     @staticmethod
     def _ast_struct_def_to_cpp(tdecl, flags) -> Optional[CppStructDef]:

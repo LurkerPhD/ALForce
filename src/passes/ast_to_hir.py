@@ -1347,6 +1347,7 @@ class FortranASTToHIRPass(Pass):
                         name=m.get("name", "").lower(),
                         var_type=m.get("var_type", "INTEGER"),
                         kind=m.get("kind", 0),
+                        kind_name=(m.get("kind_name", "") or "").lower(),
                         char_len=m.get("char_len", 0),
                         dimension=m.get("dimension", []),
                         initial_value=m.get("initial_value"),

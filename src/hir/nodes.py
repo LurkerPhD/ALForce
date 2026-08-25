@@ -353,6 +353,10 @@ class HirStructureMember:
     name: str = ""
     var_type: str = "INTEGER"
     kind: int = 0
+    kind_name: str = ""  # KIND selector symbol (REAL(DOUBLE)) that could not
+                         # be folded at parse time; resolved by
+                         # KindResolutionPass before TypeDeclPass maps the
+                         # member (mirrors Declaration.kind_name).
     char_len: int = 0
     dimension: list = field(default_factory=list)  # raw dimension specifiers
     initial_value: Any = None

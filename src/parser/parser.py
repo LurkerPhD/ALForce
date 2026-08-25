@@ -5612,6 +5612,7 @@ def _append_type_members(tdecl, mem_decl, is_pointer: bool = False) -> None:
             name=vi.name,
             var_type=mem_decl.var_type,
             kind=mem_decl.kind,
+            kind_name=mem_decl.kind_name,
             char_len=vi.char_len or mem_decl.length,
             dimension=list(vi.dimension) if vi.dimension else [],
             initial_value=vi.initial_value,

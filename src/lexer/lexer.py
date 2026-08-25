@@ -284,14 +284,20 @@ class FortranLexer:
             # Remove inline comments (but not inside strings)
             cleaned = self._remove_inline_comments(stripped)
 
-            # Trailing &: continuation to the next physical line.
-            if cleaned.endswith("&"):
+            # A trailing '&' continues the statement onto the next
+            # physical line; a leading '&' resumes the previous line
+            # without an intervening blank.  The two markers are
+            # independent — one line can carry BOTH (a character literal
+            # spanning three physical lines, e.g. EIG_SUMMARY FORMAT
+            # 94202) — so the trailing state must be read from the raw
+            # line and the leading marker stripped separately; an
+            # if/elif chain keeps the leading '&' inside the string
+            # (gap_fmt_chain_cont_double_amp).
+            trailing = cleaned.endswith("&")
+            if stripped.startswith("&"):
+                cleaned = cleaned[1:]
+            if trailing:
                 buffer += cleaned[:-1]
-            # Leading &: continuation from the previous line — flush now.
-            elif stripped.startswith("&"):
-                buffer += cleaned[1:]
-                self._flush_free_line(buffer)
-                buffer = ""
             else:
                 buffer += cleaned
                 self._flush_free_line(buffer)

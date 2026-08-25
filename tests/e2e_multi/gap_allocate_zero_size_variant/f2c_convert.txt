@@ -1,0 +1,8 @@
+# All four files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve I_CRS/J_CRS/CRS/CRS2 element types.  Only
+# gap_alloc_subr.f90 is linked as C++ in the mixed build; the module and
+# the two callers stay native Fortran.
+gap_alloc_mod.f90
+gap_alloc_subr.f90
+gap_use_subr.f90
+gap_alloc_main.f90

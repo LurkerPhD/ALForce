@@ -212,27 +212,48 @@ def test_need_help_dispatches_repair_and_loops(flow_env, monkeypatch):
     config / infra) — outside the reach of a src/ fix.  The flow must
     NEVER add a skip (user rule) and must NOT stop for a human: it
     automatically dispatches the repair-test-case skill (a second agent
-    run) and leaves the entry OPEN so the main loop re-dispatches the
-    real fix next iteration."""
+    run).  The repair agent COMMITS the repaired test infra; RETRY then
+    restarts the loop body so the entry is re-picked and the real src/
+    fix runs with the repaired test."""
     ctx, root = flow_env
     calls = []
 
     def fake(prompt, label, root_, agent=None, continue_session=False,
              log_path=None):
         calls.append(label)
-        if label.startswith('tdd fix'):
-            _write_report(root, 'gap_demo', conclusion='need_help')
-        # repair run: fix the infra (no report needed — entry stays open)
+        if label.startswith('tdd fix') and 'repair' not in label:
+            if any('repair' in c for c in calls):
+                # second dispatch (after repair): real src/ fix succeeds
+                (root / 'src' / 'passes' / 'a.py').write_text(
+                    'real fix')
+                _write_report(root, 'gap_demo')   # fixed
+            else:
+                _write_report(root, 'gap_demo', conclusion='need_help')
+        elif label.startswith('repair test case'):
+            # repair agent: fix the test infra and COMMIT it
+            cmk = root / 'tests' / 'e2e_multi' / 'gap_demo' / 'CMakeLists.txt'
+            cmk.parent.mkdir(parents=True, exist_ok=True)
+            cmk.write_text('repaired wiring')
+            subprocess.run(['git', '-C', str(root), 'add', '--',
+                            str(cmk)], check=True)
+            subprocess.run(['git', '-C', str(root), 'commit', '-qm',
+                            'test: gap_demo — test-infra fix'], check=True)
         return 0
 
     monkeypatch.setattr(agent_mod, 'run', fake)
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig != ABORT
-    assert any('repair test case gap_demo' in c for c in calls)
+    # tdd fix (need_help) → repair → tdd fix again (real fix, after RETRY)
     assert calls[0].startswith('tdd fix')
     assert calls[1].startswith('repair test case')
-    # entry never skipped, still open for the next real-fix dispatch
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    assert calls[2].startswith('tdd fix')
+    # the repair commit exists; the second dispatch's src/ fix is committed
+    log = subprocess.run(['git', '-C', str(root), 'log', '--oneline'],
+                         capture_output=True, text=True).stdout
+    assert 'test-infra fix' in log
+    assert 'fix: gap_demo' in log
+    # entry went through repair and reached done — never skipped
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
 
 
 def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):

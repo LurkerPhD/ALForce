@@ -217,8 +217,10 @@ def check_report_contract(ctx) -> str:
             f"and the newest tdd_log/tdd_*_{ctx.entry.id}.log for the "
             f"root cause. Repair ONLY the test infra (never src/, never "
             f"weaken the test), verify the test still FAILs for the "
-            f"intended reason, then leave the entry OPEN — do NOT mark "
-            f"skip, do NOT commit, do NOT touch todo_v2.yml.\n\n"
+            f"intended reason, then commit ONLY the repaired test file(s) "
+            f"as: git commit -m \"test: {ctx.entry.id} — test-infra fix\" "
+            f"(English message, no src/ files, no .mod artifacts). Do NOT "
+            f"mark skip, do NOT touch todo_v2.yml.\n\n"
             f"===== repair-test-case SKILL.md =====\n{skill_doc}"
         )
         rc = agent_mod.run(prompt, f'repair test case {ctx.entry.id}',
@@ -231,10 +233,15 @@ def check_report_contract(ctx) -> str:
             log.action(f"repair agent exited rc={rc} — {ctx.entry.id} "
                        f"left OPEN for a future run", action=Action.FAIL)
             return EXIT
+        # RETRY restarts the loop body: the entry is re-picked (still
+        # open), agent_tdd_task re-records head_before (absorbing the
+        # repair commit), and the real src/ fix runs with the repaired
+        # test.  The repair commit is therefore never misread by
+        # check_git_guard.
         log.action(f"repair-test-case finished for {ctx.entry.id} — "
-                   f"entry stays OPEN, main loop will re-dispatch it",
+                   f"restarting loop to re-dispatch the real fix",
                    action=Action.OK)
-        return NEXT
+        return RETRY
     if rep['conclusion'] != 'fixed':
         log.action(f"conclusion={rep['conclusion']} "
                    f"— not fixed, entry stays open", action=Action.WARN)

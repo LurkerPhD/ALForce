@@ -1,0 +1,10 @@
+# All four files are passed to the pipeline so ModuleUsePass can re-parse the
+# module sources and resolve A(:)'s element type (the trigger).  Only
+# gap_consumer.f90 is linked as C++ in the mixed build; the modules and the
+# filler stay native Fortran, mirroring the MYSTRAN mixed build
+# (PENTIUM_II_KIND / DERIVED_DATA_TYPES / STF_ARRAYS stay native while
+# SPARSE_KGGD.f90 is converted).
+gap_kind_mod.f90
+gap_derived_mod.f90
+gap_filler.f90
+gap_consumer.f90

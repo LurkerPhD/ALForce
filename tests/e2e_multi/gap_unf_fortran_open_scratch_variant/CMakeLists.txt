@@ -16,7 +16,7 @@
 # named-path-only patch: after the C++ side adopts a Fortran-opened
 # SCRATCH UNFORMATTED unit and reads one record, a converted
 # INQUIRE(UNIT=, FORM=) must answer "UNFORMATTED" — the same authority
-# contract gap_unf_fortran_open_variant checks for FILE='d.dat'.
+# contract gap_unf_fortran_open_variant checks for FILE='unf_var.dat'.
 # A patch that only wires the named paths leaves UnitInfo.form at
 # "FORMATTED" for the SCRATCH unit, and the C++ INQUIRE answers
 # "FORMATTED" → diff fails.

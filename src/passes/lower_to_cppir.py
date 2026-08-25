@@ -2015,7 +2015,7 @@ class LowerToCppIRPass(Pass):
                 continue
             if vname in use_imported:
                 continue
-            if vname in existing_fsv_names or vname in equiv_var_names:
+            if vname in equiv_var_names:
                 continue
             gs = ctx.global_symbols
             gs_sym = gs.get(vname)
@@ -2055,7 +2055,7 @@ class LowerToCppIRPass(Pass):
             # so a deferred char with neither attribute is automatic-length.
             if _is_deferred_char_object(cpp_type, gs_sym):
                 continue
-            if safe_vname in shared_var_names:
+            if safe_vname in existing_fsv_names:
                 continue  # already hoisted by an earlier scope/unit pass
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)

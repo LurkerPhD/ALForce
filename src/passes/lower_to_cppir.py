@@ -1591,13 +1591,38 @@ class LowerToCppIRPass(Pass):
             self._invalidate_lctx()  # context restored to parent
             ret_type = saved_ret_type
             # Insert lambda declarations after all variable declarations,
-            # so captured host variables (like `cc`) are in scope.
+            # so captured host variables (like `cc`) are in scope.  The
+            # leading prologue is not a bare run of CppVarDecls: a
+            # SAVE-hoisted local keeps its initializer assignment at the
+            # position of its (removed) declaration — `name = "HELLO"` or
+            # `x = 1.0f / 3.0f` — which may precede other locals'
+            # declarations (gap_contains_host_local_array).  A scan that
+            # stops at the first non-declaration would place the lambdas
+            # before those later declarations and the host-association
+            # reference fails to compile.  Scan the prologue as:
+            # declarations + initializer assignments whose target storage
+            # is declared nowhere in this body (file-scope SAVE static /
+            # COMMON / EQUIV carrier) + COMMON bind statements; stop at
+            # the first executable statement.
+            from src.cpp_ir.transform import _ASSIGN_OP as _assign_op
+            body_decl_names = {s.name.lower() for s in body
+                               if isinstance(s, CppVarDecl)}
             insert_pos = 0
             for i, s in enumerate(body):
                 if isinstance(s, CppVarDecl):
                     insert_pos = i + 1
-                else:
-                    break
+                    continue
+                if isinstance(s, CppExprStmt):
+                    eo = getattr(s, 'expr_obj', None)
+                    if isinstance(eo, CppF2CCommonBind):
+                        continue
+                    if (isinstance(eo, CppBinaryOp)
+                            and eo.op == _assign_op
+                            and isinstance(getattr(eo, 'left', None),
+                                           CppVariableRef)
+                            and eo.left.name.lower() not in body_decl_names):
+                        continue  # initializer for body-external storage
+                break
             body = body[:insert_pos] + contains_lambdas + body[insert_pos:]
 
         return body, ret_type

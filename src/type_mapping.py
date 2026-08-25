@@ -475,8 +475,18 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                               length=ft.length,
                               deferred=ft.deferred)
     elem_cpp = _map_type(elem_ft, flags)
-    # Convert dimensions to string extents.
+    # Convert dimensions to string extents (+ per-dimension lower bounds).
+    # ``lower_bounds`` is part of the Fortran array type (F2018 8.5.8.3:
+    # explicit-shape bounds are [lo:hi], lower defaults to 1); CppArrayType
+    # documents it as "default 1-based".  Every consumer that re-bases an
+    # index with ``idx - lb`` reads this field (or falls back to 1), so a
+    # non-1 lower bound (``IBIT(0:15)``, ``A(-1:2)``) must be recorded here —
+    # otherwise the flat C-storage offset is computed against the wrong
+    # origin (gap_zero_based_module_array_index).  decl_resolution /
+    # type_decl_pass re-derive the same lb from HirDim bounds; this is the
+    # same rule at the type-mapping layer.
     extents = []
+    lower_bounds = []
     for d in ft.dimensions:
         if isinstance(d, list):
             # Range dimension: [lo, hi] or [size] or [":"] (assumed-shape).
@@ -486,6 +496,7 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
             last_str = str(last).strip()
             if last_str in (":", "*"):
                 extents.append("0")  # unknown extent: allocatable needs resize
+                lower_bounds.append("1")
             elif len(d) == 2:
                 # Explicit [lo, hi] range: extent = (hi) - (lo) + 1 — the
                 # array shape is the bound *difference plus one*, not the
@@ -493,7 +504,11 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                 # expression strings (e.g. "meldts-1"), so build the
                 # arithmetic expression textually; a default lower bound
                 # of 1 keeps the plain upper expression (hi - 1 + 1 = hi).
-                lo_str = str(d[0]).strip()
+                lo = d[0]
+                if isinstance(lo, dict):
+                    lo = lo.get("value", lo)
+                lo_str = str(lo).strip()
+                lower_bounds.append(lo_str.lower())
                 if lo_str == "1":
                     extents.append(last_str.lower())
                 else:
@@ -502,13 +517,16 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                 # Lowercase so Fortran identifiers like N become n.
                 extents.append(last_str.lower() if len(d) <= 2
                                else str(d).lower())
+                lower_bounds.append("1")
         else:
             d_str = str(d).strip()
             if d_str in (":", "*"):
                 extents.append("0")
             else:
                 extents.append(d_str.lower())
-    return CppArrayType(element_type=elem_cpp, extents=extents)
+            lower_bounds.append("1")
+    return CppArrayType(element_type=elem_cpp, extents=extents,
+                        lower_bounds=lower_bounds)
 
 
 def _cpp_type_to_name(t: CppType) -> str:

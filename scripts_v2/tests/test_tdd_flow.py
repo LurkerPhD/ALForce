@@ -199,13 +199,13 @@ def test_bad_report_conclusion_retries_until_fixed(flow_env, monkeypatch):
         capture_output=True, text=True).stdout
 
 
-def test_need_help_marks_skip_and_stops(flow_env, monkeypatch):
+def test_need_help_stops_loop_stays_open(flow_env, monkeypatch):
     """need_help means the committed test case itself is broken (build
     config / infra) — outside the reach of a src/ fix.  Blindly retrying
     burns agent cycles forever (the incident: the fixer improvised by
-    editing the tracked test and hit the git guard).  The entry must move
-    to skip (human review) and the loop must STOP — the later verify/sync
-    steps would otherwise flip it back to open by their result."""
+    editing the tracked test and hit the git guard).  The loop must STOP
+    — and the flow must NEVER add a skip (user rule): the entry stays
+    OPEN for a future invocation after the test case is repaired."""
     ctx, root = flow_env
     calls = {'n': 0}
 
@@ -219,7 +219,7 @@ def test_need_help_marks_skip_and_stops(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == EXIT          # loop stopped — human must act
     assert calls['n'] == 1      # never blind-retried
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'skip'
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
         capture_output=True, text=True).stdout  # nothing committed
@@ -228,8 +228,8 @@ def test_need_help_marks_skip_and_stops(flow_env, monkeypatch):
 def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
     """need_help returns EXIT, so check_git_guard never runs in the flow —
     a need_help report must not smuggle test/src edits past it.  The
-    parked (skip) state must be a clean transaction: anything the fixer
-    left modified/deleted is rolled back before the entry is parked."""
+    stopped state must be a clean transaction: anything the fixer left
+    modified/deleted is rolled back, and no skip is added (user rule)."""
     ctx, root = flow_env
     # a tracked test file in the base tree
     cmk = root / 'tests' / 'e2e_multi' / 'gap_demo' / 'CMakeLists.txt'
@@ -249,7 +249,7 @@ def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
     monkeypatch.setattr(agent_mod, 'run', fake)
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == EXIT
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'skip'
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
     assert cmk.read_text() == 'original wiring'          # test edit rolled back
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout

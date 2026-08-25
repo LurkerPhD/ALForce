@@ -416,6 +416,11 @@ inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset
 //     bridge (__msportlib_d_fseek_i8) below.
 extern "C" void _gfortran_st_backspace(F2cGfcStParameterCommon*) __attribute__((weak));
 
+// gfortran REWIND entry — public GFORTRAN_8 ABI, same
+// st_parameter_filepos layout as st_backspace (verified export in
+// libgfortran.so; used by delegate_rewind for adopted units).
+extern "C" void _gfortran_st_rewind(F2cGfcStParameterCommon*) __attribute__((weak));
+
 inline bool _ifort_runtime_present() {
     return for_open != nullptr;
 }
@@ -1453,6 +1458,17 @@ public:
         FILE* fp = get_fp(unit);
         if (!fp) return false;
         clearerr(fp);
+        UnitInfo& info = get_info(unit);
+        if (info.is_adopted) {
+            // An adopted unit's LOGICAL record position is owned by the
+            // Fortran runtime; stdio rewind only resets the kernel offset,
+            // leaving the runtime at the previous read's end — the next
+            // converted READ re-seeds its pread offset from that stale
+            // runtime position (FTELL) and lands at EOF
+            // (gap_unf_cpp_rewind_stale_offset).  Delegate the rewind to
+            // the runtime that owns the position (see delegate_rewind).
+            return delegate_rewind(unit, info, fp);
+        }
         rewind(fp);
         return true;
     }
@@ -1754,6 +1770,56 @@ private:
         clearerr(fp);
         info.read_offset = target;
         f2c_sync_fortran_logical_position(unit, fp, target);
+        return true;
+    }
+
+    // Delegate REWIND to the Fortran runtime that owns an adopted unit's
+    // LOGICAL record position (same authority as delegate_backspace).  The
+    // stdio stream only rewinds the KERNEL offset; the runtime's logical
+    // position stays at the previous read's end, so a later converted READ
+    // re-seeds its pread offset from that stale position (FTELL) and lands
+    // at EOF (gap_unf_cpp_rewind_stale_offset).  Rewinding through the
+    // runtime that owns the position makes the next converted READ and any
+    // native read resume at BOF together:
+    //   - gfortran: _gfortran_st_rewind(st_parameter_filepos*) — public
+    //     GFORTRAN_8 ABI, same st_parameter_common layout as
+    //     _gfortran_st_backspace (verified export in libgfortran.so).
+    //   - ifort: for_rewind is NOT callable from C++ — it reads the
+    //     compiler-emitted stack-argument area below the call frame, like
+    //     for_backspace (see delegate_backspace).  ifort exposes no public
+    //     REWIND entry, so BOF is published through the FSEEK bridge
+    //     (__msportlib_d_fseek_i8), which repositions BOTH the runtime's
+    //     logical position and the shared kernel offset — the same effect
+    //     as the REWIND statement (verified: a subsequent native ifort
+    //     READ resumes at BOF and keeps advancing its logical position).
+    //     A stdio rewind()/FLUSH here is deliberately NOT used: it moves
+    //     the kernel offset behind the runtime's back, leaving the two
+    //     desynced so a following native READ stops advancing the logical
+    //     position (observed in the variant test).
+    static bool delegate_rewind(int unit, UnitInfo& info, FILE* fp) {
+        if (_gfortran_st_rewind) {
+            F2cGfcStParameterCommon fpp;
+            memset(&fpp, 0, sizeof(fpp));
+            fpp.flags = 0;  // no IOSTAT: the C++ rewind_builder owns it
+            fpp.unit = unit;
+            // filename/line feed the runtime's error reporting if the unit
+            // turns out unconnected (gfortran 13 codegen sets both).
+            static const char kF2cName[] = "f2c";
+            fpp.filename = kF2cName;
+            fpp.line = 0;
+            _gfortran_st_rewind(&fpp);
+            // Keep the shared kernel offset at BOF as well (the runtime's
+            // st_rewind may already have lseeked — rewind() is idempotent).
+            rewind(fp);
+            clearerr(fp);
+            int64_t logical = -1;
+            if (_gfortran_ftell_i8_sub)
+                _gfortran_ftell_i8_sub(&unit, &logical);
+            if (logical >= 0) info.read_offset = logical;
+            return true;
+        }
+        info.read_offset = 0;
+        f2c_sync_fortran_logical_position(unit, fp, 0);
         return true;
     }
 

@@ -175,20 +175,21 @@ def check_report_contract(ctx) -> str:
     if rep['conclusion'] == 'need_help':
         # The fixer declared the committed test case itself is broken
         # (build config / infra) — outside the reach of any src/ fix.
-        # Blindly retrying burns agent cycles forever (the incident: a
-        # fixer improvised by editing the tracked test and hit the git
-        # guard).  The flow must NEVER add a skip (user rule): roll back
-        # the fixer's uncommitted edits, leave the entry OPEN, and stop
-        # this loop run — a future invocation (after the test case is
-        # repaired) retries it.  EXIT stops the loop so the later
-        # verify/sync steps cannot act on the abandoned attempt.
+        # Blindly retrying the FIXER burns agent cycles forever (the
+        # incident: a fixer improvised by editing the tracked test and hit
+        # the git guard).  The flow must NEVER add a skip (user rule).
         #
-        # Because the loop stops here, check_git_guard never runs — a
-        # need_help report must not smuggle edits past it.  Roll back
-        # anything the fixer left modified/deleted (tests/ edits are never
-        # legitimate — the repair is external — and the fixer's
-        # uncommitted src/ work on an abandoned attempt is not final), so
-        # the stopped state is a clean transaction.
+        # Instead of leaving the entry open for a human, automatically
+        # dispatch the repair-test-case skill: a second agent run that
+        # repairs ONLY the test infra (per the skill), verifies the test
+        # still FAILs for the intended reason, and leaves the entry OPEN
+        # for the main loop's next iteration to re-dispatch the real fix.
+        #
+        # Because the fixer's own edits are never legitimate here, roll
+        # back anything it left modified/deleted first (tests/ edits are
+        # the repair's job, not the fixer's; uncommitted src/ work on an
+        # abandoned attempt is not final), so the repair starts from a
+        # clean transaction.
         gs = git_status_all(ctx.root)
         dirty = (gs['by_type']['modified']['tests']['all']
                  + gs['by_type']['deleted']['tests']['all']
@@ -199,12 +200,41 @@ def check_report_contract(ctx) -> str:
                        f"{dirty[:10]}", action=Action.WARN)
             from git_utils import git_checkout
             git_checkout(ctx.root, dirty)
-        log.action(
-            f"conclusion=need_help — {ctx.entry.id} left OPEN, stopping "
-            f"this run (no skip: user rule). Repair the test case "
-            f"externally, then the next invocation retries it",
-            action=Action.WARN)
-        return EXIT
+        # Dispatch the repair-test-case skill as a separate agent run.
+        skill_path = ctx.root / '.github' / 'skills' \
+            / 'repair-test-case' / 'SKILL.md'
+        try:
+            skill_doc = skill_path.read_text(encoding='utf-8')
+        except OSError:
+            log.action(f"repair-test-case SKILL.md missing — leaving "
+                       f"{ctx.entry.id} OPEN for manual repair",
+                       action=Action.WARN)
+            return EXIT
+        prompt = (
+            f"Repair the test case for entry {ctx.entry.id} following the "
+            f"repair-test-case skill below. The fixer reported "
+            f"conclusion=need_help; read tdd_log/{ctx.entry.id}_report.json "
+            f"and the newest tdd_log/tdd_*_{ctx.entry.id}.log for the "
+            f"root cause. Repair ONLY the test infra (never src/, never "
+            f"weaken the test), verify the test still FAILs for the "
+            f"intended reason, then leave the entry OPEN — do NOT mark "
+            f"skip, do NOT commit, do NOT touch todo_v2.yml.\n\n"
+            f"===== repair-test-case SKILL.md =====\n{skill_doc}"
+        )
+        rc = agent_mod.run(prompt, f'repair test case {ctx.entry.id}',
+                           ctx.root, agent=ctx.args.agent,
+                           continue_session=False,
+                           log_path=ctx.root / 'tdd_log' / (
+                               f"tdd_{log.file_ts()}_"
+                               f"repair_{ctx.entry.id}.log"))
+        if rc != 0:
+            log.action(f"repair agent exited rc={rc} — {ctx.entry.id} "
+                       f"left OPEN for a future run", action=Action.FAIL)
+            return EXIT
+        log.action(f"repair-test-case finished for {ctx.entry.id} — "
+                   f"entry stays OPEN, main loop will re-dispatch it",
+                   action=Action.OK)
+        return NEXT
     if rep['conclusion'] != 'fixed':
         log.action(f"conclusion={rep['conclusion']} "
                    f"— not fixed, entry stays open", action=Action.WARN)

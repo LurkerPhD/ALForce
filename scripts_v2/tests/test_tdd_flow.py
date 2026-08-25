@@ -52,6 +52,14 @@ def flow_env(tmp_project, fake_args, monkeypatch):
     (tmp_project / 'config.json').write_text(json.dumps(
         {'prompt': {'tdd': ['处理问题: {first_todo}，流程为（严格按照该顺序执行）：',
                             '1. 只允许修改 src/']}}))
+    # the repair-test-case skill the need_help path dispatches
+    skill = tmp_project / '.github' / 'skills' / 'repair-test-case' \
+        / 'SKILL.md'
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        '# repair-test-case\n\nRepair ONLY the test infra (e.g. '
+        'CMakeLists.txt wiring). Never weaken the test, never touch '
+        'src/. Verify the test still FAILs for the intended reason.')
     subprocess.run(['git', '-C', str(tmp_project), 'add', '-A'], check=True)
     subprocess.run(['git', '-C', str(tmp_project), 'commit', '-qm', 'base'],
                    check=True)
@@ -199,26 +207,52 @@ def test_bad_report_conclusion_retries_until_fixed(flow_env, monkeypatch):
         capture_output=True, text=True).stdout
 
 
-def test_need_help_stops_loop_stays_open(flow_env, monkeypatch):
+def test_need_help_dispatches_repair_and_loops(flow_env, monkeypatch):
     """need_help means the committed test case itself is broken (build
-    config / infra) — outside the reach of a src/ fix.  Blindly retrying
-    burns agent cycles forever (the incident: the fixer improvised by
-    editing the tracked test and hit the git guard).  The loop must STOP
-    — and the flow must NEVER add a skip (user rule): the entry stays
-    OPEN for a future invocation after the test case is repaired."""
+    config / infra) — outside the reach of a src/ fix.  The flow must
+    NEVER add a skip (user rule) and must NOT stop for a human: it
+    automatically dispatches the repair-test-case skill (a second agent
+    run) and leaves the entry OPEN so the main loop re-dispatches the
+    real fix next iteration."""
+    ctx, root = flow_env
+    calls = []
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        calls.append(label)
+        if label.startswith('tdd fix'):
+            _write_report(root, 'gap_demo', conclusion='need_help')
+        # repair run: fix the infra (no report needed — entry stays open)
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT
+    assert any('repair test case gap_demo' in c for c in calls)
+    assert calls[0].startswith('tdd fix')
+    assert calls[1].startswith('repair test case')
+    # entry never skipped, still open for the next real-fix dispatch
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+
+
+def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):
+    """If the repair agent fails, the loop stops with the entry OPEN (no
+    skip) — a future invocation retries."""
     ctx, root = flow_env
     calls = {'n': 0}
 
     def fake(prompt, label, root_, agent=None, continue_session=False,
              log_path=None):
         calls['n'] += 1
-        _write_report(root, 'gap_demo', conclusion='need_help')
-        return 0
+        if label.startswith('tdd fix'):
+            _write_report(root, 'gap_demo', conclusion='need_help')
+            return 0
+        return 1   # repair agent fails
 
     monkeypatch.setattr(agent_mod, 'run', fake)
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig == EXIT          # loop stopped — human must act
-    assert calls['n'] == 1      # never blind-retried
+    assert sig == EXIT
+    assert calls['n'] == 2
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],
@@ -226,10 +260,11 @@ def test_need_help_stops_loop_stays_open(flow_env, monkeypatch):
 
 
 def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
-    """need_help returns EXIT, so check_git_guard never runs in the flow —
-    a need_help report must not smuggle test/src edits past it.  The
-    stopped state must be a clean transaction: anything the fixer left
-    modified/deleted is rolled back, and no skip is added (user rule)."""
+    """need_help rolls back the fixer's uncommitted edits BEFORE the
+    repair agent runs — a need_help report must not smuggle test/src
+    edits past check_git_guard (which never runs on this path).  The
+    repair starts from a clean transaction, and no skip is added (user
+    rule)."""
     ctx, root = flow_env
     # a tracked test file in the base tree
     cmk = root / 'tests' / 'e2e_multi' / 'gap_demo' / 'CMakeLists.txt'
@@ -241,15 +276,14 @@ def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
 
     def fake(prompt, label, root_, agent=None, continue_session=False,
              log_path=None):
-        _write_report(root, 'gap_demo', conclusion='need_help')
-        cmk.write_text('weakened wiring')      # smuggled test edit
-        (root / 'src' / 'passes' / 'a.py').write_text('half fix')  # src edit
+        if label.startswith('tdd fix'):
+            _write_report(root, 'gap_demo', conclusion='need_help')
+            cmk.write_text('weakened wiring')      # smuggled test edit
+            (root / 'src' / 'passes' / 'a.py').write_text('half fix')  # src edit
         return 0
 
     monkeypatch.setattr(agent_mod, 'run', fake)
-    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
-    assert sig == EXIT
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
+    run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert cmk.read_text() == 'original wiring'          # test edit rolled back
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout

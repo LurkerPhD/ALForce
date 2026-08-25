@@ -1310,6 +1310,13 @@ inline f2c_integer index(const fstring_view& s, const char* sub, bool back = fal
     return index(haystack, sub, back);
 }
 
+// Overload: fstring_view + single char (e.g. INDEX(s, ACHAR(9)) — ACHAR
+// lowers to a bare char, not a string)
+inline f2c_integer index(const fstring_view& s, char c, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, c, back);
+}
+
 // Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare
 // ``fstring<N>::data()`` is NOT NUL-terminated, so the const char* overload
 // above would strlen() past the buffer and read garbage — INDEX then misses

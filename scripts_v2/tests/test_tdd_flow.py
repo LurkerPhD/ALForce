@@ -271,6 +271,51 @@ def test_out_of_scope_files_retries_until_valid(flow_env, monkeypatch):
     assert entries[0].status == 'done'
 
 
+def test_no_src_changes_done_entry_finishes(flow_env, monkeypatch):
+    """Hard guard failure ('no src/ changes found') when the fixer's own
+    test.py run already moved the entry to done via incremental sync must
+    FINISH, not reopen — reopening re-dispatches a fixed stem that has
+    nothing left to change and loops forever (observed: a committed fix
+    was reopened and every retry failed with 'no src/ changes found')."""
+    ctx, root = flow_env
+    calls = {'n': 0}
+
+    def fake(*a, **k):
+        calls['n'] += 1
+        todo_v2.mark_done(root / 'todo_v2.md', 'gap_demo')
+        _write_report(root, 'gap_demo')   # fixed, but no src/ change
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT
+    assert calls['n'] == 1          # never blind-retried
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+
+
+def test_no_src_changes_open_entry_parks_skip(flow_env, monkeypatch):
+    """Hard guard failure with the entry still open means the fixer left
+    no src/ change and retrying cannot self-heal — park as skip for human
+    review, never blind-retry forever."""
+    ctx, root = flow_env
+    calls = {'n': 0}
+
+    def fake(*a, **k):
+        calls['n'] += 1
+        _write_report(root, 'gap_demo')   # claims fixed, but no src/ change
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig == EXIT
+    assert calls['n'] == 1
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'skip'
+    # nothing committed for an abandoned attempt
+    assert 'fix: gap_demo' not in subprocess.run(
+        ['git', '-C', str(root), 'log', '--oneline'],
+        capture_output=True, text=True).stdout
+
+
 def test_agent_never_succeeds_hits_max_iterations(flow_env, monkeypatch):
     ctx, root = flow_env
     # agent NEVER succeeds — the loop's max_iterations dead-loop fuse

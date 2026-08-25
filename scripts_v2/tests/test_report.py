@@ -54,6 +54,26 @@ def test_empty_files_changed():
     assert any('non-empty' in e for e in errs)
 
 
+def test_need_help_relaxes_files_scope():
+    """need_help declares the committed test case broken — outside the
+    reach of any src/ fix — so files_changed is descriptive, not a src/
+    change list.  Rejecting a tests/ path here blind-retries a case that
+    can never be fixed by src/ (observed: the test_lexer need_help report
+    looped forever on its tests/ path)."""
+    need = {**_good(), 'conclusion': 'need_help'}
+    # tests/ path describing the broken infra: must NOT be an error
+    errs = report.validate_report({**need, 'files_changed': ['tests/x.f']},
+                                  'gap_aaa')
+    assert errs == []
+    # empty files_changed: must NOT be an error either
+    errs = report.validate_report({**need, 'files_changed': []}, 'gap_aaa')
+    assert errs == []
+    # a fixed report with a tests/ path stays a hard error
+    errs = report.validate_report({**_good(), 'files_changed': ['tests/x.f']},
+                                  'gap_aaa')
+    assert any('out of scope' in e for e in errs)
+
+
 def test_verification_contract():
     errs = report.validate_report({**_good(), 'verification': []}, 'gap_aaa')
     assert any('verification' in e for e in errs)

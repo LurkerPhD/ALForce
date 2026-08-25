@@ -65,6 +65,30 @@ def test_reopened_done_entry_stays_done_until_fail():
     assert out[0].status == 'done'  # passing config on done entry: no-op
 
 
+def test_done_entry_failure_does_not_reopen():
+    """A FAIL on a done entry must NOT reopen it.  Incremental runs often
+    happen under the fixer's experimental, uncommitted src/ state (e.g. a
+    proxy fix being probed); a done entry's authority is the full
+    regression sync.  Reopening here re-dispatches a fixed stem that has
+    nothing left to change, looping forever (observed: gap_integer_prefix
+    _var_assign was reopened by a probe run and every retry failed with
+    'no src/ changes found')."""
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
+    for status in ('DIFF', 'BUILD_FAIL', 'TIMEOUT'):
+        out = todo_v2.apply_incremental_results(
+            entries, [runner.RunResult('a', 'gfortran', False, status)],
+            {'a': 'e2e_single'}, set())
+        assert out[0].status == 'done', f'{status} reopened a done entry'
+        assert out[0].configs == []
+    # an open entry still reopens on failure (existing semantics)
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open')]
+    out = todo_v2.apply_incremental_results(
+        entries, [runner.RunResult('a', 'gfortran', False, 'DIFF')],
+        {'a': 'e2e_single'}, set())
+    assert out[0].status == 'open'
+    assert 'i4_gfortran' in out[0].configs
+
+
 def test_stale_entry_removed_when_test_deleted():
     """A test removed from tests/ must not linger in the table: its entry
     is gone from known_tests and no result can ever touch it again, so a

@@ -253,13 +253,27 @@ def test_incremental_pass_shrinks_configs_and_done_on_empty():
 
 
 def test_incremental_fail_keeps_config_and_reopens():
-    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
+    # An OPEN entry failing keeps its failing config recorded and reopens.
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open')]
     out = todo_v2.apply_incremental_results(
         entries, [_mk('a', 'DIFF', 'i8_ifort')],
         {'a': 'e2e_single'}, set())
     assert out[0].status == 'open'
     assert out[0].fail_type == 'DIFF'
     assert out[0].configs == ['i8_ifort']
+    # A DONE entry failing must NOT reopen: incremental runs often happen
+    # under the fixer's experimental, uncommitted src/ state; a done
+    # entry's authority is the full regression sync.  Reopening
+    # re-dispatches a fixed stem with nothing left to change and loops
+    # forever (observed: gap_integer_prefix_var_assign was reopened by a
+    # probe run and every retry failed with "no src/ changes found").
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
+    out = todo_v2.apply_incremental_results(
+        entries, [_mk('a', 'DIFF', 'i8_ifort')],
+        {'a': 'e2e_single'}, set())
+    assert out[0].status == 'done'
+    assert out[0].fail_type == 'OTHER'
+    assert out[0].configs == []
 
 
 def test_incremental_untouched_entries_preserved():

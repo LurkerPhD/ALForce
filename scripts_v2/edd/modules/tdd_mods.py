@@ -235,39 +235,37 @@ def check_git_guard(ctx) -> str:
         # own change (nothing left dirty), so re-running the same fixer on
         # the same case just repeats the no-op and the entry loops forever
         # (observed: a committed fix was reopened and every retry failed
-        # with "no src/ changes found").  Park the entry: if the fixer's
-        # own test.py run already moved it to done via incremental sync
-        # (all 4 configs PASS), finish normally; otherwise skip it for
-        # human review.
+        # with "no src/ changes found").  Never add a skip (user rule):
+        # if the fixer's own test.py run already moved the entry to done
+        # via incremental sync (all 4 configs PASS), finish normally;
+        # otherwise roll back uncommitted src/ edits and stop this loop
+        # run, leaving the entry OPEN for a future invocation to retry
+        # (same semantics as the max_iterations fuse).
         hard = [e for e in errs if e.startswith('no src/ changes found')
                 or e.startswith('agent made a git commit')]
         if hard:
             try:
                 entries = todo_v2.parse(ctx.todo_path)
             except todo_v2.TodoFormatError:
-                return ABORT   # corrupt table — stop, do not park blindly
+                return ABORT   # corrupt table — stop, do not act blindly
             cur = next((e for e in entries if e.id == ctx.entry.id), None)
             if cur is not None and cur.status == 'done':
                 log.action(f"{ctx.entry.id} already done via incremental "
                            f"sync — no src/ change required, finishing",
                            action=Action.OK)
                 return NEXT
-            # Abandoned attempt: roll back uncommitted src/ edits (the
-            # fixer's work is not final) before parking, mirroring the
-            # need_help transaction.
             dirty = (gs['by_type']['modified']['src']['all']
                      + gs['by_type']['deleted']['src']['all'])
             if dirty:
-                log.action(f"parking with uncommitted src/ edits — "
-                           f"restoring {dirty[:10]}", action=Action.WARN)
+                log.action(f"rolling back uncommitted src/ edits from the "
+                           f"abandoned attempt: {dirty[:10]}",
+                           action=Action.WARN)
                 from git_utils import git_checkout
                 git_checkout(ctx.root, list(dirty))
-            todo_v2.mark_skip(ctx.todo_path, ctx.entry.id)
             log.action(
-                f"{ctx.entry.id} parked as skip (human review): the fixer "
-                f"left no src/ change (or committed it) and retrying "
-                f"cannot self-heal. Inspect the case, then reopen with "
-                f"--reopen {ctx.entry.id}",
+                f"{ctx.entry.id} left open (no src/ change, retrying "
+                f"cannot self-heal) — stopping this run; a future "
+                f"invocation retries it",
                 action=Action.WARN)
             return EXIT
         return _retry_reopen(ctx)   # guard failure — entry stays open, retry

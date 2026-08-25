@@ -293,10 +293,11 @@ def test_no_src_changes_done_entry_finishes(flow_env, monkeypatch):
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
 
 
-def test_no_src_changes_open_entry_parks_skip(flow_env, monkeypatch):
+def test_no_src_changes_open_entry_stops_loop_stays_open(flow_env, monkeypatch):
     """Hard guard failure with the entry still open means the fixer left
-    no src/ change and retrying cannot self-heal — park as skip for human
-    review, never blind-retry forever."""
+    no src/ change and retrying cannot self-heal.  The flow must stop this
+    run without blind-retrying forever AND without adding a skip (user
+    rule): the entry stays open for a future invocation to retry."""
     ctx, root = flow_env
     calls = {'n': 0}
 
@@ -309,7 +310,7 @@ def test_no_src_changes_open_entry_parks_skip(flow_env, monkeypatch):
     sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
     assert sig == EXIT
     assert calls['n'] == 1
-    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'skip'
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'open'
     # nothing committed for an abandoned attempt
     assert 'fix: gap_demo' not in subprocess.run(
         ['git', '-C', str(root), 'log', '--oneline'],

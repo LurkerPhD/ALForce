@@ -252,11 +252,11 @@ class FortranLexer:
 
             stripped = raw_line.strip()
 
-            # Skip empty lines
+            # Skip empty lines.  A blank line may sit between a trailing-&
+            # line and its continuation (gfortran/ifort ignore it), so a
+            # pending continuation buffer must be preserved — flushing here
+            # would truncate the logical line (gap_fmt_blank_line_continuation).
             if not stripped:
-                if buffer:
-                    self._flush_free_line(buffer)
-                    buffer = ""
                 self.line += 1
                 continue
 

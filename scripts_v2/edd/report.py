@@ -101,12 +101,24 @@ def validate_report(report: dict, entry_id: str) -> list[str]:
         errors.append(f"conclusion must be one of {CONCLUSIONS}, got {conclusion!r}")
 
     files = report.get('files_changed')
+    # need_help declares the committed test case itself broken — outside
+    # the reach of any src/ fix — so there is no src/ change to declare;
+    # its files_changed is descriptive (may be empty or name the broken
+    # test infra).  Enforcing the src/ scope here would reject the report
+    # and blind-retry a case that can never be fixed by src/ (observed:
+    # the test_lexer need_help report was rejected on its tests/ path and
+    # the entry looped forever instead of being parked for review).
+    is_need_help = report.get('conclusion') == 'need_help'
     if not isinstance(files, list) or not files:
-        errors.append("files_changed must be a non-empty list")
+        if not is_need_help:
+            errors.append("files_changed must be a non-empty list")
     else:
         for f in files:
             if not isinstance(f, str) or not f.startswith('src/'):
-                errors.append(f"files_changed entry out of scope (must be under src/): {f!r}")
+                if not is_need_help:
+                    errors.append(
+                        f"files_changed entry out of scope "
+                        f"(must be under src/): {f!r}")
 
     verification = report.get('verification')
     if not isinstance(verification, list) or not verification:

@@ -435,8 +435,14 @@ def apply_incremental_results(entries: list[Entry], results: list,
       - PASS on ``config`` removes that config from the entry's
         remaining-failure ``configs``; when ``configs`` becomes empty the
         entry moves to ``done`` and ``fail_type`` is cleared.
-      - non-PASS on ``config`` re-opens the entry (or keeps it open),
-        records the config and the failing status.
+      - non-PASS on ``config`` re-opens an OPEN entry (or keeps it open),
+        records the config and the failing status.  A DONE entry is never
+        reopened by an incremental run: incremental runs often happen
+        under the fixer's experimental, uncommitted src/ state, and a
+        done entry's authority is the full-table rebuild
+        (:func:`sync_with_results`, run by the TDD full-regression gate)
+        — reopening would re-dispatch a fixed stem that has nothing left
+        to change and loop forever.
       - SKIP on ``config`` (blacklisted) drops that config from
         ``configs`` too — the runner SKIPs it unconditionally, so it can
         never be fixed by src/ and must not block the entry (sizeRev:
@@ -487,6 +493,16 @@ def apply_incremental_results(entries: list[Entry], results: list,
                 e.status = 'done'
                 e.fail_type = 'OTHER'
         else:
+            # A done entry's authority is the full-regression sync
+            # (sync_with_results, run by the TDD gate).  An incremental
+            # run often happens under the fixer's experimental, uncommitted
+            # src/ state (e.g. a proxy fix being probed), so a failure here
+            # must NOT reopen a done entry — reopening would re-dispatch a
+            # fixed stem that has nothing left to change, looping forever
+            # (observed: a committed fix was reopened by a probe run and
+            # every retry failed with "no src/ changes found").
+            if e.status == 'done':
+                continue
             if cfg not in e.configs:
                 e.configs.append(cfg)
             e.status = 'open'

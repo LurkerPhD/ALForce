@@ -1,0 +1,10 @@
+# All four files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve I_CRS/J_CRS/CRS element types (the
+# ALLOCATE sizes and the DO loops depend on them).  Only gap_alloc_subr.f90
+# is linked as C++ in the mixed build; the module and the two callers stay
+# native Fortran, mirroring the MYSTRAN mixed build (SCRATCH_MATRICES /
+# SPARSE_MGG stay native while ALLOCATE_SCR_CRS_MAT.f90 is converted).
+gap_alloc_mod.f90
+gap_alloc_subr.f90
+gap_use_subr.f90
+gap_alloc_main.f90

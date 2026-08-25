@@ -1,0 +1,4 @@
+# Discriminating variant: the caller (named CASE branch) and the callee
+# definition both go to C++; driver.f90 stays native Fortran.
+gap_variant_call.f90
+gap_variant_callee.f90

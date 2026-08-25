@@ -1,0 +1,4 @@
+# sload_read.f and read2.f are converted to C++; main.f, prepare.f and
+# advance.f stay native Fortran.
+sload_read.f
+read2.f

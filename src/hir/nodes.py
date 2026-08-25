@@ -423,6 +423,15 @@ class HirCaseSelector:
     high: Optional[HirExpr] = None
 
 
+# HirIoStmt attributes holding character expressions for char-expr I/O
+# specifiers (F2018 R1209 scalar-default-char-expr: STATUS=, ACCESS=, FORM=,
+# ACTION=, POSITION=, DELIM=, PAD=, BLANK=).  Visitors that walk specifier
+# expressions must cover every attribute in this tuple.
+HIR_IO_CHAR_EXPR_ATTRS = ("status_expr", "access_expr", "form_expr",
+                          "action_expr", "position_expr", "delim_expr",
+                          "pad_expr", "blank_expr")
+
+
 @dataclass
 class HirIoStmt(HirStmt):
     """I/O statement (READ, WRITE, PRINT, OPEN, CLOSE, etc.).
@@ -444,13 +453,20 @@ class HirIoStmt(HirStmt):
     status: str = ""  # STATUS= string literal (e.g. 'DELETE', 'KEEP')
     status_expr: Optional[HirExpr] = None  # character expression for STATUS=
     access: str = ""
+    access_expr: Optional[HirExpr] = None  # character expression for ACCESS=
     form: str = ""
+    form_expr: Optional[HirExpr] = None  # character expression for FORM=
     recl: Any = None
     action: str = ""
+    action_expr: Optional[HirExpr] = None  # character expression for ACTION=
     position: str = ""
+    position_expr: Optional[HirExpr] = None  # character expression for POSITION=
     delim: str = ""
+    delim_expr: Optional[HirExpr] = None  # character expression for DELIM=
     pad: str = ""
+    pad_expr: Optional[HirExpr] = None  # character expression for PAD=
     blank: str = ""
+    blank_expr: Optional[HirExpr] = None  # character expression for BLANK=
     # ── Error handling ──
     err_label: int = 0
     end_label: int = 0

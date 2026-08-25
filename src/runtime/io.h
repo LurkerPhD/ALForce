@@ -137,13 +137,13 @@ struct open_builder {
     int unit;
     std::string filename_;
     std::string status_ = "UNKNOWN";
-    const char* access_   = "SEQUENTIAL";
-    const char* form_     = nullptr;
-    const char* blank_    = nullptr;
-    const char* position_ = nullptr;
-    const char* action_   = nullptr;
-    const char* delim_    = nullptr;
-    const char* pad_      = nullptr;
+    std::string access_   = "SEQUENTIAL";
+    std::string form_;
+    std::string blank_;
+    std::string position_;
+    std::string action_;
+    std::string delim_;
+    std::string pad_;
     int recl_ = 0;
     iostat_var iostat_ptr_;
     bool _executed = false;
@@ -222,14 +222,56 @@ struct open_builder {
         while (!status_.empty() && status_.back() == ' ') status_.pop_back();
         return *this;
     }
-    open_builder& access(const char* a) { access_ = a;   return *this; }
-    open_builder& form(const char* f)   { form_ = f;     return *this; }
-    open_builder& blank(const char* b)  { blank_ = b;    return *this; }
-    open_builder& position(const char* p) { position_ = p; return *this; }
-    open_builder& action(const char* a) { action_ = a;   return *this; }
+    // ── Char-expr specifier storage ────────────────────────────────
+    // ACCESS=, FORM=, BLANK=, POSITION=, ACTION=, DELIM=, PAD= are all
+    // scalar-default-char-expr (F2018 R1209): the value may be a quoted
+    // literal (const char*), a CHARACTER variable (fstring<N>) or an
+    // assumed-length dummy (fstring_view).  CHARACTER values are
+    // space-padded and not NUL-terminated; trailing blanks are stripped
+    // before storage — mirroring the status() overloads so value
+    // comparisons in open_unit() ("APPEND", "READWRITE", ...) match.
+    template<size_t N>
+    static void store_spec(std::string& dst, const fstring<N>& s) {
+        dst.assign(s.data(), s.capacity());
+        while (!dst.empty() && dst.back() == ' ') dst.pop_back();
+    }
+    static void store_spec(std::string& dst, const fstring_view& s) {
+        if (s.data()) dst.assign(s.data(), s.capacity());
+        while (!dst.empty() && dst.back() == ' ') dst.pop_back();
+    }
+    static void store_spec(std::string& dst, const char* s) {
+        dst = s ? s : "";
+    }
+
+    open_builder& access(const char* a) { store_spec(access_, a); return *this; }
+    template<size_t N>
+    open_builder& access(const fstring<N>& s) { store_spec(access_, s); return *this; }
+    open_builder& access(const fstring_view& s) { store_spec(access_, s); return *this; }
+    open_builder& form(const char* f) { store_spec(form_, f); return *this; }
+    template<size_t N>
+    open_builder& form(const fstring<N>& s) { store_spec(form_, s); return *this; }
+    open_builder& form(const fstring_view& s) { store_spec(form_, s); return *this; }
+    open_builder& blank(const char* b) { store_spec(blank_, b); return *this; }
+    template<size_t N>
+    open_builder& blank(const fstring<N>& s) { store_spec(blank_, s); return *this; }
+    open_builder& blank(const fstring_view& s) { store_spec(blank_, s); return *this; }
+    open_builder& position(const char* p) { store_spec(position_, p); return *this; }
+    template<size_t N>
+    open_builder& position(const fstring<N>& s) { store_spec(position_, s); return *this; }
+    open_builder& position(const fstring_view& s) { store_spec(position_, s); return *this; }
+    open_builder& action(const char* a) { store_spec(action_, a); return *this; }
+    template<size_t N>
+    open_builder& action(const fstring<N>& s) { store_spec(action_, s); return *this; }
+    open_builder& action(const fstring_view& s) { store_spec(action_, s); return *this; }
+    open_builder& delim(const char* d) { store_spec(delim_, d); return *this; }
+    template<size_t N>
+    open_builder& delim(const fstring<N>& s) { store_spec(delim_, s); return *this; }
+    open_builder& delim(const fstring_view& s) { store_spec(delim_, s); return *this; }
+    open_builder& pad(const char* p) { store_spec(pad_, p); return *this; }
+    template<size_t N>
+    open_builder& pad(const fstring<N>& s) { store_spec(pad_, s); return *this; }
+    open_builder& pad(const fstring_view& s) { store_spec(pad_, s); return *this; }
     open_builder& recl(int r)           { recl_ = r;     return *this; }
-    open_builder& delim(const char* d)  { delim_ = d;   return *this; }
-    open_builder& pad(const char* p)    { pad_ = p;     return *this; }
 
     /// Execute the OPEN eagerly and return success.  Mirrors the
     /// rewind/backspace builders so an ERR= branch can check the result
@@ -241,11 +283,17 @@ struct open_builder {
         // Resolve Fortran default for FORM:
         //   - ACCESS='DIRECT' → default 'UNFORMATTED'
         //   - Otherwise → default 'FORMATTED'
-        const char* _form = form_ ? form_
-                           : (strcasecmp(access_, "DIRECT") == 0 ? "UNFORMATTED" : "FORMATTED");
+        const char* _form = !form_.empty() ? form_.c_str()
+                           : (strcasecmp(access_.c_str(), "DIRECT") == 0
+                                  ? "UNFORMATTED" : "FORMATTED");
         _ok = units().open_unit(unit, filename_.empty() ? "" : filename_.c_str(),
-                                access_, _form, status_.c_str(), action_,
-                                blank_, position_, recl_, delim_, pad_);
+                                access_.c_str(), _form, status_.c_str(),
+                                action_.empty() ? nullptr : action_.c_str(),
+                                blank_.empty() ? nullptr : blank_.c_str(),
+                                position_.empty() ? nullptr : position_.c_str(),
+                                recl_,
+                                delim_.empty() ? nullptr : delim_.c_str(),
+                                pad_.empty() ? nullptr : pad_.c_str());
         if (iostat_ptr_.is_bound()) {
             if (!_ok) {
                 // OPEN failed: set iostat based on status

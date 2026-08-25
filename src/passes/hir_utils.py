@@ -13,7 +13,8 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirCallArg, HirIoStmt,
                             HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
-                            HirForall, HirPointerAssignment, HirAllocate)
+                            HirForall, HirPointerAssignment, HirAllocate,
+                            HIR_IO_CHAR_EXPR_ATTRS)
 
 class _HirVarCollector:
     """Collect variable names referenced in HIR statement bodies.
@@ -80,7 +81,8 @@ class _HirVarCollector:
         self._visit_expr(stmt.fmt_expr)
         self._visit_expr(stmt.rec)
         self._visit_expr(stmt.file_expr)
-        self._visit_expr(stmt.status_expr)
+        for attr in HIR_IO_CHAR_EXPR_ATTRS:
+            self._visit_expr(getattr(stmt, attr, None))
 
     def _visit_do_loop(self, stmt) -> None:
         """Collect the DO loop variable and bound/step/condition expressions.

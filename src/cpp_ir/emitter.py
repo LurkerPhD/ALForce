@@ -607,21 +607,35 @@ def _emit_open(stmt: CppOpenStmt, lines: List[str], indent: int) -> None:
         parts.append(f".status({stmt.status_expr.render()})")
     elif stmt.status:
         parts.append(f'.status("{stmt.status}")')
-    if stmt.access:
+    if stmt.access_expr:
+        parts.append(f".access({stmt.access_expr.render()})")
+    elif stmt.access:
         parts.append(f'.access("{stmt.access}")')
-    if stmt.form:
+    if stmt.form_expr:
+        parts.append(f".form({stmt.form_expr.render()})")
+    elif stmt.form:
         parts.append(f'.form("{stmt.form}")')
     if stmt.recl:
         parts.append(f".recl({stmt.recl})")
-    if stmt.action:
+    if stmt.action_expr:
+        parts.append(f".action({stmt.action_expr.render()})")
+    elif stmt.action:
         parts.append(f'.action("{stmt.action}")')
-    if stmt.position:
+    if stmt.position_expr:
+        parts.append(f".position({stmt.position_expr.render()})")
+    elif stmt.position:
         parts.append(f'.position("{stmt.position}")')
-    if stmt.delim:
+    if stmt.delim_expr:
+        parts.append(f".delim({stmt.delim_expr.render()})")
+    elif stmt.delim:
         parts.append(f'.delim("{stmt.delim}")')
-    if stmt.pad:
+    if stmt.pad_expr:
+        parts.append(f".pad({stmt.pad_expr.render()})")
+    elif stmt.pad:
         parts.append(f'.pad("{stmt.pad}")')
-    if stmt.blank:
+    if stmt.blank_expr:
+        parts.append(f".blank({stmt.blank_expr.render()})")
+    elif stmt.blank:
         parts.append(f'.blank("{stmt.blank}")')
     if stmt.iostat_var:
         parts.append(f".iostat({_render_iostat_arg(stmt.iostat_var)})")

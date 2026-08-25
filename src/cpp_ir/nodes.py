@@ -421,8 +421,11 @@ class CppOpenStmt(CppStatement):
     ``file_expr`` holds character expressions (emitted without quotes, e.g. variables).
     Only one should be set at a time; ``file_expr`` takes precedence.
 
-    ``status`` / ``status_expr`` follow the same literal/expression split for
-    the STATUS= specifier (F2018 R1209: scalar-default-char-expr).
+    Every scalar-default-char-expr specifier (STATUS=, ACCESS=, FORM=,
+    ACTION=, POSITION=, DELIM=, PAD=, BLANK= — F2018 R1209) follows the
+    same literal/expression split: the plain ``<spec>`` field holds the
+    quoted string literal, the ``<spec>_expr`` field holds a character
+    expression (emitted unquoted) and takes precedence.
     """
     unit: str = ""
     file: str = ""
@@ -430,13 +433,20 @@ class CppOpenStmt(CppStatement):
     status: str = ""
     status_expr: Optional['CppExpression'] = None
     access: str = ""
+    access_expr: Optional['CppExpression'] = None
     form: str = ""
+    form_expr: Optional['CppExpression'] = None
     recl: Optional[str] = None
     action: str = ""
+    action_expr: Optional['CppExpression'] = None
     position: str = ""
+    position_expr: Optional['CppExpression'] = None
     delim: str = ""
+    delim_expr: Optional['CppExpression'] = None
     pad: str = ""
+    pad_expr: Optional['CppExpression'] = None
     blank: str = ""
+    blank_expr: Optional['CppExpression'] = None
     iostat_var: Union[str, 'CppExpression'] = ""
     newunit_var: str = ""
     err_label: Optional[int] = None

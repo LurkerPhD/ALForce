@@ -13,7 +13,8 @@ from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf,
-                            HirIoStmt, HirVariable)
+                            HirIoStmt, HirVariable,
+                            HIR_IO_CHAR_EXPR_ATTRS)
 
 from dataclasses import dataclass
 
@@ -208,9 +209,10 @@ class CrossFileIncludePass(Pass):
                      getattr(stmt, 'fmt_expr', None),
                      getattr(stmt, 'rec', None),
                      getattr(stmt, 'internal_file', None),
-                     getattr(stmt, 'file_expr', None),
-                     getattr(stmt, 'status_expr', None)):
+                     getattr(stmt, 'file_expr', None)):
             self._scan_expr_for_calls(expr, sc)
+        for attr in HIR_IO_CHAR_EXPR_ATTRS:
+            self._scan_expr_for_calls(getattr(stmt, attr, None), sc)
 
     def _scan_assign_stmt(self, stmt, sc: _ScanContext) -> None:
         """Scan assignment target/value expressions for cross-file calls."""

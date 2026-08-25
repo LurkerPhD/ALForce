@@ -645,27 +645,40 @@ def _lower_read(stmt, ctx: LowerContext,
 
 def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
     """Lower OPEN to CppOpenStmt with all specifiers."""
-    file_expr = None
+    def _spec_expr(attr: str) -> Optional[CppExpression]:
+        """Lower a char-expr specifier's expression slot (e.g. ``form_expr``).
+
+        Mirrors the file/status literal-vs-expression split: a variable
+        reference (FORM=FORMAT) lowers to an unquoted CppExpression while a
+        quoted literal stays in the plain string slot.
+        """
+        expr = getattr(stmt, attr, None)
+        if expr is not None and ctx is not None:
+            return lower_expr(expr, ctx)
+        return None
+
     file_raw = getattr(stmt, 'file', '') or ''
-    if hasattr(stmt, 'file_expr') and stmt.file_expr is not None and ctx is not None:
-        file_expr = lower_expr(stmt.file_expr, ctx)
-    status_expr = None
-    if getattr(stmt, 'status_expr', None) is not None and ctx is not None:
-        status_expr = lower_expr(stmt.status_expr, ctx)
     return [CppOpenStmt(
         unit=unit,
         file=file_raw,
-        file_expr=file_expr,
+        file_expr=_spec_expr('file_expr'),
         status=getattr(stmt, 'status', '') or '',
-        status_expr=status_expr,
+        status_expr=_spec_expr('status_expr'),
         access=getattr(stmt, 'access', '') or '',
+        access_expr=_spec_expr('access_expr'),
         form=getattr(stmt, 'form', '') or '',
+        form_expr=_spec_expr('form_expr'),
         recl=str(getattr(stmt, 'recl', '') or ''),
         action=getattr(stmt, 'action', '') or '',
+        action_expr=_spec_expr('action_expr'),
         position=getattr(stmt, 'position', '') or '',
+        position_expr=_spec_expr('position_expr'),
         delim=getattr(stmt, 'delim', '') or '',
+        delim_expr=_spec_expr('delim_expr'),
         pad=getattr(stmt, 'pad', '') or '',
+        pad_expr=_spec_expr('pad_expr'),
         blank=getattr(stmt, 'blank', '') or '',
+        blank_expr=_spec_expr('blank_expr'),
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
         newunit_var=_cpp_var_name(getattr(stmt, 'newunit', '') or '', ctx),
         err_label=getattr(stmt, 'err_label', 0) or None,

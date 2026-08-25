@@ -628,10 +628,25 @@ class FortranASTToHIRPass(Pass):
         raw_file = node.get("file", "") or ""
         raw_file, file_expr = self._resolve_io_file_expr(raw_file)
 
-        raw_status = node.get("status", "") or ""
-        status_expr = self._convert_expr(raw_status) \
-            if isinstance(raw_status, dict) else None
-        status = "" if status_expr is not None else raw_status
+        def _split_char_spec(key: str) -> tuple:
+            """Split a char-expr I/O specifier into (literal, expression).
+
+            The parser records a bare-identifier specifier value (e.g.
+            FORM=FORMAT, ACTION=ACTION — F2018 R1209 scalar-default-char-expr)
+            as an Identifier dict; a quoted value stays a plain string.
+            """
+            raw = node.get(key, "") or ""
+            expr = self._convert_expr(raw) if isinstance(raw, dict) else None
+            return ("" if expr is not None else raw), expr
+
+        status, status_expr = _split_char_spec("status")
+        access, access_expr = _split_char_spec("access")
+        form, form_expr = _split_char_spec("form")
+        action, action_expr = _split_char_spec("action")
+        position, position_expr = _split_char_spec("position")
+        delim, delim_expr = _split_char_spec("delim")
+        pad, pad_expr = _split_char_spec("pad")
+        blank, blank_expr = _split_char_spec("blank")
 
         fmt_expr_raw = node.get("fmt_expr")
         fmt_expr = self._convert_expr(fmt_expr_raw) if isinstance(fmt_expr_raw, dict) else None
@@ -652,14 +667,21 @@ class FortranASTToHIRPass(Pass):
             file_expr=file_expr,
             status=status,
             status_expr=status_expr,
-            access=node.get("access", "") or "",
-            form=node.get("form", "") or "",
+            access=access,
+            access_expr=access_expr,
+            form=form,
+            form_expr=form_expr,
             recl=node.get("recl"),
-            action=node.get("action", "") or "",
-            position=node.get("position", "") or "",
-            delim=node.get("delim", "") or "",
-            pad=node.get("pad", "") or "",
-            blank=node.get("blank", "") or "",
+            action=action,
+            action_expr=action_expr,
+            position=position,
+            position_expr=position_expr,
+            delim=delim,
+            delim_expr=delim_expr,
+            pad=pad,
+            pad_expr=pad_expr,
+            blank=blank,
+            blank_expr=blank_expr,
             pos=node.get("pos"),
             **_io_inquire_specs(node),
             err_label=node.get("err_label", 0),

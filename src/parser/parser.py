@@ -5324,11 +5324,13 @@ class FortranParser(_ExprMixin):
                 self.pos = saved_pos
                 expr = self.parse_expression()
                 val = self._io_expr_to_dict(expr)
-            elif attr == "status":
-                # STATUS= is a scalar-default-char-expr (F2018 R1209): a bare
-                # identifier is a VARIABLE reference, not a literal — record it
-                # as an expression so lowering emits it unquoted (mirrors the
-                # INQUIRE FILE= handling in _assign_inquire_spec).
+            elif attr in _CHAR_EXPR_IO_SPECS:
+                # char-expr specifiers (ACCESS=, FORM=, ACTION=, ... — F2018
+                # R1209): a bare identifier is a VARIABLE reference, not a
+                # string literal — record it as an expression so lowering
+                # emits it unquoted (mirrors the INQUIRE FILE= handling in
+                # _assign_inquire_spec).  Example: FORM=FORMAT must become
+                # form(format), never form("format").
                 val = {"__type__": "Identifier", "name": val}
         elif self.peek().kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
@@ -5632,6 +5634,14 @@ _TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
 
 _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                 "BACKSPACE", "ENDFILE", "INQUIRE")
+
+# OPEN/CLOSE specifiers whose value is a scalar-default-char-expr (F2018
+# R1209): a bare identifier is a VARIABLE reference, not a string literal.
+# (FILE= follows the same rule but is handled by ast_to_hir's
+# _resolve_io_file_expr via its quote convention, so it is not listed here.)
+_CHAR_EXPR_IO_SPECS = frozenset({
+    "status", "access", "form", "blank", "position", "action", "delim", "pad",
+})
 
 # Keyword → parser-method dispatch table for _parse_keyword_statement.
 _KEYWORD_DISPATCH = {

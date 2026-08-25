@@ -5278,7 +5278,18 @@ class FortranParser(_ExprMixin):
         elif token_kind == TokenKind.INTEGER_LIT:
             val = int(self.advance().value)
         elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-            val = self.advance().value.lower()
+            saved_pos = self.pos
+            name_token = self.advance()
+            val = name_token.value.lower()
+            # Check if identifier is followed by '(' → array subscript or
+            # function call.  Parse as a full expression to preserve the
+            # subscript (mirrors _parse_io_specifier_value):
+            # INQUIRE(FILE=FILNAM(I), ...) must keep (I), not fall back to
+            # the bare array name.
+            if self.peek().kind == TokenKind.DELIMITER and self.peek().value == "(":
+                self.pos = saved_pos
+                expr = self.parse_expression()
+                val = self._io_expr_to_dict(expr)
         elif token_kind == TokenKind.OPERATOR and self.peek().value == "*":
             val = "*"
             self.advance()
@@ -5304,7 +5315,11 @@ class FortranParser(_ExprMixin):
         attr = spec_map.get(spec, spec.lower())
         # FILE can be a literal string or a variable — distinguish by kind.
         if attr == "file":
-            if token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
+            if isinstance(val, dict):
+                # Full expression (array element, function call, ...): keep
+                # the parsed expression dict as-is (AST→HIR converts it).
+                setattr(io, attr, val)
+            elif token_kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 # Variable reference: Identifier dict (no quotes in codegen).
                 setattr(io, attr, {"__type__": "Identifier", "name": val})
             else:

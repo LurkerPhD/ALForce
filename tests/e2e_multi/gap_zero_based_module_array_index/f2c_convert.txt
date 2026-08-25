@@ -1,0 +1,5 @@
+# mod.f90 defines the zero-based module array (stays native Fortran in the
+# mixed build, mirroring SCONTR.f03); sub.f90 is the converted user.  Both
+# are passed to the pipeline so ModuleUsePass resolves IBIT_MOD internally.
+mod.f90
+sub.f90

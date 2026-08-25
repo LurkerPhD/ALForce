@@ -149,9 +149,15 @@ class CallABIClassifierPass(Pass):
         # declaration reserves (forward_decls._count_call_args), so the
         # call site and the declaration must agree.  Enumerate the HIR
         # expression child attributes explicitly — a blanket hasattr walk
-        # would recurse into non-expression scalar fields.
+        # would recurse into non-expression scalar fields.  Statement-level
+        # expression fields are part of the same enumeration: a call in an
+        # IF condition / SELECT CASE expression / DO WHILE condition /
+        # computed GOTO / WHERE mask is a call in expression context just
+        # like a binary-op operand, and its CHARACTER actuals need the same
+        # hidden-length classification.
         for attr in ('left', 'right', 'operand', 'target', 'start', 'end',
-                     'step', 'base'):
+                     'step', 'base', 'condition', 'expression',
+                     'while_condition', 'computed_expr', 'mask'):
             child = getattr(node, attr, None)
             if isinstance(child, HirExpr):
                 self._classify_stmt(child, gs, unit_names,
@@ -200,7 +206,7 @@ class CallABIClassifierPass(Pass):
                 # pointer) and carries the element length here — the
                 # array branch of wrap_call_arg appends it when char_len
                 # > 0.
-                a.char_len = self._get_char_len(a.expr, gs, declared_char_len)
+                a.char_len = self._get_char_len(a.expr, declared_char_len)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
@@ -376,12 +382,16 @@ class CallABIClassifierPass(Pass):
         return False
 
     @staticmethod
-    def _get_char_len(expr, gs, declared_char_len: int = 0) -> int:
+    def _get_char_len(expr, declared_char_len: int = 0) -> int:
         """Get CHARACTER length for a HirExpr.
 
-        Prefers the callee's declared parameter length; falls back to
-        the actual argument's declared length for variable, array element,
-        and string literal refs.
+        Prefers the callee's declared parameter length; falls back to the
+        actual argument's **semantic type** length (``HirExpr.cpp_type``,
+        filled by ExprTypeResolutionPass).  The semantic type is the
+        authority: it resolves variables, array elements, member accesses,
+        substrings and call results alike, whereas a symbol-table lookup by
+        name only sees the declared type of the name (a derived-type member
+        has no symbol to look up, so it would misreport length 0).
         """
         if declared_char_len > 0:
             return declared_char_len
@@ -401,18 +411,13 @@ class CallABIClassifierPass(Pass):
             if m:
                 return int(m.group(1))
             return len(s)
-        if isinstance(expr, HirVariable):
-            sym = gs.get(expr.name.lower())
-            if sym and sym.cpp_type:
-                if hasattr(sym.cpp_type, 'length'):
-                    return sym.cpp_type.length
-                from src.cpp_ir.cpp_types import CppArrayType
-                if isinstance(sym.cpp_type, CppArrayType) and hasattr(sym.cpp_type.element_type, 'length'):
-                    return sym.cpp_type.element_type.length
-        if isinstance(expr, HirArrayRef):
-            sym = gs.get(expr.name.lower())
-            if sym and sym.cpp_type:
-                from src.cpp_ir.cpp_types import CppArrayType
-                if isinstance(sym.cpp_type, CppArrayType) and hasattr(sym.cpp_type.element_type, 'length'):
-                    return sym.cpp_type.element_type.length
+        t = getattr(expr, 'cpp_type', None)
+        if isinstance(t, _CppStringType):
+            ln = getattr(t, 'length', 0)
+            if isinstance(ln, int) and ln > 0:
+                return ln
+        if isinstance(t, CppArrayType) and isinstance(t.element_type, _CppStringType):
+            ln = getattr(t.element_type, 'length', 0)
+            if isinstance(ln, int) and ln > 0:
+                return ln
         return 0

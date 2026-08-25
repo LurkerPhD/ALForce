@@ -2007,20 +2007,24 @@ def _char_ret_result_len(raw_args, ctx: LowerContext) -> Optional[int]:
     """Statically-known result length for a CHARACTER*(*) return call.
 
     The common pattern is ``character(len=len(param)) result`` — the result
-    length equals LEN(actual argument).  The first CHARACTER actual
-    argument's static length is the authority when it is a fixed-length
-    variable; None when not statically known (the caller then keeps the
-    historical fallback rather than guessing a width).
+    length equals LEN(actual argument).  The actual argument's **semantic
+    type** (``HirExpr.cpp_type``, filled by ExprTypeResolutionPass and
+    enforced non-None by H008) is the authority: it already resolves array
+    elements, substrings, member slices and call results to their CHARACTER
+    length.  A symbol-table lookup by name is a proxy — it only sees the
+    DECLARED type of the name (e.g. ``CppArrayType`` for ``names``), so
+    ``names(1)`` would be misjudged as length-unknown.  None when the
+    length is not statically known (the caller then keeps the historical
+    fallback rather than guessing a width).
     """
     if not raw_args:
         return None
     first = getattr(raw_args[0], 'expr', raw_args[0])
-    if hasattr(first, 'name'):
-        sym = ctx.global_symbols.get(first.name.lower())
-        if sym is not None and isinstance(sym.cpp_type, CppStringType):
-            ln = getattr(sym.cpp_type, 'length', 0)
-            if isinstance(ln, int) and ln > 0:
-                return ln
+    cpp_type = getattr(first, 'cpp_type', None)
+    if isinstance(cpp_type, CppStringType):
+        ln = getattr(cpp_type, 'length', 0)
+        if isinstance(ln, int) and ln > 0:
+            return ln
     return None
 
 

@@ -125,11 +125,15 @@ _PHASE2_PASSES = [
 _PHASE3_PASSES = [
     OperatorOverloadResolvePass(), # 24 resolve operator/assignment overloads
     FlowAnalysisPass(),            # 25 DO loop flow analysis
-    CallABIClassifierPass(),       # 26 classify call arg ABI → HirCallArg
-    GenericInterfaceResolvePass(), # 27 resolve generic interface calls
-    ForwardDeclPass(),             # 28 cross-file forward declarations
-    CrossFileIncludePass(),        # 29 cross-file #include directives
-    ExprTypeResolutionPass(),      # 30 resolve semantic type of every HIR expr
+    GenericInterfaceResolvePass(), # 26 resolve generic interface calls
+    ForwardDeclPass(),             # 27 cross-file forward declarations
+    CrossFileIncludePass(),        # 28 cross-file #include directives
+    ExprTypeResolutionPass(),      # 29 resolve semantic type of every HIR expr
+    # CallABIClassifierPass must run AFTER ExprTypeResolutionPass: the
+    # hidden CHARACTER length of an actual argument is taken from the
+    # argument's semantic type (HirExpr.cpp_type — e.g. a derived-type
+    # member or array element), which only exists once the type pass ran.
+    CallABIClassifierPass(),       # 30 classify call arg ABI → HirCallArg
     HIRPreLoweringValidationPass(),  # 31 pre-lowering HIR gate (C4 + H007 + H008)
 ]
 

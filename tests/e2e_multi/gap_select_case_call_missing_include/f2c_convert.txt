@@ -1,0 +1,6 @@
+# gap_select_case_call_missing_include: both gap_call.f90 (the SELECT CASE
+# caller) and gap_outa.f90 (the callee definition) go to C++, mirroring the
+# MYSTRAN setup where both MITC4_COVARIANT_STRAIN_DIRECT_INTERPOLATION.f90
+# and UTIL/OUTA_HERE.f90 are converted.  driver.f90 stays native Fortran.
+gap_call.f90
+gap_outa.f90

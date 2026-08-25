@@ -604,8 +604,26 @@ class FortranASTToHIRPass(Pass):
         # Detect internal file: unit is a CHARACTER variable
         raw_unit = node.get("unit")
         io_list_raw = node.get("io_list", [])
-        internal_file = self._resolve_io_internal_file(
-            node, raw_unit, node.get("internal_file", None))
+        io_type = node.get("io_type", "")
+        if io_type in ("READ", "WRITE"):
+            # READ/WRITE carry the full unit expression in the internal_file
+            # slot (parser disambiguation for CHARACTER internal files);
+            # keep the existing internal-file detection path.
+            internal_file = self._resolve_io_internal_file(
+                node, raw_unit, node.get("internal_file", None))
+        else:
+            # OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE/INQUIRE: the unit slot may
+            # hold a full expression (array element, function call — parsed
+            # by _parse_open_close_stmt / _parse_file_position_stmt).  Convert
+            # it to HIR here; it must never be mis-routed through the
+            # READ/WRITE internal-file detection.
+            internal_file = None
+            if isinstance(raw_unit, dict):
+                converted = self._convert_expr(raw_unit)
+                # Keep the raw dict on conversion failure — never silently
+                # fall back to a default unit.
+                if converted is not None:
+                    raw_unit = converted
 
         raw_file = node.get("file", "") or ""
         raw_file, file_expr = self._resolve_io_file_expr(raw_file)

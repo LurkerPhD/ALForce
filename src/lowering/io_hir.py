@@ -185,6 +185,22 @@ def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
         return str(int(unit))
     if isinstance(unit, str) and unit == "*":
         return "6"          # * → stdout (unit 6 in gfortran)
+    from src.hir.nodes import HirExpr
+    if isinstance(unit, HirExpr):
+        # Expression unit (OPEN/CLOSE/REWIND/BACKSPACE/ENDFILE unit slot
+        # lowered to HIR): the unit is a scalar-int-expr — array element,
+        # variable or function call.  Lower through the same expression
+        # authority as every other reference (symbol-table driven), never a
+        # bare-name fallback that would drop the subscript.
+        expr = lower_expr(unit, ctx)
+        if expr is None:
+            # lower_expr never returns None for a known HirExpr — a None
+            # here means an expression kind that cannot be lowered.  Fail
+            # loudly instead of emitting the node repr as a unit.
+            from src.pipeline_utils import PipelineError
+            raise PipelineError(
+                f"cannot lower I/O unit expression {unit!r}")
+        return expr.render()
     if hasattr(unit, 'name'):
         # USE, INTRINSIC-module constant used as the unit (error_unit,
         # output_unit, ...): emit its f2c runtime reference.
@@ -390,11 +406,15 @@ def _resolve_internal_file(stmt, ctx):
 
     Returns ``(internal_file_str, internal_file_lo, internal_file_hi,
     unit_override)``.  ``unit_override`` is the C++ expression to use as the
-    external I/O unit when the "internal file" slot actually holds an INTEGER
-    array-element unit — the parser records any leading parenthesized
+    external I/O unit when the "internal file" slot actually holds a
+    non-CHARACTER expression — the parser records any leading parenthesized
     expression in ``internal_file`` while ``stmt.unit`` carries only the bare
-    array name (``WRITE(OUNT(I),900)`` → unit ``"OUNT"``).  It is empty for
-    true CHARACTER internal files and scalar-unit statements.
+    array name (``WRITE(OUNT(I),900)`` → unit ``"OUNT"``).  The unit is a
+    file-unit-number, a scalar-int-expr (F2018 R1209): array element
+    (HirArrayRef), module-array element disguised as a call (HirFunctionCall
+    — the parser cannot see cross-unit module symbols), a plain integer
+    variable, or any other expression.  It is empty for true CHARACTER
+    internal files and scalar-unit statements.
     """
     # ── Internal file detection ──
     internal_file = stmt.internal_file
@@ -412,13 +432,12 @@ def _resolve_internal_file(stmt, ctx):
                     _resolve_internal_file_indexed(
                         iname, internal_file, ctx, substring_lo,
                         substring_hi, has_substring)
-            elif hasattr(internal_file, 'indices') and internal_file.indices:
-                # INTEGER array element used as the external unit — not an
-                # internal file.  The unit is the subscripted element lowered
-                # through the same expression authority as every other array
-                # reference (never a bare-name fallback: the subscript would
-                # be dropped, emitting write(ount, ...) instead of
-                # write(ount(i), ...)).
+            else:
+                # Non-CHARACTER expression used as the external unit — lower
+                # it through the same expression authority as every other
+                # unit reference (symbol-table driven), never a bare-name
+                # fallback: the subscript would be dropped, emitting
+                # write(scr, ...) instead of write(scr(1), ...).
                 unit_expr = lower_expr(internal_file, ctx)
                 if unit_expr is not None:
                     unit_override = unit_expr.render()

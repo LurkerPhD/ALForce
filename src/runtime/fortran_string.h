@@ -1348,6 +1348,36 @@ inline f2c_integer index(const fstring<N>& s, const std::string& sub, bool back 
     return index(s, sub.c_str(), back);
 }
 
+// ── Overloads: fstring_dyn (automatic-length CHARACTER, e.g.
+// CHARACTER(LEN=LEN(dummy)) :: v, lowered to f2c::fstring_dyn) ──
+// Mirrors the fstring_view family: build a length-delimited haystack from
+// data()/capacity() (capacity() == the declared runtime length, so trailing
+// spaces are searched like any other CHARACTER), then delegate.
+
+// fstring_dyn + const char* (e.g. INDEX(card2, ',') — gap_fstring_dyn_index)
+inline f2c_integer index(const fstring_dyn& s, const char* sub, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, sub, back);
+}
+
+// fstring_dyn + single char (e.g. INDEX(s, ACHAR(9)))
+inline f2c_integer index(const fstring_dyn& s, char c, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, c, back);
+}
+
+// fstring_dyn + fixed string (CHARACTER(N) needle)
+template<size_t N>
+inline f2c_integer index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
+    std::string haystack(s.data(), s.capacity());
+    return index(haystack, sub, back);
+}
+
+// fstring_dyn + std::string (substring result, e.g. s(i:j))
+inline f2c_integer index(const fstring_dyn& s, const std::string& sub, bool back = false) {
+    return index(s, sub.c_str(), back);
+}
+
 // ── SCAN(s, set, back) — find first/last char in set ──
 
 template<size_t N>

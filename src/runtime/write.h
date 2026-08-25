@@ -1600,7 +1600,9 @@ struct write_builder {
     long _unformatted_data_start = -1;  // ftell at start of unformatted record data (after header marker)
     // Offset of the current record's header-marker placeholder inside the
     // unit's user-space buffer (UnitInfo::unf_buf); -1 = unbuffered path
-    // (direct/stream/adopted/Fortran-registered units, and formatted mode).
+    // (direct/stream access, and formatted mode).  Sequential-UNFORMATTED
+    // units — adopted / Fortran-registered ones included — assemble records
+    // in the buffer (see _unf_use_buffer).
     long _unf_record_start = -1;
     // Flush threshold for the user-space unformatted record buffer
     // (mirrors libgfortran's GFORTRAN_UNFORMATTED_BUFFER_SIZE default).

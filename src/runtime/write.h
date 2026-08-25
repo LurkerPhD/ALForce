@@ -810,7 +810,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                                 break;
                             }
                         } else {
-                            result += *p;
+                            // '%' is an ordinary Fortran literal char but the
+                            // printf conversion marker in the output format —
+                            // escape it to "%%" (printf prints a single '%').
+                            if (*p == '%') result += "%%";
+                            else result += *p;
                             p++;
                         }
                     }
@@ -994,7 +998,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         int hcount = repeat;  // repeat has the count from nH
                         p++; // skip H
                         for (int r = 0; r < hcount && *p; r++) {
-                            result += *p;
+                            // '%' is literal Hollerith content but a printf
+                            // conversion marker — escape it like literals.
+                            if (*p == '%') result += "%%";
+                            else result += *p;
                             p++;
                         }
                         break;
@@ -1061,7 +1068,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         break;
                     }
                     default: {
-                        result += c;
+                        // Unknown char: output verbatim, but '%' must be
+                        // escaped for the printf format (it is not a Fortran
+                        // format descriptor — always literal text).
+                        if (c == '%') result += "%%";
+                        else result += c;
                         p++;
                         break;
                     }
@@ -2032,13 +2043,20 @@ struct write_builder {
             while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01 && *s != '\x02' && *s != '\x03' && *s != '\x04' && *s != '\x05' && *s != '\x06' && *s != '\x07') current_prefix += *s++;
             while (*s) {
                 if (*s == '%') {
-                    const char* start = s++;
-                    while (*s && !isalpha((unsigned char)*s)) s++;
-                    if (*s) s++;
-                    spec_prefixes.push_back(current_prefix);
-                    specs.push_back(std::string(start, s - start));
-                    current_prefix.clear();
-                    nspec++;
+                    if (*(s + 1) == '%') {
+                        // Escaped literal '%' (printf %%): text, not a spec.
+                        // Decode to one literal '%' in the prefix.
+                        current_prefix += '%';
+                        s += 2;
+                    } else {
+                        const char* start = s++;
+                        while (*s && !isalpha((unsigned char)*s)) s++;
+                        if (*s) s++;
+                        spec_prefixes.push_back(current_prefix);
+                        specs.push_back(std::string(start, s - start));
+                        current_prefix.clear();
+                        nspec++;
+                    }
             } else if (static_cast<unsigned char>(*s) == 0x01) {
                     s++; // skip \x01 marker
                     char spec_type = *s++; // E, D, or G
@@ -2363,8 +2381,11 @@ struct write_builder {
             skip_prefix = false;
             return;
         } else {
-            // No format specifiers — print literal text + newline
-            _emit_fmt_text(fp, pf_full.c_str());
+            // No format specifiers — print literal text + newline.
+            // trailing holds the fully-decoded literal text (escaped %%
+            // already collapsed to '%'), while pf_full may still contain
+            // printf escapes and group markers.
+            _emit_fmt_text(fp, trailing.c_str());
             fprintf(fp, "\n");
             _fmt_line_base = ftell(fp);
             _fmt_tab_col = -1;
@@ -3091,20 +3112,27 @@ struct write_builder {
                         if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
                             _i++;
                         } else if (c == '%') {
-                            // Skip the entire printf format specifier: %[flags][width][.precision]spec
-                            _i++;  // skip %
-                            while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
-                                   pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
-                                _i++;
-                            while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
-                                _i++;
-                            if (_i < pf_full.size() && pf_full[_i] == '.') {
-                                _i++;
+                            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
+                                // Escaped literal '%' (printf %%): keep one
+                                // literal '%' in the cleaned text.
+                                clean += '%';
+                                _i += 2;
+                            } else {
+                                // Skip the entire printf format specifier: %[flags][width][.precision]spec
+                                _i++;  // skip %
+                                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                                    _i++;
                                 while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
                                     _i++;
+                                if (_i < pf_full.size() && pf_full[_i] == '.') {
+                                    _i++;
+                                    while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                                        _i++;
+                                }
+                                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                                    _i++;  // skip conversion specifier
                             }
-                            if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
-                                _i++;  // skip conversion specifier
                         } else {
                             clean += c;
                             _i++;
@@ -3425,18 +3453,27 @@ struct sprintf_builder {
         while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
         while (*s) {
             if (*s == '%') {
-                const char* start = s;
-                s++;
-                while (*s && !std::isalpha((unsigned char)*s)) s++;
-                if (*s) s++;
-                // Keep the literal prefix separate from the spec so the
-                // spec stays a pure printf conversion (see member docs).
-                spec_prefixes.push_back(prefix);
-                specs.push_back(std::string(start, s - start));
-                nspec++;
-                prefix.clear();
-                // Collect any literal text after this spec
-                while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                if (*(s + 1) == '%') {
+                    // Escaped literal '%' (printf %%): text, not a spec.
+                    // Decode to one literal '%' in the prefix.
+                    prefix += '%';
+                    s += 2;
+                    // Collect any literal text after the escaped '%'
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                } else {
+                    const char* start = s;
+                    s++;
+                    while (*s && !std::isalpha((unsigned char)*s)) s++;
+                    if (*s) s++;
+                    // Keep the literal prefix separate from the spec so the
+                    // spec stays a pure printf conversion (see member docs).
+                    spec_prefixes.push_back(prefix);
+                    specs.push_back(std::string(start, s - start));
+                    nspec++;
+                    prefix.clear();
+                    // Collect any literal text after this spec
+                    while (*s && *s != '%' && static_cast<unsigned char>(*s) != 0x01) { prefix += *s; s++; }
+                }
             } else if (static_cast<unsigned char>(*s) == 0x01) {
                 // Custom Fortran E/D/G/Z marker: \x01<type><w>.<d>[,<scale>]
                 const char* start = s;

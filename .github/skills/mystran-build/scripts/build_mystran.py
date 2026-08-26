@@ -316,6 +316,52 @@ def _find_cpp_destination(overlay_dir: Path, stem: str) -> Path | None:
     return None
 
 
+def _find_source_in(src_root: Path, stem: str) -> Path | None:
+    """Locate a Fortran source file in *src_root* by its stem basename.
+
+    Mirrors :func:`_find_source_path` but against an arbitrary source root
+    (used to fetch the ORIGINAL Fortran file for a targeted overlay restore).
+    """
+    stem_p = Path(stem)
+    direct = src_root / stem_p
+    if direct.exists() and _is_fortran_src(direct):
+        return direct
+    for candidate in src_root.rglob(stem_p.name):
+        if candidate.stem == stem_p.stem and _is_fortran_src(candidate):
+            return candidate
+    return None
+
+
+def _restore_overlay_stem(overlay_dir: Path, stem: str) -> bool:
+    """Targeted restore of one stem: remove its .cpp/.h from the overlay and
+    bring back the original Fortran source.
+
+    This is the precise anti-contamination primitive: find_bad_apples changes
+    the temporary PASS set between batches, and a .cpp applied by a previous
+    batch must not stay behind (the SB-HEXA all-cpp bisect bug).  It replaces
+    the whole-tree ``_restore_overlay_from_source`` with a per-stem removal,
+    so only stems that actually left the converted set are touched — keeping
+    every unchanged file's mtime intact for ninja incremental reuse.
+
+    Returns True when a .cpp was actually removed (the stem had been C++).
+    """
+    cpp_dst = _find_cpp_destination(overlay_dir, stem)
+    if cpp_dst is None:
+        return False
+    h_dst = cpp_dst.with_suffix('.h')
+    cpp_dst.unlink(missing_ok=True)
+    h_dst.unlink(missing_ok=True)
+
+    # Restore the original Fortran file from MYSTRAN_ROOT/Source if it is
+    # not already present (a plain `unlink` above leaves no .f behind).
+    src_f = _find_source_in(MYSTRAN_ROOT / "Source", stem)
+    if src_f is not None:
+        dst_f = cpp_dst.with_suffix(src_f.suffix)
+        if not dst_f.exists():
+            shutil.copy2(src_f, dst_f)
+    return True
+
+
 def _restore_overlay_from_source(overlay_dir: Path) -> None:
     """Restore overlay by re-copying all source files."""
     src_root = MYSTRAN_ROOT / "Source"
@@ -448,14 +494,21 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
     overlay_existed = (build_dir / 'src_overlay').exists()
     overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
-    if overlay_existed:
-        # find_bad_apples changes the temporary PASS set between builds, but
-        # this builder must make the overlay match the CURRENT pass_wip set,
-        # not just add new .cpp files.  Without restoring the source tree
-        # first, a .cpp applied by a previous batch stays behind and
-        # contaminates every later build (the SB-HEXA all-cpp bisect bug).
-        _restore_overlay_from_source(overlay_dir)
     need_reconfigure = False
+
+    # find_bad_apples changes the temporary PASS set between batches, but
+    # this builder must make the overlay match the CURRENT pass_wip set,
+    # not just add new .cpp files.  A .cpp applied by a previous batch must
+    # not stay behind and contaminate later builds (the SB-HEXA all-cpp
+    # bisect bug).  Instead of restoring the whole source tree (which
+    # refreshes every file's mtime and defeats ninja's incremental build),
+    # we target only the stems that LEFT the converted set: remove their
+    # leftover .cpp/.h and bring back the original Fortran source.
+    removed = (prev_converted - pass_wip) if prev_converted else set()
+    for stem in sorted(removed):
+        if _restore_overlay_stem(overlay_dir, stem):
+            need_reconfigure = True
+            _info(f"restored overlay stem to Fortran: {stem}")
 
     for stem in pass_wip:
         f_path = _find_source_path(overlay_dir, stem)

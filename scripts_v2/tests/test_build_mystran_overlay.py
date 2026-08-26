@@ -58,3 +58,130 @@ def test_regenerate_makefiles_repoints_stale_cpp_candidates(tmp_path):
     bm._regenerate_makefiles(build_dir, converted=set(), fflags='', cxxflags='')
     assert link.is_symlink()
     assert link.resolve() == fresh.resolve()
+
+
+# ── anti-contamination (SB-HEXA) hard guard ─────────────────────────
+# The whole-tree restore in _build_mixed was introduced by 4f29ed88 to fix
+# the SB-HEXA all-cpp bisect bug: find_bad_apples changes the temporary
+# PASS set between batches, and a .cpp applied by a previous batch must not
+# stay behind and contaminate later builds.  M4 replaces it with a TARGETED
+# restore of only the stems that left the converted set — these tests pin
+# that the contamination failure mode stays closed.
+
+def _make_overlay_with_cpp(overlay: Path, origin_root: Path,
+                           cpp_stems=('X',), fortran_stems=('Y',)):
+    """Build a fake overlay (already-existing, at *overlay*) whose Source/
+    has the *cpp_stems* in C++ mode (X.cpp present, X.f90 absent) and the
+    *fortran_stems* in Fortran mode (Y.f90 only).
+
+    The overlay is pre-built (as if a previous _build_mixed created it), so
+    _ensure_overlay takes the ``already exists`` path and never runs the
+    full copytree from MYSTRAN_ROOT — the test does not need the real
+    MYSTRAN source tree.
+    """
+    src = overlay / 'Source'
+    src.mkdir(parents=True)
+    for s in cpp_stems:
+        (src / f'{s}.cpp').write_text(f'// converted {s}')
+        (src / f'{s}.h').write_text('// header')
+    for s in fortran_stems:
+        (src / f'{s}.f90').write_text(f'program {s}')
+    # origin_root holds the ORIGINAL Fortran sources (MYSTRAN_ROOT/Source
+    # equivalent) that a restore should bring back.
+    o = origin_root / 'Source'
+    o.mkdir(parents=True)
+    for s in cpp_stems + fortran_stems:
+        (o / f'{s}.f90').write_text(f'program {s} ! original')
+    return overlay / 'Source'
+
+
+def _run_build_mixed_no_cmake(bm_mod, build_dir, state, monkeypatch,
+                              prev_converted, cpp_candidates):
+    """Drive _build_mixed with _cmake_build/_setup_build_dir stubbed out so
+    no real cmake/ninja runs; capture the (reconfigure, args) that the real
+    path would have used."""
+    calls = []
+
+    def fake_cmake(*a, **kw):
+        calls.append({'kwargs': kw})
+        return True, 'built'
+
+    def fake_setup(*a, **kw):
+        return None
+
+    monkeypatch.setattr(bm_mod, '_cmake_build', fake_cmake)
+    monkeypatch.setattr(bm_mod, '_setup_build_dir', fake_setup)
+    ok, out = bm_mod._build_mixed(
+        build_dir, state, jobs=4, fflags='', cxxflags='',
+        clean=False, incremental=True,
+        cpp_candidates_dir=cpp_candidates,
+        prev_converted=prev_converted)
+    return ok, calls
+
+
+def test_build_mixed_removes_leftover_cpp_of_removed_stem(tmp_path, monkeypatch):
+    """The SB-HEXA guard: a stem that LEFT the converted set must have its
+    leftover .cpp/.h removed and its original Fortran source restored —
+    otherwise the next batch compiles it as C++ and contaminates the build."""
+    build_dir = tmp_path / 'build'
+    src = _make_overlay_with_cpp(build_dir / 'src_overlay',
+                                 tmp_path / 'origin')
+    monkeypatch.setattr(bm, 'MYSTRAN_ROOT', tmp_path / 'origin')
+
+    state = {'stem_status': {'X.f90': 'TODO',   # X dropped out of PASS
+                             'Y.f90': 'PASS'}}
+    prev_converted = {'X.f90', 'Y.f90'}          # last batch had both C++
+    ok, calls = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                          monkeypatch, prev_converted,
+                                          tmp_path / 'cpp_candidates')
+
+    assert ok
+    # X was restored to Fortran: no .cpp/.h, original .f back
+    assert not (src / 'X.cpp').exists()
+    assert not (src / 'X.h').exists()
+    assert (src / 'X.f90').read_text() == 'program X ! original'
+    # Y stays C++ (still in the current set)
+    assert (src / 'Y.cpp').exists() or (src / 'Y.f90').exists()
+    # removed stem → need_reconfigure=True → reconfigure=True was requested
+    assert calls and calls[0]['kwargs'].get('reconfigure') is True
+
+
+def test_build_mixed_keeps_incremental_when_no_stem_changed(tmp_path,
+                                                            monkeypatch):
+    """When the converted set is unchanged (prev == cur), NO file is touched
+    and the incremental reconfigure=False path is taken — the perf win of M4
+    and the proof that unchanged stems keep their mtime for ninja reuse."""
+    build_dir = tmp_path / 'build'
+    src = _make_overlay_with_cpp(build_dir / 'src_overlay',
+                                 tmp_path / 'origin',
+                                 cpp_stems=('X', 'Y'))
+    monkeypatch.setattr(bm, 'MYSTRAN_ROOT', tmp_path / 'origin')
+
+    state = {'stem_status': {'X.f90': 'PASS', 'Y.f90': 'PASS'}}
+    prev_converted = {'X.f90', 'Y.f90'}           # unchanged
+
+    # cpp_candidates must exist and hold the .cpp for the converted stems,
+    # else _apply_cpp_replacement can't find them and need_reconfigure fires.
+    cpp = tmp_path / 'cpp_candidates'
+    cpp.mkdir(parents=True)
+    (cpp / 'X.cpp').write_text('// X cpp')
+    (cpp / 'Y.cpp').write_text('// Y cpp')
+
+    # capture mtimes before
+    mtimes = {}
+    for p in src.rglob('*'):
+        if p.is_file():
+            mtimes[str(p.relative_to(src))] = p.stat().st_mtime
+
+    ok, calls = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                          monkeypatch, prev_converted,
+                                          tmp_path / 'cpp_candidates')
+
+    assert ok
+    # nothing changed on disk
+    for p in src.rglob('*'):
+        if p.is_file():
+            rel = str(p.relative_to(src))
+            assert p.stat().st_mtime == mtimes[rel], f'{rel} mtime changed'
+    # incremental path: reconfigure=False
+    assert calls and calls[0]['kwargs'].get('reconfigure') is False

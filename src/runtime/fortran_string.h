@@ -1017,11 +1017,13 @@ public:
     }
 
     // DEALLOCATE var — release storage and reset to the unallocated state.
-    // Matches native gfortran's module-variable DEALLOCATE: ``data_`` is
-    // nulled (so the native ``allocated()`` — and f2c::allocated below —
-    // report false); ``len_`` is left as-is, which is harmless because
-    // allocated() and every length read only happen on an allocated
-    // variable.
+    // Mirrors native gfortran's module-variable DEALLOCATE in the part
+    // that is observable to correct programs: ``data_`` is nulled (so
+    // ``allocated()`` — native and f2c::allocated below — report false).
+    // ``len_`` is left as-is; gfortran itself may or may not clear ``len``
+    // depending on the code path (see the class layout note above), but
+    // since allocated() reads only ``data_`` the difference is invisible
+    // to correct programs, so not reproducing the len-clear is safe.
     void deallocate() {
         if (data_) std::free(data_);
         data_ = nullptr;

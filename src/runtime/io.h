@@ -156,9 +156,11 @@ struct open_builder {
     template<typename T>
     open_builder& iostat(T& v) { iostat_ptr_.bind(v); return *this; }
 
-    // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier)
+    // newunit: auto-assign a free unit number (Fortran NEWUNIT= specifier).
+    // Start above the preconnected console units (0/5/6, see
+    // UnitManager::is_preconnected) and any low units a program may have
+    // opened explicitly, with headroom for hand-picked units.
     open_builder& newunit(f2c_integer& v) {
-        // Start from unit 10; skip reserved units 0, 5, 6
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;

@@ -36,7 +36,11 @@ struct CommonBlockDescriptor {
     void*       memory;        // pointer to the block's memory
     size_t      size;          // total size in bytes
     bool        owned_by_cpp;  // true = C++ allocated, false = Fortran linked
-    bool        is_saved;      // SAVE semantics: persist across calls
+    bool        is_saved;      // SAVE semantics (COMMON blocks are always SAVEd;
+                              //  this is a semantic marker, not a mechanism:
+                              //  the block's persistence comes from the
+                              //  registry singleton owning the memory, not
+                              //  from any path that reads this flag)
 
     // Optional initializer (for BLOCK DATA)
     std::function<void()> blockdata_init;

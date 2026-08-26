@@ -75,13 +75,13 @@ using f2c_r8      = double;      // REAL*8 (always 8 bytes)
 // gfortran -fdefault-real-8 (-r8): DOUBLE PRECISION promoted to 16 bytes
 // (ifort -r8 keeps DOUBLE PRECISION at 8 bytes)
 using f2c_r16     = long double;
-using f2c_double  = long double;
+using f2c_double  = long double;  // promoted to 16 bytes under -r8
 #else
 using f2c_r16     = long double;
-using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (always 8 bytes
-                                   // unless gfortran -fdefault-real-8 promotes to 16)
+// DOUBLE PRECISION stays 8 bytes: ifort -r8 promotes only REAL, not
+// DOUBLE PRECISION; pure-C++ builds have no -r8.
+using f2c_double  = double;       // REAL*8, DOUBLE PRECISION (8 bytes)
 #endif
-                                   // are 8 bytes (DOUBLE PRECISION is NOT promoted to 16 bytes).
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 

@@ -974,11 +974,61 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
         int8_modes = [False, True] if int8 is None \
             else ([True] if int8 == 8 else [False])
         fc_list = ['ifort', 'gfortran'] if fc is None else [fc]
-        for i8 in int8_modes:
-            for f in fc_list:
-                results += run_config(f, i8, build_tests, jobs=jobs,
-                                      mode=mode, cc=cc, on_result=on_result)
+        configs = [(f, i8) for i8 in int8_modes for f in fc_list]
+        results += _run_configs(configs, build_tests, jobs=jobs,
+                                mode=mode, cc=cc, on_result=on_result)
     return results
+
+
+def _run_config_worker(cfg, tests, jobs_per, mode, cc) -> list[RunResult]:
+    """Module-level worker for :func:`_run_configs` (must be picklable)."""
+    f, i8 = cfg
+    return run_config(f, i8, tests, jobs=jobs_per, mode=mode, cc=cc,
+                      on_result=None)
+
+
+def _run_configs(configs: list[tuple[str, bool]], tests: list[str],
+                 jobs: int | None, mode: str, cc: str,
+                 on_result=None, _executor=None) -> list[RunResult]:
+    """Run *configs* in parallel (one worker process per config).
+
+    The 4 configs (ifort/gfortran × i4/i8) are independent: each has its
+    own ``build_test_v2_*`` dir and its own cmake/ninja subprocess.  They
+    were historically run serially in ``run_all``; with ≥2 configs and
+    enough cores the wall clock drops ~2-4×.
+
+    Worker processes keep the module-level fingerprint caches
+    (``_COMPILER_ID`` / ``_RUNTIME_FP`` / ``_FINGERPRINT_CACHE``) private
+    — thread pools would race on them, process pools isolate them.  The
+    shared ``on_result`` callback (live progress) is NOT picklable, so
+    each worker returns its full result list; the main process folds them
+    back in config order and calls ``on_result`` per result, preserving
+    the streaming display.
+    """
+    import concurrent.futures
+
+    single = len(configs) == 1
+    # Split total cores across configs so 4 configs don't oversubscribe
+    # (jobs=24 × 4 = 96 on a 24-core box).  jobs=None → all cores.
+    n_cores = jobs if jobs is not None else (os.cpu_count() or 1)
+    jobs_per = max(1, n_cores // len(configs)) if not single else jobs
+
+    if single:
+        flat = _run_config_worker(configs[0], tests, jobs_per, mode, cc)
+    else:
+        executor_factory = _executor or concurrent.futures.ProcessPoolExecutor
+        with executor_factory(max_workers=len(configs)) as ex:
+            future_list = [ex.submit(_run_config_worker, c, tests, jobs_per,
+                                     mode, cc)
+                           for c in configs]
+            # Keep config order stable for consumers (fingerprint cache,
+            # todo_v2 sync count per-config identically).
+            ordered = [f.result() for f in future_list]
+            flat = [r for rs in ordered for r in rs]
+    if on_result is not None:
+        for r in flat:
+            on_result(r)
+    return flat
 
 
 def _load_cached_unit(name: str) -> RunResult | None:

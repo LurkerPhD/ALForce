@@ -1638,6 +1638,25 @@ struct write_builder {
     // replacing N per-value write() syscalls with one per statement.
     // Unformatted / direct-access builders disable batching (they need
     // live fseek/ftell on the real file).
+    // Common write-constructor body.  All three constructors run the same
+    // sequence: depth tracking, write-access check, nested-write batch
+    // flush, then (formatted only — unformatted accumulates) land any
+    // buffered unformatted records and start statement batching.  is_unformatted
+    // is set by the init list before this runs (default false for ctors 1/2,
+    // from the uf param for ctor 3), so the formatted gate reads uniformly.
+    void _init_write_builder() {
+        f2c_write_depth++;
+        if (f2c_write_depth > 1) _suppressed = true;
+        if (fp && unit_num > 0 && !units().can_write(unit_num))
+            write_error = true;
+        if (_suppressed && active_batched_write && active_batched_write != this)
+            active_batched_write->_flush_batched();
+        if (!is_unformatted) {
+            units().flush_unf_buf(unit_num);
+            _maybe_start_batching();
+        }
+    }
+
     void _maybe_start_batching() {
         if (fp && !_batched && !write_error && !_suppressed &&
             !active_batched_write) {
@@ -1690,54 +1709,17 @@ struct write_builder {
         if (fm && format_has_dollar_control(fm)) {
             advance_val = "NO";
         }
-        f2c_write_depth++;
-        if (f2c_write_depth > 1) _suppressed = true;
-        // Check write access at construction time (not just destructor) so that
-        // ok() and iostat are available before the full expression ends.
-        if (f && u > 0 && !units().can_write(u)) {
-            write_error = true;
-        }
-        // Nested write: flush the outer batched statement first so records
-        // reach the file in program order (write_stmt_1 nested-write case).
-        if (_suppressed && active_batched_write && active_batched_write != this)
-            active_batched_write->_flush_batched();
-        // Formatted output on a unit with buffered unformatted records must
-        // land after them (the buffer is invisible to the FILE* position).
-        if (!is_unformatted) units().flush_unf_buf(u);
-        _maybe_start_batching();
+        _init_write_builder();
     }
 
     // ── List-directed constructor ──
     explicit write_builder(FILE* f, int u = 0) : fp(f), unit_num(u) {
-        f2c_write_depth++;
-        if (f2c_write_depth > 1) _suppressed = true;
-        // Check write access at construction time
-        if (f && u > 0 && !units().can_write(u)) {
-            write_error = true;
-        }
-        if (_suppressed && active_batched_write && active_batched_write != this)
-            active_batched_write->_flush_batched();
-        if (!is_unformatted) units().flush_unf_buf(u);
-        _maybe_start_batching();
+        _init_write_builder();
     }
 
     // ── List-directed constructor (with unformatted flag) ──
     explicit write_builder(FILE* f, int u, bool uf) : fp(f), unit_num(u), is_unformatted(uf) {
-        f2c_write_depth++;
-        if (f2c_write_depth > 1) _suppressed = true;
-        // Check write access at construction time
-        if (f && u > 0 && !units().can_write(u)) {
-            write_error = true;
-        }
-        if (_suppressed && active_batched_write && active_batched_write != this)
-            active_batched_write->_flush_batched();
-        if (!uf) {
-            // Formatted-mode construction on a unit with buffered
-            // unformatted records must land after them (mirrors the other
-            // two constructors); the unformatted path accumulates instead.
-            units().flush_unf_buf(u);
-            _maybe_start_batching();
-        }
+        _init_write_builder();
     }
 
     write_builder(const write_builder&) = delete;

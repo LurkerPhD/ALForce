@@ -146,6 +146,24 @@ def agent_tdd_task(ctx) -> str:
     return NEXT
 
 
+def _entry_fix_committed(root, entry_id: str) -> bool:
+    """Whether the entry already has a src/ fix commit in git history.
+
+    A TDD entry's fix commit follows the deterministic message
+    ``fix: <entry_id> — <fail_type>`` (see edd/tdd.py::commit_src).  When
+    such a commit already exists, the fix is in the tree regardless of
+    what the current agent run touched — the agent may legitimately report
+    ``conclusion=fixed`` with an empty ``files_changed`` because it only
+    verified an already-landed fix (observed: gap_preproc_include_fortran_
+    inc_2 re-opened, agent verified 4/4 PASS, contract rejected the empty
+    list, infinite retry).  Absent such a commit, an empty files_changed
+    means the agent produced nothing and the entry stays open.
+    """
+    from git_utils import git
+    r = git(root, 'log', '--format=%s', f'--grep=fix: {entry_id} —')
+    return bool(r.stdout.strip())
+
+
 def _retry_reopen(ctx) -> str:
     """Return RETRY after forcing the current entry back to ``open``.
 
@@ -169,9 +187,20 @@ def check_report_contract(ctx) -> str:
     rpath = report_mod.report_path(ctx.root, ctx.entry.id)
     rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id)
     if errs:
-        for e in errs:
-            log.action(f"{e}", action=Action.FAIL)
-        return _retry_reopen(ctx)   # no valid report — entry stays open, retry
+        # A `fixed` report with an empty files_changed is only legal when
+        # the fix already lives in git history (the agent verified, changed
+        # nothing this run).  Otherwise the empty list means the agent did
+        # not actually produce a src/ change and we retry.
+        if (rep and rep.get('conclusion') == 'fixed'
+                and 'files_changed must be a non-empty list' in errs
+                and _entry_fix_committed(ctx.root, ctx.entry.id)):
+            log.action(f"{ctx.entry.id} fix already committed in git "
+                       f"history — empty files_changed accepted (verify-only "
+                       f"run)", action=Action.OK)
+        else:
+            for e in errs:
+                log.action(f"{e}", action=Action.FAIL)
+            return _retry_reopen(ctx)   # no valid report — entry stays open, retry
     if rep['conclusion'] == 'need_help':
         # The fixer declared the committed test case itself is broken
         # (build config / infra) — outside the reach of any src/ fix.

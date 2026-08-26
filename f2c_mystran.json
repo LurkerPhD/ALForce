@@ -3,7 +3,7 @@
   "setup_script": ".github/skills/mystran-build/scripts/setup_mystran.py",
   "build_script": ".github/skills/mystran-build/scripts/build_mystran.py",
   "benchmark_script": ".github/skills/mystran-benchmark/scripts/benchmark_mystran.py",
-  "jobs": 16,
+  "jobs": null,
   "source_dirs": [
     "benchmarks/MYSTRAN/Source/ARPACK",
     "benchmarks/MYSTRAN/Source/EMG",

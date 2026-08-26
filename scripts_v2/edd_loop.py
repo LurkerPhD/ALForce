@@ -67,7 +67,10 @@ def main() -> None:
 
     cfg = config.load_config(Path(args.config))
     target_dir = cfg['target_dir']
-    if 'jobs' in cfg:
+    if cfg.get('jobs'):
+        # A null/missing jobs leaves the CLI default (all logical cores) —
+        # the "force highest core count" policy.  Only an explicit positive
+        # value pins the parallelism.
         args.jobs = cfg['jobs']
 
     log.install_tee(Path(target_dir) / 'edd_loop.log')

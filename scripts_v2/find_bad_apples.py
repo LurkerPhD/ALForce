@@ -61,7 +61,8 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = config.load_config(Path(args.config))
-    if 'jobs' in cfg:
+    if cfg.get('jobs'):
+        # null/missing → keep CLI default (all logical cores).
         args.jobs = cfg['jobs']
     log.install_tee(Path(cfg['target_dir']) / 'find_bad_apples.log')
     log.reset_ts()

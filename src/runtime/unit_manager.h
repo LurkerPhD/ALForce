@@ -544,6 +544,34 @@ public:
     }
 
     // ── Default units (always available) ──
+    // Preconnected console units (F2018 13.8.2 / ISO_FORTRAN_ENV
+    // error_unit=0, input_unit=5, output_unit=6).  These accessors are the
+    // single source of truth for "which unit is preconnected to which
+    // stream and name" — runtime branches that previously hard-coded
+    // unit==5/6/0 and the "stdin"/"stdout"/"stderr" name literals read
+    // from here instead, so a future preconnected unit (or a renamed
+    // stream) changes one place, not N scattered literals.  (stdin/stdout/
+    // stderr are not constexpr, so the mapping is built at first use
+    // rather than as a constexpr table.)
+    bool is_preconnected(int unit, FILE* fp = nullptr) const {
+        if (unit == 0) return !fp || fp == stderr;
+        if (unit == 5) return !fp || fp == stdin;
+        if (unit == 6) return !fp || fp == stdout;
+        return false;
+    }
+    FILE* preconnected_stream(int unit) const {
+        if (unit == 0) return stderr;
+        if (unit == 5) return stdin;
+        if (unit == 6) return stdout;
+        return nullptr;
+    }
+    const char* preconnected_name(int unit) const {
+        if (unit == 0) return "stderr";
+        if (unit == 5) return "stdin";
+        if (unit == 6) return "stdout";
+        return nullptr;
+    }
+
     void init_defaults() {
         // Unit 5 = stdin (Fortran default)
         units_[5] = UnitInfo{stdin, "stdin", "SEQUENTIAL", "FORMATTED", "OLD"};
@@ -1126,24 +1154,18 @@ public:
         auto it = units_.find(unit);
         if (it != units_.end() && it->second.is_open) {
             // Special handling: Fortran may have redirected standard units
-            // via OPEN(UNIT=N, FILE=...). Check periodically.
-            if (unit == 5 && it->second.fp == stdin) {
-                _sync_fortran_stdin();
-                // Re-check after sync
-                it = units_.find(unit);
-                if (it != units_.end() && it->second.is_open)
-                    return it->second.fp;
-            }
-            if (unit == 6 && it->second.fp == stdout) {
-                // Fortran may have redirected unit 6 via OPEN(UNIT=6,
-                // FILE=...) (NASTRAN: OPEN(6, FILE='basename.out')).
-                // Query the Fortran runtime for the real connection —
-                // never guess from fd 6: gfortran/ifort allocate fds
-                // sequentially (lowest free), so a regular file on fd 6
-                // is NOT evidence that unit 6 was redirected (a scratch
-                // file opened by C++ can land on fd 6 and would swallow
-                // WRITE(6) output).
-                _sync_fortran_unit(6);
+            // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
+            // unit whose current connection is still the preconnected stream
+            // (not yet redirected) is re-synced with the Fortran runtime so
+            // a later OPEN(UNIT=N, FILE=...) is observed.
+            if (is_preconnected(unit, it->second.fp)) {
+                // The input preconnected stream (stdin) carries Fortran
+                // read-ahead state that needs its own sync path; other
+                // preconnected units use the generic sync.
+                if (it->second.fp == stdin)
+                    _sync_fortran_stdin();
+                else
+                    _sync_fortran_unit(unit);
                 // Re-check after sync
                 it = units_.find(unit);
                 if (it != units_.end() && it->second.is_open)
@@ -1198,8 +1220,13 @@ public:
             size_t len = iq.name_len;
             while (len > 0 && name_buf[len - 1] == ' ') --len;
             nm.assign(name_buf, len);
-            // Preconnected unit 5 still points at stdin → nothing to adopt.
-            if (nm.empty() || nm == "stdin" || nm == "stdout" || nm == "stderr") return;
+            // Preconnected unit 5 still points at stdin (INQUIRE reports
+            // empty name under gfortran, or the preconnected stream's own
+            // name) → nothing to adopt.
+            if (nm.empty()) return;
+            if (const char* pc = preconnected_name(5)) {
+                if (nm == pc) return;
+            }
         }
 #ifndef _WIN32
         if (!nm.empty()) {
@@ -1354,8 +1381,32 @@ public:
             // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
             // SCRATCH unformatted unit, writes + REWINDs; the converted C++
             // READ must adopt it by fd, not by name.
-            if (nm == "stdin" || nm == "stdout" || nm == "stderr") return;
-            if (nm.empty() && (unit == 5 || unit == 6 || unit == 0)) return;
+            // Preconnected standard units point at the console → nothing to
+            // adopt (the preconnected streams are already wired in
+            // init_defaults).  gfortran leaves INQUIRE name blank for a
+            // preconnected unit, so an empty name on a preconnected unit
+            // also means "still the console".  Do NOT cache: the Fortran
+            // side may redirect the unit later (e.g. OPEN(6, FILE=...)),
+            // so re-check on the next access.
+            // A SCRATCH unit has NO INQUIRE name (gfortran leaves name_buf
+            // blank) yet IS a real file connection — do NOT return here;
+            // fall through to the fd-table scan (conservative: adopts only
+            // when exactly one external regular file is owned by the Fortran
+            // runtime).  gap_unf_scratch_rewind_cpp_read: Fortran opens a
+            // SCRATCH unformatted unit, writes + REWINDs; the converted C++
+            // READ must adopt it by fd, not by name.
+            if (is_preconnected(unit)) {
+                if (!nm.empty()) {
+                    // Named and the name matches the preconnected stream's
+                    // own name → still the console.  A non-empty name that
+                    // differs means redirection → fall through to adopt.
+                    if (const char* pc = preconnected_name(unit))
+                        if (nm == pc) return;
+                } else {
+                    // Empty name on a preconnected unit = console (gfortran).
+                    return;
+                }
+            }
         } else if (!_ifort_runtime_present()) {
             return;  // pure-C++ program: no Fortran runtime to sync with
         }
@@ -1431,9 +1482,13 @@ public:
             // default stream — never adopt a file that merely shares the
             // name "stdout" etc.  Not cached, so a later Fortran
             // OPEN(6, FILE=...) is still seen.
-            if (inq_name == "stdin" || inq_name == "stdout"
-                || inq_name == "stderr")
-                return;
+            // Preconnected console names (mirror of the gfortran guard
+            // above): a unit still wired to the console must keep its
+            // default stream — never adopt a file that merely shares the
+            // preconnected stream's name.  Not cached, so a later Fortran
+            // OPEN(6, FILE=...) is still seen.
+            if (const char* pc = preconnected_name(unit))
+                if (inq_name == pc) return;
             FILE* fp = _adopt_fortran_fd(inq_name);
             if (fp) {
                 f2c_flush_fortran_unit(unit);
@@ -1455,7 +1510,7 @@ public:
         // adopted, sidefile.bin was the only remaining fd and got adopted
         // as unit 6).  Mirrors the gfortran nm.empty() guard above; also
         // NOT cached, so a later Fortran OPEN(6, FILE=...) is still seen.
-        if (unit == 5 || unit == 6 || unit == 0) return;
+        if (is_preconnected(unit)) return;
         int cand_fd = _scan_fortran_runtime_fd(unit);
         if (cand_fd >= 0) {
             FILE* fp = _adopt_fortran_fd_fd(cand_fd);

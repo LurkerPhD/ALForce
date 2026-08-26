@@ -1,0 +1,15 @@
+      SUBROUTINE NEXTC0LIKE(UNIT, CARD)
+      CHARACTER*(*) CARD
+      INTEGER UNIT
+      CHARACTER*80 TCARD
+      INTEGER IOCHK
+      READ(UNIT, "(A)", IOSTAT=IOCHK) TCARD
+      IF (IOCHK .NE. 0) RETURN
+      IF (TCARD(1:1) .NE. "$") THEN
+         IF (TCARD(1:4) .NE. CARD(1:4)) THEN
+            BACKSPACE(UNIT)
+         ENDIF
+      ELSE
+         BACKSPACE(UNIT)
+      ENDIF
+      END

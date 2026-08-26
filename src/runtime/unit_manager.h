@@ -751,7 +751,47 @@ public:
                 }
             }
         }
-        if (pos >= 0) fseeko(fp, (off_t)pos, SEEK_SET);
+        if (pos >= 0) {
+            // Mixed build: a native Fortran WRITE/READ since the last
+            // converted statement may have moved the runtime's logical
+            // position PAST the C++ record buffer's logical end (the
+            // position its records are anchored at).  The buffered records
+            // are invisible to the Fortran runtime — if they are later
+            // flushed at the STALE anchor after the Fortran side appended
+            // its own records at the higher position, they overwrite the
+            // Fortran records (gap_unf_cpp_write_clobbers_fortran: the C++
+            // STIME+RBE2 buffer flush at offset 0 clobbered the
+            // native-Fortran RBE3 records).  Land the buffer at its real
+            // anchor first, so this reposition starts a FRESH buffer at
+            // the pulled position.  The comparison (pos == buffer_end)
+            // keeps a pure-C++ sequential write chain on the accumulate
+            // path (the write finalize published buffer_end to the
+            // runtime, so the pull finds pos == buffer_end and nothing is
+            // flushed — no per-record syscall).
+            // The buffered records must land at their real anchor BEFORE
+            // the reposition, otherwise a later flush would overwrite the
+            // Fortran records the runtime just appended at `pos`.  Compare
+            // pos to the buffer's logical end and only flush on divergence —
+            // this keeps a pure-C++ sequential write chain on the accumulate
+            // path (the write finalize published buffer_end to the runtime,
+            // so the pull finds pos == buffer_end and nothing is flushed —
+            // no per-record syscall).  The anchor (_unf_buf_file_pos) is
+            // always set by _unformatted_begin_record before the buffer is
+            // first populated, so _buf_end < 0 with a non-empty buffer is a
+            // defensive unreachable state; the conservative choice there is
+            // still to leave the buffer in place (a forced flush at the
+            // pulled FILE* position was tried and regressed
+            // gap_unf_cpp_write_clobbers_fortran on the read phase).
+            auto& _i = it->second;
+            if (!_i.unf_buf.empty() && !_i.unf_record_active) {
+                long _buf_end = (_i.unf_buf_file_pos >= 0)
+                                    ? _i.unf_buf_file_pos + (long)_i.unf_buf.size()
+                                    : -1;
+                if (_buf_end >= 0 && pos != _buf_end)
+                    flush_unf_buf(unit);
+            }
+            fseeko(fp, (off_t)pos, SEEK_SET);
+        }
     }
 
     bool open_unit(int unit, const char* filename,

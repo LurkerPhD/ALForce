@@ -50,14 +50,32 @@ def is_hidden_len_param(p) -> bool:
     return bool(getattr(p, "name", "").startswith("_f2c_len_"))
 
 
-def hidden_len_safe_name(raw_name: str) -> str:
-    """Name of the resolved hidden-CHARACTER-length slot for *raw_name*.
+def hidden_len_param_name(visible_safe_name: str) -> str:
+    """Name of the hidden CHARACTER-length ABI slot for a dummy whose
+    C++-safe (escaped/renamed) identifier is *visible_safe_name*.
+
+    ``_f2c_len_<visible_safe_name>`` — the callee-signature slot, the
+    void*-deref block, and the expression-form call site must ALL derive
+    the slot name from the SAME C++-safe dummy identifier, or an escaped
+    dummy name (e.g. ``access`` → ``access_``, a POSIX <unistd.h>
+    function) makes the deref block reference a slot the signature never
+    declared.  This is the SINGLE authority for the slot spelling (铁律 6d
+    — consumers must not re-concatenate the ``_f2c_len_`` prefix).
+    """
+    return f"_f2c_len_{visible_safe_name}"
+
+
+def hidden_len_safe_name(visible_safe_name: str) -> str:
+    """Name of the resolved hidden-CHARACTER-length slot for a dummy whose
+    C++-safe (escaped/renamed) identifier is *visible_safe_name*.
 
     ``_f2c_len_<name>_safe`` — the safe (per-call) resolved length slot
-    the runtime fills for an unknown/assumed CHARACTER callee.  The
-    spelling is owned here; consumers must not re-concatenate it (铁律 6d).
+    the runtime fills for an unknown/assumed CHARACTER callee.  Derived
+    from ``hidden_len_param_name`` so the base slot name and the
+    resolved-local name always agree.  The spelling is owned here;
+    consumers must not re-concatenate it (铁律 6d).
     """
-    return f"_f2c_len_{raw_name}_safe"
+    return f"{hidden_len_param_name(visible_safe_name)}_safe"
 
 
 def param_void_ptr_name(p, used_names: set = None) -> str:
@@ -221,12 +239,19 @@ def _emit_assumed_char_derefs(assumed_char_params, used_void_names,
         vname = param_void_ptr_name(p, used_void_names)
         used_void_names.add(vname)
         safe_pname = _safe_param_name(p)
-        len_var = f"_f2c_len_{safe_pname}"
+        # The slot name is the single-authority derivation
+        # (hidden_len_param_name); the resolved-length local is its
+        # ``_safe`` sibling.  Both must key on the SAME C++-safe dummy name
+        # so the signature declaration, this deref block, and the
+        # expression-form call site (hidden_len_safe_name) agree even when
+        # the dummy name needs escaping (e.g. ``access`` → ``access_``).
+        len_var = hidden_len_param_name(safe_pname)
         # Hidden length -1 (unspecified) → compute from strlen.  Runtime
         # names come from type_mapping helpers (no hardcoded f2c:: strings).
         deref_lines.append(
-            f"{f2c_len_type_name()} {len_var}_safe = {resolve_len_name()}"
+            f"{f2c_len_type_name()} {hidden_len_safe_name(safe_pname)}"
+            f" = {resolve_len_name()}"
             f"(static_cast<const char*>({vname}), {len_var});")
         deref_lines.append(
             f"{fstring_view_type_name()} {safe_pname}"
-            f"(static_cast<char*>({vname}), {len_var}_safe);")
+            f"(static_cast<char*>({vname}), {hidden_len_safe_name(safe_pname)});")

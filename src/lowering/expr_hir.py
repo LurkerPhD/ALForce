@@ -1953,8 +1953,19 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
                 if isinstance(cpp_len, int) and cpp_len > 0:
                     hidden_len_args.append(CppLiteral(value=str(cpp_len)))
                 elif _is_unit_param(ea.name.lower(), ctx):
+                    # The per-call resolved-length local the callee's deref
+                    # block declares is keyed on the actual's C++-safe name
+                    # (hidden_len_param_name + ``_safe`` — single
+                    # authority).  A raw ``ea.name.lower()`` here would
+                    # reference ``_f2c_len_<raw>_safe`` while the deref
+                    # local is ``_f2c_len_<safe>_safe`` whenever the dummy
+                    # name needs C++ escaping (``access`` → ``access_``).
+                    # Fall back to safe_ident (mirroring the deref side's
+                    # _safe_param_name) when the symbol carries no cpp_name.
+                    _safe_actual = (a_sym.cpp_name if a_sym.cpp_name
+                                    else _safe_ident(ea.name.lower()))
                     hidden_len_args.append(CppVariableRef(
-                        name=hidden_len_safe_name(ea.name.lower())))
+                        name=hidden_len_safe_name(_safe_actual)))
                 else:
                     hidden_len_args.append(CppLiteral(value="0"))
             else:

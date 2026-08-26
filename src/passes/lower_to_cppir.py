@@ -32,7 +32,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident
-from src.abi.calling import needs_hidden_char_len
+from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 
 # ── New lowering modules ──
@@ -1542,8 +1542,16 @@ class LowerToCppIRPass(Pass):
                 # hidden_args), so the two must agree.  Without the slot
                 # the emitter would generate ``fstring<-1>`` (an invalid
                 # instantiation) for the assumed-length dummy.
+                # The hidden CHARACTER-length slot name derives from the
+                # SAME C++-safe dummy identifier as the lambda's void*-
+                # deref block and the host's expression-form call site
+                # (single authority: abi.calling.hidden_len_param_name,
+                # keyed on the visible param's cpp_name).  A raw
+                # ``hp.name.lower()`` here would disagree with the deref
+                # side whenever the dummy name needs C++ escaping
+                # (``access`` → ``access_``).
                 hidden_len_params.append(CppParam(
-                    name=f"_f2c_len_{hp.name.lower()}",
+                    name=hidden_len_param_name(_ccpp_name),
                     type=CppFundamentalType(f2c_len_type_name(), 4),
                     is_void_ptr=False, is_assumed_char=False))
         # Fortran ABI: hidden CHARACTER lengths come after ALL visible

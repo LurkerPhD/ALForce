@@ -15,7 +15,9 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
 )
 from src.abi.mangle import safe_ident
-from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
+from src.abi.calling import (
+    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
+)
 from src.lowering.expr_hir import mangle_external_module_extents
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name
@@ -77,8 +79,15 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
                                is_value=_is_value,
                                is_bind_c_byaddr=_is_byaddr))
         if _needs_len:
+            # The hidden CHARACTER-length slot name derives from the SAME
+            # C++-safe dummy identifier as the void*-deref block and the
+            # expression-form call site (single authority:
+            # abi.calling.hidden_len_param_name, keyed on the visible
+            # param's cpp_name).  A raw ``hp.name.lower()`` here would
+            # disagree with the deref side whenever the dummy name needs
+            # C++ escaping (``access`` → ``access_``).
             hidden_len_params.append(CppParam(
-                name=f"_f2c_len_{hp.name.lower()}",
+                name=hidden_len_param_name(_cpp_name),
                 type=CppFundamentalType(f2c_len_type_name(), 4),
                 is_void_ptr=False, is_assumed_char=False))
         # Assumed-shape: add hidden dimension parameters

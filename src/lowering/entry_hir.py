@@ -32,7 +32,9 @@ from src.lowering.unit_hir import finalize_params
 if TYPE_CHECKING:
     from src.passes.infrastructure import PassContext
 from src.abi.mangle import safe_ident as _safe_ident
-from src.abi.calling import needs_hidden_char_len, is_hidden_len_param
+from src.abi.calling import (
+    needs_hidden_char_len, is_hidden_len_param, hidden_len_param_name,
+)
 from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import f2c_len_type_name
 
@@ -356,8 +358,15 @@ def _build_entry_params(entry, hu, ctx, assumed_char_entry_params) -> list:
                                      is_const=_is_const, is_value=_is_value,
                                      is_bind_c_byaddr=_is_byaddr))
         if _needs_len:
+            # The hidden CHARACTER-length slot name derives from the SAME
+            # C++-safe dummy identifier as the void*-deref block and the
+            # expression-form call site (single authority:
+            # abi.calling.hidden_len_param_name, keyed on the visible
+            # param's cpp_name).  A raw ``pname`` here would disagree with
+            # the deref side whenever the dummy name needs C++ escaping
+            # (``access`` → ``access_``).
             entry_params.append(CppParam(
-                name=f"_f2c_len_{pname}",
+                name=hidden_len_param_name(_cpp_name),
                 type=CppFundamentalType(f2c_len_type_name(), 4),
                 is_void_ptr=False, is_assumed_char=False))
 

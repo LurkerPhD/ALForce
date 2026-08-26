@@ -12,6 +12,7 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 CONCLUSIONS = ('fixed', 'not_fixed', 'need_help')
 REPORT_DIR = 'tdd_log'  # relative to PROJECT_ROOT
+GAP_PREFIX = 'gap_'  # gap test naming prefix (shared with edd.gap)
 
 
 def report_candidates(root: Path, entry_id: str) -> list[Path]:
@@ -77,8 +78,43 @@ def load_report(path: Path) -> tuple[dict | None, list[str]]:
     return report, []
 
 
-def validate_report(report: dict, entry_id: str) -> list[str]:
-    """Validate the report against the contract. Returns error list (empty = ok)."""
+def _is_new_variant_test(rel: str, root: Path) -> bool:
+    """True if *rel* names a NEW (untracked) gap test file.
+
+    prompt.tdd rule 6 directs the agent to add discriminating variant
+    tests (``gap_*_variant`` or similar) when it identifies a proxy-fix
+    temptation, and to declare them honestly in ``files_changed``.  The
+    flow's commit_gap_variant commits them separately from the src/ fix,
+    so a variant path in the report is the expected honest report, not a
+    scope violation (observed: a correct 99.5-minute fix was rejected
+    wholesale because the validator only allowed src/ entries).
+
+    Untracked is the line between ADDING a test (allowed here) and
+    MODIFYING a tracked test (the git-guard's domain, still rejected
+    here).  Fail-safe: on any git error the file counts as tracked.
+    """
+    import subprocess
+    from .gap import is_gap_test_path
+    if not is_gap_test_path(rel, GAP_PREFIX):
+        return False
+    try:
+        out = subprocess.run(
+            ['git', '-C', str(root), 'ls-files', '--', rel],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and not out.stdout.strip()
+
+
+def validate_report(report: dict, entry_id: str,
+                    root: Path | None = None) -> list[str]:
+    """Validate the report against the contract. Returns error list (empty = ok).
+
+    *root* enables the untracked-gap-variant allowance for
+    ``files_changed`` entries under tests/ (conclusion != need_help
+    only).  Without it (legacy pure-function callers, unit tests) the
+    allowance is unavailable and non-src/ entries stay out of scope.
+    """
     errors: list[str] = []
 
     if report.get('schema_version') != SCHEMA_VERSION:
@@ -113,12 +149,25 @@ def validate_report(report: dict, entry_id: str) -> list[str]:
         if not is_need_help:
             errors.append("files_changed must be a non-empty list")
     else:
+        has_src = any(isinstance(f, str) and f.startswith('src/')
+                      for f in files)
         for f in files:
             if not isinstance(f, str) or not f.startswith('src/'):
-                if not is_need_help:
-                    errors.append(
-                        f"files_changed entry out of scope "
-                        f"(must be under src/): {f!r}")
+                if is_need_help:
+                    continue  # descriptive only
+                if root is not None and isinstance(f, str) \
+                        and _is_new_variant_test(f, root):
+                    # New discriminating-variant gap test added by the
+                    # fixer (prompt rule 6).  It is committed separately
+                    # by commit_gap_variant, never by commit_src; listing
+                    # it here is the honest report, not a scope violation.
+                    continue
+                errors.append(
+                    f"files_changed entry out of scope "
+                    f"(must be under src/): {f!r}")
+        if not is_need_help and not has_src:
+            errors.append("files_changed must contain at least one "
+                          "src/ entry when conclusion is not need_help")
 
     verification = report.get('verification')
     if not isinstance(verification, list) or not verification:
@@ -136,9 +185,11 @@ def validate_report(report: dict, entry_id: str) -> list[str]:
     return errors
 
 
-def validate_report_file(path: Path, entry_id: str) -> tuple[dict | None, list[str]]:
+def validate_report_file(path: Path, entry_id: str,
+                         root: Path | None = None
+                         ) -> tuple[dict | None, list[str]]:
     """Convenience: load + validate. Returns (report, errors)."""
     report, errs = load_report(path)
     if report is None:
         return None, errs
-    return report, validate_report(report, entry_id)
+    return report, validate_report(report, entry_id, root=root)

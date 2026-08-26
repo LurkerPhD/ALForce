@@ -157,3 +157,76 @@ def test_validate_id_still_rejects_unrelated_strip():
     """Only the exact test_-stripped id is accepted — never a different id."""
     errs = report.validate_report({**_good(), 'id': 'other_aaa'}, 'test_gap_aaa')
     assert any('does not match' in e for e in errs)
+
+
+# ── untracked gap-variant allowance (conclusion=fixed) ──────────────
+
+def test_fixed_accepts_untracked_gap_variant(tmp_path):
+    """prompt.tdd rule 6 requires the agent to ADD a discriminating
+    variant test and declare it honestly in files_changed; the flow's
+    commit_gap_variant commits it separately.  An UNTRACKED variant
+    path alongside real src/ changes must be accepted — the observed
+    incident: a correct 99.5-min fix was rejected wholesale."""
+    git_repo = tmp_path / 'repo'
+    git_repo.mkdir()
+    import subprocess
+    subprocess.run(['git', 'init', '-q'], cwd=git_repo, check=True)
+    variant = git_repo / 'tests/e2e_single/gap_aaa_variant.f'
+    variant.parent.mkdir(parents=True)
+    variant.write_text('* gap variant\n', encoding='utf-8')
+    rep = {**_good(), 'files_changed': ['src/passes/a.py',
+                                        'tests/e2e_single/gap_aaa_variant.f']}
+    errs = report.validate_report(rep, 'gap_aaa', root=git_repo)
+    assert errs == []
+
+
+def test_fixed_rejects_tracked_variant_path(tmp_path):
+    """MODIFYING a tracked test stays out of scope — that is the
+    git-guard's domain (test weakening), never allowed here."""
+    import subprocess
+    git_repo = tmp_path / 'repo'
+    git_repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=git_repo, check=True)
+    variant = git_repo / 'tests/e2e_single/gap_aaa_variant.f'
+    variant.parent.mkdir(parents=True)
+    variant.write_text('* gap variant\n', encoding='utf-8')
+    subprocess.run(['git', 'add', '.'], cwd=git_repo, check=True)
+    subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t',
+                    'commit', '-qm', 'x'], cwd=git_repo, check=True)
+    rep = {**_good(), 'files_changed': ['src/passes/a.py',
+                                        'tests/e2e_single/gap_aaa_variant.f']}
+    errs = report.validate_report(rep, 'gap_aaa', root=git_repo)
+    assert any('out of scope' in e for e in errs)
+
+
+def test_fixed_rejects_non_variant_tests_path(tmp_path):
+    """A tests/ path that is not gap-variant naming (e.g. a random new
+    test file) stays out of scope even when untracked."""
+    import subprocess
+    git_repo = tmp_path / 'repo'
+    git_repo.mkdir()
+    subprocess.run(['git', 'init', '-q'], cwd=git_repo, check=True)
+    other = git_repo / 'tests/e2e_single/other.f'
+    other.parent.mkdir(parents=True)
+    other.write_text('* other\n', encoding='utf-8')
+    rep = {**_good(), 'files_changed': ['src/passes/a.py',
+                                        'tests/e2e_single/other.f']}
+    errs = report.validate_report(rep, 'gap_aaa', root=git_repo)
+    assert any('out of scope' in e for e in errs)
+
+
+def test_variant_allowance_requires_root():
+    """Legacy pure-function callers (no root): non-src/ entries stay out
+    of scope — fail safe, matches pre-change behavior."""
+    rep = {**_good(), 'files_changed': ['src/passes/a.py',
+                                        'tests/e2e_single/gap_aaa_variant.f']}
+    errs = report.validate_report(rep, 'gap_aaa')
+    assert any('out of scope' in e for e in errs)
+
+
+def test_fixed_requires_src_entry():
+    """Variant tests alone cannot make a report fixed — conclusion=fixed
+    means a src/ change was made."""
+    rep = {**_good(), 'files_changed': ['tests/e2e_single/gap_aaa_variant.f']}
+    errs = report.validate_report(rep, 'gap_aaa')
+    assert any('at least one src/' in e for e in errs)

@@ -14,7 +14,8 @@ v2test = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v2test)
 
 _RUN_DEFAULTS = dict(names=[], filter='', kind=None, fc=None, i=None,
-                     jobs=16, mode='release', cc='g++', verbose=False)
+                     jobs=None, mode='release', cc='g++', verbose=False,
+                     purge=False)
 
 
 def _install_fakes(monkeypatch):

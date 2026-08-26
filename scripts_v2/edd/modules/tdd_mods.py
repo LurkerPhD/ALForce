@@ -185,7 +185,8 @@ def _retry_reopen(ctx) -> str:
 @register
 def check_report_contract(ctx) -> str:
     rpath = report_mod.report_path(ctx.root, ctx.entry.id)
-    rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id)
+    rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id,
+                                                root=ctx.root)
     if errs:
         # A `fixed` report with an empty files_changed is only legal when
         # the fix already lives in git history (the agent verified, changed

@@ -1521,6 +1521,13 @@ public:
     // Used by the ifort pull path (sync_position_from_fortran) to read
     // the runtime's logical position off its descriptor's kernel offset
     // after a FLUSH.  Returns -1 when no such fd exists.
+    // The exclusion must match the C++ FILE* by FD NUMBER, not inode:
+    // a C++-opened unit's SECOND connection in the runtime points at the
+    // SAME file (identical st_dev/st_ino), so an inode-based exclusion
+    // (_fd_owned_by_us) wrongly discards the very fd this scan looks for
+    // and the ifort pull collapses to no-op (gap_open_fortran_backspace
+    // on ifort: BACKSPACE computed its rewind target from the stale C++
+    // offset and the next native READ re-read LINE 1).
     int _find_runtime_fd(const std::string& nm) {
         struct stat st;
         if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return -1;
@@ -1528,10 +1535,22 @@ public:
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
-            if (_fd_owned_by_us(fd)) continue;
+            if (_fd_is_our_stream(fd)) continue;
             if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) return fd;
         }
         return -1;
+    }
+
+    // True when `fd` is the descriptor of one of the C++ UnitManager's
+    // own FILE* streams — exact fd-number match.  Used by
+    // _find_runtime_fd: the runtime's SECOND connection on the same file
+    // has a DIFFERENT fd number, so it is never excluded here.
+    bool _fd_is_our_stream(int fd) {
+        for (const auto& kv : units_) {
+            if (!kv.second.is_open || kv.second.fp == nullptr) continue;
+            if (fileno(kv.second.fp) == fd) return true;
+        }
+        return false;
     }
 
     // Shared, unbuffered FILE* over a dup() of the Fortran runtime's fd
@@ -1642,6 +1661,18 @@ public:
         if (info.is_adopted) {
             return delegate_backspace(unit, info, fp);
         }
+        // Mixed build, C++-opened unit: the C++ FILE* and the unit's
+        // SECOND connection in the Fortran runtime are independent.  A
+        // native Fortran READ/WRITE between two converted statements
+        // advances the runtime's logical position, not the C++ FILE* —
+        // computing the rewind target from ftell() here would rewind
+        // against a stale offset and the next native READ resumes
+        // mid-file (gap_open_fortran_backspace: the C++ offset sat after
+        // line 1 while the runtime had consumed lines 2/3, so BACKSPACE
+        // repositioned to BOF and the last READ re-read LINE 1).  Pull
+        // the runtime's CURRENT logical position into the C++ stream
+        // first, mirroring the read-side pull in io.h.
+        sync_position_from_fortran(unit);
         long pos = ftell(fp);
         if (pos <= 0) return true;  // At BOF is not an error
         long target = rewind_target(fp, pos, info, false);

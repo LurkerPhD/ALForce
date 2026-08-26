@@ -1783,6 +1783,22 @@ struct read_builder {
             // without touching the member _pread_base).
             if (unit_num > 0 && _pread_base >= 0 && units().is_adopted_unit(unit_num))
                 f2c::f2c_sync_fortran_logical_position(unit_num, fp, units().adopted_read_offset(unit_num));
+            // Mixed build, C++-opened unit (non-adopted): the unit carries
+            // a SECOND connection registered with the Fortran runtime
+            // (open_unit → register_with_fortran_runtime).  Publish the
+            // C++ read position so a later native Fortran READ/WRITE on
+            // the unit continues after the record this read consumed
+            // instead of the OPEN-time offset (gap_open_fortran_backspace:
+            // without the push the runtime stays at BOF and the first
+            // Fortran READ re-reads LINE 1; gap_open_fortran_backspace_
+            // variant).  Adopted units are synced above from the tracked
+            // pread offset — their kernel offset is a prefetch position
+            // and never authoritative.  The record-boundary fixup above
+            // ran first, so ftell() is exactly the next record start.
+            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)) {
+                long _read_end = ftell(fp);
+                if (_read_end >= 0) units().sync_position_to_fortran(unit_num, _read_end);
+            }
             if (owns_fp) fclose(fp);
         } else {
             // Unopened unit: use compiler-specific iostat codes
@@ -1802,6 +1818,13 @@ inline read_builder read(int unit, const char* fmt) {
     // C++-buffered unformatted records must land before a read of the same
     // unit (the read stream cannot see user-space buffered bytes).
     units().flush_unf_buf(unit);
+    // Mixed build: pull the Fortran runtime's logical position into the
+    // C++ stream before the read — a native Fortran READ/WRITE on this
+    // unit since the last converted statement advanced the runtime's
+    // connection, not the C++ FILE*.  Mirror of the list-directed read
+    // below and the C++-write-side f2c_sync_position_from_fortran() in
+    // write.h (weak symbol: pure-C++ programs skip the pull).
+    f2c::f2c_sync_position_from_fortran(unit);
     return read_builder(units().get_fp(unit), fmt, unit);
 }
 
@@ -1850,6 +1873,9 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
@@ -1874,6 +1900,9 @@ inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
@@ -1895,6 +1924,9 @@ inline read_builder read(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) 
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 

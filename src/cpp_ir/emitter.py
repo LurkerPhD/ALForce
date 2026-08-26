@@ -1302,7 +1302,12 @@ def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None,
         sz = cb.size or 8
         lines.append(f"    // COMMON /{cb.name}/ ({sz} bytes)")
         weak = " F2C_ATTR_WEAK" if cb.name in bd_blocks else ""
-        lines.append(f"    char {sym}[{sz}]{weak};")
+        # alignas(32) matches/exceeds the alignment Fortran compilers request
+        # for a COMMON symbol (gfortran 16, ifort 32).  Without it, the strong
+        # C++ definition's lower alignment makes ld warn ("alignment ... smaller
+        # than ...") when the same block is also defined by Fortran objects in
+        # a mixed build.  Over-aligning the base never changes member offsets.
+        lines.append(f"    alignas(32) char {sym}[{sz}]{weak};")
     lines.append("} // extern \"C\"")
     for cf in constructors or []:
         lines.append("")

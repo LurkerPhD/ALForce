@@ -31,6 +31,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # DeepF2C's void* ABI fundamentally relies on type-punning.
 # Strict aliasing breaks this pattern - disable it at all optimization levels.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-strict-aliasing")
+# Test-suite warning hygiene: generated C++ intentionally overruns declared
+# array extents (EQUIVALENCE/COMMON overlays) and feeds i8 INTEGER values into
+# the runtime's int extents, so -Wstringop-overflow / -Wnarrowing are noise.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing -Wno-stringop-overflow")
 
 include(cmake/deepf2c_test.cmake)
 deepf2c_setup()

@@ -34,8 +34,12 @@ macro(deepf2c_setup)
     endif()
 
     # ── Fortran flags ──────────────────────────────────────────
+    # Test sources deliberately exercise legacy / out-of-bounds patterns,
+    # so the gfortran warnings they trigger are suppressed with -w (ifort
+    # already builds with -w).  -Wno-array-bounds does NOT silence gfortran's
+    # static "out of bounds" diagnostic at -O3, only -w does.
     if(FC_COMPILER MATCHES "gfortran")
-        set(FORT_BASE "-std=legacy -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE")
+        set(FORT_BASE "-std=legacy -fcray-pointer -fallow-argument-mismatch -fallow-invalid-boz -fdec -finit-character=32 -finit-local-zero -fPIE -w")
         set(FORT_MOD_PREFIX "-J")
         if(INT8)
             set(FORT_INT8 " -fdefault-integer-8")
@@ -45,7 +49,8 @@ macro(deepf2c_setup)
         endif()
     elseif(FC_COMPILER MATCHES "ifort")
         set(FORT_BASE "-zero -fpscomp:general -assume:byterecl -w -fPIE")
-        set(FORT_MOD_PREFIX "-J")
+        # ifort's module-dir flag is -module; gfortran uses -J.
+        set(FORT_MOD_PREFIX "-module")
         if(INT8)
             set(FORT_INT8 " -i8")
         endif()

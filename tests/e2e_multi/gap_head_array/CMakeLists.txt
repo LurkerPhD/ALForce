@@ -40,7 +40,7 @@ set_source_files_properties(${ALL_CPP_SRCS} PROPERTIES GENERATED TRUE)
 get_filename_component(_TMP "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
 get_filename_component(PROJ_ROOT "${_TMP}" DIRECTORY)
 
-set(MIXED_WD "${CMAKE_BINARY_DIR}/gap_head_array")
+set(MIXED_WD "${GEN_DIR}/mixed")
 
 # Compile native Fortran files to object files
 string(REPLACE " " ";" FORT_FLAGS "${CMAKE_Fortran_FLAGS}")
@@ -60,7 +60,7 @@ foreach(S ${ALL_CPP_SRCS})
     set(CPP_OBJ "${MIXED_WD}/${S_BASE}.cpp.o")
     add_custom_command(OUTPUT "${CPP_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${MIXED_WD}"
-        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17
+        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17 -Wno-narrowing -Wno-stringop-overflow
             -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
             -c "${S}" -o "${CPP_OBJ}"
         DEPENDS "${S}"

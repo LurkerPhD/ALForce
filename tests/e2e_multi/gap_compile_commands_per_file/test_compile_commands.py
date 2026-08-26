@@ -87,7 +87,7 @@ def gfortran_flag_to_fc(arg: str, fc: str) -> str:
 
 
 def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
-    work = build_dir / "ref_gap_compile_commands_per_file"
+    work = build_dir / "gen" / "gap_compile_commands_per_file" / "ref"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -135,7 +135,7 @@ def run_exe(exe: Path) -> str:
 def convert_with_deepf2c(test_dir: Path, build_dir: Path,
                          proj_root: Path) -> Path:
     """Convert through the checked-in entry JSON."""
-    work = build_dir / "f2c_gap_compile_commands_per_file"
+    work = build_dir / "gen" / "gap_compile_commands_per_file" / "f2c"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -164,7 +164,7 @@ def build_cpp(output: Path, build_dir: Path, proj_root: Path) -> Path:
     cpp_sources = sorted(output.rglob("*.cpp"))
     if not cpp_sources:
         raise RuntimeError(f"no generated .cpp files under {output}")
-    exe = build_dir / "cpp_gap_compile_commands_per_file"
+    exe = build_dir / "gen" / "gap_compile_commands_per_file" / "cpp_gap_compile_commands_per_file"
     include_args = [f"-I{output}", f"-I{proj_root / 'src'}"]
     include_args += [f"-I{p.parent}" for p in cpp_sources]
     subprocess.run(

@@ -17,7 +17,7 @@ from pathlib import Path
 
 
 def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
-    work = build_dir / "ref_gap_empty_interface_module"
+    work = build_dir / "gen" / "gap_empty_interface_module" / "ref"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -31,7 +31,7 @@ def build_reference(test_dir: Path, build_dir: Path, fc: str) -> Path:
 
 
 def convert_module(test_dir: Path, build_dir: Path, proj_root: Path) -> Path:
-    work = build_dir / "f2c_gap_empty_interface_module"
+    work = build_dir / "gen" / "gap_empty_interface_module" / "f2c"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)

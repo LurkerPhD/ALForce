@@ -59,7 +59,7 @@ foreach(S ${CPP_SRCS})
 endforeach()
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
-set(MIXED_WD "${CMAKE_BINARY_DIR}/gap_local_char_len_from_dummy")
+set(MIXED_WD "${GEN_DIR}/mixed")
 
 # Compile native Fortran files to object files
 # Split CMAKE_Fortran_FLAGS into list for correct COMMAND handling
@@ -84,7 +84,7 @@ foreach(S ${GENERATED_CPP})
     set(CPP_OBJ "${MIXED_WD}/${S_BASE}.cpp.o")
     add_custom_command(OUTPUT "${CPP_OBJ}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${MIXED_WD}"
-        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17
+        COMMAND "${CMAKE_CXX_COMPILER}" -std=c++17 -Wno-narrowing -Wno-stringop-overflow
             -I"${GEN_DIR}" -I"${F2C_PROJ_ROOT}/src"
             -c "${S}" -o "${CPP_OBJ}"
         DEPENDS "${S}"

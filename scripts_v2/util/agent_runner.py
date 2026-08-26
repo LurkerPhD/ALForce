@@ -108,13 +108,72 @@ def _load_agent_env(agent: str) -> Optional[dict]:
     return dict(env) if env else None
 
 
-def _stream_process(process: subprocess.Popen, out) -> int:
-    """逐行读取子进程输出写入 *out*，返回退出码。"""
+def _stream_process(process: subprocess.Popen, out,
+                    timeout: Optional[float] = None) -> int:
+    """逐行读取子进程输出写入 *out*，返回退出码。
+
+    *timeout* (seconds) bounds the whole run: on expiry the process group
+    is killed and a non-zero rc is returned, so the loop retries
+    deterministically instead of hanging forever (observed: agent runs up
+    to 107 minutes; a stuck agent once wedged the loop indefinitely).
+    ``None`` (default) → no timeout (old behavior).
+
+    The read loop is select-based so a SILENT process (no output lines to
+    trigger a plain readline) still hits the deadline — a blocking
+    ``for line in stdout`` would never notice a quiet hang.
+    """
+    import select
     assert process.stdout is not None
-    for line in process.stdout:
-        out.write(line)
-        out.flush()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    out.write(f"\n[agent_runner] TIMEOUT after {timeout}s "
+                              f"— killing process group\n")
+                    out.flush()
+                    _kill_group(process)
+                    return 124  # conventional timeout exit code
+                wait = min(remaining, 1.0)
+            else:
+                wait = 1.0
+            ready, _, _ = select.select([process.stdout], [], [], wait)
+            if not ready:
+                continue  # no data yet; re-check deadline
+            line = process.stdout.readline()
+            if not line:
+                break  # EOF: child closed stdout
+            out.write(line)
+            out.flush()
+    except (BrokenPipeError, ValueError, OSError):
+        pass
     return process.wait()
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    """Terminate the process and its whole group (agent CLI + children).
+
+    The agent command may itself spawn children (e.g. test.py builds);
+    killing only the direct child would orphan them.  Sends SIGTERM to the
+    group, escalates to SIGKILL shortly after if still alive.
+    """
+    import signal
+    try:
+        pid = process.pid
+    except Exception:
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 def _spawn(cmd: list, env: Optional[dict] = None,
@@ -134,6 +193,10 @@ def _spawn(cmd: list, env: Optional[dict] = None,
         universal_newlines=True,
         env=proc_env,
         cwd=cwd,
+        # New session so the agent process leads its own group: the
+        # timeout kill path (killpg) can then reap the agent AND any
+        # children (e.g. test.py builds) it spawned, not just the shell.
+        start_new_session=True,
     )
 
 
@@ -156,6 +219,7 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
               cwd: Optional[str] = None,
               continue_session: bool = False,
               log_path: Optional[Union[str, Path]] = None,
+              timeout: Optional[float] = None,
               **kwargs) -> int:
     """运行 agent 执行指定提示。
 
@@ -175,6 +239,8 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
         continue_session: True 时 {continue} → `--continue`；False 时丢弃。
         log_path: 非 None 时 agent 的完整输出写入该文件（屏幕不显示），
               调用命令写入文件头；None = 保持旧行为，逐行实时打印到屏幕。
+        timeout: 整个 agent 运行的超时秒数；None（默认）= 不限时。超时后
+             进程组被终止并返回 rc=124，循环走既有重试路径而非永久挂死。
         **kwargs: 保留，供扩展（不参与命令构造）。
 
     Returns:
@@ -202,13 +268,13 @@ def run_agent(prompt: str, *, agent: Optional[str] = None,
                      f"# profile: {profile['name']}\n"
                      f"# cmd: {' '.join(cmd)}\n\n")
             lf.flush()
-            rc = _stream_process(proc, lf)
+            rc = _stream_process(proc, lf, timeout=timeout)
             lf.write(f"\n# end: {time.strftime('%Y-%m-%d %H:%M:%S')} "
                      f"(rc={rc})\n")
             lf.flush()
             return rc
     print(f"Running {profile['name']} with cmd: {' '.join(cmd)}")
-    return _stream_process(proc, sys.stdout)
+    return _stream_process(proc, sys.stdout, timeout=timeout)
 
 
 if __name__ == "__main__":

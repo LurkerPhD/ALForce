@@ -6,26 +6,48 @@ must check it (unlike v1, where tdd_loop ignored it).
 """
 
 
+import json
 from typing import Optional
 from pathlib import Path
 
 from agent_runner import load_agent_config, run_agent  # noqa: F401
 
 from . import log
+from .config import PROJECT_ROOT
 from .log import Action
 
 
+def _agent_timeout_min() -> int:
+    """Default agent timeout (minutes) from config.json edd.agent_timeout_min.
+
+    0 / missing → no timeout (unbounded, old behavior).  Defaults to 120.
+    """
+    try:
+        cfg = json.loads((PROJECT_ROOT / 'config.json').read_text('utf-8'))
+        v = (cfg.get('edd') or {}).get('agent_timeout_min', 120)
+        return int(v) if v else 0
+    except (OSError, json.JSONDecodeError, ValueError):
+        return 120
+
 
 def run(prompt: str, label: str, root, agent: Optional[str] = None,
-        continue_session: bool = False, log_path: Optional[Path] = None) -> int:
+        continue_session: bool = False, log_path: Optional[Path] = None,
+        timeout: Optional[float] = None) -> int:
     """Run the configured agent with *prompt*. Returns the exit code.
 
     Screen shows only a start marker and a result marker; the agent's full
     output goes to *log_path* when given (otherwise it streams to screen).
+
+    *timeout* (seconds) bounds the run; default from
+    ``config.json edd.agent_timeout_min`` (0 = unbounded).
     """
     log.action(f"{label} ...", action=Action.AGENT)
+    if timeout is None:
+        tm = _agent_timeout_min()
+        timeout = tm * 60 if tm > 0 else None
     rc = run_agent(prompt, agent=agent, cwd=root,
-                   continue_session=continue_session, log_path=log_path)
+                   continue_session=continue_session, log_path=log_path,
+                   timeout=timeout)
     if log_path:
         log.action(f"{label} → rc={rc}（完整输出已存 {log_path}）",
                    action=Action.AGENT)

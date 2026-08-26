@@ -139,7 +139,7 @@ def verify_test_passes_fortran(test_name: str) -> bool:
     return False
 
 
-def verify_regression(entry, jobs: int = 16) -> bool:
+def verify_regression(entry, jobs: int | None = None) -> bool:
     """Run the entry's test on ALL 4 configs; True when every config PASSes.
 
     *entry* is a todo_v2.Entry.  Per user decision, a fix is only accepted
@@ -158,7 +158,7 @@ def verify_regression(entry, jobs: int = 16) -> bool:
     return ok
 
 
-def run_full_regression(jobs: int = 16, todo_path: Path | None = None) -> None:
+def run_full_regression(jobs: int | None = None, todo_path: Path | None = None) -> None:
     """Run the FULL suite on all 4 configs and reconcile todo_v2.yml.
 
     This is deliberately a side-effect-only step: it runs every test,

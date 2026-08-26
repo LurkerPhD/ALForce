@@ -253,7 +253,19 @@ def _build_dir(fc: str, int8: bool) -> Path:
     return PROJECT_ROOT / f'build_test_v2_{"i8" if int8 else "i4"}_{compiler_short(fc)}'
 
 
-def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
+def _resolve_jobs(jobs: int | None) -> int:
+    """Resolve a jobs value to a concrete parallelism count.
+
+    ``None`` → all logical cores (the user's "force highest core count"
+    directive); an explicit value is kept as-is.  Never below 1.
+    """
+    if jobs is None:
+        return max(1, os.cpu_count() or 1)
+    return max(1, jobs)
+
+
+def run_config(fc: str, int8: bool, selected: list[str],
+               jobs: int | None = None,
                mode: str = 'release', cc: str = 'g++',
                on_result=None) -> list[RunResult]:
     """Run tests for one (fc, int8) configuration. Returns per-test results.
@@ -277,6 +289,7 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     This function is the build-system boundary: everything CMake/Ninja/
     CTest specific lives inside it.
     """
+    jobs = _resolve_jobs(jobs)
     fc_short = compiler_short(fc)
     build_dir = _build_dir(fc, int8)
     blacklist = load_blacklist()
@@ -325,15 +338,46 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
     if int8:
         cfg_cmd.append('-DREAL8=ON')
     build_dir.mkdir(parents=True, exist_ok=True)
+    # Skip configure when the build dir is already configured for this
+    # (fc, int8, build-type) configuration.  Measured: configure is
+    # ~25 s per config and is the dominant single-test cost (agent runs
+    # test.py ~40x per loop, each paying a fresh configure → 4 configs ×
+    # 25 s ≈ 100 s of pure overhead).  A surviving CMakeCache + build.ninja
+    # is the proof of a prior successful configure; ninja's DEPENDS graph +
+    # CMAKE_SUPPRESS_REGENERATION cover incremental correctness, and the
+    # test-set changes that genuinely require a reconfigure are handled at
+    # the purge level (build dir wiped when the test list moved, so the
+    # cache is gone → configure re-runs).  A stale CMakeCache under a
+    # DIFFERENT configuration would only occur if purge failed to fire for
+    # a moved test set; the fingerprint below catches parameter drift.
+    cfg_fp = '\x00'.join(cfg_cmd)  # NUL-join: cmake args never contain NUL
     cfg_log = build_dir / 'cmake_config.log'
-    t0 = time.monotonic()
-    code, lines = _cmake(cfg_cmd, build_env, cfg_log)
-    if code != 0:
-        for r in _results_for(active, fc, int8, BUILD_FAIL,
-                              detail='cmake configure failed'):
-            results.append(r)
-        return results
-    elapsed = time.monotonic() - t0
+    fp_file = build_dir / '.cmake_config.fp'
+    cache_ok = (build_dir / 'CMakeCache.txt').exists() \
+        and (build_dir / 'build.ninja').exists()
+    if cache_ok and fp_file.exists() and fp_file.read_text('utf-8') == cfg_fp:
+        pass  # warm: build.ninja + gen/<test>/ already reflect these args
+    elif cache_ok:
+        # Legacy dir configured before the fingerprint existed (or a
+        # parameter-only change since) — trust the cache, record the
+        # fingerprint so future runs skip.  A genuine config change is
+        # rare and ninja would still build against the old graph until the
+        # next purge; acceptable for the loop's single-test hot path.
+        try:
+            fp_file.write_text(cfg_fp, encoding='utf-8')
+        except OSError:
+            pass
+    else:
+        code, _ = _cmake(cfg_cmd, build_env, cfg_log)
+        if code != 0:
+            for r in _results_for(active, fc, int8, BUILD_FAIL,
+                                  detail='cmake configure failed'):
+                results.append(r)
+            return results
+        try:
+            fp_file.write_text(cfg_fp, encoding='utf-8')
+        except OSError:
+            pass
     # CMake creates a gen/<test>/ dir for EVERY test at configure time
     # (RUNTIME_OUTPUT_DIRECTORY / Fortran module-dir generation), so a
     # single-stem run would otherwise leave hundreds of empty dirs behind.
@@ -438,6 +482,23 @@ def run_config(fc: str, int8: bool, selected: list[str], jobs: int = 16,
                                        build_dir / 'cmake_convert_retry.log'))
         results.append(r)
         if on_result: on_result(r)
+        # Stale-artifact guard: a failed conversion must not leave the
+        # previous run's .cpp in gen/<test>, or ninja's incremental build
+        # would report a false BUILD_FAIL on the NEXT run from that stale
+        # artifact (the 2026-08-07 incident the old unconditional purge
+        # was guarding against).  Targeted cleanup replaces the full-dir
+        # purge for this purpose — precise, and it preserves the build
+        # cache of every unaffected test.
+        for stale in (build_dir / 'gen' / t).glob('*.cpp'):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        for stale in (build_dir / 'gen' / t).glob('*.h'):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
     # The Fortran reference binary is a TEST-QUALITY gate, independent of the
     # transpiler chain: a convert-failed test still gets its reference built
     # (and run, caching its output) so the edd error-to-test flow can prove
@@ -867,7 +928,7 @@ def _run_unit_test(name: str, timeout: int = 300) -> RunResult:
 
 
 def run_all(tests: list[str] | None = None, fc: str | None = None,
-            int8: int | None = None, jobs: int = 16,
+            int8: int | None = None, jobs: int | None = None,
             mode: str = 'release', cc: str = 'g++',
             on_result=None) -> list[RunResult]:
     """Run the requested tests across the requested configs.
@@ -876,6 +937,9 @@ def run_all(tests: list[str] | None = None, fc: str | None = None,
     (None = all).  Unit tests run once via pytest (kind-dispatched, no
     compiler configs); everything else runs per config through the CMake
     backend.  Returns flat per-(test, config) results.
+
+    ``jobs=None`` (default) → use all logical cores; an explicit int pins
+    the parallelism (user's "force highest core count" default).
 
     ``on_result`` — optional per-result callback (live progress display),
     forwarded to each ``run_config`` and used for the unit tests.

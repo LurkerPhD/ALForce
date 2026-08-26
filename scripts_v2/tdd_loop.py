@@ -45,8 +45,8 @@ def main() -> int:
                     help='人工补录提交:校验报告契约+条目 done 后提交 src/')
     ap.add_argument('--reopen', metavar='ENTRY_ID', default=None,
                     help='把 skip 条目重新打开为 open(人工决策)')
-    ap.add_argument('-j', '--jobs', type=int, default=16,
-                    help='并行构建任务数(默认 16)')
+    ap.add_argument('-j', '--jobs', type=int, default=None,
+                    help='并行构建任务数(默认全部核数)')
     args = ap.parse_args()
 
     if args.commit:

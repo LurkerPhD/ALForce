@@ -39,22 +39,63 @@ BAD_STATUSES = {runner.BUILD_FAIL, runner.CONVERT_FAIL,
                 runner.DIFF, runner.TIMEOUT, runner.NOT_FOUND}
 
 
-def purge_build_dirs() -> None:
-    """Remove every build_test_v2_* dir before a run.
+_TEST_LIST_SNAPSHOT = '.test_list.snapshot'  # build-dir-local test-set fingerprint
 
-    User decision: every test.py run starts from a clean build.  A failed
-    conversion (e.g. a gap test that reproduces a bug) leaves the previous
-    .cpp in gen/<test>, and ninja's incremental build can then report a
-    BUILD_FAIL from that stale artifact — an intermittent false failure
-    that vanishes on re-run (seen with 6 gap tests in the 2026-08-07 full
-    run).  Purge guarantees results come from current src/, at the cost of
-    a full rebuild per run.
+
+def _test_list_changed(bd: Path, tests: list[str]) -> bool:
+    """True if the discovered test set differs from what built *bd*.
+
+    A new/removed test changes the CMake GLOB inputs; without a
+    CONFIGURE_DEPENDS glob the build dir must be regenerated.  The set is
+    snapshotted into the build dir after each run so only genuine test-set
+    changes force a purge.
+    """
+    snap = bd / _TEST_LIST_SNAPSHOT
+    if not snap.exists():
+        return True  # first run into this dir — nothing built yet
+    try:
+        prev = set(snap.read_text(encoding='utf-8').splitlines())
+    except OSError:
+        return True
+    return prev != set(tests)
+
+
+def purge_build_dirs(force: bool = False) -> None:
+    """Remove stale build_test_v2_* dirs before a run.
+
+    Purge is CONDITIONAL on the test set changing (new/removed tests
+    invalidate the CMake GLOB → must reconfigure from scratch); *force*
+    (``--purge``) removes everything for a deterministic-from-scratch run.
+    A warm build dir survives, so ``runner.run_config``'s configure-skip
+    (keyed by the cmake-args fingerprint) makes single-test runs
+    near-free after the first — the agent's ~40 test.py calls per loop
+    iteration only pay configure once.  Measured: configure ~25 s × 4
+    configs ≈ 100 s was ~97% of a single-test run's wall time.
+
+    The stale-artifact guarantee that motivated the historical
+    unconditional purge (false BUILD_FAIL from a failed conversion's
+    leftover .cpp) is now enforced at the precise site: ``run_config``
+    deletes the failing test's ``gen/<test>`` on CONVERT_FAIL, without
+    nuking the other ~900 tests' build cache.
     """
     import shutil
+    tests = runner.discover_tests()
     for bd in sorted(PROJECT_ROOT.glob('build_test_v2_*')):
-        if bd.is_dir():
-            shutil.rmtree(bd)
-            log.action(f"{bd.name}", action=Action.PURGE)
+        if not bd.is_dir():
+            continue
+        if not force and not _test_list_changed(bd, tests):
+            continue
+        shutil.rmtree(bd)
+        log.action(f"{bd.name}", action=Action.PURGE)
+
+
+def _snapshot_test_list(bd: Path, tests: list[str]) -> None:
+    """Record the test set that built *bd* (see _test_list_changed)."""
+    try:
+        (bd / _TEST_LIST_SNAPSHOT).write_text(
+            '\n'.join(sorted(tests)) + '\n', encoding='utf-8')
+    except OSError:
+        pass  # non-fatal; next run treats a missing snapshot as stale
 
 
 def _kind_of(name: str) -> str:
@@ -119,7 +160,7 @@ def cmd_run(args) -> int:
             log.action(f"{C['yellow']}no {args.kind} tests selected"
                        f"{C['reset']}", action=Action.INFO)
             return 0
-    purge_build_dirs()
+    purge_build_dirs(force=args.purge)
     prog = _make_progress(tests, args)
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
                              jobs=args.jobs, mode=args.mode, cc=args.cc,
@@ -133,6 +174,9 @@ def cmd_run(args) -> int:
     # that actually exist (the sync appends from discover_tests()), so
     # stale open entries cannot be generated in the first place.
     verify.sync_todo_v2_incremental(results)
+    for bd in PROJECT_ROOT.glob('build_test_v2_*'):
+        if bd.is_dir():
+            _snapshot_test_list(bd, runner.discover_tests())
     return 1 if _report(results, prog) else 0
 
 
@@ -158,7 +202,10 @@ def main() -> int:
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
                        help='integer size (default: both)')
-    p_run.add_argument('-j', '--jobs', type=int, default=16)
+    p_run.add_argument('-j', '--jobs', type=int, default=None)
+    p_run.add_argument('--purge', action='store_true',
+                       help='full clean-build purge (default: only when the '
+                            'test set changed)')
     p_run.add_argument('--mode', '-m', choices=['debug', 'release', 'd', 'r'],
                        default='release')
     p_run.add_argument('--kind', choices=list(runner.ALL_KINDS), default=None,
@@ -183,10 +230,11 @@ def main() -> int:
         args.kind = None
         args.fc = None
         args.i = None
-        args.jobs = 16
+        args.jobs = None
         args.mode = 'release'
         args.cc = 'g++'
         args.verbose = False
+        args.purge = False
     return args.func(args)
 
 

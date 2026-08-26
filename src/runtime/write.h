@@ -1808,6 +1808,15 @@ struct write_builder {
     // units kept the per-record syscall path ("the Fortran runtime may
     // read at any moment") — WRITE_MATRIX_1 on a Fortran-opened unit
     // measured System 48s / 86s wall for 15M records vs 1.3s Fortran.
+    // Whether sequential-unformatted writes on this unit accumulate in the
+    // user-space buffer (UnitInfo::unf_buf) and land at sync points, instead
+    // of one syscall per record.  Single authority for this decision: keys
+    // only on a positive unit number and access==SEQUENTIAL.  It does NOT
+    // consult registered_with_fortran — that field gates the runtime
+    // position pull/push and close+reopen resync (see sync_position_from_
+    // fortran), not buffering.  Registered (mixed-build) units buffer the
+    // same way pure-C++ units do; the pull/push keeps the Fortran runtime's
+    // second connection coherent with the buffered bytes.
     bool _unf_use_buffer() {
         if (unit_num <= 0) return false;
         try {

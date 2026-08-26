@@ -497,8 +497,17 @@ struct UnitInfo {
     // True when this C++-opened unit was registered in the Fortran
     // runtime's unit table (register_with_fortran_runtime).  The Fortran
     // runtime may then read/write the file at any moment through its own
-    // connection, which cannot see C++-side buffered bytes — such units
-    // keep the per-record (immediately visible) write path.
+    // connection, which cannot see C++-side buffered bytes.  Such units
+    // AGGREGATE unformatted writes in the same user-space buffer as pure-C++
+    // units and land them at sync points (the pull/push in
+    // sync_position_from_fortran keeps the two connections' positions
+    // coherent).  NOTE: registered_with_fortran is NOT a gate for whether
+    // buffering is used — _unf_use_buffer keys only on access==SEQUENTIAL;
+    // it is a gate for the runtime-position pull/push and close+reopen
+    // resync (sync_position_from_fortran / sync_fortran_runtime_connection).
+    // (Previously these units kept a per-record syscall path; it was
+    // removed because 15M fflush syscalls exceeded the 60s benchmark
+    // threshold — see write_builder finalize.)
     bool registered_with_fortran = false;
     // Cached fd of the Fortran runtime's SECOND connection on this unit
     // (the one register_with_fortran_runtime opened), used by the ifort

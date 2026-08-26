@@ -1014,6 +1014,22 @@ public:
         // finalizes the record and a later sync point lands it.
         if (info.unf_record_active) return;
         if (info.fp) {
+            // Land the buffer at its ANCHORED file offset — unf_buf_file_pos,
+            // not the FILE*'s current position.  The anchor is the single
+            // source of truth for where unf_buf[0] belongs on disk (captured
+            // from ftell at begin_record).  In a mixed build the position
+            // pull (sync_position_from_fortran) fseeko()s the FILE* to the
+            // Fortran runtime's logical position — the END of the buffered
+            // records, published by the previous write's finalize — before
+            // every converted write; writing at that pulled position would
+            // flush the records at the buffer end and leave a zero hole at
+            // the anchor (gap_unf_stime_cpp_write_hole: STIME record landed
+            // at offset 12 instead of 0).  After the fwrite the FILE*
+            // naturally sits at anchor + size, which equals the published
+            // logical position, so subsequent writes/reads stay consistent.
+            long pos = info.unf_buf_file_pos;
+            if (pos < 0) pos = ftell(info.fp);  // unknown anchor: current position
+            fseeko(info.fp, (off_t)pos, SEEK_SET);
             fwrite(info.unf_buf.data(), 1, info.unf_buf.size(), info.fp);
             fflush(info.fp);
         }

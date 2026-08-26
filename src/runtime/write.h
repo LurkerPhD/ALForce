@@ -3243,18 +3243,27 @@ struct write_builder {
         if (fp != stdout && fp != stderr && unit_num > 0) {
             long _pos = ftell(fp);
             if (_pos > 0) int _tmp = ftruncate(fileno(fp), _pos);
+            // Mixed build: a unit opened by C++ carries a SECOND connection
+            // registered with the Fortran runtime (open_unit →
+            // register_with_fortran_runtime).  Publish the C++ write
+            // position so a later Fortran WRITE/READ on the unit continues
+            // after this record instead of overwriting it from offset 0
+            // (gap_open_fortran_write_overwrite; also applies to adopted
+            // units, whose logical position the runtime owns).
+            if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
         }
     }
 };
 
 // ── Factory functions ──────────────────────────────────────────
 
-// f2c_flush_fortran_unit() (declared in unit_manager.h) flushes the
-// Fortran runtime's buffer before C++ writes, preventing interleaving
-// when both C++ and Fortran write to the same unit.
+// f2c_sync_position_from_fortran() (declared in unit_manager.h) flushes
+// the Fortran runtime's buffer and pulls its logical position into the
+// C++ stream before C++ writes, preventing interleaving and stale-offset
+// overwrites when both C++ and Fortran write to the same unit.
 
 inline __attribute__((noinline)) write_builder write(int unit) {
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     // Auto-detect unformatted mode from unit info
     try {
         auto& _i = units().get_info(unit);
@@ -3266,7 +3275,7 @@ inline __attribute__((noinline)) write_builder write(int unit) {
 }
 
 inline write_builder write(int unit, const char* fmt) {
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
 }
 
@@ -3287,7 +3296,7 @@ inline write_builder write(int unit, f2c_integer fmt_val) {
     }
     len = last_non_space + 1;
     _fmt_buf[len] = '\0';
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
@@ -3307,7 +3316,7 @@ inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
@@ -3332,7 +3341,7 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
@@ -3354,7 +3363,7 @@ inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    f2c_flush_fortran_unit(unit);
+    f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 

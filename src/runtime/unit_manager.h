@@ -500,6 +500,14 @@ struct UnitInfo {
     // connection, which cannot see C++-side buffered bytes — such units
     // keep the per-record (immediately visible) write path.
     bool registered_with_fortran = false;
+    // Cached fd of the Fortran runtime's SECOND connection on this unit
+    // (the one register_with_fortran_runtime opened), used by the ifort
+    // pull path (sync_position_from_fortran) to read the runtime's
+    // logical position off its descriptor's kernel offset after a FLUSH.
+    // -1 = not located yet (scan /proc/self/fd once and cache).  The fd
+    // lives until close_unit / a close+reopen (sync_fortran_runtime_
+    // connection), which reset it so the next pull rescans.
+    int fortran_runtime_fd = -1;
 };
 
 class UnitManager {
@@ -541,11 +549,19 @@ public:
         // The C++ side has already created the file when STATUS='NEW',
         // so the runtime's NEW check ("file must not exist") would fail.
         // Register with UNKNOWN semantics instead — the connection is
-        // what matters, not the creation mode.  SCRATCH is skipped: the
-        // gfortran runtime forbids a FILE specifier with SCRATCH and the
-        // C++ side already owns the anonymous temp file.
+        // what matters, not the creation mode.  REPLACE maps the same
+        // way: the C++ side already applied the truncate/create via
+        // fopen("w+"), and a later re-registration (sync_fortran_runtime_
+        // connection close+reopen) must NOT truncate a file that now
+        // holds C++-side data (gap_open_fortran_read: the REWIND-triggered
+        // reopen with STATUS='REPLACE' truncated the 11-byte file to 0 →
+        // Fortran READ hit EOF).  SCRATCH is skipped: the gfortran
+        // runtime forbids a FILE specifier with SCRATCH and the C++ side
+        // already owns the anonymous temp file.
         if (strcasecmp(status, "SCRATCH") == 0) return;
-        const char* reg_status = (strcasecmp(status, "NEW") == 0) ? "UNKNOWN" : status;
+        const char* reg_status =
+            (strcasecmp(status, "NEW") == 0 || strcasecmp(status, "REPLACE") == 0)
+                ? "UNKNOWN" : status;
         if (_gfortran_st_open) {
             F2cGfcStParameterOpen op;
             memset(&op, 0, sizeof(op));
@@ -619,7 +635,14 @@ public:
     // DIRECT files carry no position state, so reopening is side-effect
     // free; ifort does not cache (it stats the physical file), so the
     // weak-symbol gate naturally limits this to gfortran builds.
-    void sync_fortran_runtime_connection(int unit) {
+    // `pos` (>= 0) additionally repositions the reopened connection:
+    // SEQUENTIAL files DO carry position state, and a converted C++ write
+    // that ends at `pos` must be followed by a Fortran WRITE that starts
+    // there (gap_open_fortran_write_overwrite_variant: without the
+    // reopen the stale file_length also breaks the truncate-after-overwrite
+    // semantics — the Fortran line overwrote BOF but the C++ tail
+    // survived, while pure Fortran truncates it).
+    void sync_fortran_runtime_connection(int unit, int64_t pos = -1) {
         if (!_gfortran_st_close || !_gfortran_st_open) return;  // pure-C++ / ifort
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return;
@@ -633,6 +656,89 @@ public:
         register_with_fortran_runtime(unit, info.filename.c_str(),
                                       info.access.c_str(), info.form.c_str(),
                                       info.status.c_str(), info.recl);
+        // The runtime opened a FRESH descriptor → any cached pull fd is
+        // stale; the next sync_position_from_fortran rescans.
+        it->second.fortran_runtime_fd = -1;
+        if (pos >= 0) {
+            auto it2 = units_.find(unit);
+            if (it2 != units_.end() && it2->second.fp)
+                f2c_sync_fortran_logical_position(unit, it2->second.fp, pos);
+        }
+    }
+
+    // ── Publish the C++ side's position to the Fortran runtime ──
+    // Called after every converted I/O statement that moves the position
+    // (WRITE finalize, REWIND, BACKSPACE) so a subsequent native Fortran
+    // statement on the same unit continues from the same offset — the
+    // push direction of the dual-connection position sync (see
+    // sync_position_from_fortran, gap_open_fortran_write_overwrite).
+    //   - registered units (opened by C++, SECOND connection in the
+    //     runtime): gfortran also needs its cached file_length refreshed
+    //     (truncate/INQUIRE semantics), which only close+reopen can do —
+    //     sync_fortran_runtime_connection (gfortran-gated); ifort stats
+    //     the physical file (no size cache) and just needs the position,
+    //     so it falls through to the push below.
+    //   - adopted units (opened by Fortran, shared fd): push only — the
+    //     runtime owns the file and its size cache; reopening would break
+    //     the shared descriptor (mirror of the read-side pread tracking).
+    void sync_position_to_fortran(int unit, int64_t pos) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        FILE* fp = it->second.fp;
+        if (!fp) return;
+        if (it->second.registered_with_fortran && _gfortran_st_close && _gfortran_st_open) {
+            sync_fortran_runtime_connection(unit, pos);
+        } else {
+            f2c_sync_fortran_logical_position(unit, fp, pos);
+        }
+    }
+
+    // ── Pull the Fortran runtime's logical position into the C++ stream ──
+    // Mirror of f2c_sync_fortran_logical_position: that pushes the C++
+    // position into the Fortran runtime after a converted I/O statement;
+    // this pulls the runtime's CURRENT logical position into the C++
+    // FILE* before a converted I/O statement starts.  The two directions
+    // keep ONE logical position across the two INDEPENDENT connections a
+    // mixed-build unit opened by C++ carries: open_unit creates the C++
+    // FILE* (its own fd) and registers a SECOND connection with the
+    // Fortran runtime (register_with_fortran_runtime → _gfortran_st_open /
+    // for_open).  Each fd owns its own file offset, so without the sync
+    // the Fortran side always writes from offset 0 and overwrites the
+    // C++-side bytes (gap_open_fortran_write_overwrite: C++ WRITE lands
+    // on the f2c fd, the later Fortran WRITE clobbers it from offset 0).
+    // Only units registered with the runtime (dual connections) need the
+    // pull — adopted units already share ONE kernel offset, and pure-C++
+    // programs link no runtime (weak symbols stay NULL).
+    //   - gfortran: FTELL (_gfortran_ftell_i8_sub) answers the runtime's
+    //     LOGICAL position directly (public GFORTRAN_8 ABI).
+    //   - ifort: no FTELL bridge; FLUSH (flushqq_) lseek(2)s the runtime's
+    //     descriptor to its logical position (verified via strace), so
+    //     the runtime fd's kernel offset becomes the logical position.
+    void sync_position_from_fortran(int unit) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        if (!it->second.registered_with_fortran) return;  // adopted / pure-C++
+        FILE* fp = it->second.fp;
+        if (!fp) return;
+        int64_t pos = -1;
+        if (_gfortran_ftell_i8_sub) {
+            _gfortran_ftell_i8_sub(&unit, &pos);
+        } else if (flushqq_) {
+            flushqq_(&unit);
+            int fd = it->second.fortran_runtime_fd;
+            if (fd < 0) {
+                // Scan /proc/self/fd once and cache: the runtime's second
+                // connection lives until CLOSE/reopen, so a per-call scan
+                // would cost ~1024 fstat()s on every converted I/O.
+                fd = _find_runtime_fd(it->second.filename);
+                it->second.fortran_runtime_fd = fd;
+            }
+            if (fd >= 0) {
+                off_t off = lseek(fd, 0, SEEK_CUR);
+                if (off >= 0) pos = off;
+            }
+        }
+        if (pos >= 0) fseeko(fp, (off_t)pos, SEEK_SET);
     }
 
     bool open_unit(int unit, const char* filename,
@@ -1407,6 +1513,27 @@ public:
         return false;
     }
 
+    // Locate the Fortran runtime's OWN fd for a C++-opened file — the
+    // SECOND connection open_unit → register_with_fortran_runtime created
+    // (_gfortran_st_open / for_open open their own descriptor on the same
+    // file).  Matched by st_dev/st_ino against the file, excluding every
+    // fd the C++ UnitManager itself opened (the primary connection).
+    // Used by the ifort pull path (sync_position_from_fortran) to read
+    // the runtime's logical position off its descriptor's kernel offset
+    // after a FLUSH.  Returns -1 when no such fd exists.
+    int _find_runtime_fd(const std::string& nm) {
+        struct stat st;
+        if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+        for (int fd = 3; fd < 1024; ++fd) {
+            struct stat fst;
+            if (fstat(fd, &fst) != 0) continue;
+            if (!S_ISREG(fst.st_mode)) continue;
+            if (_fd_owned_by_us(fd)) continue;
+            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) return fd;
+        }
+        return -1;
+    }
+
     // Shared, unbuffered FILE* over a dup() of the Fortran runtime's fd
     // `fd`.  Both runtimes then read through one kernel file offset, so a
     // C++ READ(5) advances the position a later Fortran READ(5) continues
@@ -1470,6 +1597,13 @@ public:
             return delegate_rewind(unit, info, fp);
         }
         rewind(fp);
+        // Mixed build: a unit opened by C++ carries a SECOND connection
+        // registered with the Fortran runtime (open_unit →
+        // register_with_fortran_runtime).  Publish the reposition so a
+        // later Fortran WRITE/READ continues from BOF instead of the
+        // pre-rewind offset (mirror of the adopted path's delegate_rewind,
+        // which hands the same reposition to the runtime).
+        sync_position_to_fortran(unit, 0);
         return true;
     }
 
@@ -1514,6 +1648,11 @@ public:
         if (target < 0) return false;
         fseek(fp, target, SEEK_SET);
         clearerr(fp);  // prevent ferror from triggering on err= branches
+        // Mixed build: publish the repositioned offset to the unit's SECOND
+        // connection in the Fortran runtime (open_unit registered it), so
+        // a later Fortran READ/WRITE resumes from the backspaced record
+        // instead of the pre-BACKSPACE offset.
+        sync_position_to_fortran(unit, target);
         return true;
     }
 
@@ -1842,6 +1981,23 @@ private:
 
 // Convenience global accessor
 inline UnitManager& units() { return UnitManager::instance(); }
+
+// ── C++ I/O statement preamble: flush the Fortran runtime's buffered
+// data AND pull its logical position into the C++ stream ──
+// Every converted WRITE/READ factory calls this before building its
+// statement.  Flushing mirrors the Fortran-side visibility requirement
+// (write.h factory docs); pulling realigns the C++ FILE* of a unit the
+// converted C++ opened (open_unit registered a SECOND connection with
+// the Fortran runtime) with the runtime's CURRENT logical position, so
+// a converted statement continues where a preceding Fortran statement
+// stopped — the pull direction of the dual-connection position sync
+// (see UnitManager::sync_position_from_fortran).  Adopted units and
+// pure-C++ programs are no-ops (registered_with_fortran is false /
+// weak symbols stay NULL).
+inline void f2c_sync_position_from_fortran(int unit) {
+    f2c_flush_fortran_unit(unit);
+    UnitManager::instance().sync_position_from_fortran(unit);
+}
 
 // ── Process-exit flush ──
 // Fortran runtimes flush all open units when the program terminates; the

@@ -1814,10 +1814,11 @@ inline read_builder read(int unit) {
     // are buffered and only flushed to disk on FLUSH/CLOSE/overflow —
     // NASTRAN dsopff→dswrit→dsread).  The C++ UnitManager owns an
     // independent FILE*, so buffered Fortran data would be invisible
-    // (EOF → IOSTAT=-1).  Flush the gfortran connection first, mirroring
-    // the C++-write-side f2c_flush_fortran_unit() in write.h.  Weak
+    // (EOF → IOSTAT=-1).  Flush the gfortran connection first and pull
+    // its logical position into the C++ stream, mirroring the
+    // C++-write-side f2c_sync_position_from_fortran() in write.h.  Weak
     // symbol: pure-C++ programs (no gfortran runtime) skip the flush.
-    f2c::f2c_flush_fortran_unit(unit);
+    f2c::f2c_sync_position_from_fortran(unit);
     auto r = read_builder(units().get_fp(unit), unit);
     // Auto-detect unformatted mode from unit info
     try {

@@ -89,9 +89,16 @@ add_executable(f2c_gap_select_case_call_missing_include_cpp
 set_target_properties(f2c_gap_select_case_call_missing_include_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran
+    # Both this target and the Fortran reference target compile
+    # gap_outa_interface.f90 (a MODULE).  With a shared default module dir,
+    # two rules generate the same gap_outa_interface.mod and ninja aborts
+    # the whole build ("multiple rules generate") — which cascades into
+    # CPP_BUILD_FAIL for every subsequent test in a full regression.
+    # A dedicated module dir per target resolves the collision.
+    Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"
 )
 target_include_directories(f2c_gap_select_case_call_missing_include_cpp PRIVATE
-    "${GEN_DIR}" "${F2C_PROJ_ROOT}/src"
+    "${GEN_DIR}" "${GEN_DIR}/mod_cpp" "${F2C_PROJ_ROOT}/src"
 )
 target_link_libraries(f2c_gap_select_case_call_missing_include_cpp PRIVATE m stdc++)
 

@@ -3020,6 +3020,20 @@ struct write_builder {
                 }
                 _unf_record_start = -1;
                 _unformatted_data_start = -1;
+                // Mixed build: a unit opened by C++ carries a SECOND
+                // connection registered with the Fortran runtime (open_unit
+                // → register_with_fortran_runtime).  Publish the buffered
+                // record's LOGICAL end so a later Fortran WRITE/READ on the
+                // unit continues after it instead of starting at offset 0
+                // and overwriting it (gap_unf_stime_roundtrip — the FILE_OPEN
+                // STIME record clobbered by the LINK4 data WRITE).  The
+                // records are still in the user-space buffer (not yet on the
+                // file), so this is a position-only FSEEK — no close+reopen
+                // size-cache refresh, which would cost an open/close syscall
+                // pair per record (formatted writes use sync_position_to_fortran
+                // because they hit the file immediately).
+                if (_end >= 0 && info.registered_with_fortran)
+                    f2c_sync_fortran_logical_position(unit_num, fp, _end);
                 // Adopted / Fortran-registered units AGGREGATE like native
                 // units (landed at sync points: 64 KiB overflow, CLOSE /
                 // REWIND / READ switch / formatted write on the unit /

@@ -735,7 +735,20 @@ public:
             }
             if (fd >= 0) {
                 off_t off = lseek(fd, 0, SEEK_CUR);
-                if (off >= 0) pos = off;
+                if (off >= 0) {
+                    // ifort FLUSH semantics: flushqq_ leaves the descriptor
+                    // at the trailing NEWLINE of the record just consumed,
+                    // not at the start of the next record (gfortran's FTELL
+                    // bridge answers the record boundary).  A converted
+                    // READ starting at that newline would consume an empty
+                    // record, so step past a newline sitting at the offset
+                    // to reach the next record start.  Unformatted records
+                    // carry size markers (never a newline) and an EOF
+                    // position reads no byte, so both are unaffected.
+                    char probe = 0;
+                    if (pread(fd, &probe, 1, off) == 1 && probe == '\n') off++;
+                    pos = off;
+                }
             }
         }
         if (pos >= 0) fseeko(fp, (off_t)pos, SEEK_SET);
@@ -1876,8 +1889,16 @@ private:
             return target;
         }
         // Formatted: scan backwards from pos-1 to find the trailing newline
-        // of the current record (if any), then the preceding newline that
-        // starts the record boundary; target is just after that newline.
+        // of the current record, if any.  BACKSPACE then lands at the start
+        // of the record the next READ re-reads:
+        //   * positioned exactly at a record boundary (just after the
+        //     preceding record's terminator): the consumed record is the
+        //     one BEFORE first_nl, so rewind one more newline back;
+        //   * positioned mid-record or after a final record that has NO
+        //     trailing newline (EOF terminated it): the current record
+        //     starts right after first_nl;
+        //   * no newline before pos at all (single-record file): the
+        //     record starts at BOF.
         int fd = raw_fd ? fileno(fp) : -1;
         long first_nl = -1;
         long i;
@@ -1894,21 +1915,29 @@ private:
                 if (ferror(fp)) { clearerr(fp); return -1; }
             }
         }
-        long second_nl = -1;
-        for (i = first_nl - 1; i >= 0; i--) {
-            if (raw_fd) {
-                if (lseek(fd, i, SEEK_SET) < 0) return -1;
-                char c = 0;
-                if (read(fd, &c, 1) != 1) return -1;
-                if (c == '\n') { second_nl = i; break; }
-            } else {
-                fseek(fp, i, SEEK_SET);
-                int c = fgetc(fp);
-                if (c == '\n') { second_nl = i; break; }
-                if (ferror(fp)) { clearerr(fp); return -1; }
+        if (first_nl < 0) return 0;  // single-record file: record starts at BOF
+        if (pos == first_nl + 1) {
+            // Record boundary: rewind to the start of the record just
+            // consumed, i.e. just after the PRECEDING newline.
+            long second_nl = -1;
+            for (i = first_nl - 1; i >= 0; i--) {
+                if (raw_fd) {
+                    if (lseek(fd, i, SEEK_SET) < 0) return -1;
+                    char c = 0;
+                    if (read(fd, &c, 1) != 1) return -1;
+                    if (c == '\n') { second_nl = i; break; }
+                } else {
+                    fseek(fp, i, SEEK_SET);
+                    int c = fgetc(fp);
+                    if (c == '\n') { second_nl = i; break; }
+                    if (ferror(fp)) { clearerr(fp); return -1; }
+                }
             }
+            return second_nl + 1;  // just after the preceding newline
         }
-        return second_nl + 1;  // position just after the preceding newline
+        // Mid-record or after a newline-less final record: the current
+        // record starts just after first_nl.
+        return first_nl + 1;
     }
 
     // Delegate BACKSPACE to the Fortran runtime that owns an adopted

@@ -61,7 +61,11 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
     # Must C-escape backslashes and double quotes inside the format string
     # so that e.g. ('Text with "quote" \ and \ backslashes.') becomes
     # "('Text with \"quote\" \\ and \\ backslashes.')"
-    if fmt.startswith("(") and fmt.endswith(")"):
+    # Fortran permits trailing blanks after the closing ')' of a format
+    # specifier (they are ignored by the runtime format parser), so judge
+    # the parenthesized shape on the blank-stripped form while preserving
+    # the original content in the emitted literal.
+    if fmt.startswith("(") and fmt.rstrip().endswith(")"):
         escaped = fmt.replace("\\", "\\\\").replace('"', '\\"')
         return '"' + escaped + '"'
     # Label number: return as-is (will be looked up later)

@@ -3013,8 +3013,7 @@ struct write_builder {
                 std::memcpy(info.unf_buf.data() + _unf_record_start, &_sz, sizeof(int32_t));
                 info.unf_record_active = false;  // record complete; flushable
                 // Logical end-of-data position for boundary tracking
-                long _end = (info.unf_buf_file_pos >= 0)
-                                ? info.unf_buf_file_pos + (long)info.unf_buf.size() : -1;
+                long _end = info.unf_buf_end();
                 if (_end >= 0) {
                     try { units().get_info(unit_num).unformatted_rec_end = _end; } catch (...) {}
                 }

@@ -508,6 +508,19 @@ struct UnitInfo {
     // lives until close_unit / a close+reopen (sync_fortran_runtime_
     // connection), which reset it so the next pull rescans.
     int fortran_runtime_fd = -1;
+
+    // The logical end-of-data offset of the sequential-unformatted buffer
+    // (the file position just past unf_buf's last byte), or -1 when the
+    // anchor (unf_buf_file_pos) is unknown.  Single source of truth for
+    // this value — every site that needs "where does the buffered data
+    // end?" reads it here instead of recomputing
+    // (unf_buf_file_pos + unf_buf.size()) inline, which had drifted between
+    // sync_position_from_fortran and the write_builder finalize.
+    long unf_buf_end() const {
+        return (unf_buf_file_pos >= 0)
+            ? unf_buf_file_pos + (long)unf_buf.size()
+            : -1;
+    }
 };
 
 class UnitManager {
@@ -784,9 +797,7 @@ public:
             // gap_unf_cpp_write_clobbers_fortran on the read phase).
             auto& _i = it->second;
             if (!_i.unf_buf.empty() && !_i.unf_record_active) {
-                long _buf_end = (_i.unf_buf_file_pos >= 0)
-                                    ? _i.unf_buf_file_pos + (long)_i.unf_buf.size()
-                                    : -1;
+                long _buf_end = _i.unf_buf_end();
                 if (_buf_end >= 0 && pos != _buf_end)
                     flush_unf_buf(unit);
             }

@@ -65,28 +65,33 @@ def test_reopened_done_entry_stays_done_until_fail():
     assert out[0].status == 'done'  # passing config on done entry: no-op
 
 
-def test_done_entry_failure_does_not_reopen():
-    """A FAIL on a done entry must NOT reopen it.  Incremental runs often
-    happen under the fixer's experimental, uncommitted src/ state (e.g. a
-    proxy fix being probed); a done entry's authority is the full
-    regression sync.  Reopening here re-dispatches a fixed stem that has
-    nothing left to change, looping forever (observed: gap_integer_prefix
-    _var_assign was reopened by a probe run and every retry failed with
-    'no src/ changes found')."""
+def test_done_entry_failure_reopens():
+    """A FAIL on a done entry re-opens it.  todo_v2.yml is the source of
+    truth for current results: a regression of a previously-fixed stem
+    (the test now DIFFs again) must surface in the table so the TDD loop
+    re-dispatches it.  The historical 'done stays done' rule suppressed
+    regressions forever (the death-loop it guarded against is handled by
+    checking the fix commit's existence elsewhere, not by hiding failures)."""
     entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
     for status in ('DIFF', 'BUILD_FAIL', 'TIMEOUT'):
         out = todo_v2.apply_incremental_results(
             entries, [runner.RunResult('a', 'gfortran', False, status)],
             {'a': 'e2e_single'}, set())
-        assert out[0].status == 'done', f'{status} reopened a done entry'
-        assert out[0].configs == []
-    # an open entry still reopens on failure (existing semantics)
-    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='open')]
+        assert out[0].status == 'open', f'{status} did not reopen a done entry'
+        assert 'i4_gfortran' in out[0].configs
+        assert out[0].fail_type == status
+        # reset for next status iteration
+        entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
+
+
+def test_passing_config_on_done_entry_stays_done():
+    """A PASS on a done entry keeps it done (no config to remove, already
+    empty) — a green config must not disturb a green entry."""
+    entries = [todo_v2.Entry(id='a', kind='e2e_single', status='done')]
     out = todo_v2.apply_incremental_results(
-        entries, [runner.RunResult('a', 'gfortran', False, 'DIFF')],
+        entries, [runner.RunResult('a', 'gfortran', False, 'PASS')],
         {'a': 'e2e_single'}, set())
-    assert out[0].status == 'open'
-    assert 'i4_gfortran' in out[0].configs
+    assert out[0].status == 'done'  # passing config on done entry: no-op
 
 
 def test_stale_entry_removed_when_test_deleted():

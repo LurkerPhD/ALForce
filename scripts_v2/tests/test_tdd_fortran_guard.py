@@ -143,3 +143,61 @@ def test_stale_test_dispatch_respects_kind(tmp_path, fake_args, known_tests):
         fail_type='OTHER', configs=[], log_path='',
         created='2026-08-08 00:00:00', retries=0, body='')
     assert tdd_mods._dispatchable_open([req]) is req
+
+
+def test_blacklist_union_no_longer_skips_partial_config(tmp_path, fake_args,
+                                                       known_tests,
+                                                       monkeypatch):
+    """A test blacklisted on ONE compiler but genuinely failing on another
+    must still be dispatched.  The historical union-of-all-groups check
+    (49e02a17) skipped gap_unit5_cpp_stdin wholesale because it was in the
+    ifort group, even though its gfortran configs were real DIFFs — the
+    regression was invisible to TDD.  Dispatch is now per-config: a config
+    is unreachable only when its compiler's blacklist group lists the test.
+    """
+    from edd import runner as runner_mod
+    known_tests(['gap_u5'])
+    monkeypatch.setattr(
+        runner_mod, 'load_blacklist',
+        lambda: {'gfortran': [], 'ifort': ['gap_u5']})
+    e = todo_v2.Entry(id='gap_u5', status='open', kind='e2e_multi',
+                      fail_type='DIFF',
+                      configs=['i4_gfortran', 'i8_gfortran'],
+                      log_path='', created='', retries=0, body='')
+    # gfortran configs are NOT in the ifort group → real DIFFs → dispatchable
+    assert tdd_mods._dispatchable_open([e]) is e
+
+
+def test_blacklist_all_configs_skips(tmp_path, fake_args, known_tests,
+                                     monkeypatch):
+    """A test blacklisted on the compiler of EVERY failing config is
+    unreachable by any src/ change and must NOT be dispatched (the sizeRev
+    class: gfortran configs SKIPped, verify_regression could never pass).
+    Same treatment as FORTRAN_BUILD_FAIL."""
+    from edd import runner as runner_mod
+    known_tests(['sizeRev'])
+    monkeypatch.setattr(
+        runner_mod, 'load_blacklist',
+        lambda: {'gfortran': ['sizeRev']})
+    e = todo_v2.Entry(id='sizeRev', status='open', kind='e2e_single',
+                      fail_type='DIFF',
+                      configs=['i4_gfortran', 'i8_gfortran'],
+                      log_path='', created='', retries=0, body='')
+    assert tdd_mods._dispatchable_open([e]) is None
+
+
+def test_blacklist_done_entry_regression_still_dispatched(
+        tmp_path, fake_args, known_tests, monkeypatch):
+    """A done entry that regressed (its configs re-filled by the incremental
+    sync) is dispatched even if some of its configs are blacklisted — the
+    remaining non-blacklisted failing configs justify a re-fix."""
+    from edd import runner as runner_mod
+    known_tests(['gap_regress'])
+    monkeypatch.setattr(
+        runner_mod, 'load_blacklist',
+        lambda: {'ifort': ['gap_regress']})
+    e = todo_v2.Entry(id='gap_regress', status='open', kind='e2e_single',
+                      fail_type='DIFF',
+                      configs=['i4_gfortran', 'i8_gfortran', 'i4_ifort'],
+                      log_path='', created='', retries=0, body='')
+    assert tdd_mods._dispatchable_open([e]) is e

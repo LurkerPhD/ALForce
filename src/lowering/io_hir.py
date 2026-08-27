@@ -335,9 +335,11 @@ def _lower_io_items(io_type, io_items, ctx):
 def _resolve_internal_substring_bounds(internal_file, ctx):
     """Extract substring bounds from an internal-file HirSubstringRef.
 
-    Returns ``(substring_lo, substring_hi, has_substring)``.
+    Returns ``(substring_lo, substring_hi, has_substring)``.  Bounds are
+    lowered through ``lower_expr`` — the same expression authority as every
+    other HIR expression — so arithmetic bounds (``BUF(I+1:J+2)``) render
+    correctly instead of being dropped or leaking their HIR repr.
     """
-    # Extract substring bounds from HirSubstringRef (has start/end attributes)
     substring_lo = None
     substring_hi = None
     has_substring = hasattr(internal_file, 'start') and hasattr(internal_file, 'end')
@@ -345,12 +347,11 @@ def _resolve_internal_substring_bounds(internal_file, ctx):
         lo_node = internal_file.start
         hi_node = internal_file.end
         if lo_node is not None and hi_node is not None:
-            if hasattr(lo_node, 'value') and hasattr(hi_node, 'value'):
-                substring_lo = int(lo_node.value)
-                substring_hi = int(hi_node.value)
-            elif hasattr(lo_node, 'name') and hasattr(hi_node, 'name'):
-                substring_lo = CppVariableRef(name=_cpp_var_name(lo_node.name, ctx))
-                substring_hi = CppVariableRef(name=_cpp_var_name(hi_node.name, ctx))
+            lo_expr = lower_expr(lo_node, ctx)
+            hi_expr = lower_expr(hi_node, ctx)
+            if lo_expr is not None and hi_expr is not None:
+                substring_lo = lo_expr
+                substring_hi = hi_expr
     return substring_lo, substring_hi, has_substring
 
 def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
@@ -381,15 +382,18 @@ def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
             else:
                 internal_file_str = _cpp_var_name(iname, ctx)
     elif indices and len(indices) > 0:
-        # Array element access: build expression with indices
+        # Array element access: build expression with indices.  Each index
+        # is lowered through ``lower_expr`` — the same expression authority
+        # as every other HIR expression — so arithmetic subscripts
+        # (ICARD(I,J+3)) render correctly instead of leaking the HIR repr.
         idx_strs = []
         for idx in indices:
-            if hasattr(idx, 'name'):
-                idx_strs.append(_cpp_var_name(idx.name, ctx))
-            elif hasattr(idx, 'value'):
-                idx_strs.append(str(idx.value))
-            else:
-                idx_strs.append(str(idx))
+            idx_expr = lower_expr(idx, ctx)
+            if idx_expr is None:
+                from src.pipeline_utils import PipelineError
+                raise PipelineError(
+                    f"cannot lower internal-file array index: {idx!r}")
+            idx_strs.append(idx_expr.render())
         internal_file_str = f"{_cpp_var_name(iname, ctx)}({', '.join(idx_strs)})"
         if substring_lo is not None:
             internal_file_lo = substring_lo

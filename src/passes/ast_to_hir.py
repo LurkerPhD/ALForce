@@ -1074,8 +1074,17 @@ class FortranASTToHIRPass(Pass):
                            stat_var=node.get("stat_var", ""), label=label)
 
     def _convert_deallocate(self, node: dict, label: int) -> HirDeallocate:
+        names, targets = [], []
+        for a in node.get("allocations", []):
+            if isinstance(a, dict):
+                names.append(str(a.get("name", "")))
+                tgt = a.get("target")
+                targets.append(self._convert_expr(tgt) if tgt is not None else None)
+            else:
+                names.append(str(a))
+                targets.append(None)
         return HirDeallocate(
-            names=[str(n) for n in node.get("allocations", [])],
+            names=names, targets=targets,
             stat_var=str(node.get("stat_var", "")), label=label)
 
     def _convert_where(self, node: dict, label: int) -> HirWhere:

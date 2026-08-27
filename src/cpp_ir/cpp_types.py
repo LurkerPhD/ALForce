@@ -169,11 +169,13 @@ class CppReferenceType(CppType):
 # ── Runtime template types ──────────────────────────────────────────
 
 # Semantic kind identifiers for C++ runtime template instantiations
-# (f2c::common_ref<T>, f2c::ptr_array<T>, f2c::scalar_ptr<T>).  Code
-# must branch on ``kind``, never on the rendered ``name`` text.
+# (f2c::common_ref<T>, f2c::ptr_array<T>, f2c::scalar_ptr<T>,
+# f2c::fortran_array<T, N>).  Code must branch on ``kind``, never on the
+# rendered ``name`` text.
 KIND_COMMON_REF = "common_ref"
 KIND_PTR_ARRAY = "ptr_array"
 KIND_SCALAR_PTR = "scalar_ptr"
+KIND_DESC_ARRAY = "desc_array"
 
 
 @dataclass

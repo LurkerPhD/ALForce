@@ -4142,7 +4142,15 @@ class FortranParser(_ExprMixin):
         return False
 
     def parse_deallocate(self) -> Deallocate:
-        """Parse DEALLOCATE statement: DEALLOCATE(var, ... [, STAT=status])"""
+        """Parse DEALLOCATE statement: DEALLOCATE(var, ... [, STAT=status])
+
+        Allocation objects are structured exactly like ALLOCATE's
+        (``{"name", "shape", "target"}``): a deallocation target may be a
+        member chain with an outer subscript (``P(1)%A``), which the
+        historical flat-name parse dropped (``P(1)%A`` became ``P``,
+        releasing the whole array instead of the component —
+        gap_derived_type_alloc_array_elem_variant).
+        """
         self.advance()  # consume DEALLOCATE
         self.expect(TokenKind.DELIMITER, "(")
         allocations = []
@@ -4154,17 +4162,12 @@ class FortranParser(_ExprMixin):
                 self.expect(TokenKind.OPERATOR, "=")
                 stat_var = self.parse_expression()
                 break
-            if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                name = self.advance().value
-                # Handle member access: v%data
-                while self.match(TokenKind.DELIMITER, "%"):
-                    self.advance()
-                    if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                        name += "%" + self.advance().value
-                allocations.append(name)
-            else:
-                # Unknown token — skip it to avoid infinite loop
-                self.advance()
+            item = self._parse_allocate_item()
+            if item is not None:
+                allocations.append({"name": item[0], "shape": item[1],
+                                    "target": item[2]})
+            elif not self._skip_allocate_unknown():
+                break
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
         if self.match(TokenKind.DELIMITER, ")"):

@@ -1745,7 +1745,20 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
     if not stmt.names:
         return None
     stmts = []
-    for name in stmt.names:
+    for i, name in enumerate(stmt.names):
+        # Member-chain target with an outer subscript (``P(1)%A``): release
+        # the resolved target expression ``p(1).a`` — the same expression
+        # path reads/writes/ALLOCATE use, so a component DEALLOCATE can never
+        # diverge from its allocation (the historical flat-name parse dropped
+        # ``(1)`` and released the whole array —
+        # gap_derived_type_alloc_array_elem_variant).
+        tgt = stmt.targets[i] if i < len(stmt.targets) else None
+        if tgt is not None:
+            te = lower_expr(tgt, ctx)
+            if te is not None:
+                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                    target=te, method="deallocate", args=[])))
+                continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
         # array: DEALLOCATE targets its Fortran array descriptor — mangle the
         # reference exactly like ALLOCATE (see _lower_hir_allocate).

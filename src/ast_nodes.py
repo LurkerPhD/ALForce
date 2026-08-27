@@ -559,7 +559,11 @@ class Allocate(ASTNode):
 @dataclass
 class Deallocate(ASTNode):
     """DEALLOCATE statement."""
-    allocations: list = field(default_factory=list)  # list of variable names
+    # list of {"name": var_name, "shape": [exprs], "target": expr_or_None} —
+    # structured like Allocate.allocations so a member-chain target with an
+    # outer subscript (``P(1)%A``) survives parsing instead of being
+    # flattened to the bare name.
+    allocations: list = field(default_factory=list)
     stat_var: str = ""
 
     def __post_init__(self) -> None:

@@ -31,7 +31,7 @@ class TypeDeclPass(Pass):
     description = "Collect explicit type declarations per unit"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units"}
+    requires: Set[str] = {"hir_units", "mixed_build"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params"}
 
@@ -46,7 +46,8 @@ class TypeDeclPass(Pass):
             file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(int_width=file_flags.int_width,
                                      real_width=file_flags.real_width,
-                                     compiler=file_flags.compiler)
+                                     compiler=file_flags.compiler,
+                                     mixed_build=ctx.mixed_build)
             key = (hu.file_id, hu.name)
             declared = self._scan_hir_unit_decls(hu, flags)
 

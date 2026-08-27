@@ -29,7 +29,7 @@ class EmitPass(Pass):
     description = "Emit CppIR → .cpp/.h source text"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"_cpp_units"}
+    requires: Set[str] = {"_cpp_units", "mixed_build"}
     produces: Set[str] = {"_emitted"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -46,13 +46,11 @@ class EmitPass(Pass):
         # with a PROGRAM is a pure-C++ executable (plain C++ link, no Fortran
         # runtime) so no unit may take strong references to Fortran-runtime
         # symbols; a session without one keeps a native Fortran PROGRAM and is
-        # linked with the Fortran runtime present.
-        session_has_program = any(
-            f.is_program
-            for tu in cpp_units
-            for blk in tu.extern_c_blocks
-            for f in blk.functions
-        )
+        # linked with the Fortran runtime present.  The session-mode fact is
+        # computed once by ModuleUsePass (ctx.mixed_build) from the converted
+        # HIR units — the single authority, inverted here (a mixed session has
+        # no converted PROGRAM).
+        session_has_program = not ctx.mixed_build
 
         for tu in cpp_units:
             sp = tu.source_path

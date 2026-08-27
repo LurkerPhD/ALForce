@@ -590,8 +590,17 @@ class HirAllocation:
 
 @dataclass
 class HirDeallocate(HirStmt):
-    """DEALLOCATE statement."""
+    """DEALLOCATE statement.
+
+    ``names`` keeps the historical flat-name form (``arr`` / ``v%data``);
+    ``targets`` aligns element-wise and carries the full lowered target
+    expression when the deallocation object is a member chain with an outer
+    subscript (``P(1)%A`` → HirMemberAccess) — the analogue of
+    ``HirAllocation.target``.  Lowering releases the target expression when
+    present, else the flat name.
+    """
     names: List[str] = field(default_factory=list)
+    targets: List[HirExpr] = field(default_factory=list)
     stat_var: str = ""
 
 

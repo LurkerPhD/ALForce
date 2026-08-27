@@ -34,6 +34,11 @@ class TypeMappingFlags:
     real_width: int = 4     # 4 or 8 (-r8)
     name_suffix: str = "_"  # trailing underscore for COMMON block names
     compiler: str = "gfortran"  # Fortran compiler (affects f2c_double width)
+    # Whether this conversion session shares memory with native Fortran
+    # (no converted PROGRAM unit → the executable still contains Fortran).
+    # Derived-type layout is then the Fortran compiler's ABI, so ALLOCATABLE
+    # components must mirror the compiler descriptor instead of f2c::arr.
+    mixed_build: bool = False
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -568,7 +573,7 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
     names (Fortran names are case-insensitive).
     """
-    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY
+    from src.cpp_ir.cpp_types import CppTemplateType, KIND_PTR_ARRAY, KIND_DESC_ARRAY
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
@@ -609,6 +614,26 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
         # (``array_extents=[]``) — the arr type itself carries the shape.
         from src.abi.types import type_to_string
         elem_name = type_to_string(cpp_elem)
+        if flags is not None and flags.mixed_build:
+            # Mixed build — the derived type's memory layout is the Fortran
+            # compiler's ABI, not an internal deepf2c choice: a native
+            # ALLOCATABLE component is a compiler array descriptor (64B
+            # gfortran / 88B ifx rank-1), and converted code addressing an
+            # array of this type (module variable, argument) steps elements
+            # at the Fortran stride.  An ``f2c::arr`` member (32/40B) shrinks
+            # the struct, so element i>=2 writes land inside the previous
+            # element's descriptor and corrupt it — the native caller's
+            # DEALLOCATE then frees a garbage pointer
+            # (gap_derived_type_alloc_array_elem).  ``f2c::fortran_array``
+            # is the byte-exact descriptor mirror (the same type module-level
+            # ALLOCATABLE arrays already use) and exposes the same
+            # operator()/resize/deallocate/slice API the lowering emits, so
+            # every existing member operation keeps its generated spelling.
+            desc_type = CppTemplateType(
+                kind=KIND_DESC_ARRAY,
+                name=fortran_descriptor_type_name(elem_name, len(extents)))
+            return CppStructMember(name=member.name.lower(), type=desc_type,
+                                   array_extents=[], init=None)
         arr_type = CppArrayType(
             element_type=cpp_elem,
             extents=["0"] * len(extents))

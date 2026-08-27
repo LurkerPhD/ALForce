@@ -150,6 +150,16 @@ class PassContext:
     # Empty means the global flags above apply to every file.
     file_flags: Dict[str, FileCompileFlags] = field(default_factory=dict)
 
+    # ── Session mode (produced by ModuleUsePass) ──
+    # Whether this conversion session keeps native Fortran in the executable
+    # (no converted PROGRAM unit — a native PROGRAM stays).  In a mixed build
+    # every derived-type layout must mirror the Fortran compiler ABI (its
+    # ALLOCATABLE components are compiler descriptors, not f2c::arr), and
+    # generated units may take Fortran-runtime symbol references.  Single
+    # authority for both consumers (TypeDeclPass struct layout, EmitPass
+    # F2C_MIXED_BUILD macro).
+    mixed_build: bool = False
+
     # ── Working directory ──
     work_dir: str = ".f2c_work"
     output_dir: str = ".f2c_output"

@@ -50,10 +50,19 @@ class ModuleUsePass(Pass):
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
                           "module_rename_map", "module_visibility", "global_symbols",
-                          "external_module_use", "external_struct_defs"}
+                          "external_module_use", "external_struct_defs",
+                          "mixed_build"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
+        # ── Session mode ──
+        # The conversion session's units are ctx.hir_units; a session that
+        # does NOT convert a PROGRAM unit keeps a native Fortran PROGRAM in
+        # the executable — the mixed build.  Single authority for the flag:
+        # TypeDeclPass mirrors derived-type layout to the Fortran ABI when it
+        # is set, and EmitPass derives the F2C_MIXED_BUILD macro from it.
+        ctx.mixed_build = not any(
+            hu.kind == HirUnitKind.PROGRAM for hu in ctx.hir_units)
         # ── Phase 1: Collect module-level variables from HIR ──
         h_units = ctx.hir_units
         module_vars, module_visibility = self._collect_module_vars(h_units, ctx)
@@ -651,9 +660,14 @@ class ModuleUsePass(Pass):
                 return ({}, {})
             mod_info = self._scan_module_file(
                 path, ctx, warn=True).get(mname, {})
+            # An external module's struct body is only ever used to reference
+            # a type the NATIVE Fortran compiler defines, so its layout must
+            # mirror the Fortran ABI regardless of session mode — mixed_build
+            # is the layout rule, not the conversion mode.
             flags = TypeMappingFlags(int_width=ctx.int_width,
                                      real_width=ctx.real_width,
-                                     compiler=ctx.fortran_compiler)
+                                     compiler=ctx.fortran_compiler,
+                                     mixed_build=True)
             exports: Dict[str, Any] = {}
             structs: Dict[str, CppStructDef] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
@@ -1057,7 +1071,7 @@ class ModuleUsePass(Pass):
                             f"'{path}' — its exports degrade to no type info")
             return result
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
-                                 compiler=ctx.fortran_compiler)
+                                 compiler=ctx.fortran_compiler, mixed_build=True)
         try:
             lexer = FortranLexer(text, path, free_format=is_free_format(path))
             tokens = lexer.tokenize()

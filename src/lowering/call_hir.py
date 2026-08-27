@@ -176,23 +176,6 @@ def _is_variable_substring(ea, ctx: LowerContext) -> bool:
     return not ctx.global_symbols.is_procedure(ea.name)
 
 
-def _callee_param_is_assumed_len(callee_params, i, a) -> bool:
-    """True when the callee dummy at index *i* is CHARACTER*(*) (assumed-length).
-
-    Distinct from ``callee_is_assumed_char`` (True for EVERY CHARACTER
-    dummy — fixed and assumed alike): this is the fixed-vs-assumed length
-    discriminator the substring by-reference path needs to choose the
-    hidden length (dummy's declared length vs the substring's own
-    hi-lo+1).  For an unknown callee the fallback declaration assumes
-    assumed-length, so True there too.
-    """
-    if callee_params and i < len(callee_params):
-        return bool(callee_params[i].is_assumed_char)
-    if not callee_params and getattr(a, 'arg_abi', '') == 'char_star':
-        return True
-    return False
-
-
 def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
     """Build wrapped ABI argument lists (visible + hidden) for a HirCall."""
     extra_stmts: List[CppStatement] = []
@@ -292,9 +275,7 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             is_bare_c_array=is_bare_c_array,
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
-            is_substr_lvalue=_is_variable_substring(ea, ctx),
-            callee_is_assumed_len=_callee_param_is_assumed_len(
-                callee_params, i, a))
+            is_substr_lvalue=_is_variable_substring(ea, ctx))
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1

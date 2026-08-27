@@ -53,7 +53,6 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
-                  callee_is_assumed_len: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -82,8 +81,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
-                               is_descriptor_view, is_substr_lvalue,
-                               callee_is_assumed_len)
+                               is_descriptor_view, is_substr_lvalue)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -170,7 +168,6 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_raw_ptr: bool = False,
                     is_descriptor_view: bool = False,
                     is_substr_lvalue: bool = False,
-                    callee_is_assumed_len: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -195,8 +192,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         # substrings by reference; a temporary copy would lose
         # INTENT(OUT) writes).  A const actual (INTENT(IN) variable) keeps
         # the temporary-copy path above — its callee is read-only.
-        substr_result = _wrap_char_star_substr(
-            arg_expr, char_len, callee_is_assumed_len)
+        substr_result = _wrap_char_star_substr(arg_expr)
         if substr_result is not None:
             wrapped, second_arg = substr_result
             return wrapped, extra_stmts, tc, second_arg
@@ -269,7 +265,7 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
     return wrapped, second_arg
 
 
-def _wrap_char_star_substr(arg_expr, char_len, callee_is_assumed_len=False):
+def _wrap_char_star_substr(arg_expr):
     """Wrap an addressable CHARACTER substring actual (s(lo:hi) /
     arr(i)(lo:hi)) by reference: pass the address of its first character
     (``&s(lo)``), so the callee writes directly into the parent's storage.
@@ -280,39 +276,47 @@ def _wrap_char_star_substr(arg_expr, char_len, callee_is_assumed_len=False):
     aliases exactly that region.  A temporary copy would destroy
     INTENT(OUT) writes when the temporary goes out of scope.
 
+    The hidden length slot carries the substring's OWN length,
+    ``LEN(s(lo:hi)) = hi-lo+1`` — not the dummy's declared length — for
+    BOTH fixed-length (CHARACTER(n)) and assumed-length (CHARACTER*(*))
+    dummies: verified against gfortran's -fdump-tree-original, which
+    passes ``&buf`` plus the actual's length for a fixed-length dummy
+    (``fill (&buf, 5)`` for BUF(1:5) into CHARACTER(14); variable bounds
+    lower to ``&line_buf[lo], MAX_EXPR<(hi-lo)+1, 0>``).  No compile-time
+    bound folding is required — the compilers do not distinguish constant
+    from variable bounds, nor matching from mismatched lengths (there is
+    no copy-in/copy-out on either compiler for an addressable substring
+    actual).  The bounds are constant-folded only to keep the emitted
+    length literal compact; runtime bounds emit ``hi-lo+1`` directly.
+
     Returns ``(wrapped, second_arg)``, or None when the substring cannot
-    be passed by reference (array slice / unknown bounds / fixed-length
-    dummy whose declared length differs from the substring length — the
-    caller keeps the temporary-copy path, matching Fortran copy-in for
-    length-mismatched substrings).
+    be passed by reference (array slice / unknown end bound ``s(lo:)`` —
+    the caller keeps the temporary-copy path).
     """
     if not isinstance(arg_expr, CppSubstringRef) or arg_expr.is_char_array:
         # Not a character substring (character-array slice) — no single
         # storage region to alias.
         return None
     if arg_expr.hi is None:
-        # s(lo:) — end bound unknown at compile time; keep the temp path.
+        # s(lo:) — end bound unknown; the substring length is
+        # LEN(s)-lo+1, which the lowered ref does not carry.  Keep the
+        # temp path.
         return None
-    if callee_is_assumed_len:
-        # Assumed-length dummy (CHARACTER*(*)): the hidden length is the
-        # substring's own length, LEN(s(lo:hi)) = hi-lo+1 (char_len is the
-        # actual's semantic length — the substring's PARENT length — and is
-        # not usable here).
-        lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
+    lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
+    lo_i = _const_int(arg_expr.lo)
+    hi_i = _const_int(arg_expr.hi)
+    if lo_i is not None and hi_i is not None:
+        # Constant bounds: emit the length as a literal (hi-lo+1).  For a
+        # length-matching actual this equals the dummy's declared length;
+        # for a mismatched one it is still the actual's length, matching
+        # the compilers (gfortran: `fill (&buf, 5)` for BUF(1:5) into a
+        # CHARACTER(14) dummy).
+        second_arg = CppLiteral(value=str(hi_i - lo_i + 1))
+    else:
+        # Variable bounds: the length is a runtime value, LEN(s(lo:hi)).
         second_arg = CppBinaryOp(
             left=CppBinaryOp(left=arg_expr.hi, op=" - ", right=lo),
             op=" + ", right=CppLiteral(value="1"))
-    else:
-        # Fixed-length dummy (CHARACTER(n)): pass by reference only when
-        # the substring length equals the dummy's declared length (char_len
-        # — the actual's ABI length slot, which the classifier fills from
-        # the dummy's declaration) — otherwise Fortran pads/truncates
-        # (copy-in), which the temp path already implements.
-        lo_i = _const_int(arg_expr.lo)
-        hi_i = _const_int(arg_expr.hi)
-        if lo_i is None or hi_i is None or hi_i - lo_i + 1 != char_len:
-            return None
-        second_arg = CppLiteral(value=str(char_len))
     wrapped = replace(arg_expr, address_mode=True)
     return wrapped, second_arg
 

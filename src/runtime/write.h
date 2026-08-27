@@ -1258,6 +1258,14 @@ inline void write_default_fp(FILE* fp, T val) {
             while (!is.empty() && is.back() == ' ') is.pop_back();
             fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
         }
+    } else if constexpr (std::is_same_v<T, f2c_i1>) {
+        // BYTE / INTEGER*1: 5-char field (gfortran/ifort I4 + leading
+        // separator space).  Must precede is_integral_v below: without a
+        // dedicated branch, int8_t would print through F2C_FMT_INTEGER,
+        // which widens to "%20ld" under F2C_INTEGER_IS_I8 — specifier
+        // vs (int) argument mismatch is UB (high register bits garbage →
+        // e.g. -1 printed as 4294967295).
+        fprintf(fp, " %4d", (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
         fprintf(fp, " %6d", (int)val);
@@ -1281,7 +1289,11 @@ inline void write_default_fp(FILE* fp, T val) {
             fprintf(fp, " %20ld", (long)(int64_t)val);
 #endif
         } else {
-            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+            // Sub-8-byte bare integrals: fixed %12d with an (int) argument.
+            // Never F2C_FMT_INTEGER here — under F2C_INTEGER_IS_I8 it widens
+            // to "%20ld", which mismatches the (int) argument (UB; the high
+            // register bits are undefined and garbage is printed).
+            fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
@@ -1370,6 +1382,9 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, "%c", val ? 'T' : 'F');
+    } else if constexpr (std::is_same_v<T, f2c_i1>) {
+        // BYTE / INTEGER*1: same 5-char field as write_default_fp.
+        fprintf(fp, " %4d", (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
         // INTEGER*8: 20-char field (matching gfortran list-directed)
         fprintf(fp, " %20ld", (long)(int64_t)val);
@@ -1385,7 +1400,10 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
             fprintf(fp, " %20ld", (long)(int64_t)val);
 #endif
         } else {
-            fprintf(fp, F2C_FMT_INTEGER, (int)val);
+            // Same fixed-width %12d as write_default_fp: F2C_FMT_INTEGER
+            // widens to "%20ld" under F2C_INTEGER_IS_I8 and mismatches the
+            // (int) argument (UB — garbage output, e.g. -1 as 4294967295).
+            fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
@@ -2452,6 +2470,8 @@ struct write_builder {
 #else
                 est = 21;  // " %20ld" = 21 chars total
 #endif
+            } else if constexpr (std::is_same<est_type, f2c_i1>::value) {
+                est = 5;  // " %4d" = 5 chars total
             } else if constexpr (std::is_same<est_type, f2c_i2>::value) {
                 est = 7;
             } else if constexpr (std::is_same<est_type, char>::value)
@@ -2626,6 +2646,8 @@ struct write_builder {
         } else if constexpr (std::is_same<col_type, f2c_logical>::value ||
                              std::is_same<col_type, f2c_l8>::value)
             col_pos += 2;
+        else if constexpr (std::is_same<col_type, f2c_i1>::value)
+            col_pos += 5;  // " %4d" = 5 chars total
         else if constexpr (std::is_same<col_type, f2c_i2>::value)
             col_pos += 7;
         else if constexpr (std::is_same<col_type, f2c_real>::value)

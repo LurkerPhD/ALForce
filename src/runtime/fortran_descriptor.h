@@ -129,6 +129,32 @@ struct fortran_array {
     // ── Typed accessors ─────────────────────────────────────────
     T* base() const { return static_cast<T*>(_data_ptr()); }
 
+    // ── Element addressing ──────────────────────────────────────
+    // A native-Fortran descriptor records its element byte size in the
+    // ``span`` (gfortran) / ``elem_len`` (ifx) field — the ONLY authority
+    // for the element stride.  ``sizeof(T)`` is the size of the C++ view
+    // struct and can DIFFER from the native span: a derived type whose
+    // components include ALLOCATABLE/POINTER descriptors has
+    // ``sizeof(T) = 296`` while gfortran's span is 440 (each component
+    // descriptor is 72 bytes vs f2c::arr's 32), so every element address
+    // must be computed in bytes off the recorded span, never with
+    // ``sizeof(T)`` pointer arithmetic.
+    ptrdiff_t _elem_span() const {
+#ifdef F2C_ABI_IFORT
+        return static_cast<ptrdiff_t>(elem_len);
+#else
+        return span;
+#endif
+    }
+    // Byte-correct element pointer: data + flat_off * span.  For a
+    // descriptor whose span happens to equal sizeof(T) this degenerates to
+    // ``base() + flat_off`` — the arithmetic is identical either way, so a
+    // single byte-based implementation covers both.
+    T* _elem_ptr(ptrdiff_t flat_off) const {
+        return reinterpret_cast<T*>(
+            static_cast<char*>(_data_ptr()) + flat_off * _elem_span());
+    }
+
     ptrdiff_t size() const {
         ptrdiff_t n = 1;
         for (int k = 0; k < Rank; ++k) n *= _extent(k);
@@ -188,11 +214,12 @@ struct fortran_array {
 
     // Whole-array assignment: me(:,:) = v  →  me.fill(v).
     // A directly-allocated module array is contiguous column-major storage,
-    // so base()[0 .. size()-1] covers every element in Fortran order.
+    // so element i is at flat offset i — addressed in bytes off the
+    // descriptor's own span (never sizeof(T)) so derived-type elements
+    // whose native size differs from the C++ view stride are still hit.
     void fill(const T& v) {
-        T* b = base();
         ptrdiff_t n = size();
-        for (ptrdiff_t i = 0; i < n; ++i) b[i] = v;
+        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = v;
     }
 
     // ── Whole-array materialization into a contiguous f2c::arr ──
@@ -215,7 +242,7 @@ struct fortran_array {
             ptrdiff_t off = 0;
             for (int k = 0; k < Rank; ++k)
                 off += (idx[k] - _lbound(k)) * _stride_elems(k);
-            dst[n++] = base()[off];
+            dst[n++] = *_elem_ptr(off);
             int k = 0;
             while (k < Rank) {
                 idx[k] += 1;
@@ -305,7 +332,7 @@ struct fortran_array {
                     int d = _dim[k];
                     off += (idx[d] - _arr->_lbound(d)) * _arr->_stride_elems(d);
                 }
-                fn(_arr->base() + off);
+                fn(_arr->_elem_ptr(off));
                 int k = 0;
                 while (k < R) {
                     int d = _dim[k];
@@ -389,10 +416,15 @@ struct fortran_array {
                 long long total = 1;
                 for (int k = 0; k < R; ++k) total *= dims[k];
                 if (last - first + 1 != total) contig = false;
-                if (contig) {
+                // A non-owning view addresses elements with sizeof(T), so
+                // it aliases the storage byte-exactly only when the
+                // descriptor's own span matches the C++ view size; a
+                // derived-type element whose native span differs (e.g. 440
+                // vs 296) must copy, addressed byte-wise by _each below.
+                if (contig && _arr->_elem_span() == (ptrdiff_t)sizeof(T)) {
                     std::array<int, R> lbs;
                     for (int k = 0; k < R; ++k) lbs[k] = _start[k];
-                    return arr<T, R>(_arr->base() + first, dims, lbs);
+                    return arr<T, R>(_arr->_elem_ptr(first), dims, lbs);
                 }
             }
             arr<T, R> result(dims);
@@ -637,10 +669,10 @@ struct fortran_array {
     // descriptor's own stride-0 (the historical dedicated 1-arg overload's
     // semantics) — runtime-internal fill idiom ``result(++out)``.
     T& operator()(int i1) {
-        return base()[(i1 - _lbound(0)) * _stride_elems(0)];
+        return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
     }
     const T& operator()(int i1) const {
-        return base()[(i1 - _lbound(0)) * _stride_elems(0)];
+        return *_elem_ptr((i1 - _lbound(0)) * _stride_elems(0));
     }
 
     // Fortran-style 1-based element access: one variadic template replaces
@@ -654,7 +686,7 @@ struct fortran_array {
         ptrdiff_t off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
             off += (is[d] - _lbound(d)) * _stride_elems(d);
-        return base()[off];
+        return *_elem_ptr(off);
     }
     template<typename... I,
              std::enable_if_t<(sizeof...(I) >= 2) && (sizeof...(I) == Rank)
@@ -664,7 +696,7 @@ struct fortran_array {
         ptrdiff_t off = 0;
         for (int d = 0; d < (int)sizeof...(I); ++d)
             off += (is[d] - _lbound(d)) * _stride_elems(d);
-        return base()[off];
+        return *_elem_ptr(off);
     }
 
     // ── Public accessors mirroring f2c::arr's spelling ──────────────

@@ -223,10 +223,24 @@ def is_convert_only(name: str) -> bool:
 
 
 def load_blacklist() -> dict[str, set[str]]:
+    """Load blacklist.json, merging the ``common`` group into both compiler
+    groups.
+
+    blacklist.json has three groups: ``gfortran`` / ``ifort`` (the test is
+    SKIPped for that compiler) and ``common`` (SKIPped for ALL configs).
+    ``common`` is folded into both compiler groups here, so every consumer
+    that reads ``bl['gfortran']``/``bl['ifort']`` automatically gets the
+    common semantics; ``common`` is kept as its own key too (the full-table
+    sync uses the union across groups to mark a test blacklisted anywhere).
+    """
     if not BLACKLIST_PATH.exists():
         return {}
-    with BLACKLIST_PATH.open() as f:
-        return {k: set(v) for k, v in json.load(f).items()}
+    bl = {k: set(v) for k, v in json.load(BLACKLIST_PATH.open()).items()}
+    common = bl.pop('common', set())
+    for fc in ('gfortran', 'ifort'):
+        bl.setdefault(fc, set()).update(common)
+    bl['common'] = common
+    return bl
 
 
 def intel_env() -> dict:
@@ -385,11 +399,9 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # holds the stems actually built.
     _prune_gen_dirs(build_dir, set(active))
 
-    # blacklist by target kind
-    todo = [t for t in active
-            if t not in set.union(*(blacklist.get(k, set())
-                                    for k in ('convert', 'build', 'diff')))
-            and t not in bl]
+    # blacklist: bl already has common merged into gfortran/ifort (see
+    # load_blacklist), so any blacklisted test is skipped here.
+    todo = [t for t in active if t not in bl]
     skip_extra = [t for t in active if t not in todo]
     for t in skip_extra:
         r = RunResult(t, fc, int8, SKIP, detail='blacklisted')

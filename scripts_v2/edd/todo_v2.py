@@ -365,8 +365,11 @@ def sync_with_results(entries: list[Entry], results: list,
     *known_tests*: ``{test: kind}`` for every discovered test.
     *results*: RunResult-like objects (``status`` / ``config`` attrs).
     """
-    # Per-test outcome from real results (SKIP/NOT_FOUND are not real
-    # outcomes — blacklisting decides those).
+    # Per-test outcome from real results.  SKIP/NOT_FOUND are not real
+    # outcomes: a SKIP is a blacklisted config (carries no signal) and
+    # NOT_FOUND is a deleted test.  A test whose EVERY config is SKIPped
+    # (common blacklist) has no real outcome → it is not in ``outcome`` and
+    # falls through to the blacklist branch below.
     by_test: dict[str, list] = {}
     for r in results:
         by_test.setdefault(r.test, []).append(r)
@@ -404,6 +407,11 @@ def sync_with_results(entries: list[Entry], results: list,
                     e.fail_type = fails[0].status
                     e.configs = sorted({r.config for r in fails})
         elif t in blacklist_tests:
+            # Reached only when t has NO real outcome above — i.e. every
+            # config was SKIPped (common blacklist) or NOT_FOUND.  A test
+            # blacklisted on one compiler but with a real PASS/FAIL on
+            # another is handled by the `outcome` branch above (open/done
+            # per the real result), so it never lands here.
             e.status = 'skip'
         else:
             continue  # test no longer exists — drop its entry
@@ -435,14 +443,11 @@ def apply_incremental_results(entries: list[Entry], results: list,
       - PASS on ``config`` removes that config from the entry's
         remaining-failure ``configs``; when ``configs`` becomes empty the
         entry moves to ``done`` and ``fail_type`` is cleared.
-      - non-PASS on ``config`` re-opens an OPEN entry (or keeps it open),
-        records the config and the failing status.  A DONE entry is never
-        reopened by an incremental run: incremental runs often happen
-        under the fixer's experimental, uncommitted src/ state, and a
-        done entry's authority is the full-table rebuild
-        (:func:`sync_with_results`, run by the TDD full-regression gate)
-        — reopening would re-dispatch a fixed stem that has nothing left
-        to change and loop forever.
+      - non-PASS on ``config`` re-opens the entry (open or done), records
+        the config and the failing status.  A done entry is reopened like
+        any other: ``test.py run`` is the source of truth for current
+        results, so a regression of a previously-fixed stem must surface
+        in the table instead of being silently swallowed.
       - SKIP on ``config`` (blacklisted) drops that config from
         ``configs`` too — the runner SKIPs it unconditionally, so it can
         never be fixed by src/ and must not block the entry (sizeRev:
@@ -493,16 +498,15 @@ def apply_incremental_results(entries: list[Entry], results: list,
                 e.status = 'done'
                 e.fail_type = 'OTHER'
         else:
-            # A done entry's authority is the full-regression sync
-            # (sync_with_results, run by the TDD gate).  An incremental
-            # run often happens under the fixer's experimental, uncommitted
-            # src/ state (e.g. a proxy fix being probed), so a failure here
-            # must NOT reopen a done entry — reopening would re-dispatch a
-            # fixed stem that has nothing left to change, looping forever
-            # (observed: a committed fix was reopened by a probe run and
-            # every retry failed with "no src/ changes found").
-            if e.status == 'done':
-                continue
+            # A failing config re-opens the entry — whether it was open or
+            # done.  done is not a seal against regression: test.py run is
+            # the source of truth for current results, and a done entry
+            # whose test now fails must be re-dispatched (a regression of a
+            # previously-fixed stem).  The death-loop this historically
+            # guarded against (a committed fix re-opened by a probe run
+            # under experimental src/) is handled elsewhere by checking the
+            # fix commit's existence (_entry_fix_committed) — not by
+            # suppressing regressions here.
             if cfg not in e.configs:
                 e.configs.append(cfg)
             e.status = 'open'

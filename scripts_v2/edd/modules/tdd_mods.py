@@ -45,15 +45,38 @@ def _dispatchable_open(entries) -> todo_v2.Entry | None:
     """
     known = set(runner.discover_tests())
     blacklist = runner.load_blacklist()
-    bl_all = set().union(*blacklist.values()) if blacklist else set()
+    # Per-config blacklist: a config's compiler group is the authority on
+    # whether THAT config of THIS test is untouchable.  A test listed under
+    # 'gfortran' is SKIPped on gfortran configs; under 'ifort' on ifort
+    # configs.  An entry is only undispatchable when EVERY remaining
+    # failing config's compiler blacklist contains the test — a real DIFF
+    # on a non-blacklisted config must still reach the agent.  (The
+    # historical union-of-all-groups check wrongly skipped entries that
+    # were blacklisted on one compiler while genuinely failing on another.)
+    bl_by_compiler = {
+        fc: set(group) for fc, group in (blacklist or {}).items()
+        if fc in ('gfortran', 'ifort')}
     for e in entries:
         if e.status == 'open' \
                 and e.fail_type != runner.FORTRAN_BUILD_FAIL \
                 and (e.kind not in todo_v2.MANAGED_KINDS
-                     or (e.test or e.id) in known) \
-                and (e.test or e.id) not in bl_all:
+                     or (e.test or e.id) in known):
+            test = e.test or e.id
+            # A config is unreachable when its compiler's blacklist group
+            # lists this test.  Skip only when EVERY remaining failing
+            # config is unreachable — otherwise the entry is fixable and
+            # must be dispatched (regressions included).
+            unreachable = [cfg for cfg in e.configs
+                           if test in bl_by_compiler.get(_compiler(cfg), set())]
+            if e.configs and len(unreachable) == len(e.configs):
+                continue
             return e
     return None
+
+
+def _compiler(cfg: str) -> str:
+    """Extract the compiler from a config name ('i4_gfortran' → 'gfortran')."""
+    return cfg.rsplit('_', 1)[-1]
 
 
 def has_open_entry(ctx) -> bool:

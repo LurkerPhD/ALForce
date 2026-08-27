@@ -140,19 +140,31 @@ def verify_test_passes_fortran(test_name: str) -> bool:
 
 
 def verify_regression(entry, jobs: int | None = None) -> bool:
-    """Run the entry's test on ALL 4 configs; True when every config PASSes.
+    """Run the entry's test on all 4 configs; True when every NON-BLACKLISTED
+    config PASSes.
 
-    *entry* is a todo_v2.Entry.  Per user decision, a fix is only accepted
-    when the test passes on the full config matrix (ifort+gfortran × i4/i8),
-    not just on the configs that originally failed.
+    A blacklisted config is SKIPped by the runner unconditionally — it can
+    never be fixed by src/ and must not fail the verification (otherwise a
+    test blacklisted on one compiler could never be accepted, the sizeRev
+    death loop).  The remaining non-blacklisted configs are judged strictly:
+    a fix is accepted only when they all PASS.
     """
     test = entry.test or entry.id
     log.action(f"run {test} (all 4 configs) ...", action=Action.INFO)
     results = runner.run_all([test], jobs=jobs)
-    ok = all(r.status == runner.PASS for r in results)
+    # Configs whose compiler's blacklist group lists this test are SKIPped
+    # by the runner and carry no signal — exclude them from the verdict.
+    # load_blacklist already merges common into both compiler groups.
+    blacklist = runner.load_blacklist() or {}
+    bl_gfortran = blacklist.get('gfortran', set())
+    bl_ifort = blacklist.get('ifort', set())
+    relevant = [r for r in results
+                if not (r.fc == 'gfortran' and test in bl_gfortran)
+                and not (r.fc == 'ifort' and test in bl_ifort)]
+    ok = all(r.status == runner.PASS for r in relevant)
     log.raw(f"    {count.test_summary(results)}")
     if ok:
-        log.action(f"{test} PASSES on all 4 configs", action=Action.OK)
+        log.action(f"{test} PASSES on all relevant configs", action=Action.OK)
     else:
         log.action(f"{test} still failing", action=Action.FAIL)
     return ok
@@ -196,6 +208,9 @@ def sync_todo_v2_from_results(results, todo_path: Path | None = None) -> None:
                    action=Action.WARN)
         return
     known = {t: runner.classify_test(t) for t in runner.discover_tests()}
+    # Only the common group marks a test unfixable on EVERY config — a
+    # test blacklisted on one compiler but genuinely failing on another is
+    # judged by its real results, never wholesale-skipped.
     bl_all = set().union(*runner.load_blacklist().values())
     entries = todo_v2.sync_with_results(entries, results, known, bl_all)
     todo_v2.write(todo_path, entries)

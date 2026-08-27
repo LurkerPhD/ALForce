@@ -465,6 +465,60 @@ public:
         return fstring_view(const_cast<char*>(data_), end);
     }
 
+    // ── Concatenation: s1 // s2 ──
+    // Mirrors the fstring<N> operator+ family.  Fortran concatenation uses
+    // the full declared length of each operand — for an assumed-length
+    // dummy the view's len_ IS the actual argument's LEN — and the result
+    // is a std::string.  The generated code mixes views with std::string
+    // literals (lowering wraps CHARACTER literals in std::string(...)) and
+    // with fixed-length fstring<N>/fstring<M> locals, so the std::string /
+    // fstring<N> operand types are the ones the lowering emits
+    // (gap_char_view_concat / gap_char_view_concat_variant).  There is no
+    // const char* overload: the lowering never emits a raw pointer operand
+    // (string literals are wrapped in std::string(...)), and accepting one
+    // would silently bind fstring_dyn/fortran_char through their implicit
+    // operator const char*() and truncate at internal NUL bytes.
+    std::string operator+(const fstring_view& other) const {
+        std::string result(data(), len_);
+        result.append(other.data(), other.len_);
+        return result;
+    }
+
+    std::string operator+(const std::string& b) const {
+        std::string result(data(), len_);
+        result += b;
+        return result;
+    }
+
+    std::string operator+(char b) const {
+        std::string result(data(), len_);
+        result += b;
+        return result;
+    }
+
+    // Cross-type with fixed-length fstring<M> (CHARACTER*(*) // CHARACTER*n).
+    // Like the comparison family below, uses M directly rather than the
+    // implicit const char* conversion (fstring<N> would bind through it and
+    // strlen over non-null-terminated storage is undefined behavior).
+    template<size_t M>
+    std::string operator+(const fstring<M>& b) const {
+        std::string result(data(), len_);
+        result.append(b.data(), M);
+        return result;
+    }
+
+    friend std::string operator+(const std::string& a, const fstring_view& b) {
+        std::string result(a);
+        result.append(b.data(), b.len());
+        return result;
+    }
+
+    friend std::string operator+(char a, const fstring_view& b) {
+        std::string result(1, a);
+        result.append(b.data(), b.len());
+        return result;
+    }
+
     // ── Substring: s(i:j) ──
     std::string substr(size_t i, size_t j) const {
         // i, j are 1-based, inclusive
@@ -1790,6 +1844,19 @@ template<size_t N>
 inline f2c_integer system(f2c::fstring<N>& cmd) {
     std::string cmd_str = cmd.to_string();
     return static_cast<f2c_integer>(std::system(cmd_str.c_str()));
+}
+
+// ── Free concatenation operators ────────────────────────────────
+// fstring<N> // fstring_view (fixed-length CHARACTER*n concatenated with an
+// assumed-length CHARACTER*(*) dummy).  Uses M directly — never the implicit
+// const char* conversion of fstring<N> (strlen over non-null-terminated
+// storage is undefined behavior; same rationale as the fstring<N> <cmp>
+// fstring_view free operators below).
+template<size_t N>
+inline std::string operator+(const fstring<N>& fs, const fstring_view& v) {
+    std::string result(fs.data(), N);
+    result.append(v.data(), v.len());
+    return result;
 }
 
 // ── Free comparison operators: const char* <cmp> fstring<N> ─────

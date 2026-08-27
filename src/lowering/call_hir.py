@@ -20,6 +20,7 @@ from src.cpp_ir.expressions import (
     CppBinaryOp, CppF2CArg, CppFortranArrayRef,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType as _CppArrType
+from src.hir.nodes import HirSubstringRef
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
@@ -148,6 +149,50 @@ def _callee_param_is_char(callee_params, i, a) -> bool:
         return True
     return False
 
+
+def _is_variable_substring(ea, ctx: LowerContext) -> bool:
+    """True when *ea* is a HIR variable-substring reference.
+
+    A variable substring s(lo:hi) (or arr(i)(lo:hi)) is an addressable
+    lvalue — a contiguous region of the parent's own storage and a
+    definable actual argument — so the ABI passes it by reference (the
+    callee's writes land in the parent; a temporary copy would lose
+    INTENT(OUT) writes).  The base name must resolve to a VARIABLE, not a
+    procedure: ``f(x)(1:5)`` lowers to the same HirSubstringRef shape
+    (name = procedure, args in ``indices``) but is an rvalue — it keeps
+    the temporary-copy path.  Member-chain substrings (``target`` set)
+    are excluded: their lowered CppSubstringRef carries a flattened base.
+    """
+    if not isinstance(ea, HirSubstringRef):
+        return False
+    if ea.start is None:
+        return False
+    if not ea.name:
+        return False
+    if getattr(ea, 'target', None) is not None:
+        return False
+    if getattr(ea, 'step', None) is not None:
+        return False
+    return not ctx.global_symbols.is_procedure(ea.name)
+
+
+def _callee_param_is_assumed_len(callee_params, i, a) -> bool:
+    """True when the callee dummy at index *i* is CHARACTER*(*) (assumed-length).
+
+    Distinct from ``callee_is_assumed_char`` (True for EVERY CHARACTER
+    dummy — fixed and assumed alike): this is the fixed-vs-assumed length
+    discriminator the substring by-reference path needs to choose the
+    hidden length (dummy's declared length vs the substring's own
+    hi-lo+1).  For an unknown callee the fallback declaration assumes
+    assumed-length, so True there too.
+    """
+    if callee_params and i < len(callee_params):
+        return bool(callee_params[i].is_assumed_char)
+    if not callee_params and getattr(a, 'arg_abi', '') == 'char_star':
+        return True
+    return False
+
+
 def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
     """Build wrapped ABI argument lists (visible + hidden) for a HirCall."""
     extra_stmts: List[CppStatement] = []
@@ -246,7 +291,10 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             is_descriptor_view=is_descriptor_view,
             is_bare_c_array=is_bare_c_array,
             callee_is_assumed_char=callee_is_assumed_char,
-            is_const_lvalue=is_const_lvalue)
+            is_const_lvalue=is_const_lvalue,
+            is_substr_lvalue=_is_variable_substring(ea, ctx),
+            callee_is_assumed_len=_callee_param_is_assumed_len(
+                callee_params, i, a))
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1

@@ -189,7 +189,13 @@ class CppF2CArg(CppExpression):
     @staticmethod
     def _is_double_literal_expr(e) -> bool:
         """True if e is a bare DOUBLE PRECISION literal (CppLiteral with
-        lit_type "DOUBLE", e.g. 0.5D0 → CppLiteral("0.5", lit_type="DOUBLE"))."""
+        lit_type "DOUBLE", e.g. 0.5D0 → CppLiteral("0.5", lit_type="DOUBLE"))
+        or a negated one (-0.5D0 → CppUnaryOp("-", ...)).  Negated DOUBLE
+        literals lower through CppUnaryOp, so without this the i8 ABI
+        temporary would be 8 bytes while the callee reads a 16-byte
+        f2c_double (high bytes uninitialized — gap_char_substr_out_arg)."""
+        if isinstance(e, CppUnaryOp):
+            return e.op == "-" and CppF2CArg._is_double_literal_expr(e.operand)
         return isinstance(e, CppLiteral) and e.lit_type == "DOUBLE"
 
 
@@ -368,6 +374,18 @@ class CppSubstringRef(CppExpression):
                                          # (``dimension(0:9)`` → 0) — the flat
                                          # offset ``base[lo - lb]`` matches the
                                          # scalar-subscript path
+    address_mode: bool = False           # True → render the ADDRESS of the
+                                         # substring's first character
+                                         # (``&s(lo)``) instead of the substring
+                                         # value (``s.substr(lo, hi)``).  A
+                                         # variable substring is a contiguous
+                                         # region of its parent's own storage,
+                                         # so the ABI passes it by reference —
+                                         # the callee's fstring<N>& deref
+                                         # aliases exactly that region (Fortran
+                                         # passes variable substrings by
+                                         # reference; a temporary copy would
+                                         # lose INTENT(OUT) writes).
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -415,6 +433,12 @@ class CppSubstringRef(CppExpression):
                     return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
                 return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
             return prefix
+        if self.address_mode:
+            # Address of the substring's first character (1-based).  The
+            # substring is a contiguous region of the parent's storage, so
+            # ``&s(lo)`` aliases it — the ABI passes variable substrings by
+            # reference and the callee's fstring<N>& deref writes the parent.
+            return f"&{prefix}({lo_s})"
         if lo_s and hi_s:
             return f"{prefix}.substr({lo_s}, {hi_s})"
         elif lo_s:

@@ -10,13 +10,14 @@ Architecture audit N-4: extracted from ``src/lowering/call_hir.py``.
 """
 
 from __future__ import annotations
+from dataclasses import replace
 from typing import List, Optional, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppDataRef, CppAddrOf, CppF2CArg,
     CppReinterpretCast, CppVariableRef, CppLiteral,
     CppFunctionCall, CppMethodCall, CppStringLiteral,
-    CppSliceRef,
+    CppSliceRef, CppSubstringRef, CppBinaryOp,
 )
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppPointerType
@@ -51,6 +52,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   is_bare_c_array: bool = False,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
+                  is_substr_lvalue: bool = False,
+                  callee_is_assumed_len: bool = False,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -79,7 +82,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
-                               is_descriptor_view)
+                               is_descriptor_view, is_substr_lvalue,
+                               callee_is_assumed_len)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -165,6 +169,8 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_bare_c_array: bool = False,
                     is_raw_ptr: bool = False,
                     is_descriptor_view: bool = False,
+                    is_substr_lvalue: bool = False,
+                    callee_is_assumed_len: bool = False,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -182,6 +188,20 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
             arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
             is_bare_c_array, is_raw_ptr, is_descriptor_view)
         return wrapped, extra_stmts, tc, second_arg
+    if is_substr_lvalue and not is_const_lvalue:
+        # Addressable variable substring actual (s(lo:hi) / arr(i)(lo:hi)):
+        # pass the address of its first character so the callee writes
+        # directly into the parent's storage (Fortran passes variable
+        # substrings by reference; a temporary copy would lose
+        # INTENT(OUT) writes).  A const actual (INTENT(IN) variable) keeps
+        # the temporary-copy path above — its callee is read-only.
+        substr_result = _wrap_char_star_substr(
+            arg_expr, char_len, callee_is_assumed_len)
+        if substr_result is not None:
+            wrapped, second_arg = substr_result
+            return wrapped, extra_stmts, tc, second_arg
+        # Fall through: not an addressable character substring after all
+        # (array slice / unknown bounds) — keep the temporary-copy path.
     return _wrap_char_star_temp(
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
 
@@ -247,6 +267,64 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
         # empty-string case stays correct.
         second_arg = CppMethodCall(target=arg_expr, method="size", args=[])
     return wrapped, second_arg
+
+
+def _wrap_char_star_substr(arg_expr, char_len, callee_is_assumed_len=False):
+    """Wrap an addressable CHARACTER substring actual (s(lo:hi) /
+    arr(i)(lo:hi)) by reference: pass the address of its first character
+    (``&s(lo)``), so the callee writes directly into the parent's storage.
+
+    A variable substring is a contiguous region of its parent's storage
+    and a definable actual argument — gfortran/ifort pass its address, and
+    the callee's ``fstring<N>&`` deref (plain ``char data_[N]`` layout)
+    aliases exactly that region.  A temporary copy would destroy
+    INTENT(OUT) writes when the temporary goes out of scope.
+
+    Returns ``(wrapped, second_arg)``, or None when the substring cannot
+    be passed by reference (array slice / unknown bounds / fixed-length
+    dummy whose declared length differs from the substring length — the
+    caller keeps the temporary-copy path, matching Fortran copy-in for
+    length-mismatched substrings).
+    """
+    if not isinstance(arg_expr, CppSubstringRef) or arg_expr.is_char_array:
+        # Not a character substring (character-array slice) — no single
+        # storage region to alias.
+        return None
+    if arg_expr.hi is None:
+        # s(lo:) — end bound unknown at compile time; keep the temp path.
+        return None
+    if callee_is_assumed_len:
+        # Assumed-length dummy (CHARACTER*(*)): the hidden length is the
+        # substring's own length, LEN(s(lo:hi)) = hi-lo+1 (char_len is the
+        # actual's semantic length — the substring's PARENT length — and is
+        # not usable here).
+        lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
+        second_arg = CppBinaryOp(
+            left=CppBinaryOp(left=arg_expr.hi, op=" - ", right=lo),
+            op=" + ", right=CppLiteral(value="1"))
+    else:
+        # Fixed-length dummy (CHARACTER(n)): pass by reference only when
+        # the substring length equals the dummy's declared length (char_len
+        # — the actual's ABI length slot, which the classifier fills from
+        # the dummy's declaration) — otherwise Fortran pads/truncates
+        # (copy-in), which the temp path already implements.
+        lo_i = _const_int(arg_expr.lo)
+        hi_i = _const_int(arg_expr.hi)
+        if lo_i is None or hi_i is None or hi_i - lo_i + 1 != char_len:
+            return None
+        second_arg = CppLiteral(value=str(char_len))
+    wrapped = replace(arg_expr, address_mode=True)
+    return wrapped, second_arg
+
+
+def _const_int(expr) -> Optional[int]:
+    """The int value of a CppLiteral integer expression, else None."""
+    if isinstance(expr, CppLiteral):
+        try:
+            return int(expr.value)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _wrap_char_star_temp(arg_expr, temp_counter, char_len,

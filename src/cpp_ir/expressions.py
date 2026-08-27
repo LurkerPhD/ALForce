@@ -367,6 +367,10 @@ class CppSubstringRef(CppExpression):
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
     fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
+    flat_0based_indices: bool = False    # True → indices is ONE already-flattened
+                                         # 0-based column-major subscript (a bare
+                                         # C array element) — render arr[idx] with
+                                         # no -1 (the lowering did the 1→0 shift)
     raw_array_elem: str = ""             # fixed-size member slice: base is a raw
                                          # C array ``T member[N]`` (no .slice()) —
                                          # render f2c::raw_array_slice<T>(base, ...)
@@ -408,6 +412,11 @@ class CppSubstringRef(CppExpression):
             idx_strs = [idx.render(emit_type) for idx in self.indices]
             if self.fortran_style_indices:
                 prefix = f"{sn}({', '.join(idx_strs)})"
+            elif self.flat_0based_indices:
+                # Bare external-module C array: the lowering already
+                # flattened the multi-dim indices into one 0-based
+                # column-major subscript — use it as-is.
+                prefix = f"{sn}[{idx_strs[0]}]"
             else:
                 # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
                 c_indices = [f"({s}) - 1" for s in idx_strs]
@@ -474,6 +483,10 @@ class CppSubstringWrite(CppExpression):
     value: CppExpression = None
     indices: List[CppExpression] = field(default_factory=list)
     fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
+    flat_0based_indices: bool = False    # True → indices is ONE already-flattened
+                                         # 0-based column-major subscript (a bare
+                                         # C array element) — render arr[idx] with
+                                         # no -1 (the lowering did the 1→0 shift)
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -494,6 +507,11 @@ class CppSubstringWrite(CppExpression):
                 # character array element: the runtime wrappers only expose
                 # `operator()` here.
                 prefix = f"{base}({', '.join(idx_strs)})"
+            elif self.flat_0based_indices:
+                # Bare external-module C array: the lowering already
+                # flattened the multi-dim indices into one 0-based
+                # column-major subscript — use it as-is.
+                prefix = f"{base}[{idx_strs[0]}]"
             else:
                 # 1D character array element: flat 0-based `[]` access.
                 prefix = f"{base}[({idx_strs[0]}) - 1]"

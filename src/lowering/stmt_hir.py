@@ -626,12 +626,37 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         # arr[i-1] (gap_char_arr_elem_substr_clear / gap_module_char_substr_index).
         mod = ""
         fortran_style = False
+        flat_0based = False
         ext_info = external_module_var_info(
             raw_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name)
         if ext_info is not None and is_descriptor_view(ext_info.get("cpp_type")):
             mod = ext_info["module"]
             fortran_style = True
+        elif ext_info is not None and is_bare_array_view(
+                ext_info.get("cpp_type")):
+            # USE-imported external-module EXPLICIT-shape array is flat
+            # column-major C storage (``extern T name[N1 * N2]``, no
+            # ``operator()``): a multi-dim element substring write must
+            # subscript the flat storage with a flattened column-major
+            # index, exactly like the plain-subscript paths
+            # (``_flatten_adj``) — never ``arr(i, j)``, which does not
+            # compile (gap_char2d_substr_assign).  The flattened 0-based
+            # single index is passed through with ``flat_0based`` so
+            # CppSubstringWrite renders ``arr[idx]`` (no extra -1), the
+            # same form as the plain element read below.  1-D elements
+            # stay untouched (single index, no flattening needed).
+            cat = ext_info["cpp_type"]
+            if len(idx_exprs) > 1:
+                _ext = list(cat.extents or [])
+                _lbs = list(cat.lower_bounds or ["1"] * len(_ext))
+                _adj = []
+                for _k, _ie in enumerate(idx_exprs):
+                    _lb = _lbs[_k] if _k < len(_lbs) else "1"
+                    _adj.append(CppLiteral(
+                        value=f"({_ie.render()} - {_lb})"))
+                idx_exprs = _flatten_adj(_adj, _ext)
+                flat_0based = True
         # An omitted upper bound (Fortran s(lo:)) runs to the end of the
         # element — resolve it to the element's declared length, mirroring
         # the plain-string branch in _lower_simple_substring_assign.  Using
@@ -639,6 +664,9 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         if tgt.end is None:
             if fortran_style or len(idx_exprs) > 1:
                 elem = CppFortranArrayRef(
+                    name=raw_name, module_name=mod, indices=idx_exprs)
+            elif flat_0based:
+                elem = CppArrayRef(
                     name=raw_name, module_name=mod, indices=idx_exprs)
             else:
                 elem = CppArrayRef(
@@ -649,7 +677,8 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
         return [CppExprStmt(expr_obj=_CppSubstringWrite(
             name=raw_name, module_name=mod, lo=lo, hi=hi, value=val,
-            indices=idx_exprs, fortran_style_indices=fortran_style))]
+            indices=idx_exprs, fortran_style_indices=fortran_style,
+            flat_0based_indices=flat_0based))]
     return _lower_simple_substring_assign(
         stmt, tgt, ctx, lo, hi, lo_s, hi_s)
 

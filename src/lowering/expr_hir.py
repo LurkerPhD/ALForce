@@ -1298,6 +1298,26 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     indices = [lower_expr(idx, ctx) for idx in expr.indices if idx is not None]
     indices = [i for i in indices if i is not None]
 
+    # A USE-imported external-module EXPLICIT-shape (bare C array) multi-dim
+    # character element substring arr(i, j)(lo:hi): the flat column-major
+    # storage (``extern T name[N1 * N2]``) has no ``operator()``, so the
+    # indices must flatten into a single 0-based column-major subscript —
+    # the exact mirror of the write path (_lower_substring_assign) and the
+    # plain-subscript paths (_lower_cstyle_ref's _flatten_adj).  The flag
+    # tells CppSubstringRef to use the subscript as-is (no -1).
+    flat_0based = False
+    if ext_info is not None and is_bare_array_view(ext_cpp_type) \
+            and len(indices) > 1:
+        _ext = list(ext_cpp_type.extents or [])
+        _lbs = list(ext_cpp_type.lower_bounds or ["1"] * len(_ext))
+        _adj = []
+        for _k, _idx in enumerate(indices):
+            _lb = _lbs[_k] if _k < len(_lbs) else "1"
+            _adj.append(CppLiteral(
+                value=f"({_idx.render()} - {_lb})"))
+        indices = _flatten_adj(_adj, _ext)
+        flat_0based = True
+
     # Use cpp_name from DeclResolutionPass if available; external-module vars
     # keep their defining-module name + mangling via module_name.
     if ext_info is not None:
@@ -1315,7 +1335,8 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                                hi=hi, step=step, is_char_array=False,
                                indices=indices,
-                               fortran_style_indices=fortran_style_indices)
+                               fortran_style_indices=fortran_style_indices,
+                               flat_0based_indices=flat_0based)
     if is_char_arr and lo is not None:
         # Character-element array accessed via substring: y(1:1)
         # For assumed-size char arrays (raw pointer), deref as y[lo-1].

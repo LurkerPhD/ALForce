@@ -1,0 +1,7 @@
+# mod.f90 is listed so the pipeline collects gap_size_variant_mod's
+# variables (ARR becomes a fixed-size array global declared
+# `extern f2c_r8 ...[2*5]` in the generated header → SIZE() folds to a
+# literal, and the subscript lowers to a flat column-major `[]` index).
+# In the mixed build mod.f90 stays native Fortran.
+mod.f90
+sub.f90

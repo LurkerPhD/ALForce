@@ -1716,12 +1716,84 @@ def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
     return None
 
 
+def _fold_const_size(expr_name: str, raw_args: list,
+                     ctx: LowerContext) -> Optional[CppExpression]:
+    """Fold ``SIZE(ARR[, DIM])`` to a literal when ARR's shape is constant.
+
+    SIZE is a Fortran inquiry function whose result is a compile-time
+    constant whenever the array's shape is known at compile time
+    (F2018 16.9.168; gfortran/flang fold explicit-shape SIZE).  The fold
+    is required for the flat C-array view of a USE-imported module
+    explicit-shape array: its header declares column-major flat storage
+    ``extern T ...[N1*N2*...]`` (the Fortran ABI — the linker symbol is
+    raw data, not an ``f2c::arr``), whose C++ type carries no shape, so no
+    ``f2c::size`` overload can answer ``SIZE(ARR, DIM)``.  Folding keeps a
+    compile-time-known inquiry at compile time instead of deferring it to
+    a runtime call that cannot express it.
+
+    Extents are read from the array's own ``CppArrayType`` — the symbol
+    table for a unit-local array, ``external_module_use`` for an imported
+    one (the single authorities) — never a re-derived sidecar.  Returns
+    ``None`` (keep the runtime call) when the shape or DIM is not a
+    compile-time constant.
+    """
+    if expr_name.upper() != "SIZE" or not raw_args:
+        return None
+    from src.hir.nodes import HirVariable as _HirVar
+    arr = raw_args[0]
+    if not isinstance(arr, _HirVar) or not arr.name:
+        return None
+    lname = arr.name.lower()
+    # USE-imported external-module array: its own cpp_type is the
+    # authority (the defining module may stay native Fortran — no
+    # per-unit symbol exists in this unit's scope).
+    ext_info = external_module_var_info(
+        lname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        ctx.parent_unit_name)
+    cat = ext_info.get("cpp_type") if ext_info is not None else None
+    if not isinstance(cat, _CAT):
+        sym = ctx.global_symbols.get(lname)
+        cat = getattr(sym, 'cpp_type', None) if sym else None
+    if not isinstance(cat, _CAT) or not cat.extents:
+        return None
+    ext_strs: List[str] = []
+    for e in cat.extents:
+        s = str(e).strip()
+        # Only a pure decimal literal folds; sentinels / symbols
+        # (``0``, ``*``, ``N``, ``7*ndofl``) keep the shape runtime.
+        if not s.isdigit() or s == "0":
+            return None
+        ext_strs.append(s)
+    if len(raw_args) == 1:
+        total = 1
+        for s in ext_strs:
+            total *= int(s)
+        return CppLiteral(value=str(total), lit_type="INTEGER")
+    from src.hir.nodes import HirLiteral as _HirLit
+    dim = raw_args[1]
+    if not (isinstance(dim, _HirLit) and dim.lit_type == "INTEGER"):
+        return None
+    d = int(dim.value)
+    if d < 1 or d > len(ext_strs):
+        return None
+    return CppLiteral(value=ext_strs[d - 1], lit_type="INTEGER")
+
+
 def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
     args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
 
     c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+
+    # SIZE(ARR[, DIM]) — fold the compile-time-known-shape inquiry to a
+    # literal (see _fold_const_size).  The fold is the root-cause fix for
+    # the flat C-array module view; it is not a shape-specific special
+    # case — the same standard fold applies to any array whose extents
+    # and DIM are compile-time constants.
+    folded = _fold_const_size(name, raw_args, ctx)
+    if folded is not None:
+        return folded
 
     # Elemental string intrinsic with array args — e.g. INDEX(char_array,
     # 'ET') applies the search to EVERY element.  The runtime has scalar

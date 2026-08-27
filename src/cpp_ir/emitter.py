@@ -1426,6 +1426,18 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         return
     if isinstance(gv_type, CppArrayType) and gv_type.extents:
         dim_args = ", ".join(gv_type.extents)
+        # Non-standard lower bounds (e.g. ``REAL :: B(0:5)``) must be
+        # carried into the arr constructor: a file-scope static has no place
+        # to emit ``set_lbound()`` (the local-decl path's normalisation),
+        # and the default lb=1 would map Fortran subscript 0 to storage
+        # slot -1 (gap_fno_automatic_zero_lbound_array).  Use the runtime's
+        # lb-carrying constructors — the same (dims, lb) form the
+        # array-result view init uses.  A raw C array (is_c_array) has no
+        # lb machinery — lowering has already baked the lb into flat
+        # indexing — so lb only applies to the f2c::arr forms below.
+        lbs = gv_type.lower_bounds or []
+        has_non_std_lb = any(lb != "1" for lb in lbs)
+        lb_args = ", ".join(lbs) if has_non_std_lb else ""
         if gv_type.is_c_array:
             init_suffix = ""
             if gv.init and gv.init != "{0}":
@@ -1440,7 +1452,11 @@ def _emit_global_var(gv, lines: List[str]) -> None:
             if gv.init.startswith('{'):
                 # Brace init: 1-D arr uses its initializer-list ctor (dims
                 # derived from list length); multi-dim arr uses the
-                # dims+initializer-list ctor (column-major fill).
+                # dims+initializer-list ctor (column-major fill).  (A SAVE
+                # array with both a brace DATA init AND a non-1 lower bound
+                # is not produced by lowering: array DATA extents keep their
+                # symbolic form, so build_array_static_init_list returns
+                # None and the DATA is lowered to body assignments instead.)
                 if len(gv_type.extents) == 1:
                     init_str = f" = {gv.init}"
                 else:
@@ -1452,7 +1468,14 @@ def _emit_global_var(gv, lines: List[str]) -> None:
             else:
                 init_str = f" = {gv.init}"
         else:
-            init_str = f"({dim_args})"
+            if has_non_std_lb:
+                init_str = (
+                    f"(std::array<int, {len(gv_type.extents)}>"
+                    f"{{{dim_args}}}, "
+                    f"std::array<int, {len(gv_type.extents)}>"
+                    f"{{{lb_args}}})")
+            else:
+                init_str = f"({dim_args})"
     else:
         init_str = f" = {gv.init}" if gv.init and gv.init != "{0}" else " = {}"
     lines.append(f"{prefix}{emit_type(gv.type)} {_global_var_name(gv)}{init_str};")

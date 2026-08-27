@@ -1,0 +1,11 @@
+# gap_assumed_shape_dummy_abi — convert list
+# fit_data.f90 (caller) is converted to C++; lsq_mod.f90 (defining module) is
+# compiled natively Fortran into the mixed executable — mirroring the MYSTRAN
+# build where SURFACE_FIT.cpp calls the still-Fortran LSQ_MYSTRAN module.
+#
+# fit_data.f90 is converted together with lsq_mod.f90 so the pipeline knows
+# STARTUP/INCLUD/REGCF are module procedures and emits
+#   F2C_ABI_MODULE(lsq_min, includ)(&wt, xrow.data(), xrow.extent(0), ...)
+# exactly like the real SURFACE_FIT.cpp does for __lsq_mystran_MOD_includ.
+fit_data.f90
+lsq_mod.f90

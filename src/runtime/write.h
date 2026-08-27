@@ -1270,16 +1270,19 @@ inline void write_default_fp(FILE* fp, T val) {
         // INTEGER*8: 20-char field (%20ld, matching gfortran list-directed)
         fprintf(fp, " %20ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
-        // Integer literal fallback: cast to match F2C_FMT_INTEGER
-#ifdef F2C_INTEGER_IS_I8
-        fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
-#else
+        // Bare integral values (e.g. size_t from SIZEOF): match the target
+        // compiler's list-directed field width for 8-byte integers.  ifort
+        // prints a 21-digit field (" %21lld") even in i4 mode — its SIZEOF
+        // returns KIND=8 there; gfortran uses 20 digits (" %20ld").
         if constexpr (sizeof(T) >= 8) {
+#ifdef F2C_COMPILER_IFORT
+            fprintf(fp, " %21lld", (long long)(int64_t)val);
+#else
             fprintf(fp, " %20ld", (long)(int64_t)val);
+#endif
         } else {
             fprintf(fp, F2C_FMT_INTEGER, (int)val);
         }
-#endif
     } else if constexpr (std::is_floating_point_v<T>) {
         // Float/double literal fallback
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
@@ -1371,15 +1374,19 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         // INTEGER*8: 20-char field (matching gfortran list-directed)
         fprintf(fp, " %20ld", (long)(int64_t)val);
     } else if constexpr (std::is_integral_v<T>) {
-#ifdef F2C_INTEGER_IS_I8
-        fprintf(fp, F2C_FMT_INTEGER, (int64_t)val);
-#else
+        // Bare integral values (e.g. size_t from SIZEOF): match the target
+        // compiler's list-directed field width for 8-byte integers.  ifort
+        // prints a 21-digit field (" %21lld") even in i4 mode — its SIZEOF
+        // returns KIND=8 there; gfortran uses 20 digits (" %20ld").
         if constexpr (sizeof(T) >= 8) {
+#ifdef F2C_COMPILER_IFORT
+            fprintf(fp, " %21lld", (long long)(int64_t)val);
+#else
             fprintf(fp, " %20ld", (long)(int64_t)val);
+#endif
         } else {
             fprintf(fp, F2C_FMT_INTEGER, (int)val);
         }
-#endif
     } else if constexpr (std::is_floating_point_v<T>) {
         fprintf(fp, F2C_FMT_DOUBLE, (double)val);
     } else if constexpr (is_common_arr<T>::value) {
@@ -1532,7 +1539,6 @@ struct write_builder {
     char* _ms_buf = nullptr;    // open_memstream buffer (updated in place on flush)
     size_t _ms_size = 0;
     bool _batched = false;      // fp currently points at an open_memstream stream
-    long _batch_base_pos = 0;   // real fp offset at batch start (col_pos emulation)
     int unit_num = 0;
     const char* fmt = nullptr;          // nullptr → list-directed
     const char* advance_val = "YES";
@@ -1661,8 +1667,6 @@ struct write_builder {
             if (ms) {
                 _real_fp = fp; fp = ms; _batched = true;
                 active_batched_write = this;
-                _batch_base_pos = -1;  // captured lazily only if a variable-width
-                                       // value needs absolute col_pos (rare)
             }
         }
     }
@@ -2657,22 +2661,36 @@ struct write_builder {
                                  is_fstring_dyn<std::decay_t<T>>::value) {
                 // col_pos already updated in the output branch
             } else {
-                // Variable-width types: track the absolute stream position.
-                // With batching fp is a memstream (statement-relative offset);
-                // reproduce the pre-batching ftell(real fp) value by adding
-                // the real position captured at batch start.  When the real
-                // stream is not seekable (stdout pipe: ftell == -1) the
-                // pre-batching code left col_pos unchanged — emulate that too.
-                if (_batched) {
-                    // Capture the real fp position lazily (one lseek per
-                    // statement that actually needs it).  -1 also covers a
-                    // non-seekable stream (stdout pipe), where the
-                    // pre-batching code left col_pos unchanged.
-                    if (_real_fp && _batch_base_pos < 0)
-                        _batch_base_pos = ftell(_real_fp);
-                    if (_real_fp && _batch_base_pos >= 0)
-                        col_pos = static_cast<int>(ftell(fp) + _batch_base_pos);
+                // Bare scalar types.  For integral values the output width
+                // is fixed by write_default_fp (compiler-matched), so
+                // update col_pos exactly — a stream-offset probe (ftell)
+                // would count newlines from mid-statement string wrapping
+                // and inflate the record column, splitting the next item
+                // early under a narrow line_width (sizeof.f variant).
+                if constexpr (std::is_integral_v<std::decay_t<T>>) {
+                    if constexpr (sizeof(std::decay_t<T>) >= 8) {
+#ifdef F2C_COMPILER_IFORT
+                        col_pos += 22;  // " %21lld"
+#else
+                        col_pos += 21;  // " %20ld"
+#endif
+                    } else {
+#ifdef F2C_INTEGER_IS_I8
+                        col_pos += 21;  // F2C_FMT_INTEGER " %20ld"
+#else
+                        col_pos += 13;  // F2C_FMT_INTEGER " %12d"
+#endif
+                    }
                 } else {
+                    // Other variable-width types: col_pos = current stream
+                    // offset.  With per-statement batching fp is a fresh
+                    // memstream whose offset is the statement-relative
+                    // position (the previous code added the real stream's
+                    // absolute start position, making col_pos grow across
+                    // statements so the wrap fired mid-record on the second
+                    // WRITE and later — sizeof.f under ifort's 80-column
+                    // line_width).  A non-seekable stream (stdout pipe:
+                    // ftell == -1) leaves col_pos unchanged, as before.
                     long cur = ftell(fp);
                     if (cur >= 0) col_pos = static_cast<int>(cur);
                 }

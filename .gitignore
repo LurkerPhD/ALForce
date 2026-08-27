@@ -88,6 +88,7 @@ edd_log/
 .debug*
 *reasonix*
 .codex
+.claude
 
 # scripts_v2 test fixtures (generated/borrowed data)
 scripts_v2/tests/fixtures/

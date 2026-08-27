@@ -2464,6 +2464,11 @@ struct write_builder {
                 est = 2;
             } else if constexpr (std::is_same<est_type, f2c_l8>::value) {
                 est = 2;
+            } else if constexpr (std::is_same<est_type, bool>::value) {
+                est = 2;  // bare bool (e.g. llt/lge results): " %c" = 2 chars,
+                          // same as f2c_logical — the est estimate must match
+                          // write_default_fp's actual output width or the
+                          // 80-column (ifort) wrap fires far too early
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
 #ifdef F2C_COMPILER_IFORT
                 est = 22;  // ifort i8: " %21lld" = 22 chars total
@@ -2644,8 +2649,9 @@ struct write_builder {
             col_pos += 12;  // " %11d" = 12 chars total
 #endif
         } else if constexpr (std::is_same<col_type, f2c_logical>::value ||
-                             std::is_same<col_type, f2c_l8>::value)
-            col_pos += 2;
+                             std::is_same<col_type, f2c_l8>::value ||
+                             std::is_same<col_type, bool>::value)
+            col_pos += 2;  // bool: " %c" = 2 chars, same as f2c_logical
         else if constexpr (std::is_same<col_type, f2c_i1>::value)
             col_pos += 5;  // " %4d" = 5 chars total
         else if constexpr (std::is_same<col_type, f2c_i2>::value)

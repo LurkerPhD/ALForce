@@ -505,10 +505,16 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     # we target only the stems that LEFT the converted set: remove their
     # leftover .cpp/.h and bring back the original Fortran source.
     removed = (prev_converted - pass_wip) if prev_converted else set()
+    restored_stems = []
     for stem in sorted(removed):
         if _restore_overlay_stem(overlay_dir, stem):
             need_reconfigure = True
-            _info(f"restored overlay stem to Fortran: {stem}")
+            restored_stems.append(stem)
+    if restored_stems:
+        # Screen shows only the count; the per-stem detail rides the build
+        # output so it lands in the batch's bisect_logs/{seq}.log (and any
+        # tee'd find_bad_apples.log), not spam the console on batch switches.
+        _info(f"restored {len(restored_stems)} stems to Fortran")
 
     for stem in pass_wip:
         f_path = _find_source_path(overlay_dir, stem)
@@ -519,14 +525,19 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
             _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
             need_reconfigure = True
 
-    if incremental and not need_reconfigure:
-        return _cmake_build(overlay_dir, build_dir, jobs,
-                            'release' if '-O2' in fflags else 'debug',
-                            reconfigure=False)
+    restore_detail = ''.join(
+        f"restored overlay stem to Fortran: {s}\n" for s in restored_stems)
 
-    return _cmake_build(overlay_dir, build_dir, jobs,
-                        'release' if '-O2' in fflags else 'debug',
-                        reconfigure=True)
+    if incremental and not need_reconfigure:
+        ok, output = _cmake_build(overlay_dir, build_dir, jobs,
+                                  'release' if '-O2' in fflags else 'debug',
+                                  reconfigure=False)
+        return ok, restore_detail + output
+
+    ok, output = _cmake_build(overlay_dir, build_dir, jobs,
+                              'release' if '-O2' in fflags else 'debug',
+                              reconfigure=True)
+    return ok, restore_detail + output
 
 
 # ── CLI ──────────────────────────────────────────────────────

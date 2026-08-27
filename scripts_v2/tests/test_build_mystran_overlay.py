@@ -98,8 +98,8 @@ def _make_overlay_with_cpp(overlay: Path, origin_root: Path,
 def _run_build_mixed_no_cmake(bm_mod, build_dir, state, monkeypatch,
                               prev_converted, cpp_candidates):
     """Drive _build_mixed with _cmake_build/_setup_build_dir stubbed out so
-    no real cmake/ninja runs; capture the (reconfigure, args) that the real
-    path would have used."""
+    no real cmake/ninja runs; capture the (reconfigure, args) and the build
+    output that the real path would have used."""
     calls = []
 
     def fake_cmake(*a, **kw):
@@ -116,13 +116,15 @@ def _run_build_mixed_no_cmake(bm_mod, build_dir, state, monkeypatch,
         clean=False, incremental=True,
         cpp_candidates_dir=cpp_candidates,
         prev_converted=prev_converted)
-    return ok, calls
+    return ok, calls, out
 
 
 def test_build_mixed_removes_leftover_cpp_of_removed_stem(tmp_path, monkeypatch):
     """The SB-HEXA guard: a stem that LEFT the converted set must have its
     leftover .cpp/.h removed and its original Fortran source restored —
-    otherwise the next batch compiles it as C++ and contaminates the build."""
+    otherwise the next batch compiles it as C++ and contaminates the build.
+    The per-stem restore detail rides the returned build output (so it lands
+    in the batch's bisect log), not a per-stem console line."""
     build_dir = tmp_path / 'build'
     src = _make_overlay_with_cpp(build_dir / 'src_overlay',
                                  tmp_path / 'origin')
@@ -131,9 +133,9 @@ def test_build_mixed_removes_leftover_cpp_of_removed_stem(tmp_path, monkeypatch)
     state = {'stem_status': {'X.f90': 'TODO',   # X dropped out of PASS
                              'Y.f90': 'PASS'}}
     prev_converted = {'X.f90', 'Y.f90'}          # last batch had both C++
-    ok, calls = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
-                                          monkeypatch, prev_converted,
-                                          tmp_path / 'cpp_candidates')
+    ok, calls, out = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                               monkeypatch, prev_converted,
+                                               tmp_path / 'cpp_candidates')
 
     assert ok
     # X was restored to Fortran: no .cpp/.h, original .f back
@@ -144,6 +146,31 @@ def test_build_mixed_removes_leftover_cpp_of_removed_stem(tmp_path, monkeypatch)
     assert (src / 'Y.cpp').exists() or (src / 'Y.f90').exists()
     # removed stem → need_reconfigure=True → reconfigure=True was requested
     assert calls and calls[0]['kwargs'].get('reconfigure') is True
+    # restore detail is in the returned output, not on the console
+    assert 'restored overlay stem to Fortran: X.f90' in out
+
+
+def test_build_mixed_no_restore_keeps_output_clean(tmp_path, monkeypatch):
+    """When no stem left the converted set, no restore detail is emitted and
+    the output is just the cmake build output."""
+    build_dir = tmp_path / 'build'
+    src = _make_overlay_with_cpp(build_dir / 'src_overlay',
+                                 tmp_path / 'origin',
+                                 cpp_stems=('X', 'Y'))
+    monkeypatch.setattr(bm, 'MYSTRAN_ROOT', tmp_path / 'origin')
+    state = {'stem_status': {'X.f90': 'PASS', 'Y.f90': 'PASS'}}
+    prev_converted = {'X.f90', 'Y.f90'}           # unchanged
+    cpp = tmp_path / 'cpp_candidates'
+    cpp.mkdir(parents=True)
+    (cpp / 'X.cpp').write_text('// X cpp')
+    (cpp / 'Y.cpp').write_text('// Y cpp')
+
+    ok, calls, out = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                               monkeypatch, prev_converted,
+                                               tmp_path / 'cpp_candidates')
+    assert ok
+    assert 'restored overlay stem' not in out
+    assert out == 'built'
 
 
 def test_build_mixed_keeps_incremental_when_no_stem_changed(tmp_path,
@@ -173,9 +200,9 @@ def test_build_mixed_keeps_incremental_when_no_stem_changed(tmp_path,
         if p.is_file():
             mtimes[str(p.relative_to(src))] = p.stat().st_mtime
 
-    ok, calls = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
-                                          monkeypatch, prev_converted,
-                                          tmp_path / 'cpp_candidates')
+    ok, calls, _ = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                             monkeypatch, prev_converted,
+                                             tmp_path / 'cpp_candidates')
 
     assert ok
     # nothing changed on disk

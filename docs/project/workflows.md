@@ -191,7 +191,8 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                        │   ├─ 硬失败(无 src/ 改动/agent 已提交)
                        │   │    ├─ 条目已 done(增量同步所致)→ 正常继续
                        │   │    └─ 否则 回滚 src/ 编辑 + EXIT(本 run 停止,条目留 open)
-                       │   └─ 软失败 → 恢复被弱化的 tests/ + mark_reopen + RETRY
+                       │   └─ 软失败 → 恢复被弱化的 tests/
+                       │        (agent 新增的变体测试保留) + mark_reopen + RETRY
                        ▼
                      ┌────────────────────────────────┐
                      │ 分支: 条目类型                   │
@@ -207,14 +208,50 @@ loop[entry_loop, cond=has_open_entry, max_iter=args.max_iterations]:
                        │
                        ▼
                      ┌────────────────────────────────┐
-                     │ commit_src: 提交修复             │
-                     │ commit_gap_variant: 提交变体测试  │
+                     │ commit_src: 提交 src/ 修复        │
+                     │ commit_gap_variant: 提交新增的     │
+                     │   鉴别性变体测试(无则跳过)          │
                      └────────────────────────────────┘
                        │
                        └───────► 回到循环顶, 重新读 todo_v2.yml
 ```
 
-### 2.4 关键规则
+### 2.4 鉴别性变体 (discriminating variant)
+
+TDD 流程里"变体"不是可选增强,而是修复正确性的**核心机制**,体现在
+`git_guard_check`(守门)与 `commit_gap_variant`(提交)两个环节。
+
+**tests/ 守门原则**
+
+```
+修改/删除已有测试 → 禁止(视为"弱化"测试, 守门直接恢复 + 重试)
+新增未跟踪测试    → 允许(这是修复的"鉴别性变体", 由脚本单独提交)
+```
+
+**为什么要变体**: 单看原 gap 测试转绿并不足以证明修复正确。agent 可能用
+一个**代理修复 (proxy fix)** 让测试通过——比如硬编码输出、绕过产生 bug 的
+代码路径、针对该测试特判。鉴别性变体就是一个**新增的测试文件**,它描述的
+是同一 bug 的另一个场景/输入,代理修复会在它上面失败、而真实修复能通过。
+因此变体是防止"修假了"的检验手段。
+
+**变体从哪来**: agent 在修复过程中自行**新增**这些测试文件(命名自由,
+`gap_*` 前缀)。脚本不做干预,只负责在守门时**保留**它们、在流程末**提交**它们。
+
+**如何提交**: 变体测试是测试侧的产物,与 src/ 修复分开提交,遵循
+"一层一个提交":
+
+```
+commit_src         →  git commit "fix: <entry_id> — <fail_type>"
+                      (仅 src/ 改动, 提交消息固定)
+commit_gap_variant →  git commit "gap: <entry_id> — discriminating variant"
+                      (仅本次新增的未跟踪 tests/ 文件; 没有则跳过)
+```
+
+**守门交互**: `check_git_guard` 检测到 agent 修改/删除了已有测试时会回滚
+这些改动;但**新增**的未跟踪测试文件会被保留下来,交给 `commit_gap_variant`
+在流程末尾统一提交——既不许 agent 自己提交,也不许把它们丢掉。
+
+### 2.5 关键规则
 
 - **唯一结束条件**是 todo_v2.yml 没有 open 条目;每次迭代都**重新读取**
   文件(无状态快照)。
@@ -380,6 +417,8 @@ loop[extract_loop, cond=not_et_done, max_iter=max_verify_retries]:
                       #   → et_done = True
 et_check_extracted    # 抽取失败: 清理, stem 保持 WIP, RETRY
 et_tdd               # 调 tdd_loop.py 清空 todo_v2.yml 全部 open 条目
+                     #   (即 §2 的完整 tdd_flow, 含 agent 新增变体测试的
+                     #   commit_gap_variant 步骤)
 et_verify_tdd        # tests/ 未被改动 + todo 条目已 done, 否则 RETRY
 edd_reconvert        # src/ 在修复期间变化时: 重跑 f2c 转换全部 PASS+WIP stems
 stem_keep_wip        # stem 保持 WIP 供下轮再验证; fix_outcome = done

@@ -1,0 +1,8 @@
+# Only sub.f90 (the using unit) is converted, mirroring the production EDD
+# cycle that converts a single stem (BD_EIGRL) while MODEL_STUF.f03 and
+# SCONTR.f03 stay native Fortran.  mod.f90 and scontr_mod.f90 are NOT in
+# this list, so ModuleUsePass treats var_eig_mod / var_scontr_mod as
+# EXTERNAL modules: the struct body sub.cpp compiles against is re-emitted
+# from the external-module snapshot (derived_type_member_to_cpp_member after
+# _resolve_struct_char_lens), not from TypeDeclPass.
+sub.f90

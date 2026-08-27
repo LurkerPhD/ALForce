@@ -1,0 +1,7 @@
+# mod.f90 + sub.f90 are converted to C++; scontr_mod.f90 and driver.f90
+# stay native Fortran.  mod.f90 is converted so the generated mod.h (with
+# its mis-sized fstring<1> members) is what sub.cpp compiles against —
+# mirroring MODEL_STUF.h in cpp_candidates while MODEL_STUF.f03 is built
+# natively.  Order matters: mod.f90 first, sub.f90 references mod.h.
+mod.f90
+sub.f90

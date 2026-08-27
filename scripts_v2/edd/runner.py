@@ -351,6 +351,13 @@ def run_config(fc: str, int8: bool, selected: list[str],
                '-DCMAKE_SUPPRESS_REGENERATION=ON']
     if int8:
         cfg_cmd.append('-DREAL8=ON')
+        # gfortran -r8 pairs -fdefault-double-8 so DOUBLE PRECISION stays
+        # 8 bytes (f2c_double = double; gfortran's 16-byte binary128 has no
+        # C++ equivalent — see src/runtime/common.h).  Present for ifort
+        # too (option is a no-op there); the flag change bumps the cmake
+        # fingerprint below so existing build dirs reconfigure with the
+        # new Fortran flags.
+        cfg_cmd.append('-DGFORTRAN_DP8=ON')
     build_dir.mkdir(parents=True, exist_ok=True)
     # Skip configure when the build dir is already configured for this
     # (fc, int8, build-type) configuration.  Measured: configure is
@@ -371,17 +378,21 @@ def run_config(fc: str, int8: bool, selected: list[str],
         and (build_dir / 'build.ninja').exists()
     if cache_ok and fp_file.exists() and fp_file.read_text('utf-8') == cfg_fp:
         pass  # warm: build.ninja + gen/<test>/ already reflect these args
-    elif cache_ok:
-        # Legacy dir configured before the fingerprint existed (or a
-        # parameter-only change since) — trust the cache, record the
-        # fingerprint so future runs skip.  A genuine config change is
-        # rare and ninja would still build against the old graph until the
-        # next purge; acceptable for the loop's single-test hot path.
+    elif cache_ok and not fp_file.exists():
+        # Legacy dir configured before the fingerprint existed — trust the
+        # cache (the graph is a proof of a prior configure), record the
+        # fingerprint so future runs skip.
         try:
             fp_file.write_text(cfg_fp, encoding='utf-8')
         except OSError:
             pass
     else:
+        # Fresh dir, or a configuration-parameter change since the last run
+        # (fingerprint mismatch): re-run cmake so e.g. a Fortran-flags
+        # change actually reaches the build.  A mismatched fingerprint must
+        # NOT trust the stale cache — ninja would keep building against the
+        # old flags (gap_matmul_module_array_rhs: -fdefault-double-8 was
+        # silently swallowed and the DOUBLE PRECISION ABI stayed broken).
         code, _ = _cmake(cfg_cmd, build_env, cfg_log)
         if code != 0:
             for r in _results_for(active, fc, int8, BUILD_FAIL,
@@ -576,10 +587,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
         _linked = 0
 
         def _on_build_line(line: str) -> None:
-            # Ninja emits "FAILED: <target>" then the failing command on
-            # the NEXT line — remember the pending FAILED marker so the
-            # following line's target can be reported live.
-            nonlocal _pending_failed, _linked
+            nonlocal _linked
             m = re.search(r'Linking (?:Fortran|CXX) executable gen/(\S+)/', line)
             if m:
                 _linked += 1
@@ -589,19 +597,22 @@ def run_config(fc: str, int8: bool, selected: list[str],
                     _prog_op(m.group(1), 'building')
                 return
             if line.startswith('FAILED:'):
-                _pending_failed = True
-                return
-            if _pending_failed:
-                _pending_failed = False
-                tgt = line.strip()
-                lp, name = _target_label(tgt, fc_short)
-                if lp == 'f2c' and name not in build_failed_live:
-                    build_failed_live.add(name)
+                # ninja prints "FAILED: <target>" for every failed build
+                # step.  The target path embeds the test stem as
+                # f2c_<stem>_cpp / f2c_<stem>_<fc>; record it so a stale
+                # artifact from a previous successful build can never mask
+                # the failure (gap_matmul_module_array_rhs: a leftover exe
+                # made a C++ build failure look like PASS).
+                m = re.search(
+                    r'f2c_([^/ \t]+?)_(?:cpp|' + fc_short + r')(?=[/.]|$)',
+                    line)
+                if m and m.group(1) not in build_failed_live:
+                    build_failed_live.add(m.group(1))
                     if on_result:
-                        on_result(RunResult(name, fc, int8, BUILD_FAIL,
+                        on_result(RunResult(m.group(1), fc, int8, BUILD_FAIL,
                                             detail='build failed'))
+                return
 
-        _pending_failed = False
         code, lines = _cmake(ninja_cmd, build_env, build_log, cwd=build_dir,
                              on_line=_on_build_line)
     if _build_done:
@@ -612,7 +623,10 @@ def run_config(fc: str, int8: bool, selected: list[str],
         _prog_end()
     build_elapsed = time.monotonic() - t2
 
-    # Build success per target (artifact existence)
+    # Build success per target (artifact existence).  A FAILED ninja step
+    # recorded in build_failed_live overrides the artifact check: a stale
+    # exe from an earlier successful build must not be mistaken for this
+    # run's binary (gap_matmul_module_array_rhs BUILD_FAIL-masked-as-PASS).
     ok_targets: set[str] = set()
     for t in targets:
         lp, name = _target_label(t, fc_short)
@@ -623,7 +637,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
             art = build_dir / 'gen' / name / f'f2c_{name}_cpp'
         else:
             art = build_dir / 'gen' / name / f'f2c_{name}_{fc_short}'
-        if art and art.exists():
+        if art and art.exists() and name not in build_failed_live:
             ok_targets.add(t)
 
     fail_targets = set(targets) - ok_targets
@@ -726,12 +740,12 @@ def run_config(fc: str, int8: bool, selected: list[str],
     # on_result (ctest / build phase) are re-appended here WITHOUT calling
     # on_result again (no duplicate progress lines).
     for t in sorted(phase_c):
-        if t in build_failed_live:
-            status, detail = CONVERT_FAIL, 'convert failed'
-        elif t in to_build and t in cpp_failed:
+        if t in to_build and t in cpp_failed:
             status, detail = CPP_BUILD_FAIL, 'c++ build failed'
         elif t in to_build and t in fortran_failed:
             status, detail = FORTRAN_BUILD_FAIL, 'fortran build failed'
+        elif t in build_failed_live:
+            status, detail = BUILD_FAIL, 'build failed'
         elif t in ctest_seen:
             if t in timed_out:
                 status, detail = TIMEOUT, 'ctest timeout'

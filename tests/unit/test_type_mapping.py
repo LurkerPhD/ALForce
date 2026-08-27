@@ -125,10 +125,13 @@ class TestKinds:
 # ── DOUBLE PRECISION width under -r8 ────────────────────────────
 
 class TestDoublePrecision:
-    def test_gfortran_r8_promotes_to_16(self):
+    def test_gfortran_r8_keeps_8(self):
+        # gfortran -r8 builds with -fdefault-double-8 (GFORTRAN_DP8), so
+        # DOUBLE PRECISION stays 8 bytes — same ABI as ifort -r8 and the
+        # f2c_double = double runtime type.
         cpp = fortran_to_cpp_type(FortranType(base="DOUBLE PRECISION"),
                                   TypeMappingFlags(real_width=8, compiler="gfortran"))
-        assert cpp.size == 16
+        assert cpp.size == 8
 
     def test_ifort_r8_keeps_8(self):
         cpp = fortran_to_cpp_type(FortranType(base="DOUBLE PRECISION"),
@@ -140,7 +143,7 @@ class TestDoublePrecision:
         assert cpp.size == 8
 
     def test_double_precision_size_helper(self):
-        assert double_precision_size(TypeMappingFlags(real_width=8, compiler="gfortran")) == 16
+        assert double_precision_size(TypeMappingFlags(real_width=8, compiler="gfortran")) == 8
         assert double_precision_size(TypeMappingFlags(real_width=8, compiler="ifort")) == 8
         assert double_precision_size() == 8
 

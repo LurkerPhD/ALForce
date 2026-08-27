@@ -21,6 +21,11 @@ find_package(Python3 REQUIRED)
 macro(deepf2c_setup)
     option(INT8   "INTEGER is 8 bytes" OFF)
     option(REAL8  "REAL is 8 bytes"    OFF)
+    # gfortran -r8 (-fdefault-real-8) promotes DOUBLE PRECISION to a
+    # 16-byte binary128 that has no C++ equivalent; GFORTRAN_DP8 pairs it
+    # with -fdefault-double-8 so DOUBLE PRECISION stays 8 bytes, matching
+    # ifort -r8 and the f2c_double = double ABI (src/runtime/common.h).
+    option(GFORTRAN_DP8 "gfortran -r8: keep DOUBLE PRECISION at 8 bytes" OFF)
     set(FC_COMPILER "gfortran" CACHE STRING "Fortran compiler short name")
 
     # ── Python interpreter: prefer pypy3 for speed, fallback to python3 ──
@@ -46,6 +51,9 @@ macro(deepf2c_setup)
         endif()
         if(REAL8)
             set(FORT_REAL8 " -fdefault-real-8")
+            if(GFORTRAN_DP8)
+                set(FORT_REAL8 "${FORT_REAL8} -fdefault-double-8")
+            endif()
         endif()
     elseif(FC_COMPILER MATCHES "ifort")
         set(FORT_BASE "-zero -fpscomp:general -assume:byterecl -w -fPIE")

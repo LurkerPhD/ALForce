@@ -184,6 +184,7 @@ The `ROADMAP.md` defines an O1 pipeline that performs 11 "safe equivalent transf
 | [`README.md`](README.md) | Project overview, quick start, feature summary |
 | [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
 | [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, AST node reference, test system |
+| [`docs/project/workflows.md`](docs/project/workflows.md) | TDD / EDD / find_bad_apples 三套流水线的伪代码 + 流程图（共享 flow 引擎） |
 | [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
 | [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
 | [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |

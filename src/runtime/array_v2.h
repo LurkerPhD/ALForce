@@ -32,6 +32,21 @@ struct range {
 
 template<typename T, int N = 1> struct arr;
 
+// ── Traits: unified array-operand detection for assignment ────
+// Any type exposing to_arr() (f2c::arr itself, fortran_array's
+// materialization, its slice_view — audit 3.14/3.14a's single
+// materialization hook) is an array operand.  The f2c::arr identity
+// check keeps the to_arr()-based operator= below from competing with
+// the copy / cross-type assignment overloads.
+template <typename V, typename = void>
+struct _has_to_arr : std::false_type {};
+template <typename V>
+struct _has_to_arr<V, std::void_t<decltype(std::declval<const V&>().to_arr())>>
+    : std::true_type {};
+
+template <typename V> struct _is_arr_type : std::false_type {};
+template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
+
 // ── Trait: types compatible with Eigen storage ────────────────
 template<typename T>
 constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
@@ -318,14 +333,40 @@ struct arr {
         return *this;
     }
 
+    // Assign from any array-shaped operand exposing to_arr() (a
+    // fortran_array section slice_view or materialized descriptor) — the
+    // assignment-side mirror of the materialization hook (arr::to_arr /
+    // fortran_array::to_arr / slice_view::to_arr, audit 3.14/3.14a).
+    // Fortran ``a = section`` copies the section's elements shape-for-shape
+    // in column-major order; the operand converts through to_arr() to a
+    // 1-based arr and element-copies (min-capacity, like the cross-type
+    // operator= above).
+    template <typename V, typename AV = decltype(std::declval<const V&>().to_arr()),
+              std::enable_if_t<_has_to_arr<V>::value
+                  && !_is_arr_type<std::decay_t<V>>::value
+                  && _is_arr_type<std::decay_t<AV>>::value, int> = 0>
+    arr& operator=(const V& other) {
+        auto av = other.to_arr();
+        int cap = capacity();
+        int n = cap < av.capacity() ? cap : av.capacity();
+        T* dest = _is_view() ? _view_ptr : _data.data();
+        const auto* src = av.data();
+        for (int i = 0; i < n; ++i) dest[i] = static_cast<T>(src[i]);
+        return *this;
+    }
+
     // Scalar assignment (copies value to all elements)
     template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
     void operator=(U val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
         else { _data.setConstant(val); }
     }
-    // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>)
-    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U>, int> = 0>
+    // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>).
+    // Array-shaped operands (any type exposing to_arr(), e.g. a
+    // fortran_array slice_view) are excluded — they bind the
+    // to_arr()-based array assignment instead of this scalar path.
+    template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U>
+        && !_has_to_arr<std::decay_t<U>>::value, int> = 0>
     void operator=(const U& val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
         else { for (int i = 0; i < static_cast<int>(_data.size()); i++) _data.data()[i] = val; }

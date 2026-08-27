@@ -350,10 +350,17 @@ def lower_call(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # ── Alternate return labels / empty call ──
     alt_returns = getattr(stmt, 'alt_return_labels', []) or []
-    if not call_args and not alt_returns:
+    # callee_signatures (CalleeSignaturePass) is the single authority for a
+    # callee's parameter list.  An EMPTY actual list is legal only when every
+    # declared dummy is OPTIONAL — the ABI slot(s) must still be passed as
+    # nullptr so the callee's PRESENT-checkable void* parameter is defined
+    # (gap_optional_only_empty_call: `CALL TOLSET()` → TOLSET(void* _p_eps)).
+    # A true zero-parameter callee (no registered signature) keeps the
+    # dedicated _empty_call_stmt path.
+    func_hu_params = ctx.callee_signatures.get(name, {}).get("params", [])
+    if not call_args and not alt_returns and not func_hu_params:
         return _empty_call_stmt(name, ctx)
 
-    func_hu_params = ctx.callee_signatures.get(name, {}).get("params", [])
     call_args = _pad_call_args(call_args, n_present_visible, name, ctx,
                                func_hu_params)
 

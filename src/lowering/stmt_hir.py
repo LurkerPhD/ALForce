@@ -36,16 +36,16 @@ from src.hir.nodes import (
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
     HirCppDirective,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall, HirCallArg,
+    HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
-    _char_ret_prelude,
+    _char_ret_prelude, _wrap_bare_array_view,
 )
-from src.intrinsics import runtime_name as _rn
+from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 from src.pipeline_utils import PipelineError
@@ -259,6 +259,22 @@ def _lower_external_array_whole_assign(
                 op=" = ",
                 right=elem)))
         return body if body else None
+    # Array-valued RHS (e.g. ``me = MATMUL(...)`` / ``me = TRANSPOSE(...)``):
+    # the result is an ``f2c::arr`` that must be copied into the target as a
+    # whole — a per-element broadcast loop would assign the WHOLE result to
+    # every scalar element (a compile error here, wrong values elsewhere) and
+    # re-evaluate the intrinsic once per element.  Wrap the target in the
+    # same non-owning ``f2c::arr<T,N>(base, dims)`` view the intrinsic
+    # operands use; the view's ``operator=`` writes the result back into the
+    # native-Fortran storage (src/runtime/array_v2.h), mirroring Fortran
+    # whole-array assignment.  Generic over every array-valued intrinsic
+    # (ARRAY_VALUED_INTRINSICS — the Fortran-name authority), never a
+    # matmul/transpose special case.
+    if _rhs_is_array_valued(stmt.value, ctx):
+        view = _wrap_bare_array_view(
+            CppVariableRef(name=info["name"], module_name=info["module"]),
+            info)
+        return [CppExprStmt(expr_obj=CppBinaryOp(left=view, op=" = ", right=val))]
     body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
     return [CppFor(
         init=f"{F2C_INTEGER_CTOR} {loop_var} = 0",
@@ -268,6 +284,43 @@ def _lower_external_array_whole_assign(
             right=CppLiteral(value=total)),
         incr=f"++{loop_var}",
         body=body)]
+
+
+def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
+    """True when an assignment RHS expression is array-valued (whole-array
+    copy into the target) rather than a scalar (broadcast to every element).
+
+    The HIR semantic ``cpp_type`` is the authority for non-intrinsic
+    expressions, but intrinsic calls leave it ``None`` (H008 exemption —
+    result types live in the runtime/intrinsic domain), so an array-valued
+    intrinsic must be recognized by its Fortran name against
+    ``ARRAY_VALUED_INTRINSICS`` (intrinsics.py — the single Fortran-name
+    authority, 铁律 6c; never key on the resolved C++ runtime name).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _ArrT
+    if isinstance(value, HirFunctionCall):
+        if value.is_intrinsic:
+            return value.name.upper() in ARRAY_VALUED_INTRINSICS
+        if value.name.lower() in (ctx.array_result_functions or ()):
+            return True
+        sym = ctx.global_symbols.get(value.name.lower())
+        return bool(sym is not None and isinstance(sym.cpp_type, _ArrT))
+    # Any SECTION reference is array-valued (1-D or n-D slice → element-wise
+    # copy); an array ELEMENT reference (HirArrayRef with subscripts) is a
+    # scalar and stays on the broadcast path below.
+    if isinstance(value, HirSubstringRef):
+        return True
+    if isinstance(value, HirImpliedDo):
+        return True
+    if isinstance(value, HirVariable):
+        sym = ctx.global_symbols.get(value.name.lower())
+        if sym is not None and isinstance(sym.cpp_type, _ArrT):
+            return True
+        info = external_module_var_info(
+            value.name.lower(), ctx.external_module_use, ctx.file_id,
+            ctx.unit_name, ctx.parent_unit_name)
+        return bool(info is not None and isinstance(info.get("cpp_type"), _ArrT))
+    return isinstance(getattr(value, "cpp_type", None), _ArrT)
 
 
 def _lower_assign_stmt(stmt, ctx) -> Optional[List[CppStatement]]:

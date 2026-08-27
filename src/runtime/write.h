@@ -1172,12 +1172,10 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
     }
     else if constexpr (std::is_same_v<T, f2c_double>) {
-#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
-        // gfortran -r8: DOUBLE PRECISION promoted to long double (80-bit).
-        // Use long double formatter to preserve precision.
-        std::string s = fortran_list_real_ld(static_cast<long double>(val));
-        fprintf(fp, "%s", s.c_str());
-#else
+        // DOUBLE PRECISION is 8 bytes in every configuration (f2c_double =
+        // double; gfortran -r8 pairs -fdefault-double-8), so the double
+        // formatter below always applies — the historical gfortran -r8
+        // long-double branch was removed with the f2c_double alias.
         double dval = (double)val;
         if (std::isinf(dval) && dval > 0) {
             // long double value exceeds double range (e.g. HUGE(long double)).
@@ -1198,7 +1196,6 @@ inline void write_default_fp(FILE* fp, T val) {
             std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
             fprintf(fp, "%s", s.c_str());
         }
-#endif
     }
     else if constexpr (std::is_same_v<T, f2c_r4>) {
         // REAL*4 (float): match target compiler's list-directed format

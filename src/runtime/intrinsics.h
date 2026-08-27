@@ -65,7 +65,7 @@ inline f2c_integer nint_double(f2c_double a) { return (f2c_integer)(a >= 0 ? a +
 // (and ignore) the selector the way REAL(A, KIND) does.  This keeps the
 // generated call shape identical to the Fortran source.
 inline f2c_integer nint(f2c_real a, int)        { return nint(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_integer nint(f2c_double a, int)      { return nint_double(a); }
 #endif
 
@@ -81,7 +81,7 @@ inline f2c_double anint_double(f2c_double a) { return std::round(a); }
 
 // Generic anint overloads (called by generated code via "f2c::anint")
 inline f2c_real   anint(f2c_real a)         { return anint_real(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double anint(f2c_double a)       { return anint_double(a); }
 #endif
 
@@ -100,7 +100,7 @@ inline f2c_double  abs_dcomplex(const f2c_dcomplex& z) {
 // Generic abs overloads (called by generated code via "f2c::abs")
 inline f2c_integer abs(f2c_integer a)    { return abs_int(a); }
 inline f2c_real    abs(f2c_real a)       { return abs_real(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double  abs(f2c_double a)     { return abs_double(a); }
 #endif
 inline f2c_real    abs(const f2c_complex& z)  { return abs_complex(z); }
@@ -180,8 +180,8 @@ inline f2c_double dble(const f2c_dcomplex& z)     { return z.r; }
 // DBLE on an already-double value is a no-op (valid Fortran).
 // Only provided when f2c_real is NOT double (default mode), otherwise
 // double → f2c_real (=double) and double → f2c_integer are equally
-// viable conversions causing ambiguous overload.  gfortran -r8 needs it.
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+// viable conversions causing ambiguous overload.
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double dble(f2c_double a)              { return a; }
 #endif
 
@@ -213,7 +213,7 @@ inline f2c_double dimag(const f2c_dcomplex& z) { return z.i; }
 // Covers all Fortran REAL() use cases: scalar conversion and complex real-part extraction.
 
 inline f2c_real   real(f2c_real a)              { return a; }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double real(f2c_double a)            { return a; }
 #endif
 inline f2c_real    real(f2c_integer a)          { return static_cast<f2c_real>(a); }
@@ -330,21 +330,21 @@ inline f2c_dcomplex ctanh(f2c_dcomplex z) {
 }
 
 inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double  cosh(f2c_double a)           { return std::cosh(a); }
 #endif
 inline f2c_complex cosh(const f2c_complex& z)   { return ccosh(z); }
 inline f2c_dcomplex cosh(const f2c_dcomplex& z) { return ccosh(z); }
 
 inline f2c_real    sinh(f2c_real a)             { return std::sinh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double  sinh(f2c_double a)           { return std::sinh(a); }
 #endif
 inline f2c_complex sinh(const f2c_complex& z)   { return csinh(z); }
 inline f2c_dcomplex sinh(const f2c_dcomplex& z) { return csinh(z); }
 
 inline f2c_real    tanh(f2c_real a)             { return std::tanh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double  tanh(f2c_double a)           { return std::tanh(a); }
 #endif
 inline f2c_complex tanh(const f2c_complex& z)   { return ctanh(z); }
@@ -625,9 +625,11 @@ inline f2c_dcomplex pow(f2c_dcomplex x, int m) {
 }
 #endif
 
-// gfortran -r8: f2c_double = long double ≠ f2c_real = double, so these
-// overloads are NOT redundant and must be emitted.
-#if !defined(F2C_REAL_IS_DOUBLE) || defined(F2C_FC_GFORTRAN)
+// f2c_double == f2c_real when F2C_REAL_IS_DOUBLE (-r8), so the f2c_real
+// overloads above cover f2c_double operands; these overloads exist only in
+// default mode where f2c_double (double) is a distinct type from f2c_real
+// (float).
+#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_double pow(f2c_double x, f2c_double y) {
     return std::pow(x, y);
 }
@@ -687,19 +689,6 @@ inline f2c_dcomplex pow(f2c_dcomplex x, f2c_double y) {
     f2c_double theta_y = theta * y;
     return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
 }
-
-// Double-complex with plain double exponent (needed when -r8 makes
-// f2c_double = long double != double, causing ambiguous overload).
-// Guarded: in non -r8 mode f2c_double==double so this would be a redefinition.
-#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
-inline f2c_dcomplex pow(f2c_dcomplex x, double y) {
-    f2c_double r = std::sqrt(x.r * x.r + x.i * x.i);
-    f2c_double theta = std::atan2(x.i, x.r);
-    f2c_double r_y = std::pow(r, static_cast<f2c_double>(y));
-    f2c_double theta_y = theta * static_cast<f2c_double>(y);
-    return {r_y * std::cos(theta_y), r_y * std::sin(theta_y)};
-}
-#endif
 
 // Double-complex base with integer exponent — use binary exponentiation
 // to match Fortran COMPLEX**INTEGER semantics.

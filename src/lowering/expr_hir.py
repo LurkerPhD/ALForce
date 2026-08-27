@@ -19,6 +19,7 @@ from src.cpp_ir.expressions import (
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
+    CppTemplateInstantiation,
 )
 from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
@@ -469,6 +470,32 @@ def is_bare_array_view(cat) -> bool:
     storage, not descriptors.
     """
     return isinstance(cat, _CAT) and not cat.is_assumed_shape
+
+
+def _wrap_bare_array_view(base: CppExpression, info: Dict) -> CppExpression:
+    """Wrap a bare external-module C-array reference into an ``f2c::arr`` view.
+
+    ``info`` is the ``external_module_var_info`` dict whose ``cpp_type`` is a
+    bare (explicit-shape, non-descriptor) ``CppArrayType`` — the imported
+    array is flat column-major storage in the native-Fortran object
+    (``extern T F2C_ABI_MODULE(mod, name)[N]``) with no ``.to_arr()``, so the
+    runtime array intrinsics / whole-array assignment need a non-owning
+    ``f2c::arr<T, N>(base, std::array<int, N>{...})`` view over it.  The
+    extents come from the CppIR type (compile-time), the only place the
+    shape is known; the runtime view constructor + ``operator=`` (write-back
+    into the view's memory / scalar broadcast) provide the Fortran
+    whole-array semantics (src/runtime/array_v2.h).
+    """
+    from src.type_mapping import ARR_TEMPLATE as _ARR_TPL
+    cat = info["cpp_type"]
+    _rank = len(cat.extents)
+    _elem = _emit_type_str(cat.element_type)
+    _dims = ", ".join(str(e) for e in cat.extents)
+    return CppTemplateInstantiation(
+        template_name=_ARR_TPL,
+        template_args=[_elem, str(_rank)],
+        ctor_args=[base,
+                   CppLiteral(value=f"std::array<int, {_rank}>{{{_dims}}}")])
 
 
 def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
@@ -1781,7 +1808,29 @@ def _fold_const_size(expr_name: str, raw_args: list,
 
 def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
-    args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
+    from src.hir.nodes import HirVariable as _HirVar
+    args_exprs = []
+    for a in raw_args:
+        ae = lower_expr(a, ctx) or CppLiteral(value="0")
+        # A USE-imported external-module EXPLICIT-shape array operand is a
+        # bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``, no
+        # ``.to_arr()``), so no runtime array-intrinsic overload accepts it
+        # (gap_matmul_module_array_rhs: ``matmul(transpose(t1), alpvec)``).
+        # The array's shape lives in the CppIR type (compile-time extents),
+        # so lowering must wrap the reference in a non-owning
+        # ``f2c::arr<T,N>(base, std::array<int,N>{...})`` view — the same
+        # view the whole-array-assignment paths use — for the runtime
+        # overloads to see it.  Generic over every intrinsic: the wrap keys
+        # on the OPERAND being a bare module array, never on the intrinsic
+        # name (a matmul-only special case would leave DOT_PRODUCT /
+        # TRANSPOSE operands broken).
+        if isinstance(a, _HirVar):
+            _info = external_module_var_info(
+                a.name.lower(), ctx.external_module_use, ctx.file_id,
+                ctx.unit_name, ctx.parent_unit_name)
+            if _info is not None and is_bare_array_view(_info.get("cpp_type")):
+                ae = _wrap_bare_array_view(ae, _info)
+        args_exprs.append(ae)
     from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
 
     c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())

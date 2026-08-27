@@ -8,6 +8,26 @@ Extracted from ``src/ast_nodes.py`` to separate data from AST node definitions
 
 from typing import Optional
 
+# ── Fortran array-valued intrinsics ───────────────────────────────
+# Fortran intrinsics whose result is an ARRAY (not a scalar) — the
+# semantic fact the whole-array-assignment lowering consults to decide
+# whether an intrinsic-call RHS must be copied element-wise into the
+# target instead of broadcast per-element.  Keys are UPPER CASE Fortran
+# intrinsic names (铁律 6c: key on the Fortran name, never on the resolved
+# C++ runtime name).  These are the runtime f2c::arr-returning intrinsics
+# of FORTRAN_INTRINSIC_TO_C; a scalar-returning intrinsic (DOT_PRODUCT,
+# SUM, ...) must never be listed here.
+ARRAY_VALUED_INTRINSICS = frozenset({
+    "MATMUL",    # arr<T,2> / arr<T,1>
+    "TRANSPOSE", # arr<T,2>
+    "RESHAPE",   # arr<T,R>
+    "CSHIFT",    # arr<T,N>
+    "EOSHIFT",   # arr<T,N>
+    "PACK",      # arr<T,1>
+    "UNPACK",    # arr<T,N>
+    "SHAPE",     # arr<int,1> (rank-1 integer)
+})
+
 # ── Fortran intrinsic → C++ runtime function mapping ──────────────
 # Keys are UPPER CASE Fortran intrinsic names.
 # Values are the C++ runtime function (or expression) to call.

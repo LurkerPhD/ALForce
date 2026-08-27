@@ -71,17 +71,15 @@ using f2c_real    = float;       // REAL (default kind)
 
 using f2c_r4      = float;       // REAL*4 (always 4 bytes)
 using f2c_r8      = double;      // REAL*8 (always 8 bytes)
-#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
-// gfortran -fdefault-real-8 (-r8): DOUBLE PRECISION promoted to 16 bytes
-// (ifort -r8 keeps DOUBLE PRECISION at 8 bytes)
-using f2c_r16     = long double;
-using f2c_double  = long double;  // promoted to 16 bytes under -r8
-#else
-using f2c_r16     = long double;
-// DOUBLE PRECISION stays 8 bytes: ifort -r8 promotes only REAL, not
-// DOUBLE PRECISION; pure-C++ builds have no -r8.
-using f2c_double  = double;       // REAL*8, DOUBLE PRECISION (8 bytes)
-#endif
+// DOUBLE PRECISION is 8 bytes in every configuration: ifort -r8 promotes
+// only REAL (not DOUBLE PRECISION), and gfortran -r8 builds pair
+// -fdefault-real-8 with -fdefault-double-8 (GFORTRAN_DP8 in the test
+// infra) so DOUBLE PRECISION stays 8 bytes too — matching the C++ side.
+// The historical gfortran -r8 model (DP → 16-byte binary128, f2c_double =
+// long double) was removed because it had no C++ bit-identical type and
+// its 16-byte storage never matched the Fortran side of a mixed build.
+using f2c_r16     = long double; // REAL*16 (never affected by -r8)
+using f2c_double  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 
@@ -292,14 +290,6 @@ inline f2c_logical operator!=(f2c_complex a, double s) { return f2c_logical(a.r 
 #endif
 inline f2c_logical operator==(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_dcomplex a, f2c_double s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
-#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
-// gfortran -fdefault-real-8 promotes f2c_double to long double, so a plain
-// double literal needs double→long double (promotion) while f2c_dcomplex→double
-// (via operator f2c_r8) is equally valid — making operator==(f2c_dcomplex, double)
-// ambiguous without this overload.
-inline f2c_logical operator==(f2c_dcomplex a, double s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_dcomplex a, double s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
-#endif
 inline f2c_logical operator==(f2c_complex a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator!=(f2c_complex a, int s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
 inline f2c_logical operator==(f2c_dcomplex a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
@@ -358,21 +348,6 @@ inline f2c_dcomplex operator/(f2c_double s, f2c_dcomplex a) {
     double d = a.r*a.r + a.i*a.i;
     return {(s * a.r) / d, (-s * a.i) / d};
 }
-// gfortran -r8: f2c_double = long double ≠ double, so plain double literals
-// (e.g. 0.0) are ambiguous between f2c_double and f2c_dcomplex overloads.
-#if defined(F2C_REAL_IS_DOUBLE) && defined(F2C_FC_GFORTRAN)
-inline f2c_dcomplex operator+(f2c_dcomplex a, double s) { return {a.r + s, a.i}; }
-inline f2c_dcomplex operator-(f2c_dcomplex a, double s) { return {a.r - s, a.i}; }
-inline f2c_dcomplex operator*(f2c_dcomplex a, double s) { return {a.r * s, a.i * s}; }
-inline f2c_dcomplex operator/(f2c_dcomplex a, double s) { return {a.r / s, a.i / s}; }
-inline f2c_dcomplex operator+(double s, f2c_dcomplex a) { return {s + a.r, a.i}; }
-inline f2c_dcomplex operator-(double s, f2c_dcomplex a) { return {s - a.r, -a.i}; }
-inline f2c_dcomplex operator*(double s, f2c_dcomplex a) { return {s * a.r, s * a.i}; }
-inline f2c_dcomplex operator/(double s, f2c_dcomplex a) {
-    double d = a.r*a.r + a.i*a.i;
-    return {(s * a.r) / d, (-s * a.i) / d};
-}
-#endif
 inline f2c_dcomplex operator+(f2c_dcomplex a, int s) { return {a.r + static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator-(f2c_dcomplex a, int s) { return {a.r - static_cast<f2c_double>(s), a.i}; }
 inline f2c_dcomplex operator*(f2c_dcomplex a, int s) { return {a.r * static_cast<f2c_double>(s), a.i * static_cast<f2c_double>(s)}; }

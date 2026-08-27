@@ -183,13 +183,14 @@ def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags =
 def double_precision_size(flags: TypeMappingFlags = None) -> int:
     """Byte size of DOUBLE PRECISION / ``f2c_double`` under the given flags.
 
-    Mirrors ``src/runtime/common.h``: gfortran -fdefault-real-8 (-r8)
-    promotes DOUBLE PRECISION to 16 bytes (long double); ifort -r8 and
-    all i4 configs keep it at 8 bytes.
+    Mirrors ``src/runtime/common.h``: DOUBLE PRECISION is 8 bytes in every
+    configuration.  ifort -r8 promotes only REAL (not DOUBLE PRECISION), and
+    gfortran -r8 builds pair -fdefault-real-8 with -fdefault-double-8
+    (GFORTRAN_DP8) so DOUBLE PRECISION stays 8 bytes too.  The historical
+    gfortran -r8 16-byte (binary128) model was removed with the common.h
+    f2c_double = long double branch — 16-byte storage never matched the
+    Fortran side of a mixed build.
     """
-    flags = flags or TypeMappingFlags()
-    if flags.compiler == "gfortran" and flags.real_width == 8:
-        return 16
     return 8
 
 

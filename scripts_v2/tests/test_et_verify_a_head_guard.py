@@ -6,6 +6,7 @@ HEAD move and does a MIXED reset back to the fix-attempt baseline so the
 agent's test files become untracked again and get collected by
 et_collect_tests / committed by et_commit.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,8 +18,13 @@ from edd.modules import error_to_test_mods as et  # noqa: E402
 
 
 def _git(root, *args, check=False):
+    # Strip inherited GIT_* vars (GIT_INDEX_FILE / GIT_DIR leak into
+    # subprocesses when the pre-commit hook runs this suite inside a
+    # `git commit`, redirecting `git -C <tmp>` to the host repo's index).
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('GIT_')}
     return subprocess.run(['git', '-C', str(root), *args],
-                          capture_output=True, text=True, check=check)
+                          capture_output=True, text=True, check=check, env=env)
 
 
 def _head(root):
@@ -101,6 +107,69 @@ def test_et_verify_a_agent_commit_plus_src_mod_is_still_rejected(
     assert _head(tmp_project) == head_before
     assert 'src/lowering/unit_hir.py' in _git(
         tmp_project, 'status', '--porcelain', '--untracked-files=all').stdout
+
+
+def test_et_verify_a_script_author_commit_not_reset(tmp_project, monkeypatch):
+    """HEAD advanced by a script-authored ('/agent') commit — e.g. a parallel
+    tdd job's et_commit — is a legitimate concurrent commit, NOT the
+    error-to-test agent's unauthorized commit.  The guard must leave HEAD
+    untouched (no reset), so the other job's work survives."""
+    monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_project)
+    _git(tmp_project, 'commit', '--allow-empty', '-m', 'init', check=True)
+    head_before = _head(tmp_project)
+
+    # script-style commit with author 'Lurker/claude' (has '/' separator)
+    script_file = tmp_project / 'tests/e2e_single/gap_script.f'
+    script_file.parent.mkdir(parents=True, exist_ok=True)
+    script_file.write_text('program main\nend\n')
+    _git(tmp_project, 'add', 'tests/e2e_single/gap_script.f', check=True)
+    _git(tmp_project, '-c', 'user.name=Lurker/claude',
+         'commit', '-m', 'gap: script made', check=True)
+    head_now = _head(tmp_project)
+    assert head_now != head_before
+
+    ctx = _new_ctx(tmp_project)
+    ctx.head_before = head_before
+    assert et.et_verify_a(ctx) == NEXT
+
+    # HEAD NOT reset — the script's commit survives
+    assert _head(tmp_project) == head_now
+    assert 'tests/e2e_single/gap_script.f' not in _git(
+        tmp_project, 'status', '--porcelain', '--untracked-files=all').stdout
+
+
+def test_et_verify_a_non_ancestor_not_reset(tmp_project, monkeypatch):
+    """HEAD moved but the baseline is NOT an ancestor (branch switched /
+    rebased while the agent ran).  Resetting to head_before would discard the
+    deliberate change of base — the guard must leave HEAD untouched."""
+    monkeypatch.setattr(et, 'PROJECT_ROOT', tmp_project)
+    _git(tmp_project, 'commit', '--allow-empty', '-m', 'init', check=True)
+    head_before = _head(tmp_project)
+
+    # commit on the baseline branch
+    test_file = tmp_project / 'tests/e2e_single/gap_rebase.f'
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text('program main\nend\n')
+    _git(tmp_project, 'add', 'tests/e2e_single/gap_rebase.f', check=True)
+    _git(tmp_project, 'commit', '-m', 'agent commit', check=True)
+
+    # orphan a NEW branch so head_before shares no ancestor with the new HEAD:
+    # checkout --orphan resets index/worktree but keeps files; commit there.
+    _git(tmp_project, 'checkout', '--orphan', 'rebase-sim', check=True)
+    _git(tmp_project, 'add', '-A', check=True)
+    _git(tmp_project, 'commit', '-m', 'different base', check=True)
+    head_now = _head(tmp_project)
+    assert head_now != head_before
+
+    ctx = _new_ctx(tmp_project)
+    ctx.head_before = head_before
+    # non-ancestor → no reset; the orphaned branch retains the test file as
+    # a committed path (not untracked), so et_collect_tests would not collect
+    # it — but the guard correctly leaves HEAD alone and the protected-path
+    # checks pass (no src/ mods), so the flow proceeds as NEXT.  The important
+    # assertion is that HEAD was NOT reset to head_before.
+    assert et.et_verify_a(ctx) == NEXT
+    assert _head(tmp_project) == head_now
 
 
 class fake_args:

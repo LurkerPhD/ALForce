@@ -164,7 +164,7 @@ then satisfy that format's criteria.
 | 2 | Output visually indicates correctness | stdout includes a self-check: compare computed result against expected value, then print a pass/fail indicator (e.g. `"OK"`/`"FAIL"`) or the actual value alongside the reference. A human reading the output must immediately know whether the feature works. |
 | 3 | deepf2c fails somewhere | `python3 scripts_v2/test.py run --filter <name>` shows FAIL or DIFF |
 | 4 | Standalone | Has `PROGRAM` entry point (or all needed modules in the directory) |
-| 5 | Committed | `git add tests/<name>.* && git commit -m "gap: <feature>"` |
+| 5 | Committed by the script | agent leaves the files **untracked** under `tests/`; `et_commit` stages and commits them (`gap: <feature>`, author `{user}/{agent}`). Agent runs NO git write command — an agent-committed test is invisible to `et_collect_tests` (it only collects untracked files) and the loop retries forever |
 
 **convert_only format** — valid when ALL of:
 
@@ -174,7 +174,7 @@ then satisfy that format's criteria.
 | 2 | Encodes the EXPECTED behavior | at least one `C CHECK: <pattern>` that the **current** pipeline violates (pattern = what correct output must contain; `f2c_check.py` greps the generated `.cpp`/`.h`) |
 | 3 | deepf2c fails the check now | `python3 scripts_v2/test.py run --filter <name>` shows FAIL (fails now, passes after the fix) |
 | 4 | Provenance + root-cause comment | header traces back to the real source file |
-| 5 | Committed | `git add tests/convert_only/<name>.f && git commit -m "gap: ..."` |
+| 5 | Committed by the script | agent leaves the file **untracked**; `et_commit` commits it. Agent runs NO git write command |
 
 **unit test format** — valid when ALL of:
 
@@ -184,10 +184,12 @@ then satisfy that format's criteria.
 | 2 | Asserts the expected behavior | e.g. `assert bind.members == ['bov', 'mach', 'app']` |
 | 3 | Fails against current `src/`, passes after the fix | `pytest tests/unit/test_<name>.py` |
 | 4 | Provenance comment | traces back to the real source file |
-| 5 | Committed | `git add tests/unit/test_<name>.py && git commit -m "gap: ..."` |
+| 5 | Committed by the script | agent leaves the file **untracked**; `et_commit` commits it. Agent runs NO git write command |
 
-If the first attempt meets its format's criteria, **commit immediately**.
-Do not try to verify it against the original edd loop failure or refine it further.
+If the first attempt meets its format's criteria, **stop immediately and keep
+the files untracked** — the script (`et_collect_tests` → `et_commit`) verifies
+and commits them. Do not try to verify it against the original edd loop failure
+or refine it further, and do NOT run any git write command yourself.
 A deepf2c-failing test case is independently valuable and blocks TDD until fixed.
 The edd loop will re-verify against the original problem on its next iteration.
 

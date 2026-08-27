@@ -4,7 +4,8 @@ the flow (FIX_FLOW factory) is a composition of these module names.
 """
 
 
-from git_utils import git_config_user_name, git_head, git_reset_mixed
+from git_utils import (git_config_user_name, git_head, git_is_ancestor,
+                       git_log_authors, git_reset_mixed)
 
 from .. import f2c as f2c_mod
 from .. import gap as gap_mod
@@ -165,11 +166,37 @@ def et_verify_a(ctx) -> str:
     # still caught and rolled back as before).
     head_now = git_head(root)
     if ctx.head_before and head_now and head_now != ctx.head_before:
-        log.action(f"agent moved git HEAD during extraction "
-                   f"({head_now[:8]} → reset to {ctx.head_before[:8]}) — "
-                   f"uncommitting so the gap test stays collectable",
-                   action=Action.FAIL)
-        git_reset_mixed(root, ctx.head_before)
+        # Only un-commit when HEAD advanced linearly from the fix-attempt
+        # baseline.  A non-ancestor relationship means the branch was
+        # switched / rebased / force-pushed while the agent ran — resetting
+        # to head_before would discard that (possibly deliberate) change of
+        # base, so leave the working tree untouched and let the outer checks
+        # / next attempt deal with it.
+        if not git_is_ancestor(root, ctx.head_before, head_now):
+            log.action(f"HEAD moved but {ctx.head_before[:8]} is not an "
+                       f"ancestor of {head_now[:8]} (rebase/switch?) — "
+                       f"leaving HEAD untouched",
+                       action=Action.FAIL)
+        else:
+            # Commits added on top of head_before.  If every one carries the
+            # script's "{user}/{agent}" author (et_commit / commit_gap_variant
+            # / commit_src all pass author=f"{user}/{agent}", e.g.
+            # "Lurker/claude"), they are legitimate concurrent commits from
+            # another job (e.g. a parallel tdd run), not the error-to-test
+            # agent's unauthorized commit — do not reset them away.  Any
+            # bare-author commit (plain "{user}", no "/") is the agent's own
+            # commit and triggers the un-commit.
+            authors = git_log_authors(root, ctx.head_before, head_now)
+            if authors and all('/' in a for a in authors):
+                log.action(f"HEAD advanced by script-authored commit(s) "
+                           f"({', '.join(authors)}) — not an agent commit, "
+                           f"leaving HEAD untouched", action=Action.WARN)
+            else:
+                log.action(f"agent moved git HEAD during extraction "
+                           f"({head_now[:8]} → reset to {ctx.head_before[:8]}) — "
+                           f"uncommitting so the gap test stays collectable",
+                           action=Action.FAIL)
+                git_reset_mixed(root, ctx.head_before)
     gs = git_status_all(root)
     t = gs['by_type']
     ok = True

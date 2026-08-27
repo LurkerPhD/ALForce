@@ -96,7 +96,7 @@ edd-loop                    # encounters FAIL/DIFF
   │
   ▼
 f2c-error-to-test            # 1. isolate minimal test case under tests/
-  │                          # 2. commit it (no src/ changes) via commit-gap
+  │                          # 2. script commits it (et_commit) — agent leaves it UNTRACKED
   ▼
 deepf2c-tdd                  # 3. fix src/ driven by the new test case
   │                          # 4. full regression (run.py + run.py -i8)
@@ -110,16 +110,20 @@ active and a stem fails, the agent is prompted to:
 
 1. Investigate (no `src/` changes)
 2. Call `f2c-error-to-test` to produce a minimal test case
-3. Commit the test case immediately once it passes the legal criteria (via the
-   [`commit-gap`](../commit-gap/SKILL.md) skill, English `gap:` message)
+3. **Leave the test case untracked under `tests/` and STOP** — the script
+   (`et_collect_tests` → `et_commit`) verifies and commits it with a `gap:`
+   message and the `{user}/{agent}` author.  **The agent must NOT run any git
+   write command itself**: `et_collect_tests` only collects untracked files,
+   so an agent-committed test is invisible and the loop retries forever
+   (observed: SURFACE_FIT extraction loop).
 4. Switch context to `deepf2c-tdd` to fix `src/`
 5. Return to edd loop verification on the next iteration
 
 **Key rules:**
 - A single `--fix` invocation must never mix test-case creation and `src/`
   modification in the same commit
-- Any legal test case deepf2c fails on is independently valuable — commit it
-  immediately without worrying whether it fully reproduces the original problem
+- Any legal test case deepf2c fails on is independently valuable — the script
+  commits it without worrying whether it fully reproduces the original problem
 - The edd loop will re-verify the original stem on the next iteration
 
 

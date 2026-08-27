@@ -7,6 +7,14 @@ user-invocable: true
 
 # commit-gap — Commit a Gap Test Case
 
+> ⚠️ **NOT for the EDD loop / TDD loop.** Inside those flows the script
+> commits gap tests itself (`et_commit` for extraction, `commit_gap_variant`
+> for TDD discriminating variants), always with a `{user}/{agent}` author,
+> and **the agent must not run any git write command** — an agent-committed
+> test becomes a tracked file, `et_collect_tests` only collects untracked
+> files, so the extraction loop retries forever. Use this skill only for
+> **manual / standalone** gap extraction outside those flows.
+
 > Commits a gap test case (produced by `edd-error-to-test` / `f2c-error-to-test`)
 > into `tests/`. **Gate: only test cases that actually FAIL on the current
 > `src/` are committed** — a test that already PASSes is dead weight and is

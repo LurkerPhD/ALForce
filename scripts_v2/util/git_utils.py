@@ -33,6 +33,23 @@ def git_head(cwd: Path | str) -> str:
     return git(cwd, 'rev-parse', 'HEAD').stdout.strip()
 
 
+def git_is_ancestor(cwd: Path | str, ancestor: str, rev: str) -> bool:
+    """True if *ancestor* is an ancestor of (or equal to) *rev*.
+
+    ``git merge-base --is-ancestor`` exits 0 on ancestor, 1 otherwise; with
+    ``check=False`` the CompletedProcess carries that code instead of
+    raising, so the function never raises on a non-ancestor relationship.
+    """
+    return git(cwd, 'merge-base', '--is-ancestor', ancestor,
+               rev).returncode == 0
+
+
+def git_log_authors(cwd: Path | str, rev_a: str, rev_b: str) -> list[str]:
+    """Author names of commits in ``rev_a..rev_b`` (empty if none)."""
+    r = git(cwd, 'log', '--pretty=%an', f'{rev_a}..{rev_b}')
+    return [line for line in r.stdout.splitlines() if line.strip()]
+
+
 # ── Clean / dirty checks ─────────────────────────────────────
 
 def git_status(cwd: Path | str, paths: list[str] | None = None) -> dict:

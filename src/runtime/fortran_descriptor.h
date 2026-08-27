@@ -243,15 +243,43 @@ struct fortran_array {
     struct slice_view {
         using value_type = T;
         fortran_array* _arr;
+        int _dim[R];              // descriptor dim index of each range dim
+        ptrdiff_t _base_off;      // flat offset from fixed (scalar) subscripts
         int _start[R], _end[R], _step[R];
 
-        slice_view(fortran_array* arr, const range (&rs)[R]) : _arr(arr) {
+        // All-range constructor (every subscript is a range): the range
+        // dims map 1:1 onto the leading descriptor dims and there is no
+        // fixed-subscript offset.  0-bound markers (start==0 → lbound,
+        // end==0 → ubound) are resolved against the runtime descriptor
+        // bounds — the same contract f2c::arr's slice uses.
+        slice_view(fortran_array* arr, const range (&rs)[R])
+            : _arr(arr), _base_off(0) {
             for (int k = 0; k < R; ++k) {
+                _dim[k] = k;
                 ptrdiff_t lb = arr->_lbound(k);
                 ptrdiff_t ub = lb + arr->_extent(k) - 1;
                 _start[k] = rs[k].start == 0 ? (int)lb : rs[k].start;
                 _end[k]   = rs[k].end   == 0 ? (int)ub : rs[k].end;
                 _step[k]  = rs[k].step;
+            }
+        }
+
+        // Mixed constructor: a section mixing fixed (scalar) subscripts
+        // with ranges (``a(i, :)`` / ``a(:, j)`` / ``a(i, :, k)``).  Each
+        // range dim carries its descriptor dim index (not necessarily the
+        // leading dims) and the fixed subscripts' flat contribution is
+        // folded into ``_base_off``.  All values are pre-resolved (no 0
+        // markers — 0 is a legal fixed subscript only with a 0 lower
+        // bound, which the caller resolves first).
+        slice_view(fortran_array* arr, ptrdiff_t base_off,
+                   const int (&dims)[R], const int (&starts)[R],
+                   const int (&ends)[R], const int (&steps)[R])
+            : _arr(arr), _base_off(base_off) {
+            for (int k = 0; k < R; ++k) {
+                _dim[k] = dims[k];
+                _start[k] = starts[k];
+                _end[k] = ends[k];
+                _step[k] = steps[k];
             }
         }
 
@@ -264,21 +292,26 @@ struct fortran_array {
 
         // Column-major element-wise traversal (innermost dim varies fastest),
         // addressing through the descriptor's own strides so non-contiguous
-        // views are covered too.
+        // views are covered too.  Each range dim traverses its own
+        // descriptor dim; the fixed subscripts' contribution rides in
+        // ``_base_off``.
         template <typename Fn>
         void _each(Fn&& fn) const {
             ptrdiff_t idx[Rank] = {0};
-            for (int k = 0; k < R; ++k) idx[k] = _start[k];
+            for (int k = 0; k < R; ++k) idx[_dim[k]] = _start[k];
             while (true) {
-                ptrdiff_t off = 0;
-                for (int k = 0; k < R; ++k)
-                    off += (idx[k] - _arr->_lbound(k)) * _arr->_stride_elems(k);
+                ptrdiff_t off = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    int d = _dim[k];
+                    off += (idx[d] - _arr->_lbound(d)) * _arr->_stride_elems(d);
+                }
                 fn(_arr->base() + off);
                 int k = 0;
                 while (k < R) {
-                    idx[k] += _step[k];
-                    if (idx[k] <= _end[k]) break;
-                    idx[k] = _start[k];
+                    int d = _dim[k];
+                    idx[d] += _step[k];
+                    if (idx[d] <= _end[k]) break;
+                    idx[d] = _start[k];
                     ++k;
                 }
                 if (k >= R) break;
@@ -291,6 +324,17 @@ struct fortran_array {
         slice_view& operator=(const arr<T, 1>& src) {
             ptrdiff_t n = 1;
             _each([&](T* p) { *p = src(n); ++n; });
+            return *this;
+        }
+        // A section-to-section write (``a(i, :) = b(j, :)`` — both sides
+        // lower to slice_view).  Writes src's elements into this view's
+        // storage in column-major order; without this overload the
+        // compiler-generated copy assignment would shallow-copy the view
+        // fields into the temporary and silently drop every write.
+        slice_view& operator=(const slice_view& src) {
+            arr<T, R> av = src.to_arr();
+            ptrdiff_t n = 1;
+            _each([&](T* p) { *p = av(n); ++n; });
             return *this;
         }
         // A rank-R source (whole-section arithmetic, e.g. a(:,:) = b(:,:)+c)
@@ -316,16 +360,41 @@ struct fortran_array {
             return *this;
         }
 
-        // Read as a 1-based owning arr<T,R> in column-major element order —
-        // the rank-R mirror of fortran_array::to_arr() (audit 3.14/3.14a:
-        // both array types materialize shape-preserving).  A rank-1 slice
+        // Read as a 1-based arr<T,R> in column-major element order — the
+        // rank-R mirror of fortran_array::to_arr() (audit 3.14/3.14a: both
+        // array types materialize shape-preserving).  A rank-1 slice
         // behaves exactly as the previous flat form; a rank-2 slice
         // (a(i:j,k:l)) keeps its shape so rank-aware intrinsics (matmul)
         // and arithmetic see a proper matrix, not a flattened vector.
+        // A section that is a single contiguous column-major run (range
+        // dims on the leading dims, stride-1, hole-free flat span) returns
+        // a NON-OWNING view so write-through actuals (e.g. a(:,j) passed
+        // INTENT(OUT), mirror of f2c::arr's contiguous slice view) reach
+        // the caller's storage; a discontiguous section copies (compiler
+        // pack of a discontiguous section).
         arr<T, R> to_arr() const {
             std::array<int, R> dims;
             for (int k = 0; k < R; ++k)
                 dims[k] = (_end[k] - _start[k]) / _step[k] + 1;
+            bool contig = true;
+            for (int k = 0; k < R; ++k)
+                if (_dim[k] != k || _step[k] != 1) { contig = false; break; }
+            if (contig) {
+                ptrdiff_t first = _base_off, last = _base_off;
+                for (int k = 0; k < R; ++k) {
+                    ptrdiff_t lb = _arr->_lbound(k);
+                    first += (_start[k] - lb) * _arr->_stride_elems(k);
+                    last  += (_end[k]   - lb) * _arr->_stride_elems(k);
+                }
+                long long total = 1;
+                for (int k = 0; k < R; ++k) total *= dims[k];
+                if (last - first + 1 != total) contig = false;
+                if (contig) {
+                    std::array<int, R> lbs;
+                    for (int k = 0; k < R; ++k) lbs[k] = _start[k];
+                    return arr<T, R>(_arr->base() + first, dims, lbs);
+                }
+            }
             arr<T, R> result(dims);
             ptrdiff_t n = 1;
             _each([&](T* p) { result(n) = *p; ++n; });
@@ -466,11 +535,17 @@ struct fortran_array {
     // A scalar (non-range) subscript is a fixed index, not a slice, and
     // expr_hir emits it as a bare index: ``a(k, :)`` → ``.slice(k, {0, 0})``
     // (``{0, 0}`` = runtime full range).  Output rank = number of range
-    // arguments; fixed ints fold into the flat offset via the descriptor's
-    // own strides (mirror of the arr variadic slice; audit 3.14/3.14a
-    // requires every operation mirrored on BOTH array types).  A section
-    // whose range dims are the innermost prefix and span a contiguous run
-    // returns a non-owning view (write-through), otherwise a copy.
+    // arguments; fixed ints fold into the view's flat offset via the
+    // descriptor's own strides (mirror of the arr variadic slice; audit
+    // 3.14/3.14a requires every operation mirrored on BOTH array types).
+    // The result is a writeable slice_view — a section is a writeable
+    // reference in Fortran (``a(i, :) = rhs`` must reach the caller's
+    // storage), the rank-R mirror of f2c::arr's 1-D ``slice(range)``
+    // returning a writeable slice_proxy (gap_dot_product_module_slice /
+    // gap_module_alloc_array_slice_bare: a non-contiguous row section
+    // returned as a value copy lost every LHS write).  Read paths consume
+    // it through to_arr() (contiguous sections → non-owning view, otherwise
+    // a copy in column-major order).
     template<typename... Args>
     static constexpr int _slice_range_count =
         (0 + ... + (std::is_same_v<std::decay_t<Args>, range> ? 1 : 0));
@@ -481,92 +556,39 @@ struct fortran_array {
                       || std::is_convertible_v<std::decay_t<Args>, int>) && ...)
                  && (std::is_same_v<std::decay_t<Args>, range> || ...)
                  && (!std::is_same_v<std::decay_t<Args>, range> || ...), int> = 0>
-    auto slice(Args... args) -> arr<T, _slice_range_count<Args...>> {
+    auto slice(Args... args) -> slice_view<_slice_range_count<Args...>> {
         return _slice_desc_impl(std::index_sequence_for<Args...>{}, args...);
     }
 
     template<typename... Args, size_t... Is>
-    arr<T, _slice_range_count<Args...>> _slice_desc_impl(
+    slice_view<_slice_range_count<Args...>> _slice_desc_impl(
         std::index_sequence<Is...>, Args... args) {
         constexpr int R = _slice_range_count<Args...>;
         int starts[R] = {}, ends[R] = {}, steps[R] = {};
-        int cnts[R] = {}, range_stride[R] = {};
-        ptrdiff_t start_flat = 0;
+        int dims[R] = {};
+        ptrdiff_t base_off = 0;
         int r_idx = 0;
-        bool prefix_ranges = true;
         auto norm = [&](auto arg, int dim) {
             using AT = std::decay_t<decltype(arg)>;
             if constexpr (std::is_same_v<AT, range>) {
-                if (dim != r_idx) prefix_ranges = false;
                 ptrdiff_t lb = _lbound(dim);
                 ptrdiff_t ub = lb + _extent(dim) - 1;
-                ptrdiff_t s = arg.start == 0 ? lb : arg.start;
-                ptrdiff_t e = arg.end == 0 ? ub : arg.end;
-                starts[r_idx] = (int)s; ends[r_idx] = (int)e;
-                steps[r_idx] = arg.step;
-                cnts[r_idx] = (int)((e - s) / arg.step + 1);
-                range_stride[r_idx] = (int)_stride_elems(dim);
-                start_flat += (s - lb) * _stride_elems(dim);
+                starts[r_idx] = (int)(arg.start == 0 ? lb : arg.start);
+                ends[r_idx]   = (int)(arg.end   == 0 ? ub : arg.end);
+                steps[r_idx]  = arg.step;
+                dims[r_idx]   = dim;
                 ++r_idx;
             } else {
-                start_flat += (arg - _lbound(dim)) * _stride_elems(dim);
+                // Fixed subscript: fold into the flat offset only.  The
+                // range dims' own (start-lb)*stride is accounted for by
+                // slice_view::_each (it walks from _start through the
+                // descriptor strides), so it must NOT be added here.
+                base_off += (arg - _lbound(dim)) * _stride_elems(dim);
             }
         };
         int _unused[] = {0, (norm(args, Is), 0)...};
         (void)_unused;
-        T* b = base();
-        // Contiguous run: range dims are the innermost prefix, all
-        // stride-1, and the flat span equals the element count.
-        bool contig = prefix_ranges;
-        if (contig) {
-            for (int r = 0; r < R; ++r)
-                if (steps[r] != 1) contig = false;
-        }
-        if (contig) {
-            ptrdiff_t first = start_flat, last = start_flat;
-            for (int r = 0; r < R; ++r)
-                last += (ends[r] - starts[r]) * range_stride[r];
-            long long total = 1;
-            for (int r = 0; r < R; ++r) total *= cnts[r];
-            if (last - first + 1 != total) contig = false;
-        }
-        if (contig) {
-            return _slice_desc_view<R>(b, start_flat, cnts,
-                                       std::make_index_sequence<R>{});
-        }
-        return _slice_desc_copy<R>(b, start_flat, cnts, steps, range_stride,
-                                   std::make_index_sequence<R>{});
-    }
-
-    template <int R, size_t... Rs>
-    arr<T, R> _slice_desc_view(T* b, ptrdiff_t start_flat, const int* cnts,
-                               std::index_sequence<Rs...>) {
-        if constexpr (R == 1)
-            return arr<T, 1>(b + start_flat, (int)cnts[0]);
-        else
-            return arr<T, R>(b + start_flat,
-                             std::array<int, R>{cnts[Rs]...});
-    }
-
-    template <int R, size_t... Rs>
-    arr<T, R> _slice_desc_copy(T* b, ptrdiff_t start_flat, const int* cnts,
-                               const int* steps, const int* range_stride,
-                               std::index_sequence<Rs...>) {
-        arr<T, R> result(std::array<int, R>{cnts[Rs]...});
-        long long total = 1;
-        for (int r = 0; r < R; ++r) total *= cnts[r];
-        int out = 0;
-        for (long long lin = 0; lin < total; ++lin) {
-            long long rem = lin;
-            int src = (int)start_flat;
-            for (int r = 0; r < R; ++r) {
-                int c = (int)(rem % cnts[r]);
-                rem /= cnts[r];
-                src += c * steps[r] * range_stride[r];
-            }
-            result(++out) = b[src];
-        }
-        return result;
+        return slice_view<R>(this, base_off, dims, starts, ends, steps);
     }
 
     // ── ALLOCATE / DEALLOCATE on a native-Fortran descriptor ──

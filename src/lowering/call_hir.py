@@ -180,6 +180,66 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
                 is_const_lvalue = True
+        # Assumed-shape callee dummy: the slot is a descriptor pointer
+        # (the unified assumed-shape ABI — f2c::fortran_array<T,N>*).
+        # This REPLACES the normal array wrapping (which would emit the
+        # data pointer + per-dim extents): the descriptor carries the shape.
+        # Build a stack descriptor from the actual's contiguous data +
+        # extents (from_contiguous), or forward the actual's own descriptor
+        # by address when it already IS a descriptor view (a USE-imported
+        # deferred-shape module array).
+        callee_dummy_assumed_shape = False
+        if callee_params and i < len(callee_params) and hasattr(ea, 'name'):
+            _hp = callee_params[i]
+            callee_dummy_assumed_shape = (
+                isinstance(_hp.cpp_type, _CppArrType)
+                and _hp.cpp_type.is_assumed_shape)
+        if callee_dummy_assumed_shape:
+            from src.type_mapping import fortran_descriptor_type_name
+            from src.abi.types import type_to_string as _tts
+            _elem_name = _tts(_hp.cpp_type.element_type)
+            _rank = len(_hp.cpp_type.extents)
+            if _call_arg_is_descriptor_view(ea, ctx):
+                # The actual is already a native descriptor — forward its
+                # address (zero-copy, stride/lbound preserved).
+                call_args.append(CppAddrOf(inner=arg_expr))
+            else:
+                # Per-unit unique temp name (shared with the expression
+                # path's char_ret_temp_counter) — a per-call local counter
+                # would collide across multiple assumed-shape calls in the
+                # same unit.
+                ctx.char_ret_temp_counter += 1
+                tc = ctx.char_ret_temp_counter
+                _dname = f"_f2c_desc_{tc}"
+                # The actual's data pointer: arg_expr is the lowered array
+                # expression (f2c::arr etc.); .data() yields the buffer.
+                _data = CppDataRef(inner=arg_expr)
+                _dims = ", ".join(
+                    f"static_cast<ptrdiff_t>("
+                    f"{ea.name.lower()}.extent({di}))"
+                    for di in range(_rank))
+                # The dummy's declared lower bounds (arr(0:) → lbound 0) —
+                # the callee's index math is data[offset + Σ(idx−lb)·stride],
+                # so the descriptor must carry the DUMMY's bounds, not the
+                # actual's: Fortran assumed-shape binds arr(i) to actual
+                # element (i − lb_dummy + lb_actual).
+                _lbs = _hp.cpp_type.lower_bounds or ["1"] * _rank
+                _lb_str = ", ".join(
+                    f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+                extra_stmts.append(CppVarDecl(
+                    name=_dname,
+                    type=CppFundamentalType("auto", 0),
+                    init_expr=CppFunctionCall(
+                        name=fortran_descriptor_type_name(
+                            _elem_name, _rank) + "::from_contiguous",
+                        args=[_data,
+                              CppLiteral(value="{" + _dims + "}"),
+                              CppLiteral(value="{" + _lb_str + "}")])))
+                call_args.append(CppAddrOf(
+                    inner=CppVariableRef(name=_dname)))
+            n_present_visible += 1
+            continue
+
         wrapped, xtra, temp_counter, second = wrap_call_arg(
             abi, arg_expr, ea, temp_counter,
             char_len=chl, is_raw_ptr=is_raw_ptr,
@@ -198,18 +258,6 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
                 from src.cpp_ir.expressions import CppReinterpretCast as _CRC
                 second = _CRC(target_type="void*", inner=second)
             hidden_args.append(second)
-
-        # Add hidden dimension arguments for assumed-shape callee params
-        if callee_params and i < len(callee_params) and hasattr(ea, 'name'):
-            _hp = callee_params[i]
-            if (isinstance(_hp.cpp_type, _CppArrType)
-                    and _hp.cpp_type.is_assumed_shape):
-                for di in range(len(_hp.cpp_type.extents)):
-                    dim_call = CppFunctionCall(
-                        name=f"{ea.name.lower()}.extent",
-                        args=[CppLiteral(value=str(di))])
-                    call_args.append(dim_call)
-                    n_present_visible += 1
 
     # Append hidden CHARACTER length args at end (Fortran ABI convention)
     call_args.extend(hidden_args)

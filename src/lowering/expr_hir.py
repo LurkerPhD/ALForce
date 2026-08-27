@@ -1866,7 +1866,21 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
             args_with_len.append(arg_expr)
         elif hasattr(ea, 'name'):
             a_gs = gs.get(ea.name.lower())
-            if a_gs and a_gs.is_array:
+            # Assumed-shape callee dummy → descriptor pointer (the unified
+            # assumed-shape ABI).  This REPLACES the whole-array data-pointer
+            # wrapping below: the descriptor carries the shape, so no
+            # data()/extent() args are emitted for this actual.
+            from src.hir.nodes import HirVariable as _HirVar
+            _cp_dims = _get_callee_param(i)
+            _is_assumed_shape_dummy = (
+                _cp_dims is not None
+                and isinstance(_cp_dims.cpp_type, _CAT)
+                and _cp_dims.cpp_type.is_assumed_shape
+                and isinstance(ea, _HirVar))
+            if _is_assumed_shape_dummy:
+                _collect_assumed_shape_dims(ea, i, _get_callee_param,
+                                            args_with_len, ctx)
+            elif a_gs and a_gs.is_array:
                 from src.hir.nodes import HirVariable as _HirVar
                 if isinstance(ea, _HirVar):
                     # Whole array variable → pass raw data pointer
@@ -1891,7 +1905,6 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                     # pack_descriptor_slice).
                     args_with_len.append(CppF2CArg(
                         inner=_pack_descriptor_slice(arg_expr)))
-                _collect_assumed_shape_dims(ea, i, _get_callee_param, args_with_len)
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:
@@ -1904,18 +1917,60 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                                  callee_info, gs, ctx, hidden_len_args)
     return args_with_len, hidden_len_args
 
-def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len) -> None:
-    """Append hidden dimension args for assumed-shape callee params."""
+def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len,
+                                ctx=None) -> None:
+    """Append the descriptor argument for an assumed-shape callee dummy.
+
+    The unified assumed-shape ABI: the slot is a pointer to
+    ``f2c::fortran_array<T,N>*``.  Inline-construct the descriptor from the
+    actual's contiguous data + extents (``from_contiguous``); the temporary
+    lives until the end of the full call expression, exactly the call's
+    lifetime.  A USE-imported deferred-shape module array actual is itself a
+    descriptor → forward its address (zero-copy).
+    """
     _cp_dims = _get_callee_param(i)
     if (_cp_dims is not None
             and isinstance(_cp_dims.cpp_type, _CAT)
             and _cp_dims.cpp_type.is_assumed_shape
             and hasattr(a, 'name')):
+        from src.type_mapping import fortran_descriptor_type_name
+        from src.abi.types import type_to_string as _tts
         _an = a.name.lower()
-        for _di in range(len(_cp_dims.cpp_type.extents)):
-            args_with_len.append(CppFunctionCall(
-                name=f"{_an}.extent",
-                args=[CppLiteral(value=str(_di))]))
+        _rank = len(_cp_dims.cpp_type.extents)
+        _elem_name = _tts(_cp_dims.cpp_type.element_type)
+        if ctx is not None and external_module_var_is_descriptor(_an, ctx):
+            # Actual is already a native descriptor — forward its address.
+            args_with_len.append(CppAddrOf(
+                inner=external_module_var_ref(_an, ctx)))
+            return
+        # Expression context: the descriptor temporary cannot be an inline
+        # prvalue (&prvalue is illegal C++), so register a named temporary
+        # with the pending-prelude mechanism — the enclosing body lowerer
+        # flushes it as a declaration just before the calling statement.
+        # The call argument is then &temp.
+        _dims = ", ".join(
+            f"static_cast<ptrdiff_t>({_an}.extent({di}))"
+            for di in range(_rank))
+        # Dummy's declared lower bounds (arr(0:) → lbound 0): the callee's
+        # index math is data[offset + Σ(idx−lb)·stride], so the descriptor
+        # carries the DUMMY's bounds — same rule as the statement path.
+        _lbs = _cp_dims.cpp_type.lower_bounds or ["1"] * _rank
+        _lb_str = ", ".join(
+            f"static_cast<ptrdiff_t>({lb})" for lb in _lbs)
+        _desc_type = CppFundamentalType(
+            fortran_descriptor_type_name(_elem_name, _rank), 0)
+        ctx.char_ret_temp_counter += 1
+        _tname = f"_f2c_desc_{ctx.char_ret_temp_counter}"
+        ctx.pending_char_ret.append((
+            _tname, _desc_type, None,
+            CppFunctionCall(
+                name=fortran_descriptor_type_name(_elem_name, _rank)
+                + "::from_contiguous",
+                args=[CppDataRef(inner=CppVariableRef(name=_an)),
+                      CppLiteral(value="{" + _dims + "}"),
+                      CppLiteral(value="{" + _lb_str + "}")])))
+        args_with_len.append(CppAddrOf(
+            inner=CppVariableRef(name=_tname)))
 
 
 def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
@@ -2074,7 +2129,10 @@ def _char_ret_prelude(pending) -> List[CppStatement]:
     Each entry is ``(temp_name, temp_type, call_expr)`` — an array-valued
     return may also carry an initializer as a 4th element
     ``(temp_name, temp_type, call_expr, init_expr)`` so the temporary buffer
-    is constructed with its shape.
+    is constructed with its shape.  A ``call_expr`` of None emits only the
+    declaration (used for assumed-shape descriptor temporaries: the
+    descriptor is constructed by the initializer and consumed by the
+    enclosing call expression via ``&temp``).
     """
     from src.cpp_ir.nodes import CppVarDecl, CppExprStmt, CppStatement
     stmts: List[CppStatement] = []
@@ -2083,7 +2141,8 @@ def _char_ret_prelude(pending) -> List[CppStatement]:
         init_expr = pending_item[3] if len(pending_item) > 3 else None
         stmts.append(CppVarDecl(name=temp_name, type=temp_type,
                                 init_expr=init_expr))
-        stmts.append(CppExprStmt(expr_obj=call_expr))
+        if call_expr is not None:
+            stmts.append(CppExprStmt(expr_obj=call_expr))
     return stmts
 
 

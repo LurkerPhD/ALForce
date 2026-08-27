@@ -129,15 +129,18 @@ class TestArrayDerefs:
         assert "f2c_real* a = static_cast<f2c_real*>(_p_a);" in deref
 
     def test_assumed_shape(self):
-        # assumed-shape arrays produce the f2c::arr wrapper with hidden
-        # dimension params (extents carry the rank placeholder).
+        # Assumed-shape arrays bind the native-Fortran descriptor view
+        # (the unified assumed-shape ABI): the slot is a pointer to a
+        # ``f2c::fortran_array<T, N>`` — byte-exact mirror of the
+        # gfortran/ifx descriptor — and the deref binds a reference to it.
+        # No f2c::arr wrapper, no hidden dimension-int params (the
+        # descriptor carries the shape).
         p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), ["1", "1"],
                                is_assumed_shape=True))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "_f2c_dim_a_0" in joined
-        assert "_f2c_dim_a_1" in joined
-        assert "f2c::arr<f2c_real, 2> a(static_cast<f2c_real*>(_p_a), std::array<int, 2>{_f2c_dim_a_0, _f2c_dim_a_1});" in joined
+        assert "f2c::fortran_array<f2c_real, 2>& a = *static_cast<f2c::fortran_array<f2c_real, 2>*>(_p_a);" in joined
+        assert "_f2c_dim_a_0" not in joined
 
     def test_array_with_non_std_lower_bound(self):
         p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), ["10"],

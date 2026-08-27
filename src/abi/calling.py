@@ -216,12 +216,21 @@ def _emit_array_derefs(void_params, used_void_names, deref_lines) -> None:
             continue
 
         n = len(p.type.extents)
-        # Assumed-shape arrays → f2c::arr with hidden dim params.
+        # Assumed-shape arrays → bind the native-Fortran descriptor view.
+        # The unified assumed-shape ABI: the slot is a pointer to a
+        # ``f2c::fortran_array<T, N>`` (byte-exact mirror of the gfortran/
+        # ifx descriptor).  Binding the reference keeps the whole body on
+        # the descriptor's own stride/lbound indexing (native Fortran may
+        # pass a non-contiguous section — no copy-in) and matches a native
+        # caller, which passes its descriptor by address.  The hidden
+        # dimension-int parameters are gone: the descriptor carries the
+        # shape.
         if getattr(p.type, 'is_assumed_shape', False):
-            dim_args = ", ".join(
-                f"_f2c_dim_{p.name}_{di}" for di in range(n))
+            from src.type_mapping import fortran_descriptor_type_name
+            desc_type = fortran_descriptor_type_name(elem_type, n)
             deref_lines.append(
-                _arr_view_deref(p, safe_pname, vname, elem_type, n, dim_args))
+                f"{desc_type}& {safe_pname} "
+                f"= *static_cast<{desc_type}*>({vname});")
             continue
 
         dim_exprs = ", ".join(p.type.extents)

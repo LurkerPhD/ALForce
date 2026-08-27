@@ -135,6 +135,57 @@ struct fortran_array {
         return n;
     }
 
+    // ── Caller-side descriptor factory ──────────────────────────────
+    // Build a fully-populated descriptor for a CONTIGUOUS column-major
+    // buffer, for passing to an assumed-shape dummy (the unified
+    // assumed-shape ABI: every callee — native Fortran or converted —
+    // receives ``fortran_array<T, Rank>*``).  Writes the same field layout
+    // _resize_impl writes for a freshly ALLOCATEd array (data at the first
+    // element, offset folding lbound·stride per _resize_impl, stride in
+    // elements), so a native callee addresses elements identically whether
+    // the actual is a real array or this temporary.  Per-dimension lower
+    // bounds default to 1; a non-1 lower bound (e.g. arr(0:)) must be
+    // passed explicitly — the descriptor's lbound feeds the callee's
+    // index math (data[offset + Σ(idx−lbound)·stride]).  Non-contiguous
+    // actuals must NOT use this path — they pack into a contiguous
+    // temporary first (Fortran copy-in semantics).
+    static fortran_array from_contiguous(T* elems, const ptrdiff_t (&extents)[Rank],
+                                         const ptrdiff_t (&lbs)[Rank]) {
+        fortran_array d{};
+#ifdef F2C_ABI_IFORT
+        d.base_addr = elems;
+        d.elem_len = sizeof(T);
+        d._reserved0 = 0;
+        d._flags = 0x40000085;
+        d._rank = Rank;
+        d._type = 0;
+        ptrdiff_t stride_elems = 1;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].extent = extents[k];
+            d.dim[k].stride_bytes = stride_elems * static_cast<ptrdiff_t>(sizeof(T));
+            d.dim[k].lower_bound = lbs[k];
+            stride_elems *= extents[k];
+        }
+#else
+        d.data = elems;
+        d.dtype.elem_len = sizeof(T);
+        d.dtype.version = 0;
+        d.dtype.rank = static_cast<signed char>(Rank);
+        d.dtype.type = static_cast<signed char>(_dtype_type_code());
+        d.dtype.attribute = 0;
+        d.span = static_cast<ptrdiff_t>(sizeof(T));
+        ptrdiff_t offset_base = 0;
+        for (int k = 0; k < Rank; ++k) {
+            d.dim[k].stride = (k == 0) ? 1 : d.dim[k - 1].stride * extents[k - 1];
+            d.dim[k].lbound = lbs[k];
+            d.dim[k].ubound = d.dim[k].lbound + extents[k] - 1;
+            offset_base += d.dim[k].stride * d.dim[k].lbound;
+        }
+        d.offset = -offset_base;
+#endif
+        return d;
+    }
+
     // Whole-array assignment: me(:,:) = v  →  me.fill(v).
     // A directly-allocated module array is contiguous column-major storage,
     // so base()[0 .. size()-1] covers every element in Fortran order.
@@ -593,6 +644,15 @@ struct fortran_array {
             off += (is[d] - _lbound(d)) * _stride_elems(d);
         return base()[off];
     }
+
+    // ── Public accessors mirroring f2c::arr's spelling ──────────────
+    // Assumed-shape dummy bodies are lowered against the same member names
+    // as f2c::arr (extent()/lbound()), so an argument bound to a descriptor
+    // view needs these spellings.  ``data()`` cannot be mirrored: the
+    // gfortran layout already has a ``data`` FIELD — use base() for the
+    // element pointer.
+    int extent(int dim) const { return static_cast<int>(_extent(dim)); }
+    int lbound(int dim) const { return static_cast<int>(_lbound(dim)); }
 
 private:
     // Element kind → gfortran dtype.type code.  gfortran writes a type code

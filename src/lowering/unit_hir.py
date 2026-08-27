@@ -90,13 +90,9 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
                 name=hidden_len_param_name(_cpp_name),
                 type=CppFundamentalType(f2c_len_type_name(), 4),
                 is_void_ptr=False, is_assumed_char=False))
-        # Assumed-shape: add hidden dimension parameters
-        if isinstance(cpp_type, CppArrayType) and cpp_type.is_assumed_shape:
-            for di in range(len(cpp_type.extents)):
-                params.append(CppParam(
-                    name=f"_f2c_dim_{hp.name.lower()}_{di}",
-                    type=CppFundamentalType("int", 4),
-                    is_void_ptr=False, is_assumed_char=False))
+        # Assumed-shape dummies take NO hidden dimension parameters: the
+        # unified assumed-shape ABI passes a single descriptor pointer
+        # (f2c::fortran_array<T,N>*), whose dim entries carry the shape.
     # Fortran ABI: hidden CHARACTER*(*) lengths come after ALL visible
     # arguments (docs/compatibility.md §3; verified against gfortran
     # dump-tree ``s_(char*, char*, size_t, size_t)`` and ifort on Linux).

@@ -1,0 +1,9 @@
+# All three files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve DTYPE / ARR element types (the SET_ARR
+# loop depends on them).  Only gap_dtype_arr_sub.f90 is linked as C++ in
+# the mixed build; the module and the driver stay native Fortran, mirroring
+# the MYSTRAN mixed build (MODEL_STUF / LINK4 stay native while
+# BD_EIGRL.f90 is converted).
+gap_dtype_arr_mod.f90
+gap_dtype_arr_sub.f90
+gap_dtype_arr_main.f90

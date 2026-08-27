@@ -114,6 +114,17 @@ def git_reset_soft(cwd: Path | str, rev: str) -> None:
     git(cwd, 'reset', '--soft', rev)
 
 
+def git_reset_mixed(cwd: Path | str, rev: str) -> None:
+    """``git reset --mixed <rev>`` — uncommit, unstage, keep file changes.
+
+    New files committed on top of *rev* become untracked again (soft reset
+    would leave them staged), which is what callers that collect untracked
+    files (e.g. error-to-test et_collect_tests) need after undoing an
+    agent's unauthorized commit.
+    """
+    git(cwd, 'reset', '--mixed', rev)
+
+
 # ── Staging / commit ─────────────────────────────────────────
 
 def git_add(cwd: Path | str, paths: list[str]) -> None:

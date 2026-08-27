@@ -431,13 +431,16 @@ python3 scripts_v2/test.py run --filter gap_<原因描述> 2>&1 | grep -E 'FAIL|
 `IEEE_DENORMAL`）→ 案例不合法，重新设计（用编译器无关的断言表达同一语义，
 绝不以编译器浮点环境差异作为验证手段）。
 
-如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），交由脚本验证并提交
-（edd --fix 的 et_verify_* / et_commit 模块处理；agent 不做 git 操作）：
+如果两者都通过（Fortran 通过 ✓，deepf2c 失败 ✗），**立即停止，不要再细化**，
+把案例文件**保持为未跟踪（untracked）状态**留在 `tests/` 下，交给脚本验证并提交
+（edd --fix 的 `et_collect_tests` 收集 → `et_verify_*` 验证 → `et_commit` 提交 → 注册
+`todo_v2.yml`）。
 
-```bash
-git add tests/gap_<原因描述>.*   # 或 tests/e2e_multi/gap_<原因描述>/
-git commit -m "gap: <stem> — <简短失败描述>"
-```
+> ⚠️ **agent 严禁执行任何 git 写操作**（`git add` / `git commit` / `git rm` 一律禁止）。
+> `et_collect_tests` 只收集**未跟踪**的 `tests/` 新文件——如果 agent 自己 commit 了，
+> 文件变成已跟踪，脚本收集不到任何案例，会判定"无测试文件"并把本轮弃用重试
+> （表现为 edd 循环反复"第 N 次尝试"）。提交由脚本 `et_commit` 完成，作者会带
+> `/agent` 后缀；agent 提交则作者是裸 `Lurker`，二者可区分。
 
 然后交给 `deepf2c-tdd` 修复 `src/`。
 
@@ -457,11 +460,12 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 | 3 | deepf2c 在某处失败 | `python3 scripts_v2/test.py run --filter <name>` 显示 FAIL 或 DIFF |
 | 4 | 独立或连贯的多文件 | 单个带 `PROGRAM` 的 `.f`，或带 CMakeLists.txt 的目录 |
 | 5 | 溯源注释 | 头部标识原始的 NASTRAN 源文件和失败模式 |
-| 6 | 已提交 | `git add ... && git commit -m "gap: ..."` |
+| 6 | 已提交 | 由脚本提交：agent 保持文件**未跟踪**，`et_commit` 会 `git add` + `git commit`（作者带 `/agent` 后缀）。agent 自己 commit 反而会被 `et_collect_tests` 判定无案例 |
 | 7 | 根本原因注释 | 如果已知根本原因，在 `.f` 测试文件中写为注释，以减少 `deepf2c-tdd` 的工作 |
 
-**如果第一次尝试的最小案例满足标准 1–5，立即提交。**
-不要进一步细化。一个会让 deepf2c 失败的案例本身就具有独立价值。
+**如果第一次尝试的最小案例满足标准 1–5，立即停止并保持文件未跟踪。**
+不要进一步细化，不要自己 git commit。一个会让 deepf2c 失败的案例本身就具有
+独立价值；脚本会完成收集、验证与提交。
 
 ---
 

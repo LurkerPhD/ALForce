@@ -4,7 +4,7 @@ the flow (FIX_FLOW factory) is a composition of these module names.
 """
 
 
-from git_utils import git_config_user_name
+from git_utils import git_config_user_name, git_head, git_reset_mixed
 
 from .. import f2c as f2c_mod
 from .. import gap as gap_mod
@@ -97,6 +97,7 @@ def et_ctx_prepare(ctx) -> str:
     ctx.src_before = __import__('git_utils',
                                 fromlist=['snapshot_mtimes']).snapshot_mtimes(
         PROJECT_ROOT, 'src')
+    ctx.head_before = git_head(PROJECT_ROOT)
     ctx.et_done = False
     ctx.verify_attempt = 0
     ctx.fix_outcome = 'retry'
@@ -152,6 +153,23 @@ def et_verify_a(ctx) -> str:
     are untracked files and are collected by et_collect_tests.
     """
     root = PROJECT_ROOT
+    # Defense against the agent committing the gap test itself (observed:
+    # SURFACE_FIT extraction loop — et_collect_tests only collects untracked
+    # tests, so an agent-committed test was invisible and the loop retried
+    # "第 N 次尝试" forever).  If HEAD moved while the agent ran, un-commit
+    # back to the fix-attempt baseline with a MIXED reset: working-tree
+    # content is preserved and the committed test files become untracked
+    # again, so et_collect_tests collects them and et_commit commits them
+    # with the script's /agent author.  The normal checks below then run on
+    # the restored state (an agent that also touched src/ / tracked tests is
+    # still caught and rolled back as before).
+    head_now = git_head(root)
+    if ctx.head_before and head_now and head_now != ctx.head_before:
+        log.action(f"agent moved git HEAD during extraction "
+                   f"({head_now[:8]} → reset to {ctx.head_before[:8]}) — "
+                   f"uncommitting so the gap test stays collectable",
+                   action=Action.FAIL)
+        git_reset_mixed(root, ctx.head_before)
     gs = git_status_all(root)
     t = gs['by_type']
     ok = True

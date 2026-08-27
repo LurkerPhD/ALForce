@@ -1008,11 +1008,16 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
 
 
 def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
-    """Lower a 2D+ mixed scalar+range slice via ``.row()``/``.col()``."""
+    """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
     ndims = len(sym.dimensions) \
         if (sym and hasattr(sym, 'dimensions') and sym.dimensions) else 0
-    if ndims < 2 or len(tgt.indices) < 2:
+    # ``.row()``/``.col()`` are 2-D-only members of f2c::arr (M == 2), and a
+    # 3-D+ mixed slice carries extra scalar subscripts they cannot express
+    # (``a(1, :, k)`` needs the ``k`` plane too) — only a 2-D target with
+    # exactly two explicit subscripts may take the row/col form; everything
+    # else falls through to the general nested-loop section write.
+    if ndims != 2 or len(tgt.indices) != 2:
         return None
     # ``.row()``/``.col()`` are f2c::arr members.  A USE-imported
     # external-module array is never an f2c::arr: an EXPLICIT-shape array is

@@ -371,6 +371,12 @@ class _ExprMixin:
         """Parse a list of expressions separated by commas, stopping at ) or EOL."""
         exprs = []
         depth = 0
+        # True right after a top-level ',' — the next ':' opens a NEW
+        # subscript triplet and must not swallow the preceding comma-separated
+        # element as its lo (A(1,:) → [1, [None, None]], NOT A(1:) =
+        # [[1, None]]).  A ':' directly following an element (no comma) is
+        # that element's own triplet bound (A(1:3) → [[1, 3]]).
+        just_comma = False
         _EXPR_START = (TokenKind.IDENTIFIER, TokenKind.KEYWORD,
                        TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                        TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT,
@@ -381,10 +387,25 @@ class _ExprMixin:
                 break
             if tok.kind == TokenKind.DELIMITER and tok.value == "," and depth == 0:
                 self.advance()
+                just_comma = True
                 continue
             if tok.kind == TokenKind.DELIMITER and tok.value == ":" and depth == 0:
                 self.advance()
                 prev = exprs[-1] if exprs else None
+                if just_comma or prev is None:
+                    # ':' starts a new subscript triplet whose lo is None:
+                    # the previous element is a complete subscript separated
+                    # by ',' (A(1,:) → [1, [None, None]]), or this is the
+                    # list head (A(:, 2) → [[None, None], 2]) — either way
+                    # the existing element stays untouched.
+                    if self.peek().kind not in (TokenKind.DELIMITER, TokenKind.EOF, TokenKind.EOL) \
+                       or (self.peek().kind == TokenKind.DELIMITER and self.peek().value not in (")", ",", ":")):
+                        hi = self.parse_expression()
+                    else:
+                        hi = None
+                    exprs.append([None, hi])
+                    just_comma = False
+                    continue
                 if isinstance(prev, list):
                     # The previous element is an already-closed range, so
                     # this ':' cannot rebind it as its lo: it is either the
@@ -401,6 +422,7 @@ class _ExprMixin:
                         else:
                             hi = None
                         exprs.append([None, hi])
+                    just_comma = False
                     continue
                 lo = prev
                 if exprs:
@@ -411,12 +433,14 @@ class _ExprMixin:
                 else:
                     hi = None
                 exprs.append([lo, hi])
+                just_comma = False
                 continue
             if tok.kind == TokenKind.OPERATOR or tok.kind in _EXPR_START or \
                (tok.kind == TokenKind.DELIMITER and tok.value in ("(/", "[", "(")):
                 expr = self.parse_expression()
                 if expr is not None:
                     exprs.append(expr)
+                    just_comma = False
                 else:
                     break
             else:

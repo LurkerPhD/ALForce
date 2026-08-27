@@ -1,0 +1,4 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors ROT_AXES_MATL_TO_LOC.f90 converted while MODEL_STUF stays
+# native Fortran).
+sub.f90

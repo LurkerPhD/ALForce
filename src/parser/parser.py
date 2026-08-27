@@ -5716,6 +5716,16 @@ def _append_type_members(tdecl, mem_decl, is_pointer: bool = False) -> None:
             kind=mem_decl.kind,
             kind_name=mem_decl.kind_name,
             char_len=vi.char_len or mem_decl.length,
+            # A CHARACTER length specifier that could not be folded at parse
+            # time (a USE-imported named constant, or a LEN() inquiry) is
+            # carried forward exactly like a module variable's — mirroring
+            # ``Declaration.length_name`` / ``length_inquiry`` /
+            # ``length_expr``.  Without it the member degrades to the
+            # parse-time placeholder width and the struct layout silently
+            # diverges from the native Fortran definition of the same type.
+            length_name=(mem_decl.length_name or "").lower(),
+            length_inquiry=bool(mem_decl.length_inquiry),
+            length_expr=mem_decl.length_expr,
             dimension=list(vi.dimension) if vi.dimension else [],
             initial_value=vi.initial_value,
             is_pointer=is_pointer,

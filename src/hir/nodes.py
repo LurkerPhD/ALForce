@@ -358,6 +358,17 @@ class HirStructureMember:
                          # KindResolutionPass before TypeDeclPass maps the
                          # member (mirrors Declaration.kind_name).
     char_len: int = 0
+    length_name: str = ""  # CHARACTER length specifier symbol that could not
+                           # be folded at parse time (a USE-imported named
+                           # constant, or the target of a LEN() inquiry);
+                           # resolved by CharLenResolutionPass before
+                           # TypeDeclPass maps the member (mirrors
+                           # HirDeclaration.length_name).
+    length_inquiry: bool = False  # True when the length is ``LEN(<length_name>)``
+                           # (mirrors HirDeclaration.length_inquiry).
+    length_expr: Any = None  # unresolved CHARACTER length specification
+                           # expression (HIR expression tree, mirrors
+                           # HirDeclaration.length_expr).
     dimension: list = field(default_factory=list)  # raw dimension specifiers
     initial_value: Any = None
     is_pointer: bool = False

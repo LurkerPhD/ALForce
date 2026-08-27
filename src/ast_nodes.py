@@ -713,7 +713,19 @@ class TypeMember:
                              # Mirrors ``Declaration.kind_name``; resolved by
                              # KindResolutionPass / ModuleUsePass before the
                              # member is mapped to a CppStructMember.
-    char_len: int = 0
+    char_len: int = 0        # CHARACTER length (0 = unresolved/absent).
+    length_name: str = ""    # CHARACTER length specifier symbol when the length
+                             # cannot be folded at parse time (a USE-imported
+                             # named constant, or the target of a LEN() inquiry).
+                             # Mirrors ``Declaration.length_name``; resolved by
+                             # CharLenResolutionPass / ModuleUsePass before the
+                             # member is mapped to a CppStructMember.
+    length_inquiry: bool = False  # True when the length is ``LEN(<length_name>)``
+                             # (the CHARACTER length of *length_name*), False when
+                             # *length_name* is an integer named constant.
+    length_expr: Any = None  # unresolved CHARACTER length specification expression
+                             # (an AST expression node), mirroring
+                             # ``Declaration.length_expr``.
     dimension: list = field(default_factory=list)
     initial_value: Any = None
     is_pointer: bool = False

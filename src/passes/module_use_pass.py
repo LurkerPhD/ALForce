@@ -687,6 +687,13 @@ class ModuleUsePass(Pass):
             # KindResolutionPass (mirrors ``_resolve_char_lengths`` above).
             self._resolve_struct_kinds(
                 structs, mod_info.get("struct_kinds") or {}, exports, flags)
+            # A derived-type member may also use a USE-imported CHARACTER
+            # length specifier (CHARACTER(LEN=JCARD_LEN)); the assembled
+            # export set resolves it the same way — the native-module
+            # analogue of CharLenResolutionPass (mirrors
+            # ``_resolve_struct_kinds`` above).
+            self._resolve_struct_char_lens(
+                structs, mod_info.get("struct_char_lens") or {}, exports, flags)
             # Only PUBLIC entities belong to the module's export set — a
             # PRIVATE variable is inaccessible to USE association (F2018
             # 8.4.1.2), so it must never be imported by a bare ``USE`` and
@@ -813,6 +820,64 @@ class ModuleUsePass(Pass):
                 tm = _ASTTypeMember(
                     name=member.name, var_type=info["var_type"], kind=kind,
                     char_len=info["char_len"], dimension=info["dimension"],
+                    initial_value=info["initial_value"],
+                    is_pointer=info["is_pointer"],
+                    is_allocatable=info["is_allocatable"])
+                new_member = derived_type_member_to_cpp_member(tm, flags)
+                member.type = new_member.type
+                member.array_extents = new_member.array_extents
+                member.init = new_member.init
+
+    @staticmethod
+    def _resolve_struct_char_lens(structs, struct_char_lens, exports,
+                                  flags) -> None:
+        """Resolve USE-imported CHARACTER lengths in derived-type members.
+
+        A native module may declare ``CHARACTER(LEN=JCARD_LEN) :: method``
+        inside a ``TYPE`` block where ``JCARD_LEN`` is imported via USE.  The
+        single-file scanner (``_scan_module_file``) maps such a member to the
+        placeholder width (``fstring<1>``) because it cannot see
+        ``JCARD_LEN``; here the full export set is assembled, so the length
+        symbol resolves the same way ``_resolve_char_lengths`` resolves a
+        CHARACTER length symbol: a ``LEN(sym)`` inquiry yields *sym*'s
+        CHARACTER length, a bare *sym* yields *sym*'s value (an integer named
+        constant), and a specification expression is folded over those
+        values.  The resolved member is re-mapped with
+        ``derived_type_member_to_cpp_member`` so the struct body and the
+        converted-module representation lower byte-identically.
+        """
+        from src.ast_nodes import TypeMember as _ASTTypeMember
+        for sname, m_map in (struct_char_lens or {}).items():
+            sdef = structs.get(sname)
+            if sdef is None:
+                continue
+            for member in sdef.members:
+                info = m_map.get(member.name)
+                if info is None:
+                    continue
+                length = None
+                if info.get("length_expr") is not None:
+                    length = ModuleUsePass._eval_export_len_expr(
+                        info["length_expr"], exports)
+                else:
+                    ln = info.get("length_name") or ""
+                    target = exports.get(ln) if ln else None
+                    if info.get("length_inquiry"):
+                        length = ModuleUsePass._char_len(
+                            target.get("cpp_type")) \
+                            if target is not None else None
+                    else:
+                        init = target.get("init_value") \
+                            if target is not None else None
+                        try:
+                            length = int(init) if init is not None else None
+                        except (ValueError, TypeError):
+                            length = None
+                if not length or length < 1:
+                    continue
+                tm = _ASTTypeMember(
+                    name=member.name, var_type=info["var_type"],
+                    char_len=length, dimension=info["dimension"],
                     initial_value=info["initial_value"],
                     is_pointer=info["is_pointer"],
                     is_allocatable=info["is_allocatable"])
@@ -1017,6 +1082,11 @@ class ModuleUsePass(Pass):
             # it records the raw member info here and the caller resolves it
             # against the assembled export set (see ``_resolve_struct_kinds``).
             struct_kinds: Dict[str, Dict[str, Dict[str, Any]]] = {}
+            # Unresolved CHARACTER length specifiers of derived-type members
+            # (``CHARACTER(LEN=JCARD_LEN)``) — the same deferred-resolution
+            # contract as ``struct_kinds``, for lengths (see
+            # ``_resolve_struct_char_lens``).
+            struct_char_lens: Dict[str, Dict[str, Dict[str, Any]]] = {}
             # Per-name PRIVATE/PUBLIC visibility (the AST analogue of the
             # converted-module ``module_visibility`` computed by
             # ``_collect_module_vars``) — the external-module export set
@@ -1053,6 +1123,9 @@ class ModuleUsePass(Pass):
                         sk = self._ast_struct_kinds(stmt)
                         if sk:
                             struct_kinds[sdef.name.lower()] = sk
+                        scl = self._ast_struct_char_lens(stmt)
+                        if scl:
+                            struct_char_lens[sdef.name.lower()] = scl
                     continue
                 if not isinstance(stmt, _ASTDeclaration):
                     continue
@@ -1145,8 +1218,40 @@ class ModuleUsePass(Pass):
                     }
             result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
                              "struct_kinds": struct_kinds,
+                             "struct_char_lens": struct_char_lens,
                              "visibility": visibility}
         return result
+
+    @staticmethod
+    def _ast_struct_char_lens(tdecl) -> Dict[str, Dict[str, Any]]:
+        """Collect derived-type members whose CHARACTER length is a symbol.
+
+        The single-file scanner cannot fold a USE-imported length
+        (``CHARACTER(LEN=JCARD_LEN)``), so it records every such member's raw
+        declaration info here; the caller (``_resolve_struct_char_lens``)
+        resolves the length against the assembled export set and re-maps the
+        member with ``derived_type_member_to_cpp_member``.  Returns
+        ``{member_name → info}`` — empty when no member carries an unresolved
+        length symbol.
+        """
+        lengths: Dict[str, Dict[str, Any]] = {}
+        for m in getattr(tdecl, 'members', []) or []:
+            ln = (getattr(m, 'length_name', '') or '').lower()
+            lx = getattr(m, 'length_expr', None)
+            if not ln and lx is None:
+                continue
+            lengths[(getattr(m, 'name', '') or '').lower()] = {
+                "length_name": ln,
+                "length_inquiry": bool(getattr(m, 'length_inquiry', False)),
+                "length_expr": lx,
+                "var_type": getattr(m, 'var_type', ''),
+                "char_len": getattr(m, 'char_len', 0),
+                "dimension": list(getattr(m, 'dimension', []) or []),
+                "initial_value": getattr(m, 'initial_value', None),
+                "is_pointer": bool(getattr(m, 'is_pointer', False)),
+                "is_allocatable": bool(getattr(m, 'is_allocatable', False)),
+            }
+        return lengths
 
     @staticmethod
     def _ast_struct_kinds(tdecl) -> Dict[str, Dict[str, Any]]:

@@ -43,7 +43,7 @@ from src.passes.kind_resolution import _eval_kind_constant
 from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import (
     HirDeclaration, HirUnitKind, HirLiteral, HirUnaryOp, HirBinaryOp,
-    HirVariable,
+    HirVariable, HirStructureDef,
 )
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
@@ -188,6 +188,23 @@ class CharLenResolutionPass(Pass):
         progress = False
         deferred = False
         for stmt in hu.body:
+            if isinstance(stmt, HirStructureDef):
+                # A derived-type member may carry a USE-imported CHARACTER
+                # length specifier (``CHARACTER(LEN=JCARD_LEN) :: method``)
+                # exactly like a module variable: the parser folds only local
+                # PARAMETERs, so ``member.length_name`` / ``length_inquiry``
+                # / ``length_expr`` hold the symbol and this pass resolves it
+                # against the same authorities.  TypeDeclPass maps the member
+                # AFTER this pass, so rewriting ``member.char_len`` here gives
+                # the struct body the correct member width (f2c::fstring<16>,
+                # not the parse-time placeholder fstring<1>) — mirroring how
+                # KindResolutionPass resolves ``member.kind_name``.
+                for member in stmt.members:
+                    resolved, member_deferred = self._resolve_member_length(
+                        member, key, ctx)
+                    progress = progress or resolved
+                    deferred = deferred or member_deferred
+                continue
             if not isinstance(stmt, HirDeclaration):
                 continue
             if stmt.length_expr is not None:
@@ -232,6 +249,44 @@ class CharLenResolutionPass(Pass):
                 hu.return_type = CppStringType(length=length)
             progress = True
         return progress, deferred
+
+    def _resolve_member_length(self, member, key, ctx: PassContext) -> tuple:
+        """Resolve one derived-type member's CHARACTER length specifier.
+
+        Mirrors the declaration path: ``length_expr`` (a specification
+        expression) folds through ``_resolve_expr_length``; a bare
+        ``length_name`` resolves through ``_resolve_length`` (an integer
+        named constant, or a ``LEN(sym)`` inquiry when ``length_inquiry``).
+        On success ``member.char_len`` is rewritten so TypeDeclPass maps the
+        struct member to the correct ``fstring<N>`` width.
+
+        Returns ``(resolved, deferred)``:
+          - ``resolved`` — True when the member's length was resolved.
+          - ``deferred`` — True when a ``LEN(sym)`` inquiry stays open
+            because *sym*'s own length is not finalized yet (the fixed-point
+            contract of the declaration path); the member keeps its marker
+            and is retried on the next round.  An unresolvable member keeps
+            the parse-time ``char_len`` (the historical degradation) and
+            reports neither flag.
+        """
+        if member.length_expr is not None:
+            length = self._resolve_expr_length(member.length_expr, key, ctx)
+        elif member.length_name:
+            if member.length_inquiry \
+                    and self._provider_pending(member.length_name):
+                # Same fixed-point rule as the declaration path: do not read
+                # the provider's placeholder width on an early round.
+                return False, True
+            length = self._resolve_length(
+                member.length_name, member.length_inquiry, key, ctx)
+        else:
+            return False, False
+        if length is None or length < 1:
+            return False, False
+        member.char_len = length
+        member.length_name = ""  # resolved — clear the marker
+        member.length_expr = None  # resolved — clear the marker
+        return True, False
 
     def _resolve_expr_length(self, expr, key, ctx: PassContext
                              ) -> Optional[int]:

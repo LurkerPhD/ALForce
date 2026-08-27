@@ -1365,12 +1365,17 @@ class FortranASTToHIRPass(Pass):
             members = []
             for m in node.get("members", []):
                 if isinstance(m, dict):
+                    raw_len_expr = m.get("length_expr")
                     members.append(HirStructureMember(
                         name=m.get("name", "").lower(),
                         var_type=m.get("var_type", "INTEGER"),
                         kind=m.get("kind", 0),
                         kind_name=(m.get("kind_name", "") or "").lower(),
                         char_len=m.get("char_len", 0),
+                        length_name=(m.get("length_name", "") or "").lower(),
+                        length_inquiry=bool(m.get("length_inquiry", False)),
+                        length_expr=self._convert_expr(raw_len_expr)
+                        if raw_len_expr else None,
                         dimension=m.get("dimension", []),
                         initial_value=m.get("initial_value"),
                         is_pointer=m.get("is_pointer", False),

@@ -19,7 +19,8 @@ C Fortran:  PASS (reads cards.txt via unit 5)
 C deepf2c:  FAIL (C++ READ(5) reads stdin → EOF → wrong output / crash)
       PROGRAM GAPU5
       CHARACTER*8 CARD
-      OPEN(UNIT=5, FILE='cards.txt', STATUS='OLD')
+      OPEN(UNIT=5, FILE='data/gap_unit5_cpp_stdin/cards.txt',
+     &     STATUS='OLD')
       CALL READCARD(CARD)
       PRINT *, 'CARD1=[', CARD, ']'
       CALL READCARD(CARD)

@@ -40,17 +40,20 @@ target_include_directories(f2c_gap_unit5_cpp_stdin_cpp PRIVATE
 )
 target_link_libraries(f2c_gap_unit5_cpp_stdin_cpp PRIVATE m stdc++)
 
-# Input file for unit 5 — must live next to the executables
-file(MAKE_DIRECTORY "${GEN_DIR}")
+# Input file for unit 5 — lives under build/<test>/data/ (NOT gen/) so that
+# _prune_gen_dirs (which rmtree's gen/<test>/ when a single test runs) never
+# deletes it.  The test reads it via the relative path data/<test>/cards.txt
+# from the build root, which is the CTest working directory.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/data/gap_unit5_cpp_stdin")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cards.txt"
-               "${GEN_DIR}/cards.txt" COPYONLY)
+               "${CMAKE_BINARY_DIR}/data/gap_unit5_cpp_stdin/cards.txt" COPYONLY)
 
 # Wire into parent aggregate targets
 add_dependencies(all_fortran f2c_gap_unit5_cpp_stdin_${FC_COMPILER})
 add_dependencies(all_cpp     f2c_gap_unit5_cpp_stdin_cpp)
 
-# ── 4) CTest — compare Fortran vs C++ output (run in GEN_DIR so that
-#        both executables see cards.txt for unit 5) ────────────────
+# ── 4) CTest — compare Fortran vs C++ output (run at the build root so
+#        both executables see data/<test>/cards.txt for unit 5) ────────
 set(_int8_flag "")
 if(INT8)
     set(_int8_flag "--int8")
@@ -62,6 +65,6 @@ add_test(NAME "gap_unit5_cpp_stdin"
         --build-dir "${CMAKE_BINARY_DIR}"
         ${_int8_flag})
 set_tests_properties("gap_unit5_cpp_stdin" PROPERTIES
-    WORKING_DIRECTORY "${GEN_DIR}"
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     ENVIRONMENT "CTEST_NAME=gap_unit5_cpp_stdin;F2C_BINARY_DIR=${CMAKE_BINARY_DIR}"
 )

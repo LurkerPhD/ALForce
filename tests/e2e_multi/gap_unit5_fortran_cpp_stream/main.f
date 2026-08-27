@@ -28,7 +28,8 @@ C deepf2c:  FAIL (C++ READ(5) uses an independent FILE* → Fortran READ(5)
 C             reads the wrong record)
       PROGRAM GAPU5S
       CHARACTER*80 B1, B2
-      OPEN(UNIT=5, FILE='data.txt', STATUS='OLD')
+      OPEN(UNIT=5, FILE='data/gap_unit5_fortran_cpp_stream/data.txt',
+     &     STATUS='OLD')
       CALL READER(B1)
       READ(5,'(A80)') B2
       CLOSE(5)

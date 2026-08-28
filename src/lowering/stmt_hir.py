@@ -311,6 +311,14 @@ def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
     # scalar and stays on the broadcast path below.
     if isinstance(value, HirSubstringRef):
         return True
+    # Multi-dim section: ``a(:, k)`` / ``a(i, :)`` / ``a(1:9, 2:4)`` lower to
+    # a rank-reducing slice view — array-valued, the n-D counterpart of the
+    # 1-D HirSubstringRef above.  ``HirArrayRef.cpp_type`` is the ELEMENT
+    # type (a scalar), so a section must be recognized structurally — the
+    # same range-index test as ``_is_slice_assign``; a plain element ref
+    # (all-scalar subscripts) falls through to the broadcast path.
+    if isinstance(value, HirArrayRef):
+        return any(isinstance(i, (list, tuple)) for i in value.indices)
     if isinstance(value, HirImpliedDo):
         return True
     if isinstance(value, HirVariable):

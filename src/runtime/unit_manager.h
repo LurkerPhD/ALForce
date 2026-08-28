@@ -374,8 +374,10 @@ extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t when
 inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
     if (offset < 0 || !fp) return;
     if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
-    struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    // No S_ISREG fstat gate: this ran once per position push (millions of
+    // syscalls per benchmark deck).  _gfortran_fseek_sub fails harmlessly
+    // on non-regular streams (iostat is ignored below), so the check only
+    // bought a skipped bridge call for unit 5/6 console streams.
     if (_gfortran_fseek_sub) {
         int whence = 0;  // SEEK_SET
         int iostat = 0;
@@ -517,6 +519,24 @@ struct UnitInfo {
     // lives until close_unit / a close+reopen (sync_fortran_runtime_
     // connection), which reset it so the next pull rescans.
     int fortran_runtime_fd = -1;
+    // Optimistic "the Fortran runtime has never needed this unit's file
+    // size" gate (benchmark: every formatted WRITE forced a close+reopen
+    // to refresh gfortran's cached file size — 47,571 reopens per deck,
+    // each ~70 fstat).  While false, position pushes use the cheap FSEEK
+    // bridge (1-2 syscalls, position-correct but size-cache-stale); the
+    // FIRST evidence that the Fortran side actually moved the file (pull
+    // FTELL divergence) or an explicit position operation (REWIND/
+    // BACKSPACE/ENDFILE/CLOSE, which Fortran may follow with an
+    // overwrite that depends on the size cache) lands one reopen and
+    // switches permanently to the conservative path.
+    // DIRECT units are NEVER optimistic (their INQUIRE(SIZE=) contract
+    // needs the reopen before the Fortran side queries —
+    // gap_direct_unf_fortran_read_size_zero).
+    bool fortran_touched = false;
+    // Position of the last optimistic push (FSEEK bridge), -1 = none yet.
+    // The pull compares the runtime's FTELL position against it to detect
+    // that a native Fortran statement moved the file.
+    long last_published_pos = -1;
 
     // The logical end-of-data offset of the sequential-unformatted buffer
     // (the file position just past unf_buf's last byte), or -1 when the
@@ -716,6 +736,34 @@ public:
         }
     }
 
+    // ── Land the optimistic state: one close+reopen, then stay conservative ──
+    // Ends the FSEEK-bridge optimization for *unit*: reopens the Fortran
+    // runtime's connection so gfortran's cached file size is refreshed
+    // (the only API-free way — see sync_fortran_runtime_connection), and
+    // flips fortran_touched so every later push takes the conservative
+    // reopen path.  Called at explicit position operations (REWIND/
+    // BACKSPACE/ENDFILE/CLOSE) and when the pull detects the runtime
+    // moved the file.  No-op for non-registered / already-touched units.
+    void _land_optimistic_sync(int unit) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        if (it->second.fortran_touched) return;
+        if (!it->second.registered_with_fortran) return;
+        if (!_gfortran_st_close || !_gfortran_st_open) return;
+        // Reopen with the runtime's CURRENT logical position restored:
+        // a bare reopen leaves the fresh connection at BOF, which would
+        // skew the position math of the explicit operation that follows
+        // (backspace_unit computes its record target from the runtime
+        // position — gap_open_fortran_backspace).
+        int64_t cur = -1;
+        if (_gfortran_ftell_i8_sub) {
+            int u = unit;
+            _gfortran_ftell_i8_sub(&u, &cur);
+        }
+        sync_fortran_runtime_connection(unit, cur >= 0 ? cur : -1);
+        it->second.fortran_touched = true;
+    }
+
     // ── Publish the C++ side's position to the Fortran runtime ──
     // Called after every converted I/O statement that moves the position
     // (WRITE finalize, REWIND, BACKSPACE) so a subsequent native Fortran
@@ -737,7 +785,27 @@ public:
         FILE* fp = it->second.fp;
         if (!fp) return;
         if (it->second.registered_with_fortran && _gfortran_st_close && _gfortran_st_open) {
-            sync_fortran_runtime_connection(unit, pos);
+            auto& _info = it->second;
+            if (!_info.fortran_touched
+                    && strcasecmp(_info.access.c_str(), "SEQUENTIAL") == 0
+                    && strcasecmp(_info.form.c_str(), "FORMATTED") == 0) {
+                // Optimistic push (formatted SEQUENTIAL, no evidence the
+                // Fortran runtime needs the size cache): publish the
+                // position with the cheap FSEEK bridge — 1-2 syscalls
+                // instead of close+reopen (~70 fstat per reopen).  The
+                // size cache stays stale; the FIRST sign the Fortran side
+                // moved the file lands one reopen and switches to the
+                // conservative path (see _land_optimistic_sync).  DIRECT
+                // units never take this path.
+                f2c_sync_fortran_logical_position(unit, fp, pos);
+                it->second.last_published_pos = pos;
+            } else {
+                // DIRECT / UNFORMATTED-sequential / already-touched:
+                // keep the immediate reopen (size semantics /
+                // buffer-anchor invariants).
+                sync_fortran_runtime_connection(unit, pos);
+                it->second.last_published_pos = pos;
+            }
         } else {
             f2c_sync_fortran_logical_position(unit, fp, pos);
         }
@@ -811,6 +879,17 @@ public:
             }
         }
         if (pos >= 0) {
+            // Optimistic state: the runtime's position has drifted from
+            // the position the C++ pushes were published at — a native
+            // Fortran statement moved the file, so land one reopen (size
+            // cache refresh) and switch to the conservative path.  When
+            // pos == last_published_pos the runtime never touched the
+            // file and the optimization stays (benchmark: write chains
+            // stay on the FSEEK bridge).
+            auto& _pi = it->second;
+            if (!_pi.fortran_touched && _pi.last_published_pos >= 0
+                    && pos != _pi.last_published_pos)
+                _land_optimistic_sync(unit);
             // Mixed build: a native Fortran WRITE/READ since the last
             // converted statement may have moved the runtime's logical
             // position PAST the C++ record buffer's logical end (the
@@ -1010,6 +1089,12 @@ public:
 
     // ── CLOSE ──
     void close_unit(int unit, const char* del_status = nullptr) {
+        // Land the optimistic FSEEK state BEFORE the connection is torn
+        // down: the runtime's size cache has to be current for any
+        // INQUIRE/READ the Fortran side does through the (about-to-be-
+        // closed) connection, and the reopen itself needs the runtime's
+        // open connection.
+        _land_optimistic_sync(unit);
         // The unit's Fortran-runtime connection is being torn down (either
         // path below), so any settled-sync cache entry is stale: a later
         // Fortran OPEN of the same unit creates a fresh connection that the
@@ -1779,6 +1864,12 @@ public:
     // Fortran REWIND: position to beginning of file.
     // Returns true on success, false on error.
     bool rewind_unit(int unit) {
+        // REWIND is an explicit cross-side position operation: a Fortran
+        // overwrite from BOF depends on the runtime's size cache (the
+        // truncate-after-overwrite semantics of
+        // gap_open_fortran_write_overwrite_variant) — end the optimistic
+        // FSEEK state before the reposition.
+        _land_optimistic_sync(unit);
         flush_unf_buf(unit);  // buffered records must precede the reposition
         FILE* fp = get_fp(unit);
         if (!fp) return false;
@@ -1822,6 +1913,7 @@ public:
     // re-reads it from its header marker.
     // Returns true on success, false on error.
     bool backspace_unit(int unit) {
+        _land_optimistic_sync(unit);  // explicit position op → size cache
         flush_unf_buf(unit);  // buffered records must be on disk to re-walk
         FILE* fp = get_fp(unit);
         if (!fp) return false;
@@ -1872,6 +1964,7 @@ public:
     // is preserved; data after is discarded (truncation).
     // After ENDFILE, a REWIND or BACKSPACE must precede any READ.
     void endfile_unit(int unit) {
+        _land_optimistic_sync(unit);  // explicit position op → size cache
         // Land buffered records first: the truncate below would otherwise
         // discard data still sitting in the user-space record buffer.
         flush_unf_buf(unit);

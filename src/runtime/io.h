@@ -1809,6 +1809,12 @@ struct read_builder {
             // ran first, so ftell() is exactly the next record start.
             if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)) {
                 long _read_end = ftell(fp);
+                // READ-push MUST keep the close+reopen for registered units
+                // (sync_position_to_fortran): the FSEEK bridge only moves
+                // the runtime's LOGICAL position and leaves its read-ahead
+                // buffer intact — a later native READ then re-reads from
+                // the stale prefetch block (gap_open_fortran_backspace:
+                // C++ READ + Fortran READ + C++ BACKSPACE interleave).
                 if (_read_end >= 0) units().sync_position_to_fortran(unit_num, _read_end);
             }
             if (owns_fp) fclose(fp);

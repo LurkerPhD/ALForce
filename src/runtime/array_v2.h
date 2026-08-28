@@ -673,6 +673,99 @@ struct arr {
         return result;
     }
 
+    // ── slice_proxy mixed arithmetic ──
+    // Fortran array-section expressions combine the section view with a
+    // whole-array operand (the materialized form of any array expression
+    // the lowering emits, e.g. ``A(K+1:K+3) = A(K+1:K+3) + NORMAL*PSH*4.0``
+    // → ``a.slice(...) + normal * psh * 4.0``) or with a scalar broadcast
+    // (``A(4:6) = A(4:6) / 2.0``).  Both are element-wise and return a
+    // fresh owning arr — the same semantics as the slice∘slice friends
+    // above.  Both operand orders occur (``A(1:3) + B`` / ``B + A(1:3)``,
+    // ``2.0 * A(1:3)`` / ``A(1:3) * 2.0``).
+    // ── slice ∘ arr<T,1> ──
+    friend arr<T, 1> operator+(const slice_proxy& a, const arr<T, 1>& b) {
+        int n = std::min(a._count, b.capacity());
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] + b.data()[i];
+        return result;
+    }
+    friend arr<T, 1> operator-(const slice_proxy& a, const arr<T, 1>& b) {
+        int n = std::min(a._count, b.capacity());
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] - b.data()[i];
+        return result;
+    }
+    friend arr<T, 1> operator*(const slice_proxy& a, const arr<T, 1>& b) {
+        int n = std::min(a._count, b.capacity());
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] * b.data()[i];
+        return result;
+    }
+    friend arr<T, 1> operator/(const slice_proxy& a, const arr<T, 1>& b) {
+        int n = std::min(a._count, b.capacity());
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a._start[i] / b.data()[i];
+        return result;
+    }
+    // ── arr<T,1> ∘ slice ──
+    friend arr<T, 1> operator+(const arr<T, 1>& a, const slice_proxy& b) {
+        int n = std::min(a.capacity(), b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] + b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator-(const arr<T, 1>& a, const slice_proxy& b) {
+        int n = std::min(a.capacity(), b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] - b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator*(const arr<T, 1>& a, const slice_proxy& b) {
+        int n = std::min(a.capacity(), b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] * b._start[i];
+        return result;
+    }
+    friend arr<T, 1> operator/(const arr<T, 1>& a, const slice_proxy& b) {
+        int n = std::min(a.capacity(), b._count);
+        arr<T, 1> result(n);
+        for (int i = 0; i < n; i++) result._data[i] = a.data()[i] / b._start[i];
+        return result;
+    }
+    // ── slice ∘ scalar / scalar ∘ slice (broadcast) ──
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator+(const slice_proxy& a, S s) {
+        arr<T, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] + static_cast<T>(s);
+        return result;
+    }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator-(const slice_proxy& a, S s) {
+        arr<T, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] - static_cast<T>(s);
+        return result;
+    }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator*(const slice_proxy& a, S s) {
+        arr<T, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] * static_cast<T>(s);
+        return result;
+    }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator/(const slice_proxy& a, S s) {
+        arr<T, 1> result(a._count);
+        for (int i = 0; i < a._count; i++) result._data[i] = a._start[i] / static_cast<T>(s);
+        return result;
+    }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator+(S s, const slice_proxy& a) { return a + static_cast<T>(s); }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator-(S s, const slice_proxy& a) { return a - static_cast<T>(s); }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator*(S s, const slice_proxy& a) { return a * static_cast<T>(s); }
+    template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+    friend arr<T, 1> operator/(S s, const slice_proxy& a) { return a / static_cast<T>(s); }
+
     // ── slice range resolution ──
     // A 0 bound is the full-range marker (start==0 → lbound, end==0 →
     // ubound): deferred-shape (allocatable/pointer/assumed-shape) arrays

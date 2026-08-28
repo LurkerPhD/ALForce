@@ -1,0 +1,9 @@
+# All three files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve the ARR element type (the SETTER's nested
+# field writes depend on it).  Only gap_dt_layout_variant_setter.f90 is
+# linked as C++ in the mixed build; the module and the main program stay
+# native Fortran, mirroring the MYSTRAN mixed build (ALLOCATE_MODEL_STUF /
+# LINK4 native while LOADC is converted).
+gap_dt_layout_variant_mod.f90
+gap_dt_layout_variant_setter.f90
+gap_dt_layout_variant_main.f90

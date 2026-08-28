@@ -1,0 +1,6 @@
+      PROGRAM GAP_CPU_TIME_R8
+      IMPLICIT NONE
+      REAL(8) :: T
+      CALL CPU_TIME(T)
+      WRITE(6,*) 'CPU_TIME REAL(8) OK'
+      END

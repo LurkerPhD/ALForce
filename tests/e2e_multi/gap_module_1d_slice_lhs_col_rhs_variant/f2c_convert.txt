@@ -1,0 +1,5 @@
+# mod.f90 is in the convert list ONLY for type resolution (the mixed build
+# compiles the module natively, mirroring the original gap's CMake wiring);
+# only sub.f90's generated C++ is linked into the C++ executable.
+mod.f90
+sub.f90

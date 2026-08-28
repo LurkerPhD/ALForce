@@ -1153,6 +1153,18 @@ struct has_size_and_bracket<T, std::void_t<
     !is_fstring_dyn<std::decay_t<T>>::value
   > {};
 
+// ── Trait: detect types exposing data() and size() ────────────
+// The fallback output path of write_default_fp.  Distinct from
+// has_size_and_bracket: fstring_dyn / fortran_char reach the fallback
+// through data()/size() without operator[], and must NOT be excluded.
+template<typename T, typename = void>
+struct has_data_and_size : std::false_type {};
+template<typename T>
+struct has_data_and_size<T, std::void_t<
+    decltype(std::declval<const T&>().data()),
+    decltype(std::declval<const T&>().size())
+>> : std::true_type {};
+
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
     if constexpr (std::is_same_v<T, f2c_integer>) {
@@ -1316,12 +1328,19 @@ inline void write_default_fp(FILE* fp, T val) {
 } else if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, const std::string>) {
     // std::string: use size(), not capacity()
     fprintf(fp, " %s", val.c_str());
-} else {
-    // For other types with .data() / .capacity():
+} else if constexpr (has_data_and_size<T>::value) {
+    // Other container-like types exposing data()/size() (e.g.
+    // fstring_dyn, fortran_char): emit the content bytes.
     fprintf(fp, " ");
-    // Use size() for std::string, capacity() otherwise
     size_t _sz = val.size();
     if (_sz > 0) fwrite(val.data(), 1, _sz, fp);
+} else {
+    // Plain struct (e.g. a Fortran derived type): list-directed output
+    // has no textual form — Fortran requires a user-defined I/O routine.
+    // The branch must stay instantiable because write_builder::operator,
+    // selects unformatted vs list-directed at runtime (is_unformatted is
+    // not a compile-time constant); a derived type never reaches it at
+    // runtime (lowering only emits unformatted writes for derived types).
 }
 }
 

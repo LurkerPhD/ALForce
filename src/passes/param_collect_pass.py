@@ -149,7 +149,16 @@ class ParamCollectPass(Pass):
         # entities (a same-named PARAMETER in another file is independent),
         # and file-scope emission must know which file owns which entry.
         src_file = getattr(hu, 'source_file', None)
-        result.append((vname, cpp_type, init_str, src_file))
+        # Resolve the file-scope definition name against the DECLARING unit's
+        # scope (run() has set current_unit to *hu*) and carry it in the
+        # entry.  Re-resolving it later against an arbitrary current unit
+        # (e.g. the last-lowered unit of the file) would follow a same-named
+        # SAVE local whose cpp_name was disambiguated for a file-scope
+        # collision (gap_param_save_static_same_file).
+        _gs_sym = ctx.global_symbols.get(vname) if ctx else None
+        _cpp_name = (_gs_sym.cpp_name if _gs_sym and _gs_sym.cpp_name
+                     else vname)
+        result.append((vname, cpp_type, init_str, src_file, _cpp_name))
 
     def _param_target_type(self, sym, stmt, vname, ctx, flags) -> CppType:
         """Resolve a PARAMETER's target CppType (symbol or declaration)."""

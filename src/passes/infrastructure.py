@@ -201,6 +201,8 @@ class PassContext:
     flow_info: Dict[str, Any] = field(default_factory=dict)  # Dict[str, FlowUnitInfo]
 
     # ── Phase 4: Storage & lowering ──
+    # (name, cpp_type, init_str, source_file, cpp_name) — cpp_name resolved
+    # against the DECLARING unit's scope by ParamCollectPass.
     param_globals: List[tuple] = field(default_factory=list)
     blockdata_constructors: list = field(default_factory=list)
     module_vars: Dict[str, Any] = field(default_factory=dict)

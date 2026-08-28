@@ -24,6 +24,23 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
+def unique_suffix(base: str, used) -> str:
+    """Disambiguate *base* against *used* by appending '_' until unique.
+
+    The first candidate is ``base + "_"`` — the colliding name itself is
+    treated as occupied, since it is the name being renamed away from.
+    Same '_' suffix convention as ``safe_ident`` intrinsic collisions, so
+    generated names stay greppable and consistent.  Used for file-scope
+    name disambiguation (e.g. a SAVE local whose cpp_name collides with a
+    same-file file-scope PARAMETER definition).
+    """
+    cand = base + "_"
+    while cand in used:
+        cand += "_"
+    return cand
+
+
+
 def abi_fwd_decl_name(name: str, module_name: str = "",
                       is_bind_c: bool = False) -> str:
     """Compute the C++ source-level symbol expression for a procedure fwd decl.

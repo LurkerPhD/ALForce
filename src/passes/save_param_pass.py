@@ -123,7 +123,10 @@ class SaveParamPass(Pass):
                 if sym.init_value is not None:
                     vname = sym.name.lower()
                     if vname and vname in ctx.global_symbols:
-                        ctx.global_symbols[vname].is_save = True
+                        gs_sym = ctx.global_symbols[vname]
+                        if gs_sym.is_parameter:
+                            continue  # named constant — no storage, no SAVE
+                        gs_sym.is_save = True
 
     @staticmethod
     def _mark_data_save(body, ctx) -> None:

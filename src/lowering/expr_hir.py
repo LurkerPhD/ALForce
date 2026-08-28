@@ -75,7 +75,7 @@ class LowerContext:
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
     array_result_shapes: Dict[str, _CAT] = field(default_factory=dict)  # fn → defining-side result CppArrayType
-    param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file)
+    param_globals: List[tuple] = field(default_factory=list)  # (name, cpp_type, init_str, source_file, cpp_name)
 
     # ── Assumed-char/array-return call materialization (expression context) ──
     # Per-body list of (temp_name, temp_type, call_expr[, init_expr])

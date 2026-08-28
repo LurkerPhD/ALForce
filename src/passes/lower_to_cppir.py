@@ -31,7 +31,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
-from src.abi.mangle import safe_ident as _safe_ident
+from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 
@@ -481,6 +481,88 @@ class LowerToCppIRPass(Pass):
             if _safe_name in abi_proc_names and _sym.cpp_name:
                 _sym.cpp_name = _safe_name + "var"
 
+    def _resolve_save_param_collisions(self, ctx: PassContext,
+                                       h_units: list) -> None:
+        """Pre-lowering: give SAVE locals whose cpp_name collides with a
+        same-file file-scope PARAMETER definition a unique cpp_name.
+
+        A file-local PARAMETER constant of one unit (hoisted to file scope by
+        ``_build_param_globals``) and a same-named SAVE local of ANOTHER unit
+        in the same file (hoisted by ``_hoist_unit_saves``) are independent
+        Fortran entities — yet both land in the flat file-scope namespace →
+        duplicate ``static`` definition → C++ redefinition
+        (gap_param_save_static_same_file).  The PARAMETER name is the shared
+        per-file constant (per-file dedup in ParamCollectPass), so the
+        colliding SAVE local gets a unique ``cpp_name``.  Every body
+        declaration, body reference and the hoisted file-scope static read
+        ``cpp_name``, so the rename stays consistent end-to-end and the two
+        entities keep their own storage (PARAMETER value vs SAVE state).
+        """
+        # Per-file file-scope PARAMETER definition names — resolved against
+        # the DECLARING unit's scope by ParamCollectPass (carried in the
+        # entry's cpp_name), exactly as ``_build_param_globals`` names them.
+        param_def_names: Dict[str, Set[str]] = {}
+        for pname, ptype, pinit, psrc, pcpp_name in (ctx.param_globals or []):
+            if not pinit:
+                continue  # no file-scope definition emitted for it
+            _resolved = pcpp_name if pcpp_name else pname
+            param_def_names.setdefault(
+                os.path.normpath(psrc or ""), set()).add(_resolved.lower())
+
+        file_units = self._group_units_by_file(h_units)
+        for sf, units in file_units.items():
+            param_names = param_def_names.get(os.path.normpath(sf or ""))
+            if not param_names:
+                continue
+            _all = []
+            for hu in units:
+                _all.append(hu)
+                _all.extend(self._iter_contained_units(hu))
+            # Every cpp_name of this file (plus the PARAMETER definitions)
+            # forms the uniqueness set for the disambiguation suffix.
+            used = {n for n in param_names}
+            for hu in _all:
+                if not hu.name:
+                    continue
+                ctx.global_symbols.set_current_unit(hu.name.lower())
+                try:
+                    for vn in ctx.global_symbols.current_scope_keys():
+                        _s = ctx.global_symbols.lookup_current(vn)
+                        if _s is not None:
+                            used.add((_s.cpp_name or _safe_ident(vn)).lower())
+                finally:
+                    ctx.global_symbols.set_current_unit(None)
+            # Rename only the SAVE locals whose cpp_name collides with a
+            # file-scope PARAMETER definition of this file.
+            for hu in _all:
+                if not hu.name:
+                    continue
+                ctx.global_symbols.set_current_unit(hu.name.lower())
+                try:
+                    for vn in ctx.global_symbols.current_scope_keys():
+                        _s = ctx.global_symbols.lookup_current(vn)
+                        if _s is None or not _s.is_save:
+                            continue
+                        if _s.is_parameter:
+                            continue  # named constant — never SAVE-hoisted
+                        _cur = _s.cpp_name or _safe_ident(vn)
+                        if _cur.lower() not in param_names:
+                            continue
+                        _cand = _unique_suffix(_cur, used)
+                        _s.cpp_name = _cand
+                        used.add(_cand.lower())
+                finally:
+                    ctx.global_symbols.set_current_unit(None)
+
+    @classmethod
+    def _iter_contained_units(cls, hu) -> list:
+        """Flatten a unit's CONTAINS tree (internal subprograms)."""
+        _out = []
+        for c in getattr(hu, 'contains', []):
+            _out.append(c)
+            _out.extend(cls._iter_contained_units(c))
+        return _out
+
     # ── run ──────────────────────────────────────────────────────────
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -577,7 +659,7 @@ class LowerToCppIRPass(Pass):
     def _fix_common_symbolic_sizes(ctx) -> None:
         """Fix COMMON block sizes for symbolic (PARAMETER-referenced) dims."""
         _cb_param_map = {}
-        for _pn, _pt, _pi, _psrc in (ctx.param_globals or []):
+        for _pn, _pt, _pi, _psrc, _pcpp in (ctx.param_globals or []):
             if _pi:
                 _iv = _try_int(_pi)
                 if _iv is not None:
@@ -832,16 +914,19 @@ class LowerToCppIRPass(Pass):
         global_vars = []
         param_globals = ctx.param_globals or []
         src_norm = os.path.normpath(source_path)
-        for pname, ptype, pinit, psrc in param_globals:
+        for pname, ptype, pinit, psrc, pcpp_name in param_globals:
             # Skip parameters with no init value
             if not pinit:
                 continue
             if os.path.normpath(psrc or "") != src_norm:
                 continue  # declared in a different file — independent entity
-            # Use cpp_name from global_symbols (handles intrinsic name collisions)
-            gs = getattr(ctx, 'global_symbols', {})
-            gs_sym = gs.get(pname)
-            resolved_name = gs_sym.cpp_name if (gs_sym and gs_sym.cpp_name) else pname
+            # Definition name resolved against the DECLARING unit's scope by
+            # ParamCollectPass (intrinsic-name collisions get cpp_name); never
+            # re-resolved here — the current unit at this point is an
+            # implementation detail (the last-lowered unit of the file), and
+            # following it would pick up a same-named SAVE local's
+            # disambiguated cpp_name (gap_param_save_static_same_file).
+            resolved_name = pcpp_name if pcpp_name else pname
             # A PARAMETER array renders as a raw C array (is_c_array) so the
             # initializer list ``{e1, e2, ...}`` attaches directly; the
             # f2c::arr form has no public initializer-list ctor.  Same
@@ -1048,6 +1133,11 @@ class LowerToCppIRPass(Pass):
         # ── Phase 1: Survey — collect names, call targets, group by file ──
         h_units = ctx.hir_units
         self._survey_units(ctx, h_units)
+        # A SAVE local whose cpp_name collides with a same-file file-scope
+        # PARAMETER definition must be disambiguated BEFORE any body is
+        # lowered — declarations and references read cpp_name, so the rename
+        # propagates everywhere consistently (gap_param_save_static_same_file).
+        self._resolve_save_param_collisions(ctx, h_units)
         file_units = self._group_units_by_file(h_units)
 
         # ── Phase 2: Lower each file → CppTranslationUnit ──

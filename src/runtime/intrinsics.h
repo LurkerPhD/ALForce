@@ -288,6 +288,16 @@ inline f2c_double atan_double(f2c_double a) { return std::atan(a); }
 inline f2c_real   atan2_real (f2c_real y, f2c_real x)   { return std::atan2(y, x); }
 inline f2c_double atan2_double(f2c_double y, f2c_double x) { return std::atan2(y, x); }
 
+// Generic atan2 overloads (called by generated code via "f2c::atan2").
+// Fortran generic ATAN2(REAL(k) Y, REAL(k) X) -> REAL(k): the result kind
+// follows the argument kind, so the overload set dispatches to the specific
+// version instead of truncating double arguments to float (gap_atan2_real8
+// _precision).  Same pattern as the f2c::abs / f2c::anint overload sets.
+inline f2c_real   atan2(f2c_real y, f2c_real x)   { return atan2_real(y, x); }
+#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_double atan2(f2c_double y, f2c_double x) { return atan2_double(y, x); }
+#endif
+
 inline f2c_real   sinh_real  (f2c_real a)   { return std::sinh(a); }
 inline f2c_double sinh_double(f2c_double a) { return std::sinh(a); }
 inline f2c_real   cosh_real  (f2c_real a)   { return std::cosh(a); }

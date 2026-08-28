@@ -159,7 +159,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "ADJUSTL":     "f2c::adjustl",
     "ADJUSTR":     "f2c::adjstr",
     "ATAN":        "std::atan",
-    "ATAN2":       "f2c::atan2_real",
+    "ATAN2":       "f2c::atan2",
     "ATAND":       "f2c::atand",
     "COSD":        "f2c::cosd",
     "SIND":        "f2c::sind",

@@ -1,0 +1,6 @@
+# gap_write_ido_capture_char_array_variant — mod.f90 (module) and subs.f90
+# (consumer) are both converted so the cross-file module array reference
+# reproduces: subs.cpp captures raw C array rv by value in the implied-DO
+# lambda → compile error (discriminant: REAL array, not CHARACTER).
+mod.f90
+subs.f90

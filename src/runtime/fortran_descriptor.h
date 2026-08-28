@@ -222,6 +222,22 @@ struct fortran_array {
         for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = v;
     }
 
+    // Whole-array assignment from an ARRAY RHS: me(:,:) = arr → me.fill(arr).
+    // Fortran whole-array assignment copies element-wise in column-major
+    // order; the RHS is any runtime array operand (_is_arr_operand —
+    // f2c::arr<T,N> owning or non-owning view, its 1-D slice_proxy, flat
+    // arr<T,1>), which packs element i at flat index i, the same flat
+    // addressing the scalar fill above uses.  The generated code guarantees
+    // shape conformance (both sides carry the same shape), so the copy runs
+    // over the target's own element count.
+    template <typename A,
+              typename std::enable_if_t<_is_arr_operand<A>::value, int> = 0>
+    void fill(const A& v) {
+        ptrdiff_t n = size();
+        const T* src = v.data();
+        for (ptrdiff_t i = 0; i < n; ++i) *_elem_ptr(i) = src[i];
+    }
+
     // ── Whole-array materialization into a contiguous f2c::arr ──
     // Bridge from the descriptor mirror into the unified array type for
     // array EXPRESSIONS (e.g. unary ``-a`` → ``-a.to_arr()``, mirror of

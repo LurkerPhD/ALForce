@@ -1,0 +1,7 @@
+# All three files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve I_KLL/J_KLL/KLL element types (the whole-array
+# assignments depend on them).  Only sub.f90 is linked as C++ in the mixed
+# build; gap_kll_mod.f90 and main.f90 stay native Fortran.
+gap_kll_mod.f90
+sub.f90
+main.f90

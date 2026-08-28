@@ -369,10 +369,16 @@ class SymbolCollectorPass(Pass):
         self._pre_register_external_symbols(hu)
 
         # ── Process body declarations ──
+        # BLOCK ... END BLOCK (F2008 8.1.4) is the one Fortran construct
+        # whose local declarations land inside an executable construct body
+        # (the AST→HIR bridge flattens the block into the enclosing body),
+        # so declaration collection walks nested construct bodies too —
+        # otherwise H007 reports BLOCK locals as unresolved from any
+        # nesting position (MYSTRAN LK1/L1A/LOADC.f03: HAS_STATIC_LOAD /
+        # STATSUB_REQ / RESOLVED_IDX / K).
         dummy_names = {hp.name.lower() for hp in hu.params
                        if hp.name and not hp.is_alternate_return}
-        for stmt in hu.body:
-            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names)
+        self._collect_declarations(hu.body, flags, dummy_names)
 
         # ── EXTERNAL is a per-unit declaration ──
         self._collect_external_flags(hu)
@@ -553,6 +559,25 @@ class SymbolCollectorPass(Pass):
             if hdims:
                 cur.is_array = True
                 cur.dimensions = hdims
+
+    # ── Recursive declaration collection ────────────────────────
+
+    def _collect_declarations(self, body, flags: TypeMappingFlags,
+                              dummy_names: Set[str]) -> None:
+        """Collect HirDeclarations from *body* and every nested construct body.
+
+        BLOCK constructs (F2008 8.1.4) are the only Fortran construct that
+        declares locals inside an executable body; the AST→HIR bridge
+        flattens them into the enclosing body, so the scoped symbol table
+        must walk construct bodies to see block locals.
+        """
+        from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS
+        for stmt in body:
+            self._collect_hir_declaration(stmt, flags, dummy_names=dummy_names)
+            for attr in CONSTRUCT_BODY_ATTRS:
+                block = getattr(stmt, attr, None)
+                if isinstance(block, list):
+                    self._collect_declarations(block, flags, dummy_names)
 
     def _collect_hir_declaration(self, stmt, flags: TypeMappingFlags,
                                  dummy_names: Set[str] = frozenset()) -> None:

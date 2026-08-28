@@ -49,6 +49,7 @@ class NodeType(Enum):
     WHERE = auto()
     FORALL = auto()
     SELECT_CASE = auto()
+    BLOCK_CONSTRUCT = auto()
     ALLOCATE = auto()
     DEALLOCATE = auto()
     NULLIFY = auto()
@@ -376,6 +377,24 @@ class IfBlock(ASTNode):
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.IF_BLOCK
+
+
+@dataclass
+class BlockConstruct(ASTNode):
+    """Fortran BLOCK ... END BLOCK construct (F2008 8.1.4).
+
+    Introduces a block-scoped execution section.  DeepF2C has no block
+    scoping, so the inner statements (declarations and executable code)
+    are flattened into the enclosing body by the AST→HIR bridge; the node
+    exists so BLOCK keeps the ordinary "one statement → one AST node"
+    contract of ``parse_statement`` (a bare list return silently dropped
+    BLOCK bodies inside IF/DO/WHERE/SELECT/FORALL collectors).
+    """
+    name: str = ""            # optional construct name (F2008: [name:] BLOCK)
+    body: list = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.node_type = NodeType.BLOCK_CONSTRUCT
 
 
 @dataclass

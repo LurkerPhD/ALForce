@@ -588,6 +588,16 @@ class FortranASTToHIRPass(Pass):
         for node in body:
             if not isinstance(node, dict):
                 continue
+            if node.get("__type__", "") == "BlockConstruct":
+                # BLOCK ... END BLOCK (F2008 8.1.4): DeepF2C has no block
+                # scoping, so the block's inner statements (declarations and
+                # executable code) are flattened into the enclosing body.
+                # This is the single expansion point — the parser emits one
+                # BlockConstruct node per construct, whatever construct body
+                # (program, IF/ELSEIF/ELSE, DO, SELECT, WHERE, FORALL) it
+                # appears in.
+                stmts.extend(self._convert_body(node.get("body", [])))
+                continue
             s = self._convert_stmt(node)
             if s is not None:
                 # Preserve the source position so diagnostics can render a

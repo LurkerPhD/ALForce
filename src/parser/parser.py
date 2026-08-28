@@ -13,7 +13,7 @@ from src.lexer.lexer import Token, TokenKind, FORTRAN_KEYWORDS
 from src.ast_nodes import (
     Program, Subroutine, Function, BlockData, Module,
     Declaration, VariableInfo, Assignment, PointerAssignment, Call, IfBlock,
-    DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
+    BlockConstruct, DoLoop, Goto, ComputedGoto, ArithmeticIf, Return,
     Stop, IoStatement, Format, DataStmt, SelectCase,
     WhereConstruct, ForallConstruct,
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -4763,12 +4763,15 @@ class FortranParser(_ExprMixin):
 
         A BLOCK construct introduces a new scoping unit (F2008 8.1.4); its
         local declarations are block-scoped in Fortran but DeepF2C flattens
-        them into the enclosing unit (the existing COMMON/DO/IF handling has
-        no block scoping either).  Return the inner statements as a list so
-        the declarations reach ast_to_hir / symbol collection — previously
-        BLOCK was treated as an unknown statement and its body was dropped,
-        leaving H007 to report the block locals as unresolved (MYSTRAN
-        LK1/L1A/LOADC.f03).
+        them into the enclosing body (the existing COMMON/DO/IF handling has
+        no block scoping either).  Return a single ``BlockConstruct`` node so
+        ``parse_statement`` keeps its one-statement → one-node contract —
+        the AST→HIR bridge expands the node's body into the enclosing body,
+        which reaches ast_to_hir / symbol collection from ANY construct body
+        (program, IF/ELSEIF/ELSE, DO, SELECT, WHERE, FORALL).  Returning a
+        bare statement list instead dropped BLOCK bodies inside every
+        construct collector that only appends single nodes, leaving empty
+        IF/DO bodies (MYSTRAN LK1/L1A/LOADC.f03: EIG_PARAMS(:)%STATSUB_REF).
         """
         self.advance()  # consume BLOCK
         stmts = []
@@ -4786,11 +4789,11 @@ class FortranParser(_ExprMixin):
                         and self.peek().value.upper() == "BLOCK":
                     self.advance()
                     self.skip_to_eol()
-                    return stmts
+                    break
                 self.pos = save
                 # A bare END here is an error in valid Fortran; stop parsing
                 # the block and let the outer loop handle it.
-                return stmts
+                break
             stmt = self.parse_statement()
             if stmt is not None:
                 if isinstance(stmt, (list, tuple)):
@@ -4799,7 +4802,9 @@ class FortranParser(_ExprMixin):
                     stmts.append(stmt)
             else:
                 self.skip_to_eol()
-        return stmts
+        block = BlockConstruct()
+        block.body = stmts
+        return block
 
     def _parse_forall_indices(self) -> tuple:
         """Parse FORALL index triplets and the optional mask expression."""

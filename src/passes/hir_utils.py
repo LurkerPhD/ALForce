@@ -16,6 +16,15 @@ from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirForall, HirPointerAssignment, HirAllocate,
                             HIR_IO_CHAR_EXPR_ATTRS)
 
+# Statement attributes that hold nested construct bodies (IF/ELSEIF/ELSE
+# chains, DO/WHERE/FORALL bodies, SELECT CASE cases + default block).
+# Single source of truth for "which HIR attributes are statement bodies" —
+# shared by the variable-name walk below and by SymbolCollectorPass's
+# recursive declaration walk.
+CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
+                        'cases', 'default_body', 'elsewhere',
+                        'elseif_bodies', 'elsewhere_body', 'where_body')
+
 class _HirVarCollector:
     """Collect variable names referenced in HIR statement bodies.
 
@@ -56,9 +65,7 @@ class _HirVarCollector:
             self._visit_condition_exprs(stmt)
         # Recursion into sub-blocks (including ELSE IF chains, CASE bodies,
         # WHERE/ELSEWHERE bodies and SELECT CASE default blocks)
-        for attr in ('body', 'then_body', 'else_body', 'else_if_blocks',
-                     'cases', 'default_body', 'elsewhere',
-                     'elseif_bodies', 'elsewhere_body', 'where_body'):
+        for attr in CONSTRUCT_BODY_ATTRS:
             block = getattr(stmt, attr, None)
             if isinstance(block, list):
                 for s in block:

@@ -37,6 +37,8 @@ def test_ensure_origin_creates_origin_dir_before_benchmark(tmp_path, monkeypatch
             d.mkdir(parents=True, exist_ok=True)
 
         def _build_fort(self, d, jobs, fflags, clean=False):
+            (d / 'bin').mkdir(parents=True, exist_ok=True)
+            (d / 'bin' / 'nastran').write_text('exe')
             return True, 'ok'
 
     class Ctx:
@@ -62,6 +64,8 @@ def test_ensure_origin_creates_origin_dir_before_benchmark(tmp_path, monkeypatch
     assert ok
     assert seen['origin_exists']   # the regression: dir existed when benchmark ran
     assert (tmp_path / 'origin' / 'D11-01-1A' / 'D11-01-1A.out').exists()
+    # the origin executable must be preserved alongside the .out baseline
+    assert (tmp_path / 'origin' / 'bin' / 'nastran').read_text() == 'exe'
 
 
 def test_ensure_origin_zero_out_fails(tmp_path, monkeypatch):

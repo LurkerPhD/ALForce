@@ -147,6 +147,16 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
                    f"see {build_dir / 'benchmark_results'}",
                    action=Action.ERROR)
         return False
-    log.action(f"origin generated: {origin_dir} ({n} .out files)",
-               action=Action.INFO)
+    # Keep the origin EXECUTABLE with the baseline: the _origin_*_tmp dir
+    # is a scratch area rmtree'd on regeneration, but the pure-Fortran
+    # reference binary is what regression/perf tooling compares against
+    # (baseline timing, mixed-vs-pure syscall profiles).
+    try:
+        exe_dst = origin_dir / 'bin' / builder.BINARY_NAME
+        exe_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(exe_path, exe_dst)
+    except OSError as exc:
+        log.action(f"origin exe copy failed: {exc}", action=Action.WARN)
+    log.action(f"origin generated: {origin_dir} ({n} .out files, "
+               f"exe {exe_dst})", action=Action.INFO)
     return True

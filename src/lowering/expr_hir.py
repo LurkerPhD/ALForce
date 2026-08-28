@@ -2735,12 +2735,83 @@ def _implied_do_lambda(body_exprs, expr, ctx) -> CppLambdaExpr:
         body_inner = CppLiteral(value=f"{tuple_fn}({args})")
     var_name = expr.var.lower()
     var_type = _implied_do_var_type(var_name, ctx)
+    capture = _implied_do_capture(expr.body, ctx)
     return CppLambdaExpr(
-        capture="&" if ctx.is_read_context else "=",
+        capture=capture,
         params=[f"{var_type} {var_name}"],
         body=body_inner,
         return_type="decltype(auto)" if ctx.is_read_context else "",
     )
+
+
+def _implied_do_capture(body_hir: List[HirExpr], ctx: LowerContext) -> str:
+    """Capture spec for an implied-DO lambda.
+
+    READ must write results back into the original variables, so it captures
+    by reference (``&``).  WRITE/PRINT only reads values and uses the
+    by-value default ``=``, which keeps nested implied-DO lambdas safe: the
+    inner lambda's ``f2c::ido`` value is consumed after the outer lambda
+    returns, so the outer loop variable must be captured by value, never by
+    reference.  A cross-file module explicit-shape array is an exception:
+    it lowers to a bare C array (``extern T F2C_ABI_MODULE(mod, name)[]``)
+    bound to a local reference alias (``bind_module_aliases``), and C++
+    forbids capturing an array by value — so every such array referenced in
+    the body is captured by reference explicitly (``[=, &name]``); the
+    by-value default still protects the outer loop variables.
+    """
+    if ctx.is_read_context:
+        return "&"
+    names = _collect_bare_c_array_names(body_hir, ctx)
+    if not names:
+        return "="
+    return "=, " + ", ".join(f"&{_safe_ident(n)}" for n in sorted(names))
+
+
+def _collect_bare_c_array_names(hir_exprs: List[HirExpr], ctx: LowerContext
+                                ) -> Set[str]:
+    """Names of cross-file module explicit-shape arrays referenced in *exprs*.
+
+    Such arrays are the only lambda-captured values whose C++ form is a bare
+    C array (flat column-major ``extern T F2C_ABI_MODULE(...)[]`` aliased by
+    a local reference), which cannot be captured by value.  The HIR name is
+    the using unit's local spelling (USE-rename aware) — exactly the name
+    ``bind_module_aliases`` binds the alias to — so the collected names are
+    directly usable as explicit ``&name`` capture entries.  Uses the
+    ``external_module_use`` lookup authority (``external_module_var_info``)
+    plus the bare-vs-descriptor decision recorded by ModuleUsePass
+    (``is_bare_array_view``); never re-derives them from C++ text.
+    """
+    from dataclasses import fields, is_dataclass
+    from src.hir.nodes import (HirVariable, HirArrayRef,
+                               HirSubstringRef, HirFunctionCall)
+    names: Set[str] = set()
+
+    def _is_bare_c_array(name: str) -> bool:
+        if not name:
+            return False
+        info = external_module_var_info(
+            name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+            ctx.parent_unit_name)
+        return bool(info is not None
+                    and is_bare_array_view(info.get("cpp_type")))
+
+    def _walk(val) -> None:
+        if val is None:
+            return
+        if isinstance(val, (HirVariable, HirArrayRef,
+                            HirSubstringRef, HirFunctionCall)):
+            if _is_bare_c_array(val.name):
+                names.add(val.name)
+        if is_dataclass(val):
+            for f in fields(val):
+                _walk(getattr(val, f.name))
+        elif isinstance(val, list):
+            for item in val:
+                _walk(item)
+
+    for b in hir_exprs:
+        _walk(b)
+    return names
 
 
 def _symbol_struct_name(ctx, name: str) -> Optional[str]:

@@ -44,7 +44,7 @@ C (FAIL).
       PROGRAM GAPDRV
       INTEGER STIME, XTIME, IS
       CHARACTER*8 RTYPE, BTYPE, QTYPE
-      CHARACTER*32 FNAME
+      CHARACTER*64 FNAME
 C --- dummy buffers to walk the record chain ---
       INTEGER RELID, REFGRID, REFC, IRBE3, I
       INTEGER GRID(8), COMP(8)

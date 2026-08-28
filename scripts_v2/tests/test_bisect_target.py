@@ -425,15 +425,22 @@ def test_bisect_git_critical_aborts_on_dirty(tmp_path, monkeypatch):
 
 # ── baseline: clean set as one version before N-way split (resume only) ──
 class _BlCtx:
-    def __init__(self, clean):
+    def __init__(self, clean, tmp_path=None):
         self.clean = set(clean)
         self.stem_status = {k: 'PASS' for k in clean}
         self.stem_status.update({f'x{i}.f': 'TODO' for i in range(3)})
+        # bisect_baseline now archives the build+bench output to
+        # bisect_logs and stamps its summary line with the log name —
+        # mirror the real EddContext fields the batch path uses.
+        self.bisect_log_seq = 0
+        self.bisect_log_dir = (tmp_path / 'bisect_logs') if tmp_path else None
+        self.log_path = None
+        self.cur_seq = None
 
 
 def test_bisect_baseline_pass(tmp_path, monkeypatch):
     """A green clean-set baseline → NEXT (proceed to bisect)."""
-    ctx = _BlCtx(['a.f', 'b.f'])
+    ctx = _BlCtx(['a.f', 'b.f'], tmp_path)
     monkeypatch.setattr(
         bm.build, 'build_and_bench',
         lambda ctx, **kw: (True, 'PASS: 130', '', 1.0))
@@ -445,7 +452,7 @@ def test_bisect_baseline_pass(tmp_path, monkeypatch):
 def test_bisect_baseline_fail_aborts(tmp_path, monkeypatch):
     """A failing clean-set baseline (DIFF/CRASH) → ABORT: bisecting on a
     broken foundation would misjudge every batch."""
-    ctx = _BlCtx(['a.f', 'b.f'])
+    ctx = _BlCtx(['a.f', 'b.f'], tmp_path)
     monkeypatch.setattr(
         bm.build, 'build_and_bench',
         lambda ctx, **kw: (True, 'FAIL some_test', 'FAIL some_test', 1.0))
@@ -454,7 +461,7 @@ def test_bisect_baseline_fail_aborts(tmp_path, monkeypatch):
 
 def test_bisect_baseline_build_fail_aborts(tmp_path, monkeypatch):
     """Clean set fails to build → ABORT."""
-    ctx = _BlCtx(['a.f', 'b.f'])
+    ctx = _BlCtx(['a.f', 'b.f'], tmp_path)
     monkeypatch.setattr(
         bm.build, 'build_and_bench',
         lambda ctx, **kw: (False, 'build error', '', 0.0))

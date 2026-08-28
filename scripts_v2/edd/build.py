@@ -87,6 +87,11 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
         prev_converted=prev_converted)
     if not ok:
         return False, build_output, '', 0.0
+    # Two screen lines with natural timing (the log system stamps each
+    # action with +seconds since the last): build done, then benchmark done
+    # — wall time of each phase is readable without synthesizing it.
+    log.action(f"build OK — {ctx.build_curr.name}",
+               action=Action.OK)
 
     exe_path = ctx.build_curr / 'bin' / builder.BINARY_NAME
     bench_start = time.monotonic()
@@ -95,6 +100,8 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
         keep_going=keep_going)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
+    log.action(f"benchmark OK — {bench_elapsed:.1f}s",
+               action=Action.OK)
 
     fail_details = bench.extract_fail_details(bench_output, bench_ok)
     return True, build_output, fail_details, bench_elapsed

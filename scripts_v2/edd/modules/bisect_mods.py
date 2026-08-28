@@ -18,6 +18,7 @@ the bisect progresses.
 
 import json
 import shutil
+import time
 from pathlib import Path
 
 
@@ -407,9 +408,16 @@ def bisect_batch_build(ctx) -> str:
     ctx.batch = batch
     ctx.batch_level = level
     ctx.cur_parent = parent_seq
+    # Reserve this batch's log slot UP FRONT so the screen line names the
+    # log file that will receive the build+bench output (timing/attribution
+    # while the batch runs, not only after it lands).
+    ctx.bisect_log_seq += 1
+    ctx.cur_seq = ctx.bisect_log_seq
+    _batch_log = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
     log.raw(f"  {'─' * 50}")
     log.action(f"batch ({len(batch)} stems | {level} level): "
-          f"{batch[0]} .. {batch[-1]}", action=Action.BATCH)
+          f"{batch[0]} .. {batch[-1]} — log {_batch_log.name}",
+          action=Action.BATCH)
     # Record the previous converted (PASS+WIP) set for incremental .o
     # cleanup, then this iteration's converted set = clean ∪ batch.
     ctx.prev_converted = getattr(ctx, 'cur_converted', None)
@@ -429,11 +437,8 @@ def bisect_batch_build(ctx) -> str:
                                   keep_going=False)
     finally:
         ctx.stem_status = saved_status
-    ctx.bisect_log_seq += 1
-    ctx.cur_seq = ctx.bisect_log_seq
-    log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
-    log.write_log(log_path, ctx.output)
-    ctx.log_path = log_path
+    log.write_log(_batch_log, ctx.output)
+    ctx.log_path = _batch_log
     return NEXT
 
 
@@ -799,20 +804,35 @@ def bisect_baseline(ctx) -> str:
     for k in ctx.clean:
         if k in ctx.stem_status:
             ctx.stem_status[k] = st.STATE_PASS
+    # Time build and benchmark separately: the benchmark wall time is a
+    # useful perf signal on its own (mixed-build regression tracking), and
+    # the full output is archived to bisect_logs like every batch so a
+    # slow/odd baseline is diagnosable after the fact.
+    _t0 = time.monotonic()
     try:
-        ok, output, fail_details, _elapsed = build.build_and_bench(
+        ok, output, fail_details, bench_elapsed = build.build_and_bench(
             ctx, keep_going=False)
     finally:
         ctx.stem_status = saved_status
+    total_elapsed = time.monotonic() - _t0
+    ctx.bisect_log_seq += 1
+    ctx.cur_seq = ctx.bisect_log_seq
+    log_path = ctx.bisect_log_dir / f'{ctx.bisect_log_seq:03d}.log'
+    log.write_log(log_path, output)
+    ctx.log_path = log_path
     bc = count.BenchCounts.parse(output)
     passed = ok and bc.crash == 0 and bc.timeout == 0 and bc.diff == 0 \
         and not fail_details
     if passed:
+        # Same shape as a batch line: the log path on the summary, the
+        # build/bench timing on the two lines build_and_bench logs itself.
         log.action(f"baseline clean-set build+bench OK "
-              f"({len(ctx.clean)} stems)", action=Action.OK)
+              f"({len(ctx.clean)} stems) — log {log_path.name}",
+              action=Action.OK)
         return NEXT
     log.action(f"baseline clean-set FAILED: "
-               f"{fail_details or 'build failed'} — aborting bisect",
+               f"{fail_details or 'build failed'} — aborting bisect "
+               f"(log {log_path.name})",
                action=Action.ERROR)
     return ABORT
 

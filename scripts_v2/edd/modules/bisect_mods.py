@@ -698,8 +698,10 @@ def bisect_checkpoint(ctx) -> str:
     ckpt.write_text(json.dumps(
         {'clean': sorted(ctx.clean), 'suspect': sorted(ctx.suspect),
          'bad': sorted(ctx.bad), 'log_seq': ctx.bisect_log_seq,
-         'pending': sorted(getattr(ctx, 'pending', [])),
-         'cur_converted': sorted(getattr(ctx, 'cur_converted', [])),
+         'pending': sorted(getattr(ctx, 'pending') or []),
+         # cur_converted is None by design on resume (full-clean start) and
+         # before the first batch — never let that reach sorted().
+         'cur_converted': sorted(getattr(ctx, 'cur_converted', None) or []),
          'updated': log.now_str()}, indent=2))
     return NEXT
 

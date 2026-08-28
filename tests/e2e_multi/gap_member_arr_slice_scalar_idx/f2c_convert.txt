@@ -1,0 +1,8 @@
+# All three files are passed to the pipeline so ModuleUsePass can re-parse
+# the module source and resolve the derived-type-member array types.  Only
+# sub.f90 is linked as C++ in the mixed build; gap_ev_mod.f90 and main.f90
+# stay native Fortran, mirroring the MYSTRAN mixed build (EIGEN_MATRICES_1 /
+# MODEL_STUF stay native while LINK4.f90 is converted).
+gap_ev_mod.f90
+sub.f90
+main.f90

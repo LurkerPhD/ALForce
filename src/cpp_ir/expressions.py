@@ -352,10 +352,13 @@ class CppMethodCall(CppExpression):
 class CppSubstringRef(CppExpression):
     """Character substring: s.substr(lo, hi) or s.substr_from(lo).
 
-    With indices: arr[i].substr(lo, hi) for character array element substring
-    (C-style 0-based ``[]``), or arr(i).substr(lo, hi) when
-    ``fortran_style_indices`` is set (native-Fortran descriptor arrays expose
-    only 1-based ``operator()``, see ``f2c::fortran_array``).
+    With indices: arr[i].substr(lo, hi) for a 1-D character array element
+    substring (C-style 0-based ``[]``), arr(i, j).substr(lo, hi) for a
+    multi-dim element (the runtime ``arr<T,N>`` wrapper only exposes
+    ``operator()`` for N >= 2 — the mirror of CppSubstringWrite), or
+    arr(i).substr(lo, hi) when ``fortran_style_indices`` is set
+    (native-Fortran descriptor arrays expose only 1-based ``operator()``,
+    see ``f2c::fortran_array``).
     For array slices: .slice({lo, hi}) or .slice({lo, hi, step}) with stride.
     """
     name: str = ""
@@ -417,6 +420,14 @@ class CppSubstringRef(CppExpression):
                 # flattened the multi-dim indices into one 0-based
                 # column-major subscript — use it as-is.
                 prefix = f"{sn}[{idx_strs[0]}]"
+            elif len(self.indices) > 1:
+                # Multi-dim local character array element: the runtime
+                # arr<T,N> wrapper only exposes operator() for N >= 2 — a
+                # chained [] would subscript the ELEMENT type (fstring::operator[]
+                # returns char), so .substr() after it cannot compile.  The
+                # exact mirror of CppSubstringWrite, keeping element substring
+                # READS and WRITES on the same subscripting form.
+                prefix = f"{sn}({', '.join(idx_strs)})"
             else:
                 # Fortran 1-based → C 0-based: arr(i) → arr[i-1]
                 c_indices = [f"({s}) - 1" for s in idx_strs]

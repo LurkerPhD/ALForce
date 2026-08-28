@@ -1212,7 +1212,8 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
       - str(1:5)          -> str.substr(1, 5)
       - arr(1:5)          -> arr.slice({1, 5})       (char array slice)
       - arr(1:5:2)        -> arr.slice({1, 5, 2})    (strided array slice)
-      - arr(i)(1:5)       -> arr[i-1].substr(1, 5)   (char array element substring)
+      - arr(i)(1:5)       -> arr[i-1].substr(1, 5)      (1-D char array element substring)
+      - arr(i,j)(1:5)     -> arr(i,j).substr(1, 5)      (multi-dim char array element substring)
     """
     lo = lower_expr(expr.start, ctx) if expr.start is not None else None
     hi = lower_expr(expr.end, ctx) if expr.end is not None else None

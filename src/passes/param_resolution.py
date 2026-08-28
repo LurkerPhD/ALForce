@@ -16,6 +16,7 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
+from src.hir.dim_expr import dim_bound_to_str
 
 
 def _array_layout(dimensions, gs):
@@ -23,16 +24,34 @@ def _array_layout(dimensions, gs):
 
     Extents are C++ expression strings; symbolic bounds resolve through
     ``gs`` cpp_name so renamed variables (intrinsic collisions) stay
-    consistent between declarations and references.
+    consistent between declarations and references.  Parsed expression
+    bounds (``upper_expr``/``lower_expr``) render through the shared HIR
+    ``dim_bound_to_str`` — the same ``FORTRAN_INTRINSIC_TO_C`` mapping
+    statement bounds use, so intrinsic calls (``MAX``/``MIN``/...) resolve
+    exactly like DO-loop bounds.
     """
     extents = []
     lower_bounds = []
     is_assumed = False
     is_assumed_shape = False
+
+    def _bound_to_str(expr) -> str:
+        def _resolve_name(name):
+            _s = gs.get(name)
+            return _s.cpp_name if (_s and _s.cpp_name) else name
+        return dim_bound_to_str(expr, _resolve_name) or "0"
+
     for d in dimensions:
         lb = d.lower if d.lower is not None else 1
         if d.upper is not None:
             extents.append(str(d.upper - lb + 1))
+        elif d.upper_expr is not None:
+            upper_str = _bound_to_str(d.upper_expr)
+            if lb != 1:
+                # Extent = (upper_expr) - lb + 1 (F2018 8.5.8.3).
+                extents.append(f"({upper_str})-({lb})+1")
+            else:
+                extents.append(upper_str)
         elif d.dim_expr:
             if d.dim_expr in ("*", ":"):
                 extents.append("0")
@@ -140,14 +159,14 @@ class ParamTypeResolutionPass(Pass):
             for sym in stmt.variables:
                 vname = sym.name.lower()
                 if not is_void_cpp_type(sym.cpp_type):
-                    self._collect_cpp_type_decl(sym, stmt, gs, declared_types, vname)
+                    self._collect_cpp_type_decl(sym, stmt, gs, declared_types, vname, ctx)
                 elif sym.fortran_type:
                     resolved = self._resolve_fortran_type_decl(sym, stmt, gs, ctx)
                     if resolved is not None:
                         declared_types[vname] = resolved
         return declared_types
 
-    def _collect_cpp_type_decl(self, sym, stmt, gs, declared_types, vname) -> None:
+    def _collect_cpp_type_decl(self, sym, stmt, gs, declared_types, vname, ctx=None) -> None:
         """Record a symbol that already carries a C++ type (array-merge + wrap)."""
         dt = sym.cpp_type
         # Merge array attribute from the scope symbol when the type

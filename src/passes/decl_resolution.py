@@ -32,16 +32,43 @@ def _array_layout(dimensions, gs):
 
     Returns ``(extents, lower_bounds, is_assumed, is_assumed_shape)``:
     each extent is a C++ expression string, resolved through
-    ``_resolve_dim_expr`` so symbolic bounds use the renamed cpp_name.
+    ``_resolve_dim_expr`` for symbolic bounds.  Parsed expression bounds
+    (``upper_expr``/``lower_expr``, e.g. ``A(0:MAX(2*2+6,25))``) render
+    through the shared HIR ``dim_bound_to_str`` — the same
+    ``FORTRAN_INTRINSIC_TO_C`` mapping statement bounds use, so intrinsic
+    calls resolve exactly like DO-loop bounds.
     """
     extents = []
     lower_bounds = []
     is_assumed = False
     is_assumed_shape = False
+
+    def _bound_to_str(expr) -> str:
+        return dim_bound_to_str(expr, lambda n: _resolve_dim_expr(n, gs)) or "0"
+
     for d in dimensions:
-        lb = d.lower if d.lower is not None else 1
+        if d.lower is not None:
+            lb = d.lower
+            lb_str = str(lb)
+        elif d.lower_expr is not None:
+            lb_str = _bound_to_str(d.lower_expr)
+        else:
+            lb = 1
+            lb_str = "1"
         if d.upper is not None:
-            extents.append(str(d.upper - lb + 1))
+            if lb_str != "1" and d.lower is None:
+                # Expression lower bound with constant upper:
+                # extent = (upper) - (lb_expr) + 1.
+                extents.append(f"({d.upper})-({lb_str})+1")
+            else:
+                extents.append(str(d.upper - lb + 1))
+        elif d.upper_expr is not None:
+            upper_str = _bound_to_str(d.upper_expr)
+            if lb_str != "1":
+                # Extent = (upper_expr) - lb + 1 (F2018 8.5.8.3).
+                extents.append(f"({upper_str})-({lb_str})+1")
+            else:
+                extents.append(upper_str)
         elif d.dim_expr:
             if d.dim_expr in ("*", ":"):
                 extents.append("0")
@@ -49,16 +76,16 @@ def _array_layout(dimensions, gs):
                     is_assumed = True
                 else:
                     is_assumed_shape = True
-            elif lb != 1:
+            elif lb_str != "1":
                 # Symbolic upper bound with non-1 lower bound.
                 # Extent = (upper_expr) - lb + 1
                 dim_name = _resolve_dim_expr(d.dim_expr, gs)
-                extents.append(f"({dim_name})-({lb})+1")
+                extents.append(f"({dim_name})-({lb_str})+1")
             else:
                 extents.append(_resolve_dim_expr(d.dim_expr, gs))
         else:
             extents.append("0")
-        lower_bounds.append(str(lb))
+        lower_bounds.append(lb_str)
     return extents, lower_bounds, is_assumed, is_assumed_shape
 
 
@@ -69,6 +96,7 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
 from src.abi.names import F2C_INTEGER_CTOR
+from src.hir.dim_expr import dim_bound_to_str
 
 
 class DeclResolutionPass(Pass):
@@ -162,7 +190,7 @@ class DeclResolutionPass(Pass):
                         _ct.extents[i] = _resolved
         gs.set_current_unit(None)
 
-    def _wrap_array_types(self, gs) -> None:
+    def _wrap_array_types(self, gs, ctx) -> None:
         """Wrap is_array+dimensions symbols whose cpp_type is not CppArrayType."""
         # ── Array type wrapping (if is_array + dimensions but cpp_type is not CppArrayType) ──
         # Iterate each scope separately: a name declared as an array in several
@@ -187,10 +215,30 @@ class DeclResolutionPass(Pass):
                     for d in sym.dimensions:
                         lb = d.lower if d.lower is not None else 1
                         lbs.append(str(lb))
+                    # Parsed expression bounds (upper_expr/lower_expr) are not
+                    # representable in an earlier CppArrayType — recompute the
+                    # authoritative extents from the HIR expressions
+                    # (_array_layout).  Rewrite IN PLACE on the shared
+                    # CppArrayType object: SymbolCollectorPass assigns the gs
+                    # symbol's cpp_type the very same object as the
+                    # HirDeclaration's HirSymbol.cpp_type, and the declaration
+                    # lowerer reads that side — a copy would orphan the
+                    # HirDeclaration and keep the placeholder "0" extents.
+                    has_expr_bounds = any(
+                        (d.upper is None and d.upper_expr is not None) or
+                        (d.lower is None and d.lower_expr is not None)
+                        for d in sym.dimensions)
                     # Create a new CppArrayType if any attribute changed, to avoid
                     # mutating types shared by reference with HirDeclaration's
                     # HirSymbol (set in SymbolCollectorPass).
-                    if is_assumed_shape != sym.cpp_type.is_assumed_shape \
+                    if has_expr_bounds:
+                        extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
+                            _array_layout(sym.dimensions, gs)
+                        sym.cpp_type.extents = extents
+                        sym.cpp_type.lower_bounds = lower_bounds
+                        sym.cpp_type.is_assumed_size = is_assumed
+                        sym.cpp_type.is_assumed_shape = is_assumed_shape_flag
+                    elif is_assumed_shape != sym.cpp_type.is_assumed_shape \
                             or is_assumed_size != sym.cpp_type.is_assumed_size \
                             or (lbs and lbs != sym.cpp_type.lower_bounds):
                         sym.cpp_type = CppArrayType(
@@ -256,6 +304,14 @@ class DeclResolutionPass(Pass):
                         lo = d.lower if d.lower is not None else 1
                         if d.upper is not None and d.upper > 0:
                             extents.append(str(d.upper - lo + 1))
+                        elif d.upper_expr is not None:
+                            upper_str = dim_bound_to_str(
+                                d.upper_expr,
+                                lambda n: _resolve_dim_expr(n, gs)) or "0"
+                            if lo != 1:
+                                extents.append(f"({upper_str})-({lo})+1")
+                            else:
+                                extents.append(upper_str)
                         elif d.dim_expr:
                             if d.dim_expr == "*":
                                 extents.append("0")
@@ -311,7 +367,7 @@ class DeclResolutionPass(Pass):
         # ── cpp_name + array type normalization ──
         self._set_cpp_names(gs)
         self._fix_array_extent_names(gs)
-        self._wrap_array_types(gs)
+        self._wrap_array_types(gs, ctx)
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs)

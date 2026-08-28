@@ -45,6 +45,7 @@ from src.lowering.expr_hir import (
     _flatten_adj, is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
 )
+from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
@@ -963,6 +964,10 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                 lo_s = str(d.lower)
             if d.upper is not None:
                 hi_s = str(d.upper)
+            elif d.upper_expr is not None:
+                hi_s = dim_bound_to_str(
+                    d.upper_expr,
+                    lambda n: cpp_name_of(ctx.global_symbols, n)) or "0"
             elif d.dim_expr in (":", "*"):
                 if lo_expr is None:
                     lo_s = f"{tgt_name}.lbound({ri})"
@@ -2542,7 +2547,7 @@ def _decl_safe_name(vname, ctx) -> str:
     return _safe_ident(vname)
 
 
-def _decl_array_type(cpp_type, sym, gs_fallback) -> Any:
+def _decl_array_type(cpp_type, sym, gs_fallback, ctx) -> Any:
     """Build the array CppType for an array declaration (extents from dims)."""
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
     if isinstance(cpp_type, _CppArrType):
@@ -2563,9 +2568,18 @@ def _decl_array_type(cpp_type, sym, gs_fallback) -> Any:
             return _CppArrType(element_type=cpp_type.element_type,
                                extents=extents, lower_bounds=lower_bounds)
         return cpp_type
-    extents = [str(d.upper) if d.upper and d.upper > 0
-               else (d.dim_expr if d.dim_expr else "0")
-               for d in sym.dimensions]
+    extents = []
+    for d in sym.dimensions:
+        if d.upper is not None and d.upper > 0:
+            extents.append(str(d.upper))
+        elif d.upper_expr is not None:
+            extents.append(dim_bound_to_str(
+                d.upper_expr,
+                lambda n: cpp_name_of(ctx.global_symbols, n)) or "0")
+        elif d.dim_expr:
+            extents.append(d.dim_expr)
+        else:
+            extents.append("0")
     return _CppArrType(element_type=cpp_type, extents=extents)
 
 
@@ -2676,7 +2690,7 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
     _is_ptr_array = isinstance(cpp_type, CppTemplateType) \
         and cpp_type.kind == KIND_PTR_ARRAY
     if sym.is_array and sym.dimensions and not _is_ptr_array:
-        arr_type = _decl_array_type(cpp_type, sym, gs_fallback)
+        arr_type = _decl_array_type(cpp_type, sym, gs_fallback, ctx)
         arr_type = mangle_external_module_extents(
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
             ctx.parent_unit_name)

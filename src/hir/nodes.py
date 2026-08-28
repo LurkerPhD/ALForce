@@ -164,10 +164,17 @@ class HirDim:
     When both ``lower`` and ``upper`` are ``None`` and ``dim_expr`` is set,
     the dimension is a symbolic expression (e.g. another variable name).
     When ``dim_expr`` is also empty, the dimension is assumed-size (``*``).
+
+    ``lower_expr`` / ``upper_expr`` carry non-trivial parsed bounds (e.g.
+    ``A(0:MAX(2*2+6,25))`` → ``lower=0``, ``upper_expr=HirFunctionCall``).
+    They are mutually exclusive with the plain int fields: a bound is either
+    a constant, a symbolic string, or a full HIR expression.
     """
     lower: Optional[int] = None  # None = 1 (default)
     upper: Optional[int] = None  # None = assumed-size (*) or symbolic
     dim_expr: str = ""           # raw symbolic dimension expression (e.g. "size")
+    lower_expr: Optional["HirExpr"] = None  # parsed non-trivial lower bound
+    upper_expr: Optional["HirExpr"] = None  # parsed non-trivial upper bound
 
 
 # ═══════════════════════════════════════════════════════════════════

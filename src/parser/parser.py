@@ -2762,20 +2762,39 @@ class FortranParser(_ExprMixin):
                 break
 
     def _read_dim_expr(self) -> Optional[Any]:
-        """Read a dimension bound expression until a delimiter (',' ')' ':')."""
-        parts = []
-        while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
-            tok = self.peek()
-            if tok.kind == TokenKind.DELIMITER and tok.value in (",", ")", ":"):
-                break
-            parts.append(self.advance().value)
-        if not parts:
+        """Parse a dimension bound expression.
+
+        Returns an int literal, the assumed-size marker ``*``, a symbolic
+        single-name string, or a parsed AST expression node (dict).  A bound
+        is a full Fortran expression (F2018 8.5.8.2), so it goes through the
+        Pratt expression parser — a comma inside a nested function call
+        (``MAX(2*2+6,25)``) must never be mistaken for a dimension separator,
+        and intrinsic calls keep their structure for the lowering stage.
+        """
+        tok = self.peek()
+        if tok.kind in (TokenKind.EOL, TokenKind.EOF):
             return None
-        combined = "".join(parts)
-        try:
-            return int(combined)
-        except ValueError:
-            return combined
+        if tok.kind == TokenKind.OPERATOR and tok.value == "*":
+            # assumed-size bound A(*)
+            self.advance()
+            return "*"
+        expr = self.parse_expression()
+        if expr is None:
+            return None
+        if isinstance(expr, Literal) and expr.lit_type == "INTEGER":
+            return int(expr.value)
+        if isinstance(expr, UnaryOp) and expr.op in ("-", "+") \
+                and isinstance(expr.operand, Literal) \
+                and expr.operand.lit_type == "INTEGER":
+            # A(-1:5) — keep the plain-int fast path (existing consumers
+            # expect an int for constant lower bounds).
+            v = int(expr.operand.value)
+            return -v if expr.op == "-" else v
+        if isinstance(expr, Identifier):
+            # Single symbolic name — keep the legacy symbolic-string path
+            # (resolved through global_symbols cpp_name at lowering).
+            return expr.name
+        return expr
 
     def _parse_var_dims(self) -> list:
         """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""

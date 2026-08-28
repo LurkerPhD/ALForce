@@ -1559,9 +1559,15 @@ class FortranASTToHIRPass(Pass):
         lo = None
         hi = None
         raw = ""
+        lo_expr = None
+        hi_expr = None
         if len(d) == 1:
             # A(N) or A(*) — single extent or assumed-size.
             hi = d[0] if isinstance(d[0], int) else None
+            if isinstance(d[0], dict):
+                # Expression extent (e.g. A(MAX(2*2+6,25))): keep the parsed
+                # expression — it is not a symbolic string.
+                hi_expr = self._convert_expr(d[0])
             raw = str(d[0]).lower() if isinstance(d[0], str) and hi is None else ""
             if hi is None and raw and raw in self._param_values:
                 hi = int(self._param_values[raw])
@@ -1570,6 +1576,10 @@ class FortranASTToHIRPass(Pass):
             # A(lo:hi) — explicit bounds.
             lo = d[0] if isinstance(d[0], int) else None
             hi = d[-1] if isinstance(d[-1], int) else None
+            if isinstance(d[0], dict):
+                lo_expr = self._convert_expr(d[0])
+            if isinstance(d[-1], dict):
+                hi_expr = self._convert_expr(d[-1])
             raw = d[-1] if isinstance(d[-1], str) and hi is None else ""
             if lo is None and isinstance(d[0], str) \
                     and d[0].lower() in self._param_values:
@@ -1580,7 +1590,8 @@ class FortranASTToHIRPass(Pass):
         if lo is None and hi is None and raw:
             return HirDim(dim_expr=raw.lower())
         return HirDim(lower=lo, upper=hi,
-                      dim_expr=raw.lower() if raw else "")
+                      dim_expr=raw.lower() if raw else "",
+                      lower_expr=lo_expr, upper_expr=hi_expr)
 
     def _convert_decl_cpp_type(self, var_type: str, is_meta: bool,
                                node: dict, vi: dict, dims=None):
@@ -1654,6 +1665,13 @@ class FortranASTToHIRPass(Pass):
                     _upper = int(d.upper)
                 elif d.dim_expr:
                     _upper = d.dim_expr
+                elif d.upper_expr is not None:
+                    # Expression bound (e.g. MAX(2*2+6,25)): not
+                    # representable as a raw dim at the type-mapping layer —
+                    # placeholder "0" (unknown extent).  The authoritative
+                    # extent is recomputed by DeclResolutionPass
+                    # (_array_layout) from the HIR expression.
+                    _upper = "0"
                 else:
                     _upper = ":"
                 if d.lower is not None and d.lower != 1:

@@ -35,6 +35,7 @@ from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_C
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR, F2C_LOGICAL_CTOR, F2C_DOUBLE_CTOR)
+from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -827,6 +828,10 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                             d = dims[dim_pos]
                             if d.upper is not None:
                                 hi_s = str(d.upper)
+                            elif d.upper_expr is not None:
+                                hi_s = dim_bound_to_str(
+                                    d.upper_expr,
+                                    lambda n: cpp_name_of(ctx.global_symbols, n)) or "0"
                             elif d.dim_expr in (":", "*"):
                                 # Deferred / assumed-size dimension: the
                                 # extent is known only at runtime → the

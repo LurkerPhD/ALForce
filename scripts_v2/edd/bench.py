@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 from pathlib import Path
 
@@ -122,6 +123,10 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
         log.action(f"origin build failed — cannot run EDD loop",
                    action=Action.ERROR)
         return False
+    # Same two screen lines as build_and_bench: phase timing from the log
+    # system's natural +seconds stamp, benchmark wall time explicit.
+    log.action(f"build OK — {build_dir.name}",
+               action=Action.OK)
     exe_path = build_dir / 'bin' / builder.BINARY_NAME
     # The origin dir IS the --baseline this run is generating.  benchmark.py
     # hard-errors (exit 1) on a missing baseline dir, so it must exist (as an
@@ -131,9 +136,12 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     origin_dir.mkdir(parents=True, exist_ok=True)
     # Run the FULL suite on the original.  No golden is compared; -k keeps
     # going so every test's .out is captured.
+    _bench_t0 = time.monotonic()
     bench_output, bench_ok = run_benchmark_suite(
         exe_path, timeout=timeout, cfg=ctx.cfg,
         origin_dir=origin_dir, keep_going=True)
+    log.action(f"benchmark OK — {time.monotonic() - _bench_t0:.1f}s",
+               action=Action.OK)
     bc = count.BenchCounts.parse(bench_output)
     if bc.crash > 0 or bc.timeout > 0:
         log.action(f"origin run failed "

@@ -2939,6 +2939,11 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
         if has_range:
             # Multi-dimensional member slice: obj%member(1:n, 1:m)
             # → obj.member.slice({1, n}, {1, m}) (runtime slice_proxy).
+            # A scalar (non-range) subscript is a fixed index, not a slice:
+            # the same rank-reducing kind="index" semantic the plain-array
+            # section path (_lower_array_slice) uses, so a mixed member
+            # section ``o%m(1:n, k)`` yields a rank-1 slice_view — exactly
+            # like ``a(1:n, k)`` on a plain array (gap_member_arr_slice_*).
             slices: List[CppSliceRange] = []
             for i in expr.indices:
                 if isinstance(i, (list, tuple)):
@@ -2950,7 +2955,7 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
                 else:
                     s = lower_expr(i, ctx)
                     ss = s.render() if s else "1"
-                    slices.append(CppSliceRange(lo=ss, hi=ss))
+                    slices.append(CppSliceRange(kind="index", lo=ss))
             if target is not None:
                 return CppSliceRef(
                     name=f"{target.render()}.{expr.member}", slices=slices)

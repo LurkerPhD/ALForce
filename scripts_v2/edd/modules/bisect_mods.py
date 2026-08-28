@@ -362,6 +362,15 @@ def bisect_all_cpp_probe(ctx) -> str:
                                   incremental_override=False)
     finally:
         ctx.stem_status = saved_status
+    # The probe applied EVERY stem as C++ in the overlay and does not roll
+    # the files back.  Record the full converted set so the first batch's
+    # targeted restore (prev_converted - pass_wip) undoes the probe instead
+    # of no-op'ing on prev_converted=None — which left all ~1964 .cpp in
+    # place and made every batch build compile the full set, failing on
+    # unrelated TODO-stem compile errors (observed 2026-08-28: 229→77→26→
+    # 9→3→1 all FAIL, innocent PASS stem CHK_OGEL_ZEROS_USE_IFs misjudged
+    # bad apple, EDD fix flow crashed).
+    ctx.cur_converted = set(saved_status)
     ctx.bisect_log_seq += 1
     log_path = ctx.bisect_log_dir / \
         f'{ctx.bisect_log_seq:03d}_all_cpp.log'

@@ -326,7 +326,11 @@ def _find_source_in(src_root: Path, stem: str) -> Path | None:
     direct = src_root / stem_p
     if direct.exists() and _is_fortran_src(direct):
         return direct
-    for candidate in src_root.rglob(stem_p.name):
+    # Match by basename prefix (``X.*``) rather than exact name: callers
+    # pass either state keys (``L1A/foo.f90``) or bare overlay keys
+    # (``L1A/foo``) — the original .f/.f90/.F90 suffix is not part of the
+    # bare key, so an exact-name glob would never find the source.
+    for candidate in src_root.rglob(f"{stem_p.stem}.*"):
         if candidate.stem == stem_p.stem and _is_fortran_src(candidate):
             return candidate
     return None
@@ -360,6 +364,24 @@ def _restore_overlay_stem(overlay_dir: Path, stem: str) -> bool:
         if not dst_f.exists():
             shutil.copy2(src_f, dst_f)
     return True
+
+
+def _overlay_cpp_stems(overlay_dir: Path) -> set[str]:
+    """Stems currently holding a .cpp in the overlay Source/, as bare
+    ``dir/name`` keys (suffix-agnostic — the original .f/.f90/.F90 spelling
+    is not recoverable from the .cpp alone).
+
+    Used as the fallback previous-converted set for the first build of a
+    fresh run when no batch history exists (``prev_converted=None``): the
+    overlay is the only record of what is currently C++.  A leftover .cpp
+    that is NOT in the current pass_wip set must be restored to Fortran, or
+    it contaminates every batch build.
+    """
+    source_root = overlay_dir / "Source"
+    if not source_root.is_dir():
+        return set()
+    return {str(p.relative_to(source_root).with_suffix(''))
+            for p in source_root.rglob('*.cpp')}
 
 
 def _restore_overlay_from_source(overlay_dir: Path) -> None:
@@ -504,7 +526,22 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     # refreshes every file's mtime and defeats ninja's incremental build),
     # we target only the stems that LEFT the converted set: remove their
     # leftover .cpp/.h and bring back the original Fortran source.
-    removed = (prev_converted - pass_wip) if prev_converted else set()
+    if prev_converted:
+        removed = prev_converted - pass_wip
+    else:
+        # Fresh run with no recorded previous converted set (the all-cpp
+        # probe converts EVERY stem, then never records it): the overlay
+        # itself is the source of truth — any .cpp currently in it that is
+        # NOT in pass_wip is a probe/batch leftover and must go back to
+        # Fortran, or it stays C++ in every batch build and contaminates
+        # the results (observed 2026-08-28: fresh --all-cpp — every batch
+        # failed on unrelated TODO-stem compile errors, an innocent PASS
+        # stem was misjudged a bad apple).  Bare ``dir/name`` keys keep the
+        # diff format-consistent across the original .f/.f90/.F90/.f03
+        # spellings.
+        overlay_cpp = _overlay_cpp_stems(overlay_dir)
+        pass_bare = {str(Path(k).with_suffix('')) for k in pass_wip}
+        removed = overlay_cpp - pass_bare
     restored_stems = []
     for stem in sorted(removed):
         if _restore_overlay_stem(overlay_dir, stem):

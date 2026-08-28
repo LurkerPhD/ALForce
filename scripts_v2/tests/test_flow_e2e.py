@@ -77,6 +77,38 @@ def _state(root: Path) -> dict[str, str]:
     return json.loads((root / "f2c_state.json").read_text())["stem_status"]
 
 
+def test_probe_records_full_converted_set_for_first_batch(tmp_path,
+                                                          monkeypatch):
+    """The all-cpp probe converts EVERY stem in the overlay and — on
+    failure — leaves it that way.  It must record the full converted set so
+    the first batch's targeted restore (``prev_converted - pass_wip``)
+    undoes the probe: with ``prev_converted=None`` the restore no-ops and
+    every batch build compiles the full C++ tree, failing on unrelated
+    TODO-stem compile errors (observed 2026-08-28: batches 229→77→26→9→3→1
+    all FAIL, innocent PASS stem CHK_OGEL_ZEROS_USE_IFs misjudged bad
+    apple, EDD fix flow crashed)."""
+    root = tmp_path / "dummy"
+    generate_dummy_project(root, n_files=20)
+    ctx = _ctx(root)
+    ctx.args.all_cpp = True
+
+    def fake_build(c, **kw):
+        return False, 'compile error', ['BUILD_FAIL'], 0.0
+
+    ctx.bisect_log_seq = 0
+    ctx.bisect_log_dir = root / 'bisect_logs'
+    ctx.bisect_log_dir.mkdir()
+    ctx.suspect = list(ctx.stem_status)
+    ctx.clean = set()
+    ctx.bad = set()
+    monkeypatch.setattr(build, 'build_and_bench', fake_build)
+    sig = bm.bisect_all_cpp_probe(ctx)
+    assert sig == NEXT
+    # the full stem population (the probe converted all of them), so the
+    # next batch sees prev_converted != None
+    assert ctx.cur_converted == set(ctx.stem_status)
+
+
 def test_find_bad_apples_all_cpp_isolates_bad_stems(tmp_path):
     root = tmp_path / "dummy"
     bad = [

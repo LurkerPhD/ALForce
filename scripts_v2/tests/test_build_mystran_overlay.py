@@ -150,6 +150,48 @@ def test_build_mixed_removes_leftover_cpp_of_removed_stem(tmp_path, monkeypatch)
     assert 'restored overlay stem to Fortran: X.f90' in out
 
 
+def test_build_mixed_restores_probe_leftovers_when_prev_none(tmp_path,
+                                                             monkeypatch):
+    """The probe→batch1 gap: a fresh run's all-cpp probe converts EVERY
+    stem and never records a previous converted set (prev_converted=None),
+    so the targeted restore no-op'd and the probe's leftover .cpp
+    contaminated every batch build (2026-08-28: batches 229→77→26→9→3→1
+    all failed on unrelated TODO-stem compile errors; an innocent PASS
+    stem was misjudged a bad apple).  With prev_converted=None the overlay
+    itself must be the source of truth: any .cpp not in pass_wip is a
+    leftover and goes back to Fortran, while pass_wip stems keep their
+    .cpp (so unchanged stems keep mtimes for ninja reuse)."""
+    build_dir = tmp_path / 'build'
+    src = _make_overlay_with_cpp(build_dir / 'src_overlay',
+                                 tmp_path / 'origin',
+                                 cpp_stems=('X', 'Y'),
+                                 fortran_stems=('Z',))
+    monkeypatch.setattr(bm, 'MYSTRAN_ROOT', tmp_path / 'origin')
+    # Probe leftovers: X (converted by the probe, NOT in pass_wip) and Y
+    # (also converted by the probe, but in pass_wip).  Z never converted.
+    state = {'stem_status': {'X.f90': 'TODO', 'Y.f90': 'PASS',
+                             'Z.f90': 'TODO'}}
+    cpp = tmp_path / 'cpp_candidates'
+    cpp.mkdir(parents=True)
+    (cpp / 'Y.cpp').write_text('// Y cpp')
+
+    ok, calls, out = _run_build_mixed_no_cmake(bm, tmp_path / 'build', state,
+                                               monkeypatch,
+                                               prev_converted=None,
+                                               cpp_candidates=cpp)
+    assert ok
+    # X was a probe leftover → restored to Fortran
+    assert not (src / 'X.cpp').exists()
+    assert (src / 'X.f90').read_text() == 'program X ! original'
+    assert 'restored overlay stem to Fortran: X' in out
+    # Y is in pass_wip → stays C++ (and was re-applied from cpp_candidates
+    # if its .cpp was removed by the restore pass)
+    assert (src / 'Y.cpp').exists()
+    # Z untouched (Fortran both ways)
+    assert (src / 'Z.f90').exists()
+    assert not (src / 'Z.cpp').exists()
+
+
 def test_build_mixed_no_restore_keeps_output_clean(tmp_path, monkeypatch):
     """When no stem left the converted set, no restore detail is emitted and
     the output is just the cmake build output."""

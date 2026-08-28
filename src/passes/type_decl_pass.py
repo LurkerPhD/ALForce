@@ -31,7 +31,7 @@ class TypeDeclPass(Pass):
     description = "Collect explicit type declarations per unit"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"hir_units", "mixed_build"}
+    requires: Set[str] = {"hir_units", "mixed_build", "module_vars"}
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params"}
 
@@ -41,6 +41,19 @@ class TypeDeclPass(Pass):
         interface_map: Dict[str, List[str]] = {}
         bind_c_names: Dict[str, str] = {}
         bind_c_params: Dict[str, list] = {}
+
+        # ── Derived-type layout authority ──────────────────────────────
+        # A struct that a module-level variable is typed by (directly or via
+        # a nested derived-type member) is cross-unit shared: deepf2c emits
+        # the variable as a ``f2c::fortran_array`` descriptor mirror whose
+        # element stride is the NATIVE compiler's span, so the element
+        # struct's field offsets must mirror the Fortran ABI regardless of
+        # the session mode (a converted PROGRAM in the session does NOT make
+        # the module variable native-owned — gap_derived_type_alloc_
+        # component_layout).  Structs referenced only by unit-local
+        # variables keep the session layout (ctx.mixed_build).
+        abi_struct_names = self._module_var_struct_names(ctx)
+        abi_struct_names = self._struct_nested_closure(ctx, abi_struct_names)
 
         for hu in ctx.hir_units:
             file_flags = flags_for_file(ctx, hu.file_id)
@@ -55,7 +68,8 @@ class TypeDeclPass(Pass):
                 type_decls[key] = declared
 
             # Collect STRUCTURE/TYPE definitions per file
-            file_structs = self._collect_hir_structs(hu, flags)
+            file_structs = self._collect_hir_structs(hu, flags,
+                                                     abi_struct_names)
             if file_structs:
                 fid = hu.file_id
                 if fid not in all_struct_defs:
@@ -196,21 +210,98 @@ class TypeDeclPass(Pass):
         elif has_explicit_type:
             declared[vname] = new_type
 
-    def _collect_hir_structs(self, hu, flags: TypeMappingFlags) -> List[CppStructDef]:
-        """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes."""
+    def _collect_hir_structs(self, hu, flags: TypeMappingFlags,
+                             abi_struct_names: Set[str]) -> List[CppStructDef]:
+        """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes.
+
+        ``abi_struct_names`` are structs typed by module-level variables
+        (cross-unit shared, see run()): their layout must mirror the Fortran
+        ABI even when the session converted a PROGRAM, so they are mapped
+        with ``mixed_build=True``.  All other structs keep the session
+        layout (``flags.mixed_build``).
+        """
         result = []
         for stmt in hu.body:
             if not isinstance(stmt, HirStructureDef):
                 continue
+            sflags = flags
+            if (not flags.mixed_build and stmt.name
+                    and stmt.name.lower() in abi_struct_names):
+                sflags = TypeMappingFlags(int_width=flags.int_width,
+                                          real_width=flags.real_width,
+                                          compiler=flags.compiler,
+                                          mixed_build=True)
             members = [
-                derived_type_member_to_cpp_member(m, flags)
+                derived_type_member_to_cpp_member(m, sflags)
                 for m in stmt.members
             ]
             result.append(CppStructDef(name=stmt.name, members=members))
 
         for child in getattr(hu, 'contains', []):
-            result.extend(self._collect_hir_structs(child, flags))
+            result.extend(self._collect_hir_structs(child, flags,
+                                                    abi_struct_names))
         return result
+
+    def _module_var_struct_names(self, ctx) -> Set[str]:
+        """Struct names a module-level variable is typed by (cross-unit shared).
+
+        Module variables are emitted as ``f2c::fortran_array`` descriptor
+        mirrors whose element stride is the native compiler's span (see
+        ModuleUsePass._record_module_var), so their element struct's layout
+        must match the native ABI.  Reads the authority ``ctx.module_vars``
+        (produced by ModuleUsePass) — no re-derivation from the HIR.
+        """
+        names: Set[str] = set()
+
+        def _walk(t: CppType) -> None:
+            if isinstance(t, CppNamedType):
+                if t.name:
+                    names.add(t.name.lower())
+            elif isinstance(t, CppArrayType):
+                _walk(t.element_type)
+
+        for info_list in (ctx.module_vars or {}).values():
+            for info in info_list:
+                _walk(info.get("cpp_type"))
+        return names
+
+    def _struct_nested_closure(self, ctx, seed: Set[str]) -> Set[str]:
+        """Close ``seed`` over nested derived-type members.
+
+        A struct whose member is another derived type references that
+        struct's definition, so if the outer struct mirrors the ABI its
+        nested member structs must too (their offsets are read inside the
+        outer layout).  Scans the same HIR units run() maps.
+        """
+        nested: Dict[str, List[str]] = {}
+        for hu in ctx.hir_units:
+            self._collect_struct_nesting(hu, nested)
+        result = set(seed)
+        changed = True
+        while changed:
+            changed = False
+            for sname, deps in nested.items():
+                if sname not in result:
+                    continue
+                for dep in deps:
+                    if dep not in result:
+                        result.add(dep)
+                        changed = True
+        return result
+
+    def _collect_struct_nesting(self, hu, nested: Dict[str, List[str]]) -> None:
+        """Record ``{struct_name: [nested derived-type member names]}`` for a HIR unit."""
+        for stmt in hu.body:
+            if not isinstance(stmt, HirStructureDef):
+                continue
+            deps: List[str] = []
+            for m in stmt.members:
+                vt = (m.var_type or "").upper()
+                if vt.startswith("TYPE(") and vt.endswith(")"):
+                    deps.append(vt[5:-1].strip().lower())
+            nested.setdefault(stmt.name.lower(), []).extend(deps)
+        for child in getattr(hu, 'contains', []):
+            self._collect_struct_nesting(child, nested)
 
     def _collect_hir_interfaces(self, hu, result: Dict[str, List[str]],
                                 bind_c_names: Dict[str, str],

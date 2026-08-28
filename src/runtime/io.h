@@ -735,8 +735,12 @@ struct read_builder {
                 while (*p >= '0' && *p <= '9') p++; // width
                 if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; } // decimals
                 for (int r = 0; r < repeat; r++)
+                    // A repeat count expands to independent edit descriptors
+                    // (1X,2A1 == 1X,A1,A1): the accumulated X-skip applies
+                    // only to the first instance — the X edit is a single
+                    // point in the format-control stream, executed once.
                     if (spec_count + r < n_specs)
-                        _spec_x_skip[spec_count + r] = pending_x;
+                        _spec_x_skip[spec_count + r] = (r == 0) ? pending_x : 0;
                 spec_count += repeat;
                 pending_x = 0;
             } else if (c == 'X') {

@@ -82,6 +82,14 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
+                  // ES/EN edit descriptors (ESw.d / ENw.d) carry an S/N
+                  // prefix between the letter and the field width; skip it
+                  // before scanning the width (mirrors the write-side
+                  // translation in write.h).
+                  if ((c == 'E' || c == 'e') && *p &&
+                      (toupper((unsigned char)*p) == 'S' ||
+                       toupper((unsigned char)*p) == 'N'))
+                      p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                   if (w == 0) w = 12;

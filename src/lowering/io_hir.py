@@ -16,8 +16,12 @@ from src.cpp_ir.nodes import (
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
+from src.cpp_ir.cpp_types import CppNamedType, CppArrayType
 from src.cpp_ir.expressions import (
     CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
+)
+from src.hir.nodes import (
+    HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall,
 )
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
 
@@ -319,18 +323,108 @@ def _resolve_io_fmt(stmt, fmt_raw_orig, format_labels, ctx):
         fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     return fmt_raw, fmt_expr, fmt
 
-def _lower_io_items(io_type, io_items, ctx):
-    """Lower I/O list items; READ context captures implied-DO lambdas by reference."""
+def _lower_io_items(io_type, io_items, ctx, is_formatted=True):
+    """Lower I/O list items; READ context captures implied-DO lambdas by reference.
+
+    Formatted / list-directed items that are derived-type expressions are
+    expanded component-by-component first (Fortran derived-type I/O, see
+    ``_expand_derived_type_item``) so each component consumes its own data
+    edit descriptor — the runtime has no Fortran knowledge of which fields
+    a ``struct`` carries.
+    """
     # ── Build item expressions ──
     # READ context: implied-DO lambdas must capture by reference so that
     # values are read INTO the original array elements.
     if io_type == "READ":
         ctx.is_read_context = True
-    item_exprs = [lower_expr(item, ctx) for item in io_items]
+    item_exprs = []
+    for item in io_items:
+        for sub in _expand_derived_type_item(item, ctx, is_formatted):
+            e = lower_expr(sub, ctx)
+            if e is not None:
+                item_exprs.append(e)
     if io_type == "READ":
         ctx.is_read_context = False
-    item_exprs = [e for e in item_exprs if e is not None]
     return item_exprs
+
+
+# ── Derived-type I/O list item expansion ────────────────────────────
+
+# Expression forms that are valid member-access carriers in C++: a derived
+# type written through one of these expands to ``obj.member`` accesses.
+# Composite forms (HirImpliedDo → ``f2c::ido`` lambda, HirArrayConstructor,
+# HirSubstringRef) are NOT carriers — a member access cannot attach to their
+# lowered shape, so they stay single items (their element-level expansion is
+# a separate concern from derived-type I/O item expansion).
+_OBJECT_EXPR_TYPES = (HirVariable, HirArrayRef, HirMemberAccess,
+                      HirFunctionCall)
+
+
+def _derived_type_components(expr, ctx):
+    """Return ``(member_name, CppType, extents)`` in declaration order if
+    *expr* is a derived-type expression; ``None`` otherwise.
+
+    The component layout authority is the lowering context's struct tables
+    (built by ``LowerToCppIRPass`` from ``ctx.struct_defs``):
+    ``struct_types`` gives declaration order, ``struct_members`` gives each
+    member's CppType and C-array extents.  Never re-derive the layout from
+    the HIR.
+    """
+    t = getattr(expr, 'cpp_type', None)
+    if not isinstance(t, CppNamedType) or not t.name:
+        return None
+    sm = (ctx.struct_members or {}).get(t.name.lower())
+    if not sm:
+        return None
+    order = (ctx.struct_types or {}).get(t.name.lower())
+    if not order:
+        return None
+    comps = []
+    for mname in order:
+        info = sm.get(mname)
+        if info is None:
+            continue
+        comps.append((mname, info[0], list(info[1]) if info[1] else []))
+    return comps or None
+
+
+def _expand_derived_type_item(item, ctx, is_formatted: bool):
+    """Expand a derived-type I/O list item into its component sequence.
+
+    Fortran semantics (F2018 12.6.4.8 "Derived-type input/output"): in
+    formatted / list-directed I/O a derived-type item without defined I/O
+    is transferred component by component, each component consuming one
+    data edit descriptor; nested derived-type components expand
+    recursively.  Array components stay a single item — the runtime's
+    array path already consumes one descriptor per element.  Unformatted
+    I/O never expands (the whole value is one binary record).
+    """
+    if not is_formatted:
+        return [item]
+    # Only member-access carriers can be expanded; other expression forms
+    # (implied-DO, array constructor, ...) stay single items.
+    if not isinstance(item, _OBJECT_EXPR_TYPES):
+        return [item]
+    comps = _derived_type_components(item, ctx)
+    if comps is None:
+        return [item]
+    expanded = []
+    for mname, mtype, extents in comps:
+        child = HirMemberAccess(target=item, member=mname)
+        child.cpp_type = mtype
+        if extents or isinstance(mtype, CppArrayType):
+            # Array component (fixed-size C array / ALLOCATABLE): one item —
+            # the runtime iterates its elements, one descriptor per element.
+            expanded.append(child)
+            continue
+        if _derived_type_components(child, ctx) is None:
+            expanded.append(child)
+        else:
+            # Nested derived-type component: recurse.
+            expanded.extend(_expand_derived_type_item(child, ctx,
+                                                      is_formatted))
+    return expanded
+
 
 def _resolve_internal_substring_bounds(internal_file, ctx):
     """Extract substring bounds from an internal-file HirSubstringRef.
@@ -532,7 +626,12 @@ def lower_io(stmt, ctx: LowerContext,
     fmt_raw, fmt_expr, fmt = _resolve_io_fmt(
         stmt, fmt_raw_orig, format_labels, ctx)
     io_items = stmt.io_list or []
-    item_exprs = _lower_io_items(io_type, io_items, ctx)
+    # Derived-type expansion applies to formatted / list-directed I/O only;
+    # unformatted records transfer the whole value as one binary record.
+    no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
+    is_formatted = (not no_format) or fmt_expr is not None
+    item_exprs = _lower_io_items(io_type, io_items, ctx,
+                                 is_formatted=is_formatted)
 
     internal_file_str, internal_file_lo, internal_file_hi, unit_override = \
         _resolve_internal_file(stmt, ctx)

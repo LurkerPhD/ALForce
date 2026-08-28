@@ -776,7 +776,16 @@ public:
         } else if (flushqq_) {
             flushqq_(&unit);
             int fd = it->second.fortran_runtime_fd;
-            if (fd < 0) {
+            // The cached fd is the runtime's second connection on this
+            // file.  It can go stale without the C++ side knowing: a
+            // native Fortran CLOSE/REOPEN of the same unit tears down and
+            // recreates that connection through for_close/for_open
+            // (internal ifort ABI, invisible here), so the cached number
+            // may be closed or reused by an unrelated file.  lseek on a
+            // stale fd pulls an arbitrary offset into the C++ stream,
+            // mispositioning the next converted READ/WRITE — validate the
+            // cache still names this file and rescan on mismatch.
+            if (fd < 0 || !_fd_names_file(fd, it->second.filename)) {
                 // Scan /proc/self/fd once and cache: the runtime's second
                 // connection lives until CLOSE/reopen, so a per-call scan
                 // would cost ~1024 fstat()s on every converted I/O.
@@ -1675,14 +1684,40 @@ public:
     int _find_runtime_fd(const std::string& nm) {
         struct stat st;
         if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+        // When several descriptors name the file (e.g. the CURRENT
+        // register_with_fortran_runtime connection plus a STALE one whose
+        // for_close never ran), the CURRENT connection is the one opened
+        // most recently — the kernel hands out monotonically increasing fd
+        // numbers, so the largest matching fd is the one to pull the
+        // logical position from.  Returning the FIRST (lowest) match can
+        // pick a leftover connection parked at the write-phase EOF; the
+        // subsequent fseeko then lands the C++ stream past the data and
+        // the next converted READ misreads the record
+        // (gap_unf_cpp_write_clobbers_fortran_3interleave i8_ifort STIME
+        // read-back DIFF).
+        int best = -1;
         for (int fd = 3; fd < 1024; ++fd) {
             struct stat fst;
             if (fstat(fd, &fst) != 0) continue;
             if (!S_ISREG(fst.st_mode)) continue;
             if (_fd_is_our_stream(fd)) continue;
-            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) return fd;
+            if (fst.st_dev == st.st_dev && fst.st_ino == st.st_ino) best = fd;
         }
-        return -1;
+        return best;
+    }
+
+    // True when `fd` still names the file at `nm` (same st_dev/st_ino).
+    // Validates the cached ifort-pull fd before lseek: a stale fd (the
+    // Fortran runtime closed/reopened its connection through
+    // for_close/for_open — internal ABI the C++ side does not track, so
+    // the cached number may be closed or reused by an unrelated file)
+    // would feed an arbitrary offset into the pull.  On mismatch the
+    // caller rescans instead of trusting the cache.
+    bool _fd_names_file(int fd, const std::string& nm) {
+        struct stat fst, st;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) return false;
+        if (stat(nm.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        return fst.st_dev == st.st_dev && fst.st_ino == st.st_ino;
     }
 
     // True when `fd` is the descriptor of one of the C++ UnitManager's

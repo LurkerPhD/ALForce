@@ -284,14 +284,30 @@ def _expr_val(node) -> str:
     return str(node)
 
 
-def _dim_to_str(d) -> str:
-    """Convert a dimension spec to string. Handles HirDim and legacy formats."""
+def _dim_to_str(d, resolve_name=None) -> str:
+    """Convert a dimension spec to string. Handles HirDim and legacy formats.
+
+    Parsed expression bounds (``HirDim.upper_expr``/``lower_expr``, e.g.
+    ``A(6*2*N3DMAX)``) render through the shared ``src/hir/dim_expr.py``
+    ``dim_bound_to_str`` — the same FORTRAN_INTRINSIC_TO_C mapping
+    DeclResolutionPass/ParamTypeResolutionPass use, so intrinsic calls and
+    symbolic names resolve exactly like DO-loop bounds.  ``resolve_name``
+    maps a Fortran name to its C++ cpp_name (default: the lowercased name).
+    """
     from src.hir.nodes import HirDim
     if isinstance(d, HirDim):
         if d.upper is not None:
             return str(d.upper)
+        if d.upper_expr is not None:
+            from src.hir.dim_expr import dim_bound_to_str
+            _resolve = resolve_name or (lambda n: n)
+            return dim_bound_to_str(d.upper_expr, _resolve) or "0"
         if d.lower is not None:
             return str(d.lower)
+        if d.lower_expr is not None:
+            from src.hir.dim_expr import dim_bound_to_str
+            _resolve = resolve_name or (lambda n: n)
+            return dim_bound_to_str(d.lower_expr, _resolve) or "0"
         if d.dim_expr:
             return d.dim_expr
         return "0"

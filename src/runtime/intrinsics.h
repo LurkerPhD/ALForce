@@ -808,9 +808,11 @@ inline f2c_integer iargc() {
     return static_cast<f2c_integer>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
 }
 
-// CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine)
-inline void cpu_time(f2c_real& t) {
-    t = static_cast<f2c_real>(std::clock()) / CLOCKS_PER_SEC;
+// CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine).
+// The standard does not fix the KIND of the argument, so accept any real type.
+template <typename T>
+inline void cpu_time(T& t) {
+    t = static_cast<T>(std::clock()) / CLOCKS_PER_SEC;
 }
 
 // DATE — gfortran/ifort extension, returns date string (CCYYMMDD or YYMMDD)

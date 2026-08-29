@@ -44,6 +44,8 @@ Validation suite from `benchmarks/MYSTRAN_Validation/`:
 Comparison strips MYSTRAN version, run-id, timestamp, CPU-time, and absolute
 input-path lines, then performs a line-by-line fuzzy numeric diff.
 
+**判 diff 前先看字段**：一个 FAIL 可能来自**不重要的物理量**——近零应力分量（绝对量级 ~1e-6，相对差再大也物理可忽略）、主应力角度（`atan2` 近零分母对 ULP 敏感）、载荷工况编号 LC（整数索引，不反映物理超差）。判定方法见 `edd-error-to-test` skill「步骤 3c」：先逐字段分析、验证是否影响仿真结果（纯 Fortran 两次构建 0 diff + 物理量绝对差可忽略），若有充足证据才在 diff 流程中谨慎排除；不要因此误判为转换缺陷、强行做追着编译器实现的修复。
+
 ## Output Format
 
 ```

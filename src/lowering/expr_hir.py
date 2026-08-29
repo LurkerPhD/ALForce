@@ -1234,6 +1234,14 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
         tgt = lower_expr(expr.target, ctx)
         if tgt is not None:
             tgt_s = f"{tgt.render()}.{expr.name}"
+            # CHARACTER SCALAR member: o%c(1:3) is a Fortran SUBSTRING →
+            # o.c.substr(1, 3) (runtime fstring::substr → std::string), the
+            # exact mirror of the write path (_lower_substring_assign).
+            # Array members (fixed-size or ALLOCATABLE) keep the slice
+            # shape below (gap_derived_char_substr_assign).
+            if _member_is_scalar_string(ctx, expr.target, expr.name):
+                return CppSubstringRef(name="", safe_name=tgt_s, lo=lo, hi=hi,
+                                       step=step, is_char_array=False)
             minfo = _member_array_info(ctx, expr.target, expr.name)
             raw_elem = ""
             if minfo is not None and minfo[1]:
@@ -2899,6 +2907,29 @@ def _member_array_info(ctx, target_expr, member):
         elem = mtype.element_type
     from src.abi.types import type_to_string as _tts
     return _tts(elem), list(extents) if extents else []
+
+
+def _member_is_scalar_string(ctx, target_expr, member) -> bool:
+    """True when ``<target_expr>%member`` is a CHARACTER SCALAR member.
+
+    A ``(lo:hi)`` range on such a member is a Fortran SUBSTRING
+    (``o%c(1:8) = 'x'`` → ``o.c.write_substr(1, 8, "x")``), not an array
+    section.  Array members — fixed-size (``T m[N]``) or ALLOCATABLE
+    (``f2c::arr<T>``) — are ``CppArrayType`` and stay on the slice paths,
+    even when their element type is a string.  ``ctx.struct_members`` is
+    the authority (built from ``struct_defs`` by LowerToCppIRPass); this
+    mirrors _member_array_info's resolution of the target struct.
+    """
+    sname = _resolve_struct_name(ctx, target_expr)
+    if sname is None:
+        return False
+    info = (ctx.struct_members or {}).get(sname, {}).get(member)
+    if info is None:
+        return False
+    mtype = info[0]
+    if isinstance(mtype, _CAT):
+        return False
+    return isinstance(mtype, CppStringType)
 
 
 def _member_c_array_extents(ctx, target_expr, member: str

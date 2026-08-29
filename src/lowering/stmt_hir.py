@@ -42,6 +42,7 @@ from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
     external_module_var_info, external_module_var_ref,
     mangle_external_module_extents, _member_array_info,
+    _member_is_scalar_string,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
 )
@@ -593,6 +594,24 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
             base = f"{tgt_expr.render()}.{tgt.name}"
             lo_s = lo.render() if hasattr(lo, 'render') else str(lo)
             hi_s = hi.render() if hasattr(hi, 'render') else str(hi)
+            # CHARACTER SCALAR member: o%c(lo:hi) = rhs is a Fortran
+            # SUBSTRING write → o.c.write_substr(lo, hi, rhs) (runtime
+            # fstring::write_substr — no .slice() on a scalar string).
+            # Array members (fixed-size or ALLOCATABLE) keep the slice
+            # shapes below (gap_derived_char_substr_assign).
+            if _member_is_scalar_string(ctx, tgt.target, tgt.name):
+                from src.cpp_ir.expressions import CppSubstringWrite as _CppSubstringWrite
+                from src.cpp_ir.expressions import CppMethodCall as _CppMethodCall
+                from src.cpp_ir.expressions import CppVariableRef as _CppVariableRef
+                if tgt.end is None:
+                    # Fortran s(lo:) runs to the end of the member — resolve
+                    # to the member's own length, mirroring
+                    # _lower_simple_substring_assign's is_string branch.
+                    hi = _CppMethodCall(
+                        target=_CppVariableRef(name=base, safe_name=base),
+                        method="len")
+                return [CppExprStmt(expr_obj=_CppSubstringWrite(
+                    name="", safe_name=base, lo=lo, hi=hi, value=val))]
             minfo = _member_array_info(ctx, tgt.target, tgt.name)
             if minfo is not None and minfo[1]:
                 elem, _ext = minfo

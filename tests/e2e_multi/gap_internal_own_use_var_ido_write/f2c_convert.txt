@@ -1,0 +1,4 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (mirrors MODEL_STUF.f03 staying native while SHELL_ABD_MATRICES.f90
+# is converted).
+sub.f90

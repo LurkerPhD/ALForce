@@ -1536,6 +1536,17 @@ class LowerToCppIRPass(Pass):
         from src.cpp_ir.transform import dedup_cpp_var_decls
         child_body = dedup_cpp_var_decls(child_body)
 
+        # Bind the child's OWN USE-imported cross-file module variables (plus
+        # the host's imports it sees via host association) to local aliases,
+        # exactly like the top-level unit path (_lower_hir_unit_full →
+        # _bind_module_aliases).  Without this the child's own-USE module
+        # arrays stay in raw F2C_ABI_MODULE(...) mangled form inside the
+        # lambda scope; the implied-DO capture logic then emits `[=, &name]`
+        # for a bare C array whose alias does not exist in this scope →
+        # 'name' was not declared in this scope → BUILD_FAIL
+        # (gap_internal_own_use_var_ido_write, SHELL_ABD_MATRICES.cpp:265).
+        child_body = self._bind_module_aliases(child_hu, ctx, child_body)
+
         # Add return variable declaration for functions
         if is_child_func and child_ret and not is_void_cpp_type(child_ret):
             ret_var = f"_ret_{c_name}_"
@@ -2642,9 +2653,16 @@ class LowerToCppIRPass(Pass):
         imports (ModuleUsePass records converted cross-file modules and
         external native modules alike); PARAMETER constants are excluded —
         Fortran inlines them at every use site and emits no link symbol, so
-        they never receive an alias.  A CONTAINS child inherits its host's
-        imports via host association, so the host's imports are bound in the
-        child too.
+        they never receive an alias.
+
+        Each unit binds its OWN imports only.  A CONTAINS child's own-USE
+        imports are bound here when the child body is lowered (see
+        ``_lower_one_contained``); host-import references the child sees via
+        host association need no child-side binding — the host's own
+        ``_bind_refs`` walk descends recursively into the child lambda and
+        rewrites those references to the host-scope aliases (captured by the
+        child's ``[&]`` lambda), so every import is bound exactly once at the
+        unit that declares the USE.
         """
         from src.cpp_ir.transform import bind_module_aliases as _bind_refs
         from src.cpp_ir.expressions import CppVariableRef
@@ -2652,9 +2670,6 @@ class LowerToCppIRPass(Pass):
         ext_use = ctx.external_module_use or {}
         unit_key = (hu.file_id, hu.name.lower())
         imports = dict(ext_use.get(unit_key, {}))
-        parent = getattr(self, '_current_parent_unit_name', '')
-        if parent and (hu.file_id, parent) in ext_use:
-            imports.update(ext_use[(hu.file_id, parent)])
         bindings: dict = {}
         alias_decls: List[CppStatement] = []
         for local, info in imports.items():

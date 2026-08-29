@@ -68,10 +68,10 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     # Every C++-involving build consumes cpp_candidates output.  All flows
     # (edd_loop, find_bad_apples) funnel through this single choke point,
     # so the staleness check lives here instead of each flow remembering to
-    # call reconcile: purge + reconvert when src/ .py or runtime .h is newer
-    # than cpp_candidates, before make ever reads a stale .cpp.  No-op when
-    # the output is fresh.
-    reconcile.check_and_reconcile(ctx)
+    # call reconcile: ensure_current purges + reconverts when src/ .py is
+    # newer than cpp_candidates (and converts when it is missing), before
+    # make ever reads a stale .cpp.  No-op when the output is fresh.
+    reconcile.ensure_current(ctx)
 
     builder = ctx.builder
     state = {'stem_status': ctx.stem_status}

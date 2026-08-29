@@ -28,6 +28,9 @@ def test_build_and_bench_reconciles_before_build(tmp_path, monkeypatch):
             calls.append('build')
             return False, 'fail'  # stop before the benchmark stage
 
+        def _regenerate_makefiles(self, *a, **k):
+            calls.append('makefiles')
+
     class Args:
         jobs = 4
 
@@ -42,11 +45,14 @@ def test_build_and_bench_reconciles_before_build(tmp_path, monkeypatch):
         fflags = []
         cxxflags = []
 
+        def pass_wip_set(self):
+            return set()
+
     def fake_reconcile(ctx):
         calls.append('reconcile')
         return False
 
-    monkeypatch.setattr(build.reconcile, 'check_and_reconcile', fake_reconcile)
+    monkeypatch.setattr(build.reconcile, 'ensure_current', fake_reconcile)
     ok, _out, _details, _elapsed = build.build_and_bench(
         Ctx(), clean=False, prev_converted=None, incremental_override=False)
     assert not ok
@@ -65,6 +71,9 @@ def test_build_and_bench_converts_when_candidates_missing(tmp_path, monkeypatch)
             calls.append('build')
             return False, 'fail'  # stop before the benchmark stage
 
+        def _regenerate_makefiles(self, *a, **k):
+            calls.append('makefiles')
+
     class Args:
         jobs = 4
 
@@ -79,6 +88,9 @@ def test_build_and_bench_converts_when_candidates_missing(tmp_path, monkeypatch)
         fflags = []
         cxxflags = []
 
+        def pass_wip_set(self):
+            return set()
+
     def fake_f2c_run(ctx, **kw):
         calls.append('f2c')
 
@@ -86,7 +98,8 @@ def test_build_and_bench_converts_when_candidates_missing(tmp_path, monkeypatch)
     ok, _out, _details, _elapsed = build.build_and_bench(
         Ctx(), clean=False, prev_converted=None, incremental_override=False)
     assert not ok
-    assert calls == ['f2c', 'build']
+    # ensure_current (missing → convert + overlay refresh) then the build
+    assert calls == ['f2c', 'makefiles', 'build']
 
 
 def test_check_and_reconcile_converts_when_candidates_missing(tmp_path,
@@ -113,7 +126,7 @@ def test_check_and_reconcile_converts_when_candidates_missing(tmp_path,
     monkeypatch.setattr(reconcile.f2c, 'run',
                         lambda ctx, **kw: calls.append('f2c'))
 
-    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert reconcile.ensure_current(Ctx()) is True
     assert calls == ['f2c']
 
 
@@ -140,7 +153,7 @@ def test_check_and_reconcile_converts_when_candidates_empty(tmp_path,
     monkeypatch.setattr(reconcile.f2c, 'run',
                         lambda ctx, **kw: calls.append('f2c'))
 
-    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert reconcile.ensure_current(Ctx()) is True
     assert calls == ['f2c']
 
 
@@ -169,7 +182,7 @@ def test_check_and_reconcile_skips_convert_when_candidates_ready(tmp_path,
     monkeypatch.setattr(reconcile.f2c, 'run',
                         lambda ctx, **kw: calls.append('f2c'))
 
-    assert reconcile.check_and_reconcile(Ctx()) is False
+    assert reconcile.ensure_current(Ctx()) is False
     assert calls == []
 
 
@@ -220,7 +233,7 @@ def test_reconcile_reconverts_when_src_newer(tmp_path, monkeypatch):
     monkeypatch.setattr(reconcile.f2c, 'run',
                         lambda ctx, **kw: calls.append('f2c'))
 
-    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert reconcile.ensure_current(Ctx()) is True
     assert calls == ['f2c', 'makefiles']
     assert not cpp.exists()  # purged before reconvert
 
@@ -269,12 +282,12 @@ def test_rt_h_stale_purges_once_not_forever(tmp_path, monkeypatch):
     obj.write_text('')
     os.utime(obj, (old, old))
 
-    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert reconcile.ensure_current(Ctx()) is True
     assert not obj.exists()  # stale object purged
 
     # The same header generation must not re-fire on any later check.
-    assert reconcile.check_and_reconcile(Ctx()) is False
+    assert reconcile.ensure_current(Ctx()) is False
 
     # A *new* header generation does trigger again.
     os.utime(rt / 'common.h', (time.time() + 100, time.time() + 100))
-    assert reconcile.check_and_reconcile(Ctx()) is True
+    assert reconcile.ensure_current(Ctx()) is True

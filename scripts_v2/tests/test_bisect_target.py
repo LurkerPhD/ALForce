@@ -35,6 +35,12 @@ def _ctx(tmp_path, monkeypatch, states=None, bfs=False,
         cfg = {'source_dirs': [tmp_path]}
         stem_status = {}
         cpp_candidates = tmp_path / 'cpp_candidates'
+        fflags = []
+        cxxflags = []
+
+        def pass_wip_set(self):
+            return {s for s, v in self.stem_status.items()
+                    if v in ('PASS', 'WIP')}
 
     import types
     fake_cp = types.SimpleNamespace(scan_sources=lambda *a: [],
@@ -315,6 +321,11 @@ def test_prepare_records_line_counts_and_orders_layer(tmp_path, monkeypatch):
         args = Args()
         cfg = {'source_dirs': [tmp_path]}
         stem_status = {}
+        fflags = []
+        cxxflags = []
+
+        def pass_wip_set(self):
+            return set()
 
     ctx = Ctx()
     assert bm.bisect_prepare(ctx) == NEXT

@@ -237,15 +237,13 @@ def bisect_prepare(ctx) -> str:
     # flat layer and consumer-before-producer bisection is lost.
     edd_mods.edd_ensure_candidates(ctx)
     ctx.stem_status = st.load_state(ctx.state_path)
-    # edd_ensure_candidates only guarantees cpp_candidates *presence*; a
-    # candidates dir left over from an earlier src/ change is still stale.
-    # The dependency index below is read from cpp_candidates/parse.json, so
-    # an outdated parse.json misclassifies module producers whose USE edges
-    # predate the reconvert as consumer-free — the producer lands in layer 0
-    # next to its own consumer and producer_ready gating is bypassed (the
-    # BD_PARAM_USE_IFs bug).  Reconcile now so the index is built from the
-    # same parse.json the probe will build from.
-    reconcile.check_and_reconcile(ctx)
+    # edd_ensure_candidates guarantees cpp_candidates *presence* AND
+    # *freshness* (the single ensure_current choke point); the dependency
+    # index below is read from cpp_candidates/parse.json, so it must be
+    # built from the same parse.json the probe will build from (the
+    # BD_PARAM_USE_IFs bug — an outdated parse.json misclassifies module
+    # producers whose USE edges predate the reconvert).
+    reconcile.ensure_current(ctx)
     try:
         all_sources, stem_to_subdir = edd_mods.build_dependency_index(ctx)
     except ValueError as exc:
@@ -498,16 +496,21 @@ def _fallback_to_fortran(ctx, key: str) -> None:
     stem = Path(key.split('/', 1)[1]).stem
     roots = [getattr(ctx, 'cpp_candidates', None),
              ctx.build_curr / 'src_overlay' / 'Source']
+    n_removed = 0
     for root in roots:
         if root is None:
             continue
         for pat in (f'{stem}.cpp', f'{stem}.h'):
             for p in list(root.rglob(pat)):
                 p.unlink(missing_ok=True)
+                n_removed += 1
     build_out = ctx.build_curr / '_build'
     if build_out.is_dir():
         for o in list(build_out.rglob(f'{stem}.cpp.o')):
             o.unlink(missing_ok=True)
+            n_removed += 1
+    log.action(f"retired {n_removed} artifacts for {key} (fallback to Fortran)",
+               action=Action.PURGE)
 
 
 @register

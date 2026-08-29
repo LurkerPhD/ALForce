@@ -117,16 +117,16 @@ def test_build_all_cpp_reconciles_before_build(tmp_path, monkeypatch):
         calls.append('reconcile')
         return False
 
-    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile', fake_reconcile)
+    monkeypatch.setattr(sweep.reconcile, 'ensure_current', fake_reconcile)
     ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
     assert ok and out == 'ok'
     assert calls == ['reconcile', 'build']
 
 
 def test_build_all_cpp_converts_when_candidates_missing(tmp_path, monkeypatch):
-    """cpp_candidates missing → f2c conversion runs before the build
-    (mirrors edd's f2c action; reconcile only handles stale output, so
-    a fresh target would otherwise build every stem as Fortran)."""
+    """cpp_candidates missing → ensure_current runs (it self-triggers the
+    f2c conversion for missing/stale output) before the build, so a fresh
+    target never silently builds every stem as Fortran."""
     calls = []
     assert not (tmp_path / 'cpp_candidates').exists()
 
@@ -147,20 +147,17 @@ def test_build_all_cpp_converts_when_candidates_missing(tmp_path, monkeypatch):
         fflags = ['-O0']
         cxxflags = ['-std=c++17']
 
-    def fake_f2c_run(ctx, **kw):
-        calls.append('f2c')
-
-    monkeypatch.setattr(sweep.f2c, 'run', fake_f2c_run)
-    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
-                        lambda ctx: False)
+    monkeypatch.setattr(sweep.reconcile, 'ensure_current',
+                        lambda ctx: calls.append('reconcile') or True)
     ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
     assert ok and out == 'ok'
-    assert calls == ['f2c', 'build']
+    assert calls == ['reconcile', 'build']
 
 
 def test_build_all_cpp_converts_when_candidates_empty(tmp_path, monkeypatch):
     """cpp_candidates exists but has no output (no .cpp, no sentinel —
-    e.g. an interrupted reconvert) → f2c conversion runs before build."""
+    e.g. an interrupted reconvert) → ensure_current runs the conversion
+    before build."""
     calls = []
     (tmp_path / 'cpp_candidates').mkdir()
 
@@ -181,12 +178,11 @@ def test_build_all_cpp_converts_when_candidates_empty(tmp_path, monkeypatch):
         fflags = ['-O0']
         cxxflags = ['-std=c++17']
 
-    monkeypatch.setattr(sweep.f2c, 'run', lambda ctx, **kw: calls.append('f2c'))
-    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
-                        lambda ctx: False)
+    monkeypatch.setattr(sweep.reconcile, 'ensure_current',
+                        lambda ctx: calls.append('reconcile') or True)
     ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
     assert ok and out == 'ok'
-    assert calls == ['f2c', 'build']
+    assert calls == ['reconcile', 'build']
 
 
 def test_build_all_cpp_skips_convert_when_candidates_ready(tmp_path,
@@ -213,13 +209,11 @@ def test_build_all_cpp_skips_convert_when_candidates_ready(tmp_path,
         fflags = ['-O0']
         cxxflags = ['-std=c++17']
 
-    monkeypatch.setattr(sweep.f2c, 'run',
-                        lambda ctx, **kw: calls.append('f2c'))
-    monkeypatch.setattr(sweep.reconcile, 'check_and_reconcile',
-                        lambda ctx: False)
+    monkeypatch.setattr(sweep.reconcile, 'ensure_current',
+                        lambda ctx: calls.append('reconcile') or True)
     ok, out = sweep._build_all_cpp(Ctx(), {'a': 'PASS'})
     assert ok and out == 'ok'
-    assert calls == ['build']
+    assert calls == ['reconcile', 'build']
 
 
 # ── _run_baseline_fix ─────────────────────────────────────────

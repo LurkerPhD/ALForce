@@ -91,12 +91,12 @@ class EddContext:
             if newest_src is not None and _dir_mtime(bd) > newest_src:
                 continue  # build dir is fresh — keep it for incremental reuse
             shutil.rmtree(bd)
-            log.action(f"Purged {bd.name}", action=Action.INFO)
+            log.action(f"Purged {bd.name}", action=Action.PURGE)
 
     def clean_log_dir(self) -> None:
         if self.log_dir.exists():
             shutil.rmtree(self.log_dir)
-            log.action(f"Cleaned {self.log_dir}", action=Action.INFO)
+            log.action(f"Cleaned {self.log_dir}", action=Action.PURGE)
 
 
 def _newest_src_mtime() -> float | None:

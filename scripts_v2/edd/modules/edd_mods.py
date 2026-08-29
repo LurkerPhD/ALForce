@@ -112,12 +112,7 @@ def edd_setup_sources(ctx) -> str:
 
 @register
 def edd_ensure_candidates(ctx) -> str:
-    if not ctx.cpp_candidates.exists() \
-            or not list(ctx.cpp_candidates.rglob('*.cpp')):
-        log.action(f"cpp_candidates 缺失 — 自动重跑 f2c pipeline ...",
-                   action=Action.F2C)
-        f2c_mod.run(ctx, reset=(not ctx.args.resume), force=False,
-                    explicit=False)
+    reconcile.ensure_current(ctx, reset=(not ctx.args.resume))
     return NEXT
 
 
@@ -171,7 +166,7 @@ def bl_setup(ctx) -> str:
                action=Action.PURGE)
     if ctx.build_curr.exists():
         shutil.rmtree(ctx.build_curr)
-    reconcile.check_and_reconcile(ctx)
+    reconcile.ensure_current(ctx)
     ctx.build_curr.mkdir(parents=True, exist_ok=True)
     ctx.builder._setup_build_dir(ctx.build_curr,
                                  cpp_candidates_dir=ctx.cpp_candidates)
@@ -304,7 +299,7 @@ def stem_mark_wip(ctx) -> str:
 
 @register
 def stem_reconcile_setup(ctx) -> str:
-    reconcile.check_and_reconcile(ctx)
+    reconcile.ensure_current(ctx)
     if ctx.strategy == 'clean':
         if ctx.build_curr.exists():
             log.action(f"strategy=clean — purging {ctx.build_curr}",

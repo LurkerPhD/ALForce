@@ -5,6 +5,15 @@ newest src/ .py / runtime .h mtime against the oldest cpp_candidates
 artifact; stale output is purged and regenerated.  A missing/empty
 cpp_candidates (fresh target) also self-triggers the f2c pipeline — a
 mixed build must never silently consume nothing.
+
+Every reconvert decision funnels through :func:`ensure_current` — the one
+place that runs the pipeline and the one place that prints it — so any
+flow that actually triggers a conversion always prints the ``[F2C]``
+line, no matter which entry point reached it (edd_loop, find_bad_apples,
+full_cpp_sweep, the EDD fix flow's ``edd_reconvert``).  Before this
+unification the same event was printed three ways (missing / stale / fix)
+and the stale path used a no-timestamp ``log.raw`` line, so a reconvert
+that really happened could be invisible on screen (observed 2026-08-29).
 """
 
 
@@ -15,36 +24,37 @@ from git_utils import newest_mtime, oldest_mtime
 from . import config
 from . import f2c
 from . import log
+from .log import Action
 
 
-def ensure_cpp_candidates(ctx) -> bool:
-    """Run the f2c pipeline when *cpp_candidates* is missing or empty.
+def ensure_current(ctx, *, reset: bool = False) -> bool:
+    """Ensure cpp_candidates is present AND fresh; convert if not.
 
-    The staleness check below returns early when the directory is absent,
-    so a flow starting from a fresh target would otherwise build every
-    stem from Fortran and report a false clean.  Any flow that needs
-    cpp_candidates for a mixed build must self-trigger conversion.
-    """
-    cpp_candidates = ctx.cpp_candidates
-    if cpp_candidates.exists() and (
-            any(cpp_candidates.rglob('*.cpp'))
-            or (cpp_candidates / '_pipeline_done').exists()):
-        return False
-    log.raw(f"    {log.C['yellow']}cpp_candidates missing/empty — "
-            f"running f2c pipeline{log.C['reset']}")
-    f2c.run(ctx, reset=False, force=False, explicit=False)
-    return True
-
-
-def check_and_reconcile(ctx) -> bool:
-    """Check cpp_candidates presence/freshness vs src/ .py/.h files.
+    The single choke point for every f2c (re)conversion triggered by the
+    EDD/find_bad_apples/full_cpp_sweep flows.  Converts when *cpp_candidates*
+    is missing/empty, or when src/ .py is newer than it (a runtime .h edit
+    only needs an object rebuild — handled here too).  Every branch that
+    runs the pipeline prints a timestamped ``[F2C]`` line, so a real
+    conversion is always visible on screen.
 
     Returns True if a conversion or reconversion was triggered.
     """
-    if ensure_cpp_candidates(ctx):
-        return True
-    cpp_candidates = ctx.cpp_candidates
+    if _cpp_candidates_missing(ctx):
+        return _reconvert(ctx, "cpp_candidates missing/empty — running f2c pipeline ...",
+                          reset=reset, regenerate=True)
+    return _reconcile_stale(ctx, reset=reset)
 
+
+def _cpp_candidates_missing(ctx) -> bool:
+    cpp_candidates = ctx.cpp_candidates
+    return not (cpp_candidates.exists() and (
+        any(cpp_candidates.rglob('*.cpp'))
+        or (cpp_candidates / '_pipeline_done').exists()))
+
+
+def _reconcile_stale(ctx, *, reset: bool) -> bool:
+    """Check cpp_candidates freshness vs src/ .py/.h files and reconvert."""
+    cpp_candidates = ctx.cpp_candidates
     done_sentinel = cpp_candidates / '_pipeline_done'
 
     newest_py = newest_mtime(config.PROJECT_ROOT, 'src/**/*.py')
@@ -60,13 +70,8 @@ def check_and_reconcile(ctx) -> bool:
     rt_stale = newest_rt_h > oldest_cpp
 
     if py_stale:
-        log.raw(f"    {log.C['yellow']}.py newer than cpp_candidates → purging & reconverting{log.C['reset']}")
-        shutil.rmtree(cpp_candidates)
-        f2c.run(ctx, reset=False, force=False, explicit=False)
-        pass_wip = ctx.pass_wip_set()
-        ctx.builder._regenerate_makefiles(ctx.build_curr, pass_wip,
-                                          ctx.fflags, ctx.cxxflags)
-        return True
+        return _reconvert(ctx, ".py newer than cpp_candidates → purging & reconverting ...",
+                          reset=reset, regenerate=True)
     if rt_stale:
         # A runtime .h edit needs a recompile, not a reconvert: the
         # generated .cpp #include the headers, so the objects must be
@@ -79,11 +84,45 @@ def check_and_reconcile(ctx) -> bool:
         marker = cpp_candidates / '_runtime_rebuild_done'
         if marker.exists() and marker.stat().st_mtime >= newest_rt_h:
             return False
-        log.raw(f"    {log.C['yellow']}runtime .h newer than cpp_candidates → purging all .o{log.C['reset']}")
+        log.action("runtime .h newer than cpp_candidates → purging all .o ...",
+                   action=Action.PURGE)
+        n_purged = 0
         for sub in ('mis', 'mds', 'bd'):
             d = ctx.build_curr / sub
             for f in d.glob('*.o'):
                 f.unlink(missing_ok=True)
+                n_purged += 1
+        log.action(f"purged {n_purged} .o files", action=Action.PURGE)
         marker.write_text('')
         return True
     return False
+
+
+def _reconvert(ctx, message: str, *, reset: bool, regenerate: bool) -> bool:
+    """Purge cpp_candidates, re-run the f2c pipeline, refresh the overlay
+    build files.  The one place that converts and prints."""
+    log.action(message, action=Action.F2C)
+    if ctx.cpp_candidates.exists():
+        shutil.rmtree(ctx.cpp_candidates)
+        log.action(f"purged {ctx.cpp_candidates}", action=Action.PURGE)
+    f2c.run(ctx, reset=reset, force=False, explicit=False)
+    if regenerate:
+        pass_wip = ctx.pass_wip_set()
+        # builder is only present on real build flows (edd/find_bad_apples/
+        # sweep); unit-test contexts that only check the convert trigger do
+        # not carry one and must not require it.
+        builder = getattr(ctx, 'builder', None)
+        if builder is not None:
+            builder._regenerate_makefiles(ctx.build_curr, pass_wip,
+                                          ctx.fflags, ctx.cxxflags)
+    return True
+
+
+def check_and_reconcile(ctx) -> bool:
+    """Backward-compatible alias for :func:`ensure_current`.
+
+    Kept so existing callers (build_and_bench, bl_setup,
+    stem_reconcile_setup, full_cpp_sweep) need no change; new code should
+    call :func:`ensure_current` directly.
+    """
+    return ensure_current(ctx)

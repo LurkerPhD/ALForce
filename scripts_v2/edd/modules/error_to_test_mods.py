@@ -434,21 +434,24 @@ def et_verify_tdd(ctx) -> str:
 
 @register
 def edd_reconvert(ctx) -> str:
-    """Reconvert all PASS+WIP stems when src/ changed during the fix."""
+    """Reconvert all PASS+WIP stems when src/ changed during the fix.
+
+    Routes through ``reconcile.ensure_current`` — the single reconvert
+    choke point — so the fix flow prints the same timestamped ``[F2C]``
+    line as every other reconvert trigger.  ``ensure_current`` first
+    checks missing/stale itself: when the fix did not change src/ it
+    recomputes the same mtime comparison and correctly skips (the fix
+    flow's own snapshot check is kept only to avoid re-running the
+    pipeline's expensive staleness scan on the obvious no-op).
+    """
     from git_utils import snapshot_mtimes
     src_after = snapshot_mtimes(PROJECT_ROOT, 'src')
     if src_after == getattr(ctx, 'src_before', {}):
         log.action(f"    src/ unchanged — skipping reconvert",
                    action=Action.INFO)
         return NEXT
-    log.action(f"src/ 已修改 — 重新 f2c 转换全部 PASS+WIP stems ...",
-               action=Action.F2C)
-    if ctx.cpp_candidates.exists():
-        import shutil
-        shutil.rmtree(ctx.cpp_candidates)
-    f2c_mod.run(ctx, reset=False, force=False, timeout=1800, explicit=False)
-    ctx.builder._regenerate_makefiles(ctx.build_curr, ctx.pass_wip_set(),
-                                      ctx.fflags, ctx.cxxflags)
+    from .. import reconcile
+    reconcile.ensure_current(ctx)
     return NEXT
 
 

@@ -86,8 +86,8 @@ def test_prepare_reconciles_before_index(tmp_path, monkeypatch):
 
     from edd.modules import edd_mods
     calls = []
-    monkeypatch.setattr(reconcile, 'check_and_reconcile',
-                        lambda ctx: calls.append('reconcile') or False)
+    monkeypatch.setattr(reconcile, 'ensure_current',
+                        lambda ctx, **kw: calls.append('reconcile') or False)
     orig_index = edd_mods.build_dependency_index
 
     def spy(*a, **k):

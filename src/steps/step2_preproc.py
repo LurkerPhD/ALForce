@@ -539,6 +539,19 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     The previous single-level pass left an inner directive verbatim in the
     preprocessed text (gap_preproc_nested_include).
 
+    An include directive that cannot be resolved at conversion time is
+    handled by directive kind:
+
+    - a C-preprocessor ``#include`` is DROPPED.  It is not a Fortran
+      construct and its expansion is not part of the C++ translation
+      unit; passing it through would make g++ read the Fortran-syntax
+      .inc (the buildtime-generated .inc pattern — MYSTRAN's
+      configure-time *_GENERATED.F90.inc, which does not even exist when
+      deepf2c runs while the Fortran compiler expands it at build time)
+      and fail (gap_preproc_include_buildtime_inc).
+    - a Fortran ``INCLUDE`` statement is KEPT verbatim: it is a language
+      construct the parser/semantic layer must still see.
+
     Returns (new_text, included_file_infos) where included_file_infos is a
     list of dicts with keys: included_path, resolved_path.
     """
@@ -548,8 +561,17 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     def _inline_lines(lines, chain) -> List[str]:
         out: List[str] = []
         for line in lines:
+            if _parse_include_line(line) is None:
+                # Not an include directive (INCLUDE statement or cpp
+                # #include) — keep the line verbatim.
+                out.append(line)
+                continue
             inc_path = _resolve_include_line(line, source_dir, include_dirs)
             if not inc_path:
+                if line.lstrip().startswith("#"):
+                    # Unresolvable cpp #include — drop it (see docstring).
+                    continue
+                # Unresolvable Fortran INCLUDE statement — keep verbatim.
                 out.append(line)
                 continue
             abs_inc = os.path.abspath(inc_path)

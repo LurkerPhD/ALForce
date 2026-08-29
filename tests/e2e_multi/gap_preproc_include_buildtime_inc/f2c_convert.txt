@@ -1,0 +1,7 @@
+# Only main.F90 is converted to C++; geninc/GEN.F90.inc is a buildtime
+# (configure-time) generated include that the pipeline cannot resolve —
+# it lives in the separate geninc/ subdirectory, off the source dir and
+# off the --include-dir list (MYSTRAN: the .inc does not even exist when
+# deepf2c runs; CMake generates it at configure time, after conversion).
+# The directive therefore passes through into the generated C++ verbatim.
+main.F90

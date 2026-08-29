@@ -1,0 +1,69 @@
+# gap_preproc_include_buildtime_inc — SUBROUTINE-only unit whose trailing
+# angle-bracket #include points at a Fortran-syntax .F90.inc living in a
+# SEPARATE geninc/ subdirectory (MYSTRAN pattern: CMake generates
+# Source/INCLUDE/*_GENERATED.F90.inc at configure time — AFTER deepf2c
+# converted the .F90 — and the compiler sees them via
+# include_directories(Source/INCLUDE)).  Unlike gap_preproc_include_fortran_inc_3,
+# deepf2c_pipeline_cmd does NOT expose geninc/ via --include-dir (it only
+# auto-exposes include/ and inc/), so step2_preproc cannot resolve
+# #include <GEN.F90.inc> at preprocessing time and the directive passes
+# through into the generated main.cpp verbatim.  g++ then reads
+# geninc/GEN.F90.inc (exposed to the C++ target below) and fails on the
+# Fortran syntax (WRITE(IUNIT,'(A)') '' → "empty character constant"),
+# reproducing the MYSTRAN PRINT_BUILD_INFO BUILD_FAIL.
+# Source: benchmarks/MYSTRAN/Source/MAIN/PRINT_BUILD_INFO.F90
+# Prod cycle: MAIN/PRINT_BUILD_INFO  Failure: BUILD_FAIL (bisect_logs/026.log)
+
+include(../../cmake/deepf2c_test.cmake)
+
+set(FORT_SRCS main.F90 driver.f90)
+set(GEN_DIR "${CMAKE_BINARY_DIR}/gen/gap_preproc_include_buildtime_inc")
+
+# ── 1) Fortran executable — gfortran preprocesses .F90 and expands the
+#         angle-bracket #include via -I geninc/ (the same way MYSTRAN's
+#         include_directories(Source/INCLUDE) exposes the configure-time
+#         *_GENERATED.F90.inc files).  driver.f90 provides the PROGRAM
+#         entry point for the SUBROUTINE-only main.F90.
+add_executable(f2c_gap_preproc_include_buildtime_inc_${FC_COMPILER} ${FORT_SRCS})
+set_target_properties(f2c_gap_preproc_include_buildtime_inc_${FC_COMPILER} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+target_include_directories(f2c_gap_preproc_include_buildtime_inc_${FC_COMPILER} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/geninc")
+add_dependencies(all_fortran f2c_gap_preproc_include_buildtime_inc_${FC_COMPILER})
+
+# ── 2) Convert target (only main.F90) ──────────────────────────
+deepf2c_add_convert(gap_preproc_include_buildtime_inc main.F90)
+
+# ── 3) C++ executable — the pipeline does NOT receive geninc/ via
+#         --include-dir (deepf2c_pipeline_cmd auto-exposes only include/
+#         and inc/), so step2_preproc cannot resolve #include <GEN.F90.inc>
+#         at preprocessing time — in MYSTRAN the .inc does not even exist
+#         yet, CMake generates it at configure time after the conversion
+#         ran — and the directive passes through into the generated
+#         main.cpp verbatim (an implicit MAIN__ unit).  g++ then reads
+#         geninc/GEN.F90.inc (exposed via -I below) and fails on its
+#         Fortran syntax, reproducing the MYSTRAN BUILD_FAIL.
+set(GENERATED_CPP "${GEN_DIR}/main.cpp")
+set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
+add_executable(f2c_gap_preproc_include_buildtime_inc_cpp ${GENERATED_CPP})
+set_target_properties(f2c_gap_preproc_include_buildtime_inc_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+target_include_directories(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE
+    "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/geninc" "${F2C_PROJ_ROOT}/src")
+target_link_libraries(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE m)
+add_dependencies(f2c_gap_preproc_include_buildtime_inc_cpp f2c_gap_preproc_include_buildtime_inc_convert)
+add_dependencies(all_cpp f2c_gap_preproc_include_buildtime_inc_cpp)
+
+# ── 4) CTest — compare Fortran vs C++ output ───────────────────
+set(_int8_flag "")
+if(INT8)
+    set(_int8_flag "--int8")
+endif()
+add_test(NAME "gap_preproc_include_buildtime_inc"
+    COMMAND ${Python3_EXECUTABLE}
+        "${F2C_PROJ_ROOT}/scripts_v2/util/f2c_diff.py"
+        --name "gap_preproc_include_buildtime_inc" --fc "${FC_COMPILER}"
+        --build-dir "${CMAKE_BINARY_DIR}"
+        ${_int8_flag})
+set_tests_properties("gap_preproc_include_buildtime_inc" PROPERTIES
+    TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

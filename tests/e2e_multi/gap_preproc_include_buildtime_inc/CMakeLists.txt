@@ -53,8 +53,13 @@ deepf2c_add_convert(gap_preproc_include_buildtime_inc main.F90)
 #         same pattern as gap_preproc_include_fortran_inc_3 / _2.
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
+# NB: GEN.F90.inc is a Fortran source to CMake, but the .inc extension is
+# not in the Fortran source-extension registry, so gfortran treats it as a
+# linker input unless -x f95 is passed — otherwise the CMake ninja Fortran
+# dependency scan produces no preprocessed output and fails.  COMPILE_FLAGS
+# "-x f95" fixes this (same wiring as the discriminating variant).
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc
-    PROPERTIES LANGUAGE Fortran)
+    PROPERTIES LANGUAGE Fortran COMPILE_FLAGS "-x f95")
 add_executable(f2c_gap_preproc_include_buildtime_inc_cpp
     driver.f90 ${GENERATED_CPP}
     ${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc)

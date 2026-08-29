@@ -56,13 +56,23 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 # NB: GEN.F90.inc is a Fortran source to CMake, but the .inc extension is
 # not in the Fortran source-extension registry, so gfortran treats it as a
 # linker input unless -x f95 is passed — otherwise the CMake ninja Fortran
-# dependency scan produces no preprocessed output and fails.  COMPILE_FLAGS
-# "-x f95" fixes this (same wiring as the discriminating variant).
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc
-    PROPERTIES LANGUAGE Fortran COMPILE_FLAGS "-x f95")
+# dependency scan produces no preprocessed output and fails.  The "-x f95"
+# COMPILE_FLAGS fix is gfortran-only though: -x is an ifort
+# instruction-set option, so ifort reads the bare "f95" as an input file
+# ("error #10236: File not found: 'f95'") and the C++ target cannot build
+# under ifort no matter what src/ does.  Instead copy the .inc to a .f90
+# name at configure time: both compilers recognize the .f90 extension and
+# the compiled content is byte-identical (COPYONLY — no variable
+# substitution).  The C++ target still exposes geninc/ via -I, so a
+# pass-through #include in main.cpp makes g++ read the ORIGINAL
+# Fortran-syntax .inc and fail — the intended BUILD_FAIL reproduction is
+# untouched.
+file(MAKE_DIRECTORY "${GEN_DIR}")
+set(GEN_INC_F90 "${GEN_DIR}/GEN.F90.f90")
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc
+    ${GEN_INC_F90} COPYONLY)
 add_executable(f2c_gap_preproc_include_buildtime_inc_cpp
-    driver.f90 ${GENERATED_CPP}
-    ${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc)
+    driver.f90 ${GENERATED_CPP} ${GEN_INC_F90})
 set_target_properties(f2c_gap_preproc_include_buildtime_inc_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     LINKER_LANGUAGE Fortran)

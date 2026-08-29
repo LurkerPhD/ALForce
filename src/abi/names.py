@@ -29,9 +29,13 @@ def int_cast_type_name(width: int) -> str:
 def real_cast_type_name(width: int) -> str:
     """C++ static_cast target for a kind-parameterized REAL intrinsic.
 
-    ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_real8>``.
+    ``FLOAT(x, 8)`` / ``REAL(x, 8)`` → ``static_cast<f2c_r8>``.  The
+    kind-suffixed ABI real type names (``f2c_r<width>`` — ``f2c_r4`` /
+    ``f2c_r8`` in the runtime) are owned here; lowering builds the cast
+    call name from this single authority (铁律 6c — never re-spell the
+    f2c_r width naming in lowering).
     """
-    return f"static_cast<f2c_real{width}>"
+    return f"static_cast<f2c_r{width}>"
 
 
 def complex_ctor_name(is_double: bool) -> str:

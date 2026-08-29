@@ -1753,10 +1753,11 @@ def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
 
     The selector may be an intrinsic-module kind name (``INT(x, C_INT)`` —
     resolved from the intrinsic tables), an integer literal (``INT(x, 8)``),
-    or a named PARAMETER constant.  Returns ``None`` when not statically
-    resolvable (the caller then keeps the historical single-argument form).
+    the keyword form ``INT(x, KIND=8)``, or a named PARAMETER constant.
+    Returns ``None`` when not statically resolvable (the caller then keeps
+    the historical single-argument form).
     """
-    from src.hir.nodes import HirLiteral, HirVariable
+    from src.hir.nodes import HirLiteral, HirVariable, HirBinaryOp
     if isinstance(arg, HirLiteral):
         if str(arg.lit_type).upper() == "INTEGER":
             try:
@@ -1764,6 +1765,14 @@ def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
             except (ValueError, TypeError):
                 return None
         return None
+    if isinstance(arg, HirBinaryOp) and arg.op == "=" \
+            and isinstance(arg.left, HirVariable) \
+            and str(arg.left.name).lower() == "kind":
+        # Keyword selector ``FUNC(x, KIND=8)``: the parser represents the
+        # keyword argument as an assignment-shaped node (``kind = 8``) —
+        # the same shape the type-constructor keyword reordering consumes
+        # (see _reorder_keyword_args).  Recurse on the value side.
+        return _intrinsic_kind_arg(arg.right, ctx)
     if isinstance(arg, HirVariable):
         name = arg.name.lower()
         from src.intrinsics import intrinsic_module_kind as _imk
@@ -1899,14 +1908,18 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             for a in args_exprs
         ]
 
-    # INT(x, KIND) / FLOAT(x, KIND) — the kind selector picks the cast target
-    # type; it is NOT a second cast operand (rendering ``static_cast<T>(x,
-    # kind)`` is a C++ comma expression that compiles to the wrong value).
-    # Resolve the kind from an intrinsic-module selector (C_INT → 4), a
-    # literal, or a named constant, then retype the cast.  Keyed on the
-    # Fortran intrinsic name (铁律 6c), not the resolved table value; the
-    # kind-suffixed cast target spelling comes from abi/names.
-    _CAST_INTRINSICS = ("INT", "IFIX", "IDINT", "FLOAT")
+    # INT(x, KIND) / FLOAT(x, KIND) / REAL(x, KIND) — the kind selector picks
+    # the cast target type; it is NOT a second cast operand (rendering
+    # ``static_cast<T>(x, kind)`` is a C++ comma expression that compiles to
+    # the wrong value).  Resolve the kind from an intrinsic-module selector
+    # (C_INT → 4), a literal, or a named constant, then retype the cast.
+    # Keyed on the Fortran intrinsic name (铁律 6c), not the resolved table
+    # value; the kind-suffixed cast target spelling comes from abi/names.
+    # REAL(A, KIND) and FLOAT(A, KIND) are the same conversion (A → real of
+    # KIND kind — FLOAT is defined as the generic REAL conversion), so they
+    # share the selector path with INT/IFIX/IDINT instead of a runtime
+    # 2-arg overload that ignores the kind value.
+    _CAST_INTRINSICS = ("INT", "IFIX", "IDINT", "FLOAT", "REAL")
     if expr.name.upper() in _CAST_INTRINSICS and len(raw_args) >= 2:
         kind_val = _intrinsic_kind_arg(raw_args[1], ctx)
         if kind_val is not None:

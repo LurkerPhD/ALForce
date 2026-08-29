@@ -1536,16 +1536,20 @@ class LowerToCppIRPass(Pass):
         from src.cpp_ir.transform import dedup_cpp_var_decls
         child_body = dedup_cpp_var_decls(child_body)
 
-        # Bind the child's OWN USE-imported cross-file module variables (plus
-        # the host's imports it sees via host association) to local aliases,
-        # exactly like the top-level unit path (_lower_hir_unit_full →
-        # _bind_module_aliases).  Without this the child's own-USE module
-        # arrays stay in raw F2C_ABI_MODULE(...) mangled form inside the
-        # lambda scope; the implied-DO capture logic then emits `[=, &name]`
-        # for a bare C array whose alias does not exist in this scope →
-        # 'name' was not declared in this scope → BUILD_FAIL
-        # (gap_internal_own_use_var_ido_write, SHELL_ABD_MATRICES.cpp:265).
-        child_body = self._bind_module_aliases(child_hu, ctx, child_body)
+        # Bind the child's OWN USE-imported cross-file module variables to
+        # local aliases, exactly like the top-level unit path
+        # (_lower_hir_unit_full → _bind_module_aliases).  Without this the
+        # child's own-USE module arrays stay in raw F2C_ABI_MODULE(...)
+        # mangled form inside the lambda scope; the implied-DO capture logic
+        # then emits `[=, &name]` for a bare C array whose alias does not
+        # exist in this scope → 'name' was not declared in this scope →
+        # BUILD_FAIL (gap_internal_own_use_var_ido_write,
+        # SHELL_ABD_MATRICES.cpp:265).  Imports the host already binds (same
+        # (module, orig) via host association) are skipped — see
+        # _bind_module_aliases (gap_host_child_shared_use_var).
+        child_body = self._bind_module_aliases(
+            child_hu, ctx, child_body,
+            host_unit_name=self._current_parent_unit_name)
 
         # Add return variable declaration for functions
         if is_child_func and child_ret and not is_void_cpp_type(child_ret):
@@ -2636,7 +2640,8 @@ class LowerToCppIRPass(Pass):
         return functions
 
     def _bind_module_aliases(self, hu, ctx: PassContext,
-                             body: List[CppStatement]) -> List[CppStatement]:
+                             body: List[CppStatement],
+                             host_unit_name: str = "") -> List[CppStatement]:
         """Bind USE-imported cross-file module variables to local aliases.
 
         A USE-imported module variable whose defining module lives in a
@@ -2663,6 +2668,18 @@ class LowerToCppIRPass(Pass):
         rewrites those references to the host-scope aliases (captured by the
         child's ``[&]`` lambda), so every import is bound exactly once at the
         unit that declares the USE.
+
+        ``host_unit_name`` (non-empty only for a CONTAINS child) names the
+        child's host.  An own-USE import that re-imports the SAME
+        ``(module, orig)`` the host already imports must NOT be bound in the
+        child: host association (F2018 8.4.2) already makes the host's
+        single alias visible inside the child lambda, and the host's
+        recursive ``_bind_refs`` walk would otherwise rewrite the child's
+        alias initializer ``F2C_ABI_MODULE(mod, x)`` to the host alias ``x``,
+        producing the self-initialization ``auto x = x;`` → 'use of x before
+        deduction of auto' (gap_host_child_shared_use_var).  The child's
+        references then fall through to the host-scope alias via the host's
+        walk, exactly like plain host association.
         """
         from src.cpp_ir.transform import bind_module_aliases as _bind_refs
         from src.cpp_ir.expressions import CppVariableRef
@@ -2670,6 +2687,23 @@ class LowerToCppIRPass(Pass):
         ext_use = ctx.external_module_use or {}
         unit_key = (hu.file_id, hu.name.lower())
         imports = dict(ext_use.get(unit_key, {}))
+        if host_unit_name:
+            # Skip imports the host binds: (module, orig) pairs present in
+            # the host unit's own USE imports (host's local spelling may
+            # differ via USE-rename — the alias the child ends up referencing
+            # is the host's, so only the pair matters).
+            host_imports = ext_use.get((hu.file_id, host_unit_name), {}) or {}
+            host_keys = set()
+            for _h_local, _h_info in host_imports.items():
+                if _h_info is None:
+                    continue
+                _h_mod = _h_info.get("module")
+                if _h_mod:
+                    host_keys.add((_h_mod, _h_info.get("name") or _h_local))
+            imports = {
+                local: info for local, info in imports.items()
+                if (info.get("module"), info.get("name") or local)
+                not in host_keys}
         bindings: dict = {}
         alias_decls: List[CppStatement] = []
         for local, info in imports.items():

@@ -159,10 +159,17 @@ python3 .github/skills/mystran-build/scripts/isolate_stem_check.py \
     --keep
 ```
 
-脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（只把目标 stem 设 PASS，其余 TODO）
+脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（把转换集设 PASS，其余 TODO）
 → 用 `build_mystran.py` 构建 → 用 `benchmark_mystran.py` 对比 `origin_release` golden 跑失败 deck。
 `--deck-dir` 可选（省略则跑全量，从输出 grep 该 deck）。`--keep` 保留构建目录以便复查；
 不加则复核完自动清理。脚本在构建/失败时返回非零退出码。
+
+> ⚠️ **MODULE 生产者：脚本会自动带消费者闭包。** 若目标 stem 定义了 MODULE（如
+> `Modules/CONSTANTS_1.f90`），deepf2c 的 `.cpp` **不产生 Fortran `.mod`**，单转它会让所有
+> Fortran 消费者编译失败（`Cannot open module file ... .mod`）。脚本检测到生产者时会自动把
+> **传递闭包消费者**（消费者的消费者，任意层）一起转 cpp，输出里会标注 `converted: N stems
+> (producer + consumer closure)`。注意：深层被广泛依赖的生产者闭包可能很大（如 CONSTANTS_1
+> → 667 stems），此时复核已接近全量，请评估是否仍有意义。
 
 NASTRAN-95 用法：MYSTRAN 脚本换成 `build_nastran95.py`/`benchmark.py`，golden 目录同为
 `origin_release`。

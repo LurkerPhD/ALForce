@@ -8,6 +8,13 @@ Method: build a copy of the project with ONLY the target stem converted to
 C++ (stem_status = PASS for it, TODO for everything else), run the failing
 deck against the golden baseline, and report whether the failure reproduces.
 
+MODULE producers: a stem that DEFINES a module cannot be converted alone —
+deepf2c's .cpp exports module variables via F2C_ABI_MODULE but produces no
+Fortran .mod, so every Fortran consumer of that module fails to compile
+("Cannot open module file ... .mod").  For such a stem the conversion set is
+the TRANSITIVE consumer closure (consumers, their consumers, ... any depth),
+so no Fortran consumer of the converted modules remains.
+
   * FAIL reproduces  → the stem's .cpp alone explains the failure → it is the
                        culprit; extract a minimal case around it.
   * PASS             → the stem is innocent; the failure is background
@@ -40,9 +47,34 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / '.github' / 'skills' / 'mystran-build' / 'scripts'))
 sys.path.insert(0, str(PROJECT_ROOT / '.github' / 'skills' / 'mystran-benchmark' / 'scripts'))
+sys.path.insert(0, str(PROJECT_ROOT / 'scripts_v2'))
 
 import build_mystran  # noqa: E402
 from benchmark_mystran import main as bench_main  # noqa: E402
+from edd import dependency  # noqa: E402
+
+
+def _consumer_closure(deps: dependency.ModuleDependencies,
+                      seed: str) -> set[str]:
+    """Transitive closure of *seed* plus every stem that consumes a module it
+    defines (and consumers-of-consumers, ...).
+
+    A MODULE producer converted to C++ stops emitting its Fortran ``.mod``
+    (deepf2c's .cpp exports module variables via F2C_ABI_MODULE but produces
+    no .mod), so every Fortran consumer of that module would fail to compile
+    ("Cannot open module file ... .mod").  To keep the isolated build green,
+    the whole consumer chain must be converted to C++ too — converted
+    consumers no longer need the .mod.
+    """
+    out = {seed}
+    stack = [seed]
+    while stack:
+        cur = stack.pop()
+        for consumer in deps.consumers(cur):
+            if consumer not in out:
+                out.add(consumer)
+                stack.append(consumer)
+    return out
 
 
 def _default_state_path(config_path: Path) -> Path:
@@ -59,13 +91,101 @@ def _default_baseline(config_path: Path) -> Path:
     return PROJECT_ROOT / cfg['target_dir'] / 'origin_release'
 
 
+_MISSING_PATTERNS = (
+    (r"error: .* has no member named '([A-Za-z_][A-Za-z0-9_]*)'",
+     "missing member/feature (e.g. runtime fstring/array method)"),
+    (r"error: '([A-Za-z_][A-Za-z0-9_]*)' was not declared in this scope",
+     "undeclared identifier — likely a missing intrinsic / runtime mapping"),
+    (r"error: no matching function for call to "
+     r"'[A-Za-z0-9_:<>]+::([A-Za-z_][A-Za-z0-9_]*)'",
+     "missing overload / method signature in runtime"),
+    (r"error: conversion from '.*' to '.*' is ambiguous",
+     "ambiguous conversion — likely an ABI/type-mapping gap"),
+)
+
+
+def _extract_missing_features(output: str, convert: set[str],
+                              cpp_candidates: Path) -> dict:
+    """Parse build output for deepf2c missing-feature errors.
+
+    When the isolated build fails because a converted stem uses a deepf2c
+    feature that the runtime/emitter does not implement (e.g. ``fstring``
+    has no member ``slice``), extract the failing stem + the missing C++
+    symbol + the Fortran construct so the error-to-test extract skill can
+    produce a minimal gap test that reproduces it.
+
+    Returns ``{'stem': lead, 'converted': [...], 'features': [{stem, .cpp,
+    symbol, kind, error}]}`` (features empty if nothing recognizable).
+    """
+    import re
+    features = []
+    for line in output.splitlines():
+        if 'error:' not in line:
+            continue
+        m_cpp = re.search(r"(\S+\.cpp):(\d+):(\d+): error: (.*)", line)
+        for pat, kind in _MISSING_PATTERNS:
+            m = re.search(pat, line)
+            if not m:
+                continue
+            symbol = m.group(1)
+            cpp_path = m_cpp.group(1) if m_cpp else ''
+            stem = _cpp_to_stem(cpp_path, convert)
+            features.append({
+                'stem': stem,
+                'cpp': cpp_path,
+                'symbol': symbol,
+                'kind': kind,
+                'error': (m_cpp.group(4) if m_cpp else line.strip())[:300],
+            })
+            break
+    return {'features': features}
+
+
+def _cpp_to_stem(cpp_path: str, convert: set[str]) -> str | None:
+    """Map a generated .cpp path back to its stem key in *convert*.
+
+    The isolated overlay generates ``<build_dir>/src_overlay/Source/.../
+    <stem>.cpp``; the stem key is the ``dir/name.ext`` from f2c_state.  Match
+    by basename against the convert set.
+    """
+    if not cpp_path:
+        return None
+    name = Path(cpp_path).stem
+    for k in convert:
+        if Path(k).stem == name:
+            return k
+    return None
+
+
+def _conversion_set(stem: str, state_path: Path, cpp_candidates: Path,
+                    statuses: dict[str, str]) -> set[str]:
+    """Stems to convert to C++ for the attribution check.
+
+    Non-producer stem → just {stem}.  A MODULE producer → the transitive
+    consumer closure, because converting the producer alone breaks every
+    Fortran consumer's .mod (see _consumer_closure docstring).
+
+    Falls back to {stem} when the dependency index is unavailable (no
+    parse.json under cpp_candidates).
+    """
+    try:
+        deps = dependency.build_index(cpp_candidates, statuses,
+                                      all_sources=[], stem_to_subdir={})
+    except Exception:
+        deps = None
+    if deps is not None and deps.is_producer(stem):
+        return _consumer_closure(deps, stem)
+    return {stem}
+
+
 def isolate_build(stem: str, state_path: Path, build_dir: Path,
                   cpp_candidates: Path, jobs: int) -> Path:
-    """Build a project copy with ONLY *stem* converted to C++.
+    """Build a project copy with *stem* (and, if it is a MODULE producer, its
+    transitive consumer closure) converted to C++.
 
     Returns the path to the produced binary (build_dir/bin/<prog>).  The
-    real f2c_state.json is never touched — a temp copy is written with
-    stem=PASS and everything else=TODO.
+    real f2c_state.json is never touched — a temp copy is written with the
+    conversion set = PASS and everything else=TODO.
 
     Raises SystemExit on failure so a caller (agent / edd) sees a non-zero
     return instead of silently proceeding.
@@ -77,9 +197,17 @@ def isolate_build(stem: str, state_path: Path, build_dir: Path,
               f"({state_path})", file=sys.stderr)
         sys.exit(2)
 
-    # Temp copy: only the target stem PASS (cpp), everything else TODO (.f).
+    convert = _conversion_set(stem, state_path, cpp_candidates, statuses)
+    if len(convert) > 1:
+        print(f"[isolate] NOTE: {stem} is a MODULE producer — converting its "
+              f"transitive consumer closure too ({len(convert)} stems total), "
+              f"else its Fortran consumers lose the .mod and fail to compile.")
+
+    # Temp copy: conversion set PASS (cpp), everything else TODO (.f).
     iso = {k: 'TODO' for k in statuses}
-    iso[stem] = 'PASS'
+    for k in convert:
+        if k in iso:
+            iso[k] = 'PASS'
     state['stem_status'] = iso
     tmp_state = build_dir / '_isolate_f2c_state.json'
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -91,9 +219,20 @@ def isolate_build(stem: str, state_path: Path, build_dir: Path,
         clean=True, incremental=False,
         cpp_candidates_dir=cpp_candidates)
     if not ok:
+        missing = _extract_missing_features(output, convert, cpp_candidates)
         print(f"[isolate] build FAILED for {stem} — see output below:",
               file=sys.stderr)
         print(output[-3000:], file=sys.stderr)
+        if missing:
+            report = build_dir / '_isolate_failure.json'
+            report.write_text(json.dumps(missing, indent=2))
+            print(f"\n[isolate] {len(missing['features'])} missing deepf2c "
+                  f"feature(s) — report written to {report}", file=sys.stderr)
+            print("[isolate] → extract skill: read that report and produce a "
+                  "minimal gap test for each missing feature "
+                  "(e.g. gap_<feature>.f), so it FAILs on deepf2c "
+                  "(feature unimplemented) and is a valid TDD case.",
+                  file=sys.stderr)
         sys.exit(3)
 
     # The binary lands in build_dir/bin/<prog> (build_mystran) or the
@@ -114,7 +253,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description='Single-stem attribution check (only one stem as C++).')
     ap.add_argument('--stem', required=True,
-                    help='Stem to keep as C++, e.g. EMG4/MITC4.f90')
+                    help='Stem to keep as C++, e.g. EMG4/MITC4.f90.  If it is '
+                         'a MODULE producer, its transitive consumer closure '
+                         'is converted too (producer alone breaks consumers '
+                         'missing the .mod).')
     ap.add_argument('--config', '-c', default='f2c_mystran.json',
                     help='Project config JSON (default f2c_mystran.json)')
     ap.add_argument('--build-dir', '-b', default=None,
@@ -142,9 +284,16 @@ def main() -> None:
     print(f"[isolate] build dir: {build_dir}")
     print(f"[isolate] baseline (golden): {baseline}")
 
+    cpp_candidates = state_path.parent / 'cpp_candidates'
+    # Report the conversion set size (a MODULE producer drags its consumer
+    # closure; a plain stem is just itself).
+    statuses = json.loads(state_path.read_text()).get('stem_status', {})
+    convert = _conversion_set(args.stem, state_path, cpp_candidates, statuses)
+    scope = "single stem" if len(convert) == 1 else \
+        f"{len(convert)} stems (producer + consumer closure)"
     exe = isolate_build(args.stem, state_path, build_dir,
-                        state_path.parent / 'cpp_candidates', args.jobs)
-    print(f"[isolate] built: {exe}  (only {args.stem} as C++)")
+                        cpp_candidates, args.jobs)
+    print(f"[isolate] built: {exe}  (converted: {scope}, lead {args.stem})")
 
     # Re-run the benchmark against the golden baseline.
     bench_argv = [sys.executable,

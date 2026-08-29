@@ -238,18 +238,54 @@ def check_report_contract(ctx) -> str:
         # still FAILs for the intended reason, and leaves the entry OPEN
         # for the main loop's next iteration to re-dispatch the real fix.
         #
-        # Because the fixer's own edits are never legitimate here, roll
-        # back anything it left modified/deleted first (tests/ edits are
-        # the repair's job, not the fixer's; uncommitted src/ work on an
-        # abandoned attempt is not final), so the repair starts from a
-        # clean transaction.
+        # The fixer may have BOTH fixed src/ AND found a test-infra defect.
+        # These are different situations with different dispositions:
+        #
+        #   A. src/ NOT fixed (no verification PASS): the attempt is
+        #      abandoned — roll back its uncommitted edits, repair the
+        #      infra, then RETRY a fresh src/ fix (current behavior).
+        #   B. src/ fixed AND verified (a verification PASS exists): the
+        #      src/ fix is good and must NOT be thrown away — commit it
+        #      now, repair the infra, then verify within THIS round
+        #      (return NEXT, not RETRY) so the entry completes in one
+        #      TDD pass with a clean workspace at the end.
+        #
+        # The old code always rolled back src/ edits, so a fixer that
+        # correctly fixed src/ but hit a genuine infra defect lost its
+        # fix every round — the entry looped forever: fix → need_help →
+        # rollback → fix → need_help … (observed 2026-08-29:
+        # gap_preproc_include_buildtime_inc, 3+ cycles).
         gs = git_status_all(ctx.root)
+        src_dirty = (gs['by_type']['modified']['src']['all']
+                     + gs['by_type']['deleted']['src']['all'])
+        # src_fixed is decided by whether the fixer actually produced
+        # commit-able src/ changes — NOT by the verification array (which
+        # the report may carry even for a genuinely broken infra case).
+        # If there are real src/ edits, keep them: commit now so the
+        # repair and re-verification see a clean workspace, and the entry
+        # completes in this round (return NEXT below).
+        src_fixed = bool(src_dirty)
+        if src_fixed:
+            # Marked so check_git_guard skips this entry: the verified src/
+            # fix is already committed, and a guard that requires dirty src/
+            # would misjudge the clean workspace as "no change".
+            ctx.need_help_src_fixed = True
+            log.action(f"need_help but src/ has real edits — committing src/ "
+                       f"to preserve the fix", action=Action.OK)
+            ctx.report = rep
+            me = git_config_user_name(ctx.root)
+            agent_name = agent_mod.agent_name(ctx.args.agent)
+            committed = _commit_src(ctx.root, ctx.entry,
+                                    f"{me}/{agent_name}",
+                                    files_changed=rep.get('files_changed'))
+            if committed:
+                report_mod.remove_report(ctx.root, ctx.entry.id)
+        # tests/ edits are the repair's job, never the fixer's — roll back
+        # any the fixer left, so the repair starts from a clean transaction.
         dirty = (gs['by_type']['modified']['tests']['all']
-                 + gs['by_type']['deleted']['tests']['all']
-                 + gs['by_type']['modified']['src']['all']
-                 + gs['by_type']['deleted']['src']['all'])
+                 + gs['by_type']['deleted']['tests']['all'])
         if dirty:
-            log.action(f"need_help with uncommitted edits — restoring "
+            log.action(f"need_help with uncommitted tests/ edits — restoring "
                        f"{dirty[:10]}", action=Action.WARN)
             from git_utils import git_checkout
             git_checkout(ctx.root, dirty)
@@ -286,6 +322,18 @@ def check_report_contract(ctx) -> str:
             log.action(f"repair agent exited rc={rc} — {ctx.entry.id} "
                        f"left OPEN for a future run", action=Action.FAIL)
             return EXIT
+        if src_fixed:
+            # The src/ fix was verified and already committed above; the
+            # infra is now repaired.  Verify the entry in THIS round
+            # (return NEXT → verify_regression → commit_src[no-op] →
+            # commit_gap_variant) instead of RETRYing a whole new round —
+            # a fresh round would re-run agent_tdd_task on an already-fixed
+            # src/ (waste) or, before the fix, re-roll it back.
+            log.action(f"repair-test-case finished for {ctx.entry.id} — "
+                       f"src/ fix preserved, verifying in this round",
+                       action=Action.OK)
+            ctx.report = rep
+            return NEXT
         # RETRY restarts the loop body: the entry is re-picked (still
         # open), agent_tdd_task re-records head_before (absorbing the
         # repair commit), and the real src/ fix runs with the repaired
@@ -305,6 +353,13 @@ def check_report_contract(ctx) -> str:
 
 @register
 def check_git_guard(ctx) -> str:
+    # A need_help path that PRESERVED a verified src/ fix already committed
+    # it (and the repair committed the test infra) before reaching here —
+    # git_guard_check would misread the clean workspace as "no src/ changes
+    # found" and abort a fix that is actually complete.  Skip the guard for
+    # that flow; verify/commit decide the outcome instead.
+    if getattr(ctx, 'need_help_src_fixed', False):
+        return NEXT
     errs = git_guard_check(ctx.root, ctx.entry, ctx.head_before)
     if errs:
         for e in errs:

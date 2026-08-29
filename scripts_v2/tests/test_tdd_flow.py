@@ -280,6 +280,66 @@ def test_need_help_repair_agent_failure_stops(flow_env, monkeypatch):
         capture_output=True, text=True).stdout  # nothing committed
 
 
+def test_need_help_preserves_verified_src_fix_same_round(flow_env,
+                                                         monkeypatch):
+    """A need_help report where the fixer BOTH fixed src/ (real edits) AND
+    found a test-infra defect must NOT roll back the src/ fix and must NOT
+    RETRY a whole new round.  Instead: src/ is committed to preserve it,
+    the repair agent fixes the infra, and the entry completes in THIS
+    round (no second tdd-fix dispatch) — a clean workspace at the end.
+
+    Regression: previously src/ was always rolled back, so a correct fix
+    was lost every round and the entry looped forever (observed
+    2026-08-29: gap_preproc_include_buildtime_inc, 3+ cycles)."""
+    ctx, root = flow_env
+    calls = []
+
+    def fake(prompt, label, root_, agent=None, continue_session=False,
+             log_path=None):
+        calls.append(label)
+        if label.startswith('tdd fix'):
+            # fixer fixes src/ AND finds an infra defect → need_help
+            (root / 'src' / 'passes' / 'a.py').write_text('real src fix')
+            _write_report(root, 'gap_demo', conclusion='need_help')
+        elif label.startswith('repair test case'):
+            # repair agent fixes infra and commits it
+            cmk = root / 'tests' / 'e2e_multi' / 'gap_demo' / 'CMakeLists.txt'
+            cmk.parent.mkdir(parents=True, exist_ok=True)
+            cmk.write_text('repaired wiring')
+            subprocess.run(['git', '-C', str(root), 'add', '--', str(cmk)],
+                           check=True)
+            subprocess.run(['git', '-C', str(root), 'commit', '-qm',
+                            'test: gap_demo — test-infra fix'], check=True)
+        return 0
+
+    monkeypatch.setattr(agent_mod, 'run', fake)
+    # fake the regression verify to pass: the module verify_regression calls
+    # verify.verify_regression(entry, ...), and run_full_regression syncs
+    # todo_v2.yml (the entry's status authority).
+    monkeypatch.setattr(verify, 'verify_regression',
+                        lambda entry, **kw: True)
+    monkeypatch.setattr(verify, 'run_full_regression',
+                        lambda **kw: todo_v2.mark_done(
+                            root / 'todo_v2.md', 'gap_demo'))
+    sig = run_flow(ctx, tdd_mods.tdd_flow(ctx.args))
+    assert sig != ABORT
+    # ONE tdd fix, ONE repair — NO second tdd fix (no RETRY round)
+    assert [c for c in calls if c.startswith('tdd fix')] == ['tdd fix gap_demo']
+    assert 'repair test case gap_demo' in calls
+    # both src fix and test-infra fix are committed; workspace clean
+    log = subprocess.run(['git', '-C', str(root), 'log', '--oneline'],
+                         capture_output=True, text=True).stdout
+    assert 'fix: gap_demo' in log        # src fix preserved
+    assert 'test-infra fix' in log       # infra repaired
+    status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
+                            capture_output=True, text=True).stdout
+    # workspace clean for src/ and tests/ (todo_v2.md is untracked in the
+    # fixture tree and unrelated)
+    assert not any(l.strip().startswith(('src/', 'tests/'))
+                   for l in status.splitlines())
+    assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
+
+
 def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
     """need_help rolls back the fixer's uncommitted edits BEFORE the
     repair agent runs — a need_help report must not smuggle test/src

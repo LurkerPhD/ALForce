@@ -125,6 +125,90 @@ def _numclose(gen_line: str, base_line: str, rtol: float = 0.05,
             re.sub(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?", "#", base_line))
 
 
+# ── MYSTRAN stress-table field classification ──────────────────
+# MYSTRAN 4.4.1 QUAD4/TRIA3 element-stress output has three field
+# classes that legitimately differ between otherwise identical runs:
+#
+#   * principal-stress ANGLE  — ``0.5*atan2(2*SXY, SX-SY)``; a ULP-level
+#     wobble in a near-zero ``SX-SY`` denominator flips the angle by
+#     tens of degrees with no physical consequence (the stresses
+#     themselves are unchanged).
+#   * load-case index (LC)    — an integer load-case identifier, not a
+#     physical quantity; it tracks which load case produced the max/min.
+#   * near-zero stresses       — physical components that are numerically
+#     zero in a free-expansion deck; their relative error is meaningless
+#     but the absolute error is already covered by ``atol``.
+#
+# These are masked out before the numeric compare so a deck whose only
+# differences are compiler-implementation noise in those fields passes,
+# while genuine physical stress differences (> rtol on real magnitudes)
+# still fail.  ``_numclose`` itself is untouched — it stays shared with
+# the NASTRAN-95 benchmark.
+
+_STRESS_ROW_HEADERS = ("GRD", "MAX*", "MIN*", "ABS*")
+
+
+def _classify_stress_row(line: str) -> tuple[str, int | None, int | None]:
+    """Classify a stress-table row: ``(kind, angle_idx, lc_idx)``.
+
+    ``kind`` is ``'grd'`` (a ``GRD n FIBER ...`` row), ``'cont'`` (the
+    FIBER continuation line that follows a GRD row, no prefix),
+    ``'center'`` (a ``n CENTER ...`` row), ``'maxmin'`` (a
+    ``MAX*:/MIN*:/ABS*:`` summary row), or ``'other'`` (any other line).
+    ``angle_idx``/``lc_idx`` are the whitespace-token indices of the
+    principal-stress angle and the load-case index in that row (or
+    ``None`` when the row has no such field).
+    """
+    toks = line.split()
+    if not toks:
+        return "other", None, None
+    t0 = toks[0]
+    if t0 == "GRD":
+        # GRD id FIBER NY NXY ANGL SMAJ SMIN VM SXZ SYZ [0 0] [LC]
+        #   angle = t[6], LC = last token
+        return "grd", 6, len(toks) - 1
+    if t0 in ("MAX*", "MIN*", "ABS*"):
+        # MAX* : <8 physical> <LC>
+        return "maxmin", None, len(toks) - 1
+    if t0 == "CENTER" or (len(toks) >= 2 and toks[1] == "CENTER"):
+        # n CENTER FIBER ... — 8 physical fields, no LC
+        return "center", None, None
+    if len(toks) == 8 and _FLOAT_RE.match(toks[0]):
+        # FIBER continuation: FIBER NY NXY ANGL SMAJ SMIN VM SXZ
+        #   angle = t[4] (t[6] in the GRD row minus the GRD/id prefixes),
+        #   no LC
+        return "cont", 4, None
+    return "other", None, None
+
+
+def _mask_stress_field(line: str, idx: int) -> str:
+    """Replace the whitespace-token at *idx* with same-length ``#``."""
+    matches = list(re.finditer(r"\S+", line))
+    if idx >= len(matches):
+        return line
+    m = matches[idx]
+    return line[:m.start()] + "#" * (m.end() - m.start()) + line[m.end():]
+
+
+def _stress_normalized(line: str) -> str:
+    """Return *line* with stress-table angle/LC fields masked to ``#``."""
+    kind, angle_idx, lc_idx = _classify_stress_row(line)
+    if kind == "other":
+        return line
+    for idx in (angle_idx, lc_idx):
+        if idx is not None:
+            line = _mask_stress_field(line, idx)
+    return line
+
+
+def _line_matches(gen_line: str, base_line: str, rtol: float) -> bool:
+    """Fuzzy-compare two lines, ignoring MYSTRAN angle/LC stress fields."""
+    if gen_line == base_line:
+        return True
+    return _numclose(_stress_normalized(gen_line),
+                     _stress_normalized(base_line), rtol)
+
+
 def compare_outputs(gen_text: str, base_text: str,
                     rtol: float = 0.05) -> tuple[bool, list[tuple]]:
     gl = filter_lines(gen_text)
@@ -135,7 +219,7 @@ def compare_outputs(gen_text: str, base_text: str,
             diffs.append((i, "(missing)", bl[i]))
         elif i >= len(bl):
             diffs.append((i, gl[i], "(missing)"))
-        elif gl[i] != bl[i] and not _numclose(gl[i], bl[i], rtol):
+        elif gl[i] != bl[i] and not _line_matches(gl[i], bl[i], rtol):
             diffs.append((i, gl[i], bl[i]))
         if len(diffs) >= 20:
             diffs.append((None, "...", f"({max(len(gl), len(bl)) - i - 1} more lines)"))
@@ -179,11 +263,79 @@ def run_deck(mystran_exe: Path, deck_rel: str, work_dir: Path,
     return True, "OK", out_path.read_bytes(), elapsed
 
 
+# ── Self-test for the stress-field exclusion ───────────────────
+def _selftest() -> bool:
+    """Verify the angle/LC masking excludes noise but keeps real diffs.
+
+    Covers the exact MYSTRAN 4.4.1 QUAD4 stress rows observed on the
+    ``S30 mitc4 thermal stress free expansion`` deck (free-expansion ⇒
+    stresses are numerical artifacts; LC indices and atan2 angles wobble
+    between Fortran compilers).  Also asserts a genuine physical stress
+    difference and an atol-exceeding near-zero component still fail.
+    """
+    cases = [
+        # (label, gen_row, base_row, expect_pass)
+        ("GRD angle diff (exclude)", (
+            "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+            "18.34 1.67940E-05 3.85522E-06 1.52367E-05 "
+            "0.00000E+00 0.00000E+00 0.3E+03(2)"),
+            ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+             "15.79 1.67940E-05 3.85522E-06 1.52367E-05 "
+             "0.00000E+00 0.00000E+00 0.3E+03(2)"), True),
+        ("continuation angle diff (exclude)", (
+            "5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+            "18.34 1.67940E-05 3.85522E-06 1.52367E-05"),
+            ("5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+             "15.79 1.67940E-05 3.85522E-06 1.52367E-05"), True),
+        ("LC index diff (exclude)", (
+            "MAX* : 5.19011E-04 9.67085E-04 3.12544E-04 9.67087E-04 "
+            "4.00199E-04 8.41658E-04 1.58792E-07 1.90923E-07 0.5E+03"),
+            ("MAX* : 5.19011E-04 9.67085E-04 3.12544E-04 9.67087E-04 "
+             "4.00199E-04 8.41658E-04 1.58792E-07 1.90923E-07 0.4E+03"), True),
+        ("physical stress diff (keep)", (
+            "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+            "15.79 1.67940E-05 3.85522E-06 9.99999E+00 "
+            "0.00000E+00 0.00000E+00 0.3E+03(2)"),
+            ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+             "15.79 1.67940E-05 3.85522E-06 1.00000E-05 "
+             "0.00000E+00 0.00000E+00 0.3E+03(2)"), False),
+        ("near-zero d>atol (keep)", (
+            "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+            "15.79 1.67940E-05 3.85522E-06 1.00000E+00 "
+            "0.00000E+00 0.00000E+00 0.3E+03(2)"),
+            ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+             "15.79 1.67940E-05 3.85522E-06 0.00000E+00 "
+             "0.00000E+00 0.00000E+00 0.3E+03(2)"), False),
+        ("real phys within rtol (exclude)", (
+            "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+            "15.79 1.67940E-05 3.85522E-06 5.10000E+02 "
+            "0.00000E+00 0.00000E+00 0.3E+03(2)"),
+            ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
+             "15.79 1.67940E-05 3.85522E-06 5.00000E+02 "
+             "0.00000E+00 0.00000E+00 0.3E+03(2)"), True),
+    ]
+    ok = True
+    for label, gen_row, base_row, expect_pass in cases:
+        match, diffs = compare_outputs(
+            "DUM\n" + gen_row + "\nEND\n",
+            "DUM\n" + base_row + "\nEND\n")
+        got_pass = not diffs
+        if got_pass != expect_pass:
+            ok = False
+            print(f"SELFTEST FAIL: {label} — got "
+                  f"{'pass' if got_pass else 'diff'}, expected "
+                  f"{'pass' if expect_pass else 'diff'}")
+        else:
+            print(f"SELFTEST OK:   {label}")
+    return ok
+
+
 # ── Main ───────────────────────────────────────────────────────
 def main() -> None:
     parser = argparse.ArgumentParser(description="MYSTRAN Verification Benchmark")
-    parser.add_argument("-x", "--mystran-exe", type=Path, required=True,
-                        help="Path to the MYSTRAN binary to test")
+    parser.add_argument("-x", "--mystran-exe", type=Path, required=False,
+                        help="Path to the MYSTRAN binary to test "
+                             "(not needed with --selftest)")
     parser.add_argument("--deck-dir", "-d", type=str, default=None,
                         help="Only run decks under this relative decks/ path")
     parser.add_argument("--verbose", "-v", action="store_true",
@@ -195,7 +347,13 @@ def main() -> None:
     parser.add_argument("--baseline", "-b", type=str, default=None,
                         help="Baseline directory with golden .out files "
                              "(empty/missing => runtime-only PASS and save)")
+    parser.add_argument("--selftest", action="store_true",
+                        help="Run the stress-field exclusion self-test and exit "
+                             "(verifies angle/LC masking + real-diff detection)")
     args = parser.parse_args()
+
+    if args.selftest:
+        sys.exit(0 if _selftest() else 1)
 
     exe = args.mystran_exe.resolve()
     if not exe.exists():

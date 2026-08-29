@@ -1,0 +1,6 @@
+# Only main.F90 is converted to C++; incgen/OTHERGEN.inc is a buildtime
+# (configure-time) generated include that the pipeline cannot resolve —
+# it lives in the separate incgen/ subdirectory, off the source dir and
+# off the --include-dir list.  The directive must be dropped at
+# preprocessing time; the Fortran reference build expands it itself.
+main.F90

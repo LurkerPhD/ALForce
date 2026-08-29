@@ -62,3 +62,45 @@ def test_fix_trigger_states_default():
 def test_color_status_known_and_unknown():
     assert st.color_status('PASS')  # colored
     assert st.color_status('UNKNOWN') == 'UNKNOWN'  # passthrough
+
+
+# ── StemState predicates ─────────────────────────────────────
+def test_is_pass_identity():
+    assert st.StemState.PASS.is_pass()
+    assert not st.StemState.DIFF.is_pass()
+    assert not st.StemState.WIP.is_pass()
+    assert not st.StemState.TODO.is_pass()
+
+
+def test_is_fail():
+    for s in st.StemState:
+        assert s.is_fail() == (s in st.ALL_FAILS)
+
+
+def test_is_runtime_fail():
+    assert st.StemState.DIFF.is_runtime_fail()
+    assert st.StemState.TIMEOUT.is_runtime_fail()
+    assert st.StemState.CRASHED.is_runtime_fail()
+    assert st.StemState.SLOW.is_runtime_fail()
+    assert not st.StemState.BUILD.is_runtime_fail()   # build fail, not runtime
+    assert not st.StemState.F2C_FAIL.is_runtime_fail()
+    assert not st.StemState.PASS.is_runtime_fail()
+
+
+def test_is_terminal():
+    assert st.StemState.PASS.is_terminal()
+    assert st.StemState.DIFF.is_terminal()
+    assert st.StemState.BUILD.is_terminal()
+    assert not st.StemState.TODO.is_terminal()
+    assert not st.StemState.WIP.is_terminal()
+
+
+def test_str_enum_is_plain_string():
+    """A StemState member behaves as its string everywhere that matters:
+    equality, membership, hashing, json serialization."""
+    import json
+    assert st.StemState.PASS == 'PASS'
+    assert st.StemState.DIFF in ('DIFF', 'TIMEOUT')
+    assert 'PASS' in {st.StemState.PASS, st.StemState.WIP}
+    assert json.dumps({'a': st.StemState.PASS}) == '{"a": "PASS"}'
+    assert st.StemState('PASS') is st.StemState.PASS

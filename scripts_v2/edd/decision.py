@@ -17,7 +17,8 @@ def _eligible_key(stem_status: dict[str, str], dep_order, deps,
     build_fail_key = ''
     for s in ordered:
         st_ = stem_status.get(s)
-        if st_ == st.STATE_F2C_FAIL:
+        # F2C_FAIL stems are never auto-retried by the loop.
+        if st_ and st_ is st.StemState.F2C_FAIL:
             continue
         if st_ == st.STATE_TODO or (include_wip and st_ == st.STATE_WIP):
             if deps is None or deps.producer_ready(s, stem_status):

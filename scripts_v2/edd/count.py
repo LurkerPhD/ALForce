@@ -82,14 +82,17 @@ class StemStats:
 
     @classmethod
     def from_status(cls, stem_status: dict[str, str]) -> 'StemStats':
+        # Coerce each value to a StemState member (values may be plain
+        # strings read off disk) so the identity-based predicates agree.
+        states = [st.StemState(v) if isinstance(v, str) else v
+                  for v in stem_status.values()]
         return cls(
-            pass_n=sum(1 for v in stem_status.values() if v == st.STATE_PASS),
-            build_fail=sum(1 for v in stem_status.values()
-                           if v == st.STATE_BUILD),
-            runtime_fail=sum(1 for v in stem_status.values()
-                             if v in st.RUNTIME_FAILS),
-            f2c_fail=sum(1 for v in stem_status.values()
-                         if v == st.STATE_F2C_FAIL),
+            pass_n=sum(1 for v in states if v.is_pass()),
+            build_fail=sum(1 for v in states
+                           if v is st.StemState.BUILD),
+            runtime_fail=sum(1 for v in states if v.is_runtime_fail()),
+            f2c_fail=sum(1 for v in states
+                         if v is st.StemState.F2C_FAIL),
         )
 
     def line(self) -> str:

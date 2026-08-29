@@ -130,6 +130,60 @@ python3 .github/skills/nastran95-benchmark/scripts/benchmark.py \
 > （不要用 `edd_loop.py` 触发，不要写临时构建脚本）。`f2c_state.json` 永不被污染，
 > 无需「备份 → 修改 → 恢复」。
 
+### 复核失败归因 — 只有目标 stem 转 cpp（区分「该 stem 的 cpp 缺陷」与「背景回归」）
+
+当流程走到某个 stem 失败，但**无法确定是该 stem 的 `.cpp` 引入的问题，还是其它已 PASS stem 回归
+（reconvert / 跨 stem 交互）造成**时，用「只有该 stem 转 cpp」的版本来复核：
+
+**判别逻辑：**
+- 建立副本，**只把目标 stem 标记为 PASS（转 cpp），其余全部标记 TODO（回退 .f）**。
+- 用该副本构建 + 跑失败的 benchmark deck。
+- **若 FAIL 复现** → 该 stem 的 `.cpp` 单独就能解释失败 → 它是真凶，围绕它提取最小案例。
+- **若 PASS** → 失败是背景回归 / 跨 stem 交互，该 stem 无辜 → 不要围绕它提取，改用
+  `bisect_revert.py` 或构建溯源定位真正回归的 stem（见「提取策略」第 6 步）。
+
+**为什么这样有效：** 一个 stem 的 `.cpp` 如果单独替换就能复现失败，说明缺陷在该 stem 自身；
+如果单独替换后消失，说明它是被其它 stem 的 `.cpp`（背景）拖累。这避免了把背景失败误判到
+无辜 stem 上烧掉昂贵的 error-to-test / tdd 流程（已实证：MYSTRAN `vic/7/S30 mitc4 thermal stress
+free expansion` 的 9 diffs 由 `EMG4/MITC4.f90` 单 stem 复现，但被误判给 SHELL_ABD / RSPLINE_PROC /
+REDUCE_G_NM 等多个无辜 stem）。
+
+**一键复核（脚本已封装全部步骤）：**
+
+```bash
+# 只把目标 stem 转 cpp → 构建 → 跑失败 deck 对比 golden
+python3 .github/skills/mystran-build/scripts/isolate_stem_check.py \
+    --stem EMG4/MITC4.f90 \
+    --config f2c_mystran.json \
+    --deck-dir vic/7/S30 \
+    --keep
+```
+
+脚本 `isolate_stem_check.py` 自动完成：建临时 f2c_state（只把目标 stem 设 PASS，其余 TODO）
+→ 用 `build_mystran.py` 构建 → 用 `benchmark_mystran.py` 对比 `origin_release` golden 跑失败 deck。
+`--deck-dir` 可选（省略则跑全量，从输出 grep 该 deck）。`--keep` 保留构建目录以便复查；
+不加则复核完自动清理。脚本在构建/失败时返回非零退出码。
+
+NASTRAN-95 用法：MYSTRAN 脚本换成 `build_nastran95.py`/`benchmark.py`，golden 目录同为
+`origin_release`。
+
+**复核纪律：**
+1. 脚本只改临时副本，绝不改真实 `f2c_state.json`（脚本内部用 build_dir/_isolate_f2c_state.json）。
+2. 每个 stem 单独复核一次（每次调用独立构建目录，不混在一起）。
+3. 复核完 `--keep` 未指定时自动清理；若用了 `--keep`，手动清理：
+   ```bash
+   rm -rf build_mystran/isolate_MITC4
+   ```
+
+**判定后的行动：**
+- FAIL 复现 → 围绕该 stem 提取最小测试案例（提取策略逐级走）。
+- PASS → 该 stem 无辜，用 `bisect_revert.py`（见「步骤 3c」）定位真正的背景 stem；若确认是
+  reconvert 回归，围绕回归的 stem 建案例。
+
+**已实证**：MYSTRAN `vic/7/S30 mitc4 thermal stress free expansion` 的 9 diffs 由
+`EMG4/MITC4.f90` 单 stem 复核即复现（还暴露另外 2 个被 bisect 漏掉的 FAIL），而它曾被误判给
+SHELL_ABD / RSPLINE_PROC / REDUCE_G_NM 等多个无辜 stem——复核把它们一一排除。
+
 ### 安装缺失工具
 
 如果某个需要的工具不可用，**尝试通过系统包管理器安装**，不要轻易放弃：

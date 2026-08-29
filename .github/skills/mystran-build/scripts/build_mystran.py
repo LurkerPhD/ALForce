@@ -587,6 +587,13 @@ def main():
     parser.add_argument("--mode", choices=["debug", "release"], default="debug")
     parser.add_argument("--f2c-state", type=Path)
     parser.add_argument("--incremental", "-i", action="store_true")
+    parser.add_argument("--cpp-candidates", type=Path, default=None,
+                        help="cpp_candidates dir to symlink (default: "
+                             "build_dir/cpp_candidates, or build_mystran/"
+                             "cpp_candidates if it exists).  Used to build a "
+                             "partial-conversion copy with only a subset of "
+                             "stems as C++ (see edd-error-to-test skill: "
+                             "single-stem attribution check).")
     args = parser.parse_args()
 
     build_dir = args.build_dir.resolve()
@@ -598,7 +605,8 @@ def main():
         state = json.loads(args.f2c_state.read_text())
         fflags, cxxflags = _get_flags(args.mode)
         ok, _ = _build_mixed(build_dir, state, args.jobs, fflags, cxxflags,
-                             clean=args.clean, incremental=args.incremental)
+                             clean=args.clean, incremental=args.incremental,
+                             cpp_candidates_dir=args.cpp_candidates)
     else:
         fflags, _ = _get_flags(args.mode)
         ok, _ = _build_fort(build_dir, args.jobs, fflags, clean=args.clean)

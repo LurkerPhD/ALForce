@@ -30,14 +30,33 @@ stops the loop instead of derailing it.
 
 
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 import yaml
 
 from . import log
 
+
+class TodoStatus(str, Enum):
+    """Entry lifecycle status — the YAML *section* is the authority."""
+    OPEN = 'open'
+    DONE = 'done'
+    SKIP = 'skip'
+
+
+class FailType(str, Enum):
+    """Entry failure-state tag.  Open value space — anything unknown is
+    OTHER.  Distinct from StemState: this is a todo entry's failure
+    annotation, not a stem lifecycle status."""
+    OTHER = 'OTHER'
+    BUILD_FAIL = 'BUILD_FAIL'
+    DIFF = 'DIFF'
+    UNIT = 'UNIT'
+
+
 REQUIRED_FIELDS = ('id', 'kind')
-VALID_STATUS = ('open', 'done', 'skip')
+VALID_STATUS = tuple(s.value for s in TodoStatus)
 # Four test kinds (kind-dispatched verification in tdd/verify) plus
 # human-managed requirements.
 VALID_KIND = ('e2e_single', 'e2e_multi', 'custom', 'convert_only', 'unit',
@@ -51,11 +70,11 @@ class TodoFormatError(Exception):
 @dataclass
 class Entry:
     id: str
-    status: str = 'open'
+    status: TodoStatus = TodoStatus.OPEN
     kind: str = 'e2e_single'
     stem: str = ''
     test: str = ''
-    fail_type: str = 'OTHER'
+    fail_type: FailType = FailType.OTHER
     configs: list[str] = field(default_factory=list)
     log_path: str = ''
     created: str = ''
@@ -84,7 +103,9 @@ def _to_dict(e: Entry) -> dict:
         d['test'] = e.test
     if e.status != 'done':
         if e.fail_type and e.fail_type != 'OTHER':
-            d['fail_type'] = e.fail_type
+            # enum member → plain string for YAML (fall back to the raw
+            # value for hand-constructed str entries in tests).
+            d['fail_type'] = getattr(e.fail_type, 'value', e.fail_type)
         if e.configs:
             d['configs'] = e.configs
     if e.log_path:
@@ -98,17 +119,31 @@ def _to_dict(e: Entry) -> dict:
     return d
 
 
+def _coerce_status(value: str) -> TodoStatus:
+    try:
+        return TodoStatus(value)
+    except ValueError:
+        return TodoStatus.OPEN
+
+
+def _coerce_fail_type(value: str) -> FailType:
+    try:
+        return FailType(value)
+    except ValueError:
+        return FailType.OTHER
+
+
 def _from_dict(d: dict, section: str) -> Entry:
     """Build an Entry from a raw YAML mapping; status comes from the
     *section* the entry lives in (the only status authority — the file
     never carries per-entry ``status`` fields)."""
     return Entry(
         id=d['id'],
-        status=section,
+        status=_coerce_status(section),
         kind=d.get('kind', 'e2e_single'),
         stem=d.get('stem', ''),
         test=d.get('test', ''),
-        fail_type=d.get('fail_type', 'OTHER'),
+        fail_type=_coerce_fail_type(d.get('fail_type', 'OTHER')),
         configs=list(d.get('configs', [])),
         log_path=d.get('log_path', ''),
         created=d.get('created', ''),

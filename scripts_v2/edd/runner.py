@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 import yaml
@@ -55,10 +56,27 @@ RESULTS_ARCHIVE_DIR = CACHE_DIR / 'archive'
 #   FORTRAN_BUILD_FAIL— the Fortran reference executable failed to build
 #   BUILD_FAIL        — infrastructure-level failure (cmake configure, ...)
 #   DIFF / TIMEOUT    — the run-and-diff stage ran but did not match
-PASS = 'PASS'
-DIFF = 'DIFF'
-TIMEOUT = 'TIMEOUT'
-BUILD_FAIL = 'BUILD_FAIL'
+class RunStatus(str, Enum):
+    """Per-config test-result status (RunResult.status).  str subclass →
+    persists and compares as a plain string; kept separate from StemState
+    because it is a different domain (per-config test result, not stem
+    lifecycle)."""
+    PASS = 'PASS'
+    DIFF = 'DIFF'
+    TIMEOUT = 'TIMEOUT'
+    BUILD_FAIL = 'BUILD_FAIL'
+    CONVERT_FAIL = 'CONVERT_FAIL'
+    CPP_BUILD_FAIL = 'CPP_BUILD_FAIL'
+    FORTRAN_BUILD_FAIL = 'FORTRAN_BUILD_FAIL'
+    SKIP = 'SKIP'
+    NOT_FOUND = 'NOT_FOUND'
+
+
+# Back-compat module constants (imported by count.py / progress.py).
+PASS = RunStatus.PASS
+DIFF = RunStatus.DIFF
+TIMEOUT = RunStatus.TIMEOUT
+BUILD_FAIL = RunStatus.BUILD_FAIL
 
 # Error-signature markers in a Fortran-output cache .txt that prove it is
 # NOT a valid reference (e.g. the reference ran in a cwd without its input
@@ -88,7 +106,7 @@ class RunResult:
     test: str
     fc: str
     int8: bool
-    status: str
+    status: RunStatus
     elapsed: float = 0.0
     detail: str = ''  # short human note, e.g. "10 diffs" or build error tail
 
@@ -104,8 +122,17 @@ class RunResult:
     @classmethod
     def from_dict(cls, d: dict) -> 'RunResult':
         return cls(test=d['test'], fc=d['fc'], int8=d['int8'],
-                   status=d['status'], elapsed=d.get('elapsed', 0.0),
+                   status=_coerce_status(d['status']),
+                   elapsed=d.get('elapsed', 0.0),
                    detail=d.get('detail', ''))
+
+
+def _coerce_status(value: str) -> RunStatus:
+    """Normalize a raw status string (from disk) into a RunStatus member."""
+    try:
+        return RunStatus(value)
+    except ValueError:
+        return value                            # unknown passthrough
 
 
 # ── discovery ─────────────────────────────────────────────────

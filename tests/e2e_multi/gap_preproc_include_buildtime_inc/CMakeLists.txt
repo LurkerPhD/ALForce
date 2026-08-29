@@ -43,14 +43,27 @@ deepf2c_add_convert(gap_preproc_include_buildtime_inc main.F90)
 #         main.cpp verbatim (an implicit MAIN__ unit).  g++ then reads
 #         geninc/GEN.F90.inc (exposed via -I below) and fails on its
 #         Fortran syntax, reproducing the MYSTRAN BUILD_FAIL.
+#
+#         Once the transpiler learns to drop the unresolvable directive,
+#         main.cpp becomes a SUBROUTINE-only unit (print_build_info + an
+#         extern call to print_license) with no entry point — exactly the
+#         ideal-fix shape verified in the gap report.  The C++ target
+#         therefore mixed-links driver.f90 (PROGRAM entry) and
+#         geninc/GEN.F90.inc (Fortran PRINT_LICENSE implementation), the
+#         same pattern as gap_preproc_include_fortran_inc_3 / _2.
 set(GENERATED_CPP "${GEN_DIR}/main.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
-add_executable(f2c_gap_preproc_include_buildtime_inc_cpp ${GENERATED_CPP})
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc
+    PROPERTIES LANGUAGE Fortran)
+add_executable(f2c_gap_preproc_include_buildtime_inc_cpp
+    driver.f90 ${GENERATED_CPP}
+    ${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc)
 set_target_properties(f2c_gap_preproc_include_buildtime_inc_cpp PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}")
+    RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
+    LINKER_LANGUAGE Fortran)
 target_include_directories(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE
     "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/geninc" "${F2C_PROJ_ROOT}/src")
-target_link_libraries(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE m)
+target_link_libraries(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE m stdc++)
 add_dependencies(f2c_gap_preproc_include_buildtime_inc_cpp f2c_gap_preproc_include_buildtime_inc_convert)
 add_dependencies(all_cpp f2c_gap_preproc_include_buildtime_inc_cpp)
 

@@ -100,10 +100,20 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
         keep_going=keep_going)
     bench_elapsed = time.monotonic() - bench_start
     build_output += '\n' + bench_output
-    log.action(f"benchmark OK — {bench_elapsed:.1f}s",
-               action=Action.OK)
-
     fail_details = bench.extract_fail_details(bench_output, bench_ok)
+    # Screen line must reflect the real outcome, not just "the suite ran":
+    # a DIFF/CRASH/TIMEOUT failure still returns a clean process exit, so a
+    # bare ``benchmark OK`` read as PASS while the batch was judged bad a
+    # line later (observed: single-stem MITC4 batch printed OK then
+    # ``confirmed bad (DIFF)``).  Label FAIL with the failure summary.
+    if bench_ok and not fail_details:
+        log.action(f"benchmark OK — {bench_elapsed:.1f}s",
+                   action=Action.OK)
+    else:
+        log.action(f"benchmark FAIL — {bench_elapsed:.1f}s"
+                   f" ({fail_details or 'DIFF (unknown)'})",
+                   action=Action.FAIL)
+
     return True, build_output, fail_details, bench_elapsed
 
 

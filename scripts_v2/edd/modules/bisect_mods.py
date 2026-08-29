@@ -119,7 +119,9 @@ def _effective_statuses(ctx) -> dict[str, str]:
 
     Only *clean* stems count as PASS.  Everything else (including the current
     suspect batch and bad apples) is still a Fortran consumer for the purpose
-    of blocking a producer.
+    of blocking a producer.  Fallback-to-Fortran stems land in ``ctx.bad``
+    (their C++ conversion failed — they are bad apples the user chose not to
+    fix), so they correctly block their producers.
     """
     return {k: (st.STATE_PASS if k in ctx.clean else st.STATE_TODO)
             for k in ctx.stem_status}
@@ -487,10 +489,12 @@ def _fix_bad_stem(ctx, key: str) -> str:
 def _fallback_to_fortran(ctx, key: str) -> None:
     """Retire a stem's C++ artifacts so the build compiles it as Fortran.
 
-    A confirmed bad apple that is not in the fix target goes back to PASS,
-    but with no .cpp/.h anywhere the build contract (PASS+WIP use .cpp,
-    everything else .f) falls back to the original Fortran source and the
-    mixed tree stays green.  Artifacts are regenerated only by the next
+    A confirmed bad apple that is not in the fix target stays a bad apple
+    (``ctx.bad`` / F2C_FAIL), but with no .cpp/.h anywhere the build contract
+    (PASS+WIP use .cpp, everything else .f) compiles the original Fortran
+    source and the mixed tree stays green.  Keeping it bad (not clean) is what
+    makes dependency gating treat it as a still-Fortran consumer, so its
+    producers stay deferred.  Artifacts are regenerated only by the next
     reconvert (src/ change), never hand-restored.
     """
     stem = Path(key.split('/', 1)[1]).stem
@@ -629,18 +633,23 @@ def bisect_batch_classify(ctx) -> str:
             if not fix_triggered:
                 # Not in the fix target (no --fix, or the failure state was
                 # removed from edd.fix_trigger_states): fall back to Fortran.
-                # The stem keeps PASS so the mixed tree stays green, but its
-                # .cpp/.h are retired so the build compiles the Fortran
-                # source instead of the failing C++.
+                # The stem's C++ conversion failed — it is a bad apple the
+                # user chose not to fix.  Land it in ``ctx.bad`` (NOT clean):
+                # (a) dependency gating sees it as a Fortran consumer and
+                # correctly blocks its producers — a producer whose consumer
+                # fell back must stay deferred; (b) the report lists it as the
+                # bad apple it is.  ``_fallback_to_fortran`` retires the
+                # .cpp/.h so the build compiles the Fortran source and the
+                # mixed tree stays green.
                 _fallback_to_fortran(ctx, key)
-                ctx.clean |= {key}
+                ctx.bad |= {key}
                 ctx.suspect = [k for k in ctx.suspect if k != key]
-                ctx.stem_status[key] = st.STATE_PASS
+                ctx.stem_status[key] = st.STATE_F2C_FAIL
                 _save_state(ctx)
                 _emit_event(ctx, _batch_event(
                     'fallback', detail='not in fix target — fallback to Fortran'))
                 log.action(f"{key} not in fix target — fallback to Fortran "
-                           f"(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})",
+                           f"(bad={len(ctx.bad)}, suspect={len(ctx.suspect)})",
                            action=Action.WARN)
                 return NEXT
             ctx.bad |= set(batch)

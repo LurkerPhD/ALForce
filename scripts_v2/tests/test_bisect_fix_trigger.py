@@ -124,10 +124,12 @@ def test_timeout_not_triggered_when_removed_from_config(tmp_path, monkeypatch):
         ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW'))  # TIMEOUT excluded
     assert sig == NEXT
     assert fix_calls == []
-    # Fallback to Fortran: not a bad apple, status back to PASS, and the
-    # .cpp/.h are gone so the build contract compiles the Fortran source.
-    assert ctx.bad == set()
-    assert ctx.stem_status['SUB/A.f90'] == 'PASS'
+    # Fallback to Fortran: the stem IS a bad apple (its C++ failed) but the
+    # .cpp/.h are retired so the build contract compiles the Fortran source.
+    # It lands in ctx.bad — NOT clean — so dependency gating treats it as a
+    # still-Fortran consumer and its producers stay deferred.
+    assert ctx.bad == {'SUB/A.f90'}
+    assert ctx.stem_status['SUB/A.f90'] == 'F2C_FAIL'
     assert not (cand / 'A.cpp').exists()
     assert not (cand / 'A.h').exists()
 
@@ -144,8 +146,11 @@ def test_fix_flag_off_never_triggers(tmp_path, monkeypatch):
         ('BUILD_FAIL', 'CRASHED', 'DIFF', 'SLOW', 'TIMEOUT'))
     assert sig == NEXT
     assert fix_calls == []
-    assert ctx.bad == set()
-    assert ctx.stem_status['SUB/A.f90'] == 'PASS'
+    # Same as above: fallback-to-Fortran lands in ctx.bad (the stem's C++
+    # conversion failed), status F2C_FAIL, artifacts retired so the build
+    # compiles the Fortran source.
+    assert ctx.bad == {'SUB/A.f90'}
+    assert ctx.stem_status['SUB/A.f90'] == 'F2C_FAIL'
     assert not (cand / 'A.cpp').exists()
     assert not (cand / 'A.h').exists()
 

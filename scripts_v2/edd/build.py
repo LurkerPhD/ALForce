@@ -5,6 +5,7 @@ identical to v1: PASS+WIP stems compile from .cpp, everything else from .f.
 """
 
 
+import hashlib
 import time
 from pathlib import Path
 
@@ -12,6 +13,20 @@ from . import bench
 from . import log
 from .log import Action
 from . import reconcile
+
+
+def _binary_hash(exe_path: Path) -> str:
+    """SHA-256 (first 12 hex chars) of the built binary — identical format
+    to the NASTRAN-95 ``_write_build_tag`` screen line, so every flow that
+    funnels through ``build_and_bench`` (edd_loop, find_bad_apples) prints
+    the same build identity a user can grep across runs."""
+    if not exe_path.exists():
+        return "no-binary"
+    h = hashlib.sha256()
+    with exe_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
 
 
 def _purge_stale_module_files(ctx) -> None:
@@ -94,6 +109,14 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
                action=Action.OK)
 
     exe_path = ctx.build_curr / 'bin' / builder.BINARY_NAME
+    # Build identity on every build, same format as the NASTRAN-95
+    # ``_write_build_tag`` line (hash=<sha256[:12]>...) so find_bad_apples
+    # and edd_loop report the binary they just produced (grep-able across
+    # batch logs).  Unlike ``_write_build_tag`` this prints unconditionally
+    # — a batch build that leaves the binary byte-identical still tells the
+    # operator which build is in play.
+    log.action(f"build hash: {_binary_hash(exe_path)}",
+               action=Action.INFO)
     bench_start = time.monotonic()
     bench_output, bench_ok = bench.run_benchmark_suite(
         exe_path, cfg=ctx.cfg, origin_dir=ctx.origin_dir,

@@ -1,0 +1,3 @@
+# both files → C++ (full conversion, reproduces cross-file ENTRY call)
+dummy.f
+main.f

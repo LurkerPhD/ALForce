@@ -1204,11 +1204,19 @@ class LowerToCppIRPass(Pass):
         # under the mangled symbol, PRIVATE ones stay file-scope static with a
         # bare C++ identifier (invisible to USE association, F2018 8.4.1.2).
         # The same set feeds CONTAINS-child reference lowering, so definitions
-        # and references always agree on one symbol.
+        # and references always agree on one symbol.  A module PARAMETER is
+        # excluded: it is a compile-time constant (no link symbol — Fortran
+        # emits none), lifted to a file-scope static bare identifier by
+        # ``_build_param_globals``, so its host-association references keep
+        # the bare name (same authority as ModuleUsePass's same-TU USE path,
+        # which never records PARAMETERs).  Mangling it would reference a
+        # symbol that no definition creates (module_use_only: CONTAINS child
+        # reading own-module PARAMETERs).
         own_module_vars = {
             mv_info["name"]: name
             for mv_info in mv_list
             if visibility.get(mv_info["name"], "public") != "private"
+            and not mv_info.get("is_parameter")
         }
 
         # Second pass: emit globals with DATA inits

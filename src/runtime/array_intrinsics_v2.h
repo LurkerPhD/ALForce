@@ -97,9 +97,10 @@ inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
     using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
     Eigen::Map<const Vec> av(a.data(), a.extent(0));
     Eigen::Map<const Mat> bm(b.data(), b.extent(0), b.extent(1));
-    // Row-vector × matrix: a^T is (n,1); (a^T * B)^T = B^T * a.
-    Eigen::Map<const Mat> bmt(b.data(), b.extent(1), b.extent(0));
-    Vec rv = bmt * av;
+    // Row-vector × matrix: y(j) = Σ_i a(i) * b(i,j).  bm.transpose() is a true
+    // transpose expression; re-mapping the same memory with reversed extents
+    // (bmt(k,i) = data[k+i*m]) would mis-index column-major elements.
+    Vec rv = bm.transpose() * av;
     arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
     r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
 }

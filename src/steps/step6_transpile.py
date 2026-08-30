@@ -161,6 +161,76 @@ def _module_decl_to_fortran(decl: dict) -> str:
     return f"    {head} :: {', '.join(var_parts)}"
 
 
+def _type_member_to_fortran(mem: dict) -> str:
+    """Serialize one derived-type member back to Fortran source text.
+
+    A member carries the same specifier shape as a module variable
+    declaration (type with KIND/CHARACTER length, POINTER/ALLOCATABLE
+    attributes, dimensions), so it is rendered with the same rules as
+    ``_module_decl_to_fortran``.
+    """
+    vtype = str(mem.get("var_type", "")).upper()
+    if not vtype:
+        return ""
+    tspec = vtype
+    if vtype == "CHARACTER":
+        cspec = ""
+        if mem.get("length_expr") is not None:
+            cspec = _expr_to_fortran(mem.get("length_expr"))
+        elif mem.get("length_name"):
+            cspec = f"len={mem.get('length_name')}"
+        elif mem.get("char_len"):
+            cspec = str(mem.get("char_len"))
+        if cspec:
+            tspec = f"CHARACTER({cspec})"
+    elif mem.get("kind_name"):
+        tspec = f"{vtype}({mem.get('kind_name')})"
+    elif mem.get("kind"):
+        tspec = f"{vtype}({mem.get('kind')})"
+
+    attrs = []
+    if mem.get("is_pointer"):
+        attrs.append("POINTER")
+    if mem.get("is_allocatable"):
+        attrs.append("ALLOCATABLE")
+    name = mem.get("name", "")
+    if not name:
+        return ""
+    dims = _dims_to_fortran(mem.get("dimension", []))
+    decl_text = f"{name}({dims})" if dims else name
+    head = tspec if not attrs else f"{tspec}, {', '.join(attrs)}"
+    return f"    {head} :: {decl_text}"
+
+
+def _type_decl_to_fortran(tdecl: dict) -> str:
+    """Serialize a derived type definition (TYPE :: name ... END TYPE) back
+    to Fortran source text.
+
+    The stub .mod is the module's Fortran declaration view, so a derived
+    type the module defines must be carried into it — otherwise a
+    still-Fortran consumer of a ``USE``-associated variable of that type
+    cannot resolve the bare type name against the stub .mod
+    (gap_module_use_derived_type_transitive: ``USE types_mod, ONLY:
+    output_targets`` with types_mod converted and its stub .mod lacking the
+    TYPE definition fails with "Symbol 'output_targets' referenced at (1)
+    not found in module 'types_mod'").
+    """
+    name = tdecl.get("name", "")
+    if not name:
+        return ""
+    lines = [f"  type :: {name}"]
+    if tdecl.get("is_sequence"):
+        lines.append("    sequence")
+    for mem in tdecl.get("members", []):
+        if not isinstance(mem, dict):
+            continue
+        m = _type_member_to_fortran(mem)
+        if m:
+            lines.append(m)
+    lines.append(f"  end type {name}")
+    return "\n".join(lines)
+
+
 def _generate_module_stub(unit: dict) -> str:
     mod_name = unit.get("name", "")
     lines = [f"module {mod_name}"]
@@ -173,11 +243,18 @@ def _generate_module_stub(unit: dict) -> str:
             if u:
                 lines.append("  " + u)
     lines.append("  implicit none")
-    # Module-level variable declarations — the stub .mod must carry them or a
-    # still-Fortran consumer's ``USE mod, ONLY: var`` fails to compile
+    # Module-level variable declarations and derived type definitions — the
+    # stub .mod must carry them or a still-Fortran consumer's
+    # ``USE mod, ONLY: var`` / ``USE mod, ONLY: TYPE(var)`` fails to compile
     # ("Symbol 'err' referenced at (1) not found in module").
     for stmt in unit.get("body", []):
-        if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+        if not isinstance(stmt, dict):
+            continue
+        if stmt.get("__type__") == "TypeDeclaration":
+            t = _type_decl_to_fortran(stmt)
+            if t:
+                lines.append(t)
+        elif stmt.get("__type__") == "Declaration":
             d = _module_decl_to_fortran(stmt)
             if d:
                 lines.append(d)
@@ -339,6 +416,13 @@ def _compile_module_stubs(module_stubs, output_dir, fc, outputs, int8, real8):
     which is on the include path of mixed F/C++ targets consuming deepf2c's
     output directory, so a native Fortran file that ``USE``s the converted
     module resolves it without any build-system rewiring.
+
+    Stubs are compiled in rounds: one converted module's stub may ``USE``
+    another converted module (``gap_module_use_derived_type_transitive``:
+    desc_mod USEs types_mod), so a stub whose dependency .mod is not yet
+    emitted compiles in a later round once the dependency succeeded.  A
+    stub whose dependencies never materialize (unknown module, cyclic
+    USE) stays failed and is reported once at the end.
     """
     if not module_stubs:
         return
@@ -348,27 +432,41 @@ def _compile_module_stubs(module_stubs, output_dir, fc, outputs, int8, real8):
               file=sys.stderr)
         return
     module_flag, flags = _module_stub_flags(fc, int8, real8)
-    for mname in module_stubs:
-        stub_path = os.path.join(output_dir, f"{mname}_stub.f90")
-        obj_path = os.path.join(output_dir, f"{mname}_stub.o")
-        try:
-            subprocess.run(
-                [compiler, "-c", stub_path] + flags +
-                [module_flag, output_dir, "-o", obj_path],
-                check=True, capture_output=True, text=True)
-        except (OSError, subprocess.CalledProcessError) as e:
-            # The stub is a declaration only; a failed compile must not abort
-            # the whole conversion — the Fortran consumer will surface the
-            # missing .mod at build time with a clearer diagnostic.
-            print(f"  [WARN] module stub compile failed for {mname}: {e}",
-                  file=sys.stderr)
-            continue
-        finally:
-            if os.path.exists(obj_path):
-                os.remove(obj_path)
-        mod_path = os.path.join(output_dir, f"{mname}.mod")
-        if os.path.exists(mod_path):
-            outputs.append(mod_path)
+    pending = list(module_stubs)
+    last_err = {}
+    while pending:
+        remaining = []
+        progressed = False
+        for mname in pending:
+            stub_path = os.path.join(output_dir, f"{mname}_stub.f90")
+            obj_path = os.path.join(output_dir, f"{mname}_stub.o")
+            try:
+                subprocess.run(
+                    [compiler, "-c", stub_path] + flags +
+                    [module_flag, output_dir, "-o", obj_path],
+                    check=True, capture_output=True, text=True)
+            except (OSError, subprocess.CalledProcessError) as e:
+                # The stub is a declaration only; a failed compile must not
+                # abort the whole conversion — retried next round in case a
+                # dependency .mod appears, and surfaced at the end if it
+                # never does (the Fortran consumer then reports the missing
+                # .mod at build time with a clearer diagnostic).
+                last_err[mname] = e
+                remaining.append(mname)
+                continue
+            finally:
+                if os.path.exists(obj_path):
+                    os.remove(obj_path)
+            mod_path = os.path.join(output_dir, f"{mname}.mod")
+            if os.path.exists(mod_path):
+                outputs.append(mod_path)
+            progressed = True
+        if not progressed:
+            break
+        pending = remaining
+    for mname in pending:
+        print(f"  [WARN] module stub compile failed for {mname}: {last_err.get(mname, 'unknown error')}",
+              file=sys.stderr)
 
 def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
                              int8, real8, fc, fno_automatic,

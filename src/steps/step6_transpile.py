@@ -3,7 +3,7 @@ Step 6: TRANSPILE — Run the full 40-pass pipeline: parse.json → HIR → CppI
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os, json
+import sys, os, json, shutil, subprocess
 
 import argparse
 from typing import List, Dict
@@ -168,6 +168,73 @@ def _write_module_stubs(module_stubs, output_dir, outputs):
         os.makedirs(os.path.dirname(stub_path), exist_ok=True)
         with open(stub_path, "w") as f: f.write(stub); outputs.append(stub_path)
 
+
+def _module_stub_flags(fc, int8, real8):
+    """Fortran compiler flags for module-stub compilation.
+
+    The ``.mod`` declares the module's INTEGER/REAL kinds, so it must be
+    compiled with the same kind flags as the build's Fortran sources or a
+    still-Fortran consumer mismatches (e.g. "passed INTEGER(8) to
+    INTEGER(4)").  Returns ``(module_dir_flag, flags)``.
+    """
+    if fc == "ifort":
+        flags = (["-i8"] if int8 else []) + (["-r8"] if real8 else [])
+        return "-module", flags
+    flags = ["-fdefault-integer-8"] if int8 else []
+    if real8:
+        # gfortran -r8 promotes DOUBLE PRECISION to 16-byte binary128;
+        # -fdefault-double-8 keeps it at 8 bytes to match f2c_double
+        # (see src/runtime/common.h).
+        flags += ["-fdefault-real-8", "-fdefault-double-8"]
+    return "-J", flags
+
+
+def _compile_module_stubs(module_stubs, output_dir, fc, outputs, int8, real8):
+    """Compile the generated F90 module stubs into Fortran ``.mod`` files.
+
+    A MODULE that is converted to C++ no longer passes through the Fortran
+    compiler, so its ``.mod`` — the declaration form still-Fortran consumers
+    read via ``USE`` — would no longer be emitted and every such consumer
+    fails to compile ("Cannot open module file ... .mod").  The stub written
+    by ``_write_module_stubs`` is the module's Fortran declaration; compiling
+    it here keeps the converted unit's output contract complete for Fortran
+    consumers (the C++ analogue of the ``.mod`` is the generated ``.h``).
+
+    The ``.mod`` lands next to the stub (``<output_dir>/<mname>.mod``),
+    which is on the include path of mixed F/C++ targets consuming deepf2c's
+    output directory, so a native Fortran file that ``USE``s the converted
+    module resolves it without any build-system rewiring.
+    """
+    if not module_stubs:
+        return
+    compiler = shutil.which(fc)
+    if compiler is None:
+        print(f"  [WARN] {fc} not found on PATH — cannot generate module .mod files",
+              file=sys.stderr)
+        return
+    module_flag, flags = _module_stub_flags(fc, int8, real8)
+    for mname in module_stubs:
+        stub_path = os.path.join(output_dir, f"{mname}_stub.f90")
+        obj_path = os.path.join(output_dir, f"{mname}_stub.o")
+        try:
+            subprocess.run(
+                [compiler, "-c", stub_path] + flags +
+                [module_flag, output_dir, "-o", obj_path],
+                check=True, capture_output=True, text=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            # The stub is a declaration only; a failed compile must not abort
+            # the whole conversion — the Fortran consumer will surface the
+            # missing .mod at build time with a clearer diagnostic.
+            print(f"  [WARN] module stub compile failed for {mname}: {e}",
+                  file=sys.stderr)
+            continue
+        finally:
+            if os.path.exists(obj_path):
+                os.remove(obj_path)
+        mod_path = os.path.join(output_dir, f"{mname}.mod")
+        if os.path.exists(mod_path):
+            outputs.append(mod_path)
+
 def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
                              int8, real8, fc, fno_automatic,
                              stop_after=None, pass_filter=None,
@@ -309,6 +376,10 @@ def run_transpile(work_dir, output_dir,
 
     # ── Module stubs (generated from AST BEFORE pipeline ran) ──
     _write_module_stubs(module_stubs, output_dir, outputs)
+
+    # ── Module .mod files (compile the stubs so still-Fortran consumers of a
+    # converted MODULE can resolve it via USE) ──
+    _compile_module_stubs(module_stubs, output_dir, fc, outputs, int8, real8)
 
     result = {"files": result_files, "shared": shared,
               "diagnostics": dc.to_json()}

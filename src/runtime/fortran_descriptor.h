@@ -247,6 +247,36 @@ struct fortran_array {
     // through the descriptor's own lbound/stride fields so any valid
     // descriptor (incl. one ALLOCATEd by native Fortran) maps to the same
     // element order a contiguous Fortran temporary would have.
+
+    // ── F90 POINTER array binding: p => target → p.bind_to(target) ──
+    // A module ALLOCATABLE/POINTER (deferred-shape) array's linker symbol is
+    // a compiler descriptor, and its C++ view is this mirror.  Fortran
+    // pointer assignment re-points the descriptor at the target's storage:
+    // the descriptor is rebuilt from the target's contiguous data exactly
+    // like from_contiguous (same field layout / ABI), so a native-Fortran
+    // consumer addresses elements identically after the bind.  The target is
+    // either an ``f2c::arr<T, N>`` (local / converted array) or a flat C
+    // array (a module explicit-shape array — ``T name[N]``, no ``.data()``);
+    // both provide their element count structurally, never by name.
+    template <int N>
+    void bind_to(arr<T, N>& target) {
+        ptrdiff_t extents[Rank];
+        ptrdiff_t lbs[Rank];
+        for (int k = 0; k < Rank; ++k) {
+            extents[k] = target.extent(k);
+            lbs[k] = 1;
+        }
+        *this = from_contiguous(target.data(), extents, lbs);
+    }
+    template <int N>
+    void bind_to(T (&target)[N]) {
+        static_assert(Rank == 1,
+                      "flat C array bind_to only defined for rank-1 targets");
+        ptrdiff_t extents[Rank] = {N};
+        ptrdiff_t lbs[Rank] = {1};
+        *this = from_contiguous(target, extents, lbs);
+    }
+
     arr<T, Rank> to_arr() const {
         std::array<int, Rank> dims;
         for (int k = 0; k < Rank; ++k) dims[k] = static_cast<int>(_extent(k));

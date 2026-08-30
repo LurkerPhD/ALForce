@@ -785,9 +785,9 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     # same symbol.  A child-local declaration of the same name shadows the
     # module variable (lookup_current resolves it first) and must keep its
     # bare identifier.
-    own_mod = ctx.own_module_vars.get(name)
-    if own_mod and ctx.global_symbols.lookup_current(name) is None:
-        return CppVariableRef(name=name, module_name=own_mod)
+    own_ref = _own_module_var_ref(name, ctx)
+    if own_ref is not None:
+        return own_ref
 
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).
@@ -846,6 +846,30 @@ def _cpp_var_ref(name, ctx) -> Optional[CppVariableRef]:
     sym = ctx.global_symbols.get(name)
     if sym and sym.cpp_name:
         return CppVariableRef(name=sym.cpp_name)
+    return None
+
+
+def _own_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
+    """Mangled reference to an own-module PUBLIC variable, or None.
+
+    A CONTAINS child of the defining module references its own PUBLIC module
+    variables through host association; those are DEFINED under the
+    Fortran-mangled symbol (F2C_ABI_MODULE(mod, var) — see
+    LowerToCppIRPass._lower_module_body), so the reference must render the
+    same symbol.  A child-local declaration of the same name shadows the
+    module variable (lookup_current resolves it first) and returns None so
+    the caller keeps the bare identifier.
+
+    This is the single own-module authority: every own-module reference
+    path — scalar (``_lower_variable_ref``), array subscript
+    (``_lower_array_ref``), and pointer assignment (stmt_hir's
+    ``_own_module_ref_or_ident``) — reads the same ``own_module_vars`` map
+    plus the scoped symbol table, so definition and reference can never
+    diverge on the mangled symbol.
+    """
+    own_mod = ctx.own_module_vars.get(name)
+    if own_mod and ctx.global_symbols.lookup_current(name) is None:
+        return CppVariableRef(name=name, module_name=own_mod)
     return None
 
 
@@ -1213,6 +1237,21 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
         ctx.parent_unit_name, ctx.global_symbols)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         return _lower_external_module_array(ext_info, indices)
+
+    # ── Own-module array (host association) ──
+    # A CONTAINS child of the defining module references its own PUBLIC
+    # module arrays through host association; those are DEFINED under the
+    # Fortran-mangled symbol (F2C_ABI_MODULE(mod, var) — see
+    # LowerToCppIRPass._lower_module_body), so the subscript must render the
+    # same symbol.  The C++ shape (descriptor vs flat C array) follows the
+    # module variable's cpp_type exactly like the external-module path, so
+    # both reuse _lower_external_module_array's mangled-reference logic —
+    # the only difference is which authority names the module.
+    own_ref = _own_module_var_ref(name, ctx)
+    if own_ref is not None:
+        return _lower_external_module_array(
+            {"name": own_ref.name, "module": own_ref.module_name,
+             "cpp_type": sym.cpp_type, "is_parameter": False}, indices)
 
     # ── Vector subscript ──
     # a(idx) where idx is itself an array variable → f2c::vector_subscript(a, idx)

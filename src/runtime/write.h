@@ -2803,6 +2803,37 @@ struct write_builder {
         return *this;
     }
 
+    // ── operator, for f2c::fortran_array (module ALLOCATABLE/POINTER
+    // descriptor view) ──
+    // A module deferred-shape array's linker symbol is a compiler descriptor
+    // whose C++ view is f2c::fortran_array<T, N> (fortran_descriptor.h is
+    // included before write.h).  Elements are addressed through the
+    // descriptor's own 1-based operator() — the ONLY element accessor the
+    // view exposes (a native-Fortran descriptor carries lbound/stride, so
+    // flat data()/[] indexing would be wrong) — iterating its runtime
+    // size().  This mirrors the f2c::arr/ptr_array whole-array writes above.
+    template<typename T, int N>
+    write_builder& operator,(const f2c::fortran_array<T, N>& farr) {
+        if (!fp || _suppressed) return *this;
+        ptrdiff_t _n = farr.size();
+        if (is_unformatted) {
+            _unformatted_begin_record();
+            for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
+                _unf_append_bytes(&farr(_i), sizeof(T));
+            }
+        } else if (fmt) {
+            for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
+                write_one_fmt(farr(_i));
+            }
+        } else {
+            for (ptrdiff_t _i = 1; _i <= _n; ++_i) {
+                write_one_default(farr(_i));
+            }
+            prev_char = is_fstring<T>::value;
+        }
+        return *this;
+    }
+
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     write_builder& operator,(const f2c::ptr_array<T>& parr) {

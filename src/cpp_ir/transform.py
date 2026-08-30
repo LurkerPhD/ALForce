@@ -192,10 +192,16 @@ _LOC_RUNTIME_NAMES = (_runtime_name("LOC"),)
 _MALLOC_RUNTIME_NAMES = (_runtime_name("MALLOC"),)
 
 
-def match_loc_assignment(expr: CppExpression) -> Optional[Tuple[str, str]]:
+def match_loc_assignment(expr: CppExpression) -> Optional[Tuple[str, str, str]]:
     """Match ``name = f2c::loc(var)`` in a structured CppIR expression.
 
-    Returns ``(lhs_name, rhs_name)`` or ``None``.
+    Returns ``(lhs_name, rhs_name, rhs_module)`` or ``None``.  ``rhs_module``
+    is the loc target's parent module when the lowering already resolved it
+    to an own-module / external-module PUBLIC variable (the reference is the
+    Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` symbol); a bare local
+    variable has an empty module.  The rewrite must keep this — a mangled
+    target can never be rebuilt from the bare name (the module symbol, not
+    the identifier, is the object the Cray pointer must alias).
     """
     if not isinstance(expr, CppBinaryOp) or expr.op != _ASSIGN_OP:
         return None
@@ -205,7 +211,8 @@ def match_loc_assignment(expr: CppExpression) -> Optional[Tuple[str, str]]:
             and rhs.name in _LOC_RUNTIME_NAMES
             and len(rhs.args) == 1
             and isinstance(rhs.args[0], CppVariableRef)):
-        return (expr.left.name.lower(), rhs.args[0].name.lower())
+        t = rhs.args[0]
+        return (expr.left.name.lower(), t.name.lower(), t.module_name)
     return None
 
 
@@ -695,13 +702,13 @@ def fixup_function_body(gs, body: List[CppStatement],
     if not body:
         return
 
-    # Phase 1: collect loc_targets (ptr_name → target_name)
+    # Phase 1: collect loc_targets (ptr_name → (target_name, target_module))
     loc_targets: dict = {}
     for s in body:
         if isinstance(s, CppExprStmt):
             m = match_loc_assignment(s.expr_obj)
             if m:
-                loc_targets[m[0]] = m[1]
+                loc_targets[m[0]] = (m[1], m[2])
 
     ptr_to_pointee = {pn: n for n, pn in cray_entries}
 
@@ -968,33 +975,58 @@ def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
         if isinstance(s, CppExprStmt):
             m = match_loc_assignment(s.expr_obj)
             if m and m[0] == ptr_name.lower():
-                loc_indices.append((i, m[1]))
+                loc_indices.append((i, m[1], m[2]))
 
     if is_scalar:
-        for idx, loc_target in loc_indices:
-            rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target)
+        for idx, loc_target, loc_module in loc_indices:
+            rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target, loc_module)
         replace_pointee_refs_in_body(gs, body, safe_pointee, safe_ptr)
         return
 
-    for idx, loc_target in reversed(loc_indices):
-        rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target)
+    for idx, loc_target, loc_module in reversed(loc_indices):
+        rewrite_loc_expr(gs, body[idx], safe_ptr, loc_target, loc_module)
         set_ptr_stmt = build_pointee_set_ptr(gs, safe_pointee, safe_ptr)
         if set_ptr_stmt:
             body.insert(idx + 1, set_ptr_stmt)
 
 
-def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
+def rewrite_loc_expr(gs, s, safe_ptr, loc_target, loc_module="") -> None:
     """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast."""
-    safe_target = _safe_ident(loc_target)
+    target_ref = CppVariableRef(name=loc_target, module_name=loc_module)
     target_is_array = is_target_array(gs, loc_target)
-    inner_expr = (CppDataRef(inner=CppVariableRef(name=safe_target))
-                  if target_is_array
-                  else CppAddrOf(inner=CppVariableRef(name=safe_target)))
+    if target_is_array:
+        # A module explicit-shape array is flat column-major storage (bare
+        # C array, ``extern T F2C_ABI_MODULE(mod, name)[N]`` — no ``.data()``
+        # member): the array name itself decays to the data pointer.  The
+        # descriptor-vs-flat decision is the SAME structural discriminator
+        # the lowering's descriptor path uses (``is_assumed_shape`` on the
+        # symbol's cpp_type — never the rendered name); a bare local
+        # f2c::arr carries no module and needs ``.data()``.
+        if loc_module and not _symbol_is_descriptor_view(gs, loc_target):
+            inner_expr = target_ref
+        else:
+            inner_expr = CppDataRef(inner=target_ref)
+    else:
+        inner_expr = CppAddrOf(inner=target_ref)
     s.expr_obj = CppBinaryOp(
         left=CppVariableRef(name=safe_ptr),
         op=" = ",
         right=CppReinterpretCast(target_type=int_type_name(8),
                                  inner=inner_expr))
+
+
+def _symbol_is_descriptor_view(gs, name: str) -> bool:
+    """True when *name*'s symbol is the native-Fortran descriptor view.
+
+    The structural counterpart of lowering's ``is_descriptor_view`` (a
+    deferred-shape ``CppArrayType`` — ALLOCATABLE/POINTER module array): the
+    symbol's cpp_type carries ``is_assumed_shape``, the same single
+    discriminator ModuleUsePass records.  cpp_ir must not import lowering
+    (layer rule), so the predicate is re-stated here on the CppIR type.
+    """
+    sym = gs.lookup_flat(name.lower())
+    cat = getattr(sym, 'cpp_type', None)
+    return isinstance(cat, CppArrayType) and bool(cat.is_assumed_shape)
 
 
 def fixup_malloc_pointer(gs, body: list, safe_ptr: str,

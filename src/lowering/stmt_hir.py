@@ -2220,8 +2220,14 @@ def _lower_hir_pointer_assign(stmt, ctx: LowerContext) -> Optional[List[CppState
     tsafe = tsym.cpp_name if tsym and tsym.cpp_name else _safe_array_name(tname)
     psym = gs.get(pname.lower())
     if _pointer_is_array(psym):
+        # LHS pointer and RHS target may both be own-module PUBLIC variables
+        # (host association in a CONTAINS child — defined under the
+        # Fortran-mangled F2C_ABI_MODULE symbol), so build both references
+        # through the same own-module authority _lower_variable_ref uses.
+        p_ref = _own_module_ref_or_ident(pname, ctx, safe_p)
+        t_ref = _own_module_ref_or_ident(tname, ctx, tsafe)
         return _lower_array_ptr_bind(
-            stmt, ctx, _safe_ident(pname), tsafe, tsym)
+            stmt, ctx, p_ref, t_ref, tsym)
     if tsym and tsym.is_array:
         return _lower_ptr_to_array(safe_p, tsafe)
     if tsym and tsym.is_f90_pointer:
@@ -2242,6 +2248,24 @@ def _fallback_ptr_assign(safe_p, target_expr) -> List[CppStatement]:
         right=CppAddrOf(inner=target_expr)))]
 
 
+def _own_module_ref_or_ident(name: str, ctx: LowerContext,
+                             fallback: str) -> CppExpression:
+    """Reference *name* as an own-module variable or a plain identifier.
+
+    Delegates the own-module decision to the single authority
+    ``_own_module_var_ref`` (the same helper ``_lower_variable_ref`` and
+    ``_lower_array_ref`` consume — see expr_hir.py), so the pointer
+    assignment path can never diverge from scalar/array references on how an
+    own-module PUBLIC variable is spelled.  A child-local declaration
+    shadows the module variable and keeps the bare identifier.
+    """
+    from src.lowering.expr_hir import _own_module_var_ref
+    ref = _own_module_var_ref(name, ctx)
+    if ref is not None:
+        return ref
+    return CppVariableRef(name=fallback)
+
+
 def _pointer_is_array(psym) -> bool:
     """True when a pointer symbol is an ``arr<T,N>`` or ``ptr_array<T>`` type."""
     if psym is None or psym.cpp_type is None:
@@ -2253,8 +2277,16 @@ def _pointer_is_array(psym) -> bool:
         isinstance(psym.cpp_type, _CTplType) and psym.cpp_type.kind == _KPA)
 
 
-def _lower_array_ptr_bind(stmt, ctx, safe_p, tsafe, tsym) -> List[CppStatement]:
-    """Lower an array-pointer assignment: ``p => target`` → bind_to/bind_slice."""
+def _lower_array_ptr_bind(stmt, ctx, p_ref: CppExpression,
+                          t_ref: CppExpression, tsym) -> List[CppStatement]:
+    """Lower an array-pointer assignment: ``p => target`` → bind_to/bind_slice.
+
+    ``p_ref``/``t_ref`` are the lowered pointer and target references — each
+    may carry ``module_name`` for an own-module PUBLIC variable (host
+    association), so the member call is built as a structured
+    ``CppMethodCall`` rather than a string-concatenated ``p.bind_to`` (a
+    mangled base can never appear in a bare identifier).
+    """
     if stmt.is_array and stmt.array_bounds and len(stmt.array_bounds) >= 2:
         # Array pointer to array slice: p => a(lo:hi) → p.bind_slice(a, {lo, hi}).
         lo_expr = lower_expr(stmt.array_bounds[0], ctx) \
@@ -2270,12 +2302,11 @@ def _lower_array_ptr_bind(stmt, ctx, safe_p, tsafe, tsym) -> List[CppStatement]:
             from src.cpp_ir.expressions import CppInitializerList
             if lo_expr is None:
                 lo_expr = CppLiteral(value="1")
-            return [CppExprStmt(expr_obj=CppFunctionCall(
-                name=f"{safe_p}.bind_slice",
-                args=[CppVariableRef(name=tsafe),
-                      CppInitializerList(elements=[lo_expr, hi_expr])]))]
-    return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=f"{safe_p}.bind_to", args=[CppVariableRef(name=tsafe)]))]
+            return [CppExprStmt(expr_obj=CppMethodCall(
+                target=p_ref, method="bind_slice",
+                args=[t_ref, CppInitializerList(elements=[lo_expr, hi_expr])]))]
+    return [CppExprStmt(expr_obj=CppMethodCall(
+        target=p_ref, method="bind_to", args=[t_ref]))]
 
 
 def _lower_ptr_to_array(safe_p, tsafe) -> List[CppStatement]:

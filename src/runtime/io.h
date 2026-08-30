@@ -553,6 +553,12 @@ struct read_builder {
     char _record_buf[1024];
     int _record_offset = 0;
     int _record_len = 0;               // actual bytes in _record_buf (trailing newline excluded)
+    // Did the LAST sequential record read consume its terminating '\n'?
+    // True when the read stopped at a newline (position already past the
+    // record boundary); false when it stopped mid-record (record longer
+    // than _record_buf, or EOF-terminated).  The destructor's record-
+    // boundary look-ahead may only run in the false case — see ~read_builder().
+    bool _record_ended_with_nl = false;
 
     // ── BN/BZ blank mode and P-scale factor ──
     int _blank_mode = 0;             // 0=default, 1=BN (blanks nullified), 2=BZ (blanks as zeros)
@@ -613,6 +619,7 @@ struct read_builder {
           item_index(other.item_index), n_specs(other.n_specs), specs_parsed(other.specs_parsed),
           _record_offset(other._record_offset), _record_len(other._record_len),
           _blank_mode(other._blank_mode), _scale_factor(other._scale_factor),
+          _record_ended_with_nl(other._record_ended_with_nl),
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
@@ -648,6 +655,7 @@ struct read_builder {
             _record_len = other._record_len;
             _blank_mode = other._blank_mode;
             _scale_factor = other._scale_factor;
+            _record_ended_with_nl = other._record_ended_with_nl;
             _unformatted_rec_data_size = other._unformatted_rec_data_size;
             _unformatted_rec_start_pos = other._unformatted_rec_start_pos;
             _unformatted_rec_marker_read = other._unformatted_rec_marker_read;
@@ -856,6 +864,7 @@ struct read_builder {
                 _record_buf[n++] = (char)c;
             }
             _record_buf[n] = '\0';
+            _record_ended_with_nl = saw_nl;
             // Advance past the record INCLUDING its newline (fgetc consumes
             // the '\n'; pread must too).
             units().set_adopted_read_offset(unit_num, off + n + (saw_nl ? 1 : 0));
@@ -870,12 +879,15 @@ struct read_builder {
         }
         int n = 0;
         int c;
+        bool saw_nl = false;
         while (n < (int)sizeof(_record_buf) - 1) {
             c = fgetc(fp);
-            if (c == EOF || c == '\n') break;
+            if (c == EOF) break;
+            if (c == '\n') { saw_nl = true; break; }
             _record_buf[n++] = (char)c;
         }
         _record_buf[n] = '\0';
+        _record_ended_with_nl = saw_nl;
         return n;
     }
     // Read and discard one record (for READ with no data items).
@@ -1689,21 +1701,33 @@ struct read_builder {
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                     clearerr(fp);
                 } else {
-                    // Look ahead one character: if the record ended exactly
-                    // here, drop the '\n' consumed by the record read; if a
-                    // data character follows, rewind so the next READ sees it.
+                    // The record-boundary probe below exists ONLY for
+                    // records whose read stopped mid-record (longer than
+                    // _record_buf) or at EOF: those reads did NOT consume
+                    // the record's '\n', so one character must be probed to
+                    // tell "record ends here" ('\n' → consume it) from
+                    // "record continues" (data → rewind).  When the last
+                    // record read ended at its own newline
+                    // (_record_ended_with_nl), the position is ALREADY past
+                    // the record boundary — probing here reads the FIRST
+                    // character of the NEXT record.  For a blank next
+                    // record that probe consumes the whole blank record
+                    // (its '\n'), and a following BACKSPACE then rewinds
+                    // to the wrong record (gap_read_lookahead_blank_line).
                     // The rewind must restore the UNDERLYING kernel offset,
                     // not just stdio's pushback: unit_manager's shared-fd
                     // adopt path (dup + fdopen + setbuf(NULL)) has no stdio
                     // buffer, so ungetc() leaves the shared file offset
                     // advanced and desyncs a Fortran runtime that continues
                     // reading the same descriptor.
-                    int c = fgetc(fp);
-                    if (c == EOF) {
-                        clearerr(fp);
-                    } else if (c != '\n') {
-                        if (fseeko(fp, -1, SEEK_CUR) != 0)
-                            ungetc(c, fp);
+                    if (!_record_ended_with_nl) {
+                        int c = fgetc(fp);
+                        if (c == EOF) {
+                            clearerr(fp);
+                        } else if (c != '\n') {
+                            if (fseeko(fp, -1, SEEK_CUR) != 0)
+                                ungetc(c, fp);
+                        }
                     }
                 }
             }

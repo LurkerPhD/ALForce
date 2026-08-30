@@ -1192,7 +1192,17 @@ class LowerToCppIRPass(Pass):
         # stays in the module's own .cpp, invisible to every other TU.
         visibility = (ctx.module_visibility or {}).get(name, {})
 
-        data_inits = self._collect_module_data_inits(hu)
+        # Establish the module's per-unit lowering context.  Module bodies
+        # are handled outside _enter_unit_context (no executable body), but
+        # the module-global DATA lowering still renders values through
+        # lower_expr (KIND suffixes, REAL width, CHAR escapes), which reads
+        # the per-unit context — without this the stale context of the
+        # previously lowered unit would leak in.  A module is no unit's
+        # child, so its host-association parent name is empty.
+        self._init_unit_context(hu, ctx, hu.file_id)
+        self._current_parent_unit_name = ''
+
+        data_inits = self._collect_module_data_inits(hu, mv_list)
 
         # A PUBLIC module variable is the module's ABI surface: any unit that
         # USE-associates it — a converted C++ TU (via external_module_use) or
@@ -1240,7 +1250,7 @@ class LowerToCppIRPass(Pass):
                 cpp_type, ctx.external_module_use, hu.file_id, name,
                 symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
-                mv_info.get("init_value"), data_inits, vname)
+                mv_info.get("init_value"), data_inits, vname, cpp_type)
             is_private = visibility.get(vname, "public") == "private"
             # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
             # static identifier (module-internal linkage).
@@ -1282,27 +1292,57 @@ class LowerToCppIRPass(Pass):
             mod_funcs[-1].comment = f"end namespace {name}"
         return mod_funcs
 
-    @staticmethod
-    def _collect_module_data_inits(hu) -> dict:
-        """Collect DATA initial values from a module body."""
+    def _collect_module_data_inits(self, hu, mv_list) -> dict:
+        """Collect DATA initial values from a module body.
+
+        Scalar pairs keep their original Fortran value string.  Whole-array
+        pairs (``pair.array_values``) reuse the array-DATA collector so the
+        full value list lands in a ``{flat position: rendered value}`` map —
+        the same per-position format the SAVE/EQUIV array paths produce,
+        later expanded by ``build_array_static_init_list`` (the shared
+        CppIR authority).  Pairs that cannot be expressed as a compile-time
+        static initializer fall back to the original scalar behavior.
+        """
         from src.hir.nodes import HirDataStmt
         data_inits = {}
+        type_by_name = {str(mv.get("name", "")).lower(): mv.get("cpp_type")
+                        for mv in mv_list}
         for stmt in hu.body:
             if isinstance(stmt, HirDataStmt):
                 for pair in stmt.pairs:
                     target_low = pair.target.lower()
                     target_base = target_low.split('(')[0] \
                         if '(' in target_low else target_low
-                    if pair.value is not None \
+                    collected = None
+                    if (pair.array_values or (pair.value is not None
+                                              and '(' in target_low)):
+                        # Whole-array / discrete-element DATA: collect
+                        # position → value like the SAVE-array path.
+                        cpp_type = type_by_name.get(target_base)
+                        if isinstance(cpp_type, CppArrayType):
+                            collected = self._collect_array_data_pair(
+                                pair, target_base, cpp_type)
+                    if collected is not None:
+                        data_inits.setdefault(target_base, {}).update(
+                            collected)
+                    elif pair.value is not None \
                             and hasattr(pair.value, 'value'):
                         data_inits[target_base] = str(pair.value.value)
         return data_inits
 
-    def _module_global_init_str(self, init_val, data_inits, vname) -> Optional[str]:
+    def _module_global_init_str(self, init_val, data_inits, vname,
+                                cpp_type=None) -> Optional[str]:
         """Resolve a module global's init string (DATA or declaration value)."""
         from src.hir.nodes import HirArrayConstructor
         init_str = data_inits.get(vname)
         if init_str is not None:
+            if isinstance(init_str, dict):
+                # Whole-array DATA values: expand to a brace-enclosed
+                # initializer list via the shared CppIR authority (the same
+                # helper the SAVE/EQUIV array-DATA paths use), so holes
+                # zero-init and CHARACTER elements value-init correctly.
+                from src.cpp_ir.transform import build_array_static_init_list
+                return build_array_static_init_list(cpp_type, init_str)
             return init_str
         if init_val is None:
             return None

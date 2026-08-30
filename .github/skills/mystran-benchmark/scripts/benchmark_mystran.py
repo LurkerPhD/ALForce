@@ -154,6 +154,7 @@ def _numclose(gen_line: str, base_line: str, rtol: float = 0.05,
 _DISP_TITLES = {"DISPLACEMENTS"}
 _FORCE_TITLES = {"SPCFORCES", "MPCFORCES", "APPLIEDFORCES"}
 _EIGENVECTOR_TITLES = {"EIGENVECTOR"}
+_EIGENVAL_TITLES = {"REALEIGENVALUES"}
 _STRESS_TITLES = {
     "ELEMENTSTRESSESINLOCALELEMENTCOORDINATESYSTEM",
     "ELEMENTSTRESSESINMATERIALCOORDINATESYSTEM",
@@ -163,7 +164,14 @@ _STRAIN_TITLES = {
     "ELEMENTSTRAINSINMATERIALCOORDINATESYSTEM",
 }
 _TABLE_TITLES = (_DISP_TITLES | _FORCE_TITLES | _EIGENVECTOR_TITLES
-                 | _STRESS_TITLES | _STRAIN_TITLES)
+                 | _EIGENVAL_TITLES | _STRESS_TITLES | _STRAIN_TITLES)
+
+# ``FOR ELEMENT TYPE X`` lines switch the element-type context inside a
+# stress/strain table.  filter_lines collapses runs of whitespace to a
+# single space, so the spaced title ``F O R   E L E M E N T   T Y P E
+# B A R`` becomes ``F O R E L E M E N T T Y P E B A R`` (single space
+# between every letter).  Match that, then normalize away all spaces.
+_ELEMTYPE_RE = re.compile(r"\bF O R E L E M E N T T Y P E (.+)")
 
 # Components below this magnitude are treated as theoretical zeros whose
 # relative error is meaningless; they are compared on absolute value.
@@ -285,16 +293,71 @@ def _extract_quad4_stress_fields(line: str) -> list[float] | None:
     return None
 
 
-def _row_phys_fields(table: str, line: str) -> list[float] | None:
+def _extract_bar_stress_fields(line: str) -> list[float] | None:
+    """Extract physical stress columns from a BAR element-stress row.
+
+    Data row layout: ``id SA1 SA2 SA3 SA4 Axial SA-Max SA-Min`` (8
+    tokens, id + 7 stresses).  Summary row ``MAX* : <7 physical>
+    <M.S.-T>`` has the margin-of-safety appended — skip it.  The margin
+    is a derived ratio, not a stress.
+    """
+    toks = line.split()
+    if not toks:
+        return None
+    t0 = toks[0]
+    if t0 in ("MAX*", "MIN*", "ABS*"):
+        # MAX* : <7 physical> <M.S.>  (t[0]=MAX*, t[1]=:)
+        if len(toks) < 10:
+            return None
+        try:
+            return [float(t) for t in toks[2:9]]
+        except ValueError:
+            return None
+    if t0.lstrip("+-").isdigit() and len(toks) in (8, 9):
+        # id SA1 SA2 SA3 SA4 Axial SA-Max SA-Min [M.S.-T]
+        try:
+            return [float(t) for t in toks[1:8]]
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_eigenval_fields(line: str) -> list[float] | None:
+    """Extract physical eigenvalue columns from a REAL EIGENVALUES row.
+
+    Row layout: ``MODE ORDER EIGENVALUE RADIANS CYCLES GEN-MASS
+    GEN-STIFFNESS``.  MODE/ORDER are row identifiers — skip them.
+    """
+    toks = line.split()
+    if len(toks) < 7:
+        return None
+    if toks[0].lstrip("+-").isdigit() and toks[1].lstrip("+-").isdigit():
+        try:
+            return [float(t) for t in toks[2:7]]
+        except ValueError:
+            return None
+    return None
+
+
+def _row_phys_fields(table: str, line: str, elemtype: str = "") -> list[float] | None:
     """Return the physical fields to compare for *line* in *table*."""
     if table in _DISP_TITLES or table in _FORCE_TITLES or table in _EIGENVECTOR_TITLES:
         return _extract_disp_fields(line)
+    if table in _EIGENVAL_TITLES:
+        return _extract_eigenval_fields(line)
     if table in _STRESS_TITLES or table in _STRAIN_TITLES:
+        if "BAR" in elemtype:
+            return _extract_bar_stress_fields(line)
+        # ROD stress rows have blank safety-margin fields that collapse
+        # under whitespace folding, so their token layout is unstable —
+        # leave them to the _numclose fallback (the margin is a fixed
+        # value, not prone to wobble).
         return _extract_quad4_stress_fields(line)
     return None
 
 
-def _line_matches(gen_line: str, base_line: str, rtol: float, table: str) -> bool:
+def _line_matches(gen_line: str, base_line: str, rtol: float, table: str,
+                  elemtype: str = "") -> bool:
     """Fuzzy-compare two lines within a result table.
 
     If the table has a physical-column extractor, both lines are reduced
@@ -304,8 +367,8 @@ def _line_matches(gen_line: str, base_line: str, rtol: float, table: str) -> boo
     """
     if gen_line == base_line:
         return True
-    gf = _row_phys_fields(table, gen_line)
-    bf = _row_phys_fields(table, base_line)
+    gf = _row_phys_fields(table, gen_line, elemtype)
+    bf = _row_phys_fields(table, base_line, elemtype)
     if gf is not None and bf is not None:
         return _physclose(gf, bf, rtol)
     return _numclose(gen_line, base_line, rtol)
@@ -316,10 +379,13 @@ def compare_outputs(gen_text: str, base_text: str,
     gl = filter_lines(gen_text)
     bl = filter_lines(base_text)
     diffs: list[tuple] = []
-    # Track the current result table (set by title lines) so each data
-    # row is compared through its table's physical-column extractor.
+    # Track the current result table (set by title lines) and the
+    # current element type (set by ``FOR ELEMENT TYPE X`` lines) so each
+    # data row is compared through its table's physical-column extractor.
     gen_table: str | None = None
     base_table: str | None = None
+    gen_elemtype = ""
+    base_elemtype = ""
     for i in range(max(len(gl), len(bl))):
         if i >= len(gl):
             diffs.append((i, "(missing)", bl[i]))
@@ -334,10 +400,19 @@ def compare_outputs(gen_text: str, base_text: str,
             gen_table = tid_g
         if tid_b is not None:
             base_table = tid_b
+        # Element-type context updates from either side.  Normalize away
+        # the spaces between letters (``B A R`` -> ``BAR``).
+        m_g = _ELEMTYPE_RE.search(g)
+        m_b = _ELEMTYPE_RE.search(b)
+        if m_g:
+            gen_elemtype = re.sub(r"\s+", "", m_g.group(1))
+        if m_b:
+            base_elemtype = re.sub(r"\s+", "", m_b.group(1))
         # Use the common table context if both sides agree on one;
         # otherwise fall back to no extractor.
         table = gen_table if gen_table == base_table else None
-        if g != b and not _line_matches(g, b, rtol, table):
+        elemtype = gen_elemtype if gen_elemtype == base_elemtype else ""
+        if g != b and not _line_matches(g, b, rtol, table, elemtype):
             diffs.append((i, g, b))
         if len(diffs) >= 20:
             diffs.append((None, "...", f"({max(len(gl), len(bl)) - i - 1} more lines)"))
@@ -392,59 +467,85 @@ def _selftest() -> bool:
     stress difference on a real magnitude still fails, while a near-zero
     component within the absolute tolerance passes.
     """
-    # A table-title line that switches compare_outputs into the element-
-    # stress table context, so the GRD/continuation rows below are run
-    # through the physical-column extractor.
+    # Table-title + element-type lines that switch compare_outputs into
+    # the right physical-column extractor.
     stress_title = ("E L E M E N T   S T R E S S E S   I N   L O C A L   "
-                    "E L E M E N T   C O O R D I N A T E   S Y S T E M")
+                    "E L E M E N T   C O O R D I N A T E   S Y S T E M\n"
+                    "F O R   E L E M E N T   T Y P E   Q U A D 4")
+    bar_title = ("E L E M E N T   S T R E S S E S   I N   L O C A L   "
+                 "E L E M E N T   C O O R D I N A T E   S Y S T E M\n"
+                 "F O R   E L E M E N T   T Y P E   B A R")
+    eigen_title = "R E A L   E I G E N V A L U E S"
+    # (label, prefix, gen_row, base_row, expect_pass)
     cases = [
-        # (label, gen_row, base_row, expect_pass)
-        ("GRD angle diff (exclude)", (
+        ("GRD angle diff (exclude)", stress_title, (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "18.34 1.67940E-05 3.85522E-06 1.52367E-05 "
             "0.00000E+00 0.00000E+00 0.3E+03(2)"),
             ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 1.52367E-05 "
              "0.00000E+00 0.00000E+00 0.3E+03(2)"), True),
-        ("continuation angle diff (exclude)", (
+        ("continuation angle diff (exclude)", stress_title, (
             "5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "18.34 1.67940E-05 3.85522E-06 1.52367E-05"),
             ("5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 1.52367E-05"), True),
-        ("CENTER angle diff (exclude)", (
+        ("CENTER angle diff (exclude)", stress_title, (
             "2 CENTER -5.000E-03 -2.84985E-07 -1.78814E-06 3.27826E-07 "
             "11.78 -2.16600E-07 -1.85652E-06 1.75826E-06 "
             "0.00000E+00 0.00000E+00"),
             ("2 CENTER -5.000E-03 -3.70666E-07 -1.78814E-06 2.23517E-07 "
              "8.75 -3.36256E-07 -1.82255E-06 1.67986E-06 "
              "0.00000E+00 0.00000E+00"), True),
-        ("physical stress diff (keep)", (
+        ("physical stress diff (keep)", stress_title, (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "15.79 1.67940E-05 3.85522E-06 9.99999E+00 "
             "0.00000E+00 0.00000E+00 0.3E+03(2)"),
             ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 1.00000E-05 "
              "0.00000E+00 0.00000E+00 0.3E+03(2)"), False),
-        ("near-zero d>tol (keep)", (
+        ("near-zero d>tol (keep)", stress_title, (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "15.79 1.67940E-05 3.85522E-06 1.00000E+00 "
             "0.00000E+00 0.00000E+00 0.3E+03(2)"),
             ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 0.00000E+00 "
              "0.00000E+00 0.00000E+00 0.3E+03(2)"), False),
-        ("real phys within rtol (exclude)", (
+        ("real phys within rtol (exclude)", stress_title, (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "15.79 1.67940E-05 3.85522E-06 5.10000E+02 "
             "0.00000E+00 0.00000E+00 0.3E+03(2)"),
             ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 5.00000E+02 "
              "0.00000E+00 0.00000E+00 0.3E+03(2)"), True),
+        ("BAR margin-of-safety diff (exclude)", bar_title, (
+            "MAX* : -8.697565E+02 2.027083E+03 8.697565E+02 "
+            "-2.027083E+03 1.338525E+01 2.040468E+03 -2.013698E+03 "
+            "-1.00E+00"),
+            ("MAX* : -8.697565E+02 2.027083E+03 8.697565E+02 "
+             "-2.027083E+03 1.338525E+01 2.040468E+03 -2.013698E+03 "
+             "9.99E+10"), True),
+        ("BAR physical stress diff (keep)", bar_title, (
+            "1 -8.697565E+02 2.027083E+03 8.697565E+02 -2.027083E+03 "
+            "1.338525E+01 2.040468E+03 -2.013698E+03"),
+            ("1 -8.697565E+02 2.027083E+03 8.697565E+02 -2.027083E+03 "
+             "1.338525E+01 9.990000E+03 -2.013698E+03"), False),
+        ("eigenvalue mode/order diff (exclude)", eigen_title, (
+            "1 1 4.509067E+03 6.714959E+01 1.068719E+01 "
+            "6.800571E-04 3.066423E+00"),
+            ("1 2 4.509067E+03 6.714959E+01 1.068719E+01 "
+             "6.800571E-04 3.066423E+00"), True),
+        ("eigenvalue physical diff (keep)", eigen_title, (
+            "1 1 4.509067E+03 6.714959E+01 1.068719E+01 "
+            "6.800571E-04 3.066423E+00"),
+            ("1 1 9.990000E+06 6.714959E+01 1.068719E+01 "
+             "6.800571E-04 3.066423E+00"), False),
     ]
     ok = True
-    for label, gen_row, base_row, expect_pass in cases:
+    for label, prefix, gen_row, base_row, expect_pass in cases:
         match, diffs = compare_outputs(
-            stress_title + "\n" + gen_row + "\nEND\n",
-            stress_title + "\n" + base_row + "\nEND\n")
+            prefix + "\n" + gen_row + "\nEND\n",
+            prefix + "\n" + base_row + "\nEND\n")
         got_pass = not diffs
         if got_pass != expect_pass:
             ok = False

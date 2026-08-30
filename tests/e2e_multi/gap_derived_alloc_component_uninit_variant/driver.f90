@@ -1,0 +1,16 @@
+PROGRAM DRIVER_VAR
+  USE GAP_DERIVED_ALLOC_MOD_VAR
+  IMPLICIT NONE
+  LOGICAL :: OK
+  INTEGER :: I, NFAIL
+  NFAIL = 0
+  DO I = 1, 50
+     CALL ALLOC_CHECK_VAR(OK)
+     IF (.NOT. OK) NFAIL = NFAIL + 1
+  END DO
+  IF (NFAIL == 0) THEN
+     WRITE(*,*) 'PASS'
+  ELSE
+     WRITE(*,*) 'FAIL: component allocated after derived-type ALLOCATE (', NFAIL, ' times)'
+  END IF
+END PROGRAM DRIVER_VAR

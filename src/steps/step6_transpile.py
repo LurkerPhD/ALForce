@@ -145,7 +145,14 @@ def _module_decl_to_fortran(decl: dict) -> str:
         elif decl.get("length_expr") is not None:
             cspec = _expr_to_fortran(decl.get("length_expr"))
         elif decl.get("length_name"):
-            cspec = f"len={decl.get('length_name')}"
+            ln = decl.get("length_name")
+            # ``length_inquiry`` (parser: the length is ``LEN(<ln>)`` — the
+            # CHARACTER length of *ln*, not an integer named constant) must
+            # survive the round-trip: emitting ``len=<ln>`` for a CHARACTER
+            # entity makes gfortran reject the stub ("must be of INTEGER
+            # type, found CHARACTER").  Mirrors the C++-side length authority
+            # in ``lowering.stmt_hir._auto_len_expr``.
+            cspec = f"len=LEN({ln})" if decl.get("length_inquiry") else f"len={ln}"
         elif decl.get("length"):
             cspec = str(decl.get("length"))
         if cspec:
@@ -198,7 +205,11 @@ def _type_member_to_fortran(mem: dict) -> str:
         if mem.get("length_expr") is not None:
             cspec = _expr_to_fortran(mem.get("length_expr"))
         elif mem.get("length_name"):
-            cspec = f"len={mem.get('length_name')}"
+            ln = mem.get("length_name")
+            # Same ``length_inquiry`` round-trip as module declarations
+            # (see ``_module_decl_to_fortran``): a ``LEN(<ln>)`` inquiry is
+            # the CHARACTER length of *ln* and must keep its wrapper.
+            cspec = f"len=LEN({ln})" if mem.get("length_inquiry") else f"len={ln}"
         elif mem.get("char_len"):
             cspec = str(mem.get("char_len"))
         if cspec:

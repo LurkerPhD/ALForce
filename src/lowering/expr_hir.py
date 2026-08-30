@@ -903,9 +903,13 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     no compile-time extent exists to expand it to a literal.
     """
     slice_args: List[CppSliceRange] = []
-    name = resolve_rename(expr.name.lower(), ctx)
+    # external_module_use keys USE-imported variables by their LOCAL spelling
+    # (a USE-rename ``use m, only: tbl => table`` is recorded under "tbl"), so
+    # the lookup uses expr.name — resolve_rename would rewrite it to the
+    # original module name and miss (same authority as _lower_array_ref /
+    # _lower_function_call's array branches).
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        expr.name.lower(), ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     is_descriptor = is_descriptor_view(ext_cat)
@@ -1231,9 +1235,13 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     # ── USE-imported external-module array ──
     # The defining module stays native Fortran, so its array is referenced
     # through the mangled F2C_ABI_MODULE symbol — the same authority
-    # _lower_variable uses for scalar external-module vars.
+    # _lower_variable uses for scalar external-module vars.  The lookup key
+    # is the LOCAL spelling (external_module_use keys a USE-rename
+    # ``use m, only: tbl => table`` under "tbl"), so expr.name — not the
+    # resolve_rename'd original name above — is the key; resolve_rename only
+    # serves the symbol-table / bare-name branches below.
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        expr.name.lower(), ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         return _lower_external_module_array(ext_info, indices)
@@ -1725,8 +1733,16 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     # is_array=True, so a using unit's ``name(expr)`` would otherwise hit the
     # local-array branch and emit a bare identifier instead of the mangled
     # F2C_ABI_MODULE reference (gap_module_array_expr_bare).
+    #
+    # The lookup key is the LOCAL spelling: external_module_use records a
+    # USE-rename (``use m, only: tbl => table``) under "tbl" (ModuleUsePass
+    # keys by the import statement, exactly like _bind_module_aliases), so
+    # expr.name — not the resolve_rename'd original name — is the key.
+    # resolve_rename here serves the PROCEDURE branches below; a renamed
+    # module-array element would miss the lookup and fall into the bare
+    # ``sym.is_array`` branch (gap_char_ret_module_array_elem_arg_variant).
     ext_info = external_module_var_info(
-        name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
+        expr.name.lower(), ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]

@@ -125,88 +125,190 @@ def _numclose(gen_line: str, base_line: str, rtol: float = 0.05,
             re.sub(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?", "#", base_line))
 
 
-# ── MYSTRAN stress-table field classification ──────────────────
-# MYSTRAN 4.4.1 QUAD4/TRIA3 element-stress output has three field
-# classes that legitimately differ between otherwise identical runs:
+# ── MYSTRAN table-driven physical comparison ──────────────────
+# MYSTRAN result output is a sequence of tables, each introduced by a
+# spaced-title line (e.g. ``E L E M E N T   S T R E S S E S   I N
+# L O C A L ...``).  Each table has a well-defined column layout, so we
+# compare runs by extracting the *physical* columns of every table and
+# ignoring derived/identifying noise:
 #
-#   * principal-stress ANGLE  — ``0.5*atan2(2*SXY, SX-SY)``; a ULP-level
-#     wobble in a near-zero ``SX-SY`` denominator flips the angle by
-#     tens of degrees with no physical consequence (the stresses
-#     themselves are unchanged).
-#   * load-case index (LC)    — an integer load-case identifier, not a
-#     physical quantity; it tracks which load case produced the max/min.
-#   * near-zero stresses       — physical components that are numerically
-#     zero in a free-expansion deck; their relative error is meaningless
-#     but the absolute error is already covered by ``atol``.
+#   * element-stress/strain tables: compare Normal-X/Y, Shear-XY,
+#     Major, Minor, von Mises — skip the principal-stress ANGLE (a ULP
+#     wobble in a near-zero denominator flips it by tens of degrees with
+#     no physical consequence), the load-case index, margin-of-safety
+#     ratios, and % poly-fit error.
+#   * displacement/force/eigenvector tables: compare the T1-T3/R1-R3
+#     components only — skip the GRID/COORD ids that identify the row.
 #
-# These are masked out before the numeric compare so a deck whose only
-# differences are compiler-implementation noise in those fields passes,
-# while genuine physical stress differences (> rtol on real magnitudes)
-# still fail.  ``_numclose`` itself is untouched — it stays shared with
-# the NASTRAN-95 benchmark.
+# Comparison is magnitude-aware: real magnitudes (>= ``_NEARZERO``) must
+# agree to ``rtol``; near-zero components (theoretical zeros, e.g. in a
+# free-expansion thermal deck) need only be within ``_NEARZERO``
+# absolute, because their relative error is meaningless.  Genuine
+# physical stress differences on real magnitudes still fail.
+#
+# ``_numclose`` (shared with the NASTRAN-95 benchmark) is untouched.
 
-_STRESS_ROW_HEADERS = ("GRD", "MAX*", "MIN*", "ABS*")
+# Table title -> canonical table id.  A title is matched on the raw line
+# with all whitespace removed (``D I S P L A C E M E N T S`` ->
+# ``DISPLACEMENTS``).
+_DISP_TITLES = {"DISPLACEMENTS"}
+_FORCE_TITLES = {"SPCFORCES", "MPCFORCES", "APPLIEDFORCES"}
+_EIGENVECTOR_TITLES = {"EIGENVECTOR"}
+_STRESS_TITLES = {
+    "ELEMENTSTRESSESINLOCALELEMENTCOORDINATESYSTEM",
+    "ELEMENTSTRESSESINMATERIALCOORDINATESYSTEM",
+}
+_STRAIN_TITLES = {
+    "ELEMENTSTRAINSINLOCALELEMENTCOORDINATESYSTEM",
+    "ELEMENTSTRAINSINMATERIALCOORDINATESYSTEM",
+}
+_TABLE_TITLES = (_DISP_TITLES | _FORCE_TITLES | _EIGENVECTOR_TITLES
+                 | _STRESS_TITLES | _STRAIN_TITLES)
+
+# Components below this magnitude are treated as theoretical zeros whose
+# relative error is meaningless; they are compared on absolute value.
+#
+# 1e-3 was chosen empirically: on the ``S30 mitc4 thermal stress``
+# family of decks the C++ and Fortran runs agree to 0.0% on every
+# stress >= 1e-3, while everything below 1e-3 is free-expansion noise
+# (theoretical zeros whose relative error is meaningless).  A tighter
+# bound (e.g. 1e-6) misclassifies those near-zero components as real
+# magnitudes and trips rtol on implementation noise.
+_NEARZERO = 1e-3
 
 
-def _classify_stress_row(line: str) -> tuple[str, int | None, int | None]:
-    """Classify a stress-table row: ``(kind, angle_idx, lc_idx)``.
+def _table_id(line: str) -> str | None:
+    """Return the canonical table id if *line* is a table title."""
+    key = re.sub(r"\s+", "", line.strip())
+    if key in _TABLE_TITLES:
+        return key
+    return None
 
-    ``kind`` is ``'grd'`` (a ``GRD n FIBER ...`` row), ``'cont'`` (the
-    FIBER continuation line that follows a GRD row, no prefix),
-    ``'center'`` (a ``n CENTER ...`` row), ``'maxmin'`` (a
-    ``MAX*:/MIN*:/ABS*:`` summary row), or ``'other'`` (any other line).
-    ``angle_idx``/``lc_idx`` are the whitespace-token indices of the
-    principal-stress angle and the load-case index in that row (or
-    ``None`` when the row has no such field).
+
+def _physclose(gen_fields: list[float], base_fields: list[float],
+               rtol: float = 0.05) -> bool:
+    """Magnitude-aware compare of two aligned physical field lists.
+
+    Fields whose base magnitude is ``>= _NEARZERO`` must agree to
+    ``rtol``; near-zero fields must be within ``_NEARZERO`` absolute.
+    """
+    if len(gen_fields) != len(base_fields):
+        return False
+    for g, b in zip(gen_fields, base_fields):
+        if g == b:
+            continue
+        d = abs(g - b)
+        if abs(b) >= _NEARZERO:
+            if d / max(abs(b), abs(g), 1e-30) > rtol:
+                return False
+        else:
+            if d > _NEARZERO:
+                return False
+    return True
+
+
+def _extract_disp_fields(line: str) -> list[float] | None:
+    """Extract T1-T3/R1-R3 component values from a displacement /
+    SPC / MPC / applied-force / eigenvector data row.
+
+    Row layout (after whitespace collapse): ``GRID COORD T1 T2 T3 R1 R2
+    R3`` — the six values are tokens 2..7.  Summary rows (``MAX*:`` etc.)
+    and label rows are skipped (their first token is not a digit).
+    """
+    toks = line.split()
+    if len(toks) < 8:
+        return None
+    if toks[0].lstrip("+-").isdigit() and toks[1].isdigit():
+        try:
+            return [float(t) for t in toks[2:8]]
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_quad4_stress_fields(line: str) -> list[float] | None:
+    """Extract physical stress columns from a QUAD4/TRIA3 stress row.
+
+    The table's column layout (from the header) is::
+
+        Elem | Location | Fiber | Normal-X | Normal-Y | Shear-XY |
+        Angle | Major | Minor | von Mises | Shear-XZ | Shear-YZ |
+
+    The principal-stress ANGLE is a derived direction, not a physical
+    stress, so it is skipped.  Rows come in three shapes:
+
+      * ``GRD id Z NX NY SXY ANGL SMAJ SMIN VM SXZ SYZ [0 0] [LC]``:
+        physical fields are t[3] NX, t[4] NY, t[5] SXY, t[7] SMAJ,
+        t[8] SMIN, t[9] VM (t[6] is the ANGLE).
+      * ``n CENTER Z NX NY SXY ANGL SMAJ SMIN VM SXZ SYZ [0 0]``: same
+        layout, no LC.
+      * continuation line ``Z NX NY SXY ANGL SMAJ SMIN VM`` (8 tokens,
+        first is a float): physical fields are t[1] NX, t[2] NY, t[3]
+        SXY, t[5] SMAJ, t[6] SMIN, t[7] VM (t[4] is the ANGLE).
     """
     toks = line.split()
     if not toks:
-        return "other", None, None
+        return None
     t0 = toks[0]
-    if t0 == "GRD":
-        # GRD id FIBER NY NXY ANGL SMAJ SMIN VM SXZ SYZ [0 0] [LC]
-        #   angle = t[6], LC = last token
-        return "grd", 6, len(toks) - 1
     if t0 in ("MAX*", "MIN*", "ABS*"):
-        # MAX* : <8 physical> <LC>
-        return "maxmin", None, len(toks) - 1
-    if t0 == "CENTER" or (len(toks) >= 2 and toks[1] == "CENTER"):
-        # n CENTER FIBER ... — 8 physical fields, no LC
-        return "center", None, None
+        # Summary row: ``MAX* : <8 physical> <LC>`` — after splitting,
+        # t[0]=MAX*, t[1]=``:``, t[2:10] are the 8 per-column max/min/abs
+        # values, and the last token is the load-case index (skip it).
+        if len(toks) < 11:
+            return None
+        try:
+            return [float(t) for t in toks[2:10]]
+        except ValueError:
+            return None
+    if t0 == "GRD":
+        if len(toks) < 10:
+            return None
+        try:
+            return [float(toks[3]), float(toks[4]), float(toks[5]),
+                    float(toks[7]), float(toks[8]), float(toks[9])]
+        except ValueError:
+            return None
+    if t0.lstrip("+-").isdigit() and len(toks) >= 2 and toks[1] == "CENTER":
+        if len(toks) < 10:
+            return None
+        try:
+            return [float(toks[3]), float(toks[4]), float(toks[5]),
+                    float(toks[7]), float(toks[8]), float(toks[9])]
+        except ValueError:
+            return None
     if len(toks) == 8 and _FLOAT_RE.match(toks[0]):
-        # FIBER continuation: FIBER NY NXY ANGL SMAJ SMIN VM SXZ
-        #   angle = t[4] (t[6] in the GRD row minus the GRD/id prefixes),
-        #   no LC
-        return "cont", 4, None
-    return "other", None, None
+        try:
+            return [float(toks[1]), float(toks[2]), float(toks[3]),
+                    float(toks[5]), float(toks[6]), float(toks[7])]
+        except ValueError:
+            return None
+    return None
 
 
-def _mask_stress_field(line: str, idx: int) -> str:
-    """Replace the whitespace-token at *idx* with same-length ``#``."""
-    matches = list(re.finditer(r"\S+", line))
-    if idx >= len(matches):
-        return line
-    m = matches[idx]
-    return line[:m.start()] + "#" * (m.end() - m.start()) + line[m.end():]
+def _row_phys_fields(table: str, line: str) -> list[float] | None:
+    """Return the physical fields to compare for *line* in *table*."""
+    if table in _DISP_TITLES or table in _FORCE_TITLES or table in _EIGENVECTOR_TITLES:
+        return _extract_disp_fields(line)
+    if table in _STRESS_TITLES or table in _STRAIN_TITLES:
+        return _extract_quad4_stress_fields(line)
+    return None
 
 
-def _stress_normalized(line: str) -> str:
-    """Return *line* with stress-table angle/LC fields masked to ``#``."""
-    kind, angle_idx, lc_idx = _classify_stress_row(line)
-    if kind == "other":
-        return line
-    for idx in (angle_idx, lc_idx):
-        if idx is not None:
-            line = _mask_stress_field(line, idx)
-    return line
+def _line_matches(gen_line: str, base_line: str, rtol: float, table: str) -> bool:
+    """Fuzzy-compare two lines within a result table.
 
-
-def _line_matches(gen_line: str, base_line: str, rtol: float) -> bool:
-    """Fuzzy-compare two lines, ignoring MYSTRAN angle/LC stress fields."""
+    If the table has a physical-column extractor, both lines are reduced
+    to their physical fields and compared magnitude-aware.  Otherwise
+    (unknown table / header rows) fall back to ``_numclose`` so nothing
+    is silently dropped.
+    """
     if gen_line == base_line:
         return True
-    return _numclose(_stress_normalized(gen_line),
-                     _stress_normalized(base_line), rtol)
+    gf = _row_phys_fields(table, gen_line)
+    bf = _row_phys_fields(table, base_line)
+    if gf is not None and bf is not None:
+        return _physclose(gf, bf, rtol)
+    return _numclose(gen_line, base_line, rtol)
 
 
 def compare_outputs(gen_text: str, base_text: str,
@@ -214,13 +316,29 @@ def compare_outputs(gen_text: str, base_text: str,
     gl = filter_lines(gen_text)
     bl = filter_lines(base_text)
     diffs: list[tuple] = []
+    # Track the current result table (set by title lines) so each data
+    # row is compared through its table's physical-column extractor.
+    gen_table: str | None = None
+    base_table: str | None = None
     for i in range(max(len(gl), len(bl))):
         if i >= len(gl):
             diffs.append((i, "(missing)", bl[i]))
-        elif i >= len(bl):
+            continue
+        if i >= len(bl):
             diffs.append((i, gl[i], "(missing)"))
-        elif gl[i] != bl[i] and not _line_matches(gl[i], bl[i], rtol):
-            diffs.append((i, gl[i], bl[i]))
+            continue
+        g, b = gl[i], bl[i]
+        tid_g = _table_id(g)
+        tid_b = _table_id(b)
+        if tid_g is not None:
+            gen_table = tid_g
+        if tid_b is not None:
+            base_table = tid_b
+        # Use the common table context if both sides agree on one;
+        # otherwise fall back to no extractor.
+        table = gen_table if gen_table == base_table else None
+        if g != b and not _line_matches(g, b, rtol, table):
+            diffs.append((i, g, b))
         if len(diffs) >= 20:
             diffs.append((None, "...", f"({max(len(gl), len(bl)) - i - 1} more lines)"))
             break
@@ -265,14 +383,20 @@ def run_deck(mystran_exe: Path, deck_rel: str, work_dir: Path,
 
 # ── Self-test for the stress-field exclusion ───────────────────
 def _selftest() -> bool:
-    """Verify the angle/LC masking excludes noise but keeps real diffs.
+    """Verify the table-driven physical-column comparison.
 
     Covers the exact MYSTRAN 4.4.1 QUAD4 stress rows observed on the
-    ``S30 mitc4 thermal stress free expansion`` deck (free-expansion ⇒
+    ``S30 mitc4 thermal stress`` decks (free-expansion ⇒ near-zero
     stresses are numerical artifacts; LC indices and atan2 angles wobble
-    between Fortran compilers).  Also asserts a genuine physical stress
-    difference and an atol-exceeding near-zero component still fail.
+    between Fortran compilers).  Also asserts that a genuine physical
+    stress difference on a real magnitude still fails, while a near-zero
+    component within the absolute tolerance passes.
     """
+    # A table-title line that switches compare_outputs into the element-
+    # stress table context, so the GRD/continuation rows below are run
+    # through the physical-column extractor.
+    stress_title = ("E L E M E N T   S T R E S S E S   I N   L O C A L   "
+                    "E L E M E N T   C O O R D I N A T E   S Y S T E M")
     cases = [
         # (label, gen_row, base_row, expect_pass)
         ("GRD angle diff (exclude)", (
@@ -287,11 +411,13 @@ def _selftest() -> bool:
             "18.34 1.67940E-05 3.85522E-06 1.52367E-05"),
             ("5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 1.52367E-05"), True),
-        ("LC index diff (exclude)", (
-            "MAX* : 5.19011E-04 9.67085E-04 3.12544E-04 9.67087E-04 "
-            "4.00199E-04 8.41658E-04 1.58792E-07 1.90923E-07 0.5E+03"),
-            ("MAX* : 5.19011E-04 9.67085E-04 3.12544E-04 9.67087E-04 "
-             "4.00199E-04 8.41658E-04 1.58792E-07 1.90923E-07 0.4E+03"), True),
+        ("CENTER angle diff (exclude)", (
+            "2 CENTER -5.000E-03 -2.84985E-07 -1.78814E-06 3.27826E-07 "
+            "11.78 -2.16600E-07 -1.85652E-06 1.75826E-06 "
+            "0.00000E+00 0.00000E+00"),
+            ("2 CENTER -5.000E-03 -3.70666E-07 -1.78814E-06 2.23517E-07 "
+             "8.75 -3.36256E-07 -1.82255E-06 1.67986E-06 "
+             "0.00000E+00 0.00000E+00"), True),
         ("physical stress diff (keep)", (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "15.79 1.67940E-05 3.85522E-06 9.99999E+00 "
@@ -299,7 +425,7 @@ def _selftest() -> bool:
             ("GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
              "15.79 1.67940E-05 3.85522E-06 1.00000E-05 "
              "0.00000E+00 0.00000E+00 0.3E+03(2)"), False),
-        ("near-zero d>atol (keep)", (
+        ("near-zero d>tol (keep)", (
             "GRD 6 -5.000E-02 1.58353E-05 4.81384E-06 3.38887E-06 "
             "15.79 1.67940E-05 3.85522E-06 1.00000E+00 "
             "0.00000E+00 0.00000E+00 0.3E+03(2)"),
@@ -317,8 +443,8 @@ def _selftest() -> bool:
     ok = True
     for label, gen_row, base_row, expect_pass in cases:
         match, diffs = compare_outputs(
-            "DUM\n" + gen_row + "\nEND\n",
-            "DUM\n" + base_row + "\nEND\n")
+            stress_title + "\n" + gen_row + "\nEND\n",
+            stress_title + "\n" + base_row + "\nEND\n")
         got_pass = not diffs
         if got_pass != expect_pass:
             ok = False

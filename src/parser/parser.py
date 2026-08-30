@@ -5542,6 +5542,7 @@ class FortranParser(_ExprMixin):
                                 TokenKind.DOUBLE_LIT, TokenKind.STRING_LIT):
             return self.parse_expression()
         if self.match(TokenKind.OPERATOR, "-"):
+            minus_pos = self.pos  # position of '-'
             self.advance()
             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                     TokenKind.DOUBLE_LIT):
@@ -5551,6 +5552,13 @@ class FortranParser(_ExprMixin):
                 else:
                     lit.value = -lit.value
                 return lit
+            # Unary minus before a non-literal expression (e.g. -A(J), -F(X),
+            # -(A(J)+1)): rewind to '-' and parse the full prefix-unary
+            # expression, which the expression parser handles natively.
+            self.pos = minus_pos
+            expr = self.parse_expression()
+            if expr is not None:
+                return expr
         self.pos = saved_pos
         return None
 

@@ -41,6 +41,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdlib>
+#include <new>
 #include <type_traits>
 // slice() returns f2c::arr<T,1> views for arithmetic expressions — the
 // unified array type must be visible before the descriptor header is used.
@@ -664,15 +665,24 @@ struct fortran_array {
     }
 
     // DEALLOCATE me → me.deallocate(): release storage and reset to the
-    // unallocated state so native ``allocated()`` reports false.
+    // unallocated state so native ``allocated()`` reports false.  Elements
+    // that _resize_impl value-constructed are destroyed first (see
+    // _destroy_elems) so their component storage is released, mirroring the
+    // native DEALLOCATE's per-element finalization.
     void deallocate() {
 #ifdef F2C_ABI_IFORT
-        if (base_addr) std::free(base_addr);
+        if (base_addr) {
+            _destroy_elems();
+            std::free(base_addr);
+        }
         base_addr = nullptr;
         _flags = 0x40000080;      // unallocated marker (verified native value)
         for (int k = 0; k < Rank; ++k) { dim[k].extent = 0; dim[k].stride_bytes = 0; dim[k].lower_bound = 0; }
 #else
-        if (data) std::free(data);
+        if (data) {
+            _destroy_elems();
+            std::free(data);
+        }
         data = nullptr;
         offset = 0;
         dtype.elem_len = 0; dtype.version = 0; dtype.rank = 0; dtype.type = 0; dtype.attribute = 0;
@@ -742,6 +752,20 @@ private:
         else return 0;                                                   // fstring/derived
     }
 
+    // Pair of _resize_impl's element construction: destroy every element
+    // before the block is freed, releasing component storage (f2c::arr
+    // members, etc.) exactly as the native DEALLOCATE finalizes each
+    // element.  A no-op for trivially destructible element types.  Elements
+    // are addressed byte-offset off the descriptor span (_elem_ptr), never
+    // sizeof(T) pointer arithmetic — a derived type whose native span
+    // differs from sizeof(T) must still hit each element.
+    void _destroy_elems() {
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            ptrdiff_t n = size();
+            for (ptrdiff_t i = 0; i < n; ++i) _elem_ptr(i)->~T();
+        }
+    }
+
     // Shared ALLOCATE implementation: allocate Rank-dim column-major storage
     // of extents *dims*, then write every descriptor field exactly as the
     // native compiler's ALLOCATE would.  Returns 0 on success, 1 on failure
@@ -760,6 +784,27 @@ private:
         if (bytes == 0) bytes = sizeof(T);
         void* mem = std::malloc(bytes);
         if (!mem) return 1;
+        // Fortran ALLOCATE of a derived-type/CHARACTER array default-
+        // constructs every element, so each element's ALLOCATABLE/POINTER
+        // component descriptor is left in the UNALLOCATED state (native
+        // gfortran writes data=NULL into every component).  std::malloc
+        // leaves the reused heap block's dirty bytes; a garbage non-NULL
+        // component pointer makes native ALLOCATED() report TRUE and a
+        // later DEALLOCATE free() garbage — SIGSEGV
+        // (gap_derived_alloc_component_uninit: the 1320-byte EIG_PARAMS
+        // block is larger than glibc's 1032-byte tcache limit, so the
+        // smallbin path reuses the dirty block verbatim).  Value-init the
+        // elements: zeroes POD components (fortran_array descriptor fields)
+        // and default-constructs f2c::arr members — the same unallocated
+        // state native code produces.  Intrinsic element values are
+        // undefined by Fortran, so arithmetic types keep malloc's untouched
+        // bytes — mirroring gfortran and f2c::arr's Eigen resize path,
+        // which do not zero intrinsic arrays either.
+        if constexpr (!std::is_arithmetic_v<T>) {
+            T* first = static_cast<T*>(mem);
+            for (ptrdiff_t i = 0; i < total; ++i)
+                ::new (static_cast<void*>(first + i)) T();
+        }
 #ifdef F2C_ABI_IFORT
         base_addr = mem;
         elem_len = sizeof(T);

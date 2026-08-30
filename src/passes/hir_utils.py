@@ -282,7 +282,7 @@ def collect_func_calls(node, result: Set[str],
     # subscripts, substring bounds, member target, implied-DO) — a call
     # nested inside an expression (e.g. `Y = 2.0D0*F('S')`) is a real call
     # target: the fallback fwd decl must be emitted for it (same root cause
-    # as call_abi_classifier._classify_stmt / forward_decls._count_call_args
+    # as call_abi_classifier._classify_stmt / max_call_arg_counts (src/hir/call_counts)
     # expression recursion — an incomplete HIR expression walk silently
     # drops calls, leaving the generated header without the declaration the
     # call site needs).

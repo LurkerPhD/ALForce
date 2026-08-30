@@ -121,11 +121,28 @@ def finalize_params(params: list, name: str, ctx) -> list:
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     if max_args > len(params):
-        for pi in range(len(params), max_args):
-            params.append(CppParam(
-                name=f"_extra_{pi}",
-                type=CppFundamentalType("void", 0),
-                is_void_ptr=True))
+        # Extra slots absorb surplus visible actuals from call sites
+        # (implicit-interface surplus actuals are legal Fortran and are
+        # ignored by the callee, but the C++ signature must still receive
+        # them).  They must be inserted BEFORE the trailing hidden
+        # CHARACTER length params: the caller emits hidden lengths after
+        # ALL visible actuals (call_hir._build_call_args / expr_hir
+        # hidden_args), so a surplus actual lands in a padded slot while
+        # the trailing lengths stay aligned with the callee's hidden
+        # length params.
+        n_hidden_trailing = 0
+        for pi in range(len(params) - 1, -1, -1):
+            if is_hidden_len_param(params[pi]):
+                n_hidden_trailing += 1
+            else:
+                break
+        insert_at = len(params) - n_hidden_trailing
+        extras = [CppParam(
+            name=f"_extra_{pi}",
+            type=CppFundamentalType("void", 0),
+            is_void_ptr=True)
+            for pi in range(insert_at, insert_at + (max_args - len(params)))]
+        params[insert_at:insert_at] = extras
     return params
 
 

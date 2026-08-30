@@ -117,11 +117,10 @@ _PHASE2_PASSES = [
     CrossFileMapPass(),            # 19 function → defining file mapping
     CharLenPass(),                 # 20 CHARACTER*(*) detection + HirSymbol
     ArrayResultPass(),             # 21 array-valued function result detection
-    CallArgCountPass(),            # 22 max args per callee
-    CalleeSignaturePass(),         # 23 pre-compute callee parameter types
+    CalleeSignaturePass(),         # 22 pre-compute callee parameter types
 ]
 
-# ── Phase 3: Flow & ABI analysis (8 passes) ──
+# ── Phase 3: Flow & ABI analysis (9 passes) ──
 _PHASE3_PASSES = [
     OperatorOverloadResolvePass(), # 24 resolve operator/assignment overloads
     FlowAnalysisPass(),            # 25 DO loop flow analysis
@@ -133,37 +132,45 @@ _PHASE3_PASSES = [
     # argument's semantic type (HirExpr.cpp_type — e.g. a derived-type
     # member or array element), which only exists once the type pass ran.
     CallABIClassifierPass(),       # 29 classify call arg ABI → HirCallArg
+    # CallArgCountPass must run AFTER CallABIClassifierPass: its count of
+    # ABI arg slots per callee includes the hidden CHARACTER length slots
+    # that the classifier wrote onto HirCallArg (char_star / char_star_null
+    # / array+char_len) — the single authority for how many slots a call
+    # site carries.  Running earlier counted only visible actuals, so a
+    # callee with a surplus CHARACTER actual was padded one slot short and
+    # the C++ build failed against the call site ('too many arguments').
+    CallArgCountPass(),            # 30 max ABI arg slots per callee
     # ForwardDeclPass must run AFTER CallABIClassifierPass: its
-    # _count_call_args reads the arg_abi / char_len classification
+    # _count_call_args → max_call_arg_counts reads the arg_abi / char_len classification
     # (char_star / char_star_null / array+char_len) that the classifier
     # wrote onto HirCallArg — the single authority for how many hidden
     # CHARACTER length slots a call site carries.  Running earlier made
     # the fallback extern reserve too few void* slots and the C++ build
     # failed against the call sites ('too many arguments').
-    ForwardDeclPass(),             # 30 cross-file forward declarations
-    HIRPreLoweringValidationPass(),  # 31 pre-lowering HIR gate (C4 + H007 + H008)
+    ForwardDeclPass(),             # 31 cross-file forward declarations
+    HIRPreLoweringValidationPass(),  # 32 pre-lowering HIR gate (C4 + H007 + H008)
 ]
 
 # ── Phase 4: Storage & lowering (6 passes) ──
 _PHASE4_PASSES = [
-    SaveParamPass(),               # 32 SAVE/PARAMETER symtab registration
-    ParamCollectPass(),            # 33 PARAMETER constant collection
-    BlockDataGenPass(),            # 34 BlockData constructor generation
-    CharToHollerithPass(),         # 35 CHARACTER→INTEGER → Hollerith
-    HollerithResolvePass(),        # 36 HOLLERITH→CHARACTER for CHARACTER targets
-    LowerToCppIRPass(),            # 37 Fortran → CppIR lowering
+    SaveParamPass(),               # 33 SAVE/PARAMETER symtab registration
+    ParamCollectPass(),            # 34 PARAMETER constant collection
+    BlockDataGenPass(),            # 35 BlockData constructor generation
+    CharToHollerithPass(),         # 36 CHARACTER→INTEGER → Hollerith
+    HollerithResolvePass(),        # 37 HOLLERITH→CHARACTER for CHARACTER targets
+    LowerToCppIRPass(),            # 38 Fortran → CppIR lowering
 ]
 
 # ── Phase 5: Post-lowering fixups (3 passes) ──
 _PHASE5_PASSES = [
-    CrayPointerFixupPass(),        # 38 Cray pointer fixup (post-lowering)
-    CommonDataInitPass(),          # 39 COMMON data initialization
-    WriteFuncHoistPass(),          # 40 hoist func calls from single-item WRITE
+    CrayPointerFixupPass(),        # 39 Cray pointer fixup (post-lowering)
+    CommonDataInitPass(),          # 40 COMMON data initialization
+    WriteFuncHoistPass(),          # 41 hoist func calls from single-item WRITE
 ]
 
 # ── Phase 6: Emission (1 pass) ──
 _PHASE6_PASSES = [
-    EmitPass(),                    # 41 CppIR → .cpp/.h source text
+    EmitPass(),                    # 42 CppIR → .cpp/.h source text
 ]
 
 _PIPELINE_PASSES = (_PHASE1_PASSES + _PHASE2_PASSES + _PHASE3_PASSES

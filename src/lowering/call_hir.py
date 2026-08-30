@@ -308,6 +308,9 @@ def _empty_call_stmt(name, ctx: LowerContext) -> List[CppStatement]:
 def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
                     func_hu_params) -> List[CppExpression]:
     """Pad a short argument list with nullptr / zero length slots."""
+    # Index where the trailing hidden CHARACTER length slots start
+    # (-1 = unknown callee: no hidden-length layout, plain append).
+    hidden_start = -1
     if func_hu_params:
         # Call args are already in Fortran ABI order: visible args first,
         # then hidden CHARACTER*(*) length args at the end.
@@ -334,10 +337,27 @@ def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
             while len(hidden_part) < n_hidden:
                 hidden_part.append(CppLiteral(value="0"))
             call_args = visible_part + hidden_part
+            hidden_start = len(visible_part)
+        else:
+            hidden_start = n_present_visible
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
-    for _ in range(max(0, max_args - len(call_args))):
-        call_args.append(_NULLPTR)
+    n_extra = max(0, max_args - len(call_args))
+    if n_extra:
+        if hidden_start >= 0:
+            # Surplus-argument padding: this call site emits fewer slots
+            # than the global max (another call in the conversion passes
+            # more actuals — implicit-interface surplus actuals are legal).
+            # The extra slots sit AFTER the visible part and BEFORE the
+            # trailing hidden lengths — the callee pads its signature the
+            # same way (unit_hir.finalize_params), so a surplus visible
+            # actual lands in a padded slot and the hidden lengths stay
+            # aligned.
+            call_args = (call_args[:hidden_start]
+                         + [_NULLPTR] * n_extra
+                         + call_args[hidden_start:])
+        else:
+            call_args.extend([_NULLPTR] * n_extra)
     return call_args
 
 def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:

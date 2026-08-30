@@ -21,6 +21,7 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
 from src.hir.nodes import HirUnitKind, HirCall, HirVariable
+from src.hir.call_counts import max_call_arg_counts
 from src.passes.hir_utils import collect_func_calls
 from src.abi.calling import needs_hidden_char_len
 from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR
@@ -425,11 +426,10 @@ class ForwardDeclPass(Pass):
                 struct_names.add(sd.name.lower())
 
         # ── Build call arg counts ──
-        call_arg_counts: Dict[str, int] = {}
         # Track which call targets have alternate returns (from call sites)
         alt_return_targets: Set[str] = set()
+        call_arg_counts = max_call_arg_counts(h_units, gs=gs)
         for hu in h_units:
-            self._count_call_args(hu, call_arg_counts, gs=gs)
             self._collect_alt_return_targets(hu, alt_return_targets)
 
         # ── Build all unit names (for exclusion) ──
@@ -558,69 +558,6 @@ class ForwardDeclPass(Pass):
             # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
             # subscripts, substring bounds, member target) — a call nested
             # inside an expression must be visited too.
-            if hasattr(n, 'left'): _scan(n.left)
-            if hasattr(n, 'right'): _scan(n.right)
-            if hasattr(n, 'operand'): _scan(n.operand)
-            if hasattr(n, 'step'): _scan(n.step)
-            if hasattr(n, 'base'): _scan(n.base)
-            if hasattr(n, 'indices') and isinstance(n.indices, list):
-                for s in n.indices: _scan(s)
-            if hasattr(n, 'elements') and isinstance(n.elements, list):
-                for s in n.elements: _scan(s)
-        for body in ForwardDeclPass._unit_bodies(hu):
-            for s in body:
-                _scan(s)
-
-    @staticmethod
-    def _count_call_args(hu, result: dict, gs=None) -> None:
-        """Count max call args per function name, including hidden CHARACTER lengths.
-
-        Reuses the ABI classification CallABIClassifierPass wrote onto
-        ``HirCallArg.arg_abi`` (single authority): a ``char_star`` /
-        ``char_star_null`` actual — or a whole CHARACTER array actual
-        classified ``array`` with a positive ``char_len`` (element
-        length) — carries one hidden CHARACTER length slot at the call
-        site, so the fallback declaration must reserve it.  Counting
-        here must NOT re-derive that classification from the symbol
-        table.  *gs* (optional) filters array-element references
-        modeled as HirFunctionCall (same disambiguation as
-        ``hir_utils.collect_func_calls``).
-        """
-        from src.hir.nodes import HirCall, HirFunctionCall
-
-        def _scan(n) -> None:
-            if isinstance(n, (HirCall, HirFunctionCall)):
-                nm = n.name.lower()
-                if isinstance(n, HirFunctionCall) and gs is not None:
-                    _sym = gs.get(nm)
-                    if _sym is not None and _sym.is_array:
-                        return  # array element disguised as a call
-                cnt = len(n.args) + sum(
-                    1 for a in n.args
-                    if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null")
-                    or (getattr(a, 'arg_abi', '') == "array"
-                        and getattr(a, 'char_len', 0) > 0))
-                if nm not in result or cnt > result[nm]:
-                    result[nm] = cnt
-            if hasattr(n, 'args'):
-                for a in n.args:
-                    _scan(a.expr if hasattr(a, 'expr') else a)
-            if hasattr(n, 'body') and isinstance(n.body, list):
-                for s in n.body: _scan(s)
-            if hasattr(n, 'then_body') and isinstance(n.then_body, list):
-                for s in n.then_body: _scan(s)
-            if hasattr(n, 'else_body') and isinstance(n.else_body, list):
-                for s in n.else_body: _scan(s)
-            if hasattr(n, 'else_if_blocks') and isinstance(n.else_if_blocks, list):
-                for s in n.else_if_blocks: _scan(s)
-            if hasattr(n, 'target'): _scan(n.target)
-            if hasattr(n, 'value'): _scan(n.value)
-            if hasattr(n, 'start'): _scan(n.start)
-            if hasattr(n, 'end'): _scan(n.end)
-            # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
-            # subscripts, substring bounds, member target) — a call nested
-            # inside an expression must be visited too, so the fallback
-            # declaration reserves its hidden CHARACTER length slots.
             if hasattr(n, 'left'): _scan(n.left)
             if hasattr(n, 'right'): _scan(n.right)
             if hasattr(n, 'operand'): _scan(n.operand)

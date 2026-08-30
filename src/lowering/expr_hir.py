@@ -2226,7 +2226,7 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
     — single authority), not from re-deriving character-ness here.  For an
     unknown callee (no in-conversion definition, e.g. an EXTERNAL library
     routine) a ``char_star`` actual still carries a hidden CHARACTER length
-    slot: forward_decls._count_call_args reserves one in the fallback
+    slot: max_call_arg_counts (src/hir/call_counts) reserves one in the fallback
     declaration, so the call site must pass it too — the same rule
     call_hir._callee_param_is_char applies.
     """

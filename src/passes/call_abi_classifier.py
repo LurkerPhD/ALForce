@@ -150,7 +150,7 @@ class CallABIClassifierPass(Pass):
         # a HirBinaryOp / HirUnaryOp / subscript / substring / member access
         # (e.g. `Y = 2.0D0*F('S')`) must be classified too: its CHARACTER
         # literal actual carries a hidden length slot that the fallback
-        # declaration reserves (forward_decls._count_call_args), so the
+        # declaration reserves (max_call_arg_counts), so the
         # call site and the declaration must agree.  Enumerate the HIR
         # expression child attributes explicitly — a blanket hasattr walk
         # would recurse into non-expression scalar fields.  Statement-level

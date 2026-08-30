@@ -241,8 +241,16 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
     else:
         wrapped = CppDataRef(inner=arg_expr)
     second_arg = None
-    if not callee_is_assumed_char:
-        return wrapped, second_arg  # non-CHARACTER callee dummy: no hidden length
+    # The hidden length slot follows a CHARACTER actual regardless of the
+    # callee dummy's declared type: an implicit-interface call passes by
+    # position and the ACTUAL's own type fixes the ABI, so a misaligned
+    # CHARACTER actual (shifted past an INTEGER dummy / surplus beyond
+    # the last dummy — gap_misaligned_char_actuals) still carries its
+    # length.  char_len (the classifier's authority) decides whether a
+    # slot exists; callee_is_assumed_char only selects the runtime
+    # .size() value for a char_len == 0 actual.
+    if char_len <= 0 and not callee_is_assumed_char:
+        return wrapped, second_arg  # non-CHARACTER actual: no hidden length
     if char_len > 0:
         # Fixed-length callee dummy (CHARACTER(n)): pass the declared
         # length; CHARACTER*(*) callee dummies receive the element length
@@ -345,15 +353,17 @@ def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
             name=temp_name, type=CppFundamentalType("auto", 0),
             init_expr=CppFunctionCall(
                 name=fstring_type_name(char_len), args=[arg_expr])))
-        # Hidden length slot whenever the callee's parameter is a
-        # CHARACTER dummy (fixed-length or CHARACTER*(*)), CHARACTER
-        # ARRAY dummies included (element length — the Fortran ABI passes
-        # a length after every CHARACTER argument, array actuals
-        # included; see needs_hidden_char_len).  char_len is the
-        # actual's element length, which for a whole CHARACTER array
-        # actual is exactly the value the callee's hidden slot expects.
+        # Hidden length slot whenever the actual is CHARACTER: char_len is
+        # the actual's element length (a whole CHARACTER array actual's
+        # element length is exactly the value the callee's hidden slot
+        # expects).  char_len > 0 decides regardless of the callee dummy's
+        # declared type (misaligned implicit-interface surplus actuals
+        # keep their slot — gap_misaligned_char_actuals); the ABI passes a
+        # length after every CHARACTER argument, fixed-length and
+        # CHARACTER*(*) dummies, CHARACTER ARRAY dummies included (see
+        # needs_hidden_char_len).
         second_arg = CppLiteral(value=str(char_len)) \
-            if callee_is_assumed_char else None
+            if (callee_is_assumed_char or char_len > 0) else None
     else:
         # Unknown-length CHARACTER expression (TRIM, substring, ...): the temp
         # (std::string / fstring_view) is not a null-terminated C string, so

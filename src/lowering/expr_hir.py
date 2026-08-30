@@ -72,6 +72,8 @@ class LowerContext:
 
     # ── Pre-computed analysis data (populated by upstream passes) ──
     call_arg_counts: Dict[str, int] = field(default_factory=dict)
+    call_arg_visible_counts: Dict[str, int] = field(default_factory=dict)
+    call_arg_hidden_counts: Dict[str, int] = field(default_factory=dict)
     equiv_groups: list = field(default_factory=list)  # current unit's EQUIVALENCE groups
     assumed_char_returns: Set[str] = field(default_factory=set)
     array_result_functions: Set[str] = field(default_factory=set)
@@ -2228,11 +2230,34 @@ def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
     routine) a ``char_star`` actual still carries a hidden CHARACTER length
     slot: max_call_arg_counts (src/hir/call_counts) reserves one in the fallback
     declaration, so the call site must pass it too — the same rule
-    call_hir._callee_param_is_char applies.
+    call_hir._callee_param_is_char applies.  ``char_len > 0`` (a misaligned
+    CHARACTER actual whose position's dummy is not CHARACTER) also forces
+    the slot: the CALL SITE's obligation is fixed by the ACTUAL's own
+    type, not by the callee dummy (gap_misaligned_char_actuals).
     """
     from src.abi.calling import hidden_len_safe_name
     # Hidden CHARACTER length parameter (collected, appended at end)
-    if is_char_callee:
+    if not callee_info and abi == "char_star":
+        # Unknown callee: the fallback fwd decl types every slot (including
+        # the hidden CHARACTER length) as void*, so the length must be
+        # void*-cast, matching call_hir's unknown-callee handling.
+        if char_len > 0:
+            hidden_len_args.append(CppReinterpretCast(
+                target_type="void*", inner=CppLiteral(value=str(char_len))))
+        elif hasattr(ea, 'name'):
+            a_sym = gs.get(ea.name.lower())
+            if a_sym and isinstance(a_sym.cpp_type, CppStringType):
+                hidden_len_args.append(CppReinterpretCast(
+                    target_type="void*",
+                    inner=CppFunctionCall(
+                        name=f"{ea.name.lower()}.size", args=[])))
+            else:
+                hidden_len_args.append(CppReinterpretCast(
+                    target_type="void*", inner=CppLiteral(value="0")))
+        else:
+            hidden_len_args.append(CppReinterpretCast(
+                target_type="void*", inner=CppLiteral(value="0")))
+    elif is_char_callee or char_len > 0:
         if char_len > 0:
             # ``char_len`` is the classifier's authority (HirCallArg.char_len
             # — the callee's declared length or the actual's length, incl.

@@ -191,11 +191,6 @@ class CallABIClassifierPass(Pass):
         callee_name = node.name.lower()
         callee_char_dict = char_index.get(callee_name, {})
         ac_set = ac_index.get(callee_name, set())
-        # Whether the callee is a known, defined unit/ENTRY (its dummy
-        # argument types are authoritative) vs an unknown/undefinable callee
-        # (a CHARACTER actual still needs its hidden length slot per the ABI
-        # — the fallback declaration reserves it).
-        callee_defined = callee_name in unit_names
         for i, a in enumerate(node.args):
             if not isinstance(a, HirCallArg):
                 continue
@@ -205,8 +200,7 @@ class CallABIClassifierPass(Pass):
                 declared_char_len=declared_char_len,
                 current_name=current_name,
                 entry_names=entry_names,
-                local_var_refs=local_var_refs,
-                callee_defined=callee_defined)
+                local_var_refs=local_var_refs)
             if a.arg_abi == "char_star" \
                     or (a.arg_abi == "array" and self._is_char_array_arg(a.expr, gs)):
                 # The Fortran ABI passes a hidden length after every
@@ -218,34 +212,35 @@ class CallABIClassifierPass(Pass):
                 # array branch of wrap_call_arg appends it when char_len
                 # > 0.
                 #
-                # A defined callee whose dummy for this position is NOT
-                # CHARACTER (declared_char_len <= 0 and not an assumed-length
-                # char dummy) reads the argument by its declared type — a
-                # CHARACTER actual is then an implicit-interface surplus and
-                # carries NO hidden length (NASTRAN's ``ENTRY FACSF(I)``
-                # receiving a CHARACTER array).  Setting char_len here would
-                # inflate max_call_arg_counts and pad the definition with an
-                # extra void*, breaking the build against the single-argument
-                # call site.  Unknown callees stay conservative (slot kept).
-                _dummy_is_char = (not callee_defined) or (i in ac_set) \
-                    or (declared_char_len > 0)
-                if _dummy_is_char:
-                    a.char_len = self._get_char_len(a.expr, declared_char_len)
+                # The hidden-length slot is the CALL SITE's obligation and
+                # is fixed by the ACTUAL's own type: an implicit-interface
+                # call has no interface to check, so it passes each
+                # CHARACTER actual by position with its length, regardless
+                # of what the defined callee declares for that position.
+                # A misaligned CHARACTER actual (shifted past an INTEGER
+                # dummy, or surplus beyond the last dummy —
+                # gap_misaligned_char_actuals) therefore KEEPS its slot;
+                # the callee reads the slot only when it declares a
+                # CHARACTER dummy there and harmlessly ignores it
+                # otherwise (gfortran: caller pushes all slots, callee
+                # reads by its own declared layout).  The callee's
+                # declared length is used as the VALUE when the dummy is
+                # CHARACTER (declared_char_len > 0), the actual's own
+                # semantic length otherwise.
+                a.char_len = self._get_char_len(a.expr, declared_char_len)
 
     def _classify_arg(self, expr, idx, ac_set, gs,
                        unit_names, current_params, all_params,
                        declared_char_len: int = 0,
                        current_name: str = "",
                        entry_names: set = None,
-                       local_var_refs: set = frozenset(),
-                       callee_defined: bool = False) -> str:
+                       local_var_refs: set = frozenset()) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
 
         char_abi = self._classify_char_arg(
-            expr, idx, ac_set, gs, declared_char_len,
-            callee_defined=callee_defined)
+            expr, idx, ac_set, gs, declared_char_len)
         if char_abi is not None:
             return char_abi
 
@@ -283,8 +278,7 @@ class CallABIClassifierPass(Pass):
         return "scalar"
 
     def _classify_char_arg(self, expr, idx, ac_set, gs,
-                           declared_char_len, callee_defined: bool = False
-                           ) -> Optional[str]:
+                           declared_char_len) -> Optional[str]:
         """Classify a CHARACTER call argument; None when not a char case."""
         # CHARACTER*(*) param → char_star (assumed-length: need hidden len).
         if idx in ac_set:
@@ -313,30 +307,23 @@ class CallABIClassifierPass(Pass):
         if declared_char_len > 0 \
                 and self._is_character_expr(expr, gs):
             return "char_star"
-        # A CHARACTER argument passed to an unknown/undefinable callee still
-        # needs its hidden length parameter — the ABI demands it.  The
-        # argument's own type is the authority (not its node kind): a
-        # CHARACTER literal carries lit_type == "CHARACTER", a CHARACTER
-        # variable / array element resolves through the symbol table, and
-        # any other expression falls back to its resolved HIR type.
-        # Classifying all of them as char_star keeps the call site's hidden
-        # length slot in sync with the fallback declaration's arg count.
-        # A whole CHARACTER ARRAY actual is the one exception: it keeps its
-        # morphological ``array`` ABI (data pointer) and carries the hidden
-        # element length through ``HirCallArg.char_len`` instead (the array
-        # branch of wrap_call_arg appends it — same encoding as char_star,
-        # verified against gfortran ``foo(&ifmt, 1)``).
-        #
-        # When the callee IS a defined unit/ENTRY whose dummy for this
-        # position is not CHARACTER (declared_char_len <= 0 and not an
-        # assumed-length char dummy), a CHARACTER actual is an implicit-
-        # interface surplus — the callee reads the argument by its declared
-        # type (e.g. NASTRAN's ``ENTRY FACSF(I)`` receiving a CHARACTER
-        # array), so no hidden length slot exists.  Adding one inflated the
-        # max-call-arg count and padded the definition with an extra void*,
-        # breaking the build against the single-argument call site.
-        if not callee_defined \
-                and declared_char_len <= 0 \
+        # A CHARACTER argument passed to a callee whose dummy for this
+        # position is not CHARACTER — or beyond the declared dummies —
+        # still needs its hidden length parameter: an implicit-interface
+        # call passes by position and the ACTUAL's own type fixes the ABI
+        # (the caller has no interface to consult).  A misaligned
+        # CHARACTER scalar (gap_misaligned_char_actuals) therefore stays
+        # char_star; the argument's own type is the authority (not its
+        # node kind): a CHARACTER literal carries lit_type ==
+        # "CHARACTER", a CHARACTER variable / array element resolves
+        # through the symbol table, and any other expression falls back
+        # to its resolved HIR type.  A whole CHARACTER ARRAY actual is the
+        # one exception: it keeps its morphological ``array`` ABI (data
+        # pointer) and carries the hidden element length through
+        # ``HirCallArg.char_len`` instead (the array branch of
+        # wrap_call_arg appends it — same encoding as char_star, verified
+        # against gfortran ``foo(&ifmt, 1)``).
+        if declared_char_len <= 0 \
                 and not self._is_char_array_arg(expr, gs) \
                 and self._is_character_expr(expr, gs):
             return "char_star"

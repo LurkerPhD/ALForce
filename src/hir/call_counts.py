@@ -1,10 +1,15 @@
 """
 Max call-site ABI argument slots per callee — single shared traversal.
 
-Both CallArgCountPass (pads callee signatures via ``ctx.call_arg_counts``)
-and ForwardDeclPass (fallback declarations for undefined callees) need the
+CallArgCountPass (pads callee signatures via ``ctx.call_arg_counts``) and
+ForwardDeclPass (fallback declarations for undefined callees) need the
 same fact: for each callee, the maximum number of ABI argument slots any
 call site emits — visible actuals PLUS hidden CHARACTER length slots.
+Callee-signature padding additionally needs the two components split:
+a call site's surplus slots may be visible actuals (padded as ``void*``)
+or hidden CHARACTER lengths (padded as ``f2c_len``) — conflating them
+types a length slot as ``void*`` and breaks the C++ build
+(gap_misaligned_char_actuals / gap_facsf_char_array_arg).
 
 The hidden slots are read from ``HirCallArg.arg_abi`` / ``HirCallArg.char_len``,
 which CallABIClassifierPass writes onto the HIR (the single authority for how
@@ -20,40 +25,48 @@ emit ABI args for the host unit's callees and must be counted.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional
+from typing import Dict, Tuple
 
 from src.hir.nodes import HirCall, HirFunctionCall
 
 
-def _scan(n, result: Dict[str, int], gs=None) -> None:
+def _scan(n, totals: Dict[str, int], visibles: Dict[str, int],
+          hiddens: Dict[str, int], gs=None) -> None:
     if isinstance(n, (HirCall, HirFunctionCall)):
         nm = n.name.lower()
         if isinstance(n, HirFunctionCall) and gs is not None:
             _sym = gs.get(nm)
             if _sym is not None and _sym.is_array:
                 return  # array element disguised as a call
-        cnt = len(n.args) + sum(
+        v = len(n.args)
+        h = sum(
             1 for a in n.args
             if getattr(a, 'arg_abi', '') in ("char_star", "char_star_null")
             or (getattr(a, 'arg_abi', '') == "array"
                 and getattr(a, 'char_len', 0) > 0))
-        if nm not in result or cnt > result[nm]:
-            result[nm] = cnt
+        t = v + h
+        if nm not in totals or t > totals[nm]:
+            totals[nm] = t
+        if nm not in visibles or v > visibles[nm]:
+            visibles[nm] = v
+        if nm not in hiddens or h > hiddens[nm]:
+            hiddens[nm] = h
     if hasattr(n, 'args'):
         for a in n.args:
-            _scan(a.expr if hasattr(a, 'expr') else a, result, gs)
+            _scan(a.expr if hasattr(a, 'expr') else a, totals, visibles,
+                  hiddens, gs)
     # Statement bodies (IF/DO/SELECT CASE branches, CONTAINS lambdas)
     for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:
-                _scan(s, result, gs)
+                _scan(s, totals, visibles, hiddens, gs)
     # SELECT CASE: case branches + default branch
     for attr in ('cases', 'default_body'):
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:
-                _scan(s, result, gs)
+                _scan(s, totals, visibles, hiddens, gs)
     # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
     # subscripts, substring bounds, member target, ASSIGN target/value) — a
     # call nested inside an expression must be visited too, so the count
@@ -62,12 +75,12 @@ def _scan(n, result: Dict[str, int], gs=None) -> None:
                  'operand', 'step', 'base'):
         _expr = getattr(n, attr, None)
         if _expr is not None:
-            _scan(_expr, result, gs)
+            _scan(_expr, totals, visibles, hiddens, gs)
     for attr in ('indices', 'elements'):
         _lst = getattr(n, attr, None)
         if isinstance(_lst, list):
             for s in _lst:
-                _scan(s, result, gs)
+                _scan(s, totals, visibles, hiddens, gs)
 
 
 def _unit_bodies(hu):
@@ -78,12 +91,34 @@ def _unit_bodies(hu):
     return bodies
 
 
-def max_call_arg_counts(h_units, gs=None) -> Dict[str, int]:
-    """Max ABI arg slots (visible actuals + hidden CHARACTER lengths) per
-    callee name (lowercased), across every call site in *h_units*."""
-    result: Dict[str, int] = {}
+def collect_call_arg_counts(h_units, gs=None) -> Tuple[Dict[str, int],
+                                                       Dict[str, int],
+                                                       Dict[str, int]]:
+    """Per callee name (lowercased), across every call site in *h_units*:
+    ``(max_total_slots, max_visible_slots, max_hidden_char_slots)`` —
+    one shared traversal, split so callee-signature padding can type the
+    surplus slots correctly (visible → void*, hidden length → f2c_len).
+
+    ``max_total`` is NOT recoverable as ``max_visible + max_hidden``: the
+    two maxima may come from different call sites.
+    """
+    totals: Dict[str, int] = {}
+    visibles: Dict[str, int] = {}
+    hiddens: Dict[str, int] = {}
     for hu in h_units:
         for body in _unit_bodies(hu):
             for s in body:
-                _scan(s, result, gs)
-    return result
+                _scan(s, totals, visibles, hiddens, gs)
+    return totals, visibles, hiddens
+
+
+def max_call_arg_counts(h_units, gs=None) -> Dict[str, int]:
+    """Max total ABI arg slots (visible actuals + hidden CHARACTER lengths)
+    per callee name (lowercased), across every call site in *h_units*.
+
+    Compatibility wrapper over ``collect_call_arg_counts`` keeping the
+    legacy ``{name: total}`` shape (ForwardDeclPass needs only the total
+    for its all-void* fallback declarations).
+    """
+    totals, _, _ = collect_call_arg_counts(h_units, gs)
+    return totals

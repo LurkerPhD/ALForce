@@ -308,56 +308,52 @@ def _empty_call_stmt(name, ctx: LowerContext) -> List[CppStatement]:
 def _pad_call_args(call_args, n_present_visible, name, ctx: LowerContext,
                     func_hu_params) -> List[CppExpression]:
     """Pad a short argument list with nullptr / zero length slots."""
-    # Index where the trailing hidden CHARACTER length slots start
-    # (-1 = unknown callee: no hidden-length layout, plain append).
-    hidden_start = -1
     if func_hu_params:
         # Call args are already in Fortran ABI order: visible args first,
-        # then hidden CHARACTER*(*) length args at the end.
+        # then hidden CHARACTER length args at the end.
         real_params = [hp for hp in func_hu_params
                        if hp.name and not hp.is_alternate_return]
-        n_visible = len(real_params)
+        n_visible_decl = len(real_params)
         # Hidden CHARACTER length slots: assumed-length AND fixed-length
         # CHARACTER dummies (same authority as the callee-side reservation
         # — needs_hidden_char_len).
-        n_hidden = sum(1 for hp in real_params
-                       if needs_hidden_char_len(hp.is_assumed_char,
-                                                hp.cpp_type))
-        if len(call_args) < n_visible + n_hidden:
-            # Pad a short argument list.  Split by the number of visible
-            # slots ACTUALLY passed (not the callee's declared param count):
-            # a hidden CHARACTER length produced for a present arg must not
-            # be mistaken for a missing visible arg.  Missing visible args
-            # become nullptr; missing hidden lengths become 0.
-            old_args = list(call_args)
-            visible_part = list(old_args[:n_present_visible])
-            while len(visible_part) < n_visible:
-                visible_part.append(_NULLPTR)
-            hidden_part = list(old_args[n_present_visible:])
-            while len(hidden_part) < n_hidden:
-                hidden_part.append(CppLiteral(value="0"))
-            call_args = visible_part + hidden_part
-            hidden_start = len(visible_part)
-        else:
-            hidden_start = n_present_visible
+        n_hidden_decl = sum(1 for hp in real_params
+                            if needs_hidden_char_len(hp.is_assumed_char,
+                                                     hp.cpp_type))
+        # The callee's definition is padded to the CALL-SITE maxima (see
+        # unit_hir.finalize_params): surplus visible actuals become void*
+        # slots before the trailing hidden lengths, surplus hidden
+        # CHARACTER lengths become f2c_len slots at the very end.  This
+        # call site must emit the same layout, so pad each component to
+        # its own max.  n_present_visible (the visible slots ACTUALLY
+        # passed) is the split point: a hidden CHARACTER length produced
+        # for a present arg must not be mistaken for a missing visible
+        # arg.  Missing visible args become nullptr; missing hidden
+        # lengths become 0 (the hidden slot type is f2c_len, so a nullptr
+        # padding would not compile).
+        call_counts = ctx.call_arg_counts or {}
+        visible_counts = ctx.call_arg_visible_counts or {}
+        hidden_counts = ctx.call_arg_hidden_counts or {}
+        target_visible = max(n_visible_decl,
+                             visible_counts.get(name, 0))
+        target_hidden = max(n_hidden_decl,
+                            hidden_counts.get(name, 0))
+        hidden_start = n_present_visible
+        visible_part = list(call_args[:hidden_start])
+        hidden_part = list(call_args[hidden_start:])
+        while len(visible_part) < target_visible:
+            visible_part.append(_NULLPTR)
+        while len(hidden_part) < target_hidden:
+            hidden_part.append(CppLiteral(value="0"))
+        return visible_part + hidden_part
+    # Unknown callee (no definition in the conversion): the fallback
+    # forward declaration types EVERY slot as void* (see forward_decls
+    # _count_call_args), so surplus slots are plain nullptr appends.
     call_counts = ctx.call_arg_counts or {}
     max_args = call_counts.get(name, -1)
     n_extra = max(0, max_args - len(call_args))
     if n_extra:
-        if hidden_start >= 0:
-            # Surplus-argument padding: this call site emits fewer slots
-            # than the global max (another call in the conversion passes
-            # more actuals — implicit-interface surplus actuals are legal).
-            # The extra slots sit AFTER the visible part and BEFORE the
-            # trailing hidden lengths — the callee pads its signature the
-            # same way (unit_hir.finalize_params), so a surplus visible
-            # actual lands in a padded slot and the hidden lengths stay
-            # aligned.
-            call_args = (call_args[:hidden_start]
-                         + [_NULLPTR] * n_extra
-                         + call_args[hidden_start:])
-        else:
-            call_args.extend([_NULLPTR] * n_extra)
+        call_args = call_args + [_NULLPTR] * n_extra
     return call_args
 
 def _build_call_expr(name, call_args, ctx: LowerContext) -> CppExpression:

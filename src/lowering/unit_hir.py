@@ -110,26 +110,35 @@ def finalize_params(params: list, name: str, ctx) -> list:
     Shared by ``_build_unit_signature`` and ``src.lowering.entry_hir.lower_entry``
     (architecture audit N-2).
     """
-    # Set default values for trailing char len params
-    for pi in range(len(params) - 1, -1, -1):
-        if is_hidden_len_param(params[pi]):
-            params[pi].default_value = "-1"
-        else:
-            break
-
     # Pad to match max call args
     call_counts = ctx.call_arg_counts or {}
-    max_args = call_counts.get(name, -1)
-    if max_args > len(params):
-        # Extra slots absorb surplus visible actuals from call sites
-        # (implicit-interface surplus actuals are legal Fortran and are
-        # ignored by the callee, but the C++ signature must still receive
-        # them).  They must be inserted BEFORE the trailing hidden
-        # CHARACTER length params: the caller emits hidden lengths after
-        # ALL visible actuals (call_hir._build_call_args / expr_hir
-        # hidden_args), so a surplus actual lands in a padded slot while
-        # the trailing lengths stay aligned with the callee's hidden
-        # length params.
+    visible_counts = ctx.call_arg_visible_counts or {}
+    hidden_counts = ctx.call_arg_hidden_counts or {}
+    max_total = call_counts.get(name, -1)
+    max_visible = visible_counts.get(name, 0)
+    max_hidden = hidden_counts.get(name, 0)
+    if max_total > len(params):
+        # Extra slots absorb surplus slots from call sites (implicit-
+        # interface surplus actuals are legal Fortran and are ignored by
+        # the callee, but the C++ signature must still receive them).
+        # The two kinds must be padded with the RIGHT types and positions:
+        #   - surplus VISIBLE actuals → void* slots inserted BEFORE the
+        #     trailing hidden CHARACTER length params (the caller emits
+        #     hidden lengths after ALL visible actuals — call_hir
+        #     _build_call_args / expr_hir hidden_args — so a surplus
+        #     actual lands in a padded slot while the trailing lengths
+        #     stay aligned with the callee's hidden length params);
+        #   - surplus hidden CHARACTER lengths → f2c_len slots appended at
+        #     the very end (a call site passes a hidden length for a
+        #     CHARACTER actual whose position's dummy is not CHARACTER —
+        #     gap_misaligned_char_actuals / gap_facsf_char_array_arg — and
+        #     the definition must receive that length with the length
+        #     type, not void*: the caller passes the length literal, so a
+        #     void* slot would fail to compile).
+        # ``max_total`` and ``max_visible``/``max_hidden`` are independent
+        # maxima over call sites, so the total surplus is NOT simply the
+        # sum of the two deltas below; each side pads up to its own
+        # component max.
         n_hidden_trailing = 0
         for pi in range(len(params) - 1, -1, -1):
             if is_hidden_len_param(params[pi]):
@@ -137,12 +146,32 @@ def finalize_params(params: list, name: str, ctx) -> list:
             else:
                 break
         insert_at = len(params) - n_hidden_trailing
+        n_visible_decl = insert_at
+        n_hidden_decl = n_hidden_trailing
+        pad_visible = max(0, max_visible - n_visible_decl)
+        pad_hidden = max(0, max_hidden - n_hidden_decl)
         extras = [CppParam(
             name=f"_extra_{pi}",
             type=CppFundamentalType("void", 0),
             is_void_ptr=True)
-            for pi in range(insert_at, insert_at + (max_args - len(params)))]
+            for pi in range(insert_at, insert_at + pad_visible)]
         params[insert_at:insert_at] = extras
+        if pad_hidden:
+            params.extend([
+                CppParam(
+                    name=hidden_len_param_name(f"_extra_{insert_at + pi}"),
+                    type=CppFundamentalType(f2c_len_type_name(), 4),
+                    is_void_ptr=False, is_assumed_char=False)
+                for pi in range(pad_hidden)])
+
+    # Set default values for trailing char len params (padded f2c_len
+    # slots included — a call site that passes fewer hidden lengths than
+    # the max still compiles because the slack parameter has a default).
+    for pi in range(len(params) - 1, -1, -1):
+        if is_hidden_len_param(params[pi]):
+            params[pi].default_value = "-1"
+        else:
+            break
     return params
 
 

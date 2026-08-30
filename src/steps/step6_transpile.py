@@ -66,7 +66,27 @@ def _expr_to_fortran(expr) -> str:
     if t == "UnaryOp":
         return f"({expr.get('op')}{_expr_to_fortran(expr.get('operand'))})"
     if t == "ArrayConstructor":
-        return "(/" + ", ".join(_expr_to_fortran(v) for v in expr.get("values", [])) + "/)"
+        vals = [v for v in (_expr_to_fortran(x) for x in expr.get("values", []))
+                if v]
+        if not vals:
+            return ""
+        return "(/" + ", ".join(vals) + "/)"
+    if t == "ImpliedDo":
+        # ac-implied-do (F2018 7.8): (ac-value-list, do-var=start, end[, step]).
+        # The stub mirrors the module's declaration, so an implied-DO array
+        # constructor must render back to source instead of collapsing to an
+        # empty "(//)" (which gfortran rejects).
+        body = expr.get("body")
+        if isinstance(body, list):
+            body_text = ", ".join(
+                b for b in (_expr_to_fortran(x) for x in body) if b)
+        else:
+            body_text = _expr_to_fortran(body)
+        ctrl = f"{expr.get('var')}={_expr_to_fortran(expr.get('start'))}, " \
+               f"{_expr_to_fortran(expr.get('end'))}"
+        if expr.get("step") is not None:
+            ctrl += f", {_expr_to_fortran(expr.get('step'))}"
+        return f"({body_text}, {ctrl})"
     return ""
 
 

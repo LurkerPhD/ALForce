@@ -1333,7 +1333,7 @@ class LowerToCppIRPass(Pass):
     def _module_global_init_str(self, init_val, data_inits, vname,
                                 cpp_type=None) -> Optional[str]:
         """Resolve a module global's init string (DATA or declaration value)."""
-        from src.hir.nodes import HirArrayConstructor
+        from src.hir.nodes import HirArrayConstructor, HirImpliedDo
         init_str = data_inits.get(vname)
         if init_str is not None:
             if isinstance(init_str, dict):
@@ -1353,12 +1353,50 @@ class LowerToCppIRPass(Pass):
         if isinstance(init_val, HirArrayConstructor):
             parts = []
             for elem in init_val.elements:
-                if hasattr(elem, 'value'):
+                if isinstance(elem, HirImpliedDo):
+                    expanded = self._expand_const_implied_do(elem)
+                    if expanded is None:
+                        return None
+                    parts.extend(expanded)
+                elif hasattr(elem, 'value'):
                     parts.append(str(elem.value))
                 else:
-                    parts.append('0')
+                    return None
             return '{' + ', '.join(parts) + '}'
         return None
+
+    @staticmethod
+    def _expand_const_implied_do(ido) -> Optional[List[str]]:
+        """Expand a compile-time-constant implied-DO into rendered values.
+
+        Module-global initializers must be static in C++ (a module variable
+        with an initializer is SAVE'd, so its storage is a static
+        definition, not a per-call write), so ``(/('0', I=0,49)/)`` needs
+        the full 50-element value list, exactly like an array-DATA
+        initializer.  Returns the rendered per-element values, or None when
+        any bound/step/body element is not a plain literal — such an
+        initializer cannot be expressed as a compile-time static list and
+        the caller falls back to the existing no-static-init path.
+        """
+        from src.hir.nodes import HirLiteral
+        start = getattr(ido.start, 'value', None)
+        end = getattr(ido.end, 'value', None)
+        if not isinstance(start, int) or not isinstance(end, int):
+            return None
+        step = 1
+        if ido.step is not None:
+            if not isinstance(getattr(ido.step, 'value', None), int):
+                return None
+            step = ido.step.value
+        if step == 0:
+            return None
+        if not all(isinstance(b, HirLiteral) for b in ido.body):
+            return None
+        out = []
+        for _i in range(start, end + (1 if step > 0 else -1), step):
+            for b in ido.body:
+                out.append(str(b.value))
+        return out
 
     @staticmethod
     def _scan_goto_targets(stmts, targets: set) -> None:

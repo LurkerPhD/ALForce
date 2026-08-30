@@ -70,6 +70,13 @@
   .badrow { padding: 2px 0; }
   .badrow .stem { color: var(--bad); font-weight: 700; }
   .badrow .detail { color: #666; }
+  #log {
+    margin: 0; padding: 8px 10px; background: #16181c; color: #d5d9e0;
+    border: 1px solid var(--border); border-radius: 6px;
+    max-height: 420px; overflow-y: auto; white-space: pre-wrap;
+    word-break: break-all;
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
   a { color: #1565c0; text-decoration: none; }
   a:hover { text-decoration: underline; }
   #updated { margin-left: auto; }
@@ -110,9 +117,12 @@
     <div id="badlist"></div>
   </div>
 
-<script>
-const POLL_MS = 3000;
+  <div class="card" id="log-card">
+    <h2>Raw log — find_bad_apples.log</h2>
+    <pre id="log"></pre>
+  </div>
 
+<script>
 function fmt(n) { return n.toLocaleString(); }
 
 async function loadJSON(name) {
@@ -130,6 +140,25 @@ async function loadEvents() {
       .map(l => { try { return JSON.parse(l); } catch (e) { return null; } })
       .filter(e => e);
   } catch (e) { return []; }
+}
+
+async function loadLog() {
+  try {
+    const r = await fetch('find_bad_apples.log', {cache: 'no-store'});
+    if (!r.ok) return null;
+    const text = await r.text();
+    // strip ANSI color/control codes
+    return text.replace(/\[[0-9;]*m/g, '');
+  } catch (e) { return null; }
+}
+
+function renderLog(text) {
+  const card = document.getElementById('log-card');
+  const el = document.getElementById('log');
+  if (!text) { card.style.display = 'none'; el.textContent = ''; return; }
+  card.style.display = '';
+  el.textContent = text;
+  el.scrollTop = el.scrollHeight;
 }
 
 function stemClass(stem, ckpt, inScope) {
@@ -259,10 +288,11 @@ function renderStatus(graph, ckpt, events) {
 
 async function render() {
   try {
-    const [graph, ckptRaw, events] = await Promise.all([
+    const [graph, ckptRaw, events, logText] = await Promise.all([
       loadJSON('bisect_graph.json'),
       loadJSON('bisect_ckpt.json').catch(() => ({clean: [], suspect: [], bad: []})),
       loadEvents(),
+      loadLog(),
     ]);
     const ckpt = {
       clean: ckptRaw.clean || [],
@@ -276,13 +306,13 @@ async function render() {
     renderLayers(graph, ckpt, events);
     renderTree(events);
     renderBad(events);
+    renderLog(logText);
   } catch (e) {
     document.getElementById('meta').textContent = 'load error: ' + e.message;
   }
 }
 
 render();
-setInterval(render, POLL_MS);
 </script>
 </body>
 </html>

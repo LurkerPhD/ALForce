@@ -1,0 +1,11 @@
+      SUBROUTINE SHADOW_PARAMS(N)
+      IMPLICIT NONE
+      INTEGER, INTENT(IN) :: N
+      INTEGER, PARAMETER  :: NCOL = 1
+      REAL, PARAMETER     :: ZERO = 0.0
+      REAL, PARAMETER     :: ONE  = 1.0
+      IF (N .GT. NCOL) THEN
+        WRITE(*,*) 'N > NCOL'
+      END IF
+      RETURN
+      END SUBROUTINE SHADOW_PARAMS

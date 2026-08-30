@@ -44,9 +44,144 @@ def _bundle_runtime(output_dir: str) -> None:
                         ignore=_ignore_build_artifacts, symlinks=True)
 
 
+def _expr_to_fortran(expr) -> str:
+    """Serialize a parsed AST expression node back to Fortran source text.
+
+    The stub mirrors the module's Fortran declaration to Fortran consumers,
+    so type/length/dimension specifiers that are stored as expression trees
+    (``CHARACTER(1*BYTE)``, ``REAL(KIND)``, array bounds) must be rendered
+    back to source.  Plain scalars (ints, symbolic names, ``*``) pass
+    through verbatim.  Unknown node types render empty — the caller then
+    omits the initializer rather than emit a broken declaration.
+    """
+    if not isinstance(expr, dict):
+        return str(expr)
+    t = expr.get("__type__")
+    if t == "Literal":
+        return str(expr.get("value", ""))
+    if t == "Identifier":
+        return str(expr.get("name", ""))
+    if t == "BinaryOp":
+        return f"({_expr_to_fortran(expr.get('left'))} {expr.get('op')} {_expr_to_fortran(expr.get('right'))})"
+    if t == "UnaryOp":
+        return f"({expr.get('op')}{_expr_to_fortran(expr.get('operand'))})"
+    if t == "ArrayConstructor":
+        return "(/" + ", ".join(_expr_to_fortran(v) for v in expr.get("values", [])) + "/)"
+    return ""
+
+
+def _dims_to_fortran(dims) -> str:
+    """Serialize a variable's dimension list back to Fortran ``(lo:hi, ...)``."""
+    parts = []
+    for d in dims or []:
+        if not isinstance(d, list) or not d:
+            continue
+        if d[0] == ":":
+            parts.append(":")
+        elif len(d) == 1:
+            parts.append(_expr_to_fortran(d[0]))
+        else:
+            parts.append(f"{_expr_to_fortran(d[0])}:{_expr_to_fortran(d[1])}")
+    return ", ".join(parts)
+
+
+def _use_stmt_to_fortran(stmt: dict) -> str:
+    """Serialize a USE statement back to Fortran source text."""
+    mod = stmt.get("module_name", "")
+    if not mod:
+        return ""
+    if not stmt.get("only_flag"):
+        return f"use {mod}"
+    parts = []
+    for p in stmt.get("rename_pairs", []) or []:
+        if isinstance(p, (list, tuple)) and len(p) == 2:
+            local, orig = p[0], p[1]
+            parts.append(f"{local} => {orig}" if str(local).lower() != str(orig).lower()
+                         else str(local))
+        elif p:
+            parts.append(str(p))
+    if not parts:
+        return f"use {mod}, only:"
+    return f"use {mod}, only: {', '.join(parts)}"
+
+
+def _module_decl_to_fortran(decl: dict) -> str:
+    """Serialize a module-level declaration back to Fortran source text.
+
+    Emits the type specifier (with KIND/CHARACTER length), the captured
+    attributes, and each variable with its dimension and initializer.  This
+    is the module's Fortran declaration view: the compiled stub .mod must
+    name the same variables with the same types the generated C++ defines,
+    or a still-Fortran ``USE mod, ONLY: var`` consumer cannot resolve them.
+    """
+    vtype = str(decl.get("var_type", "")).upper()
+    if vtype in ("IMPLICIT", "SAVE"):
+        return ""
+    tspec = vtype
+    if vtype == "CHARACTER":
+        cspec = ""
+        if decl.get("length_deferred"):
+            cspec = "len=:"
+        elif decl.get("length_expr") is not None:
+            cspec = _expr_to_fortran(decl.get("length_expr"))
+        elif decl.get("length_name"):
+            cspec = f"len={decl.get('length_name')}"
+        elif decl.get("length"):
+            cspec = str(decl.get("length"))
+        if cspec:
+            tspec = f"CHARACTER({cspec})"
+    elif decl.get("kind_name"):
+        tspec = f"{vtype}({decl.get('kind_name')})"
+    elif decl.get("kind"):
+        tspec = f"{vtype}({decl.get('kind')})"
+
+    var_parts = []
+    for v in decl.get("variables", []):
+        if not isinstance(v, dict):
+            continue
+        name = v.get("name", "")
+        if not name:
+            continue
+        dims = _dims_to_fortran(v.get("dimension", []))
+        decl_text = f"{name}({dims})" if dims else name
+        iv = v.get("initial_value")
+        iv_text = _expr_to_fortran(iv) if iv is not None else ""
+        if iv_text:
+            decl_text += f" = {iv_text}"
+        var_parts.append(decl_text)
+    if not var_parts:
+        return ""
+
+    # DIMENSION is expressed on the variables (the parser propagates a
+    # declaration-level DIMENSION onto each variable), never as a separate
+    # attribute keyword here.
+    attrs = [a for a in (decl.get("attributes", []) or [])
+             if str(a).upper() != "DIMENSION"]
+    head = tspec if not attrs else f"{tspec}, {', '.join(attrs)}"
+    return f"    {head} :: {', '.join(var_parts)}"
+
+
 def _generate_module_stub(unit: dict) -> str:
     mod_name = unit.get("name", "")
-    lines = [f"module {mod_name}", "  implicit none", "contains"]
+    lines = [f"module {mod_name}"]
+    # USE statements must precede any declaration (F2018 8.2.3); the
+    # kind/length parameters they import are referenced by the declarations
+    # below (e.g. ``INTEGER(LONG) :: ERR`` with LONG from PENTIUM_II_KIND).
+    for stmt in unit.get("body", []):
+        if isinstance(stmt, dict) and stmt.get("__type__") == "UseStmt":
+            u = _use_stmt_to_fortran(stmt)
+            if u:
+                lines.append("  " + u)
+    lines.append("  implicit none")
+    # Module-level variable declarations — the stub .mod must carry them or a
+    # still-Fortran consumer's ``USE mod, ONLY: var`` fails to compile
+    # ("Symbol 'err' referenced at (1) not found in module").
+    for stmt in unit.get("body", []):
+        if isinstance(stmt, dict) and stmt.get("__type__") == "Declaration":
+            d = _module_decl_to_fortran(stmt)
+            if d:
+                lines.append(d)
+    lines.append("contains")
     for proc in unit.get("contains", []):
         ptype = proc.get("__type__", "")
         pname = proc.get("name", "")

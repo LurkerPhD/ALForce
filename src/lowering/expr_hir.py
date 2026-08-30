@@ -64,6 +64,7 @@ class LowerContext:
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee
     cray_pointee_names: Set[str] = field(default_factory=set)  # pointee var names (project-wide)
     cray_ptr_to_pointees: Dict[str, Set[str]] = field(default_factory=dict)  # pointer → {pointee names}
+    own_module_vars: Dict[str, str] = field(default_factory=dict)  # own-module PUBLIC var → module name
 
     # ── ABI / type system ──
     int_width: int = 4
@@ -776,6 +777,17 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
         if c_ref == "nullptr":
             return CppLiteral(value="nullptr")
         return CppVariableRef(name=c_ref)
+
+    # A CONTAINS child of the defining module references its own PUBLIC module
+    # variables through host association; those are DEFINED under the
+    # Fortran-mangled symbol (F2C_ABI_MODULE(mod, var) — see
+    # LowerToCppIRPass._lower_module_body), so the reference must render the
+    # same symbol.  A child-local declaration of the same name shadows the
+    # module variable (lookup_current resolves it first) and must keep its
+    # bare identifier.
+    own_mod = ctx.own_module_vars.get(name)
+    if own_mod and ctx.global_symbols.lookup_current(name) is None:
+        return CppVariableRef(name=name, module_name=own_mod)
 
     # Use cpp_name for known parameters too (consistent with extent resolution
     # in DeclResolutionPass, which resolves array extents using cpp_name).

@@ -404,6 +404,7 @@ class LowerToCppIRPass(Pass):
             external_module_use=ctx_pass.external_module_use or {},
             interface_map=ctx_pass.interface_map or {},
             bind_c_interface_names=ctx_pass.bind_c_interface_names or {},
+            own_module_vars=getattr(self, '_own_module_vars', {}) or {},
             implicit_types=ctx_pass.implicit_types or {},
             callee_signatures=ctx_pass.callee_signatures or {},
             subroutine_entry_names=ctx_pass.entry_names or set(),
@@ -1151,28 +1152,6 @@ class LowerToCppIRPass(Pass):
 
         return cpp_units, errors
 
-    @staticmethod
-    def _cross_tu_module_vars(ctx, module_name: str) -> Set[str]:
-        """Names of a module's variables referenced from a different TU.
-
-        ModuleUsePass records a cross-file USE (or an external-module USE) into
-        ``ctx.external_module_use`` with each variable's OWNING module.  A
-        variable whose owner is ``module_name`` is referenced from another
-        translation unit, so this module's own .cpp must define it under the
-        Fortran-mangled symbol (``F2C_ABI_MODULE``) rather than a bare
-        identifier.  PARAMETER constants are inlined at their use sites (no
-        link-time symbol), so they never need a mangled definition.
-        """
-        names: Set[str] = set()
-        for entries in (ctx.external_module_use or {}).values():
-            for info in entries.values():
-                if info["module"].lower() != module_name:
-                    continue
-                if info.get("is_parameter"):
-                    continue
-                names.add(info["name"].lower())
-        return names
-
     def _lower_module_body(self, hu, ctx: PassContext,
                            file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
         """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
@@ -1200,12 +1179,22 @@ class LowerToCppIRPass(Pass):
 
         data_inits = self._collect_module_data_inits(hu)
 
-        # Variables referenced from a DIFFERENT translation unit (cross-file
-        # USE) must be defined under the Fortran-mangled module symbol, matching
-        # the extern declaration + mangled reference the using unit emits.  A
-        # variable only referenced within this file keeps a bare C++ identifier
-        # (its definition and references share one .cpp).
-        cross_tu_vars = self._cross_tu_module_vars(ctx, name)
+        # A PUBLIC module variable is the module's ABI surface: any unit that
+        # USE-associates it — a converted C++ TU (via external_module_use) or
+        # a still-native Fortran TU (which resolves the module's stub .mod and
+        # links the Fortran-mangled symbol) — references the Fortran-mangled
+        # symbol ``F2C_ABI_MODULE(mod, var)``.  The converting tool cannot
+        # know the future Fortran consumers, so the visibility itself, not the
+        # observed C++ use set, is the authority: PUBLIC variables are defined
+        # under the mangled symbol, PRIVATE ones stay file-scope static with a
+        # bare C++ identifier (invisible to USE association, F2018 8.4.1.2).
+        # The same set feeds CONTAINS-child reference lowering, so definitions
+        # and references always agree on one symbol.
+        own_module_vars = {
+            mv_info["name"]: name
+            for mv_info in mv_list
+            if visibility.get(mv_info["name"], "public") != "private"
+        }
 
         # Second pass: emit globals with DATA inits
         for mv_info in mv_list:
@@ -1229,8 +1218,10 @@ class LowerToCppIRPass(Pass):
                 symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname)
-            mangled = name if vname in cross_tu_vars else ""
             is_private = visibility.get(vname, "public") == "private"
+            # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
+            # static identifier (module-internal linkage).
+            mangled = "" if is_private else name
             if init_str:
                 cpp_init = _fortran_to_cpp_string(init_str) if isinstance(init_str, str) else init_str
                 file_static_vars.append(CppGlobalVar(
@@ -1242,13 +1233,27 @@ class LowerToCppIRPass(Pass):
                     module_name=mangled, init="{0}"))
             declared[vname] = cpp_type
 
-        for child_hu in hu.contains:
-            child_funcs = self._lower_hir_unit_full(child_hu, ctx, [], [], [], "", "")
-            for cf in child_funcs:
-                # BIND(C) children keep a bare C symbol — no module prefix.
-                if not cf.module_name and not cf.is_bind_c:
-                    cf.module_name = name
-            mod_funcs.extend(child_funcs)
+        # CONTAINS children see the module's own variables through host
+        # association; those defined under the mangled symbol must be
+        # referenced under the same symbol in the child bodies (expression
+        # lowering consults ``_own_module_vars``), so definition and reference
+        # never diverge (a bare identifier would be undeclared in the TU).
+        saved_own_vars = getattr(self, '_own_module_vars', {})
+        saved_parent_name = getattr(self, '_current_parent_unit_name', '')
+        self._own_module_vars = own_module_vars
+        try:
+            for child_hu in hu.contains:
+                self._current_parent_unit_name = name
+                child_funcs = self._lower_hir_unit_full(
+                    child_hu, ctx, [], [], [], "", "")
+                for cf in child_funcs:
+                    # BIND(C) children keep a bare C symbol — no module prefix.
+                    if not cf.module_name and not cf.is_bind_c:
+                        cf.module_name = name
+                mod_funcs.extend(child_funcs)
+        finally:
+            self._own_module_vars = saved_own_vars
+            self._current_parent_unit_name = saved_parent_name
         if mod_funcs:
             mod_funcs[0].comment = f"namespace {name}:"
             mod_funcs[-1].comment = f"end namespace {name}"

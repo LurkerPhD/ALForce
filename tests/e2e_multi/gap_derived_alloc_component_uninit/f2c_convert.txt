@@ -1,0 +1,6 @@
+# sub.f90 is converted to C++; mod.f90 + driver.f90 stay native Fortran
+# (mirrors MODEL_STUF.f03 staying native while ALLOCATE_MODEL_STUF is
+# converted).  mod.f90 is listed here only so the pipeline can resolve
+# sub.f90's USE statement; the CMake C++ target compiles mod.f90 natively.
+mod.f90
+sub.f90

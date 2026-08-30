@@ -165,7 +165,8 @@ def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
     """
     if not name:
         return name
-    sym = ctx.global_symbols.get(name.lower()) if ctx is not None else None
+    gs = ctx.global_symbols if ctx is not None else None
+    sym = gs.get(name.lower()) if gs is not None else None
     if sym is not None and getattr(sym, 'cpp_name', ''):
         return sym.cpp_name
     return name.lower()

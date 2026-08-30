@@ -1812,8 +1812,45 @@ def _lower_hir_arithmetic_if(stmt, ctx: LowerContext) -> Optional[List[CppStatem
 
 
 def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower HirAllocate."""
+    """Lower HirAllocate.
+
+    ``ALLOCATE(..., STAT=ierr)``: the Fortran allocation status (0=success,
+    nonzero=failure) is written into the STAT variable.  The runtime
+    ``resize()`` return value IS that status — assign it to the STAT
+    variable instead of dropping it (the historical bug: the return value
+    was discarded, so a follow-up ``IF (ierr == 0)`` branch always saw the
+    default 0 and silently proceeded on an unallocated array).  The STAT
+    variable resolves through ``_cpp_var_name`` — the same status-variable
+    authority IOSTAT uses (reads the DeclResolutionPass ``cpp_name``),
+    never a bare-name fallback.
+
+    Multiple allocation targets with STAT follow the Fortran
+    stop-on-first-error rule (gfortran: later targets stay deallocated and
+    STAT holds the error): every resize after the first is guarded by
+    ``if (ierr == 0)`` so a failure both stops further allocation and keeps
+    STAT nonzero.
+    """
+    from src.lowering.io_hir import _cpp_var_name
+
     stmts = []
+    stat_ref = CppVariableRef(name=_cpp_var_name(stmt.stat_var, ctx)) \
+        if stmt.stat_var else None
+    stat_assigned = False
+
+    def _resize_stmt(expr) -> CppStatement:
+        nonlocal stat_assigned
+        if stat_ref is None:
+            return CppExprStmt(expr_obj=expr)
+        assign = CppExprStmt(expr_obj=CppBinaryOp(
+            left=stat_ref, op=" = ", right=expr))
+        if not stat_assigned:
+            stat_assigned = True
+            return assign
+        return CppIf(
+            cond_obj=CppBinaryOp(
+                left=stat_ref, op=" == ", right=CppLiteral(value="0")),
+            then_body=[assign])
+
     for alloc in stmt.allocations:
         dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
         # ALLOCATE of a derived-type member chain (``eig_params(1)%eigen_val``):
@@ -1824,7 +1861,7 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
         if alloc.target is not None:
             tgt = lower_expr(alloc.target, ctx)
             if tgt is not None:
-                stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+                stmts.append(_resize_stmt(CppMethodCall(
                     target=tgt, method="resize", args=dim_exprs)))
                 continue
         # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
@@ -1833,7 +1870,7 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
         if alloc.char_len is not None:
             len_expr = lower_expr(alloc.char_len, ctx) or CppLiteral(value="0")
             safe_name = alloc.name.lower().replace('%', '.')
-            stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+            stmts.append(_resize_stmt(CppFunctionCall(
                 name=f"{safe_name}.resize", args=[len_expr])))
             continue
         # USE-imported external-module ALLOCATABLE/POINTER (deferred-shape)
@@ -1844,12 +1881,12 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
         # — a bare identifier would be undeclared in the generated TU.
         ext_ref = external_module_var_ref(alloc.name.lower(), ctx)
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
-            stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+            stmts.append(_resize_stmt(CppMethodCall(
                 target=ext_ref, method="resize", args=dim_exprs)))
             continue
         # Replace Fortran % with C++ . for struct member access
         safe_name = alloc.name.lower().replace('%', '.')
-        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
+        stmts.append(_resize_stmt(CppFunctionCall(
             name=f"{safe_name}.resize", args=dim_exprs)))
     return stmts if stmts else None
 

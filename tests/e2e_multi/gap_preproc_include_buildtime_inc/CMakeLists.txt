@@ -69,8 +69,21 @@ set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 # untouched.
 file(MAKE_DIRECTORY "${GEN_DIR}")
 set(GEN_INC_F90 "${GEN_DIR}/GEN.F90.f90")
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc
-    ${GEN_INC_F90} COPYONLY)
+# Generate the .f90 as a ninja build product (not a configure-time
+# configure_file).  configure_file only runs when cmake configure runs,
+# which the test runner skips when the build-dir fingerprint matches —
+# if the file was ever deleted (partial purge), ninja then failed the
+# WHOLE build with "missing and no known rule to make it".  A custom
+# command makes the file self-healing: ninja regenerates it on demand.
+set_source_files_properties(${GEN_INC_F90} PROPERTIES GENERATED TRUE)
+add_custom_command(
+    OUTPUT "${GEN_INC_F90}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc" "${GEN_INC_F90}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/geninc/GEN.F90.inc"
+    COMMENT "Generating GEN.F90.f90 (gap_preproc_include_buildtime_inc)")
+add_custom_target(gap_preproc_include_buildtime_inc_gen
+    DEPENDS "${GEN_INC_F90}")
 add_executable(f2c_gap_preproc_include_buildtime_inc_cpp
     driver.f90 ${GENERATED_CPP} ${GEN_INC_F90})
 set_target_properties(f2c_gap_preproc_include_buildtime_inc_cpp PROPERTIES
@@ -80,6 +93,7 @@ target_include_directories(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE
     "${GEN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/geninc" "${F2C_PROJ_ROOT}/src")
 target_link_libraries(f2c_gap_preproc_include_buildtime_inc_cpp PRIVATE m stdc++)
 add_dependencies(f2c_gap_preproc_include_buildtime_inc_cpp f2c_gap_preproc_include_buildtime_inc_convert)
+add_dependencies(f2c_gap_preproc_include_buildtime_inc_cpp gap_preproc_include_buildtime_inc_gen)
 add_dependencies(all_cpp f2c_gap_preproc_include_buildtime_inc_cpp)
 
 # ── 4) CTest — compare Fortran vs C++ output ───────────────────

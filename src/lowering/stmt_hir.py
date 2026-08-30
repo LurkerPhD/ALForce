@@ -227,7 +227,7 @@ def _lower_external_array_whole_assign(
         return None
     info = external_module_var_info(
         tname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
         return None
     val = lower_expr(stmt.value, ctx)
@@ -328,7 +328,7 @@ def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
             return True
         info = external_module_var_info(
             value.name.lower(), ctx.external_module_use, ctx.file_id,
-            ctx.unit_name, ctx.parent_unit_name)
+            ctx.unit_name, ctx.parent_unit_name, ctx.global_symbols)
         return bool(info is not None and isinstance(info.get("cpp_type"), _ArrT))
     return isinstance(getattr(value, "cpp_type", None), _ArrT)
 
@@ -657,7 +657,7 @@ def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppSt
         flat_0based = False
         ext_info = external_module_var_info(
             raw_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-            ctx.parent_unit_name)
+            ctx.parent_unit_name, ctx.global_symbols)
         if ext_info is not None and is_descriptor_view(ext_info.get("cpp_type")):
             mod = ext_info["module"]
             fortran_style = True
@@ -748,7 +748,7 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
     name = tgt.name.lower()
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
         return None
     cat = info["cpp_type"]
@@ -945,7 +945,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     tgt_name = tgt.name.lower()
     ext_info = external_module_var_info(
         tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     is_bare = is_bare_array_view(ext_cat)
     if is_descriptor_view(ext_cat):
@@ -1149,7 +1149,7 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
     # for every representation).
     ext_info = external_module_var_info(
         tgt_name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     if is_bare_array_view(ext_cat):
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
@@ -2720,7 +2720,7 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
         arr_type = _decl_array_type(cpp_type, sym, gs_fallback, ctx)
         arr_type = mangle_external_module_extents(
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-            ctx.parent_unit_name)
+            ctx.parent_unit_name, ctx.global_symbols)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
         declared[vname] = arr_type

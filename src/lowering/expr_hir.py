@@ -353,7 +353,8 @@ def resolve_rename(name: str, ctx: LowerContext) -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def external_module_var_info(name: str, external_module_use, file_id: str,
-                             unit_name: str, parent_unit_name: str = "") -> Optional[Dict]:
+                             unit_name: str, parent_unit_name: str = "",
+                             symbols=None) -> Optional[Dict]:
     """Look up a USE-imported external-module variable's ``{module, name}`` info.
 
     Returns ``None`` when *name* is not a USE-imported external-module variable
@@ -369,6 +370,18 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
     not the child's, so when the current unit has no import of its own the
     lookup falls back to ``parent_unit_name``.  The child's own USE imports are
     consulted first so they shadow the host's, matching Fortran scoping rules.
+
+    *symbols* (the scoped symbol table) applies the same shadow rule to the
+    FOUND lookup: a local declaration in the current scoping unit — a dummy
+    argument, a local variable — shadows a use-associated entity of the same
+    name, and an internal subprogram's own declarations shadow the host's
+    imports (host association is the weakest of the three; F2018 11.3.2).
+    The symbol table is the name-resolution authority (AGENTS.md rule #8):
+    the lookup is shadowed only when the table resolves *name* to a real
+    local entity; a resolved symbol that is the imported module's own
+    declaration object (case a) or a bare-USE placeholder with no declaration
+    attribute (case b) still denotes the import
+    (gap_char_dummy_shadow_module_array).
     """
     if not external_module_use or not name:
         return None
@@ -379,8 +392,68 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
         ext_imports = external_module_use.get((file_id, uname), {})
         info = ext_imports.get(lname)
         if info is not None:
-            return info
+            return _external_module_var_info_shadowed(info, name, symbols)
     return None
+
+
+def _external_module_var_info_shadowed(info: Optional[Dict], name: str,
+                                       symbols) -> Optional[Dict]:
+    """Apply the scoping-shadow rule to a found USE-imported-variable lookup.
+
+    Returns ``None`` when the symbol table resolves *name* to a real local
+    entity (dummy argument, local variable, ...) that shadows the USE import;
+    returns *info* unchanged otherwise.  ``symbols is None`` (no symbol-table
+    context, e.g. the cross-TU array-extent mangling helpers called without
+    one) keeps the historical name-only behaviour.
+
+    Three cases, in order:
+    (a) The module's own declaration object is installed into the using unit's
+        scope by ModuleUsePass (a converted module's cross-file USE): either
+        the module-scope symbol or the global-scope registration — both are
+        the very object per-unit lookup resolves to, so object identity proves
+        "the name IS the import".
+    (b) A placeholder minted by SymbolCollector for a bare USE (the collector
+        cannot know a bare USE's imported names from its ``rename_pairs``, so
+        a call-shaped name gets a symbol with NO declaration attributes):
+        still the import, never a local declaration.
+    (c) Any resolved symbol carrying a real declaration attribute (dummy
+        argument, local variable, PARAMETER, COMMON member, procedure)
+        shadows the import (F2018 11.3.2; an internal subprogram's own
+        declarations shadow the host's imports too —
+        gap_char_dummy_shadow_module_array).
+    """
+    if symbols is None:
+        return info
+    resolved = symbols.lookup(name)
+    if resolved is None:
+        return info
+    if resolved is symbols.lookup_in_unit(info.get("module"), info.get("name")):
+        return info
+    if resolved is symbols.lookup_global(info.get("name")):
+        return info
+    if not _is_declared_entity(resolved):
+        return info
+    return None
+
+
+def _is_declared_entity(sym) -> bool:
+    """True when *sym* carries a real declaration attribute.
+
+    SymbolCollector registers every real local declaration (explicit or
+    implicit) with at least one declaration attribute; the bare-USE import
+    placeholder it mints for a call-shaped name has none.  This is the
+    discriminator between "the name is the import" and "the name is shadowed
+    by a local entity" (the counterpart of ModuleUsePass's placeholder
+    condition ``cpp_type is None and not fortran_type and not is_procedure``,
+    evaluated after type resolution filled the placeholder's cpp_type).
+    """
+    return (getattr(sym, "is_dummy", False)
+            or getattr(sym, "is_parameter", False)
+            or getattr(sym, "is_common", False)
+            or getattr(sym, "is_array", False)
+            or bool(getattr(sym, "fortran_type", ""))
+            or bool(getattr(sym, "storage_class", ""))
+            or getattr(sym, "is_procedure", False))
 
 
 def _external_module_param_literal(info: Optional[Dict]) -> Optional[str]:
@@ -430,7 +503,7 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
         return None
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if info is None:
         return None
     # PARAMETER constants are inlined at every use site (no link symbol).
@@ -514,7 +587,7 @@ def external_module_var_is_descriptor(name: str, ctx: LowerContext) -> bool:
     """
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if info is None:
         return False
     return is_descriptor_view(info.get("cpp_type"))
@@ -569,7 +642,7 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
     """
     info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if info is None:
         return False
     return is_bare_array_view(info.get("cpp_type"))
@@ -583,7 +656,8 @@ _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 def _mangle_extent_token(token: str, external_module_use, file_id: str,
-                         unit_name: str, parent_unit_name: str) -> str:
+                         unit_name: str, parent_unit_name: str,
+                         symbols=None) -> str:
     """Render one identifier token inside an extent expression.
 
     Returns the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` reference for a
@@ -596,7 +670,8 @@ def _mangle_extent_token(token: str, external_module_use, file_id: str,
     path and the expression path can never diverge on a same-named variable.
     """
     info = external_module_var_info(
-        token, external_module_use, file_id, unit_name, parent_unit_name)
+        token, external_module_use, file_id, unit_name, parent_unit_name,
+        symbols)
     if info is None:
         return token
     lit = _external_module_param_literal(info)
@@ -607,7 +682,8 @@ def _mangle_extent_token(token: str, external_module_use, file_id: str,
 
 def mangle_external_module_extents(cpp_type: CppType, external_module_use,
                                    file_id: str, unit_name: str,
-                                   parent_unit_name: str = "") -> CppType:
+                                   parent_unit_name: str = "",
+                                   symbols=None) -> CppType:
     """Rewrite CppArrayType extents referencing USE-imported external-module vars.
 
     Array extents are captured as raw expression strings during type resolution
@@ -640,7 +716,7 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
         new_e = _IDENT_RE.sub(
             lambda m: _mangle_extent_token(
                 m.group(0), external_module_use, file_id, unit_name,
-                parent_unit_name),
+                parent_unit_name, symbols),
             e)
         if new_e != e:
             changed = True
@@ -792,7 +868,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     name = resolve_rename(expr.name.lower(), ctx)
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     ext_cat = ext_info.get("cpp_type") if ext_info is not None else None
     is_descriptor = is_descriptor_view(ext_cat)
     extents = ext_cat.extents if isinstance(ext_cat, _CAT) else []
@@ -1120,7 +1196,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
     # _lower_variable uses for scalar external-module vars.
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         return _lower_external_module_array(ext_info, indices)
 
@@ -1265,7 +1341,7 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     # for substring shape when the symbol is absent from global_symbols.
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     ext_cpp_type = ext_info.get("cpp_type") if ext_info else None
 
     is_char = bool(sym and sym.is_assumed_char)
@@ -1598,7 +1674,7 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     # F2C_ABI_MODULE reference (gap_module_array_expr_bare).
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     if ext_info is not None and isinstance(ext_info.get("cpp_type"), _CAT):
         args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
         return _lower_external_module_array(ext_info, args_exprs)
@@ -1820,7 +1896,7 @@ def _fold_const_size(expr_name: str, raw_args: list,
     # per-unit symbol exists in this unit's scope).
     ext_info = external_module_var_info(
         lname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-        ctx.parent_unit_name)
+        ctx.parent_unit_name, ctx.global_symbols)
     cat = ext_info.get("cpp_type") if ext_info is not None else None
     if not isinstance(cat, _CAT):
         sym = ctx.global_symbols.get(lname)
@@ -1871,7 +1947,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
         if isinstance(a, _HirVar):
             _info = external_module_var_info(
                 a.name.lower(), ctx.external_module_use, ctx.file_id,
-                ctx.unit_name, ctx.parent_unit_name)
+                ctx.unit_name, ctx.parent_unit_name, ctx.global_symbols)
             if _info is not None and is_bare_array_view(_info.get("cpp_type")):
                 ae = _wrap_bare_array_view(ae, _info)
         args_exprs.append(ae)
@@ -2825,7 +2901,7 @@ def _collect_bare_c_array_names(hir_exprs: List[HirExpr], ctx: LowerContext
             return None
         info = external_module_var_info(
             name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-            ctx.parent_unit_name)
+            ctx.parent_unit_name, ctx.global_symbols)
         if info is None or not is_bare_array_view(info.get("cpp_type")):
             return None
         lname = (name or "").lower()

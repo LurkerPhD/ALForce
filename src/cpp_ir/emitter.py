@@ -1599,13 +1599,23 @@ def emit_abi_func_name(name: str) -> str:
     return DEFAULT_TARGET.mangle(name)
 
 
-def emit_abi_fwd_decl(ret: str, name: str, n_args: int) -> str:
+def emit_abi_fwd_decl(ret: str, name: str, n_args: int,
+                      mod_name: str = "") -> str:
     """Emit an ABI forward declaration string.
 
-    Produces: ``ret F2C_ABI_PROC(name)(void*, void*, ...);``
+    Produces ``ret F2C_ABI_PROC(name)(void*, void*, ...);`` for a plain
+    procedure, or ``ret F2C_ABI_MODULE(mod, name)(void*, ...);`` for a
+    module-contained procedure — its linker symbol is the module-mangled one
+    (``abi_mangle.h``), and a native-Fortran defining module defines only that
+    spelling, never the bare ``name_`` (gap_char_dummy_shadow_module_array:
+    a converted caller forwarding to a native module's CONTAINS procedure).
     """
     args = ", ".join(["void*"] * n_args)
-    return f"{ret} {DEFAULT_TARGET.proc_symbol(name)}({args});"
+    if mod_name:
+        sym = DEFAULT_TARGET.module_symbol(mod_name, name)
+    else:
+        sym = DEFAULT_TARGET.proc_symbol(name)
+    return f"{ret} {sym}({args});"
 
 
 def _fmt_fwd_param(p, used_names, param_void_ptr_name, is_bind_c) -> str:

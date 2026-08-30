@@ -1222,7 +1222,8 @@ class LowerToCppIRPass(Pass):
             # header/footer reference fails to link (SUBCASE_PROC →
             # MODEL_STUF.cceldt uses SCONTR's meldts=16).
             cpp_type = _mangle_external_module_extents(
-                cpp_type, ctx.external_module_use, hu.file_id, name)
+                cpp_type, ctx.external_module_use, hu.file_id, name,
+                symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
                 mv_info.get("init_value"), data_inits, vname)
             mangled = name if vname in cross_tu_vars else ""
@@ -1628,7 +1629,8 @@ class LowerToCppIRPass(Pass):
                 ctx.external_module_use,
                 self._current_file_id,
                 self._current_unit_name,
-                self._current_parent_unit_name)
+                self._current_parent_unit_name,
+                symbols=ctx.global_symbols)
             _cpname = _si(hp.name.lower())
             # Symbol table keys are the Fortran names (lowercased).
             _csym = ctx.global_symbols.get(hp.name.lower())

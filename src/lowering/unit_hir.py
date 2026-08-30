@@ -43,7 +43,8 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
             continue  # alt returns use return value, not void* params
         cpp_type = mangle_external_module_extents(
             hp.cpp_type or CppFundamentalType("void", 0),
-            ctx.external_module_use, hu.file_id, hu.name.lower())
+            ctx.external_module_use, hu.file_id, hu.name.lower(),
+            symbols=ctx.global_symbols)
         is_ac = hp.is_assumed_char
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*): the Fortran ABI

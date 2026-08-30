@@ -85,8 +85,8 @@ class ModuleUsePass(Pass):
                            if hu.kind == HirUnitKind.MODULE}
         # Variable types of modules that are referenced via USE but NOT
         # converted (they stay native Fortran): read from their own source.
-        external_module_vars, external_structs = self._collect_external_module_vars(
-            ctx, converted_modules)
+        external_module_vars, external_structs, external_module_procs = \
+            self._collect_external_module_vars(ctx, converted_modules)
         # Transitive public-entity set of each CONVERTED module (own
         # declarations + re-exported USE entities, each tagged with its
         # owning module) — the converted analogue of
@@ -201,7 +201,15 @@ class ModuleUsePass(Pass):
             )
 
         # ── Phase 3 (part 2): Build module_proc_map: procedure → parent module ──
-        ctx.module_proc_map = self._build_module_proc_map(h_units)
+        # Converted modules contribute their CONTAINS procedures (from HIR);
+        # external (unconverted) modules contribute theirs from their source
+        # files (``_collect_external_module_vars``), so a converted caller can
+        # mangle a call to a native-module procedure as F2C_ABI_MODULE(mod,
+        # proc) instead of the bare F2C_ABI_PROC spelling — the native
+        # Fortran object only defines the module-mangled symbol.
+        module_proc_map = self._build_module_proc_map(h_units)
+        module_proc_map.update(external_module_procs or {})
+        ctx.module_proc_map = module_proc_map
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
@@ -584,11 +592,14 @@ class ModuleUsePass(Pass):
         parent, different child) is found.  Missing modules degrade to no type
         info (the historical behavior) rather than failing the pass.
 
-        Returns ``(module_vars, structs)`` where ``module_vars`` maps module →
-        {var → info} and ``structs`` maps lowercase derived-type name →
-        ``CppStructDef`` for every derived type transitively visible from an
-        external module (so a using unit can re-emit the ``struct`` body its
-        ``extern`` declaration references).
+        Returns ``(module_vars, structs, module_procs)`` where ``module_vars``
+        maps module → {var → info}, ``structs`` maps lowercase derived-type
+        name → ``CppStructDef`` for every derived type transitively visible
+        from an external module (so a using unit can re-emit the ``struct``
+        body its ``extern`` declaration references), and ``module_procs`` maps
+        each PUBLIC module procedure (own or re-exported) → its owning module,
+        so a converted caller can mangle the call to the native-Fortran
+        ``F2C_ABI_MODULE(owner, proc)`` linker symbol.
         """
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
@@ -605,7 +616,7 @@ class ModuleUsePass(Pass):
 
         external_names = {m for m in used_modules if m not in converted_modules}
         if not external_names:
-            return {}, {}
+            return {}, {}, {}
 
         unit_dirs = {os.path.dirname(hu.source_file)
                      for hu in ctx.hir_units if hu.source_file}
@@ -646,18 +657,19 @@ class ModuleUsePass(Pass):
         # struct body defined in an arbitrary transitively-USEd module.
         result: Dict[str, Dict[str, Any]] = {}
         all_structs: Dict[str, CppStructDef] = {}
+        all_procs: Dict[str, str] = {}
         memo: Dict[str, tuple] = {}
 
         def _resolve(mname: str, stack: frozenset) -> tuple:
             if mname in memo:
                 return memo[mname]
             if mname in stack:
-                memo[mname] = ({}, {})
-                return ({}, {})
+                memo[mname] = ({}, {}, {})
+                return ({}, {}, {})
             path = module_sources.get(mname)
             if not path:
-                memo[mname] = ({}, {})
-                return ({}, {})
+                memo[mname] = ({}, {}, {})
+                return ({}, {}, {})
             mod_info = self._scan_module_file(
                 path, ctx, warn=True).get(mname, {})
             # An external module's struct body is only ever used to reference
@@ -670,6 +682,7 @@ class ModuleUsePass(Pass):
                                      mixed_build=True)
             exports: Dict[str, Any] = {}
             structs: Dict[str, CppStructDef] = {}
+            procs: Dict[str, str] = {}
             for sname, sdef in (mod_info.get("structs") or {}).items():
                 structs[sname] = sdef
             # Own declarations first, then re-exports, THEN the PRIVATE
@@ -680,12 +693,17 @@ class ModuleUsePass(Pass):
                 info = dict(info)
                 info["owner"] = mname
                 exports[var] = info
+            # Own module procedures first (already PRIVATE-filtered by the
+            # single-file scanner); re-exported procedures from USE'd modules
+            # carry their OWNING module, never the intermediate one.
+            for pname in mod_info.get("procs") or []:
+                procs.setdefault(pname, mname)
             stack = stack | {mname}
             for use in mod_info.get("uses") or []:
                 target = (getattr(use, 'module_name', '') or '').lower()
                 if not target:
                     continue
-                t_exports, t_structs = _resolve(target, stack)
+                t_exports, t_structs, t_procs = _resolve(target, stack)
                 for sname, sdef in t_structs.items():
                     structs.setdefault(sname, sdef)
                 for var, info in t_exports.items():
@@ -694,6 +712,9 @@ class ModuleUsePass(Pass):
                         # target — never overwrite it with this intermediate
                         # module's name.
                         exports.setdefault(var, info)
+                for pname, owner in t_procs.items():
+                    if self._use_imports_name(use, pname):
+                        procs.setdefault(pname, owner)
             self._resolve_char_lengths(exports)
             # A derived-type member may use a USE-imported kind selector
             # (REAL(DOUBLE)); the single-file scanner cannot fold it, but the
@@ -716,15 +737,16 @@ class ModuleUsePass(Pass):
             visibility = mod_info.get("visibility") or {}
             exports = {var: info for var, info in exports.items()
                        if visibility.get(var, "public") != "private"}
-            memo[mname] = (exports, structs)
-            return (exports, structs)
+            memo[mname] = (exports, structs, procs)
+            return (exports, structs, procs)
 
         for mname in external_names:
-            exports, structs = _resolve(mname, frozenset())
+            exports, structs, procs = _resolve(mname, frozenset())
             result[mname] = exports
             for sname, sdef in structs.items():
                 all_structs.setdefault(sname, sdef)
-        return result, all_structs
+            all_procs.update(procs)
+        return result, all_structs, all_procs
 
     @staticmethod
     def _resolve_char_lengths(exports: Dict[str, Any]) -> None:
@@ -1230,10 +1252,32 @@ class ModuleUsePass(Pass):
                         "length_inquiry": bool(getattr(stmt, 'length_inquiry', False)),
                         "length_expr": getattr(stmt, 'length_expr', None),
                     }
+            # Module procedures (CONTAINS subprograms) are callable from a
+            # using unit exactly like module variables are referenceable: a
+            # native-Fortran module procedure's linker symbol is the
+            # Fortran-mangled ``F2C_ABI_MODULE(module, proc)`` symbol, so a
+            # converted caller must know the procedure's owning module to
+            # mangle the call (gap_char_dummy_shadow_module_array: the
+            # CONTAINS dummy shadowed the module array, and the forwarded
+            # CALL to the module's own ``callee`` lowered to the bare
+            # ``F2C_ABI_PROC`` spelling → ``callee_`` undefined).  PRIVATE
+            # module procedures are inaccessible to USE association (F2018
+            # 8.4.1.2), so they never enter the export set — the same
+            # visibility rule as the variables.
+            procs: List[str] = []
+            for proc in getattr(unit, 'contains', []):
+                pname = (getattr(proc, 'name', '') or '').lower()
+                if not pname:
+                    continue
+                if self._var_visibility(
+                        pname, False, False, default_private,
+                        explicit_public, explicit_private) == "private":
+                    continue
+                procs.append(pname)
             result[mname] = {"vars": vars_, "uses": uses, "structs": structs,
                              "struct_kinds": struct_kinds,
                              "struct_char_lens": struct_char_lens,
-                             "visibility": visibility}
+                             "visibility": visibility, "procs": procs}
         return result
 
     @staticmethod

@@ -47,7 +47,7 @@ class ForwardDeclPass(Pass):
                           "module_rename_map", "func_def_file",
                           "array_result_functions", "bind_c_interface_names",
                           "bind_c_interface_params", "callee_signatures",
-                          "entry_names"}
+                          "entry_names", "module_proc_map"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path, file_id_map, file_call_targets,
@@ -55,6 +55,7 @@ class ForwardDeclPass(Pass):
                               all_param_names, h_unit_names, sf_names_by_source,
                               struct_names, _resolve_ret, call_arg_counts,
                               param_count_by_name, result, gs, all_units_lower,
+                              module_proc_map,
                               bind_c_interface_names=None,
                               bind_c_interface_params=None):
         """Emit fallback forward declarations for one source file."""
@@ -66,11 +67,11 @@ class ForwardDeclPass(Pass):
         decls.extend(self._extern_fwd_decls(
             local_targets, sf_call_stmts, external_names, func_def_file,
             all_param_names, h_unit_names, _resolve_ret, call_arg_counts,
-            gs, seen))
+            gs, seen, module_proc_map))
         decls.extend(self._call_target_fwd_decls(
             local_targets, func_def_file, all_units_lower, all_param_names,
             sf_names_by_source, source_path, struct_names, seen, _resolve_ret,
-            param_count_by_name, call_arg_counts, gs,
+            param_count_by_name, call_arg_counts, gs, module_proc_map,
             bind_c_interface_names or {},
             bind_c_interface_params or {}))
 
@@ -78,7 +79,8 @@ class ForwardDeclPass(Pass):
 
     def _extern_fwd_decls(self, local_targets, sf_call_stmts, external_names,
                           func_def_file, all_param_names, h_unit_names,
-                          _resolve_ret, call_arg_counts, gs, seen) -> List[str]:
+                          _resolve_ret, call_arg_counts, gs, seen,
+                          module_proc_map) -> List[str]:
         """Fallback decls for EXTERNAL-declared functions THIS FILE calls.
 
         An EXTERNAL declaration shadows the intrinsic of the same name
@@ -101,7 +103,9 @@ class ForwardDeclPass(Pass):
             else:
                 ret = _resolve_ret(name, gs[name])
             n_args = call_arg_counts.get(name, 1)
-            sig = emit_abi_fwd_decl(ret, name, n_args)
+            sig = emit_abi_fwd_decl(
+                ret, name, n_args,
+                mod_name=(module_proc_map or {}).get(name, ""))
             if sig not in seen:
                 decls.append((sig, name))
                 seen.add(sig)
@@ -111,7 +115,7 @@ class ForwardDeclPass(Pass):
                                all_units_lower, all_param_names,
                                sf_names_by_source, source_path, struct_names,
                                seen, _resolve_ret, param_count_by_name,
-                               call_arg_counts, gs,
+                               call_arg_counts, gs, module_proc_map,
                                bind_c_interface_names=None,
                                bind_c_interface_params=None) -> List[str]:
         """Fallback decls for call targets undefined anywhere in the conversion."""
@@ -150,7 +154,9 @@ class ForwardDeclPass(Pass):
                 ret = _resolve_ret(cname, gs.get(cname))
                 n_args = param_count_by_name.get(
                     cname, call_arg_counts.get(cname, 1))
-                sig = emit_abi_fwd_decl(ret, cname, n_args)
+                sig = emit_abi_fwd_decl(
+                    ret, cname, n_args,
+                    mod_name=(module_proc_map or {}).get(cname, ""))
             decls.append((sig, cname))
             seen.add(sig)
         return decls
@@ -370,6 +376,7 @@ class ForwardDeclPass(Pass):
                                  entry_by_name, alt_return_targets, array_result_funcs,
                                  file_callee_types, call_arg_counts,
                                  param_count_by_name, gs, all_units_lower,
+                                 module_proc_map,
                                  bind_c_interface_names=None,
                                  bind_c_interface_params=None) -> Dict[str, List[str]]:
         """Emit per-source forward declarations with memoized return types."""
@@ -403,7 +410,8 @@ class ForwardDeclPass(Pass):
                 all_param_names, h_unit_names, sf_names_by_source,
                 struct_names, _resolve_ret, call_arg_counts,
                 param_count_by_name, result, gs, all_units_lower,
-                bind_c_interface_names, bind_c_interface_params)
+                module_proc_map, bind_c_interface_names,
+                bind_c_interface_params)
         return result
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -453,7 +461,8 @@ class ForwardDeclPass(Pass):
             struct_names, impl_type_by_name, unit_by_name,
             entry_by_name, alt_return_targets, array_result_funcs,
             file_callee_types, call_arg_counts, param_count_by_name,
-            gs, all_units_lower, ctx.bind_c_interface_names or {},
+            gs, all_units_lower, ctx.module_proc_map or {},
+            ctx.bind_c_interface_names or {},
             ctx.bind_c_interface_params or {})
 
         ctx._external_fwd_decls = result

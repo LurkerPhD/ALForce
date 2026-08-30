@@ -507,6 +507,45 @@ class ModuleUsePass(Pass):
                 if ext_var_entries:
                     self._record_external_module_imports(
                         key, stmt, module_name, ext_var_entries, external_module_use)
+            else:
+                # USE of a module converted into the SAME translation unit
+                # (module and using unit share one .cpp).  The PUBLIC
+                # variable's DEFINITION is still the Fortran-mangled symbol
+                # (F2C_ABI_MODULE(mod, var) — see LowerToCppIRPass.
+                # _lower_module_body: PUBLIC is the module's ABI surface, the
+                # converting tool cannot know future native-Fortran consumers,
+                # so the visibility itself, not the observed C++ use set, is
+                # the authority), so the reference must render the same
+                # symbol — a bare identifier would be undeclared in this TU
+                # (f90_module1: ``b`` defined as F2C_ABI_MODULE(header_mod,
+                # b), referenced bare → compile error).  Record the import in
+                # ``external_module_use`` exactly like the cross-file case so
+                # every lowering consumer (expression, array, I/O) mangles the
+                # reference; the extern-declaration half is skipped by
+                # ``_build_external_module_var_globals`` because the
+                # definition lives in the same TU.
+                #
+                # PARAMETER constants are NOT recorded: a same-file module
+                # PARAMETER lifts to a file-scope static bare identifier
+                # (``_build_param_globals``), so references keep the bare name
+                # (addressable for by-reference ABI), unlike the cross-file
+                # inline-literal path.
+                ext_var_entries = {}
+                for vname, info in (converted_exports or {}).get(
+                        module_name, {}).items():
+                    if info.get("is_parameter"):
+                        continue
+                    cpp_type = info.get("cpp_type")
+                    if cpp_type is None or is_void_cpp_type(cpp_type):
+                        continue
+                    ext_var_entries[vname] = {
+                        "cpp_type": cpp_type,
+                        "owner": info.get("owner", module_name),
+                    }
+                if ext_var_entries:
+                    self._record_external_module_imports(
+                        key, stmt, module_name, ext_var_entries,
+                        external_module_use)
 
         # Recurse into CONTAINS
         for child in getattr(hu, 'contains', []):

@@ -975,6 +975,18 @@ class LowerToCppIRPass(Pass):
         """
         global_vars: List[CppGlobalVar] = []
         seen: Set[tuple] = set()
+        from src.hir.nodes import HirUnitKind as _HirUnitKind
+        # Module → file_id of THIS file's units: a same-file USE's mangled
+        # symbol is DEFINED in this very TU (the module's own globals in
+        # ``_lower_module_body`` — the same visibility authority that mangles
+        # the reference via ``external_module_use``), so no ``extern``
+        # declaration is needed.  Cross-file converted modules and external
+        # (native-Fortran) modules are absent from the map and keep the
+        # extern.  This skip is the extern half of ModuleUsePass's same-file
+        # USE recording; the reference half always mangles.
+        module_file = {hu.name.lower(): hu.file_id
+                       for hu in units
+                       if getattr(hu, 'kind', None) == _HirUnitKind.MODULE}
 
         def _collect_unit(hu) -> None:
             key = (hu.file_id, hu.name.lower() if hu.name else "")
@@ -982,6 +994,9 @@ class LowerToCppIRPass(Pass):
                 name = info["name"]
                 module = info["module"]
                 cpp_type = info["cpp_type"]
+                if module_file.get(module) == hu.file_id:
+                    # Same-TU definition — no extern declaration.
+                    continue
                 # A scalar PARAMETER constant inlines at its use sites and
                 # emits no link-time symbol, so it must NOT get an extern
                 # declaration (that would be an unresolved reference at link

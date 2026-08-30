@@ -1,0 +1,9 @@
+# gap_module_use_derived_type_transitive_variant — all modules converted:
+# types_mod (derived-type definition), desc_mod (module var of that type)
+# and cc_elfo (using unit) are all passed to run_pipeline.py.  Only the
+# native driver.f90 remains Fortran and USEs desc_mod, so the pipeline's
+# stub compilation must emit the transitive .mod chain (types_mod.mod →
+# desc_mod.mod) for the native consumer to resolve FORC_OUT.
+types.f90
+mod.f90
+sub.f90

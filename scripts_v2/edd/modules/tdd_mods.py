@@ -193,18 +193,20 @@ def check_report_contract(ctx) -> str:
     rep, errs = report_mod.validate_report_file(rpath, ctx.entry.id,
                                                 root=ctx.root)
     if errs:
-        # A `fixed` report with an empty files_changed is only legal when
-        # the fix already lives in git history (the agent verified, changed
-        # nothing this run).  The agent's claim is judged by
-        # verify_regression below (it runs the test on all 4 configs) —
-        # NOT by git history.  Querying git for a ``fix: <entry>`` commit
-        # is fragile: a *_variant entry legitimately shares its base
-        # entry's fix commit, so the query misses and the entry loops
-        # forever (observed: gap_read_1x_skip_all_specs_variant).  The
-        # test result is the source of truth; accept the empty list here
-        # and let verify_regression retry if the test is actually failing.
+        # A `fixed` report with an empty files_changed means the agent
+        # VERIFIED an already-working test and changed nothing.  Whether
+        # the test really passes is judged by verify_regression below (it
+        # runs the test on all 4 configs, FAIL → _retry_reopen) — NOT by
+        # git history.  Querying git for a ``fix: <entry>`` commit is
+        # fragile: a *_variant entry legitimately shares its base entry's
+        # fix commit, so the query misses and the entry loops forever
+        # (observed: gap_read_1x_skip_all_specs_variant).  Accept the
+        # empty list here; verify_regression is the source of truth.
+        # Mark verify_only so check_git_guard does not reject the run for
+        # having produced no src/ change.
         if (rep and rep.get('conclusion') == 'fixed'
                 and 'files_changed must be a non-empty list' in errs):
+            ctx.verify_only = True
             log.action(f"{ctx.entry.id} verify-only run — empty "
                        f"files_changed accepted, verifying via tests",
                        action=Action.OK)
@@ -346,6 +348,12 @@ def check_git_guard(ctx) -> str:
     # found" and abort a fix that is actually complete.  Skip the guard for
     # that flow; verify/commit decide the outcome instead.
     if getattr(ctx, 'need_help_src_fixed', False):
+        return NEXT
+    # A verify-only report (fixed + empty files_changed) is BY DESIGN a
+    # no-change run — git_guard_check's "no src/ changes found" would
+    # reject it.  The agent changed nothing; there is nothing to guard.
+    # verify_regression below judges whether the test really passes.
+    if getattr(ctx, 'verify_only', False):
         return NEXT
     errs = git_guard_check(ctx.root, ctx.entry, ctx.head_before)
     if errs:

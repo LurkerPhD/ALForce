@@ -1299,8 +1299,20 @@ class LowerToCppIRPass(Pass):
                 # definitions while _strip_save_assignments already removed
                 # the body declarations, leaving the names undeclared
                 # (gap_module_contains_scalar_local_fno).
+                #
+                # The child is lowered with its OWN file_id (never a
+                # hardcoded ""): every file-keyed lookup the child performs —
+                # USE-imported module variables (external_module_use keyed by
+                # (file_id, unit)), implicit types, per-file flags, EQUIVALENCE
+                # groups — resolves against the child's authoritative file,
+                # exactly like a top-level unit.  A "" file_id silently
+                # disables those lookups, so a module-scope USE-ONLY variable
+                # the child references via host association degrades to a bare
+                # identifier that is never declared in the generated TU
+                # (gap_module_use_var_bare_ref).
                 child_funcs = self._lower_hir_unit_full(
-                    child_hu, ctx, [], [], file_static_vars, "", "")
+                    child_hu, ctx, [], [], file_static_vars,
+                    child_hu.file_id, "")
                 for cf in child_funcs:
                     # BIND(C) children keep a bare C symbol — no module prefix.
                     if not cf.module_name and not cf.is_bind_c:

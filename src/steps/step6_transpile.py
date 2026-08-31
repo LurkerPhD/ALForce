@@ -58,9 +58,32 @@ def _expr_to_fortran(expr) -> str:
         return str(expr)
     t = expr.get("__type__")
     if t == "Literal":
+        if expr.get("lit_type") == "LOGICAL":
+            # The parser stores LOGICAL literals as Python bools; str(False)
+            # yields "False", which is not a Fortran literal.  The stub .mod
+            # must carry the Fortran logical literal (.false./.true.) so the
+            # compiled declaration matches the module's own .cpp
+            # (gap_module_var_param_shadow: ``initialized = False`` failed to
+            # compile the stub).
+            return ".true." if expr.get("value") else ".false."
         return str(expr.get("value", ""))
     if t == "Identifier":
         return str(expr.get("name", ""))
+    if t == "FunctionCall":
+        # A PARAMETER initializer may be an intrinsic-folding call
+        # (``dp = SELECTED_REAL_KIND(12,60)``).  Without a render the
+        # initializer is dropped and the stub declares a PARAMETER with no
+        # value — gfortran rejects it ("PARAMETER ... missing an
+        # initializer"), so the .mod is never emitted and every Fortran
+        # consumer of the converted module fails to build
+        # (gap_module_var_param_shadow).  Render the call verbatim: the stub
+        # compiler evaluates the intrinsic, keeping the declaration faithful
+        # to the source.
+        args = [a for a in (_expr_to_fortran(x) for x in expr.get("args", []))
+                if a]
+        if not args:
+            return ""
+        return f"{expr.get('name')}({', '.join(args)})"
     if t == "BinaryOp":
         return f"({_expr_to_fortran(expr.get('left'))} {expr.get('op')} {_expr_to_fortran(expr.get('right'))})"
     if t == "UnaryOp":

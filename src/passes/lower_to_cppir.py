@@ -1180,7 +1180,23 @@ class LowerToCppIRPass(Pass):
         module_vars = ctx.module_vars or {}
         mv_list = module_vars.get(name, [])
         module_global_names = set()
-        param_global_names = {p[0].lower() for p in (ctx.param_globals or [])}
+        # The file-scope PARAMETER definitions this module must NOT re-emit:
+        # only THIS file's own PARAMETER constants get a file-scope static
+        # definition (``_build_param_globals`` filters by declaring file and
+        # by presence of an initializer, and names them by the resolved
+        # cpp_name).  A module variable that merely shares a case-insensitive
+        # name with a DIFFERENT file's PARAMETER is an independent Fortran
+        # entity and must still be defined here — the project-wide name set
+        # cannot discriminate the two (gap_module_var_param_shadow; the same
+        # lesson as param_global_is_bare_array / gap_param_global_name_shadow).
+        param_global_names = {
+            (pcpp_name if pcpp_name else pname).lower()
+            for pname, _ptype, pinit, psrc, pcpp_name in (
+                ctx.param_globals or [])
+            if pinit
+            and os.path.normpath(psrc or "")
+            == os.path.normpath(hu.source_file or "")
+        }
         # Per-name PRIVATE/PUBLIC visibility — the single semantic authority
         # (ModuleUsePass) also used to filter USE imports.  A PRIVATE module
         # variable is inaccessible to USE association (F2018 8.4.1.2), so it

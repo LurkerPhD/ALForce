@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace f2c {
@@ -2257,13 +2258,28 @@ struct inquire_file_builder {
         }
     }
 
-    // Normalize a file path by resolving ".." and "." segments
+    // Normalize a file path by resolving ".." and "." segments.
+    // realpath() walks each path component (readlink+getcwd per level) —
+    // a repeated INQUIRE(FILE=...) on MYSTRAN's per-file open path issued
+    // 1200+ readlink syscalls per deck (strace evidence).  A per-thread
+    // memo keyed by the raw path absorbs the repetition: the resolved
+    // form of a path only changes when the filesystem does, and INQUIRE
+    // only uses it to MATCH against open units' normalized names (both
+    // sides normalize the same way, so a stale "failed" entry degrades to
+    // the lexical fallback — never a wrong match).
     static std::string _norm_path(const std::string& p) {
 #ifdef _POSIX_C_SOURCE
+        static thread_local std::unordered_map<std::string, std::string> memo;
+        auto it = memo.find(p);
+        if (it != memo.end()) return it->second;
         char* rp = realpath(p.c_str(), nullptr);
-        if (rp) { std::string s(rp); ::free(rp); return s; }
-#endif
+        std::string res = rp ? std::string(rp) : p;
+        if (rp) ::free(rp);
+        memo.emplace(p, res);
+        return res;
+#else
         return p;
+#endif
     }
 
     /// Execute the inquire operation and return success status.

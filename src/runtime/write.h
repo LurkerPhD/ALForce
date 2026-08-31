@@ -56,6 +56,41 @@ struct write_builder;  // forward decl for active_batched_write
 // batched write is active.
 inline thread_local write_builder* active_batched_write = nullptr;
 
+// ── Reusable statement-batch memstream ─────────────────────────
+// One persistent open_memstream per thread, shared by every formatted
+// WRITE statement: the per-statement open_memstream/fclose pair cost one
+// malloc'd FILE + one malloc'd grow buffer per statement (ltrace on a
+// small MYSTRAN deck: 3365 open_memstream + 3479 fclose ≈ the entire
+// allocation storm).  Rewind (fseeko 0 + truncation via _ms_reset) makes
+// the stream reusable; the buffer pointer returned by open_memstream
+// stays valid for the process lifetime, growing monotonically.
+struct _f2c_batch_memstream {
+    FILE* ms = nullptr;
+    char* buf = nullptr;
+    size_t size = 0;
+    bool in_use = false;   // a write_builder currently owns the stream
+
+    FILE* acquire() {
+        if (!ms) {
+            ms = open_memstream(&buf, &size);
+            if (!ms) return nullptr;
+        }
+        in_use = true;
+        rewind(ms);  // position + state back to BOF for the new statement
+        return ms;
+    }
+
+    // Current content length: fflush updates size/buf in place.
+    size_t content_len() {
+        fflush(ms);
+        return size;
+    }
+
+    void release() { in_use = false; }
+};
+
+inline thread_local _f2c_batch_memstream _f2c_batch_ms;
+
 // ── Nested-write detection for record advance ──
 
 
@@ -1573,9 +1608,7 @@ inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in
 struct write_builder {
     FILE* fp;
     FILE* _real_fp = nullptr;   // pre-batching fp (memstream flush target)
-    char* _ms_buf = nullptr;    // open_memstream buffer (updated in place on flush)
-    size_t _ms_size = 0;
-    bool _batched = false;      // fp currently points at an open_memstream stream
+    bool _batched = false;      // fp currently points at the shared memstream
     int unit_num = 0;
     const char* fmt = nullptr;          // nullptr → list-directed
     const char* advance_val = "YES";
@@ -1700,7 +1733,7 @@ struct write_builder {
     void _maybe_start_batching() {
         if (fp && !_batched && !write_error && !_suppressed &&
             !active_batched_write) {
-            FILE* ms = open_memstream(&_ms_buf, &_ms_size);
+            FILE* ms = _f2c_batch_ms.acquire();
             if (ms) {
                 _real_fp = fp; fp = ms; _batched = true;
                 active_batched_write = this;
@@ -1709,16 +1742,20 @@ struct write_builder {
     }
     void _flush_batched() {
         if (_batched) {
-            fflush(fp);   // updates _ms_buf/_ms_size to the final buffer
+            fflush(fp);   // updates the shared stream's size/buf in place
             // A Tn overwrite may have retreated the memstream write position
             // (fseek in _fmt_resolve_tab); the buffer still holds the full
             // record up to _ms_high_water, so emit that many bytes.
-            size_t out_len = _ms_size;
+            size_t out_len = _f2c_batch_ms.size;
             if ((long)out_len < _ms_high_water) out_len = (size_t)_ms_high_water;
-            if (_real_fp && _ms_buf && out_len > 0)
-                fwrite(_ms_buf, 1, out_len, _real_fp);
-            fclose(fp);   // frees _ms_buf
-            fp = _real_fp; _real_fp = nullptr; _ms_buf = nullptr; _ms_size = 0;
+            if (_real_fp && _f2c_batch_ms.buf && out_len > 0)
+                fwrite(_f2c_batch_ms.buf, 1, out_len, _real_fp);
+            // Reuse: keep the stream open for the next statement; reset
+            // length so a discarded statement can never re-emit stale bytes.
+            _f2c_batch_ms.release();
+            rewind(fp);
+            fflush(fp);
+            fp = _real_fp; _real_fp = nullptr;
             _batched = false;
             _ms_high_water = 0;
             if (active_batched_write == this) active_batched_write = nullptr;
@@ -1726,8 +1763,11 @@ struct write_builder {
     }
     void _discard_batching() {
         if (_batched) {
-            fclose(fp);   // discard buffered data, free _ms_buf
-            fp = _real_fp; _real_fp = nullptr; _ms_buf = nullptr; _ms_size = 0;
+            // Reuse: rewind instead of fclose — the statement's bytes are
+            // dropped because the stream is rewound (length back to 0).
+            _f2c_batch_ms.release();
+            rewind(fp);
+            fp = _real_fp; _real_fp = nullptr;
             _batched = false;
             if (active_batched_write == this) active_batched_write = nullptr;
         }
@@ -3336,10 +3376,32 @@ struct write_builder {
         // Check if write errors occurred
         if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
         // Truncate file to current position after write (Fortran semantics:
-        // sequential write to existing file truncates remaining old content)
+        // sequential write to existing file truncates remaining old content).
+        // The ftruncate syscall is only needed when the write LANDED BEFORE
+        // the cached file end (overwrite semantics); a pure append leaves
+        // the file exactly as long as its cached end, so the syscall is
+        // skipped (one ftruncate per statement on append-heavy output was
+        // 30% of a small MYSTRAN deck's sys time — strace evidence).
         if (fp != stdout && fp != stderr && unit_num > 0) {
             long _pos = ftell(fp);
-            if (_pos > 0) int _tmp = ftruncate(fileno(fp), _pos);
+            long _cached_end = -1;
+            try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+            catch (...) {}
+            if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
+                // Overwrite of prior bytes (write landed before the cached
+                // file end): Fortran sequential semantics drop the old tail.
+                // pos >= cached end needs NO syscall — the file is exactly
+                // cached_end long (pure append) or the write extended it
+                // past a position no old byte ever occupied.  Before the
+                // first write on the unit (cached_end == -1) the file may
+                // hold old content, so the first statement still truncates.
+                int _tmp = ftruncate(fileno(fp), _pos);
+                (void)_tmp;
+            } else if (_pos > 0 && _cached_end < 0) {
+                int _tmp = ftruncate(fileno(fp), _pos);
+                (void)_tmp;
+            }
+            try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
             // Mixed build: a unit opened by C++ carries a SECOND connection
             // registered with the Fortran runtime (open_unit →
             // register_with_fortran_runtime).  Publish the C++ write

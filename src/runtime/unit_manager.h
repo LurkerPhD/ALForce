@@ -478,6 +478,15 @@ struct UnitInfo {
     int64_t read_offset = 0;   // pread offset for adopted streams
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
+    // ── Sequential-WRITE truncate guard ──
+    // Known file end (exclusive) after this unit's last sequential write.
+    // The Fortran "sequential write truncates old content" semantics only
+    // requires an ftruncate when a write LANDED BEFORE that end (an
+    // overwrite of prior bytes); a pure append (pos == trunc_end) needs no
+    // syscall — the file was never longer.  -1 = unknown (first write).
+    // Reset on OPEN / REWIND / any position change (position_to /
+    // sync_position_from_fortran), where the cached end is no longer valid.
+    long seq_trunc_end = -1;
     // ── Sequential-UNFORMATTED write buffer ──
     // Records accumulate in this user-space buffer (mirroring libgfortran's
     // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
@@ -1886,6 +1895,9 @@ public:
             return delegate_rewind(unit, info, fp);
         }
         rewind(fp);
+        // Sequential-write truncate cache no longer valid after the
+        // reposition — a later WRITE from BOF is an overwrite again.
+        info.seq_trunc_end = -1;
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -1949,6 +1961,8 @@ public:
         long target = rewind_target(fp, pos, info, false);
         if (target < 0) return false;
         fseek(fp, target, SEEK_SET);
+        // Reposition invalidates the sequential-write truncate cache.
+        info.seq_trunc_end = -1;
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so

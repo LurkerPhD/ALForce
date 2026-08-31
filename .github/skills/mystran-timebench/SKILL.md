@@ -8,9 +8,25 @@ user-invocable: true
 # MYSTRAN 纯 Fortran vs 混合版 时间对比 Skill
 
 对比**纯 Fortran 参考**与**最新混合版** (由 `build_mystran/f2c_state.json`
-的当前状态决定) 在 MYSTRAN 验证 deck 上的耗时,产出逐 deck 时间报告,
-找出混合版性能热点,最终目标是**混合版 benchmark 效率与纯 Fortran 相当**
-(parity)。
+的当前状态决定) 在 MYSTRAN 验证 deck 上的耗时,产出逐 deck 时间报告 +
+工具级诊断 (strace/perf/time/flamegraph),**找出系统性热点并驱动修复**,
+最终 goal:**不断修复直到混合版 benchmark 运行效率与纯 Fortran 相当
+(parity),然后提交**。
+
+## 最终 Goal — 修复循环
+
+```
+loop:
+  1. 跑 timebench → 得到 total_ratio 与热点证据
+  2. 若 total_ratio ≤ 1.15x (且单 deck ≤ 2x): STOP,提交
+  3. 从报告诊断区读根因 (syscall delta / perf 计数器 / 热点函数)
+  4. 定位 src/ 根因 → 修复 (generic, 不硬编码特例)
+  5. 重建混合版 (--rebuild-mixed) → 回到 1
+```
+
+效率问题是**所有 stem 累积出的系统性问题**(runtime/生成代码模式的通病),
+不要按二分法找"个别坏 stem"——用工具证据定位 runtime 层面的系统性根因
+(I/O 路径、内存分配、数组抽象开销等)。
 
 ## 背景与术语
 
@@ -49,6 +65,15 @@ python3 .github/skills/mystran-timebench/scripts/timebench_mystran.py --deck-dir
 # 调 parity 阈值 / 重复轮数
 python3 .github/skills/mystran-timebench/scripts/timebench_mystran.py \
   --target-ratio 1.3 --max-deck-ratio 3.0 --repeat 5
+
+# 深挖单个热点 (加 ltrace + callgrind, 开销 10-50x)
+python3 .github/skills/mystran-timebench/scripts/timebench_mystran.py \
+  --deck-dir vic/10 --diagnose 1 --extra
+
+# 需要火焰图符号 (修 [unknown]): 先用 relwithdebinfo 重建再诊断
+python3 .github/skills/mystran-build/scripts/build_mystran.py \
+  --build-dir build_mystran/curr --f2c-state build_mystran/f2c_state.json \
+  --mode relwithdebinfo --incremental
 ```
 
 > 注意: 脚本用 `python3` 运行 (与 benchmark 一致), 不需要 pypy3。
@@ -100,29 +125,42 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
    - 大 deck 比值 3-4x 且绝对量大 (秒级) ⇒ **真实计算热点**, 需深挖。
    - 用 `report.json` 里 wall 与 cpu 自报的差异辅助判断 (MYSTRAN 的
      `Total CPU time` 反映求解段, wall 含 IO/启动)。
-5. **定位到 stem**: 找到热点 deck 后, 用 `edd-loop` skill 或
-   `find_bad_apples.py` 的时间归因手段定位具体 C++ stem (见
-   "时间二分归因" 一节)。
 
-## 时间二分归因 (定位热点 stem)
+## 工具诊断 (自动内置于报告)
 
-当报告显示某 deck 混合版明显更慢时, 用以下流程定位是哪些 PASS stem 的
-C++ 代码导致的:
+对热点 TOP N deck (默认 5, `--diagnose N` 调整), 报告自动双二进制采集:
 
-1. **确认热点 deck** 能稳定复现 (单跑 + 组合都慢, 排除偶发)。
-2. **用 find_bad_apples 思路做时间归因**: 构造只含部分 PASS stems 的
-   `f2c_state` 子集 (其余按 Fortran), 对比时间, 二分出拖慢的 stem。
-   `scripts_v2/find_bad_apples.py` 的批量二分机制可参考
-   (`--batches`, BFS, checkpoint/resume)。
-3. **验证**: 单个可疑 stem 单独作为 C++ 构建, 与纯 Fortran 对比该 deck
-   耗时; 确认是它后, 修复逻辑 (通常是非计算开销: 数组复制、越界重分配、
-   IO 缓冲、缺少 `-O2` 优化、动态分配热点等)。
-4. **回归**: 修复后重跑 timebench, 确认该 deck 比值回到 ~1x 且全量
-   parity 达标。
+| 工具 | 用途 | 报告区 |
+|------|------|--------|
+| `strace -c -f` | syscall 计数汇总 — I/O 风暴/路径解析证据 | syscall delta 表 |
+| `perf stat` | 硬件计数器 (cycles/instructions/cache/branch) | perf 指标对比表 |
+| `/usr/bin/time -v` | rusage 拆分 (user/sys/RSS/page faults) | rusage 表 |
+| `perf record` + report | CPU 采样热点函数 TOP | 热点函数表 |
+| flamegraph (`flamegraph.pl` + `stackcollapse-perf.pl`, 装在 `~/.local/bin/`) | 火焰图 SVG | `work/flame_*.svg` 链接 |
+| `ltrace -c` / `valgrind --tool=callgrind` | 库函数追踪/精确指令计数 (开销大) | `--extra` 时启用 |
 
-> 注意: 时间归因与 EDD 的 **正确性** 二分 (DIFF) 是两回事。这里比的是
-> 耗时, 不是 PASS/FAIL。修复性能问题时不能只跑 benchmark 正确性 —
-> 必须同时确认输出仍一致。
+工具缺失时该工具输出 `missing` 标注, 不阻塞报告 (fallback 缺失即可)。
+
+**经验判读**:
+- `sys time` 远大于 `user time` ⇒ syscall 风暴 (readlink/getcwd/openat
+  delta 表直接给证据) → 查 `src/runtime/unit_manager.h` 的 reopen/
+  register 路径。
+- `instructions` 比值 ≈ wall 比值 ⇒ 纯计算量问题 → 看热点函数表/
+  火焰图, 查数组抽象 (`array_v2.h`/`fortran_descriptor.h`)、重复拷贝。
+- `cache-misses` 比值显著高于 instructions 比值 ⇒ 内存访问模式问题
+  (列主序遍历、伪共享)。
+- 火焰图符号是 `[unknown]` ⇒ 需要调试信息: 用 `--mode relwithdebinfo`
+  重建 (`mystran-build` 已支持, `-O2 -g`, perf 可符号化)。
+
+## 修复循环 (达成 parity 的路径)
+
+1. 跑 `--rebuild-mixed` 的全量 timebench, 读总比值与诊断。
+2. 按经验判读定位**系统性根因** (runtime 层, 非"个别 stem"):
+   修 `src/` 对应位置 — 修复必须 generic (不分支于具体变量/文件名),
+   且遵循"有失败测试先行"的 TDD 约定 (性能修复也要有能复现的测试)。
+3. 每轮修复后: 重建 → 重跑 timebench → 比较总比值。
+   同时跑正确性 benchmark (`mystran-benchmark`) 确认输出仍一致。
+4. 达成 `total_ratio ≤ 1.15x` 后提交 (skill 改动与修复分开提交)。
 
 ## 与其他 skill 的关系
 

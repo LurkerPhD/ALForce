@@ -115,7 +115,7 @@ def _err(msg: str) -> None:
 
 def _get_flags(mode: str) -> tuple[str, str]:
     """Return (fflags, cxxflags)."""
-    if mode == "release":
+    if mode in ("release", "relwithdebinfo"):
         fflags = '-O2 -w -fno-range-check -fno-automatic -fallow-argument-mismatch -fallow-invalid-boz'
         cxxflags = '-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing'
     else:
@@ -124,6 +124,14 @@ def _get_flags(mode: str) -> tuple[str, str]:
     return fflags, cxxflags
 
 
+
+def _infer_build_type(fflags: str) -> str:
+    """fflags → CMake build type: -O2+-g → relwithdebinfo, -O2 → release."""
+    if '-O2' in fflags and '-g' in fflags:
+        return 'relwithdebinfo'
+    if '-O2' in fflags:
+        return 'release'
+    return 'debug'
 # ── Utility ───────────────────────────────────────────────────
 
 _FORTRAN_EXTS = {'.f', '.f90', '.f95', '.f03', '.f08', '.for', '.f77'}
@@ -406,7 +414,10 @@ def _restore_overlay_from_source(overlay_dir: Path) -> None:
 def _cmake_build(src_dir: Path, build_dir: Path, jobs: int, mode: str,
                  reconfigure: bool = False) -> tuple[bool, str]:
     """CMake configure + build. Returns (ok, output)."""
-    build_type = "Release" if mode == "release" else "Debug"
+    # relwithdebinfo: -O2/-O3 + -g — 与 Release 同级的优化级别, 附带
+    # 调试信息供 perf record 符号化 (timebench 火焰图/热点函数需要)。
+    build_type = {"release": "Release", "debug": "Debug",
+                  "relwithdebinfo": "RelWithDebInfo"}.get(mode, "Debug")
     build_out = build_dir / '_build'
     build_out.mkdir(parents=True, exist_ok=True)
 
@@ -465,7 +476,7 @@ def _build_fort(build_dir: Path, jobs: int, fflags: str,
     _setup_build_dir(build_dir)
     overlay_dir = _ensure_overlay(build_dir)
     return _cmake_build(overlay_dir, build_dir, jobs,
-                        'release' if '-O2' in fflags else 'debug',
+                        _infer_build_type(fflags),
                         reconfigure=True)
 
 
@@ -509,7 +520,7 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
         for stem in pass_wip:
             _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
         return _cmake_build(overlay_dir, build_dir, jobs,
-                            'release' if '-O2' in fflags else 'debug',
+                            _infer_build_type(fflags),
                             reconfigure=True)
 
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -567,12 +578,12 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
 
     if incremental and not need_reconfigure:
         ok, output = _cmake_build(overlay_dir, build_dir, jobs,
-                                  'release' if '-O2' in fflags else 'debug',
+                                  _infer_build_type(fflags),
                                   reconfigure=False)
         return ok, restore_detail + output
 
     ok, output = _cmake_build(overlay_dir, build_dir, jobs,
-                              'release' if '-O2' in fflags else 'debug',
+                              _infer_build_type(fflags),
                               reconfigure=True)
     return ok, restore_detail + output
 
@@ -584,7 +595,9 @@ def main():
     parser.add_argument("-b", "--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
     parser.add_argument("-j", "--jobs", type=int, default=cpu_count() or 4)
     parser.add_argument("--clean", action="store_true")
-    parser.add_argument("--mode", choices=["debug", "release"], default="debug")
+    parser.add_argument("--mode",
+                    choices=["debug", "release", "relwithdebinfo"],
+                    default="debug")
     parser.add_argument("--f2c-state", type=Path)
     parser.add_argument("--incremental", "-i", action="store_true")
     parser.add_argument("--cpp-candidates", type=Path, default=None,

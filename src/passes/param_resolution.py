@@ -98,16 +98,29 @@ class ParamTypeResolutionPass(Pass):
 
         for hu in h_units:
             file_id = hu.file_id
-            gs.set_current_unit(hu.name.lower())
-            self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
-            # Also resolve params for contained functions
-            for child in getattr(hu, 'contains', []):
-                gs.set_current_unit(child.name.lower(),
-                                    host_name=hu.name.lower())
-                self._resolve_unit_params(child, file_id, gs, impl_types, ctx)
+            self._resolve_unit_tree(hu, file_id, gs, impl_types, ctx)
 
         gs.set_current_unit(None)
         return PassResult.success(input_data)
+
+    def _resolve_unit_tree(self, hu, file_id: str, gs: dict, impl_types: dict,
+                           ctx: PassContext, host_name: str = "") -> None:
+        """Resolve params for *hu* and, recursively, every CONTAINS descendant.
+
+        The recursion mirrors SymbolCollector's descent (and Fortran host
+        association): a nested internal subprogram (module → subprogram →
+        internal subprogram) resolves its dummies in its own scope just like
+        a direct CONTAINS child.  Without it the innermost child's
+        ``HirParam.cpp_type`` stays None and its lambda's void* deref block
+        is empty — a typed dummy is never rebuilt in the generated lambda
+        (gap_internal_subr_module_var_array_arg: the inner child's INTEGER
+        dummy J lowered to nothing → 'j' not declared in this scope).
+        """
+        gs.set_current_unit(hu.name.lower(), host_name=host_name)
+        self._resolve_unit_params(hu, file_id, gs, impl_types, ctx)
+        for child in getattr(hu, 'contains', []):
+            self._resolve_unit_tree(child, file_id, gs, impl_types, ctx,
+                                    host_name=hu.name.lower())
 
     def _resolve_fortran_type_decl(self, sym, stmt, gs, ctx) -> Optional[CppType]:
         """Resolve a declaration whose symbol carries a Fortran type string.

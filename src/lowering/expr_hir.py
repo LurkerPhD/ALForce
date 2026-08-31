@@ -390,7 +390,7 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
     if not external_module_use or not name:
         return None
     lname = (name or "").lower()
-    for uname in (unit_name, parent_unit_name):
+    for uname in _unit_use_search_chain(unit_name, parent_unit_name, symbols):
         if not uname:
             continue
         ext_imports = external_module_use.get((file_id, uname), {})
@@ -398,6 +398,33 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
         if info is not None:
             return _external_module_var_info_shadowed(info, name, symbols)
     return None
+
+
+def _unit_use_search_chain(unit_name: str, parent_unit_name: str,
+                           symbols) -> List[str]:
+    """Units whose USE imports *name* may resolve through, innermost first.
+
+    The chain is: the unit itself, then each enclosing host via the scoped
+    symbol table's authoritative host-association record
+    (``host_chain_names`` — F2018 8.4.2 host association applies at EVERY
+    nesting level, so a CONTAINS child sees its host's USE imports and the
+    host's own host's imports too; gap_internal_subr_module_var_array_arg:
+    the module's USE-imported variable referenced two host levels down).
+    ``parent_unit_name`` (the legacy single-parent fallback) is included
+    first among the hosts so callers that cannot supply the symbol table
+    keep the historical one-level behaviour; the symbol-table chain then
+    extends it with the outer hosts.
+    """
+    chain: List[str] = []
+    if unit_name:
+        chain.append(unit_name)
+    if parent_unit_name and parent_unit_name not in chain:
+        chain.append(parent_unit_name)
+    if symbols is not None:
+        for h in symbols.host_chain_names(unit_name or ""):
+            if h and h not in chain:
+                chain.append(h)
+    return chain
 
 
 def _external_module_var_info_shadowed(info: Optional[Dict], name: str,
@@ -1260,7 +1287,17 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
 
     name = resolve_rename(expr.name.lower(), ctx)
     sym = ctx.global_symbols.get(name)
-    is_param = _is_unit_param(name, ctx)
+    # C-style subscript applies to a DUMMY parameter (not just this unit's
+    # own dummy): a CONTAINS child referencing its host's dummy array via
+    # host association sees the SAME void*-ABI shape the host's deref block
+    # restored — an assumed-size host dummy is a raw pointer (T*), so the
+    # element access must be C-style [] (flat, lower-bound-adjusted), never
+    # f2c::arr operator().  ``sym.is_dummy`` is the symbol attribute for
+    # "a dummy of this unit or of an enclosing host" (the scoped table
+    # resolves host-chain dummies; gap_internal_subr_module_var_array_arg:
+    # ``a(imid, i)`` on the host's assumed-size dummy emitted as a call).
+    is_param = _is_unit_param(name, ctx) \
+        or (sym is not None and getattr(sym, 'is_dummy', False))
     safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
@@ -2280,27 +2317,25 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
 
 
 def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
-    """Lower array access that was parsed as a function call."""
-    gs = ctx.global_symbols
-    args_exprs = [lower_expr(a, ctx) or CppLiteral(value="0") for a in raw_args]
-    sym = gs.get(name)
-    safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
+    """Lower array access that was parsed as a function call.
 
-    # Check for vector subscript
-    has_vector_arg = False
-    for a in raw_args:
-        a_name = a.name.lower() if hasattr(a, 'name') else None
-        if a_name and gs.get(a_name) and gs.get(a_name).is_array:
-            has_vector_arg = True
-            break
-
-    if has_vector_arg:
-        return CppFunctionCall(
-            name=_rn("vector_subscript"),
-            args=[CppVariableRef(name=safe_name)] + args_exprs,
-        )
-
-    return CppFortranArrayRef(name=safe_name, indices=args_exprs)
+    The Fortran ``name(expr)`` form is syntactically ambiguous between a
+    function call and an array element reference; the parser models it as a
+    call and the symbol table resolves the role.  Once resolved to an array,
+    the reference must lower through the SAME array path as a genuine
+    ``HirArrayRef`` — never a parallel one.  The duplicate path previously
+    emitted a bare ``CppFortranArrayRef`` (``operator()``), which breaks for
+    an assumed-size dummy array: its void* deref restores a raw pointer
+    (``T*``), and ``T*`` has no ``operator()`` (gap_internal_subr_module_var_
+    array_arg: ``a(imid, i)`` → "expression cannot be used as a function").
+    Delegating to ``_lower_array_ref`` (the same approach
+    ``_elementalize_expr`` already uses) reuses the C-style-subscript,
+    external/own-module-mangled, and slice branches so call-form and
+    ref-form array accesses can never diverge.
+    """
+    from src.hir.nodes import HirArrayRef as _HirArrRef
+    return _lower_array_ref(_HirArrRef(name=name, indices=list(raw_args)),
+                            ctx)
 
 
 def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,

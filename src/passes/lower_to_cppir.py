@@ -1293,8 +1293,14 @@ class LowerToCppIRPass(Pass):
         try:
             for child_hu in hu.contains:
                 self._current_parent_unit_name = name
+                # CONTAINS children hoist their SAVE/-fno-automatic locals
+                # into the SAME file-scope storage list as every other unit
+                # of this file — a throwaway list would drop the hoisted
+                # definitions while _strip_save_assignments already removed
+                # the body declarations, leaving the names undeclared
+                # (gap_module_contains_scalar_local_fno).
                 child_funcs = self._lower_hir_unit_full(
-                    child_hu, ctx, [], [], [], "", "")
+                    child_hu, ctx, [], [], file_static_vars, "", "")
                 for cf in child_funcs:
                     # BIND(C) children keep a bare C symbol — no module prefix.
                     if not cf.module_name and not cf.is_bind_c:

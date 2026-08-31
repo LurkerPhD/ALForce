@@ -30,7 +30,8 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
-    intrinsic_module_constant_ref
+    intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
+    ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import hollerith_type_name, hollerith_chars, F2C_INTEGER_CTOR, f2c_len_type_name, int_type_name
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
@@ -1824,23 +1825,17 @@ def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
 
     Mirrors ``_lower_elemental_expr_call`` (user elemental procs) but emits
     the runtime intrinsic call (``c_name``) with array args subscripted by
-    the loop variable.  The runtime has no ``arr<fstring<N>,ND>`` overload
-    for elemental string intrinsics like INDEX; the ido wrapper applies
-    the scalar overload elementwise.
+    the loop variable.  The runtime has scalar overloads only for elemental
+    math intrinsics (SQRT/SIN/...; mapped to std:: on purpose) and for
+    string intrinsics like INDEX; the ido wrapper applies the scalar
+    overload element-wise (铁律 0: elemental semantics are the authority,
+    not a per-intrinsic array overload).  Nested elemental intrinsic calls
+    (``SQRT(ABS(d))``) are scalarized recursively, so each level applies
+    its scalar overload to the loop-subscripted leaf array.
     """
-    from src.hir.nodes import HirVariable as _HirVar
-    gs = ctx.global_symbols
     loop_var = CppVariableRef(name="_i")
-    array_size = _elemental_loop_size(raw_args, gs)
-    call_args = []
-    for a in raw_args:
-        if isinstance(a, _HirVar) and a.name:
-            sym = gs.get(a.name.lower())
-            if sym and sym.is_array:
-                call_args.append(CppFortranArrayRef(name=a.name,
-                                                   indices=[loop_var]))
-                continue
-        call_args.append(lower_expr(a, ctx) or CppLiteral(value="0"))
+    array_size = _elemental_loop_size_expr(raw_args, ctx)
+    call_args = [_elementalize_expr(a, ctx, loop_var) for a in raw_args]
     call_expr = CppFunctionCall(name=c_name, args=call_args, is_intrinsic=True)
     lambda_body = CppLambdaExpr(
         capture="&",
@@ -1851,10 +1846,119 @@ def _lower_intrinsic_elemental_call(c_name: str, raw_args: list,
     return CppFunctionCall(
         name=_rn("ido"),
         args=[CppLiteral(value="1"),
-              CppLiteral(value=str(array_size)),
+              array_size,
               lambda_body],
         is_intrinsic=True,
     )
+
+
+def _has_array_expr_arg(raw_args: list, ctx: LowerContext) -> bool:
+    """True when any argument is an array expression.
+
+    A whole-array variable reference (``ABS(d)`` with ``d(:)``) or a nested
+    elemental intrinsic call over array args (``SQRT(ABS(d))`` — the inner
+    call is an array expression even though it is not a bare variable).
+    Recursion is bounded to elemental intrinsic calls: a reduction
+    (``SUM(d)``) is a SCALAR result and must never classify as an array
+    expression.
+    """
+    from src.hir.nodes import HirVariable as _HirVar, HirFunctionCall as _HFC
+    gs = ctx.global_symbols
+
+    def _is_array_expr(e) -> bool:
+        if isinstance(e, _HirVar) and e.name:
+            sym = gs.get(e.name.lower())
+            return bool(sym and sym.is_array and not sym.is_procedure)
+        if isinstance(e, _HFC) and e.is_intrinsic \
+                and (e.name or "").upper() in ELEMENTAL_INTRINSICS:
+            return any(_is_array_expr(a.expr if hasattr(a, 'expr') else a)
+                       for a in e.args)
+        return False
+
+    return any(_is_array_expr(a.expr if hasattr(a, 'expr') else a)
+               for a in raw_args)
+
+
+def _elementalize_expr(expr, ctx: LowerContext,
+                       loop_var: CppExpression) -> CppExpression:
+    """Element-wise scalar form of an array expression.
+
+    Array leaves are subscripted by *loop_var* (``d`` → ``d(_i)``, routed
+    through ``_lower_array_ref`` so module arrays render the mangled
+    ``F2C_ABI_MODULE`` symbol) and nested elemental intrinsic calls recurse
+    (``SQRT(ABS(d))`` → ``std::sqrt(f2c::abs(d(_i)))``).  Non-array operands
+    keep their normal lowering.  Elemental semantics are the authority
+    (铁律 0): this is the single expansion path for every elemental
+    intrinsic with array args.
+    """
+    from src.hir.nodes import (HirVariable as _HirVar, HirFunctionCall as _HFC,
+                               HirArrayRef as _HirArrRef)
+    gs = ctx.global_symbols
+    if isinstance(expr, _HirVar) and expr.name:
+        sym = gs.get(expr.name.lower())
+        if sym and sym.is_array and not sym.is_procedure:
+            ref = _HirArrRef(name=expr.name, indices=[_HirVar(name="_i")])
+            return _lower_array_ref(ref, ctx)
+        return lower_expr(expr, ctx) or CppLiteral(value="0")
+    if isinstance(expr, _HFC) and expr.is_intrinsic:
+        name_u = (expr.name or "").upper()
+        if name_u in ELEMENTAL_INTRINSICS:
+            c_name = FORTRAN_INTRINSIC_TO_C.get(name_u)
+            args = []
+            for a in expr.args:
+                inner = a.expr if hasattr(a, 'expr') else a
+                args.append(_elementalize_expr(inner, ctx, loop_var))
+            return CppFunctionCall(name=c_name or name_u, args=args,
+                                   is_intrinsic=True)
+    return lower_expr(expr, ctx) or CppLiteral(value="0")
+
+
+def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext) -> CppExpression:
+    """Loop bound for the f2c::ido elemental expansion.
+
+    The element count of the first array operand, resolved recursively
+    through nested elemental intrinsic calls (``SQRT(ABS(d))`` → ``d``).
+    A static extent folds to a literal; a deferred-shape array's size is a
+    runtime ``f2c::size(arr)`` call (the arr / fortran_array overloads
+    answer from the array's own storage / descriptor extents — the
+    descriptor mirror reads the ALLOCATE-time extents).
+    """
+    from src.hir.nodes import HirVariable as _HirVar, HirFunctionCall as _HFC
+    gs = ctx.global_symbols
+
+    def _first_array_var(e):
+        if isinstance(e, _HirVar) and e.name:
+            sym = gs.get(e.name.lower())
+            if sym and sym.is_array and not sym.is_procedure:
+                return e
+            return None
+        if isinstance(e, _HFC):
+            for a in e.args:
+                r = _first_array_var(a.expr if hasattr(a, 'expr') else a)
+                if r is not None:
+                    return r
+        return None
+
+    for a in raw_args:
+        var = _first_array_var(a)
+        if var is None:
+            continue
+        name = var.name.lower()
+        sym = gs.get(name)
+        if sym and sym.dimensions:
+            d = sym.dimensions[0]
+            if isinstance(d.upper, int) and isinstance(d.lower, int):
+                return CppLiteral(value=str(d.upper - d.lower + 1),
+                                  lit_type="INTEGER")
+            if isinstance(d.upper, int):
+                return CppLiteral(value=str(d.upper), lit_type="INTEGER")
+        # Runtime size: f2c::size(<whole-array ref>) — arr / fortran_array
+        # overloads; the reference lowers through the mangled
+        # F2C_ABI_MODULE symbol for module arrays.
+        ref = lower_expr(_HirVar(name=name), ctx) or CppVariableRef(name=name)
+        return CppFunctionCall(name=_rn("size"), args=[ref],
+                               is_intrinsic=True)
+    return CppLiteral(value="0", lit_type="INTEGER")
 
 
 def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> CppExpression:
@@ -2040,6 +2144,20 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
     # user elemental procs (铁律 0: elemental semantics are the authority,
     # not a per-intrinsic array overload).
     if expr.name.upper() == "INDEX" and _has_array_arg(raw_args, ctx):
+        return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
+
+    # Elemental MATH intrinsic with array args — SQRT(ABS(d)), SIN(x(:)),
+    # ... — same expansion as INDEX: the runtime has scalar overloads only
+    # (mapped to std:: on purpose), so array args must apply the scalar
+    # overload element-wise through f2c::ido.  ``_has_array_expr_arg``
+    # recurses through nested elemental calls (the inner ABS(d) IS an array
+    # expression), so the whole chain scalarizes (gap_module_alloc_array_abs
+    # / MYSTRAN LSQ_MYSTRAN ``work = SQRT(ABS(d))``).  ABS itself is NOT in
+    # ELEMENTAL_ARRAY_IMPLIED_DO: it has a direct f2c::abs array overload
+    # (array_intrinsics_v2.h + the fortran_array mirror), so a bare
+    # ``ABS(d)`` keeps the direct array call.
+    if expr.name.upper() in ELEMENTAL_ARRAY_IMPLIED_DO \
+            and _has_array_expr_arg(raw_args, ctx):
         return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
 
     # Inquiry intrinsics dispatch on the type of their argument, not its

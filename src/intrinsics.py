@@ -28,6 +28,40 @@ ARRAY_VALUED_INTRINSICS = frozenset({
     "SHAPE",     # arr<int,1> (rank-1 integer)
 })
 
+# ── Elemental intrinsics: array-argument semantics ───────────────
+# Fortran elemental intrinsics apply element-wise to array arguments.
+# The runtime answers them in one of two ways:
+#   - DIRECT group: an f2c::arr<T,N> array overload exists
+#     (f2c::abs in array_intrinsics_v2.h) plus its fortran_array mirror
+#     (fortran_descriptor.h, audit 3.14/3.14a "mirror every operation on
+#     BOTH array types") — array args keep the direct array call.
+#   - IMPLIED_DO group: scalar overloads only (mapped to std:: on purpose),
+#     so lowering expands array args element-wise through the f2c::ido
+#     implied-DO construct (铁律 0: elemental semantics are the authority,
+#     not a per-intrinsic array overload; INDEX is the existing precedent).
+# Keys are UPPER CASE Fortran intrinsic names (铁律 6c), never the resolved
+# C++ runtime name.
+ELEMENTAL_ARRAY_DIRECT = frozenset({
+    "ABS",   # f2c::abs
+    "IABS",  # f2c::abs
+    "CABS",  # f2c::abs
+    "CDABS", # f2c::abs
+})
+
+ELEMENTAL_ARRAY_IMPLIED_DO = frozenset({
+    "DABS", "SQRT", "DSQRT",
+    "SIN", "DSIN", "COS", "DCOS", "TAN", "DTAN",
+    "ASIN", "ACOS", "ATAN", "DATAN",
+    "EXP", "DEXP", "LOG", "ALOG", "DLOG",
+    "LOG10", "ALOG10", "DLOG10",
+})
+
+# Union of both groups: the element-wise scalarization recursion inside the
+# implied-DO expansion must handle nested calls from EITHER group
+# (SQRT(ABS(d)) elementizes the inner ABS(d) to f2c::abs(d(_i))).
+ELEMENTAL_INTRINSICS = ELEMENTAL_ARRAY_DIRECT | ELEMENTAL_ARRAY_IMPLIED_DO
+
+
 # ── Fortran intrinsic → C++ runtime function mapping ──────────────
 # Keys are UPPER CASE Fortran intrinsic names.
 # Values are the C++ runtime function (or expression) to call.

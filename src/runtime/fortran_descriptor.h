@@ -71,6 +71,13 @@ struct _is_arr_operand<A,
 // common.h).
 template <size_t N> class fstring;
 
+// Forward declaration of the arr ABS overload — the fortran_array mirror
+// below calls it with the dependent ``to_arr()`` result; the definition in
+// array_intrinsics_v2.h is always visible at instantiation (common.h
+// includes fortran_descriptor.h before array_intrinsics.h, and generated
+// code includes common.h).
+template <typename T, int N> arr<T, N> abs(const arr<T, N>&);
+
 template <typename T, int Rank>
 struct fortran_array {
 #ifdef F2C_ABI_IFORT
@@ -951,6 +958,23 @@ inline f2c_len len(const fortran_array<fstring<N>, Rank>&) {
 template<typename T, int Rank, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
 inline arr<T, Rank> operator-(const fortran_array<T, Rank>& a) {
     return -a.to_arr();
+}
+
+// ── ABS over a native-Fortran array descriptor ──
+// Element-wise absolute value, the mirror of
+// ``f2c::abs(const arr<T, N>&)`` in array_intrinsics_v2.h (audit
+// 3.14/3.14a: mirror every operation on BOTH array types).  A module
+// ALLOCATABLE/POINTER (deferred-shape) array is a descriptor, not an
+// f2c::arr, so the arr overload does not match; materialize through
+// ``to_arr()`` — the same bridge unary ``operator-`` above uses — and
+// delegate to the arr implementation (single source of the element-wise
+// semantics).  The arr overload is only forward-declared here (same
+// trick as the fstring forward declaration above): the body calls it
+// with the dependent ``to_arr()`` result, resolved at instantiation when
+// array_intrinsics_v2.h (included later by common.h) is fully visible.
+template<typename T, int Rank>
+inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
+    return f2c::abs(a.to_arr());
 }
 
 // gfortran BT_* (basic type) codes from libgfortran's gfortran.h:

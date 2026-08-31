@@ -639,10 +639,42 @@ struct arr {
             for (int i = 0; i < _count; i++) _start[i] = val;
             return *this;
         }
+        // Assign from a rank-1 slice-like view (e.g.
+        // fortran_array<T,1>::slice_view<1> — a USE-imported or own-module
+        // ALLOCATABLE array section, ``x(lo:hi) = r(lo:hi)``).  The view
+        // exposes to_arr() returning a 1-based arr<T,1> in column-major
+        // element order — the same order this proxy writes — so a
+        // section-to-section copy is one runtime call.  Template: array_v2.h
+        // is included BY fortran_descriptor.h, so it cannot name slice_view
+        // directly.  Constrained to class types (never scalar / initializer
+        // list) so it cannot shadow the non-template overloads above: on i8
+        // builds T is long and a plain int literal like ``arr(1:2) = 133``
+        // would otherwise select the template by exact match over the
+        // conversion-to-T scalar overload.
+        template <typename SliceLike,
+                  std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
+                      && !std::is_same_v<std::decay_t<SliceLike>,
+                                         std::initializer_list<T>>, int> = 0>
+        slice_proxy& operator=(const SliceLike& src) {
+            arr<T, 1> av = src.to_arr();
+            int n = static_cast<int>(av.size()) < _count
+                ? static_cast<int>(av.size()) : _count;
+            for (int i = 0; i < n; i++) _start[i] = av(i + 1);
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _start; }
         const T* data() const { return _start; }
+        // Materialize this contiguous section as a 1-based arr<T,1> — the
+        // "slice-like" protocol consumed by fortran_array::slice_view's
+        // generic operator=, so a section-to-section copy works in both
+        // directions (``x(lo:hi) = r(lo:hi)`` and ``r(lo:hi) = x(lo:hi)``).
+        arr<T, 1> to_arr() const {
+            arr<T, 1> result(_count);
+            for (int i = 0; i < _count; i++) result(i + 1) = _start[i];
+            return result;
+        }
         T& operator[](int i) { return _start[i]; }
         const T& operator[](int i) const { return _start[i]; }
     };

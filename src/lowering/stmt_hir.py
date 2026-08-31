@@ -596,16 +596,28 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
             incr=f"++{loop_var}",
             body=body)]
     # Array slice: arr(lo:hi) = rhs
+    # Own-module array (host association): a CONTAINS child writes its own
+    # PUBLIC module array section through the Fortran-mangled symbol — the
+    # same _own_module_var_ref authority the read paths consult, so a section
+    # write can never diverge from a section read on the reference base
+    # (a child-local shadow keeps own_ref None → bare identifier).
+    from src.lowering.expr_hir import _own_module_var_ref
+    own_ref = _own_module_var_ref(sname, ctx)
+    mod = own_ref.module_name if own_ref is not None else ""
     # Check if RHS is an array constructor → use slice() + initializer list
     from src.hir.nodes import HirArrayConstructor
     if isinstance(stmt.value, HirArrayConstructor):
         val_expr = lower_expr(stmt.value, ctx)
         if val_expr is not None:
-            slice_ref = CppSliceRef(name=sname, slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+            slice_ref = CppSliceRef(
+                name=sname, module_name=mod,
+                slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val_expr))]
     # Use slice() assignment — runtime handles element-by-element via slice_proxy
-    slice_ref = CppSliceRef(name=sname, slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+    slice_ref = CppSliceRef(
+        name=sname, module_name=mod,
+        slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
 def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -1337,7 +1349,14 @@ def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
-    slice_ref = CppSliceRef(name=tgt_name, slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+    # Own-module array (host association): section write through the
+    # Fortran-mangled symbol — same authority as _lower_nonstring_substring_assign.
+    from src.lowering.expr_hir import _own_module_var_ref
+    own_ref = _own_module_var_ref(tgt_name, ctx)
+    slice_ref = CppSliceRef(
+        name=tgt_name,
+        module_name=own_ref.module_name if own_ref is not None else "",
+        slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
 

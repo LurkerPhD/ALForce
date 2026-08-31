@@ -440,6 +440,27 @@ struct fortran_array {
             });
             return *this;
         }
+        // Assign from a slice-like source (e.g. arr<T,1>::slice_proxy — a
+        // local f2c::arr section, ``r(lo:hi) = x(lo:hi)``).  The source
+        // exposes to_arr() returning a 1-based arr<T,1> in column-major
+        // element order — the mirror of the arr-overload above, so a
+        // section-to-section copy works in both directions.  Template:
+        // this header cannot name slice_proxy (fortran_descriptor.h is
+        // included AFTER array_v2.h); the non-template overloads above
+        // still win for arr / slice_view / scalar / initializer-list
+        // operands, the rank-R arr overload below is more specialized, and
+        // the class-type constraint keeps scalar operands (``r(1:2) = 133``
+        // with an int literal on i8 builds) on the T overload.
+        template <typename SliceLike,
+                  std::enable_if_t<std::is_class_v<std::decay_t<SliceLike>>
+                      && !std::is_same_v<std::decay_t<SliceLike>,
+                                         std::initializer_list<T>>, int> = 0>
+        slice_view& operator=(const SliceLike& src) {
+            arr<T, R> av = src.to_arr();
+            ptrdiff_t n = 1;
+            _each([&](T* p) { *p = av(n); ++n; });
+            return *this;
+        }
 
         // Read as a 1-based arr<T,R> in column-major element order — the
         // rank-R mirror of fortran_array::to_arr() (audit 3.14/3.14a: both

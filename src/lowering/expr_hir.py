@@ -863,10 +863,12 @@ def _own_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef
 
     This is the single own-module authority: every own-module reference
     path — scalar (``_lower_variable_ref``), array subscript
-    (``_lower_array_ref``), and pointer assignment (stmt_hir's
-    ``_own_module_ref_or_ident``) — reads the same ``own_module_vars`` map
-    plus the scoped symbol table, so definition and reference can never
-    diverge on the mangled symbol.
+    (``_lower_array_ref``), 1-D section/substring read
+    (``_lower_substring_ref``), 1-D section write (stmt_hir's
+    ``_lower_nonstring_substring_assign`` / ``_lower_1d_slice_constructor``),
+    and pointer assignment (stmt_hir's ``_own_module_ref_or_ident``) — reads
+    the same ``own_module_vars`` map plus the scoped symbol table, so
+    definition and reference can never diverge on the mangled symbol.
     """
     own_mod = ctx.own_module_vars.get(name)
     if own_mod and ctx.global_symbols.lookup_current(name) is None:
@@ -1404,6 +1406,20 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
     ext_info = external_module_var_info(
         name, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
+    # Own-module variable (host association): a CONTAINS child references its
+    # own PUBLIC module arrays/strings through the Fortran-mangled symbol —
+    # the same authority the scalar (``_lower_variable_ref``) and
+    # plain-subscript (``_lower_array_ref``) paths consult
+    # (``_own_module_var_ref``).  Synthesizing the same info dict the external
+    # path returns lets the descriptor-vs-bare-C-array shape decisions below
+    # stay ONE code path; a child-local declaration shadows the module
+    # variable (own_ref None) and keeps the bare identifier.
+    if ext_info is None:
+        own_ref = _own_module_var_ref(name, ctx)
+        if own_ref is not None:
+            ext_info = {"name": own_ref.name, "module": own_ref.module_name,
+                        "cpp_type": sym.cpp_type if sym is not None else None,
+                        "is_parameter": False}
     ext_cpp_type = ext_info.get("cpp_type") if ext_info else None
 
     is_char = bool(sym and sym.is_assumed_char)

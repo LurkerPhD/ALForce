@@ -285,6 +285,177 @@ def _type_decl_to_fortran(tdecl: dict) -> str:
     return "\n".join(lines)
 
 
+# Free-form default maximum line length (F2018 6.3.3).  gfortran and ifort
+# truncate free-form source past column 132 and treat the truncation as an
+# error, so the stub — a text file the transpiler generates itself — must
+# never carry an over-long line: the transpiler's output must be compilable
+# by a stock toolchain, not depend on the consumer's line-length flags.
+# (Different compilers default differently: flang errors past 1000 columns,
+# IBM has no default; only "never exceed 132" is portable.)
+_FREE_FORM_LINE_LIMIT = 132
+
+
+def _fortran_comma_splits(line: str):
+    """Return positions *after* commas that are safe free-form break points.
+
+    A continuation line may start at any token boundary, but a comma is the
+    separator a reader expects a break at (array-constructor elements,
+    declaration lists).  Commas inside character literals are content, not
+    separators, so they are not break points; ``!`` starts a comment, so
+    nothing after it may be split.  Doubled quotes (``''``, ``""``) are
+    escaped quotes inside a literal.
+    """
+    splits = []
+    quote = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote is not None:
+            if ch == quote:
+                if i + 1 < n and line[i + 1] == quote:
+                    i += 2  # escaped quote inside the literal
+                    continue
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "!":
+            break
+        elif ch == ",":
+            splits.append(i + 1)
+        i += 1
+    return splits
+
+
+def _find_char_literal(text: str):
+    """Return ``(open_idx, close_idx_after_quote)`` of the first character
+    literal in *text*, or None.  ``open_idx`` points at the opening quote,
+    ``close_idx`` just past the closing quote."""
+    quote = None
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    i += 2  # escaped quote inside the literal
+                    continue
+                return (start, i + 1)
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                start = i
+            elif ch == "!":
+                return None
+        i += 1
+    return None
+
+
+def _split_long_literal(indent: str, text: str, max_col: int):
+    """Split a single over-long character literal inside *text*.
+
+    Returns ``(lines, rest)``: *lines* are complete physical lines covering
+    the text up to and including the literal's closing quote; *rest* is the
+    unconsumed text after the quote (rewrapped by the caller's main loop —
+    e.g. further array elements).  Returns None when the text holds no
+    literal worth splitting.
+
+    A literal is the one token that cannot be broken at a comma, so the
+    split happens inside it: the trailing ``&`` is glued to the content and
+    each continuation line starts with ``&`` glued to the content, so the
+    reassembled literal contains no inserted blanks (a blank before the
+    trailing ``&`` would become part of the literal).  A literal spanning
+    several continuations therefore uses line-start ``&`` AND line-end ``&``.
+    """
+    loc = _find_char_literal(text)
+    if loc is None:
+        return None
+    o, c = loc
+    content = text[o + 1 : c - 1]
+    prefix = text[: o + 1]
+    rest_text = text[c:]
+    suf = "&" if rest_text else ""  # statement continues past the literal
+    seg1 = max_col - len(indent) - len(prefix) - 1 - len(suf)
+    segk = max_col - len(indent) - 2
+    seg_last = max_col - len(indent) - 2 - len(suf)
+    if seg1 < 8 or segk < 8 or seg_last < 8:
+        return None
+    lines = []
+    if len(content) <= seg1:
+        lines.append(indent + prefix + content + suf)
+        return lines, rest_text
+    lines.append(indent + prefix + content[:seg1] + "&")
+    content = content[seg1:]
+    while len(content) > segk:
+        lines.append(indent + "&" + content[:segk] + "&")
+        content = content[segk:]
+    if len(content) > seg_last:
+        lines.append(indent + "&" + content[:seg_last] + "&")
+        content = content[seg_last:]
+    lines.append(indent + "&" + content + "'" + suf)
+    return lines, rest_text
+
+
+def _wrap_fortran_line(content: str, max_col: int, indent: str):
+    """Wrap *content* (no leading indent) into physical lines ≤ *max_col*.
+
+    Every returned physical line carries *indent*.  Splits happen after
+    commas outside character literals; a single over-long character literal
+    is split inside itself.  Returns None when no safe split exists — the
+    caller keeps the original over-long line instead of emitting broken
+    Fortran (a pathological line of nothing but one over-long identifier).
+    """
+    if len(indent) + len(content) <= max_col:
+        return [indent + content]
+    budget = max_col - len(indent) - 1  # room for the trailing '&'
+    out = []
+    while len(indent) + len(content) > max_col:
+        pos = None
+        for p in _fortran_comma_splits(content):
+            if p <= budget:
+                pos = p
+            else:
+                break
+        if pos is not None:
+            out.append(indent + content[:pos].rstrip() + "&")
+            content = content[pos:].lstrip()
+            continue
+        sub = _split_long_literal(indent, content, max_col)
+        if sub is None:
+            return None
+        lines, content = sub
+        out.extend(lines)
+    out.append(indent + content)
+    return out
+
+
+def _wrap_fortran_lines(text: str, max_col: int = _FREE_FORM_LINE_LIMIT) -> str:
+    """Wrap every logical line of *text* within the free-form line limit.
+
+    The module stub is the module's Fortran declaration view and may carry
+    declarations that are legal in the source only under a relaxed
+    line-length flag (e.g. a long CHARACTER PARAMETER array constructor).
+    ``_compile_module_stubs`` compiles the stub without that flag, so a
+    stub rendered as one over-long line fails with "Line truncated" and the
+    ``.mod`` is never emitted — breaking every still-Fortran ``USE``
+    consumer.  The fix belongs to the stub generator (the authority that
+    defines the stub text): it must emit portable Fortran, not depend on
+    the consumer's compiler flags.
+    """
+    out = []
+    for line in text.split("\n"):
+        stripped = line.lstrip(" \t")
+        indent = line[: len(line) - len(stripped)]
+        wrapped = _wrap_fortran_line(stripped, max_col, indent)
+        if wrapped is None:
+            out.append(line)
+        else:
+            out.extend(wrapped)
+    return "\n".join(out)
+
+
 def _generate_module_stub(unit: dict) -> str:
     mod_name = unit.get("name", "")
     lines = [f"module {mod_name}"]
@@ -346,7 +517,7 @@ def _generate_module_stub(unit: dict) -> str:
             h = f"  {ret} function {pname}({pnames})" if ret else f"  function {pname}({pnames})"
             lines += ["", h] + param_decls + [f"  end function {pname}"]
     lines += [f"end module {mod_name}", ""]
-    return "\n".join(lines)
+    return _wrap_fortran_lines("\n".join(lines))
 
 
 def _collect_module_metadata(parse_result):

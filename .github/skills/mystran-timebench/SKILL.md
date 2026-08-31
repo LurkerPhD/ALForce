@@ -162,6 +162,31 @@ PASS 当  total_ratio <= --target-ratio  且  每个 deck 比值 <= --max-deck-r
    同时跑正确性 benchmark (`mystran-benchmark`) 确认输出仍一致。
 4. 达成 `total_ratio ≤ 1.15x` 后提交 (skill 改动与修复分开提交)。
 
+## 已消除的系统性 I/O 瓶颈 (2026-08-31)
+
+strace 证据驱动, 三个修复已提交 (commit 5cca2c97), 每个小 deck 消除:
+1217 readlink + 3365 ftruncate + 3365 open_memstream:
+
+1. **memstream 复用**: 每条格式化 WRITE 的 open_memstream/fclose → thread_local
+   复用流。见 `src/runtime/write.h` 的 `_f2c_batch_ms`。
+2. **ftruncate 守卫**: 顺序写只在覆盖旧内容时截断 (缓存 `seq_trunc_end`,
+   append 跳过 syscall)。
+3. **realpath 缓存**: `INQUIRE(FILE=)` 的 `_norm_path` 加 thread_local memo,
+   消除 1200+ readlink。
+
+剩余热点 (perf 证据): 大 deck 计算段 malloc/free ~13%、数组切片临时对象
+~3.5%、每 I/O 语句 `sync_position_to_fortran` 的 lseek 桥 (~9000 次/小 deck)。
+
+## 已知正确性缺陷 (非性能, 需另修)
+
+混合版 11 个 LANCZOS deck FAIL (MODE PAIR 数值差异) 源于 **6 个 stem 的
+C++ 依赖闭包** (`ARPACK_LANCZOS_EIG` + `LINK0_Interface` +
+`SURFACE_FIT_Interface` + 3 个 `EIG_LANCZOS_ARPACK_*_Interface`):
+这些 stem 的 Fortran 源在当前 gfortran 下编不过 (dvout 接口 mismatch /
+ONE 歧义 / USE PASS 模块), 必须 C++, 而其 C++ 转换版有数值缺陷。
+修复属 deepf2c 转换质量问题, 走 TDD (f2c-error-to-test → deepf2c-tdd),
+不要归到性能任务。
+
 ## 与其他 skill 的关系
 
 - `mystran-build` — 重建二进制 (`--rebuild-mixed/--rebuild-ref` 内部调用它)。

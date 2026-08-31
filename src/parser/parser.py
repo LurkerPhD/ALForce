@@ -1588,6 +1588,18 @@ class FortranParser(_ExprMixin):
                 if param is not None:
                     params.append(param)
                     continue
+            # Recover USE statements inside the interface procedure body:
+            # they are the file's real module dependencies (MYSTRAN
+            # *_Interface.f90 declare ``INTERFACE SUBROUTINE ... USE
+            # MODULE ...``).  parse_use consumes the whole logical line
+            # (continuations included), so collecting it here both keeps the
+            # dependency edge and advances the token stream correctly.
+            if self.peek().kind == TokenKind.KEYWORD \
+                    and self.peek().value.upper() == "USE":
+                use = self.parse_use()
+                if use is not None and getattr(use, "module_name", ""):
+                    iface.uses.add(use.module_name.lower())
+                continue
             self.skip_to_eol()
 
     def _parse_interface_bind_c_decl(self, proc_name: str = ""):

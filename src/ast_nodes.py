@@ -783,6 +783,13 @@ class InterfaceBlock(ASTNode):
     procedures: list = field(default_factory=list)  # list of specific procedure names
     bind_c_names: dict = field(default_factory=dict)  # proc_name → C symbol (BIND(C, NAME=...))
     bind_c_params: dict = field(default_factory=dict)  # proc_name → [(param, cpp_type_str, is_value)]
+    # USE statements recovered from abstract-interface procedure bodies.
+    # MYSTRAN *_Interface.f90 files put every real dependency here (inside
+    # ``INTERFACE SUBROUTINE ... USE ... END SUBROUTINE``); those USEs must
+    # survive so the EDD dependency graph sees the consumer → producer edge
+    # (BANDIT_MODULE / LINK0_Interface build-break) and the conversion keeps
+    # the module's variables visible.
+    uses: set = field(default_factory=set)  # set of lowercase module names
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.INTERFACE

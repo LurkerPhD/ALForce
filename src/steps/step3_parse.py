@@ -44,6 +44,8 @@ def _dataclass_to_dict(node) -> dict:
             continue
         if isinstance(value, (list, tuple)):
             result[field_name] = [ast_to_dict(v) for v in value]
+        elif isinstance(value, (set, frozenset)):
+            result[field_name] = [ast_to_dict(v) for v in value]
         elif hasattr(value, "__dataclass_fields__"):
             result[field_name] = ast_to_dict(value)
         elif isinstance(value, dict):

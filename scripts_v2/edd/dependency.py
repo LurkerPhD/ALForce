@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -114,17 +115,84 @@ def _source_to_stem_key(source_path: str, all_sources, stem_to_subdir) -> str | 
 
 
 def _collect_use_stmts(obj, uses: set[str]) -> None:
-    """Recursively collect ``UseStmt.module_name`` values."""
+    """Recursively collect ``UseStmt.module_name`` values.
+
+    Also folds the ``InterfaceBlock.uses`` set (USE statements recovered
+    from abstract-interface procedure bodies by the parser) so the EDD
+    dependency graph sees those consumer → producer edges.
+    """
     if isinstance(obj, dict):
         if obj.get("__type__") == "UseStmt":
             module_name = obj.get("module_name")
             if module_name:
                 uses.add(str(module_name).lower())
+        if obj.get("__type__") == "InterfaceBlock":
+            block_uses = obj.get("uses") or set()
+            for m in block_uses:
+                uses.add(str(m).lower())
         for value in obj.values():
             _collect_use_stmts(value, uses)
     elif isinstance(obj, list):
         for value in obj:
             _collect_use_stmts(value, uses)
+
+
+# Fortran USE statement: ``USE module_name`` optionally followed by
+# ``, ONLY : a, b``.  Matches across line continuations (a trailing ``&``
+# or a bare continuation where the statement ends in ``,&``), and skips
+# comment lines.  Fixed- and free-form both spell the keyword ``USE``.
+_USE_RE = re.compile(
+    r"^\s*USE\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _collect_use_from_source(source_path: Path) -> set[str]:
+    """Extract ``USE module`` names directly from a Fortran source file.
+
+    The pipeline's parse.json drops USE statements from ``*_Interface.f90``
+    files (their AST body holds only the InterfaceBlock), which silently
+    erased those consumers' dependencies from the EDD dependency graph —
+    a producer (e.g. ``BANDIT_MODULE``) could be promoted to PASS before
+    its still-Fortran Interface consumer, and the mixed build then fails
+    with ``Cannot open module file 'bandit_module.mod'``.  This source-level
+    scan recovers those edges for every stem; it runs only when the AST
+    produced no USE for the file, so normal files keep the exact AST edges.
+    """
+    uses: set[str] = set()
+    try:
+        text = source_path.read_text(errors="replace")
+    except OSError:
+        return uses
+
+    # Strip comment lines and normalize line continuations: Fortran
+    # continues a statement when the previous line ends with ``&`` (free
+    # form) or when the continuation is implied.  Fold ``&``-continued lines
+    # so a ``USE`` spread over two lines is seen as one.
+    logical_lines: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("!") or stripped.startswith("c") or \
+                stripped.startswith("C") or stripped.startswith("*"):
+            continue
+        pending += " " + stripped
+        if line.rstrip().endswith("&"):
+            pending = pending[:-1]  # drop the continuation marker
+            continue
+        logical_lines.append(pending)
+        pending = ""
+    if pending:
+        logical_lines.append(pending)
+
+    for line in logical_lines:
+        m = _USE_RE.match(line)
+        if m:
+            uses.add(m.group(1).lower())
+    return uses
 
 
 def _topological_order(
@@ -206,6 +274,15 @@ def build_index(
                 if module_name:
                     defines.add(module_name.lower())
             _collect_use_stmts(unit, uses)
+
+        # parse.json drops USE statements from *_Interface.f90 files (their
+        # AST body holds only the InterfaceBlock).  Recover those edges from
+        # the Fortran source so a still-Fortran Interface consumer correctly
+        # blocks its producer module from being promoted to C++ (the
+        # BANDIT_MODULE / LINK0_Interface build-break root cause).
+        if not uses and defines:
+            src_uses = _collect_use_from_source(Path(source_path))
+            uses |= src_uses
 
         if defines:
             module_defs[key] = defines

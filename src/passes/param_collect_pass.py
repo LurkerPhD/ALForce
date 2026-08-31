@@ -90,7 +90,19 @@ class ParamCollectPass(Pass):
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
                         ctx: PassContext = None,
-                        seen_by_file: dict = None) -> None:
+                        seen_by_file: dict = None,
+                        host_name: str = None) -> None:
+        # Resolve PARAMETER definition names in the unit that DECLARES them:
+        # run() entered the top-level unit, but the recursion into CONTAINS
+        # children must switch to the child's own scope (host association
+        # via *host_name*) — otherwise a child-local PARAMETER whose name
+        # collides with a global procedure resolves the file-scope emission
+        # name against the host module's scope and falls through to the
+        # global procedure symbol (gap_param_proc_name_collision: emitted
+        # `static f2c_r8 zero_` while the use sites read the local `zero`).
+        if ctx is not None:
+            ctx.global_symbols.set_current_unit(
+                hu.name.lower() if hu.name else None, host_name=host_name)
         src_file = getattr(hu, 'source_file', None) or "_unknown_"
         if seen_by_file is not None:
             seen = seen_by_file.setdefault(src_file, set())
@@ -116,7 +128,9 @@ class ParamCollectPass(Pass):
                     sym, stmt, hu, vname, init_expr, flags, ctx, result, seen)
 
         for child in getattr(hu, 'contains', []):
-            self._scan_hir_unit(child, result, flags, ctx, seen_by_file)
+            self._scan_hir_unit(
+                child, result, flags, ctx, seen_by_file,
+                host_name=hu.name.lower() if hu.name else None)
 
     def _collect_simple_int_params(self, body) -> None:
         """First pass: collect simple integer PARAMETER values."""

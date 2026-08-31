@@ -153,6 +153,16 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if whole is not None:
         return whole
 
+    # Own-module ALLOCATABLE/POINTER array (host association from a CONTAINS
+    # child): whole-array assignment targets the module descriptor
+    # (``F2C_ABI_MODULE(mod, me)``) which has no scalar ``operator=`` — lower
+    # to the descriptor's own contiguous ``.fill(val)``, the mirror of the
+    # external-module path, so the two never diverge on how a whole-array
+    # scalar broadcast is emitted.
+    whole_own = _lower_own_module_array_whole_assign(stmt, ctx)
+    if whole_own is not None:
+        return whole_own
+
     # Statement function definition
     if getattr(stmt, 'is_stmt_func', False):
         return _lower_hir_stmt_func(stmt, ctx)
@@ -286,6 +296,39 @@ def _lower_external_array_whole_assign(
             right=CppLiteral(value=total)),
         incr=f"++{loop_var}",
         body=body)]
+
+
+def _lower_own_module_array_whole_assign(
+        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower ``me = val`` for an own-module descriptor array.
+
+    A CONTAINS child of the defining module references its own PUBLIC
+    ALLOCATABLE/POINTER (deferred-shape) arrays through host association;
+    those are DEFINED under the Fortran-mangled symbol (``F2C_ABI_MODULE(mod,
+    me)`` — see LowerToCppIRPass._lower_module_body) as native-Fortran array
+    descriptors (``f2c::fortran_array``), which expose no scalar
+    ``operator=``.  Whole-array assignment to such a descriptor lowers to its
+    own contiguous ``.fill(val)`` — the exact mirror of the external-module
+    path (``_lower_external_array_whole_assign``'s descriptor branch), so
+    own-module and USE-imported descriptors never diverge on how a
+    whole-array scalar broadcast is emitted.
+    """
+    if not isinstance(stmt.target, HirVariable):
+        return None
+    from src.lowering.expr_hir import _own_module_var_ref
+    name = stmt.target.name.lower()
+    own_ref = _own_module_var_ref(name, ctx)
+    if own_ref is None:
+        return None
+    sym = ctx.global_symbols.get(name)
+    if sym is None or not is_descriptor_view(sym.cpp_type):
+        return None
+    val = lower_expr(stmt.value, ctx)
+    if val is None:
+        return None
+    target = CppVariableRef(name=own_ref.name, module_name=own_ref.module_name)
+    call = CppMethodCall(target=target, method="fill", args=[val])
+    return [CppExprStmt(expr_obj=call)]
 
 
 def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
@@ -1886,8 +1929,15 @@ def _lower_hir_allocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]
             continue
         # Replace Fortran % with C++ . for struct member access
         safe_name = alloc.name.lower().replace('%', '.')
-        stmts.append(_resize_stmt(CppFunctionCall(
-            name=f"{safe_name}.resize", args=dim_exprs)))
+        # Own-module ALLOCATABLE/POINTER (host association from a CONTAINS
+        # child): mangle through the same authority as every other
+        # own-module reference (_own_module_ref_or_ident → _own_module_var_ref),
+        # so the ALLOCATE target can never diverge from the module-global
+        # definition symbol — a bare identifier would be undeclared in the TU
+        # (gap_module_save_init_and_alloc).
+        tgt_ref = _own_module_ref_or_ident(alloc.name.lower(), ctx, safe_name)
+        stmts.append(_resize_stmt(CppMethodCall(
+            target=tgt_ref, method="resize", args=dim_exprs)))
     return stmts if stmts else None
 
 
@@ -1919,10 +1969,17 @@ def _lower_hir_deallocate(stmt, ctx: LowerContext) -> Optional[List[CppStatement
                 target=ext_ref, method="deallocate", args=[])))
             continue
         # Replace Fortran % with C++ . for struct member access;
-        # use .deallocate() to properly free memory (ptr_array::deallocate)
+        # use .deallocate() to properly free memory (ptr_array::deallocate).
+        # Own-module ALLOCATABLE/POINTER (host association from a CONTAINS
+        # child): mangle through the same authority as every other
+        # own-module reference (_own_module_ref_or_ident → _own_module_var_ref),
+        # so the DEALLOCATE target can never diverge from the module-global
+        # definition symbol — a bare identifier would be undeclared in the TU
+        # (gap_module_save_init_and_alloc).
         safe_name = name.lower().replace('%', '.')
-        stmts.append(CppExprStmt(expr_obj=CppFunctionCall(
-            name=f"{safe_name}.deallocate", args=[])))
+        tgt_ref = _own_module_ref_or_ident(name.lower(), ctx, safe_name)
+        stmts.append(CppExprStmt(expr_obj=CppMethodCall(
+            target=tgt_ref, method="deallocate", args=[])))
     return stmts if stmts else None
 
 

@@ -1347,6 +1347,15 @@ class LowerToCppIRPass(Pass):
         if init_val is None:
             return None
         if hasattr(init_val, 'value'):
+            # Render through the lowering authority (lower_expr) instead of
+            # str(value): LOGICAL must become the C++ keyword ``false``
+            # (Python str(False) yields ``False``) and REAL/DOUBLE literals
+            # must have their Fortran KIND suffix stripped (``0.0_dp`` is
+            # not a valid C++ literal) — gap_module_save_init_and_alloc.
+            lctx = self._build_lower_ctx()
+            rendered = expr_to_str(init_val, lctx)
+            if rendered is not None:
+                return rendered
             return str(init_val.value)
         if isinstance(init_val, str):
             return init_val

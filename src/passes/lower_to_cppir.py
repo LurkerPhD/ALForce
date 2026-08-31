@@ -2265,10 +2265,11 @@ class LowerToCppIRPass(Pass):
         entry_param_names = self._unit_entry_param_names(hu)
         body_init_values, equiv_var_names = self._save_body_inits(
             body, equiv_groups)
-        shared_var_names = self._hoist_unit_saves(
+        shared_var_names, body_static_vars = self._hoist_unit_saves(
             hu, ctx, declared, body_init_values, equiv_var_names,
             file_static_vars, param_names, entry_param_names)
-        body = self._strip_save_assignments(ctx, body, shared_var_names)
+        body = self._strip_save_assignments(ctx, body, shared_var_names,
+                                            body_static_vars)
         body, equiv_static_inited = self._hoist_equiv_save_storage(
             body, equiv_groups, equiv_var_names, hu, file_static_vars,
             shared_var_names, declared, ctx)
@@ -2319,14 +2320,16 @@ class LowerToCppIRPass(Pass):
 
     def _hoist_unit_saves(self, hu, ctx, declared, body_init_values,
                           equiv_var_names, file_static_vars, param_names,
-                          entry_param_names) -> set:
+                          entry_param_names) -> tuple:
         """Hoist SAVE'd variables to file scope with static storage.
 
-        Returns ``shared_var_names`` — the names hoisted.  Automatic arrays
-        (explicit-shape arrays whose extent depends on a non-constant
-        symbol, see ``_extent_is_constant``) are NOT hoisted: gfortran
-        ``-fno-automatic`` does not SAVE them, and hoisting one either
-        references an out-of-scope dummy name
+        Returns ``(shared_var_names, body_static_vars)`` — the names hoisted
+        to file scope, and the names that stayed in the body as
+        function-local ``static`` (see the file-scope name-collision branch).
+        Automatic arrays (explicit-shape arrays whose extent depends on a
+        non-constant symbol, see ``_extent_is_constant``) are NOT hoisted:
+        gfortran ``-fno-automatic`` does not SAVE them, and hoisting one
+        either references an out-of-scope dummy name
         (gap_fno_automatic_dummy_extent_array) or sizes the array at
         static-init time from a module variable that still holds its
         initial value (gap_fno_automatic_module_extent_array).  They stay
@@ -2334,6 +2337,7 @@ class LowerToCppIRPass(Pass):
         non ``-fno-automatic`` mode.
         """
         shared_var_names: set = set()
+        body_static_vars: set = set()
         existing_fsv_names = {fsv.name.lower() for fsv in file_static_vars}
         # USE-imported names are module-defined (F2C_ABI_MODULE symbol /
         # auto& alias) — never SAVE-hoist them to a duplicate file-scope
@@ -2390,7 +2394,19 @@ class LowerToCppIRPass(Pass):
             if _is_deferred_char_object(cpp_type, gs_sym):
                 continue
             if safe_vname in existing_fsv_names:
-                continue  # already hoisted by an earlier scope/unit pass
+                # File-scope name collision: the same mangled name was
+                # already hoisted for an earlier unit in this file.  Fortran
+                # gives each unit's local its own storage, so neither sharing
+                # the existing file-scope static (merges two independent
+                # SAVE objects) nor silently skipping (the variable falls
+                # back to a plain function-local — SAVE state is lost and it
+                # is re-initialized on every call) is correct.  Keep the
+                # variable in this unit's body as a function-local ``static``
+                # (gap_save_hoist_same_name_shadow): C++ function-static
+                # storage is initialized once and persists across calls —
+                # exactly the Fortran SAVE semantics — and stays per-unit.
+                body_static_vars.add(safe_vname)
+                continue  # stays in body; _strip_save_assignments marks it
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)
             file_static_vars.append(CppGlobalVar(
@@ -2398,10 +2414,20 @@ class LowerToCppIRPass(Pass):
                 is_static=True,
                 init=body_init_values.get(safe_vname.lower(), "{0}"),
             ))
-        return shared_var_names
+        return shared_var_names, body_static_vars
 
-    def _strip_save_assignments(self, ctx, body, shared_var_names) -> list:
-        """Remove SAVE-variable decls and redundant init assignments."""
+    def _strip_save_assignments(self, ctx, body, shared_var_names,
+                                body_static_vars=None) -> list:
+        """Remove SAVE-variable decls and redundant init assignments.
+
+        ``shared_var_names`` were hoisted to file-scope statics — their body
+        declarations are removed.  ``body_static_vars`` hit a file-scope name
+        collision (see ``_hoist_unit_saves``) and stay in the body as
+        function-local ``static`` — their declarations are kept and marked
+        static, and they take part in the same redundant-init-assignment
+        removal so a DATA value is not re-applied on every call.
+        """
+        body_static_vars = body_static_vars or set()
         save_vars_with_init: set = set()
         local_data_inits_early = ctx._local_data_inits or {}
         from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
@@ -2409,33 +2435,48 @@ class LowerToCppIRPass(Pass):
             .get(self._current_unit_name, {})
         save_var_init_vals: Dict[str, str] = dict(local_data_inits_early)
         for s in body:
-            if isinstance(s, CppVarDecl) and s.name.lower() in shared_var_names:
-                if s.name.lower() in array_data_inits:
-                    # SAVE array with a compile-time DATA initializer — the
-                    # file-scope static declaration carries the values.
-                    save_vars_with_init.add(s.name.lower())
-                has_data_init = s.name.lower() in local_data_inits_early
-                # For array types with function-call DATA inits (e.g.
-                # f2c::hollerith), keep the body assignment — can't use as a
-                # file-scope static initializer.
-                if has_data_init and isinstance(s.type, _CppArrType):
-                    dinit = local_data_inits_early.get(s.name.lower(), "")
-                    if '(' in dinit.lstrip():
-                        continue  # skip — will remain in body
-                has_nonzero_init = s.init_expr is not None \
-                    and not is_zero_init(s.init_expr)
-                if has_data_init or has_nonzero_init:
-                    save_vars_with_init.add(s.name.lower())
-                # Collect F90 declaration init values for redundant-assignment
-                # removal.
-                if has_nonzero_init and not has_data_init and s.init_expr is not None:
-                    if not is_zero_init(s.init_expr) \
-                            and s.name.lower() not in local_data_inits_early:
-                        save_var_init_vals[s.name.lower()] = s.init_expr.render()
-        # Remove shared var declarations from main body
+            if not isinstance(s, CppVarDecl):
+                continue
+            _lname = s.name.lower()
+            is_hoisted = _lname in shared_var_names
+            is_body_static = _lname in body_static_vars
+            if not (is_hoisted or is_body_static):
+                continue
+            if is_hoisted and _lname in array_data_inits:
+                # SAVE array with a compile-time DATA initializer — the
+                # file-scope static declaration carries the values.  A
+                # body-static array keeps the entry-time element
+                # assignments (no compile-time carrier for them).
+                save_vars_with_init.add(_lname)
+            has_data_init = _lname in local_data_inits_early
+            # For array types with function-call DATA inits (e.g.
+            # f2c::hollerith), keep the body assignment — can't use as a
+            # static initializer.
+            if has_data_init and isinstance(s.type, _CppArrType):
+                dinit = local_data_inits_early.get(_lname, "")
+                if '(' in dinit.lstrip():
+                    continue  # skip — will remain in body
+            has_nonzero_init = s.init_expr is not None \
+                and not is_zero_init(s.init_expr)
+            if has_data_init or has_nonzero_init:
+                save_vars_with_init.add(_lname)
+            # Collect F90 declaration init values for redundant-assignment
+            # removal.
+            if has_nonzero_init and not has_data_init and s.init_expr is not None:
+                if not is_zero_init(s.init_expr) \
+                        and _lname not in local_data_inits_early:
+                    save_var_init_vals[_lname] = s.init_expr.render()
+        # Hoisted vars: remove their decl from the main body (the file-scope
+        # static takes over).  Colliding vars: keep the decl but mark it
+        # static — the storage stays per-unit (Fortran SAVE) instead of
+        # shadowing the earlier unit's file-scope static as a fresh
+        # re-initialized local.
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl)
                         and s.name.lower() in shared_var_names)]
+        for s in body:
+            if isinstance(s, CppVarDecl) and s.name.lower() in body_static_vars:
+                s.is_static = True
         # Remove redundant assignments for SAVE variables that have init values
         # (the init is already in the file-scope static declaration).  Only
         # remove assignments whose right side is a literal matching the init

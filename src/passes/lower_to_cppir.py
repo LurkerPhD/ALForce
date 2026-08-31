@@ -1382,32 +1382,47 @@ class LowerToCppIRPass(Pass):
         if isinstance(init_val, str):
             return init_val
         if isinstance(init_val, HirArrayConstructor):
+            # Render every element through the lowering authority
+            # (expr_to_str → lower_expr), never str(elem.value): a CHARACTER
+            # literal's Fortran single quotes must become a C++ string
+            # literal ("..."), not a C++ multi-char character literal —
+            # {'ALPHA', ...} silently degrades to fstring(char) holding the
+            # truncated last character (gap_char_array_init_single_quotes).
+            # The scalar path above and the array-DATA path
+            # (_collect_array_data_pair → build_array_static_init_list) both
+            # render per-element values the same way; this is the last
+            # non-authoritative bypass.
+            lctx = self._build_lower_ctx()
             parts = []
             for elem in init_val.elements:
                 if isinstance(elem, HirImpliedDo):
-                    expanded = self._expand_const_implied_do(elem)
+                    expanded = self._expand_const_implied_do(elem, lctx)
                     if expanded is None:
                         return None
                     parts.extend(expanded)
-                elif hasattr(elem, 'value'):
-                    parts.append(str(elem.value))
                 else:
-                    return None
+                    rendered = expr_to_str(elem, lctx)
+                    if rendered is None:
+                        return None
+                    parts.append(rendered)
             return '{' + ', '.join(parts) + '}'
         return None
 
-    @staticmethod
-    def _expand_const_implied_do(ido) -> Optional[List[str]]:
+    def _expand_const_implied_do(self, ido, lctx) -> Optional[List[str]]:
         """Expand a compile-time-constant implied-DO into rendered values.
 
         Module-global initializers must be static in C++ (a module variable
         with an initializer is SAVE'd, so its storage is a static
         definition, not a per-call write), so ``(/('0', I=0,49)/)`` needs
         the full 50-element value list, exactly like an array-DATA
-        initializer.  Returns the rendered per-element values, or None when
-        any bound/step/body element is not a plain literal — such an
-        initializer cannot be expressed as a compile-time static list and
-        the caller falls back to the existing no-static-init path.
+        initializer.  Elements are rendered through the lowering authority
+        (expr_to_str) like every other module-global init value, so a
+        CHARACTER body keeps its C++ string-literal form instead of the
+        Fortran single-quoted spelling.  Returns the rendered per-element
+        values, or None when any bound/step/body element is not a plain
+        literal — such an initializer cannot be expressed as a compile-time
+        static list and the caller falls back to the existing no-static-init
+        path.
         """
         from src.hir.nodes import HirLiteral
         start = getattr(ido.start, 'value', None)
@@ -1426,7 +1441,10 @@ class LowerToCppIRPass(Pass):
         out = []
         for _i in range(start, end + (1 if step > 0 else -1), step):
             for b in ido.body:
-                out.append(str(b.value))
+                rendered = expr_to_str(b, lctx)
+                if rendered is None:
+                    return None
+                out.append(rendered)
         return out
 
     @staticmethod

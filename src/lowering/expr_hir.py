@@ -659,9 +659,32 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
+def _own_module_var_ref_for(name: str, own_module_vars,
+                            symbols=None) -> Optional[CppVariableRef]:
+    """Context-free own-module variable lookup: mangled ref, or None.
+
+    A CONTAINS child of a module references the host module's PUBLIC
+    variables through host association; those are DEFINED under the
+    Fortran-mangled symbol ``F2C_ABI_MODULE(mod, var)`` (see
+    ``LowerToCppIRPass._lower_module_body``), so the reference must render
+    the same symbol.  A child-local declaration of the same name shadows the
+    module variable (``symbols.lookup_current`` resolves it first) and
+    returns None so the caller keeps the bare identifier.
+
+    This is the single own-module authority shared by the expression path
+    (``_own_module_var_ref``) and the array-extent path
+    (``_mangle_extent_token``), so the two can never diverge on how a
+    host-associated module variable is rendered in a dimension expression.
+    """
+    own_mod = (own_module_vars or {}).get((name or "").lower())
+    if own_mod and (symbols is None or symbols.lookup_current(name) is None):
+        return CppVariableRef(name=(name or "").lower(), module_name=own_mod)
+    return None
+
+
 def _mangle_extent_token(token: str, external_module_use, file_id: str,
                          unit_name: str, parent_unit_name: str,
-                         symbols=None) -> str:
+                         symbols=None, own_module_vars=None) -> str:
     """Render one identifier token inside an extent expression.
 
     Returns the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` reference for a
@@ -672,22 +695,34 @@ def _mangle_extent_token(token: str, external_module_use, file_id: str,
     exactly the one expression lowering uses (``external_module_var_info`` +
     ``_external_module_param_literal`` + ``CppVariableRef``), so the extent
     path and the expression path can never diverge on a same-named variable.
+
+    When the token is not a USE import, it may still be a host-associated
+    variable of the token's own module (a CONTAINS child's automatic array
+    extent referencing a module PUBLIC variable) — rendered under the same
+    ``F2C_ABI_MODULE`` symbol via ``_own_module_var_ref_for``, the same
+    authority the expression path uses (``_own_module_var_ref``).  The
+    external-module lookup runs first (a child's own USE import shadows host
+    association, mirroring ``_lower_variable``), then the own-module lookup.
     """
     info = external_module_var_info(
         token, external_module_use, file_id, unit_name, parent_unit_name,
         symbols)
-    if info is None:
-        return token
-    lit = _external_module_param_literal(info)
-    if lit is not None:
-        return lit
-    return CppVariableRef(name=info["name"], module_name=info["module"]).render()
+    if info is not None:
+        lit = _external_module_param_literal(info)
+        if lit is not None:
+            return lit
+        return CppVariableRef(
+            name=info["name"], module_name=info["module"]).render()
+    own_ref = _own_module_var_ref_for(token, own_module_vars, symbols)
+    if own_ref is not None:
+        return own_ref.render()
+    return token
 
 
 def mangle_external_module_extents(cpp_type: CppType, external_module_use,
                                    file_id: str, unit_name: str,
                                    parent_unit_name: str = "",
-                                   symbols=None) -> CppType:
+                                   symbols=None, own_module_vars=None) -> CppType:
     """Rewrite CppArrayType extents referencing USE-imported external-module vars.
 
     Array extents are captured as raw expression strings during type resolution
@@ -704,6 +739,10 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
     can never diverge on how an imported variable is rendered.  Lookup and
     render reuse the same authorities as expression lowering
     (``external_module_var_info`` + ``CppVariableRef``), never a parallel rule.
+    ``own_module_vars`` (a module's PUBLIC variable → module-name map, the same
+    map the expression path reads through ``_own_module_var_ref``) extends the
+    same single authority to a CONTAINS child's host-associated module
+    variables used in a dimension expression.
     """
     if not isinstance(cpp_type, _CAT) or not cpp_type.extents:
         return cpp_type
@@ -720,7 +759,7 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
         new_e = _IDENT_RE.sub(
             lambda m: _mangle_extent_token(
                 m.group(0), external_module_use, file_id, unit_name,
-                parent_unit_name, symbols),
+                parent_unit_name, symbols, own_module_vars),
             e)
         if new_e != e:
             changed = True
@@ -866,14 +905,14 @@ def _own_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef
     (``_lower_array_ref``), 1-D section/substring read
     (``_lower_substring_ref``), 1-D section write (stmt_hir's
     ``_lower_nonstring_substring_assign`` / ``_lower_1d_slice_constructor``),
-    and pointer assignment (stmt_hir's ``_own_module_ref_or_ident``) — reads
-    the same ``own_module_vars`` map plus the scoped symbol table, so
-    definition and reference can never diverge on the mangled symbol.
+    pointer assignment (stmt_hir's ``_own_module_ref_or_ident``), and
+    array-extent mangling (``_mangle_extent_token``) — reads the same
+    ``own_module_vars`` map plus the scoped symbol table through the shared
+    context-free helper ``_own_module_var_ref_for``, so definition and
+    reference can never diverge on the mangled symbol.
     """
-    own_mod = ctx.own_module_vars.get(name)
-    if own_mod and ctx.global_symbols.lookup_current(name) is None:
-        return CppVariableRef(name=name, module_name=own_mod)
-    return None
+    return _own_module_var_ref_for(name, ctx.own_module_vars,
+                                   ctx.global_symbols)
 
 
 def _emit_type_str(cpp_type) -> str:

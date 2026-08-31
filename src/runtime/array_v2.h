@@ -269,16 +269,23 @@ struct arr {
     // is the runtime-internal fill idiom ``result(++out)`` on any rank.
     // The negative-index sink is kept for the owning path, matching the
     // original 1-D behavior (reading before an Eigen buffer is genuine UB).
+    // A zero-extent owning array (``arr<T> a(0)`` — e.g. an automatic array
+    // sized by a module variable that still holds 0 at procedure entry) has
+    // no backing storage (``data() == nullptr``); an index write is a
+    // guaranteed nullptr deref, whereas gfortran's alloca(0)-sized automatic
+    // array hands back writable memory and the out-of-range store survives.
+    // The null-store UB cannot be made reproducible either, so it shares the
+    // same safe sink (gap_module_auto_array_modvar_dim).
     T& operator()(int i) {
         int _idx = i - _lb[0];
         if (_is_view()) return _view_ptr[_idx];
-        if (_idx < 0) { static T _sink{}; return _sink; }
+        if (_idx < 0 || _data.size() == 0) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
     const T& operator()(int i) const {
         int _idx = i - _lb[0];
         if (_is_view()) return _view_ptr[_idx];
-        if (_idx < 0) { static T _sink{}; return _sink; }
+        if (_idx < 0 || _data.size() == 0) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
 

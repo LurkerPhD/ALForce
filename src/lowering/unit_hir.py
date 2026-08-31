@@ -29,10 +29,14 @@ def is_assumed_char_return(hu, is_func) -> bool:
             and hu.return_type.length == -1)
 
 
-def build_unit_params(hu, ctx, has_alt_return) -> list:
+def build_unit_params(hu, ctx, has_alt_return, own_module_vars=None) -> list:
     """Build the C++ parameter list.
 
     ``hp.cpp_type`` + ``is_assumed_char`` are pre-resolved by prior passes.
+    ``own_module_vars`` is the module PUBLIC-variable map of the unit's host
+    module (a CONTAINS child's dummy-array extent may reference a host module
+    variable through host association — see
+    ``mangle_external_module_extents``); a top-level unit passes None.
     """
     # Skip unnamed (alternate return) params when using return-value
     # mechanism.
@@ -44,7 +48,7 @@ def build_unit_params(hu, ctx, has_alt_return) -> list:
         cpp_type = mangle_external_module_extents(
             hp.cpp_type or CppFundamentalType("void", 0),
             ctx.external_module_use, hu.file_id, hu.name.lower(),
-            symbols=ctx.global_symbols)
+            symbols=ctx.global_symbols, own_module_vars=own_module_vars)
         is_ac = hp.is_assumed_char
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*): the Fortran ABI

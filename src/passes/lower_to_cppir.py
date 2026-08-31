@@ -1770,7 +1770,8 @@ class LowerToCppIRPass(Pass):
                 self._current_file_id,
                 self._current_unit_name,
                 self._current_parent_unit_name,
-                symbols=ctx.global_symbols)
+                symbols=ctx.global_symbols,
+                own_module_vars=getattr(self, '_own_module_vars', {}) or {})
             _cpname = _si(hp.name.lower())
             # Symbol table keys are the Fortran names (lowercased).
             _csym = ctx.global_symbols.get(hp.name.lower())
@@ -2744,7 +2745,9 @@ class LowerToCppIRPass(Pass):
         Returns (params, ret_type, func_name, body).
         """
         is_assumed_char_ret = _is_assumed_char_return(hu, is_func)
-        params = _build_unit_params(hu, ctx, has_alt_return)
+        params = _build_unit_params(
+            hu, ctx, has_alt_return,
+            own_module_vars=getattr(self, '_own_module_vars', {}) or {})
         params = _hidden_ret_params(
             ctx, params, name, is_array_ret, is_assumed_char_ret)
         ret_type, func_name = _unit_signature(

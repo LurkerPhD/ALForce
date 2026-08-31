@@ -2864,7 +2864,7 @@ def _decl_emit_var(vname, sym, cpp_type, safe_name, gs_fallback, ctx,
         arr_type = _decl_array_type(cpp_type, sym, gs_fallback, ctx)
         arr_type = mangle_external_module_extents(
             arr_type, ctx.external_module_use, ctx.file_id, ctx.unit_name,
-            ctx.parent_unit_name, ctx.global_symbols)
+            ctx.parent_unit_name, ctx.global_symbols, ctx.own_module_vars)
         init_str = expr_to_str(sym.init_value, ctx) if sym.init_value else None
         stmts.append(CppVarDecl(name=safe_name, type=arr_type, init=init_str))
         declared[vname] = arr_type

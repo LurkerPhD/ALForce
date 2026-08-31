@@ -1168,7 +1168,9 @@ class LowerToCppIRPass(Pass):
         return cpp_units, errors
 
     def _lower_module_body(self, hu, ctx: PassContext,
-                           file_static_vars: List[CppGlobalVar]) -> List[CppFunction]:
+                           file_static_vars: List[CppGlobalVar],
+                           common_blocks: List[CppCommonBlock]
+                           ) -> List[CppFunction]:
         """Lower a MODULE unit: emit module-level globals, recurse into CONTAINS."""
         from src.lowering.expr_hir import (
             mangle_external_module_extents as _mangle_external_module_extents,
@@ -1310,8 +1312,16 @@ class LowerToCppIRPass(Pass):
                 # the child references via host association degrades to a bare
                 # identifier that is never declared in the generated TU
                 # (gap_module_use_var_bare_ref).
+                #
+                # COMMON blocks travel the same per-file path: the file's own
+                # CppCommonBlock list (``ctx.file_common_blocks``, produced by
+                # CommonLoweringPass) is passed down like _lower_file_unit
+                # does for top-level units.  Without it a CONTAINS child's
+                # COMMON members are lowered as plain locals, so an array
+                # member (``COMMON /B/ IPARAM(20)``) emits a scalar and array
+                # references fail to compile (gap_module_common_array_member).
                 child_funcs = self._lower_hir_unit_full(
-                    child_hu, ctx, [], [], file_static_vars,
+                    child_hu, ctx, [], list(common_blocks), file_static_vars,
                     child_hu.file_id, "")
                 for cf in child_funcs:
                     # BIND(C) children keep a bare C symbol — no module prefix.
@@ -2926,7 +2936,8 @@ class LowerToCppIRPass(Pass):
         is_prog = hu.kind == HirUnitKind.PROGRAM
         is_mod = hu.kind == HirUnitKind.MODULE
         if is_mod:
-            return self._lower_module_body(hu, ctx, file_static_vars)
+            return self._lower_module_body(hu, ctx, file_static_vars,
+                                           common_blocks)
 
         declared: Dict[str, CppType] = {}
         has_alt_return, unit_implicit = self._enter_unit_context(

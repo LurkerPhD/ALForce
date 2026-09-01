@@ -54,6 +54,9 @@ from src.lowering.unit_hir import (
 )
 from src.hir.entries import entry_names_of
 from src.abi.names import F2C_INTEGER_CTOR
+from src.param_expr import (
+    resolve_hir_param_expr, seed_param_values_from_imports,
+)
 
 
 _INT_RE = re.compile(r'^[+-]?\d+$')
@@ -1205,6 +1208,12 @@ class LowerToCppIRPass(Pass):
         self._current_parent_unit_name = ''
 
         data_inits = self._collect_module_data_inits(hu, mv_list)
+        # Named constants visible to this module's variable initializers
+        # (file-scope PARAMETERs of this file + USE-imported module
+        # PARAMETERs) — feeds the same constant-expression fold PARAMETER
+        # declarations receive, so ``REAL(8) :: WTMASS = ONE`` with ONE a
+        # USE-imported PARAMETER lowers to ``= 1.0`` instead of ``= {}``.
+        module_param_values = self._build_module_init_param_values(hu)
 
         # A PUBLIC module variable is the module's ABI surface: any unit that
         # USE-associates it — a converted C++ TU (via external_module_use) or
@@ -1252,7 +1261,8 @@ class LowerToCppIRPass(Pass):
                 cpp_type, ctx.external_module_use, hu.file_id, name,
                 symbols=ctx.global_symbols)
             init_str = self._module_global_init_str(
-                mv_info.get("init_value"), data_inits, vname, cpp_type)
+                mv_info.get("init_value"), data_inits, vname, cpp_type,
+                module_param_values)
             is_private = visibility.get(vname, "public") == "private"
             # PUBLIC → Fortran-mangled symbol; PRIVATE → bare file-scope
             # static identifier (module-internal linkage).
@@ -1358,9 +1368,65 @@ class LowerToCppIRPass(Pass):
                         data_inits[target_base] = str(pair.value.value)
         return data_inits
 
+    def _build_module_init_param_values(self, hu) -> Dict[str, str]:
+        """Named constants visible to a module's variable initializers.
+
+        Returns ``{name_lower: rendered C++ literal}`` for every constant a
+        module-variable initialization expression may reference: the
+        file-scope PARAMETERs declared in this module's own source file
+        (``ctx.param_globals`` carries the declaring file; a same-named
+        PARAMETER in another file is an independent entity, so only this
+        file's entries qualify) and the PARAMETERs this module imports via
+        ``USE`` from other modules (``ctx.external_module_use``, which
+        already carries the inlined literal for both external-module and
+        converted-module imports).  Both are existing pass-produced
+        authorities — no new collection is built.
+
+        The rendered literal strings feed ``resolve_hir_param_expr`` (the
+        shared constant-expression renderer), so the fold is the SAME fold a
+        PARAMETER declaration's initializer receives — a module variable
+        initializer like ``REAL(8) :: WTMASS = ONE`` (ONE imported via USE)
+        lowers to ``= 1.0`` instead of the zero value
+        (gap_module_var_param_init_use_const).
+        """
+        ctx = getattr(self, '_ctx', None)
+        values: Dict[str, str] = {}
+        src_norm = os.path.normpath(getattr(hu, 'source_file', '') or '')
+        for pname, _ptype, pinit, psrc, pcpp_name in (ctx.param_globals or []):
+            if not pinit:
+                continue
+            if os.path.normpath(psrc or '') != src_norm:
+                continue
+            # Both spellings: the declaration name and the file-scope
+            # definition name (they diverge when the PARAMETER was renamed
+            # for a C++ collision).
+            values.setdefault(pname.lower(), pinit)
+            if pcpp_name:
+                values.setdefault(pcpp_name.lower(), pinit)
+        # USE-imported module PARAMETERs fold through the shared seeding
+        # helper (same one ParamCollectPass uses for PARAMETER-declaration
+        # folding), so the module-variable path can never diverge from it.
+        seed_param_values_from_imports(
+            values, ctx.external_module_use,
+            getattr(hu, 'file_id', ''), hu.name.lower())
+        return values
+
     def _module_global_init_str(self, init_val, data_inits, vname,
-                                cpp_type=None) -> Optional[str]:
-        """Resolve a module global's init string (DATA or declaration value)."""
+                                cpp_type=None,
+                                param_values: Optional[Dict[str, str]] = None
+                                ) -> Optional[str]:
+        """Resolve a module global's init string (DATA or declaration value).
+
+        The declaration initializer is a Fortran initialization expression
+        (a compile-time constant, F2018 10.1.12), so a reference to a named
+        constant — a file-scope PARAMETER of this file or one imported via
+        ``USE`` — must fold to the constant's value, exactly like a PARAMETER
+        declaration's initializer.  When *param_values* is supplied, any
+        expression the literal/string/array paths cannot render directly is
+        folded through the shared constant-expression authority
+        (``resolve_hir_param_expr``) before falling back to the
+        zero-initializer.
+        """
         from src.hir.nodes import HirArrayConstructor, HirImpliedDo
         init_str = data_inits.get(vname)
         if init_str is not None:
@@ -1412,6 +1478,17 @@ class LowerToCppIRPass(Pass):
                         return None
                     parts.append(rendered)
             return '{' + ', '.join(parts) + '}'
+        # Non-literal constant expression (a named-constant reference or
+        # constant arithmetic on one): fold through the single
+        # constant-expression authority (src/param_expr.py) — the same fold
+        # PARAMETER declarations and array constructors already receive.
+        # A module variable initializer that cannot fold is not a valid
+        # Fortran initialization expression; the zero-initializer fallback
+        # below stays as the historical loud failure.
+        if param_values:
+            folded = resolve_hir_param_expr(init_val, param_values)
+            if folded is not None:
+                return folded
         return None
 
     def _expand_const_implied_do(self, ido, lctx) -> Optional[List[str]]:

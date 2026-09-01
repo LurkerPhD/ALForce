@@ -11,13 +11,12 @@ from typing import Dict, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppStringType,
-                                  CppArrayType)
+from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppStringType)
 from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral,
 )
-from src.param_expr import resolve_hir_param_expr
+from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
 
 
 class ParamCollectPass(Pass):
@@ -57,31 +56,9 @@ class ParamCollectPass(Pass):
             # resolves — otherwise ALPHA's init renders empty and the whole
             # PARAMETER is dropped, leaving bare alpha/beta references
             # (gap_param_refs_module_param / MYSTRAN EPSCALC).
-            ext_use = (ctx.external_module_use or {}).get(
-                (hu.file_id, hu.name.lower()), {})
-            for local, info in ext_use.items():
-                if info is None or not info.get("is_parameter"):
-                    continue
-                # A PARAMETER ARRAY cannot seed the scalar constant table:
-                # its initializer is an array literal (``{...}``), and folding
-                # a whole-array reference to that string would corrupt a local
-                # PARAMETER initializer.  Scalar constants only.
-                if isinstance(info.get("cpp_type"), CppArrayType):
-                    continue
-                init = info.get("init_value")
-                if init is None:
-                    continue
-                # External-module PARAMETERs carry the already-rendered C++
-                # literal string; converted-module ones carry the HIR init
-                # expression.  Accept both.
-                if isinstance(init, str):
-                    rendered = init
-                else:
-                    rendered = self._resolve_hir_expr(init, flags, None)
-                if rendered:
-                    self._param_values.setdefault(local.lower(), rendered)
-                    orig = (info.get("name") or local).lower()
-                    self._param_values.setdefault(orig, rendered)
+            seed_param_values_from_imports(
+                self._param_values, ctx.external_module_use,
+                hu.file_id, hu.name.lower())
             self._scan_hir_unit(hu, result, flags, ctx, seen_by_file)
         ctx.global_symbols.set_current_unit(None)
 

@@ -70,6 +70,48 @@ def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
     return None
 
 
+def seed_param_values_from_imports(param_values: Dict[str, str],
+                                   external_module_use,
+                                   file_id: str,
+                                   unit_name: str) -> None:
+    """Fold USE-imported module PARAMETERs into *param_values* (in place).
+
+    Reads the ModuleUsePass authority (``external_module_use``, keyed by
+    ``(file_id, unit)``) and records each imported PARAMETER's rendered
+    literal under BOTH its local (possibly renamed) and original spellings.
+    This is the single seeding every PARAMETER consumer performs before
+    folding its own expressions — ParamCollectPass (for PARAMETER
+    declarations) and the module-variable-initializer fold in
+    LowerToCppIRPass — so the consumers can never diverge on what an
+    imported constant renders to.
+
+    A PARAMETER ARRAY is skipped: its ``{...}`` initializer is not a scalar
+    constant, and folding a whole-array reference to that string would
+    corrupt a scalar table entry.  Converted-module imports may carry the
+    HIR init expression while external-module imports carry the
+    already-rendered literal; both are accepted, the former rendered
+    against the table content accumulated so far.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    ext_use = (external_module_use or {}).get((file_id, unit_name), {})
+    for local, info in ext_use.items():
+        if info is None or not info.get("is_parameter"):
+            continue
+        if isinstance(info.get("cpp_type"), CppArrayType):
+            continue
+        init = info.get("init_value")
+        if init is None:
+            continue
+        if isinstance(init, str):
+            rendered = init
+        else:
+            rendered = resolve_hir_param_expr(init, param_values)
+        if rendered:
+            param_values.setdefault(local.lower(), rendered)
+            orig = (info.get("name") or local).lower()
+            param_values.setdefault(orig, rendered)
+
+
 def _resolve_array_constructor(expr, param_values: Optional[Dict[str, str]]
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.

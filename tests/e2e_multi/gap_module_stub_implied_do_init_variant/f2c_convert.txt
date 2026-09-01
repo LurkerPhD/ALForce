@@ -1,1 +1,0 @@
-scontr_like.f90

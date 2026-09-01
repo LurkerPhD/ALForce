@@ -1,7 +1,0 @@
-# gap_mod_def.f90 (the module with a LEN()-inquiry CHARACTER length) is
-# converted to C++, mirroring MYSTRAN Modules/DOF_TABLES.f90 converted while
-# the Interfaces files consumers stay native Fortran.  gap_len_param_mod.f90
-# (the module providing the CHARACTER length entity, analog of SCONTR) also
-# goes through the pipeline; main.f90 stays native Fortran.
-gap_mod_def.f90
-gap_len_param_mod.f90

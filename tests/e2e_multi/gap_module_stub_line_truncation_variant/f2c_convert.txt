@@ -1,2 +1,0 @@
-# gap_module_stub_line_truncation_variant — see mod.f90 header comment.
-mod.f90

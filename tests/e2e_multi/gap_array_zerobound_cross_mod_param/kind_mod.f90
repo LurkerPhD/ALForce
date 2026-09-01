@@ -1,0 +1,5 @@
+! Kind-parameter module (mirrors MYSTRAN PENTIUM_II_KIND.f90)
+      MODULE GAPKIND
+      IMPLICIT NONE
+      INTEGER, PARAMETER :: LONG = 4
+      END MODULE GAPKIND

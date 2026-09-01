@@ -1,0 +1,7 @@
+! Constant module: a kind-parameterized PARAMETER, mirroring SCONTR.f03's
+! `INTEGER(LONG), PARAMETER :: MELDTS = 16`.
+      MODULE GAPCONST
+      USE GAPKIND, ONLY : LONG
+      IMPLICIT NONE
+      INTEGER(LONG), PARAMETER :: N = 16
+      END MODULE GAPCONST

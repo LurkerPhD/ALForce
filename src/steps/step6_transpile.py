@@ -201,8 +201,8 @@ def run_transpile(work_dir, output_dir,
     if parse_result is None: parse_result = read_json(work_dir, "parse.json")
     src_dir_map = _init_run(work_dir, output_dir, inplace)
 
-    # Collect the parsed files' source paths (previously produced alongside
-    # the module-stub metadata that was removed with the stub mechanism).
+    # Collect the parsed files' source paths (used by the pipeline and by
+    # the emitted/error accounting below).
     source_paths = []
     file_parse_ok = set()
     for fi in parse_result.get("files", []):

@@ -1224,7 +1224,7 @@ class LowerToCppIRPass(Pass):
 
         # A PUBLIC module variable is the module's ABI surface: any unit that
         # USE-associates it — a converted C++ TU (via external_module_use) or
-        # a still-native Fortran TU (which resolves the module's stub .mod and
+        # a still-native Fortran TU (which resolves the module's .mod and
         # links the Fortran-mangled symbol) — references the Fortran-mangled
         # symbol ``F2C_ABI_MODULE(mod, var)``.  The converting tool cannot
         # know the future Fortran consumers, so the visibility itself, not the

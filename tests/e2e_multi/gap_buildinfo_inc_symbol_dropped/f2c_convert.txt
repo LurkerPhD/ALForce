@@ -1,0 +1,6 @@
+# Only main.F90 is converted to C++; geninc/BUILD_INFO.F90.inc is a
+# buildtime-generated include the pipeline cannot resolve at conversion time
+# (it lives in a separate geninc/ subdirectory, off the source dir and off the
+# --include-dir list — in MYSTRAN it does not even exist when deepf2c runs,
+# CMake generates it at configure time, after conversion).
+main.F90

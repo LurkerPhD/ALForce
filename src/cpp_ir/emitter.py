@@ -1026,10 +1026,12 @@ def _emit_function_params(func) -> str:
             pname = param_void_ptr_name(p, used)
             used.add(pname)
             return f"void* {pname}"
-        base = f"{emit_type(p.type)} {p.name}"
-        if p.default_value is not None:
-            base += f" = {p.default_value}"
-        return base
+        # The default value (e.g. a padded trailing hidden CHARACTER length
+        # slot's ``= -1``) lives in the .h forward declaration
+        # (_fmt_fwd_param) — the caller side sees only that declaration.
+        # Repeating it on the definition here would trip C++'s
+        # "default argument given for parameter" once the .h declares it.
+        return f"{emit_type(p.type)} {p.name}"
 
     used_names = set()
     return ", ".join(_param_str(p, used_names) for p in func.params)
@@ -1646,7 +1648,10 @@ def _fmt_fwd_param(p, used_names, param_void_ptr_name, is_bind_c) -> str:
             i += 1
         pname = f"{pname}_{i}"
     used_names.add(pname)
-    return f"{emit_type(p.type)} {pname}"
+    base = f"{emit_type(p.type)} {pname}"
+    if p.default_value is not None:
+        base += f" = {p.default_value}"
+    return base
 
 
 def _abi_fwd_decl_name(func) -> str:

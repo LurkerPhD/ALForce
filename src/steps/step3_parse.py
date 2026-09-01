@@ -131,6 +131,20 @@ def _parse_file_worker(finfo: dict) -> dict:
     Returns the same per-file result dict run_parse assembles.
     """
     source_path = finfo["source_path"]
+    # A preprocess-stage error (unresolvable cpp #include) is a conversion
+    # failure: the original Fortran build's -I resolves the include, so
+    # deepf2c is missing an include dir.  Do not parse a broken
+    # preprocessed text — mark the file F2C_FAIL so the caller never emits
+    # a .cpp that calls undefined symbols (MYSTRAN PRINT_BUILD_INFO).
+    if finfo.get("status") == "error":
+        return {
+            "id": finfo["id"],
+            "source_path": source_path,
+            "status": "error",
+            "errors": [f"unresolved #include: {d}"
+                       for d in finfo.get("unresolved_includes", [])],
+        }
+
     text = finfo["preprocessed_text"]
 
     fmt = finfo.get("format", "")

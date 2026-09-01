@@ -542,21 +542,26 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     An include directive that cannot be resolved at conversion time is
     handled by directive kind:
 
-    - a C-preprocessor ``#include`` is DROPPED.  It is not a Fortran
-      construct and its expansion is not part of the C++ translation
-      unit; passing it through would make g++ read the Fortran-syntax
-      .inc (the buildtime-generated .inc pattern — MYSTRAN's
-      configure-time *_GENERATED.F90.inc, which does not even exist when
-      deepf2c runs while the Fortran compiler expands it at build time)
-      and fail (gap_preproc_include_buildtime_inc).
+    - a C-preprocessor ``#include`` is a CONVERSION ERROR.  A Fortran
+      ``#include`` carries Fortran code that must be inlined for the
+      translation to be complete; an unresolvable one means the include
+      path is misconfigured (the original Fortran build compiles only
+      because its ``-I`` resolves the file).  Silently dropping it would
+      emit a ``.cpp`` that calls undefined symbols (MYSTRAN
+      PRINT_BUILD_INFO BUILD_FAIL).  The unresolved directive is recorded
+      in ``unresolved_includes`` so the file is marked conversion-FAILED
+      instead of silently producing a broken translation unit.
     - a Fortran ``INCLUDE`` statement is KEPT verbatim: it is a language
       construct the parser/semantic layer must still see.
 
-    Returns (new_text, included_file_infos) where included_file_infos is a
-    list of dicts with keys: included_path, resolved_path.
+    Returns (new_text, included_file_infos, unresolved_includes) where
+    included_file_infos is a list of dicts with keys: included_path,
+    resolved_path; unresolved_includes is a list of the raw directive lines
+    that could not be resolved.
     """
     source_dir = os.path.dirname(os.path.abspath(filepath))
     resolved = []
+    unresolved = []
 
     def _inline_lines(lines, chain) -> List[str]:
         out: List[str] = []
@@ -569,7 +574,9 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
             inc_path = _resolve_include_line(line, source_dir, include_dirs)
             if not inc_path:
                 if line.lstrip().startswith("#"):
-                    # Unresolvable cpp #include — drop it (see docstring).
+                    # Unresolvable cpp #include — conversion error (the
+                    # original Fortran build's -I would resolve it).
+                    unresolved.append(line.strip())
                     continue
                 # Unresolvable Fortran INCLUDE statement — keep verbatim.
                 out.append(line)
@@ -606,7 +613,7 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
         return out
 
     new_lines = _inline_lines(text.split("\n"), set())
-    return "\n".join(new_lines), resolved
+    return "\n".join(new_lines), resolved, unresolved
 
 
 def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
@@ -649,7 +656,8 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
         text = "".join(joined)
 
     # 3. Resolve INCLUDE directives (inline included files)
-    text, included_files = _inline_includes(text, filepath, include_dirs)
+    text, included_files, unresolved_includes = _inline_includes(
+        text, filepath, include_dirs)
 
     # 4. Detect encoding (simplified: assume utf-8 or ascii)
     encoding = "ascii"
@@ -670,8 +678,14 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
         "line_map": line_map,
         "encoding": encoding,
         "included_files": included_files,
+        "unresolved_includes": unresolved_includes,
         "warnings": [],
         "format": "fixed" if is_fixed else "free",
+        # An unresolvable cpp #include is a conversion error: the original
+        # Fortran build's -I resolves it, so deepf2c is missing an include
+        # dir.  Mark the file so downstream marks it F2C_FAIL instead of
+        # silently emitting a .cpp that calls undefined symbols.
+        "status": "error" if unresolved_includes else "ok",
     }
 
 

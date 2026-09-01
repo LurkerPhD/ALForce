@@ -1,0 +1,8 @@
+# types_mod (derived-type definition) and compute_targets_mod (using unit with
+# a derived-type dummy argument) are both converted, mirroring
+# DERIVED_DATA_TYPES / COMPUTE_OUTPUT_TARGETS both being passed to
+# run_pipeline.py.  In the mixed build types.f90 stays native Fortran (see
+# CMakeLists.txt), so sub.cpp's `output_targets& request_out =
+# *static_cast<output_targets*>(...)` has no struct definition → BUILD_FAIL.
+types.f90
+sub.f90

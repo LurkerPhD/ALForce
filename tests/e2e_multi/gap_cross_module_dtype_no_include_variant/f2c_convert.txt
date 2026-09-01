@@ -1,0 +1,20 @@
+# gap_cross_module_dtype_no_include_variant — DISCRIMINATING VARIANT of
+# gap_cross_module_dtype_no_include: the USE-imported derived type appears
+# ONLY in a LOCAL variable declaration (never as a dummy argument), and the
+# converted unit's parameters are plain INTEGER.
+#
+# A proxy fix that special-cases "function parameter is a derived type"
+# passes the base test (its converted sub takes TYPE(OUTPUT_TARGETS) as a
+# dummy) but FAILS this variant: the generated .cpp declares
+# `v_targets local;` and touches `local.has_f06` with no header providing
+# the struct → "'v_targets' was not declared in this scope".
+# The authority is the unit's declared-variable types (ctx.type_decls), not
+# the parameter list — the fix must include the defining module's header for
+# ANY declaration of the derived type in the converted unit.
+#
+# Fortran: PASS (prints PASS)
+# deepf2c: FAIL without the authority fix (compile error: 'v_targets' was
+# not declared), PASS with it.
+v_mod.f90
+v_sub.f90
+v_main.f90

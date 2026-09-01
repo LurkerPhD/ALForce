@@ -1,0 +1,19 @@
+      MODULE SPARSE_MATRICES
+
+! Minimal SPARSE_MATRICES for gap case (dsband references CRS arrays).
+
+      IMPLICIT NONE
+
+      SAVE
+
+      INTEGER, ALLOCATABLE :: I_KLLDn(:)
+      INTEGER, ALLOCATABLE :: J_KLLDn(:)
+      REAL(8), ALLOCATABLE :: KLLDn(:)
+      INTEGER, ALLOCATABLE :: I_MLLn(:)
+      INTEGER, ALLOCATABLE :: J_MLLn(:)
+      REAL(8), ALLOCATABLE :: MLLn(:)
+      INTEGER, ALLOCATABLE :: I_KMSMn(:)
+      INTEGER, ALLOCATABLE :: J_KMSMn(:)
+      REAL(8), ALLOCATABLE :: KMSMn(:)
+
+      END MODULE SPARSE_MATRICES

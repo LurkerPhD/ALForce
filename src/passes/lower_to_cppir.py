@@ -207,6 +207,36 @@ def _fortran_to_cpp_string(s: str) -> str:
     return s
 
 
+def _broadcast_scalar_array_init(cpp_type, scalar_value: str) -> str:
+    """Broadcast a scalar module-global init over a whole array.
+
+    ``CHARACTER(LEN=31) :: ERR_SUB_NAM(1000) = ' '`` applies the scalar
+    initializer to every element — the F2018 rule that a scalar
+    initialization expression in an array declaration initializes each
+    element, equivalently to the array constructor ``(/ (' ', I=1,1000) /)``.
+    A raw C array has no scalar-init spelling: ``T a[N] = v`` is ill-formed
+    C++, and the one-element aggregate ``T a[N] = { v }`` value-initializes
+    only element 0 — the remaining elements default-construct (zeros for
+    fstring, not Fortran's space padding).  The correct C++ form is the full
+    brace-enclosed list ``{ v, v, ... }``, produced through the shared CppIR
+    authority (``build_array_static_init_list``) — the same one the DATA and
+    array-constructor module-global paths use, so all three forms land on
+    identical syntax.  Returns *scalar_value* unchanged when *cpp_type* is
+    not an array or any extent is symbolic (no compile-time known size).
+    """
+    if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
+        return scalar_value
+    total = 1
+    for e in cpp_type.extents:
+        t = _try_int(e)
+        if t is None:
+            return scalar_value
+        total *= t
+    from src.cpp_ir.transform import build_array_static_init_list
+    return build_array_static_init_list(
+        cpp_type, {pos: scalar_value for pos in range(total)})
+
+
 def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
     result: Dict[str, List[str]] = {}
@@ -1446,11 +1476,15 @@ class LowerToCppIRPass(Pass):
             # (Python str(False) yields ``False``) and REAL/DOUBLE literals
             # must have their Fortran KIND suffix stripped (``0.0_dp`` is
             # not a valid C++ literal) — gap_module_save_init_and_alloc.
+            # A scalar init on an array declaration is broadcast to every
+            # element by the shared CppIR authority (F2018: scalar init in an
+            # array declaration initializes each element) —
+            # gap_module_char_array_scalar_init.
             lctx = self._build_lower_ctx()
             rendered = expr_to_str(init_val, lctx)
             if rendered is not None:
-                return rendered
-            return str(init_val.value)
+                return _broadcast_scalar_array_init(cpp_type, rendered)
+            return _broadcast_scalar_array_init(cpp_type, str(init_val.value))
         if isinstance(init_val, str):
             return init_val
         if isinstance(init_val, HirArrayConstructor):

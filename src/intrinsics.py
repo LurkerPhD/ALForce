@@ -95,7 +95,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "LOG10":  "std::log10",
     "ALOG10": "std::log10",
     "DLOG10": "std::log10",
-    "SIGN":   "f2c::sign_real",
+    "SIGN":   "f2c::sign",
     "DSIGN":  "f2c::sign_double",
     "ISIGN":  "f2c::sign_int",
     "DIM":    "f2c::dim_real",

@@ -22,9 +22,28 @@ namespace f2c {
 // ── SIGN(a, b) — magnitude of a with sign of b ─────────────────
 // Fortran: SIGN(-3.0, 2.0) = 3.0
 
-inline f2c_real   sign_real  (f2c_real a, f2c_real b)   { return b >= 0 ? std::fabs(a) : -std::fabs(a); }
 inline f2c_double sign_double(f2c_double a, f2c_double b) { return b >= 0 ? std::fabs(a) : -std::fabs(a); }
 inline f2c_integer sign_int  (f2c_integer a, f2c_integer b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
+
+// ── SIGN(a, b) — generic overload for Fortran's generic SIGN ───
+// Fortran SIGN is a GENERIC intrinsic: its result type follows the
+// operand type (REAL*4 → f2c_real, REAL*8 → f2c_double, INTEGER →
+// f2c_integer).  The table maps SIGN to this name; this template is
+// the only overload-set member named "sign", so a qualified call
+// ``f2c::sign(...)`` instantiates it with the operands' exact type
+// and keeps their precision (also under F2C_REAL_IS_DOUBLE, where
+// f2c_real == f2c_double).  The concrete f2c::sign_double /
+// sign_int functions back the DSIGN/ISIGN-specific table entries;
+// they are NOT candidates for f2c::sign() because a name-qualified
+// call only considers the function named "sign".  The former
+// float-only f2c::sign_real was the table target for the generic
+// name, so a bare qualified call like ``f2c::sign_real(dble_a,
+// dble_b)`` matched ONLY the float overload, silently rounding
+// REAL*8 operands to single precision (gap_arpack_lanczos_mij).
+template<typename T>
+inline T sign(T a, T b) {
+    return b >= 0 ? static_cast<T>(std::abs(a)) : -static_cast<T>(std::abs(a));
+}
 
 // ── DIM(a, b) — positive difference max(a-b, 0) ───────────────
 

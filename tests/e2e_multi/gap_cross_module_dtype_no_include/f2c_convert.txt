@@ -1,0 +1,17 @@
+# gap_cross_module_dtype_no_include — cross-module USE of a derived type
+# leaves the generated header/source without the defining module's header
+# include (BUILD_FAIL: 'output_targets' was not declared in this scope).
+#
+# Mirror of MYSTRAN COMPUTE_OUTPUT_TARGETS (L1A-CC): the module
+# DERIVED_DATA_TYPES defines TYPE(OUTPUT_TARGETS); a subroutine in another
+# module does `USE DERIVED_DATA_TYPES, ONLY: OUTPUT_TARGETS` and takes a
+# TYPE(OUTPUT_TARGETS) dummy argument.  The deepf2c-generated .h/.cpp for
+# the subroutine references struct output_targets but never includes the
+# header generated from the defining module, so g++ rejects the file.
+#
+# Fortran: PASS (prints PASS)
+# deepf2c: FAIL (compile error: 'output_targets' was not declared)
+gap_ot_mod.f90
+gap_ot_cnt_mod.f90
+gap_ot_sub.f90
+gap_ot_main.f90

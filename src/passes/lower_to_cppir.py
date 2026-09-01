@@ -27,8 +27,9 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppReturn, CppGlobalVar, CppCommonBlock, CppLabel, CppLambda,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppNamedType, CppReferenceType,
-    CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type)
+    CppArrayType, CppReferenceType,
+    CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
+    collect_named_type_names)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
@@ -234,23 +235,6 @@ def _build_struct_members(ctx_pass
                 for m in sd.members
             }
     return result
-
-
-def _collect_named_types(cpp_type, into: Set[str]) -> None:
-    """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
-
-    A header-scope global's type may be a derived type directly
-    (``extern output_targets F2C_ABI_MODULE(...)``) or an array thereof
-    (``type(output_targets), dimension(:) :: x``), so the array's element type
-    must be descended into.  Mirrors ModuleUsePass._collect_external_struct_defs'
-    member recursion (CppNamedType + CppArrayType only): fundamental, string,
-    pointer and template types carry no derived-type dependency here.
-    """
-    if isinstance(cpp_type, CppNamedType):
-        if cpp_type.name:
-            into.add(cpp_type.name.lower())
-    elif isinstance(cpp_type, CppArrayType):
-        _collect_named_types(cpp_type.element_type, into)
 
 
 def _is_equiv_view_alias(s) -> bool:
@@ -793,7 +777,7 @@ class LowerToCppIRPass(Pass):
         file_id_to_header = ctx.file_id_to_header or {}
         referenced: Set[str] = set()
         for gv in global_vars:
-            _collect_named_types(gv.type, referenced)
+            collect_named_type_names(gv.type, referenced)
         includes: List[str] = []
         for name in sorted(referenced):
             def_fid = defining_file.get(name)

@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.cpp_ir.cpp_types import collect_named_type_names
 from src.hir.nodes import (HirCall, HirFunctionCall, HirStmt,
                             HirAssignment, HirIf, HirDoLoop, HirSelectCase,
                             HirWhere, HirForall, HirArithmeticIf,
@@ -54,7 +55,8 @@ class CrossFileIncludePass(Pass):
     output_type = dict
     requires: Set[str] = {"func_def_file", "file_id_to_header",
                           "interface_map", "struct_defs",
-                          "global_symbols", "entry_info", "hir_units"}
+                          "global_symbols", "entry_info", "hir_units",
+                          "type_decls"}
     produces: Set[str] = {"file_includes"}
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -91,6 +93,8 @@ class CrossFileIncludePass(Pass):
                     local_var_names=local_var_names,
                 )
                 self._scan_hir_unit(hu, sc)
+
+            self._scan_derived_type_refs(ctx, fid, units, includes)
 
             file_includes[fid] = {
                 "includes": list(set(includes)),
@@ -138,6 +142,57 @@ class CrossFileIncludePass(Pass):
             if not getattr(sym, 'is_external', False)
         } - entry_names
         return struct_names, local_var_names
+
+    def _scan_derived_type_refs(self, ctx, file_id, units, includes) -> None:
+        """Include the defining header for derived types this file's units
+        declare but whose struct body lives in ANOTHER converted file.
+
+        ``ctx.type_decls`` (TypeDeclPass) is the authority for every
+        explicitly-declared variable's C++ type (dummy arguments and locals
+        included); a derived type can only reach the generated .cpp through
+        such a declaration, so the declared-type set is the complete
+        reference set.  The struct's defining file comes from
+        ``ctx.struct_defs`` — when it differs from this file, the defining
+        module's header must be included so the C++ type name resolves
+        (gap_cross_module_dtype_no_include: a USE-imported derived type as a
+        dummy argument compiled as ``output_targets&`` with no header
+        included → "'output_targets' was not declared in this scope").
+
+        Native-Fortran (unconverted) defining modules never reach this path:
+        they have no header, and ``external_struct_defs`` re-emits the struct
+        body into the using unit instead — the two paths are complementary,
+        exactly like ``_header_struct_includes`` in LowerToCppIRPass (same
+        authority, different emission site).
+        """
+        type_decls = ctx.type_decls or {}
+        struct_defs = ctx.struct_defs or {}
+        if not type_decls or not struct_defs:
+            return
+        # struct name → defining file_id (first definition wins).
+        defining_file: Dict[str, str] = {}
+        for fid, defs in struct_defs.items():
+            for sd in defs:
+                name = (sd.name or "").lower()
+                if name and name not in defining_file:
+                    defining_file[name] = fid
+        if not defining_file:
+            return
+        referenced: Set[str] = set()
+        for hu in units:
+            for cpp_type in (type_decls.get((file_id, hu.name), {}) or {}).values():
+                collect_named_type_names(cpp_type, referenced)
+        if not referenced:
+            return
+        file_id_to_header = ctx.file_id_to_header or {}
+        for name in sorted(referenced):
+            def_fid = defining_file.get(name)
+            if not def_fid or def_fid == file_id:
+                continue
+            hdr = file_id_to_header.get(def_fid)
+            if hdr:
+                inc = f'"{hdr}"'
+                if inc not in includes:
+                    includes.append(inc)
 
     def _scan_hir_unit(self, hu, sc: _ScanContext) -> None:
         """Scan a HIR unit body for cross-file CALL references."""

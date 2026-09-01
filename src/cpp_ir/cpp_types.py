@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Set
 
 
 # ── Base ────────────────────────────────────────────────────────────
@@ -212,6 +212,23 @@ class CppNamedType(CppType):
     """
     name: str = ""
     size: int = 0  # bytes (0 = unknown / incomplete)
+
+
+def collect_named_type_names(cpp_type, into: Set[str]) -> None:
+    """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
+
+    A declaration's type may be a derived type directly (``TYPE(T) :: x``)
+    or an array thereof (``type(t), dimension(:) :: x``), so the array's
+    element type must be descended into.  Mirrors
+    ModuleUsePass._collect_external_struct_defs' member recursion
+    (CppNamedType + CppArrayType only): fundamental, string, pointer and
+    template types carry no derived-type dependency here.
+    """
+    if isinstance(cpp_type, CppNamedType):
+        if cpp_type.name:
+            into.add(cpp_type.name.lower())
+    elif isinstance(cpp_type, CppArrayType):
+        collect_named_type_names(cpp_type.element_type, into)
 
 
 # ── Serialization ───────────────────────────────────────────────────

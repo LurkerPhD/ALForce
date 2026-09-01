@@ -299,7 +299,7 @@ def bisect_prepare(ctx) -> str:
             ctx.all_cpp_probe_passed = False
             _save_state(ctx)
             _publish_web(ctx)
-            log.action(f"resumed: clean={len(ctx.clean)}, "
+            log.action(f"resumed: clean={log.color(str(len(ctx.clean)), 'green')}, "
                        f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}",
                        action=Action.INFO)
             return NEXT
@@ -595,7 +595,8 @@ def bisect_batch_classify(ctx) -> str:
         _save_state(ctx)
         _emit_event(ctx, _batch_event('clean'))
         log.action(f"— {len(batch)} stems → clean "
-              f"(clean={len(ctx.clean)}, suspect={len(ctx.suspect)})",
+              f"(clean={log.color(str(len(ctx.clean)), 'green')}, "
+              f"suspect={len(ctx.suspect)})",
               action=Action.OK)
     else:
         if len(batch) == 1:
@@ -747,8 +748,9 @@ def bisect_report(ctx) -> str:
     else:
         log.action(f"No bad apples — all {len(ctx.clean)} stems are clean",
                    indent=0, action=Action.OK)
-    log.action(f"clean={len(ctx.clean)}, suspect={len(ctx.suspect)}, "
-             f"bad={len(ctx.bad)}", action=Action.SUMMARY)
+    log.action(f"clean={log.color(str(len(ctx.clean)), 'green')}, "
+             f"suspect={len(ctx.suspect)}, bad={len(ctx.bad)}",
+             action=Action.SUMMARY)
     _emit_event(ctx, {'type': 'report',
                       'clean': len(ctx.clean),
                       'suspect': len(ctx.suspect),

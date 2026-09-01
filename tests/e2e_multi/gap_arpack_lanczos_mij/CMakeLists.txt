@@ -1,5 +1,14 @@
 include(../../cmake/deepf2c_test.cmake)
 
+# i8 configs are not applicable to this test (see README.md): the MYSTRAN
+# ARPACK sources are i4-only.  Under INT8/REAL8 the Fortran reference
+# cannot build (-fdefault-real-8 makes LAPACK la_xisnan's generic
+# la_isnan ambiguous; ARPACK_LANCZOS_EIG.f mixes INTEGER kinds), so the
+# test must not be registered in i8 builds.
+if(INT8)
+    return()
+endif()
+
 # gap_arpack_lanczos_mij — MYSTRAN ARPACK_LANCZOS_EIG module converted to
 # C++ yields ULP-different eigenvectors from the gfortran original, which
 # surfaces in the off-diagonal generalized-mass terms (MAXMIJ analysis of

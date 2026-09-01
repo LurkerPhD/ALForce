@@ -22,12 +22,19 @@ add_dependencies(all_fortran f2c_gap_derived_type_dummy_arg_use_imported_${FC_CO
 # ── 2) Convert target (pipeline — types.f90 + sub.f90 → C++) ──
 deepf2c_add_convert(gap_derived_type_dummy_arg_use_imported types.f90 sub.f90)
 
-# ── 3) C++ executable (driver.f90 + types.f90 native, sub.cpp C++) ─
+# ── 3) C++ executable (driver.f90 native, sub.cpp C++) ─────────
+#    compute_targets_mod is defined in sub.f90, which is converted to C++ and
+#    no longer emits compute_targets_mod.mod, so the native driver's `use
+#    compute_targets_mod` would fail with "Cannot open module file".  The
+#    mod-only target below (section 3.5) re-emits types_mod.mod and
+#    compute_targets_mod.mod WITHOUT linking their object files — sub.cpp
+#    provides the compute_output_targets symbol via F2C_ABI_MODULE, so
+#    linking sub.o/types.o would duplicate it.
 set(GENERATED_CPP "${GEN_DIR}/sub.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_gap_derived_type_dummy_arg_use_imported_cpp
-    driver.f90 ${GENERATED_CPP} types.f90)
+    driver.f90 ${GENERATED_CPP})
 set_target_properties(f2c_gap_derived_type_dummy_arg_use_imported_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"
@@ -37,6 +44,44 @@ target_include_directories(f2c_gap_derived_type_dummy_arg_use_imported_cpp PRIVA
 target_link_libraries(f2c_gap_derived_type_dummy_arg_use_imported_cpp PRIVATE m stdc++)
 add_dependencies(f2c_gap_derived_type_dummy_arg_use_imported_cpp f2c_gap_derived_type_dummy_arg_use_imported_convert)
 add_dependencies(all_cpp f2c_gap_derived_type_dummy_arg_use_imported_cpp)
+
+# ── 3.5) Mod-only target: emit .mod for the converted modules ──
+#    Compile-only, never linked: compute_targets_mod is defined in sub.f90,
+#    which is converted to C++ and no longer emits compute_targets_mod.mod,
+#    so the native driver's `use compute_targets_mod` would fail with
+#    "Cannot open module file".  The two module sources are compiled here to
+#    the driver's module directory, but the object files are NOT linked —
+#    sub.cpp provides the compute_output_targets symbol via F2C_ABI_MODULE
+#    (same mangled name as the Fortran object would produce, so linking both
+#    would duplicate it).
+set(MODONLY_OUT
+    "${GEN_DIR}/mod_cpp/types_mod.mod"
+    "${GEN_DIR}/mod_cpp/compute_targets_mod.mod")
+separate_arguments(_F2C_FORT_FLAGS_LIST UNIX_COMMAND "${F2C_FORT_FLAGS}")
+add_custom_command(
+    OUTPUT ${MODONLY_OUT}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${GEN_DIR}/mod_cpp"
+    COMMAND ${CMAKE_Fortran_COMPILER} ${_F2C_FORT_FLAGS_LIST}
+        ${FORT_MOD_PREFIX} "${GEN_DIR}/mod_cpp"
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/types.f90"
+        -o "${GEN_DIR}/mod_cpp/types_modonly.o"
+    COMMAND ${CMAKE_Fortran_COMPILER} ${_F2C_FORT_FLAGS_LIST}
+        ${FORT_MOD_PREFIX} "${GEN_DIR}/mod_cpp"
+        -c "${CMAKE_CURRENT_SOURCE_DIR}/sub.f90"
+        -o "${GEN_DIR}/mod_cpp/sub_modonly.o"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/types.f90"
+            "${CMAKE_CURRENT_SOURCE_DIR}/sub.f90"
+    COMMENT "[f2c] gap_derived_type_dummy_arg_use_imported mod-only .mod emit")
+add_custom_target(f2c_gap_derived_type_dummy_arg_use_imported_modonly
+    DEPENDS ${MODONLY_OUT})
+add_dependencies(f2c_gap_derived_type_dummy_arg_use_imported_cpp
+    f2c_gap_derived_type_dummy_arg_use_imported_modonly)
+# Ninja orders the executable's driver.f90.o against the .mod outputs only
+# through an explicit file-level edge (the target-level add_dependencies
+# above alone does not order sub-edges); OBJECT_DEPENDS pins the driver
+# compile to the two .mod files this target emits.
+set_property(SOURCE driver.f90 APPEND PROPERTY
+    OBJECT_DEPENDS ${MODONLY_OUT})
 
 # ── 4) CTest — compare Fortran vs C++ output ───────────────────
 set(_int8_flag "")

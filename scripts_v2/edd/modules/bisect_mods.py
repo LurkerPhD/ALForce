@@ -594,9 +594,9 @@ def bisect_batch_classify(ctx) -> str:
             ctx.stem_status[key] = st.STATE_PASS
         _save_state(ctx)
         _emit_event(ctx, _batch_event('clean'))
-        log.action(f"— {len(batch)} stems → clean "
-              f"(clean={log.color(str(len(ctx.clean)), 'green')}, "
-              f"suspect={len(ctx.suspect)})",
+        log.action(log.color(f"— {len(batch)} stems → clean "
+              f"(clean={len(ctx.clean)}, "
+              f"suspect={len(ctx.suspect)})", 'green'),
               action=Action.OK)
     else:
         if len(batch) == 1:

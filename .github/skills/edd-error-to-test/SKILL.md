@@ -466,6 +466,20 @@ C deepf2c:   失败 (<failure_mode>)
 - 多个 `.f` 文件——复现该差距的最小集合
 - `README.md`——解释跨文件关系以及为什么需要多文件
 
+> ⛔ **禁止"只转生产者、不转消费者"的 gap。** 分层的全部意义是 consumer 先转、
+> producer(module)后转:module 只有在它的**所有** consumer 都转 C++ 成功后,才允许
+> 被转成 C++。因此 **gap 测试绝不允许把 `f2c_convert.txt` 只写一个 MODULE producer
+> 而把它的 consumer 留在 Fortran**——那违反分层,需要一个不存在的 stub `.mod` 兜底,
+> 且必然导致 mixed 构建的接口污染(`ambiguous` / `no IMPLICIT type`)。
+>
+> 合法形态只有两种:
+> - **producer 及其全部 consumer 闭包一起转换**(multi-file,`f2c_convert.txt` 列出
+>   producer + 传递闭包消费者),或
+> - **案例完全不涉及"module 单转 + Fortran consumer 共存"**(如单文件、纯跨文件 CALL)。
+>
+> 若一个案例需要"module 转 C++ 但 consumer 仍 Fortran"才能复现,说明真正的问题是
+> **分层没有先转 consumer**,应该修流程/测试形态,而不是生成一个依赖 stub 的 gap。
+
 **多文件 CMakeLists.txt 的关键点：**
 ```cmake
 include(../cmake/deepf2c_test.cmake)

@@ -329,6 +329,22 @@ test case more precise.
 | [`nastran95-benchmark`](../nastran95-benchmark/SKILL.md) | Full NASTRAN-95 benchmark suite |
 | [`nastran95-build`](../nastran95-build/SKILL.md) | Build NASTRAN-95 from source |
 
+## 禁止"只转生产者、不转消费者"的 gap
+
+分层的全部意义是 **consumer 先转、producer(module)后转**:module 只有在它的**所有**
+consumer 都转 C++ 成功后,才允许被转成 C++。因此 **gap 提取绝不允许产生
+`f2c_convert.txt` 只写一个 MODULE producer、consumer 留 Fortran 的测试**——那违反
+分层,需要一个不存在的 stub `.mod` 兜底,且必然导致 mixed 构建接口污染
+(`ambiguous` / `no IMPLICIT type`)。
+
+合法形态只有两种:
+- **producer + 全部 consumer 闭包一起转换**(multi-file,`f2c_convert.txt` 列出
+  producer 与传递闭包消费者),或
+- **案例完全不涉及"module 单转 + Fortran consumer 共存"**。
+
+若一个案例需要"module 转 C++ 但 consumer 仍 Fortran"才能复现,真正的问题是
+**分层没有先转 consumer**,应修流程/测试形态,而不是生成一个依赖 stub 的 gap。
+
 ## Module .mod pollution guard
 
 涉及 `module ... end module` 的测试案例，编译验证 Fortran 时编译器会在**当前

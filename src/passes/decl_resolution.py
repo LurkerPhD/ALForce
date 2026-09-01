@@ -111,8 +111,9 @@ class DeclResolutionPass(Pass):
     description = "Resolve Fortran declarations → HirSymbol.cpp_type + cpp_name + init_value_str"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"global_symbols", "type_decls", "implicit_types"}
-    produces: Set[str] = {"global_symbols"}
+    requires: Set[str] = {"global_symbols", "type_decls", "implicit_types",
+                          "module_vars"}
+    produces: Set[str] = {"global_symbols", "module_vars"}
 
     def _merge_type_decls(self, gs, type_decls) -> None:
         """Merge TypeDeclPass outputs into each scope's HirSymbol."""
@@ -352,6 +353,36 @@ class DeclResolutionPass(Pass):
                     sym.cpp_type = CppTemplateType(
                         kind=KIND_SCALAR_PTR, name=scalar_ptr_type_name(elem_str))
 
+    def _sync_module_var_types(self, gs, ctx) -> None:
+        """Refresh ModuleUsePass type snapshots after array-layout resolution.
+
+        ModuleUsePass (Phase 1) snapshots each module variable's type into
+        ``ctx.module_vars`` BEFORE DeclResolutionPass resolves the
+        authoritative array layout (extents / lower bounds) from the HIR
+        dimension expressions.  A module variable whose explicit-shape extent
+        is a cross-module kind-parameterized PARAMETER expression
+        (``CCELDT(0:MELDTS-1)`` with MELDTS an INTEGER(LONG) PARAMETER of
+        another module) is snapshotted with the ast_to_hir placeholder extent
+        "(0)-(0)+1"; the symbol table is corrected here, so the snapshot
+        lowering reads to emit module globals must be refreshed to the
+        resolved type — same pattern as KindResolutionPass /
+        CharLenResolutionPass refreshing the element type
+        (module_type_snapshots.sync_module_type_snapshots).
+        """
+        mv = ctx.module_vars or {}
+        if not mv:
+            return
+        for mname, entries in mv.items():
+            gs.set_current_unit(mname)
+            for entry in entries:
+                vname = entry.get("name")
+                if not vname:
+                    continue
+                sym = gs.get(vname)
+                if sym is not None and sym.cpp_type is not None:
+                    entry["cpp_type"] = sym.cpp_type
+            gs.set_current_unit(None)
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         gs = ctx.global_symbols
         if not gs:
@@ -371,5 +402,10 @@ class DeclResolutionPass(Pass):
         self._wrap_untyped_arrays(gs, ctx)
         self._wrap_cray_pointee_types(gs, ctx)
         self._wrap_f90_pointer_types(gs)
+        # ModuleUsePass snapshotted module-variable types before this pass
+        # resolved the authoritative array layout — refresh the snapshots so
+        # lowering (which reads ``module_vars`` to emit module globals) sees
+        # the same extents as the symbol table.
+        self._sync_module_var_types(gs, ctx)
 
         return PassResult.success(input_data)

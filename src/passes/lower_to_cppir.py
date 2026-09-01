@@ -1502,7 +1502,8 @@ class LowerToCppIRPass(Pass):
             parts = []
             for elem in init_val.elements:
                 if isinstance(elem, HirImpliedDo):
-                    expanded = self._expand_const_implied_do(elem, lctx)
+                    expanded = self._expand_const_implied_do(
+                        elem, lctx, param_values)
                     if expanded is None:
                         return None
                     parts.extend(expanded)
@@ -1525,7 +1526,7 @@ class LowerToCppIRPass(Pass):
                 return folded
         return None
 
-    def _expand_const_implied_do(self, ido, lctx) -> Optional[List[str]]:
+    def _expand_const_implied_do(self, ido, lctx, param_values=None) -> Optional[List[str]]:
         """Expand a compile-time-constant implied-DO into rendered values.
 
         Module-global initializers must be static in C++ (a module variable
@@ -1540,17 +1541,39 @@ class LowerToCppIRPass(Pass):
         literal — such an initializer cannot be expressed as a compile-time
         static list and the caller falls back to the existing no-static-init
         path.
+
+        The start/end/step may themselves be constant expressions over
+        named constants (``(/0, I=0, N-1)/)`` with N a USE-imported module
+        PARAMETER): they fold through the shared constant-expression
+        authority (``resolve_hir_param_expr``) — the same fold the
+        declaration-side initializer receives, so a cross-module
+        kind-parameterized PARAMETER bound expands the same way a literal
+        bound does (gap_array_zerobound_cross_mod_param).
         """
         from src.hir.nodes import HirLiteral
-        start = getattr(ido.start, 'value', None)
-        end = getattr(ido.end, 'value', None)
-        if not isinstance(start, int) or not isinstance(end, int):
+        from src.param_expr import resolve_hir_param_expr
+
+        def _const_int(expr):
+            v = getattr(expr, 'value', None)
+            if isinstance(v, int):
+                return v
+            rendered = resolve_hir_param_expr(expr, param_values)
+            if rendered is None:
+                return None
+            try:
+                return int(str(rendered))
+            except (TypeError, ValueError):
+                return None
+
+        start = _const_int(ido.start)
+        end = _const_int(ido.end)
+        if start is None or end is None:
             return None
         step = 1
         if ido.step is not None:
-            if not isinstance(getattr(ido.step, 'value', None), int):
+            step = _const_int(ido.step)
+            if step is None:
                 return None
-            step = ido.step.value
         if step == 0:
             return None
         if not all(isinstance(b, HirLiteral) for b in ido.body):

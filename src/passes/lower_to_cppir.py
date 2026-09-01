@@ -1537,10 +1537,10 @@ class LowerToCppIRPass(Pass):
         (expr_to_str) like every other module-global init value, so a
         CHARACTER body keeps its C++ string-literal form instead of the
         Fortran single-quoted spelling.  Returns the rendered per-element
-        values, or None when any bound/step/body element is not a plain
-        literal — such an initializer cannot be expressed as a compile-time
-        static list and the caller falls back to the existing no-static-init
-        path.
+        values, or None when any bound/step/body element cannot fold to a
+        compile-time constant — such an initializer cannot be expressed as
+        a compile-time static list and the caller falls back to the
+        existing no-static-init path.
 
         The start/end/step may themselves be constant expressions over
         named constants (``(/0, I=0, N-1)/)`` with N a USE-imported module
@@ -1549,6 +1549,18 @@ class LowerToCppIRPass(Pass):
         declaration-side initializer receives, so a cross-module
         kind-parameterized PARAMETER bound expands the same way a literal
         bound does (gap_array_zerobound_cross_mod_param).
+
+        The body may reference the implied-DO loop variable itself
+        (``(/I, I=1,10)/)``, possibly inside constant arithmetic
+        (``(/2**I, I=0,15)/)``).  In the data context of a module-global
+        initialization expression (F2018 10.1.12) that variable is a
+        compile-time quantity that shadows any outer symbol of the same
+        name — the module variable ``I`` in the constructor is NOT the
+        symbol referenced at runtime.  Each iteration substitutes the
+        current value for the loop-variable reference and folds the body
+        through the shared constant-expression authority, so the static
+        list carries the values Fortran computes at compile time
+        (gap_implied_do_int_array_init).
         """
         from src.hir.nodes import HirLiteral
         from src.param_expr import resolve_hir_param_expr
@@ -1576,16 +1588,62 @@ class LowerToCppIRPass(Pass):
                 return None
         if step == 0:
             return None
-        if not all(isinstance(b, HirLiteral) for b in ido.body):
-            return None
         out = []
         for _i in range(start, end + (1 if step > 0 else -1), step):
             for b in ido.body:
-                rendered = expr_to_str(b, lctx)
+                if isinstance(b, HirLiteral):
+                    rendered = expr_to_str(b, lctx)
+                else:
+                    substituted = self._subst_do_var(b, ido.var, _i)
+                    rendered = resolve_hir_param_expr(substituted, param_values)
                 if rendered is None:
                     return None
                 out.append(rendered)
         return out
+
+    @staticmethod
+    def _subst_do_var(expr, var: str, value: int):
+        """Replace data-implied-DO loop-variable references with the value.
+
+        In a data context (module-global initialization expression) the
+        implied-DO loop variable shadows any outer symbol of the same name
+        and is a compile-time quantity, so every reference to it inside the
+        constructor body must be substituted by the current iteration value
+        before the body can fold through the constant-expression authority.
+        Handles the expression shapes that can appear in a constructor body
+        (the loop variable, arithmetic on it, intrinsic calls, nested array
+        constructors); any other node passes through unchanged — an
+        unresolvable reference then makes the caller's fold return None,
+        which is the loud fallback for a non-constant initializer.
+        """
+        from dataclasses import replace
+        from src.hir.nodes import (HirVariable, HirLiteral, HirBinaryOp,
+                                   HirUnaryOp, HirFunctionCall,
+                                   HirArrayConstructor)
+        low_var = var.lower()
+        if isinstance(expr, HirVariable):
+            if expr.name.lower() == low_var:
+                return HirLiteral(value=value, lit_type="INTEGER")
+            return expr
+        if isinstance(expr, HirBinaryOp):
+            return replace(expr,
+                           left=LowerToCppIRPass._subst_do_var(
+                               expr.left, var, value),
+                           right=LowerToCppIRPass._subst_do_var(
+                               expr.right, var, value))
+        if isinstance(expr, HirUnaryOp):
+            return replace(expr,
+                           operand=LowerToCppIRPass._subst_do_var(
+                               expr.operand, var, value))
+        if isinstance(expr, HirFunctionCall):
+            return replace(expr, args=[
+                replace(a, expr=LowerToCppIRPass._subst_do_var(
+                    a.expr, var, value)) for a in expr.args])
+        if isinstance(expr, HirArrayConstructor):
+            return replace(expr, elements=[
+                LowerToCppIRPass._subst_do_var(e, var, value)
+                for e in expr.elements])
+        return expr
 
     @staticmethod
     def _scan_goto_targets(stmts, targets: set) -> None:

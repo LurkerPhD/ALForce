@@ -817,6 +817,11 @@ public:
             }
         } else {
             f2c_sync_fortran_logical_position(unit, fp, pos);
+            // Track the published position here too (adopted / pure-C++
+            // units have no second connection, but the pull path compares
+            // against last_published_pos to skip its redundant fseeko —
+            // without this it stayed -1 and every pull did a SEEK_SET).
+            it->second.last_published_pos = pos;
         }
     }
 
@@ -935,7 +940,15 @@ public:
                 if (_buf_end >= 0 && pos != _buf_end)
                     flush_unf_buf(unit);
             }
-            fseeko(fp, (off_t)pos, SEEK_SET);
+            // Only reposition the C++ stream when the pulled position
+            // differs from where it was last published.  In a pure-C++
+            // write chain (no native Fortran I/O intervening) the runtime's
+            // logical position equals last_published_pos on every pull, and
+            // the C++ FILE* already sits there after the previous
+            // finalize — the fseeko is a no-op that costs one lseek per
+            // I/O statement (strace: 16M lseek on a MYSTRAN deck).
+            if (pos != it->second.last_published_pos)
+                fseeko(fp, (off_t)pos, SEEK_SET);
         }
     }
 

@@ -278,14 +278,18 @@ struct arr {
     // same safe sink (gap_module_auto_array_modvar_dim).
     T& operator()(int i) {
         int _idx = i - _lb[0];
-        if (_is_view()) return _view_ptr[_idx];
-        if (_idx < 0 || _data.size() == 0) { static T _sink{}; return _sink; }
+        // __builtin_expect: owning arrays (the overwhelmingly common case in
+        // generated code) never take the view/sink path; hinting keeps the
+        // fast path straight-line and cuts branch-mispredicts in dense loops
+        // (perf: branch-misses 8.8x vs Fortran on a MYSTRAN deck).
+        if (__builtin_expect(_is_view(), 0)) return _view_ptr[_idx];
+        if (__builtin_expect(_idx < 0 || _data.size() == 0, 0)) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
     const T& operator()(int i) const {
         int _idx = i - _lb[0];
-        if (_is_view()) return _view_ptr[_idx];
-        if (_idx < 0 || _data.size() == 0) { static T _sink{}; return _sink; }
+        if (__builtin_expect(_is_view(), 0)) return _view_ptr[_idx];
+        if (__builtin_expect(_idx < 0 || _data.size() == 0, 0)) { static T _sink{}; return _sink; }
         return _data.data()[_idx];
     }
 
@@ -308,7 +312,7 @@ struct arr {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
         }
-        if (_is_view()) return _view_ptr[_idx];
+        if (__builtin_expect(_is_view(), 0)) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
     template<typename... I,
@@ -321,7 +325,7 @@ struct arr {
             _idx += (is[d] - _lb[d]) * _stride;
             _stride *= _dims[d];
         }
-        if (_is_view()) return _view_ptr[_idx];
+        if (__builtin_expect(_is_view(), 0)) return _view_ptr[_idx];
         return _data.data()[_idx];
     }
 
@@ -1388,15 +1392,18 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
                               std::initializer_list<int> hi,
                               std::initializer_list<int> step, Fn&& fn) {
     int n = static_cast<int>(extents.size());
-    // Dynamic per-dimension state: rank is a runtime property of the
-    // section (extents.size()), so no fixed-dimension cap (Fortran allows
-    // up to 7 dims; the old fixed `[8]` arrays were a hard limit).
-    std::vector<int> e(n, 1), b(n, 1), l(n, 1), h(n, 1), s(n, 1), idx(n, 0);
-    int k = 0; for (int v : extents) { if (k < n) e[k] = v; ++k; }
-    k = 0; for (int v : lb) { if (k < n) b[k] = v; ++k; }
-    k = 0; for (int v : lo) { if (k < n) l[k] = v; ++k; }
-    k = 0; for (int v : hi) { if (k < n) h[k] = v; ++k; }
-    k = 0; for (int v : step) { if (k < n) s[k] = v; ++k; }
+    // Per-dimension state on fixed arrays (cap 8, above Fortran's max rank
+    // of 7): rank is a runtime property of the section, but the arrays are
+    // small and stack-resident — avoiding per-call std::vector heap
+    // allocation in element hot loops.
+    int e[8], b[8], l[8], h[8], s[8], idx[8];
+    for (int i = 0; i < 8; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = idx[i] = 0; }
+    for (int i = 0; i < 8 && i < n; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = 1; idx[i] = 0; }
+    int k = 0; for (int v : extents) { if (k < n && k < 8) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n && k < 8) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
     for (int d = 0; d < n; ++d) {
         if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
         idx[d] = l[d];
@@ -1419,13 +1426,17 @@ inline arr<T, 1> raw_array_slice(T* base, std::initializer_list<int> extents,
                                  std::initializer_list<int> step = {1}) {
     int n = static_cast<int>(extents.size());
     // Normalize per-dimension lists (missing step → 1), mirroring
-    // _raw_section_walk's defaulting.
-    std::vector<int> e(n, 1), b(n, 1), l(n, 1), h(n, 1), s(n, 1);
-    int k = 0; for (int v : extents) { if (k < n) e[k] = v; ++k; }
-    k = 0; for (int v : lb) { if (k < n) b[k] = v; ++k; }
-    k = 0; for (int v : lo) { if (k < n) l[k] = v; ++k; }
-    k = 0; for (int v : hi) { if (k < n) h[k] = v; ++k; }
-    k = 0; for (int v : step) { if (k < n) s[k] = v; ++k; }
+    // _raw_section_walk's defaulting.  Fixed-size arrays instead of
+    // std::vector: this runs inside element loops (a MYSTRAN deck invokes
+    // raw_array_slice ~6×/element), and per-call vector heap allocations
+    // dominated perf as ~13% malloc/free.
+    int e[8], b[8], l[8], h[8], s[8];
+    for (int i = 0; i < 8; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = 1; }
+    int k = 0; for (int v : extents) { if (k < n && k < 8) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n && k < 8) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
     // Contiguous section (all stride-1, one flat run of the storage — e.g.
     // a column slice ``a(:, k)`` of an explicit-shape array): return a
     // non-owning view so a write-through actual (an INTENT(OUT) argument,

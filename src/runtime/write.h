@@ -3155,8 +3155,17 @@ struct write_builder {
                 // size-cache refresh, which would cost an open/close syscall
                 // pair per record (formatted writes use sync_position_to_fortran
                 // because they hit the file immediately).
-                if (_end >= 0 && info.registered_with_fortran)
+                if (_end >= 0 && info.registered_with_fortran) {
                     f2c_sync_fortran_logical_position(unit_num, fp, _end);
+                    // Record the published position so the next statement's
+                    // pull (sync_position_from_fortran) can short-circuit its
+                    // fseeko — without this last_published_pos stayed -1 for
+                    // buffered-unformatted chains and every statement did a
+                    // redundant lseek (WRITE_MATRIX_1: one unformatted WRITE
+                    // per sparse-matrix term).
+                    try { units().get_info(unit_num).last_published_pos = _end; }
+                    catch (...) {}
+                }
                 // Adopted / Fortran-registered units AGGREGATE like native
                 // units (landed at sync points: 64 KiB overflow, CLOSE /
                 // REWIND / READ switch / formatted write on the unit /

@@ -825,6 +825,52 @@ public:
         }
     }
 
+    // ── Publish the C++ side's position after a converted READ ──
+    // Read-path mirror of sync_position_to_fortran.  After a converted
+    // READ consumes a record on a C++-opened unit, a later native Fortran
+    // READ must continue from the same offset — but its connection holds a
+    // stale read-ahead prefetch block, so a bare FSEEK of the LOGICAL
+    // position would leave that block intact and the native read would
+    // re-consume the C++-side record (gap_open_fortran_backspace: C++ READ
+    // + Fortran READ + C++ BACKSPACE interleave).
+    //
+    // sync_position_to_fortran solves that with a close+reopen of the
+    // runtime connection (sync_fortran_runtime_connection) — ~70 fstat
+    // syscalls per call.  Reopen also refreshes gfortran's cached
+    // file_length, which WRITE pushes need for truncate/INQUIRE semantics.
+    // The READ push never changes file size, so that refresh is waste; all
+    // the READ push needs is (a) the runtime's read-ahead discarded and
+    // (b) its logical position moved — both achieved by FLUSH (discards
+    // read-ahead) + FSEEK, ~2 syscalls.  This is the difference between
+    // 3M+ syscalls and ~40K on a card-by-card bulk-data read (MYSTRAN
+    // reads the deck line-by-line: 137K reopens on the slowest deck).
+    //
+    // Kept separate from sync_position_to_fortran (not folded into its
+    // optimistic branch) because the two pushes have different invariants:
+    // the write push MUST eventually reopen to refresh the size cache once
+    // writes diverge (fortran_touched), while the read push must NEVER
+    // reopen — pure reads keep the connection for the whole run.
+    void sync_read_position_to_fortran(int unit, int64_t pos) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        FILE* fp = it->second.fp;
+        if (!fp) return;
+        if (it->second.registered_with_fortran
+                && (_gfortran_flush_i4 || flushqq_)) {
+            // Discard the runtime's read-ahead so a subsequent native READ
+            // does not re-consume from a stale prefetch block (the reason
+            // the write push reopens); gfortran FLUSH discards read-ahead,
+            // ifort FLUSH discards AND lseeks to the logical position.
+            f2c_flush_fortran_unit(unit);
+        }
+        // Position the runtime's LOGICAL offset at the C++ read boundary.
+        // gfortran: FSEEK moves unix_stream.logical_offset; ifort: the
+        // FLUSH above already lseek(2)'d the descriptor, and the FSEEK is
+        // then a consistent no-op.
+        f2c_sync_fortran_logical_position(unit, fp, pos);
+        it->second.last_published_pos = pos;
+    }
+
     // ── Pull the Fortran runtime's logical position into the C++ stream ──
     // Mirror of f2c_sync_fortran_logical_position: that pushes the C++
     // position into the Fortran runtime after a converted I/O statement;

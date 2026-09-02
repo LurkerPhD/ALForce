@@ -1834,13 +1834,19 @@ struct read_builder {
             // ran first, so ftell() is exactly the next record start.
             if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)) {
                 long _read_end = ftell(fp);
-                // READ-push MUST keep the close+reopen for registered units
-                // (sync_position_to_fortran): the FSEEK bridge only moves
-                // the runtime's LOGICAL position and leaves its read-ahead
-                // buffer intact — a later native READ then re-reads from
-                // the stale prefetch block (gap_open_fortran_backspace:
-                // C++ READ + Fortran READ + C++ BACKSPACE interleave).
-                if (_read_end >= 0) units().sync_position_to_fortran(unit_num, _read_end);
+                // Read-path position push (sync_read_position_to_fortran):
+                // FLUSH (discard the runtime's stale read-ahead) + FSEEK
+                // (move its logical position) instead of the close+reopen
+                // that sync_position_to_fortran uses for registered units.
+                // The reopen's extra effect — refreshing gfortran's cached
+                // file_length — is only needed for WRITE-side size
+                // semantics; a READ never changes file size, so the
+                // ~70-fstat reopen per statement is pure waste (MYSTRAN
+                // reads the deck card-by-card: 137K reopens on the slowest
+                // deck).  The read-ahead discard that gap_open_fortran_
+                // backspace needs is done by FLUSH (verified: gfortran
+                // _gfortran_flush_i4 discards read-ahead).
+                if (_read_end >= 0) units().sync_read_position_to_fortran(unit_num, _read_end);
             }
             if (owns_fp) fclose(fp);
         } else {

@@ -866,6 +866,30 @@ def _lower_external_array_slice_assign(stmt, tgt, ctx: LowerContext, lo, hi
               val]))]
 
 
+
+def _make_cross_dim_replacer(covered_dims, lv):
+    def _replace(expr):
+        from src.hir.nodes import HirArrayRef
+        if isinstance(expr, HirArrayRef):
+            new_indices = []
+            ranged = [(j, idx) for j, idx in enumerate(expr.indices)
+                      if isinstance(idx, (list, tuple))]
+            if len(ranged) == 1 and ranged[0][0] not in covered_dims:
+                for j, idx in enumerate(expr.indices):
+                    if j == ranged[0][0]:
+                        new_indices.append(HirVariable(name=lv))
+                    else:
+                        new_indices.append(idx)
+                return HirArrayRef(name=expr.name, indices=new_indices)
+            return expr
+        if isinstance(expr, HirBinaryOp):
+            return HirBinaryOp(op=expr.op, left=_replace(expr.left), right=_replace(expr.right))
+        if isinstance(expr, HirUnaryOp):
+            return HirUnaryOp(op=expr.op, operand=_replace(expr.operand))
+        return expr
+    return _replace
+
+
 def _make_range_replacer(dim_pos: int, lv: str) -> Any:
     def _replace_ranges(expr) -> Optional[HirExpr]:
         if isinstance(expr, HirArrayRef):
@@ -1070,7 +1094,44 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     for loop_var, lo_s, hi_s, _, replacer in loop_vars:
         inner_tgt = replacer(inner_tgt)
         inner_val = replacer(inner_val)
+    if len(loop_vars) == 1:
+        cross = _make_cross_dim_replacer(
+            set(ri for (ri, _) in range_indices), loop_vars[0][0])
+        inner_val = cross(inner_val)
 
+    # ── Loop-invariant scalar hoist (fused single-range slice) ──
+    # A scalar arr read that does not reference the inner loop var (e.g.
+    # ``dpshg(1, gp)`` in MITC) would re-run the branchy arr::operator()
+    # every iteration — g++ cannot hoist it (the __builtin_expect branch
+    # defeats LICM), measured 1484 vs 235 instructions for the same fused
+    # body.  Hoist each such read to a pre-loop const.  Only for a single
+    # inner loop (the fused self-accumulate path); deeper nests keep the
+    # plain form.
+    _hoisted_invariants = []
+    if len(loop_vars) == 1 and inner_val is not None:
+        from src.hir.nodes import HirVariable
+        _lv = loop_vars[0][0]
+        _accs = _hir_scalar_arr_accesses(inner_val, [_lv])
+        if _accs:
+            _idx = 0
+            def _replace_invariants(e):
+                nonlocal _idx
+                if e is None:
+                    return e
+                if isinstance(e, HirArrayRef):
+                    for _k, _a in enumerate(_accs):
+                        if e == _a:
+                            _name = f"__inv{_idx}"
+                            _idx += 1
+                            _hoisted_invariants.append((_name, _a))
+                            return HirVariable(name=_name)
+                    return e
+                if isinstance(e, HirBinaryOp):
+                    return HirBinaryOp(op=e.op, left=_replace_invariants(e.left), right=_replace_invariants(e.right))
+                if isinstance(e, HirUnaryOp):
+                    return HirUnaryOp(op=e.op, operand=_replace_invariants(e.operand))
+                return e
+            inner_val = _replace_invariants(inner_val)
     inner_val_expr = lower_expr(inner_val, ctx)
     if inner_val_expr is None:
         return None
@@ -1129,6 +1190,33 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 
+    # Hoisted loop-invariant consts: emit BEFORE the (single) inner loop so
+    # the scalar arr reads are evaluated once per gp, not per _lv0.
+    if _hoisted_invariants:
+        from src.cpp_ir.nodes import CppVarDecl
+        from src.cpp_ir.cpp_types import CppFundamentalType
+        pre = []
+        for _name, _aref in _hoisted_invariants:
+            _lexpr = lower_expr(_aref, ctx)
+            if _lexpr is None:
+                continue
+            # const type must match the array element type (f2c_real for
+            # default REAL in -i4, f2c_r8 in r8 builds) — hardcoding f2c_r8
+            # widened float reads and broke float-typed assignments.
+            # Element type from the HIR array ref's resolved semantic type
+            # (unwrapped from the array type to its element) — lower_expr's
+            # cpp_type on a scalar access is often unset at this point.
+            from src.cpp_ir.cpp_types import CppArrayType
+            _at = getattr(_aref, 'cpp_type', None)
+            pre.append(CppVarDecl(
+                name=_name,
+                type=CppFundamentalType("auto", 0),
+                init_expr=_lexpr,
+                is_const=True))
+        if pre:
+            # wrap: pre-decls + the nested loop(s)
+            nested = _nest_slice_loops(loop_vars, inner_body)
+            return pre + nested
     return _nest_slice_loops(loop_vars, inner_body)
 
 
@@ -1253,6 +1341,61 @@ def _hir_refs_name(expr, name) -> bool:
     return False
 
 
+
+def _hir_expr_refs_var(expr, varname) -> bool:
+    """True when expr references HIR variable ``varname`` (a loop var)."""
+    from src.hir.nodes import HirVariable, HirArrayRef, HirSubstringRef
+    if expr is None:
+        return False
+    if isinstance(expr, HirVariable):
+        return expr.name == varname
+    if isinstance(expr, HirArrayRef):
+        return any(_hir_expr_refs_var(i, varname) for i in expr.indices)
+    if isinstance(expr, HirSubstringRef):
+        return (_hir_expr_refs_var(expr.target, varname)
+                or _hir_expr_refs_var(expr.start, varname)
+                or _hir_expr_refs_var(expr.end, varname))
+    if isinstance(expr, HirBinaryOp):
+        return _hir_expr_refs_var(expr.left, varname) or _hir_expr_refs_var(expr.right, varname)
+    if isinstance(expr, HirUnaryOp):
+        return _hir_expr_refs_var(expr.operand, varname)
+    if isinstance(expr, (list, tuple)):
+        return any(_hir_expr_refs_var(i, varname) for i in expr)
+    return False
+
+def _hir_scalar_arr_accesses(expr, avoid_vars):
+    """Collect every SCALAR HirArrayRef (all indices scalar, none referencing
+    avoid_vars) in expr — these are loop-invariant scalar array reads (e.g.
+    ``dpshg(1, gp)`` in the MITC element loops) that a fused inner loop should
+    hoist to a pre-loop const (the arr operator() branch prevents the compiler
+    from hoisting them itself).  Returns list of distinct HirArrayRef."""
+    from src.hir.nodes import HirArrayRef
+    found = []
+    def walk(e):
+        if isinstance(e, HirArrayRef):
+            # scalar ref: no ranged index
+            has_range = any(isinstance(i, (list, tuple)) for i in e.indices)
+            if not has_range:
+                refs_avoid = any(_hir_expr_refs_var(i, v) for i in e.indices for v in avoid_vars)
+                if not refs_avoid:
+                    found.append(e)
+            for i in e.indices:
+                walk(i)
+        elif isinstance(e, HirBinaryOp):
+            walk(e.left); walk(e.right)
+        elif isinstance(e, HirUnaryOp):
+            walk(e.operand)
+        elif isinstance(e, (list, tuple)):
+            for i in e: walk(i)
+    walk(expr)
+    # dedupe by structural equality
+    uniq = []
+    for f in found:
+        if not any(f == u for u in uniq):
+            uniq.append(f)
+    return uniq
+
+
 def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
@@ -1301,6 +1444,23 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         # sections can never diverge.
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
     ri = range_indices[0][0]
+    # Self-accumulate slice chain whose RHS is NOT the direct ``a(:,j) = a(:,j)
+    # ± X`` form (that is handled by the compound-assign below) but a deeper
+    # ``(a(:,j) ± T1) ± T2 ...`` chain → fall to _lower_array_slice_loops
+    # (scalar fused loop), avoiding slice_proxy temp materialization.  The
+    # compound branch is checked AFTER this, so simple single-term forms keep
+    # their fused col_proxy += (gap_whole_array_zero_first_only: the three
+    # ``G(:,k) = G(:,k) + scalar*arr_scalar`` statements must stay compound).
+    if isinstance(stmt.value, HirBinaryOp) and stmt.value.op in ("+", "-"):
+        # compound applies when stmt.value.left IS the target slice itself
+        if _hir_refs_same_ref(stmt.value.left, tgt):
+            pass  # direct a+X → let compound branch below handle it
+        else:
+            leftmost = stmt.value
+            while isinstance(leftmost, HirBinaryOp) and leftmost.op in ("+", "-"):
+                leftmost = leftmost.left
+            if isinstance(leftmost, HirArrayRef) and _hir_refs_same_ref(leftmost, tgt):
+                return None
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None

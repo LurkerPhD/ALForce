@@ -1176,6 +1176,83 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
     return _lower_array_slice_loops(tgt, range_indices, stmt, ctx)
 
 
+def _hir_bound_same(x, y) -> bool:
+    """Compare two range-bound expressions, treating a None (full-range
+    ``:`` marker) as compatible with an explicit literal ``1`` (the lower
+    bound) or None — the same ``:`` section parse can carry ``[None, None]``
+    on the assignment LHS and ``[1, None]`` on the RHS expression."""
+    if x is None or y is None:
+        return True
+    # Literal-vs-literal compare by value; otherwise fall back to equality.
+    xv = getattr(x, 'value', None)
+    yv = getattr(y, 'value', None)
+    if xv is not None and yv is not None:
+        return str(xv) == str(yv)
+    return x == y
+
+
+def _hir_refs_same_ref(a, b) -> bool:
+    """True when two HIR refs name the same element/section of the same array."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, HirArrayRef):
+        if a.name.lower() != b.name.lower() or len(a.indices) != len(b.indices):
+            return False
+        for ia, ib in zip(a.indices, b.indices):
+            if isinstance(ia, (list, tuple)) or isinstance(ib, (list, tuple)):
+                if not isinstance(ia, (list, tuple)) or not isinstance(ib, (list, tuple)):
+                    return False
+                if len(ia) != len(ib):
+                    return False
+                for k in range(len(ia)):
+                    if not _hir_bound_same(ia[k], ib[k]):
+                        return False
+            else:
+                if type(ia) is not type(ib):
+                    return False
+                if isinstance(ia, HirExpr):
+                    if ia != ib:
+                        return False
+                elif ia != ib:
+                    return False
+        return True
+    if isinstance(a, HirSubstringRef):
+        return (a.name.lower() == b.name.lower()
+                and _hir_bound_same(a.start, b.start)
+                and _hir_bound_same(a.end, b.end)
+                and a.step == b.step)
+    return False
+
+
+def _hir_refs_name(expr, name) -> bool:
+    """True when ``expr``'s subtree references array ``name`` (alias-safety)."""
+    name = name.lower()
+    if expr is None:
+        return False
+    if isinstance(expr, HirArrayRef):
+        if expr.name.lower() == name:
+            return True
+        return any(_hir_refs_name(i, name) for i in expr.indices)
+    if isinstance(expr, HirSubstringRef):
+        if expr.name.lower() == name:
+            return True
+        return (_hir_refs_name(expr.start, name)
+                or _hir_refs_name(expr.end, name)
+                or _hir_refs_name(expr.step, name)
+                or _hir_refs_name(expr.target, name)
+                or any(_hir_refs_name(i, name) for i in expr.indices))
+    if isinstance(expr, HirBinaryOp):
+        return _hir_refs_name(expr.left, name) or _hir_refs_name(expr.right, name)
+    if isinstance(expr, HirUnaryOp):
+        return _hir_refs_name(expr.operand, name)
+    if isinstance(expr, HirFunctionCall):
+        return any(_hir_refs_name(a.expr, name)
+                   for a in getattr(expr, 'args', ()) or ())
+    if isinstance(expr, (list, tuple)):
+        return any(_hir_refs_name(i, name) for i in expr)
+    return False
+
+
 def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
@@ -1227,6 +1304,33 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None
+    # ── Compound assignment: a(:,j) = a(:,j) + X  →  a.col(j) += X ──
+    # The RHS's leading operand is the very slice being written; emitting
+    # `col/row += X` (a fused read-modify-write through the col_proxy /
+    # row_proxy) avoids materializing the RHS slice AND one operator+
+    # result array, cutting the temp-array churn in element hot loops
+    # (EMG4 MITC/CALC_K6ROT emit this exact pattern per Gauss point).
+    # Safe only when the REST of the RHS references none of the written
+    # array — Fortran's whole-RHS-first semantics would otherwise need a
+    # temporary.  Full-range ``:`` (slice_range is None) and partial
+    # lo:hi both work: the runtime proxy += walks the same bounds.
+    if ri in (0, 1) and isinstance(stmt.value, HirBinaryOp) \
+            and stmt.value.op in ("+", "-") \
+            and _hir_refs_same_ref(stmt.value.left, tgt) \
+            and not _hir_refs_name(stmt.value.right, tgt_name):
+        scalar_dim = 1 if ri == 0 else 0
+        scalar_expr = lower_expr(tgt.indices[scalar_dim], ctx)
+        rhs = lower_expr(stmt.value.right, ctx)
+        if scalar_expr is not None and rhs is not None:
+            if ri == 0:
+                left = CppColRef(name=tgt_name, col_index=scalar_expr)
+            else:
+                left = CppRowRef(name=tgt_name, row_index=scalar_expr)
+            left.slice_range = _lower_partial_slice_range(
+                range_indices[0][1], ctx)
+            return [CppExprStmt(expr_obj=CppBinaryOp(
+                left=left, op="+=" if stmt.value.op == "+" else "-=",
+                right=rhs))]
     if ri == 1:
         # Row slice: arr(scalar_row, :) → arr.row(scalar_row); a partial
         # row arr(scalar_row, lo:hi) keeps its bounds →

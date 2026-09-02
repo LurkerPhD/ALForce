@@ -556,6 +556,22 @@ struct arr {
             for (int i = 0; i < _count; i++) _row_start[i * _stride] = val;
             return *this;
         }
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        row_proxy& operator+=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++)
+                _row_start[i * _stride] += static_cast<T>(src(i + 1));
+            return *this;
+        }
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        row_proxy& operator-=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++)
+                _row_start[i * _stride] -= static_cast<T>(src(i + 1));
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _row_start; }
@@ -582,6 +598,23 @@ struct arr {
         // Scalar assignment: a(:,1) = val → broadcasts scalar to all elements
         col_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _col_start[i] = val;
+            return *this;
+        }
+        // Compound assignment (a(:,j) = a(:,j) + expr lowered to
+        // a.col(j) += expr): fused read-modify-write on the column's own
+        // storage — no RHS slice view or result temporary.
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        col_proxy& operator+=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _col_start[i] += static_cast<T>(src(i + 1));
+            return *this;
+        }
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        col_proxy& operator-=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++) _col_start[i] -= static_cast<T>(src(i + 1));
             return *this;
         }
         int size() const { return _count; }
@@ -621,6 +654,22 @@ struct arr {
         // Scalar assignment: a(i, 2:5) = val → broadcasts to all elements
         range_proxy& operator=(T val) {
             for (int i = 0; i < _count; i++) _start[i * _stride] = val;
+            return *this;
+        }
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        range_proxy& operator+=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++)
+                _start[i * _stride] += static_cast<T>(src(i + 1));
+            return *this;
+        }
+        template<typename Src, std::enable_if_t<
+            !std::is_arithmetic_v<Src>, int> = 0>
+        range_proxy& operator-=(const Src& src) {
+            int n = src.size() < _count ? src.size() : _count;
+            for (int i = 0; i < n; i++)
+                _start[i * _stride] -= static_cast<T>(src(i + 1));
             return *this;
         }
         int size() const { return _count; }

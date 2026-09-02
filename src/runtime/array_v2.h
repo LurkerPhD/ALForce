@@ -572,6 +572,18 @@ struct arr {
                 _row_start[i * _stride] -= static_cast<T>(src(i + 1));
             return *this;
         }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        row_proxy& operator+=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _row_start[i * _stride] += v;
+            return *this;
+        }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        row_proxy& operator-=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _row_start[i * _stride] -= v;
+            return *this;
+        }
         int size() const { return _count; }
         int capacity() const { return _count; }
         T* data() { return _row_start; }
@@ -602,7 +614,8 @@ struct arr {
         }
         // Compound assignment (a(:,j) = a(:,j) + expr lowered to
         // a.col(j) += expr): fused read-modify-write on the column's own
-        // storage — no RHS slice view or result temporary.
+        // storage — no RHS slice view or result temporary.  Array RHS
+        // walks elementwise; arithmetic RHS broadcasts (a(:,j) += val).
         template<typename Src, std::enable_if_t<
             !std::is_arithmetic_v<Src>, int> = 0>
         col_proxy& operator+=(const Src& src) {
@@ -615,6 +628,18 @@ struct arr {
         col_proxy& operator-=(const Src& src) {
             int n = src.size() < _count ? src.size() : _count;
             for (int i = 0; i < n; i++) _col_start[i] -= static_cast<T>(src(i + 1));
+            return *this;
+        }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        col_proxy& operator+=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _col_start[i] += v;
+            return *this;
+        }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        col_proxy& operator-=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _col_start[i] -= v;
             return *this;
         }
         int size() const { return _count; }
@@ -670,6 +695,18 @@ struct arr {
             int n = src.size() < _count ? src.size() : _count;
             for (int i = 0; i < n; i++)
                 _start[i * _stride] -= static_cast<T>(src(i + 1));
+            return *this;
+        }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        range_proxy& operator+=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _start[i * _stride] += v;
+            return *this;
+        }
+        template<typename S, std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
+        range_proxy& operator-=(S val) {
+            T v = static_cast<T>(val);
+            for (int i = 0; i < _count; i++) _start[i * _stride] -= v;
             return *this;
         }
         int size() const { return _count; }

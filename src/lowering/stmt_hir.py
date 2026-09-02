@@ -1318,6 +1318,9 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
             and stmt.value.op in ("+", "-") \
             and _hir_refs_same_ref(stmt.value.left, tgt) \
             and not _hir_refs_name(stmt.value.right, tgt_name):
+        # Only a DIRECT a(:,j) = a(:,j) ± X where X is the whole RHS.
+        # (A longer left-associative + chain A+X+Y would need a RHS reorder
+        # that is not float-safe — A[i]+(X[i]+Y[i]) != (A[i]+X[i])+Y[i].)
         scalar_dim = 1 if ri == 0 else 0
         scalar_expr = lower_expr(tgt.indices[scalar_dim], ctx)
         rhs = lower_expr(stmt.value.right, ctx)

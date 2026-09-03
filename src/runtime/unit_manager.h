@@ -332,11 +332,15 @@ extern "C" void flushqq_(int* unit) __attribute__((weak));
 extern "C" void _gfortran_ftell_i8_sub(int* unit, int64_t* pos) __attribute__((weak));
 
 inline void f2c_flush_fortran_unit(int unit) {
+#if defined(F2C_MIXED_BUILD)
     if (_gfortran_flush_i4) {
         _gfortran_flush_i4(&unit);
     } else if (flushqq_) {
         flushqq_(&unit);
     }
+#else
+    (void)unit;
+#endif
 }
 
 // ── Fortran runtime FSEEK bridge ──
@@ -372,6 +376,10 @@ extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t when
 // is harmless — the runtime keeps its stale position and the next native
 // read re-reads the consumed record, exactly the pre-fix behavior.
 inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
+#if !defined(F2C_MIXED_BUILD)
+    (void)unit; (void)fp; (void)offset;
+    return;  // pure-C++ converted PROGRAM: no native-Fortran I/O to sync
+#endif
     if (offset < 0 || !fp) return;
     if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
     // No S_ISREG fstat gate: this ran once per position push (millions of
@@ -1149,9 +1157,17 @@ public:
         // per-record-visible instead of buffering (flush_unf_buf has no
         // hook into the Fortran runtime's I/O).  Pure-C++ programs link
         // no runtime → no registration; SCRATCH files are never registered.
+        // A fully-converted executable (PROGRAM converted → no F2C_MIXED_
+        // BUILD) has no native-Fortran I/O that could touch a C++-opened
+        // unit, so the dual-connection registration (and its per-statement
+        // FTELL pull) is dead weight — skip it.
+#if defined(F2C_MIXED_BUILD)
         if ((_gfortran_st_open || for_open) &&
             strcasecmp(info.status.c_str(), "SCRATCH") != 0)
             units_[unit].registered_with_fortran = true;
+#else
+        units_[unit].registered_with_fortran = false;
+#endif
         return true;
     }
 

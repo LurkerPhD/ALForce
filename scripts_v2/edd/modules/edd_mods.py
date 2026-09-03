@@ -435,9 +435,16 @@ def edd_flow(ctx) -> list:
         'edd_git_critical',
         'edd_prepare',
         'edd_setup_sources',
+        # Pure-Fortran origin FIRST: its CMake configure generates the
+        # project's auto-generated includes (MYSTRAN's
+        # BUILD_INFO_GENERATED/STATIC_LICENSES .inc) into the origin
+        # overlay, which the f2c include path references.  Converting
+        # BEFORE the origin build leaves those includes missing on a fresh
+        # (wiped) tree, failing any source that #includes them
+        # (PRINT_BUILD_INFO) — a latent order bug only --fresh exposed.
+        'edd_ensure_origin',
         'edd_ensure_candidates',
         'edd_load_state',
-        'edd_ensure_origin',
         {'loop': 'edd_loop',
          'cond': lambda c: True,
          'body': [

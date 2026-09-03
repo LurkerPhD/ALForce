@@ -495,6 +495,20 @@ struct UnitInfo {
     // Reset on OPEN / REWIND / any position change (position_to /
     // sync_position_from_fortran), where the cached end is no longer valid.
     long seq_trunc_end = -1;
+    // ── Pure-append formatted sequential output position ──
+    // For a formatted SEQUENTIAL unit written monotonically (pure append,
+    // no REWIND/BACKSPACE/overwrite), the FILE* offset after the last
+    // completed statement is tracked in USERSpace by adding each
+    // statement's memstream byte count.  This avoids the per-statement
+    // ftell() (lseek syscall) AND lets the write finalize skip the
+    // per-statement fflush() (write syscall) — gfortran does ~1 write
+    // syscall per 4KB buffer-full while the C++ path was doing 2 syscalls
+    // PER STATEMENT (200k writes → 400k syscalls vs Fortran's 391).
+    // -1 = position unknown (first write, or after REWIND/BACKSPACE/READ/
+    // position change): the slow path uses ftell+fflush+ftruncate exactly
+    // as before.  Reset wherever seq_trunc_end is reset (the two must stay
+    // in sync: both go to -1 on any reposition).
+    long fmt_append_pos = -1;
     // ── Sequential-UNFORMATTED write buffer ──
     // Records accumulate in this user-space buffer (mirroring libgfortran's
     // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
@@ -1978,6 +1992,7 @@ public:
         // Sequential-write truncate cache no longer valid after the
         // reposition — a later WRITE from BOF is an overwrite again.
         info.seq_trunc_end = -1;
+        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -2043,6 +2058,7 @@ public:
         fseek(fp, target, SEEK_SET);
         // Reposition invalidates the sequential-write truncate cache.
         info.seq_trunc_end = -1;
+        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so

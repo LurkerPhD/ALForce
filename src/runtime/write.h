@@ -1668,6 +1668,11 @@ struct write_builder {
     int _fmt_tab_col = -1;             // pending target column (0-based), -1 none
     long _fmt_line_base = 0;           // memstream offset of current record start
     long _ms_high_water = 0;           // max memstream offset before tab overwrite
+    // Byte count the last _flush_batched() wrote to the real FILE* (the
+    // memstream's high-water length).  The formatted finalize fast path
+    // adds this to UnitInfo::fmt_append_pos to track the file offset in
+    // userspace, avoiding a per-statement ftell()/fflush().
+    size_t _last_flush_len = 0;
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
@@ -1748,6 +1753,7 @@ struct write_builder {
             // record up to _ms_high_water, so emit that many bytes.
             size_t out_len = _f2c_batch_ms.size;
             if ((long)out_len < _ms_high_water) out_len = (size_t)_ms_high_water;
+            _last_flush_len = out_len;
             if (_real_fp && _f2c_batch_ms.buf && out_len > 0)
                 fwrite(_f2c_batch_ms.buf, 1, out_len, _real_fp);
             // Reuse: keep the stream open for the next statement; reset
@@ -1759,6 +1765,8 @@ struct write_builder {
             _batched = false;
             _ms_high_water = 0;
             if (active_batched_write == this) active_batched_write = nullptr;
+        } else {
+            _last_flush_len = 0;
         }
     }
     void _discard_batching() {
@@ -3376,34 +3384,25 @@ struct write_builder {
         // Flush the batched statement output to the real fp (one fwrite), then
         // the rest of the finalization operates on the real stream.
         _flush_batched();
-        if (fflush(fp) != 0) {
-            write_error = true;
-            iostat_ptr.assign(5007);
-        } else {
-            iostat_ptr.assign(0);
-        }
-        // Check if write errors occurred
-        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
-        // Truncate file to current position after write (Fortran semantics:
-        // sequential write to existing file truncates remaining old content).
-        // The ftruncate syscall is only needed when the write LANDED BEFORE
-        // the cached file end (overwrite semantics); a pure append leaves
-        // the file exactly as long as its cached end, so the syscall is
-        // skipped (one ftruncate per statement on append-heavy output was
-        // 30% of a small MYSTRAN deck's sys time — strace evidence).
+#if defined(F2C_MIXED_BUILD)
+        // Mixed build: the native-Fortran runtime owns a SECOND connection
+        // to the file and must observe every record's bytes + published
+        // position immediately, so the historical per-statement
+        // fflush + ftell + sync path below is REQUIRED (never the deferred
+        // pure-append fast path, which would strand bytes invisible to it).
         if (fp != stdout && fp != stderr && unit_num > 0) {
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
             long _pos = ftell(fp);
             long _cached_end = -1;
             try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
             catch (...) {}
             if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
-                // Overwrite of prior bytes (write landed before the cached
-                // file end): Fortran sequential semantics drop the old tail.
-                // pos >= cached end needs NO syscall — the file is exactly
-                // cached_end long (pure append) or the write extended it
-                // past a position no old byte ever occupied.  Before the
-                // first write on the unit (cached_end == -1) the file may
-                // hold old content, so the first statement still truncates.
                 int _tmp = ftruncate(fileno(fp), _pos);
                 (void)_tmp;
             } else if (_pos > 0 && _cached_end < 0) {
@@ -3411,15 +3410,105 @@ struct write_builder {
                 (void)_tmp;
             }
             try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-            // Mixed build: a unit opened by C++ carries a SECOND connection
-            // registered with the Fortran runtime (open_unit →
-            // register_with_fortran_runtime).  Publish the C++ write
-            // position so a later Fortran WRITE/READ on the unit continues
-            // after this record instead of overwriting it from offset 0
-            // (gap_open_fortran_write_overwrite; also applies to adopted
-            // units, whose logical position the runtime owns).
             if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+        } else {
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
         }
+#else
+        if (fp != stdout && fp != stderr && unit_num > 0) {
+            // ── Pure-append formatted-sequential fast path ──
+            // Once a formatted SEQUENTIAL unit is established as a pure
+            // monotonic append (UnitInfo::fmt_append_pos >= 0), every
+            // statement extends the file by exactly _last_flush_len bytes.
+            // Track that offset in USERSpace and skip BOTH the per-statement
+            // fflush(fp) (a write(2) syscall) and the ftell(fp) used for
+            // truncation (an lseek(2) syscall).  The data lands in the
+            // FILE*'s stdio buffer and is flushed at buffer-full / CLOSE —
+            // exactly gfortran's buffering (200k formatted writes → 391
+            // write syscalls vs the C++ path's 200k write + 200k lseek).
+            // Only compiled in pure-C++ builds (!F2C_MIXED_BUILD): nothing
+            // external observes the file mid-run.  Also excluded when an
+            // in-process reposition happened (REWIND/BACKSPACE/READ reset
+            // fmt_append_pos to -1, falling back to the exact slow path
+            // below).
+            long _append_pos = -1;
+            bool _fast = false;
+            try {
+                auto& _u = units().get_info(unit_num);
+                _append_pos = _u.fmt_append_pos;
+                if (_append_pos >= 0) {
+                    // Pure append: new end = tracked pos + this statement's bytes.
+                    long _new_pos = _append_pos + (long)_last_flush_len;
+                    _u.seq_trunc_end = _new_pos;
+                    _u.fmt_append_pos = _new_pos;
+                    _fast = true;
+                }
+            } catch (...) {}
+            if (!_fast) {
+                // ── General path: fflush + ftell + truncate (first write on
+                // the unit, or after a reposition).  Exactly the historical
+                // behavior — Fortran sequential semantics: a write that lands
+                // BEFORE the cached file end truncates the old tail.
+                if (fflush(fp) != 0) {
+                    write_error = true;
+                    iostat_ptr.assign(5007);
+                } else {
+                    iostat_ptr.assign(0);
+                }
+                // Check if write errors occurred
+                if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
+                long _pos = ftell(fp);
+                long _cached_end = -1;
+                try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+                catch (...) {}
+                if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
+                    // Overwrite of prior bytes (write landed before the cached
+                    // file end): Fortran sequential semantics drop the old tail.
+                    // pos >= cached end needs NO syscall — the file is exactly
+                    // cached_end long (pure append) or the write extended it
+                    // past a position no old byte ever occupied.  Before the
+                    // first write on the unit (cached_end == -1) the file may
+                    // hold old content, so the first statement still truncates.
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                } else if (_pos > 0 && _cached_end < 0) {
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                }
+                try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+                // Establish/refresh the pure-append tracker.  _pos is the
+                // real file offset after this statement (the fflush above
+                // made it observable); a later statement may take the fast
+                // path only while writes stay monotonic appends.
+                try { units().get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
+                // Mixed build: a unit opened by C++ carries a SECOND connection
+                // registered with the Fortran runtime (open_unit →
+                // register_with_fortran_runtime).  Publish the C++ write
+                // position so a later Fortran WRITE/READ on the unit continues
+                // after this record instead of overwriting it from offset 0
+                // (gap_open_fortran_write_overwrite; also applies to adopted
+                // units, whose logical position the runtime owns).
+                if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+            }
+        } else {
+            // stdout / stderr / no unit: keep the historical behavior
+            // (fflush so console output is line-visible).
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            // Check if write errors occurred
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
+        }
+#endif  // !F2C_MIXED_BUILD: deferred pure-append fast path
     }
 };
 

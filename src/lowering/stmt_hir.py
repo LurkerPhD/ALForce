@@ -1406,6 +1406,63 @@ def _hir_scalar_arr_accesses(expr, avoid_vars):
     return uniq
 
 
+def _hir_has_fullrange_section_read(expr) -> bool:
+    """True when ``expr`` reads an array FULL-RANGE section — a ranged index
+    that is a bare ``:`` with no explicit lo/hi (e.g. ``director(:, gp)`` or
+    ``xel(gp, :)``, where the ranged index is ``[None, None]`` / full).
+
+    The compound col/row ``a(:,j) += rhs`` form materializes such a section
+    read into a temporary ``arr`` (slice_proxy/raw_array_slice → per-element
+    temp) on every statement — a hot element loop pays that allocation each
+    time.  Routing the statement to the fused scalar loop instead (when the
+    RHS is a full-range section scaled by loop-invariant scalars,
+    ``a(:,j) += b(:,gp)*c``) maps the section's ranged dim onto the loop var
+    and emits one direct scalar accumulate with no temporary
+    (MITC_COVARIANT_BASIS ``G(:,3) += DIRECTOR(:,GP)*...`` — cols 1/2 already
+    fused because their additive RHS chains fell through; col 3's
+    single-product RHS matched the compound branch and materialized).
+
+    Only a FULL-RANGE (bare ``:``) RHS section is routed to the fused loop:
+    the loop var runs over the LHS column's own extent and indexes the RHS
+    section with the same 1-based var, which is correct only when the RHS
+    ranged dim covers the identical full range.  A PARTIAL RHS section
+    (``b(2:4, gp)``) has its own lo bound the loop var would not reproduce —
+    those must keep the compound/slice-proxy form, which carries the section
+    bounds correctly."""
+    from src.hir.nodes import HirArrayRef
+    found = False
+    def walk(e):
+        nonlocal found
+        if found or e is None:
+            return
+        if isinstance(e, HirArrayRef):
+            for i in e.indices:
+                if isinstance(i, (list, tuple)):
+                    # full-range ':' — hi absent (None), and lo absent OR the
+                    # literal 1.  The same bare ':' can parse as [None, None]
+                    # on the assignment LHS but [1, None] on the RHS
+                    # expression (stmt_hir _hir_bound_same comment) — both
+                    # denote the array's full dimension.
+                    hi_absent = len(i) < 2 or i[1] is None
+                    lo = i[0] if len(i) >= 1 else None
+                    lo_full = lo is None or getattr(lo, 'value', None) == 1 \
+                        or str(lo) == '1'
+                    if hi_absent and lo_full:
+                        found = True
+                        return
+            for i in e.indices:
+                walk(i)
+        elif isinstance(e, HirBinaryOp):
+            walk(e.left); walk(e.right)
+        elif isinstance(e, HirUnaryOp):
+            walk(e.operand)
+        elif isinstance(e, (list, tuple)):
+            for i in e:
+                walk(i)
+    walk(expr)
+    return found
+
+
 def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
@@ -1491,6 +1548,21 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
         # Only a DIRECT a(:,j) = a(:,j) ± X where X is the whole RHS.
         # (A longer left-associative + chain A+X+Y would need a RHS reorder
         # that is not float-safe — A[i]+(X[i]+Y[i]) != (A[i]+X[i])+Y[i].)
+        #
+        # When X itself reads an array SECTION (a(:,j) += b(:,gp)*c — a
+        # single-product RHS whose leading operand is a different array's
+        # column/row, e.g. MITC_COVARIANT_BASIS G(:,3) += DIRECTOR(:,GP)*t/2),
+        # the compound `col += <section>` materializes the section read into
+        # a temporary arr every statement (slice_proxy/raw_array_slice heap
+        # churn in the element hot loop).  Fall through to the fused scalar
+        # loop instead: the range replacer maps the section's ranged dim onto
+        # the loop var (a(:,j)+=b(:,gp)*c → a(i,j)+=b(i,gp)*c), emitting one
+        # direct accumulate with no temporary — the same win cols 1/2 get
+        # from their additive-chain RHS.  A pure-scalar X (a(:,j) += s —
+        # gap_whole_array_zero_first_only) has no ranged read → stays
+        # compound (scalar broadcast).
+        if _hir_has_fullrange_section_read(stmt.value.right):
+            return None
         scalar_dim = 1 if ri == 0 else 0
         scalar_expr = lower_expr(tgt.indices[scalar_dim], ctx)
         rhs = lower_expr(stmt.value.right, ctx)

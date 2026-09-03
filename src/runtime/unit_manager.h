@@ -2133,11 +2133,21 @@ public:
     bool can_write(int unit) {
         auto it = units_.find(unit);
         if (it == units_.end() || !it->second.is_open) return false;
-        std::string& act = it->second.action;
+        const std::string& act = it->second.action;
         if (act.empty()) return true;  // no action set → assume writable
-        std::string a;
-        for (char c : act) a += (c >= 'a' && c <= 'z') ? c - 32 : c;
-        return a != "READ";
+        // Case-insensitive "is the action READ-only?" — the only case that
+        // forbids writing.  Compare in place without building an uppercase
+        // std::string copy (can_write runs on every WRITE statement's
+        // ctor AND dtor; the old `std::string a; for ... a += ...` built
+        // and heap-allocated a string per call — to_upper_/string churn on
+        // hot F06 output paths).
+        if (act.size() != 4) return true;  // not exactly "READ" → writable
+        const char* p = act.c_str();
+        for (int i = 0; i < 4; ++i, ++p) {
+            char c = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
+            if (c != "READ"[i]) return true;  // differs from "READ" → writable
+        }
+        return false;  // action is exactly "READ" (case-insensitive) → read-only
     }
 
     // ── Access all units (for INQUIRE by filename) ──

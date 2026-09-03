@@ -594,10 +594,10 @@ find_bad_apples (find_bad_apples.py)
 | TDD 聚焦单条目 | `python3 scripts_v2/tdd_loop.py --entry <ID>` |
 | TDD 人工补录提交 | `python3 scripts_v2/tdd_loop.py --commit <ID>` |
 | TDD 重新打开条目 | `python3 scripts_v2/tdd_loop.py --reopen <ID>` |
-| EDD 增量替换(默认) | `python3 scripts_v2/edd_loop.py -c f2c_nastran95.json` |
-| EDD 恢复 | `python3 scripts_v2/edd_loop.py -c f2c_nastran95.json --resume` |
-| EDD 带自动修复 | `python3 scripts_v2/edd_loop.py -c f2c_nastran95.json --resume --fix` |
-| EDD 全部重置 | `python3 scripts_v2/edd_loop.py -c f2c_nastran95.json --reset` |
+| EDD 增量替换(默认) | `python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json` |
+| EDD 恢复 | `python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json` |
+| EDD 带自动修复 | `python3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json --fix` |
+| EDD 全部重置 | `python3 scripts_v2/edd_loop.py reset -c f2c_nastran95.json` |
 | 坏苹果二分 | `python3 scripts_v2/find_bad_apples.py -c f2c_nastran95.json` |
 | 坏苹果二分+修复 | `python3 scripts_v2/find_bad_apples.py -c f2c_nastran95.json --fix` |
 | 坏苹果全 C++ 探测 | `python3 scripts_v2/find_bad_apples.py -c f2c_nastran95.json --all-cpp` |

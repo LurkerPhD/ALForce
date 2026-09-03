@@ -51,10 +51,10 @@ pypy3 .github/skills/convert/scripts/convert_project.py \
 
 ```bash
 # Start or resume edd loop
-pypy3 scripts_v2/edd_loop.py -c f2c_nastran95.json -a edd --resume --incremental
+pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd --incremental
 
 # With auto-fix
-pypy3 scripts_v2/edd_loop.py -c f2c_nastran95.json -a edd --resume --fix -k
+pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd --fix -k
 ```
 
 | Flag | Description |

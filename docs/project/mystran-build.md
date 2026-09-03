@@ -19,7 +19,7 @@ Outputs `build_mystran/bin/mystran` — all Fortran, zero C++ contamination.
 ### Mixed Fortran/C++ (EDD Loop)
 
 ```bash
-python3 scripts_v2/edd_loop.py -c f2c_mystran.json
+python3 scripts_v2/edd_loop.py resume -c f2c_mystran.json
 ```
 
 Incrementally replaces `.f`/`.f90` files with `.cpp` from

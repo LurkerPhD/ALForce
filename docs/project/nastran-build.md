@@ -15,7 +15,7 @@ Outputs `bin/nastran` — all Fortran, zero C++ contamination.
 ### Mixed Fortran/C++ (EDD Loop)
 
 ```bash
-pypy3 scripts_v2/edd_loop.py -c f2c_nastran95.json -a edd
+pypy3 scripts_v2/edd_loop.py resume -c f2c_nastran95.json -a edd
 ```
 
 Incrementally replaces `.f` with `.cpp` files, one at a time.
@@ -25,7 +25,7 @@ State tracked in `f2c_state.json`.
 > From now on the standard regression command is:
 >
 > ```bash
-> python3 scripts_v2/edd_loop.py --mode release --resume
+> python3 scripts_v2/edd_loop.py resume --mode release 
 > ```
 >
 > `--resume` continues from the saved all-PASS state (validates the full mixed

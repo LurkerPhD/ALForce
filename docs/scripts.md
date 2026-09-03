@@ -124,7 +124,7 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 
 **Path:** `scripts_v2/edd_loop.py`
 **Purpose:** A project-level automation tool driven by **real production codebases** (e.g. NASTRAN-95). Calls deepf2c externally to incrementally replace Fortran sources in a target project with their C++ translations, one file at a time. Each replacement is verified via build + benchmark before advancing. Primary action: `prod` (1-by-1 incremental replacement). The initial bulk `f2c` conversion is handled by the `convert` skill.
-**Usage:** `python3 scripts_v2/edd_loop.py -c cfg.json [--resume] [--fix] [flags]`
+**Usage:** `python3 scripts_v2/edd_loop.py resume -c cfg.json [--fix] [flags]`
 | Flag | Effect |
 |------|--------|
 | `--config / -c JSON` | Project config (required) |

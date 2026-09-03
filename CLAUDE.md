@@ -24,7 +24,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
 | Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
 | Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
-| EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py -c <config>.json -a edd --resume` |
+| EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd` |
 | Benchmark NASTRAN | `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_exe>` |
 | Auto-TDD loop | `python3 scripts_v2/tdd_loop.py` (agent backend from `config.json["agent"]`) |
 

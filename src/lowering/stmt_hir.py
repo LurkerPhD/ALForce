@@ -1462,14 +1462,24 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
     # their fused col_proxy += (gap_whole_array_zero_first_only: the three
     # ``G(:,k) = G(:,k) + scalar*arr_scalar`` statements must stay compound).
     if isinstance(stmt.value, HirBinaryOp) and stmt.value.op in ("+", "-"):
-        # compound applies when stmt.value.left IS the target slice itself
-        if _hir_refs_same_ref(stmt.value.left, tgt):
-            pass  # direct a+X → let compound branch below handle it
-        else:
-            leftmost = stmt.value
-            while isinstance(leftmost, HirBinaryOp) and leftmost.op in ("+", "-"):
-                leftmost = leftmost.left
-            if isinstance(leftmost, HirArrayRef) and _hir_refs_same_ref(leftmost, tgt):
+        # compound applies when stmt.value.left IS the target slice itself AND
+        # the right side does not reference the target.  When the right side
+        # DOES reference the target (a(:,j) = a(:,j) - a(:,k)*s), compound is
+        # unsafe (it would read a stale a(:,k) after writing a(:,j)) — the
+        # elementwise fused loop is the correct lowering (each element reads
+        # the old a values once).  So: fuse whenever the RHS's leftmost leaf
+        # is the target slice, whether or not the whole left is the target.
+        leftmost = stmt.value
+        while isinstance(leftmost, HirBinaryOp) and leftmost.op in ("+", "-"):
+            leftmost = leftmost.left
+        if isinstance(leftmost, HirArrayRef) and _hir_refs_same_ref(leftmost, tgt):
+            # But keep the DIRECT a(:,j) = a(:,j) ± X form on compound when X
+            # does not touch the target (it is already fused via col_proxy +=)
+            # — gap_whole_array_zero_first_only requires that path.
+            if (_hir_refs_same_ref(stmt.value.left, tgt)
+                    and not _hir_refs_name(stmt.value.right, tgt_name)):
+                pass  # direct a+X → let compound branch below handle it
+            else:
                 return None
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:

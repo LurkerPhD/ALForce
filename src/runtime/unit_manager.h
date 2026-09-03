@@ -1085,6 +1085,7 @@ public:
                 if (_test) fclose(_test);
                 if (_exists) {
                     info.is_open = false;
+                    _mru_clear();
                     units_[unit] = info;
                     return false;
                 }
@@ -1140,6 +1141,7 @@ public:
         }
 
         info.is_open = true;
+        _mru_clear();
         units_[unit] = info;
 
         // Mixed build: register the connection with the Fortran runtime so
@@ -1412,6 +1414,7 @@ public:
             // inode — gfortran opens it on the lowest free fd, not fd 5).
             FILE* fp = _adopt_fortran_fd(nm);
             if (fp) {
+                _mru_clear();
                 units_[5] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[5].is_open = true;
                 return;
@@ -1438,6 +1441,7 @@ public:
             if (cand_fd >= 0) {
                 FILE* fp = _adopt_fortran_fd_fd(cand_fd);
                 if (fp) {
+                    _mru_clear();
                     units_[5] = UnitInfo{fp, _fd_path(cand_fd),
                                          "SEQUENTIAL", "FORMATTED", "OLD"};
                     units_[5].is_open = true;
@@ -1720,6 +1724,7 @@ public:
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
                               const std::string& form = "FORMATTED") {
+        _mru_clear();
         units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", form, "OLD"};
         units_[unit].is_open = true;
         units_[unit].is_adopted = true;
@@ -2087,9 +2092,12 @@ public:
     // ── Get UnitInfo reference ──
     UnitInfo& get_info(int unit) {
         static UnitInfo empty;
+        if (unit == _mru_unit && _mru_ptr) return *_mru_ptr;
         auto it = units_.find(unit);
-        if (it != units_.end()) return it->second;
-        return empty;
+        if (it == units_.end()) return empty;
+        _mru_unit = unit;
+        _mru_ptr = &it->second;
+        return it->second;
     }
 
     bool is_adopted_unit(int unit) {
@@ -2146,10 +2154,13 @@ public:
     }
 
     // ── Can write to unit? ──
+    // Routes through get_info (MRU-cached) so the per-statement ctor + dtor
+    // can_write calls on the same unit share one unit lookup with the rest
+    // of the write path, instead of each doing its own unordered_map find.
     bool can_write(int unit) {
-        auto it = units_.find(unit);
-        if (it == units_.end() || !it->second.is_open) return false;
-        const std::string& act = it->second.action;
+        UnitInfo& inf = get_info(unit);
+        if (!inf.is_open) return false;  // unknown / closed unit
+        const std::string& act = inf.action;
         if (act.empty()) return true;  // no action set → assume writable
         // Case-insensitive "is the action READ-only?" — the only case that
         // forbids writing.  Compare in place without building an uppercase
@@ -2381,6 +2392,17 @@ private:
     }
 
     std::unordered_map<int, UnitInfo> units_;
+    // Most-recently-used unit cache for get_info(): converted I/O statements
+    // query the same unit's UnitInfo several times per statement (write()
+    // factory unformatted check, ctor can_write/flush_unf_buf, dtor
+    // trunc/get_info, sync) in tight bursts — an unordered_map hash per
+    // query showed as get_info ~2-3% of hot F06-output decks.  A single-slot
+    // MRU (unit + pointer into units_) hits on consecutive same-unit queries.
+    // Invalidated on any units_ mutation (open_unit / close_unit / adopt),
+    // where rehash could move the UnitInfo object the pointer names.
+    int _mru_unit = -1;
+    UnitInfo* _mru_ptr = nullptr;
+    void _mru_clear() { _mru_unit = -1; _mru_ptr = nullptr; }
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
     // has SETTLED — the connection was adopted, or the gfortran INQUIRE
     // named a real file that could not be adopted, or the ifort fd-table

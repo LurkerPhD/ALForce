@@ -1313,6 +1313,21 @@ f2c_integer index(const fstring<N>& s, const fstring<N>& sub, bool back = false)
 template<size_t N>
 f2c_integer index(const fstring<N>& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
+    // Single-char needle: scan the fixed buffer directly (memchr) — no
+    // std::string haystack/needle heap builds.  Converted per-character
+    // string routines (TO_UPPER's INDEX(LOW, s(I:I)) where s(I:I) lowers to
+    // a 1-char std::string) call this per character.
+    if (sub[1] == '\0') {
+        if (back) {
+            for (int i = (int)N - 1; i >= 0; --i)
+                if (s.data()[i] == sub[0]) return (f2c_integer)i + 1;
+        } else {
+            const char* p = static_cast<const char*>(
+                std::memchr(s.data(), sub[0], N));
+            if (p) return (f2c_integer)(p - s.data()) + 1;
+        }
+        return 0;
+    }
     size_t sublen = std::strlen(sub);
     std::string haystack(s.data(), N);
     std::string needle(sub, sublen);
@@ -1349,28 +1364,58 @@ inline f2c_integer index(const std::string& s, char c, bool back = false) {
     return static_cast<f2c_integer>(pos + 1);
 }
 
-// Overload: fstring<N> + single char
+// Overload: fstring<N> + single char.  Non-allocating: scan the fixed
+// buffer directly (memchr) instead of heap-building a std::string haystack
+// just to call .find(char).  Converted per-char string routines (e.g.
+// TO_UPPER's INDEX(LOW, char)) call this per character — the old
+// std::string build was a heap alloc per call.
 template<size_t N>
 inline f2c_integer index(const fstring<N>& s, char c, bool back = false) {
-    std::string haystack(s.data(), N);
-    size_t pos;
-    if (back) pos = haystack.rfind(c);
-    else pos = haystack.find(c);
-    if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);
+    if (back) {
+        for (int i = (int)N - 1; i >= 0; --i)
+            if (s.data()[i] == c) return (f2c_integer)i + 1;
+    } else {
+        const char* p = static_cast<const char*>(
+            std::memchr(s.data(), c, N));
+        if (p) return (f2c_integer)(p - s.data()) + 1;
+    }
+    return 0;
 }
 
 // Overload: fstring_view + const char*
 inline f2c_integer index(const fstring_view& s, const char* sub, bool back = false) {
+    if (!sub || !*sub) return 1;
+    // Single-char needle (the overwhelmingly common case — per-character
+    // INDEX in converted string loops): scan the view's buffer directly,
+    // no std::string haystack build.
+    if (sub[1] == '\0') {
+        const size_t n = s.capacity();
+        const char* d = s.data();
+        if (back) {
+            for (int i = (int)n - 1; i >= 0; --i)
+                if (d[i] == sub[0]) return (f2c_integer)i + 1;
+        } else {
+            const char* p = static_cast<const char*>(std::memchr(d, sub[0], n));
+            if (p) return (f2c_integer)(p - d) + 1;
+        }
+        return 0;
+    }
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // Overload: fstring_view + single char (e.g. INDEX(s, ACHAR(9)) — ACHAR
-// lowers to a bare char, not a string)
+// lowers to a bare char, not a string).  Non-allocating memchr scan.
 inline f2c_integer index(const fstring_view& s, char c, bool back = false) {
-    std::string haystack(s.data(), s.capacity());
-    return index(haystack, c, back);
+    if (back) {
+        for (int i = (int)s.capacity() - 1; i >= 0; --i)
+            if (s.data()[i] == c) return (f2c_integer)i + 1;
+    } else {
+        const char* p = static_cast<const char*>(
+            std::memchr(s.data(), c, s.capacity()));
+        if (p) return (f2c_integer)(p - s.data()) + 1;
+    }
+    return 0;
 }
 
 // Overload: std::string + fixed string (e.g. a CHARACTER(1) arg).  A bare

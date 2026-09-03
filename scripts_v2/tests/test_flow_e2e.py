@@ -329,6 +329,9 @@ def test_edd_loop_advances_dependency_ready_stem_first(tmp_path, monkeypatch):
     root = tmp_path / "dummy"
     generate_dummy_project(root, n_files=40)
     ctx = _ctx(root)
+    ctx.args.all_cpp = False  # _Args defaults all_cpp=True for the
+                              # find_bad_apples tests; the EDD loop's normal
+                              # (mode=resume/reset) flow is all_cpp False.
     ctx.args.advance = 1
 
     monkeypatch.setattr(edd_mods, "edd_git_critical", lambda c: NEXT)
@@ -347,3 +350,30 @@ def test_edd_loop_advances_dependency_ready_stem_first(tmp_path, monkeypatch):
         "Source/f003.f90", "Source/f004.f90",
     }
     assert not (passed & producers)
+
+
+def test_edd_loop_allcpp_green_baseline_exits_all_pass(tmp_path, monkeypatch):
+    """mode=allcpp: every stem starts PASS, so the baseline builds +
+    benchmarks the WHOLE tree as C++.  A green full-C++ baseline is the pass
+    signal — advance_next finds no TODO stem, the loop exits, and every stem
+    stays PASS (the fast pure-C++ regression check)."""
+    root = tmp_path / "dummy"
+    generate_dummy_project(root, n_files=12)
+    ctx = _ctx(root)
+    ctx.args.all_cpp = True
+
+    monkeypatch.setattr(edd_mods, "edd_git_critical", lambda c: NEXT)
+    monkeypatch.setattr(edd_mods, "edd_prepare", lambda c: NEXT)
+    monkeypatch.setattr(
+        edd_mods.reconcile, "check_and_reconcile", lambda c: False)
+
+    sig = run_flow(ctx, edd_mods.edd_flow(ctx))
+    assert sig == EXIT
+
+    state = json.loads((root / "f2c_state.json").read_text())["stem_status"]
+    passed = {k for k, v in state.items() if v == st.STATE_PASS}
+    # allcpp on a clean dummy (every stem converts + benchmarks correctly)
+    # must leave the whole project PASS — the full-C++ regression is green.
+    assert len(passed) == len(state)
+    assert all((root / "cpp_candidates" / "Source" /
+                f"{Path(k).stem}.cpp").exists() for k in state)

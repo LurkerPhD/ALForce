@@ -119,12 +119,25 @@ def edd_ensure_candidates(ctx) -> str:
 @register
 def edd_load_state(ctx) -> str:
     ctx.stem_status = st.load_state(ctx.state_path)
-    if ctx.args.reset:
+    if ctx.args.all_cpp:
+        # mode=allcpp: a quick pure-C++ regression check.  Assume every stem
+        # is already converted (all PASS) so the baseline build+bench
+        # exercises the WHOLE tree as C++ and answers "does the full-C++
+        # state hold" in one build instead of the 1-by-1 EDD loop.  A green
+        # baseline is the pass signal; the loop then naturally exits (all
+        # PASS — no TODO stem for advance_next to pick).  A failing baseline
+        # follows the existing baseline-abort path.  Mirrors find_bad_apples'
+        # --all-cpp probe.
+        for k in list(ctx.stem_status):
+            ctx.stem_status[k] = st.STATE_PASS
+        log.action(f"mode=allcpp: all {len(ctx.stem_status)} stems → PASS "
+                   f"(full-C++ baseline)", action=Action.INFO)
+    elif ctx.args.reset:
         n = st.reset_all(ctx.stem_status)
-        log.action(f"--reset: all {n} stems → TODO", action=Action.INFO)
+        log.action(f"mode=reset: all {n} stems → TODO", action=Action.INFO)
     elif ctx.args.retry:
         n = st.reset_retry(ctx.stem_status, ctx.tuning.retry_reset_states)
-        log.action(f"--retry: reset {n} stems → TODO", action=Action.INFO)
+        log.action(f"mode=retry: reset {n} stems → TODO", action=Action.INFO)
     try:
         all_sources, stem_to_subdir = build_dependency_index(ctx)
     except ValueError as exc:

@@ -1214,9 +1214,19 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                 init_expr=_lexpr,
                 is_const=True))
         if pre:
-            # wrap: pre-decls + the nested loop(s)
+            # wrap: pre-decls + the nested loop(s) in a brace block.
+            # The hoisted __invN consts are lowering-synthesized temps (no
+            # Fortran symbol) scoped to THIS slice statement's loop, so a
+            # flat return lets dedup_cpp_var_decls' Fortran function-scoped
+            # rule drop an adjacent slice statement's same-named consts
+            # while its references bind the first statement's values
+            # (gap_hoist_collide_slice_accum: G(:,2) used dpshg(1,gp) consts
+            # instead of dpshg(2,gp)).  CppCompound is the existing C++
+            # block-scope boundary this architecture uses for statement-local
+            # synthesized code — the one dedup already resets its seen-set at.
+            from src.cpp_ir.nodes import CppCompound
             nested = _nest_slice_loops(loop_vars, inner_body)
-            return pre + nested
+            return [CppCompound(stmts=pre + nested)]
     return _nest_slice_loops(loop_vars, inner_body)
 
 

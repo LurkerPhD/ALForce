@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -496,6 +497,69 @@ inline void flush(int unit) {
     units().flush_unf_buf(unit);  // FLUSH must observe buffered records too
     FILE* fp = units().get_fp(unit);
     if (fp) fflush(fp);
+}
+
+// ── Parsed-read-format cache ──
+// READ statements with the same literal format repeat constantly (e.g.
+// fornum_ parsing "12" one digit at a time with "(I1)", or a bulk-data
+// loop re-reading with one format).  The formatted-read parse-once block
+// (BN/BZ+P-scale scan + _parse_format_specs + _parse_record_breaks) runs
+// per READ statement and is a pure function of the format text, so its
+// output is memoized here keyed by the format — the read-side analog of the
+// write format cache in write.h.  Bounded so generated/dynamic formats
+// cannot grow it without limit.
+struct ParsedReadFmt {
+    std::vector<int> r_decimals;
+    std::vector<int> spec_widths;
+    std::vector<std::string> r_specs;
+    std::vector<char> spec_record_break;
+    std::vector<int> spec_x_skip;
+    int n_specs = 0;
+    int reversion_start = 0;
+    int blank_mode = 0;
+    int scale_factor = 0;
+};
+namespace read_fmt_detail {
+    inline std::mutex& rfm_cache_mutex() { static std::mutex m; return m; }
+    inline std::unordered_map<std::string, ParsedReadFmt>& rfm_cache() {
+        static std::unordered_map<std::string, ParsedReadFmt> c; return c;
+    }
+    inline const ParsedReadFmt* rfm_find(const char* fmt) {
+        if (!fmt) return nullptr;
+        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+        auto it = rfm_cache().find(fmt);
+        if (it == rfm_cache().end()) return nullptr;
+        return &it->second;
+    }
+    inline void rfm_store(const char* fmt, ParsedReadFmt&& in) {
+        if (!fmt) return;
+        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+        if (rfm_cache().size() < 4096)
+            rfm_cache().emplace(fmt, std::move(in));
+    }
+}
+// Public cache helpers (parity with write.h's fmt_parse_cache_try_get /
+// fmt_parse_cache_find / fmt_parse_cache_store).
+inline bool read_fmt_cache_try_get(const char* fmt, ParsedReadFmt& out) {
+    if (!fmt) return false;
+    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
+    auto it = read_fmt_detail::rfm_cache().find(fmt);
+    if (it == read_fmt_detail::rfm_cache().end()) return false;
+    out = it->second;
+    return true;
+}
+inline const ParsedReadFmt* read_fmt_cache_find(const char* fmt) {
+    if (!fmt) return nullptr;
+    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
+    auto it = read_fmt_detail::rfm_cache().find(fmt);
+    if (it == read_fmt_detail::rfm_cache().end()) return nullptr;
+    return &it->second;
+}
+inline void read_fmt_cache_store(const char* fmt, const ParsedReadFmt& in) {
+    if (!fmt) return;
+    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
+    if (read_fmt_detail::rfm_cache().size() < 4096)
+        read_fmt_detail::rfm_cache().emplace(fmt, in);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1280,6 +1344,24 @@ struct read_builder {
             // (one fgets line = one Fortran formatted record)
             if (!specs_parsed) {
                 specs_parsed = true;
+                // Reuse the memoized parse for this exact format text (the
+                // read analog of the write-side format cache).  The parse is
+                // a pure function of fmt, so a hit equals re-parsing.  The
+                // builder still takes its OWN copies because consumption
+                // clears _spec_record_break flags on reversion (below) and
+                // must not disturb the shared cache entry.
+                ParsedReadFmt cached;
+                if (read_fmt_cache_try_get(fmt, cached)) {
+                    r_decimals = std::move(cached.r_decimals);
+                    _spec_widths = std::move(cached.spec_widths);
+                    r_specs = std::move(cached.r_specs);
+                    _spec_record_break = std::move(cached.spec_record_break);
+                    _spec_x_skip = std::move(cached.spec_x_skip);
+                    n_specs = cached.n_specs;
+                    _reversion_start = cached.reversion_start;
+                    _blank_mode = cached.blank_mode;
+                    _scale_factor = cached.scale_factor;
+                } else {
                 // Pre-compute BN/BZ blank mode and P-scale factor from format string
                 _blank_mode = 0;
                 _scale_factor = 0;
@@ -1330,6 +1412,20 @@ struct read_builder {
                 _parse_format_specs();
                 // Also parse record breaks from '/' in original Fortran format
                 _parse_record_breaks();
+                // Snapshot the pristine parse (pre-consumption) so later
+                // READ statements with this format skip the parse entirely.
+                ParsedReadFmt fresh;
+                fresh.r_decimals = r_decimals;
+                fresh.spec_widths = _spec_widths;
+                fresh.r_specs = r_specs;
+                fresh.spec_record_break = _spec_record_break;
+                fresh.spec_x_skip = _spec_x_skip;
+                fresh.n_specs = n_specs;
+                fresh.reversion_start = _reversion_start;
+                fresh.blank_mode = _blank_mode;
+                fresh.scale_factor = _scale_factor;
+                read_fmt_cache_store(fmt, fresh);
+                }
             }
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record

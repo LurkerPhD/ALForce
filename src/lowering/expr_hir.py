@@ -1768,13 +1768,41 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
             if lo_s is None or lo_s != hi_s:
                 return None  # multi-char span → keep substr + padded compare
             return dataclasses.replace(sr, single_char=True)
+        def _is_one_char_lit(ce: CppExpression) -> bool:
+            """True when ce is a string literal of exactly one character
+            (e.g. ``" "``, ``"$"``, ``"+"``)."""
+            if not isinstance(ce, CppStringLiteral):
+                return False
+            v = ce.value
+            # value is the quoted C++ literal; strip surrounding quotes.
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                inner = v[1:-1]
+                return len(inner) == 1 and inner not in ('\\', '"')
+            return False
         lsc = _sc(left)
         rsc = _sc(right)
         if lsc is not None and rsc is not None:
-            # Both length-1 → str_eq(char, char) (runtime operator() chars).
+            # Both length-1 substrings → str_eq(char, char).
             return CppFunctionCall(
                 name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
                 args=[lsc, rsc],
+                is_intrinsic=True,
+            )
+        # Single-char substring vs 1-char literal (s(J:J) == ' '): the
+        # substring side becomes s(J) (char); str_eq(char, " ") compares the
+        # 1-char window against the 1-char literal with correct semantics and
+        # no substr allocation.  Hot in the L1U card readers (TOKCHK/R8FLD/
+        # I4FLD checking token.substr(i,i) against ' '/'$'/'+').
+        if lsc is not None and _is_one_char_lit(right):
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[lsc, right],
+                is_intrinsic=True,
+            )
+        if _is_one_char_lit(left) and rsc is not None:
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[left, rsc],
                 is_intrinsic=True,
             )
         return CppFunctionCall(

@@ -1574,4 +1574,35 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                       [&](T& v) { v = static_cast<T>(val); });
 }
 
+// ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
+// A file-static f2c::arr stores its data in a heap Eigen::Matrix, so for a
+// static object g++ cannot keep the data pointer in registers (a store could
+// modify the object) — every element access reloads the object's members.
+// Measured 13.2G vs 3.45G instr on the NASTRAN scattered-access pattern
+// (3.8x).  fixed_arr stores elements INLINE (std::array member) so the base
+// is compile-time known → plain-C speed.  Mirrors the f2c::arr surface
+// generated code uses on SAVE arrays.  NOT for views/COMMON-overlay arrays
+// (those need f2c::arr's _view_ptr/Eigen owning) — only for fixed-size owning
+// file-scope SAVE locals.
+template<typename T, int N>
+struct fixed_arr {
+    std::array<T, N> _d{};
+    std::array<int, 1> _lb = {1};
+    fixed_arr() = default;
+    explicit fixed_arr(int) {}
+    fixed_arr(std::initializer_list<T> il) { int i = 0; for (auto v : il) if (i < N) _d[i++] = v; }
+    T& operator()(int i) { return _d[i - _lb[0]]; }
+    const T& operator()(int i) const { return _d[i - _lb[0]]; }
+    T& operator[](int i) { return _d[i]; }
+    const T& operator[](int i) const { return _d[i]; }
+    T* data() { return _d.data(); }
+    const T* data() const { return _d.data(); }
+    size_t size() const { return N; }
+    int capacity() const { return N; }
+    void setConstant(const T& v) { _d.fill(v); }
+    void fill(const T& v) { _d.fill(v); }
+    fixed_arr& operator=(const T& v) { _d.fill(v); return *this; }
+    fixed_arr& operator=(const fixed_arr& o) { _d = o._d; return *this; }
+};
+
 } // namespace f2c

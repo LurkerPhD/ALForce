@@ -1443,7 +1443,10 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         dim_args = ", ".join(gv_type.extents)
         lbs = gv_type.lower_bounds or []
         has_non_std_lb = any(lb != "1" for lb in lbs)
-        if (gv.is_static
+        import os as _os
+        _f2c_no_fixed = _os.environ.get("F2C_NO_FIXED_ARR")
+        if (_f2c_no_fixed is None
+                and gv.is_static
                 and not gv_type.is_c_array
                 and len(gv_type.extents) == 1
                 and str(gv_type.extents[0]).strip().isdigit()

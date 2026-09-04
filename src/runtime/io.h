@@ -1133,6 +1133,36 @@ struct read_builder {
         return *this;
     }
 
+    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
+    // Mirrors the f2c::arr branch above; fixed_arr exposes the same
+    // .data()/.capacity()/operator[] surface used here.
+    template<typename T, int N>
+    read_builder& operator,(f2c::fixed_arr<T, N>& arr) {
+        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (is_unformatted) {
+            _unformatted_read_marker();
+            _seek_to_record();
+            size_t _want = static_cast<size_t>(arr.capacity());
+            // Zero-size array: no-op success (see the T(&)[N] branch above).
+            if (_want == 0) return *this;
+            if (_unf_pread()) {
+                size_t _bytes = sizeof(T) * _want;
+                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _bytes) _direct_record_short();
+            } else {
+                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
+            }
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                (*this), arr[_i];
+            }
+        }
+        return *this;
+    }
+
     template<typename T>
     read_builder& operator,(T& val) {
         if (!fp) {

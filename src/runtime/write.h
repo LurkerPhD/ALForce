@@ -1598,6 +1598,18 @@ inline bool fmt_parse_cache_try_get(int mode, const char* fmt, ParsedFmt& out) {
     out = it->second;
     return true;
 }
+// Return a pointer to the cached ParsedFmt for *fmt* (or nullptr).  The
+// unordered_map is node-based and never erases, so the returned pointer
+// stays valid for the process lifetime once stored.  Callers use this to
+// reference the immutable parsed vectors without deep-copying them per
+// statement (see write_builder::_specs/_prefixes).
+inline const ParsedFmt* fmt_parse_cache_find(int mode, const char* fmt) {
+    if (!fmt) return nullptr;
+    std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
+    auto it = detail::fmt_cache().find(detail::fmt_cache_key(mode, fmt));
+    if (it == detail::fmt_cache().end()) return nullptr;
+    return &it->second;
+}
 inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in) {
     if (!fmt) return;
     std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
@@ -1633,6 +1645,18 @@ struct write_builder {
     std::string pf_full;                 // full printf format string
     std::vector<std::string> specs;      // one entry per data descriptor
     std::vector<std::string> spec_prefixes;  // literal text before each %
+    // On a format-cache hit, _cached_fmt points at the immutable cache entry
+    // and specs/spec_prefixes stay EMPTY — reads go through _specs()/_prefixes()
+    // so the per-statement vector<string> deep copy is avoided.  The cache
+    // map is node-stable (never erases), so the pointer stays valid.  Set only
+    // on the hit path; the miss path fills the owned vectors as before.
+    const ParsedFmt* _cached_fmt = nullptr;
+    const std::vector<std::string>& _specs() const {
+        return _cached_fmt ? _cached_fmt->specs : specs;
+    }
+    const std::vector<std::string>& _prefixes() const {
+        return _cached_fmt ? _cached_fmt->spec_prefixes : spec_prefixes;
+    }
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
     std::string trailing;                // literal text after last spec
@@ -2093,21 +2117,23 @@ struct write_builder {
         // Parse format once (memoized by format text — see fmt_parse_cache_*)
         if (!fmt_parsed) {
             fmt_parsed = true;
-            ParsedFmt _pf;
-            if (fmt_parse_cache_try_get(0, fmt, _pf)) {
-                pf_full = std::move(_pf.pf_full);
-                specs = std::move(_pf.specs);
-                spec_prefixes = std::move(_pf.spec_prefixes);
-                trailing = std::move(_pf.trailing);
-                _outer_prefix = std::move(_pf._outer_prefix);
-                iter_trailing = std::move(_pf.iter_trailing);
-                nspec = _pf.nspec;
-                group_break_spec = _pf.group_break_spec;
-                group_size = _pf.group_size;
-                group_start_spec = _pf.group_start_spec;
-                colon_spec = _pf.colon_spec;
-                data_spec_start = _pf.data_spec_start;
-                has_repeat_group = _pf.has_repeat_group;
+            if ((_cached_fmt = fmt_parse_cache_find(0, fmt)) != nullptr) {
+                // Cache hit: reference the immutable parsed vectors via
+                // _cached_fmt (specs/spec_prefixes read-only downstream) and
+                // copy only the scalar fields + the strings the builder may
+                // mutate (trailing/_outer_prefix/iter_trailing).  This avoids
+                // the per-statement vector<string> deep copy.
+                pf_full = _cached_fmt->pf_full;
+                trailing = _cached_fmt->trailing;
+                _outer_prefix = _cached_fmt->_outer_prefix;
+                iter_trailing = _cached_fmt->iter_trailing;
+                nspec = _cached_fmt->nspec;
+                group_break_spec = _cached_fmt->group_break_spec;
+                group_size = _cached_fmt->group_size;
+                group_start_spec = _cached_fmt->group_start_spec;
+                colon_spec = _cached_fmt->colon_spec;
+                data_spec_start = _cached_fmt->data_spec_start;
+                has_repeat_group = _cached_fmt->has_repeat_group;
             } else {
             pf_full = fortran_format_to_printf(fmt);
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
@@ -2240,16 +2266,18 @@ struct write_builder {
             // items have passed the colon point — mark colon_satisfied.
             if (colon_spec >= 0 && item_index == colon_spec)
                 colon_satisfied = true;
+            const auto& _pref = _prefixes();
+            const auto& _spc = _specs();
             if (!skip_prefix) {
-                if (item_index == 0 && !spec_prefixes[0].empty())
-                    _emit_fmt_text(fp, spec_prefixes[0].c_str());
-                else if (item_index > 0 && !spec_prefixes[item_index].empty())
-                    _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
+                if (item_index == 0 && !_pref[0].empty())
+                    _emit_fmt_text(fp, _pref[0].c_str());
+                else if (item_index > 0 && !_pref[item_index].empty())
+                    _emit_fmt_text(fp, _pref[item_index].c_str());
             } else {
                 skip_prefix = false;
             }
             _fmt_resolve_tab(fp);   // a Tn in the prefix positions THIS value
-            auto fmt_spec = specs[item_index];
+            const auto& fmt_spec = _spc[item_index];
 
             // Custom Fortran G / Z / E / D / ES / EN format markers:
             // dispatch to the shared marker formatter (single source of
@@ -2439,10 +2467,11 @@ struct write_builder {
             skip_prefix = !trailing.empty() && trailing.find_first_not_of(" \t\n\r") != std::string::npos;
             // If reverting to a group start, strip the outer prefix that should
             // only appear on the first record (e.g., '>' in '>',2(i2,i3,'_')).
+            const auto& _pref2 = _prefixes();
             if (!skip_prefix && !_outer_prefix.empty() &&
                 data_spec_start >= 0 && (size_t)data_spec_start < nspec &&
-                spec_prefixes[data_spec_start].find(_outer_prefix) == 0) {
-                std::string intra = spec_prefixes[data_spec_start].substr(_outer_prefix.length());
+                _pref2[data_spec_start].find(_outer_prefix) == 0) {
+                std::string intra = _pref2[data_spec_start].substr(_outer_prefix.length());
                 if (!intra.empty()) {
                     _emit_fmt_text(fp, intra.c_str());
                 }
@@ -3349,14 +3378,15 @@ struct write_builder {
                     // Additionally, skip the prefix if it matches iter_trailing
                     // (literal text that will be output separately), to avoid
                     // duplicating it in the destructor.
+                    const auto& _pref3 = _prefixes();
                     bool _at_group_boundary = (group_size == 0) ||
                         ((item_index - data_spec_start) % group_size == 0);
-                    if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
+                    if (_at_group_boundary && !_pref3[item_index].empty()) {
                         bool _is_iter_literal = !iter_trailing.empty() &&
-                            spec_prefixes[item_index] == iter_trailing &&
+                            _pref3[item_index] == iter_trailing &&
                             group_size > 0;
                         if (!_is_iter_literal)
-                            _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
+                            _emit_fmt_text(fp, _pref3[item_index].c_str());
                     }
                     // Output trailing text only if the group iteration is
                     // complete (consumed items = group_size when applicable,
@@ -3716,6 +3746,15 @@ struct sprintf_builder {
     // prefix (e.g. "(" in "(%2s") would defeat and fall back to a
     // NUL-terminated %s read of a non-NUL-terminated fstring.
     std::vector<std::string> spec_prefixes;
+    // Format-cache hit: reference the immutable cache entry instead of
+    // deep-copying the spec vectors per sprintf call (see write_builder).
+    const ParsedFmt* _cached_fmt = nullptr;
+    const std::vector<std::string>& _specs() const {
+        return _cached_fmt ? _cached_fmt->specs : specs;
+    }
+    const std::vector<std::string>& _prefixes() const {
+        return _cached_fmt ? _cached_fmt->spec_prefixes : spec_prefixes;
+    }
     std::string trailing;
     // Position edit descriptors (Tn/TLn/TRn): pending target column
     // (0-based, -1 = none), resolved lazily before the next emitted char.
@@ -3782,6 +3821,14 @@ struct sprintf_builder {
     void parse_format() {
         if (parsed) return;
         parsed = true;
+        if ((_cached_fmt = fmt_parse_cache_find(1, fmt)) != nullptr) {
+            // Cache hit: reference the immutable parsed vectors via
+            // _cached_fmt; copy only the scalars + trailing (which the
+            // destructor emits / may normalize).
+            nspec = _cached_fmt->nspec;
+            trailing = _cached_fmt->trailing;
+            return;
+        }
         ParsedFmt _pf;
         if (fmt_parse_cache_try_get(1, fmt, _pf)) {
             specs = std::move(_pf.specs);
@@ -3871,20 +3918,22 @@ struct sprintf_builder {
         char part[128];
         const char* spec = nullptr;
         int used_idx = 0;
+        const auto& _spc_sf = _specs();
         if (spec_idx < nspec) {
             used_idx = spec_idx;
-            spec = specs[spec_idx].c_str();
+            spec = _spc_sf[spec_idx].c_str();
             spec_idx++;
         } else {
             spec_idx = 0;
-            spec = specs[0].c_str();
+            spec = _spc_sf[0].c_str();
             spec_idx = 1;
         }
         // Emit the literal prefix that precedes this specifier.  Prefixes are
         // kept out of the spec itself (see parse_format) so the spec-based
         // dispatch below always sees a pure conversion / marker.
-        if (used_idx < (int)spec_prefixes.size() && !spec_prefixes[used_idx].empty()) {
-            _emit_sf_text(spec_prefixes[used_idx].c_str());
+        const auto& _pref_sf = _prefixes();
+        if (used_idx < (int)_pref_sf.size() && !_pref_sf[used_idx].empty()) {
+            _emit_sf_text(_pref_sf[used_idx].c_str());
         }
         _sf_resolve_tab();   // a Tn in the prefix positions THIS value
         // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]".

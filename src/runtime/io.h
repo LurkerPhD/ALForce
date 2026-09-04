@@ -532,6 +532,13 @@ struct read_builder {
     direct_read_err direct_record_error = DIRECT_READ_OK;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
+    // Internal-source mode (sscanf from an in-memory CHARACTER buffer):
+    // when _src != nullptr, formatted sequential reads come straight from
+    // the buffer instead of a FILE*.  fp stays nullptr and every FILE*-based
+    // path (direct/unformatted/adopted/list-directed-external) is bypassed.
+    const char* _src = nullptr;
+    size_t _src_len = 0;
+    size_t _src_pos = 0;                 // consumed offset into _src
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -591,6 +598,18 @@ struct read_builder {
     // ── List-directed constructor ──
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
 
+    // ── Internal-source formatted constructor ──
+    // Formatted READ from an in-memory CHARACTER buffer (the ``sscanf``
+    // helpers).  Reads the source directly into _record_buf without a
+    // FILE* — no fmemopen/fclose/fgetc per statement.  Only valid for
+    // sequential formatted reads (rec_num==0, no adoption, no unformatted);
+    // any caller needing those paths must use the FILE* constructors.
+    read_builder(const char* src, size_t len, const char* fm)
+        : fp(nullptr), fmt(fm), unit_num(0), _src(src), _src_len(len) {
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+    }
+
     // Adopted streams: start the tracked pread offset at the position the
     // Fortran runtime CURRENTLY is.  resync_adopted_read_offset() re-queries
     // the runtime's logical position (FTELL/FLUSH+ftell) so a native
@@ -624,7 +643,8 @@ struct read_builder {
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
-          _reversion_start(other._reversion_start), _pread_base(other._pread_base) {
+          _reversion_start(other._reversion_start), _pread_base(other._pread_base),
+          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
         r_decimals = std::move(other.r_decimals);
@@ -636,6 +656,8 @@ struct read_builder {
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
         other._pread_base = -1; // source must not write the offset back
+        other._src = nullptr;
+        other._src_pos = 0;
     }
     read_builder& operator=(read_builder&& other) noexcept {
         if (this != &other) {
@@ -835,6 +857,29 @@ struct read_builder {
     // length is known for binary (Hollerith A4/A8) data.
     int _read_sequential_record() {
         end_of_file = false;
+        if (_src) {
+            // Internal-source mode: copy the next record (up to newline or
+            // end of buffer) straight from _src — no FILE* stream involved.
+            // Mirror the FILE* (fmemopen) semantics: feof() becomes true
+            // once the buffer is consumed, so callers checking end_of_file
+            // (or the destructor's iostat decision) see the same exhaustion
+            // signal.  gfortran's internal-file padding overrides this to
+            // iostat=0 downstream; ifort reports EOF (-1).
+            int n = 0;
+            bool saw_nl = false;
+            while (_src_pos < _src_len && n < (int)sizeof(_record_buf) - 1) {
+                char c = _src[_src_pos++];
+                if (c == '\n') { saw_nl = true; break; }
+                _record_buf[n++] = c;
+            }
+            _record_buf[n] = '\0';
+            _record_ended_with_nl = saw_nl;
+            // EOF only when a record read attempt finds nothing left (the
+            // FILE* path's fgetc returns EOF only on a read past the end,
+            // not after consuming the final bytes of a successful record).
+            if (n == 0 && !saw_nl && _src_pos >= _src_len) end_of_file = true;
+            return n;
+        }
         if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
             // Adopted Fortran-runtime stream (dup+fdopen of the runtime's
             // fd): read via pread at a tracked offset WITHOUT moving the
@@ -894,7 +939,7 @@ struct read_builder {
     // Read and discard one record (for READ with no data items).
     // After this call, was_eof() reflects EOF status.
     void _consume_record() {
-        if (!fp) {
+        if (!fp && !_src) {
             // Unopened unit: always an error condition (not EOF)
             read_error = true;
             end_of_file = false;
@@ -917,6 +962,11 @@ struct read_builder {
                 }
             } else {
                 clearerr(fp);
+            }
+        } else if (_src) {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && end_of_file) {
+                end_of_file = true;
             }
         } else {
             _record_len = _read_sequential_record();
@@ -956,6 +1006,13 @@ struct read_builder {
                 return false;
             }
             clearerr(fp);
+        } else if (_src) {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && end_of_file) {
+                end_of_file = true;
+                iostat_ptr.assign(-1);
+                return false;
+            }
         } else {
             _record_len = _read_sequential_record();
             if (_record_len == 0 && (feof(fp) || end_of_file)) {
@@ -1072,7 +1129,7 @@ struct read_builder {
     // ── Array read (Fortran DIMENSION) ──
     template<typename T, size_t N>
     read_builder& operator,(T (&arr)[N]) {
-        if (!fp) {
+        if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
             end_of_file = false;
@@ -1108,7 +1165,7 @@ struct read_builder {
     // ── operator, for f2c::arr (Eigen-based array type, owns or view) ──
     template<typename T, int N>
     read_builder& operator,(f2c::arr<T, N>& arr) {
-        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
@@ -1138,7 +1195,7 @@ struct read_builder {
     // .data()/.capacity()/operator[] surface used here.
     template<typename T, int N>
     read_builder& operator,(f2c::fixed_arr<T, N>& arr) {
-        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
@@ -1165,8 +1222,8 @@ struct read_builder {
 
     template<typename T>
     read_builder& operator,(T& val) {
-        if (!fp) {
-            // No file attached: reading from an unopened unit.
+        if (!fp && !_src) {
+            // No file attached / no internal source: reading from an unopened unit.
             // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
             // ifort:   always → ERR= branch (read_error)
 #if defined(F2C_COMPILER_GFORTRAN)
@@ -1302,6 +1359,14 @@ struct read_builder {
                         return *this;
                     }
                     clearerr(fp);
+                } else if (_src) {
+                    _record_len = _read_sequential_record();
+                    if (_record_len == 0 && end_of_file) {
+                        // EOF: set end_of_file for was_eof() check
+                        end_of_file = true;
+                        iostat_ptr.assign(-1);
+                        return *this;
+                    }
                 } else {
                     _record_len = _read_sequential_record();
                     if (_record_len == 0 && (feof(fp) || end_of_file)) {
@@ -1697,6 +1762,36 @@ struct read_builder {
     }
 
     ~read_builder() {
+        if (_src && !fp) {
+            // Internal-source mode: no FILE* record-boundary fixup.  The
+            // iostat decision mirrors the gfortran internal-file path below:
+            // a format/field failure is a positive code, EOF after successful
+            // reads is NOT an error (records pad with spaces, PAD='YES'),
+            // and a clean read is 0.
+            if (direct_record_error != DIRECT_READ_OK) {
+#ifdef F2C_COMPILER_IFORT
+                iostat_ptr.assign(36);
+#else
+                iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
+#endif
+            } else if (read_error) {
+                iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+            } else if (end_of_file) {
+                // Internal buffer exhausted.  gfortran internal files: EOF
+                // after successful reads is NOT an error (records pad with
+                // spaces).  ifort reports EOF (-1) when a further record is
+                // requested past the buffer end.
+#if defined(F2C_COMPILER_GFORTRAN)
+                if (!read_error) iostat_ptr.assign(0);
+                else iostat_ptr.assign(-1);
+#else
+                iostat_ptr.assign(-1);
+#endif
+            } else {
+                iostat_ptr.assign(0);
+            }
+            return;
+        }
         if (fp) {
             // Capture EOF state BEFORE any fgetc/clearerr calls in the
             // destructor (those destroy the EOF flag).
@@ -2077,39 +2172,36 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt
 // Read from internal file (CHARACTER variable)
 template<size_t N>
 inline read_builder sscanf(const fstring<N>& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        // NRVO should elide the copy in C++17
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source
+        // buffer — no fmemopen/FILE*/fgetc per statement.
+        return read_builder(buf.data(), buf.capacity(), fmt);
     }
+    FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - fstring_view overload (for CHARACTER*(*) parameters)
 inline read_builder sscanf(const fstring_view& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.len(), fmt);
     }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - std::string overload (for substrings)
 inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.size(), fmt);
     }
+    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - fstring_dyn overload (automatic-length
@@ -2117,14 +2209,13 @@ inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
 // runtime-sized, space-padded).  Mirror of the fstring_view overload:
 // the declared length (len() == capacity()) is the record length.
 inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.len(), fmt);
     }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // ═══════════════════════════════════════════════════════════════

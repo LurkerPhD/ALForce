@@ -2273,39 +2273,51 @@ private:
         //   * no newline before pos at all (single-record file): the
         //     record starts at BOF.
         int fd = raw_fd ? fileno(fp) : -1;
-        long first_nl = -1;
-        long i;
-        for (i = pos - 1; i >= 0; i--) {
-            if (raw_fd) {
-                if (lseek(fd, i, SEEK_SET) < 0) return -1;
-                char c = 0;
-                if (read(fd, &c, 1) != 1) return -1;
-                if (c == '\n') { first_nl = i; break; }
-            } else {
-                fseek(fp, i, SEEK_SET);
-                int c = fgetc(fp);
-                if (c == '\n') { first_nl = i; break; }
-                if (ferror(fp)) { clearerr(fp); return -1; }
+        // Backward newline search in 4 KB windows.  The historical
+        // byte-at-a-time fseek+fgetc (resp. lseek+read) scan cost one
+        // lseek syscall per byte — glibc fseek discards the stdio buffer
+        // and lseek(2)s on every call, so scanning back over a record of
+        // length L issued L syscalls.  MYSTRAN BACKSPACEs once per bulk-
+        // data card (nextc20_ → backspace_unit), and each BACKSPACE that
+        // lands on a record boundary rewinds to the START of the preceding
+        // record (the second scan below), i.e. walks the whole ~80-byte
+        // card backward: the hemisphere deck alone burned ~827K lseeks.
+        // Read one window per chunk (1 fseek + 1 fread, or 1 pread with no
+        // offset move) and scan it in memory instead.
+        static constexpr long kRewindChunk = 4096;
+        auto scan_nl_back = [&](long from) -> long {
+            // Find the last '\n' strictly before `from`, or -1.  `from` is
+            // the exclusive upper bound of the region scanned.
+            long end = from;
+            while (end > 0) {
+                long lo = end - kRewindChunk;
+                if (lo < 0) lo = 0;
+                long len = end - lo;
+                char buf[kRewindChunk];
+                if (raw_fd) {
+                    // pread: the scan must not move the shared descriptor's
+                    // kernel offset (delegate_backspace's raw-fd path).
+                    if (pread(fd, buf, (size_t)len, lo) != (ssize_t)len) return -1;
+                } else {
+                    if (fseek(fp, lo, SEEK_SET) != 0) return -1;
+                    if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+                        clearerr(fp);
+                        return -1;
+                    }
+                }
+                for (long k = len - 1; k >= 0; --k) {
+                    if (buf[k] == '\n') return lo + k;
+                }
+                end = lo;
             }
-        }
+            return -1;
+        };
+        long first_nl = scan_nl_back(pos);
         if (first_nl < 0) return 0;  // single-record file: record starts at BOF
         if (pos == first_nl + 1) {
             // Record boundary: rewind to the start of the record just
             // consumed, i.e. just after the PRECEDING newline.
-            long second_nl = -1;
-            for (i = first_nl - 1; i >= 0; i--) {
-                if (raw_fd) {
-                    if (lseek(fd, i, SEEK_SET) < 0) return -1;
-                    char c = 0;
-                    if (read(fd, &c, 1) != 1) return -1;
-                    if (c == '\n') { second_nl = i; break; }
-                } else {
-                    fseek(fp, i, SEEK_SET);
-                    int c = fgetc(fp);
-                    if (c == '\n') { second_nl = i; break; }
-                    if (ferror(fp)) { clearerr(fp); return -1; }
-                }
-            }
+            long second_nl = scan_nl_back(first_nl);
             return second_nl + 1;  // just after the preceding newline
         }
         // Mid-record or after a newline-less final record: the current

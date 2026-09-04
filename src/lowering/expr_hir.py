@@ -1743,6 +1743,40 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     if (op in _SUBSTR_COMPARE_RUNTIME and
         (isinstance(left, CppSubstringRef) or isinstance(right, CppSubstringRef)) and
         not (getattr(left, 'is_char_array', False) or getattr(right, 'is_char_array', False))):
+        # SINGLE-CHARACTER substring operands (s(J:J)): the generic path
+        # lowers each side to ``s.substr(J, J)`` — a std::string (heap or
+        # SSO) construction per character compared.  A 1-char Fortran
+        # substring is exactly the string's J-th character, and the runtime
+        # ``fstring::operator()`` returns it by value with NO allocation.
+        # Comparing two chars never needs space-padding (both length 1), so
+        # emit ``f2c::str_eq(s(J), t(K))`` on the char operands.  Hot in
+        # MYSTRAN's ALLOCATED_MEMORY 588-entry linear scan (ARRAY_NAME(J:J)
+        # == ALLOCATED_ARRAY_NAMES(I)(J:J) per char) — thousands of substr
+        # constructions per deck eliminated.
+        import dataclasses
+        def _sc(sr: CppExpression):
+            """Return sr rewritten to the char access s(J) if it is a
+            bounded single-char substring s(J:J), else None."""
+            if not isinstance(sr, CppSubstringRef):
+                return None
+            if sr.is_char_array or sr.address_mode or sr.step is not None:
+                return None
+            if sr.lo is None or sr.hi is None or sr.single_char:
+                return None
+            lo_s = sr.lo.render() if hasattr(sr.lo, 'render') else None
+            hi_s = sr.hi.render() if hasattr(sr.hi, 'render') else None
+            if lo_s is None or lo_s != hi_s:
+                return None  # multi-char span → keep substr + padded compare
+            return dataclasses.replace(sr, single_char=True)
+        lsc = _sc(left)
+        rsc = _sc(right)
+        if lsc is not None and rsc is not None:
+            # Both length-1 → str_eq(char, char) (runtime operator() chars).
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[lsc, rsc],
+                is_intrinsic=True,
+            )
         return CppFunctionCall(
             name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
             args=[left, right],

@@ -393,6 +393,19 @@ class CppSubstringRef(CppExpression):
                                          # passes variable substrings by
                                          # reference; a temporary copy would
                                          # lose INTENT(OUT) writes).
+    single_char: bool = False            # True → render ``s(lo)`` (the runtime
+                                         # 1-based fstring::operator() char
+                                         # access, no std::string allocation)
+                                         # instead of ``s.substr(lo, hi)``.
+                                         # Set only by the string-comparison
+                                         # lowering for a 1-char substring
+                                         # s(J:J) (lo == hi): a length-1
+                                         # Fortran substring is exactly the
+                                         # J-th char, and comparing two chars
+                                         # never needs space-padding.  Never
+                                         # set for general (non-comparison)
+                                         # substring uses, where a char value
+                                         # would not be type-compatible.
 
     def __post_init__(self) -> None:
         if not self.safe_name:
@@ -459,6 +472,10 @@ class CppSubstringRef(CppExpression):
             # ``&s(lo)`` aliases it — the ABI passes variable substrings by
             # reference and the callee's fstring<N>& deref writes the parent.
             return f"&{prefix}({lo_s})"
+        if self.single_char:
+            # s(J:J) → s(J): runtime 1-based operator() char access (no
+            # std::string allocation).  Used by string-comparison lowering.
+            return f"{prefix}({lo_s})"
         if lo_s and hi_s:
             return f"{prefix}.substr({lo_s}, {hi_s})"
         elif lo_s:

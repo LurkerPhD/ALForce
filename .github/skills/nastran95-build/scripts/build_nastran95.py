@@ -166,8 +166,19 @@ def _get_flags(mode: str) -> tuple[str, str]:
             '-std=c++17', '-O0', '-fcf-protection=none', '-MMD', '-MP',
             '-fno-strict-aliasing',
         ])
-    fflags += ' -g'
-    cxxflags += ' -g' + _warn_suppress
+    # Debug info only in non-release modes.  Release NASTRAN all-C++ must
+    # NOT carry `-g`: full DWARF over 1846 generated .cpp files bloats the
+    # binary to ~1.48 GB (measured), and every benchmark test spawns the
+    # binary fresh, so the per-test process startup on that debug blob is
+    # the dominant cost — all-cpp NASTRAN benchmark ~2x pure-Fortran, while
+    # MYSTRAN (release, no -g) is at ~1.16x.  Pure debug info never affects
+    # behavior; the 998-EQUIVALENCE correctness needs -fno-strict-aliasing
+    # (kept above), not -g.
+    if mode != "release":
+        fflags += ' -g'
+        cxxflags += ' -g' + _warn_suppress
+    else:
+        cxxflags += _warn_suppress
     return fflags, cxxflags
 
 

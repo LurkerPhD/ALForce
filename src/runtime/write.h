@@ -1590,48 +1590,8 @@ namespace detail {
         return k;
     }
 }
-// Thread-local one-entry "same format as the previous statement" fast path.
-// Generated WRITE statements in element/output loops repeatedly use the SAME
-// format string literal back-to-back (e.g. one WRITE per stiffness term with
-// an identical format).  The general cache path below does a mutex +
-// unordered_map lookup keyed by a freshly heap-allocated std::string, then
-// deep-copies the ParsedFmt into the builder.  For back-to-back identical
-// formats that whole cost is waste: skip the map when the format text is
-// byte-identical to the previous statement's.  The per-thread copy of
-// ParsedFmt mirrors the map-hit cost (which already copies on every hit), so
-// this only removes the mutex + key-alloc + hash.
-//
-// The previous format is stored as an OWNED text copy (not a borrowed
-// pointer): format pointers are often short-lived mutable buffers (e.g. the
-// thread-local Hollerith decode buffer reused across statements), so
-// comparing by pointer or by dereferencing a saved pointer would read
-// overwritten content.  The owned copy costs one small string alloc per
-// STORE (once per distinct format), not per statement.
-namespace detail {
-    struct FmtLast {
-        int mode = -1;
-        std::string text;               // owned copy of the previous format text
-        ParsedFmt parsed;
-    };
-    inline FmtLast& fmt_last() { static thread_local FmtLast f; return f; }
-}
-inline bool fmt_parse_cache_try_get_fast(int mode, const char* fmt, ParsedFmt& out) {
-    if (!fmt) return false;
-    auto& L = detail::fmt_last();
-    if (L.mode != mode || L.text.empty()) return false;
-    if (L.text == fmt) { out = L.parsed; return true; }
-    return false;
-}
-inline void fmt_parse_cache_store_fast(int mode, const char* fmt, const ParsedFmt& in) {
-    if (!fmt) return;
-    auto& L = detail::fmt_last();
-    L.mode = mode;
-    L.text = fmt;
-    L.parsed = in;
-}
 inline bool fmt_parse_cache_try_get(int mode, const char* fmt, ParsedFmt& out) {
     if (!fmt) return false;
-    if (fmt_parse_cache_try_get_fast(mode, fmt, out)) return true;
     std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
     auto it = detail::fmt_cache().find(detail::fmt_cache_key(mode, fmt));
     if (it == detail::fmt_cache().end()) return false;
@@ -1640,7 +1600,6 @@ inline bool fmt_parse_cache_try_get(int mode, const char* fmt, ParsedFmt& out) {
 }
 inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in) {
     if (!fmt) return;
-    fmt_parse_cache_store_fast(mode, fmt, in);
     std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
     if (detail::fmt_cache().size() < 4096)
         detail::fmt_cache().emplace(detail::fmt_cache_key(mode, fmt), in);

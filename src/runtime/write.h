@@ -4026,6 +4026,15 @@ struct sprintf_builder {
         return *this;
     }
 
+    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::fixed_arr<T, D>& arr) {
+        for (int _i = 0; _i < arr.capacity(); ++_i) {
+            (*this), arr[_i];
+        }
+        return *this;
+    }
+
     // ── operator, for f2c::ptr_array (F90 POINTER arrays) ──
     template<typename T>
     sprintf_builder& operator,(const f2c::ptr_array<T>& parr) {

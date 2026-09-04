@@ -1443,9 +1443,16 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         dim_args = ", ".join(gv_type.extents)
         lbs = gv_type.lower_bounds or []
         has_non_std_lb = any(lb != "1" for lb in lbs)
+        # fixed_arr (inline-storage SAVE-local arrays) is OPT-IN via
+        # F2C_FIXED_ARR=1.  It delivers a large instruction-count win on
+        # NASTRAN, but blanket conversion of arrays used as I/O format specs
+        # or in output modules regresses 8 NASTRAN tests (bulk-card read
+        # path, SYSTEM FATAL IMHERE=205).  The all-arr emission is the
+        # validated-safe default; F2C_FIXED_ARR enables the experimental
+        # conversion for A/B performance work.
         import os as _os
-        _f2c_no_fixed = _os.environ.get("F2C_NO_FIXED_ARR")
-        if (_f2c_no_fixed is None
+        _f2c_fixed = _os.environ.get("F2C_FIXED_ARR")
+        if (_f2c_fixed is not None
                 and gv.is_static
                 and not gv_type.is_c_array
                 and len(gv_type.extents) == 1

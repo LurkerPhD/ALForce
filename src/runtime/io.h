@@ -1133,36 +1133,6 @@ struct read_builder {
         return *this;
     }
 
-    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
-    // Mirrors the f2c::arr branch above; fixed_arr exposes the same
-    // .data()/.capacity()/operator[] surface used here.
-    template<typename T, int N>
-    read_builder& operator,(f2c::fixed_arr<T, N>& arr) {
-        if (!fp) { read_error = true; end_of_file = false; return *this; }
-        if (is_unformatted) {
-            _unformatted_read_marker();
-            _seek_to_record();
-            size_t _want = static_cast<size_t>(arr.capacity());
-            // Zero-size array: no-op success (see the T(&)[N] branch above).
-            if (_want == 0) return *this;
-            if (_unf_pread()) {
-                size_t _bytes = sizeof(T) * _want;
-                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _bytes) _direct_record_short();
-            } else {
-                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
-                if (_got == 0) _direct_record_oob();
-                else if (_got < _want) _direct_record_short();
-            }
-        } else {
-            for (int _i = 0; _i < arr.capacity(); ++_i) {
-                (*this), arr[_i];
-            }
-        }
-        return *this;
-    }
-
     template<typename T>
     read_builder& operator,(T& val) {
         if (!fp) {
@@ -1959,58 +1929,12 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_integer> (SAVE-local format arr) ──
-template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
-            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
-}
-
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_real>).  Decode the bytes back into a format string.
 template<int N>
 inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
-            char c = bytes[bi];
-            if (c == '\0') break;
-            _fmt_buf.push_back(c);
-        }
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
-}
-
-// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
-template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -2041,24 +1965,6 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
 // by the Fortran format processor, so they are trimmed here.
 template<size_t M, int N>
 inline read_builder read(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
-    static thread_local std::string _fmt_buf;
-    _fmt_buf.clear();
-    int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
-        const f2c::fstring<M>& el = fmt_arr[ai];
-        _fmt_buf.append(el.data(), M);
-    }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
-    // Mixed build: pull the Fortran runtime's logical position before
-    // reading (see read(int, const char*) above).
-    f2c::f2c_sync_position_from_fortran(unit);
-    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
-}
-
-// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
-template<size_t M, int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();

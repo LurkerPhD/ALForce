@@ -2120,6 +2120,10 @@ public:
         return get_info(unit).is_adopted;
     }
 
+    bool registered_with_fortran(int unit) {
+        return get_info(unit).registered_with_fortran;
+    }
+
     int64_t adopted_read_offset(int unit) {
         return get_info(unit).read_offset;
     }

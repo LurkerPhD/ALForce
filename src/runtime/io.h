@@ -1832,7 +1832,8 @@ struct read_builder {
             // pread offset — their kernel offset is a prefetch position
             // and never authoritative.  The record-boundary fixup above
             // ran first, so ftell() is exactly the next record start.
-            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)) {
+            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)
+                    && units().registered_with_fortran(unit_num)) {
                 long _read_end = ftell(fp);
                 // Read-path position push (sync_read_position_to_fortran):
                 // FLUSH (discard the runtime's stale read-ahead) + FSEEK

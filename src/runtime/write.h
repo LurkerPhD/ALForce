@@ -3577,12 +3577,57 @@ inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
+// ── Hollerith format from f2c::fixed_arr<f2c_integer> ──
+// SAVE-local format arrays (fixed_arr) can serve as the format spec the
+// same way f2c::arr does; decode the packed Hollerith bytes back into a
+// format string.  Mirrors the f2c::arr<f2c_integer, N> overload above.
+template<int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_real>).  Decode the bytes back into a format string.
 template<int N>
 inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        f2c_real fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_real)];
+        std::memcpy(bytes, &fval, sizeof(f2c_real));
+        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+            char c = bytes[bi];
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
+// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+template<int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -3611,6 +3656,22 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
 // by the Fortran format processor, so they are trimmed here.
 template<size_t M, int N>
 inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        const f2c::fstring<M>& el = fmt_arr[ai];
+        _fmt_buf.append(el.data(), M);
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
+// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
+template<size_t M, int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -3959,6 +4020,15 @@ struct sprintf_builder {
     // ── operator, for f2c::arr (unified Eigen-based array type) ──
     template<typename T, int D>
     sprintf_builder& operator,(const f2c::arr<T, D>& arr) {
+        for (int _i = 0; _i < arr.capacity(); ++_i) {
+            (*this), arr[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::fixed_arr<T, D>& arr) {
         for (int _i = 0; _i < arr.capacity(); ++_i) {
             (*this), arr[_i];
         }

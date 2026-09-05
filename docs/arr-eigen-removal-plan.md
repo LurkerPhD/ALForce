@@ -1,9 +1,18 @@
-# arr 去 Eigen 重构规格 (perf-arr-inline 分支)
+# arr 视图访问加速规格 (perf-arr-inline 分支)
 
-> 2026-09-05。目标:消除 `f2c::arr` 视图访问慢的根因(Eigen `_data` 成员),
-> 使 `tests/perf/perf_gmmats_smallmatmul.f` 从 2.04x 降到 1.1x 以下,
-> 同时全 e2e 0 FAIL/0 DIFF。用户已授权去 Eigen(保留 `f2c::arr` 类包装,
-> matmul 可转 BLAS/LAPACK)。此文档供前台专注重构会话执行。
+> 2026-09-05。**范围已缩小**：实验证明 `arr.data()` 拷到局部裸指针后访问
+> = 137ms(1.40x)，Eigen 无需移除。真正慢的是 operator() 视图路径。
+> 本档从"arr 去 Eigen 重构"降级为"codegen 视图访问优化 + 残留项"。
+
+## ⚡ 2026-09-05 关键降级(先读)
+
+`arr.data()` 裸访问实验(exp_dataptr.cpp) = **137ms**，与单指针 arr2/mini_view
+相同，**且 Eigen 保留**。owning 局部 arr 热循环也快(1128 vs 1120ms vector)。
+→ **不需要去 Eigen**。修复落在 **codegen/emitter**：数组访问 lowering 对
+视图(假定形数组参数)在循环内先 `auto* d = x.data();` 再 `d[idx]` 访问，
+跳过 operator() 的每访问守卫。见 memory/gmmats-view-eigen-member-poison-experiment.md。
+
+背景:为什么视图慢(实验确证)
 
 ## 背景:为什么视图慢(实验确证)
 
@@ -92,3 +101,20 @@ C++ 侧需: `__restrict` 传播到 operator() 返回(实验未生效), 或生成
 - `memory/perf-min-repro-infra-built.md` / `perf-min-repro-strategy.md`
 - `tests/perf/perf_gmmats_smallmatmul.f` (XFAIL 注册)
 - 实验产物在 /tmp/perf_analyze2/ (cpp_arr/cpp_miniview/cpp_mv2/exp_combofix.cpp)
+
+## ✅ 2026-09-05 实际落地 (commit 48fef62d)
+
+**arr 统一指针 `_p` + `_owns`** 已实现（非 codegen、非去 Eigen）：
+- arr 加 `T* _p`（统一数据指针：owning=_data.data()，视图=_view_ptr）+ `bool _owns`
+- operator()/[]/data() 走 `_p`，owning 为罕见分支（保留负下标 sink），视图无分支
+- 所有数据位置变更点同步 `_p`（构造/resize/operator=/拷贝移动/set_ptr/_bind/bind/nullify/clear
+  + array_v2.h ~21 free-fn + array_intrinsics_v2.h cshift/eoshift/matmul/transpose/abs 结果 arr）
+- **gmmats repro 2.04x→1.36x；NASTRAN allcpp 12.4s→9.3s（1.45x）；e2e 0 DIFF**
+
+**验证纪律**（用户指示）：用 regression_test.sh 子命令 —— TEST 2 NASTRAN /
+TEST 3 MYSTRAN = `python3 scripts_v2/edd_loop.py allcpp --fresh --mode release
+-c <config>.json`，输出含纯 Fortran + 纯 C++ benchmark。不手写计时脚本。
+
+**残余到 1.1x**：gmmats 案例剩 1.36x（每迭代 C(ij) store，g++ 无 Fortran 的
+dummy 参数不 alias 假设）；NASTRAN 1.45x 需继续（格式机制等）。arr 还有
+e2e 未覆盖的路径风险，改动前删 src/runtime/common.h.gch（PCH 缓存旧头）。

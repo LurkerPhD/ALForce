@@ -6,8 +6,9 @@ C _owns/_p) live in .bss and are reloaded + re-tested per element access in
 C the inner elimination loop (da(m,l)-=da(m,i)*da(i,l)); gfortran uses a
 C flat static complex[600] with pointer induction.  Measured 2.8x on the
 C standalone kernel; in the SOL9 deck gauss2_ inflates 7% -> 16% (2.3x).
-C PERF_XFAIL   (known-slow: static owning 2-D complex array element access
-C              in a dense kernel.  Remove when ratio passes; target <=1.1x.)
+C Fixed: constant-extent numeric locals emit branch-free flat operator[]
+C (0.87x, faster than gfortran).
+C PERF_RATIO 1.1   (hard gate: ratio <= 1.1)
       PROGRAM PERF_GAUSS2_COMPLEX
       IMPLICIT NONE
       INTEGER I, NITER

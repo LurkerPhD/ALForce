@@ -1584,8 +1584,15 @@ namespace detail {
     // The write_builder and sprintf_builder parses differ for group markers
     // (\x02-\x07: write_builder treats them as group boundaries, sprintf
     // as literal text), so the cache key carries the parse mode.
-    inline std::string fmt_cache_key(int mode, const char* fmt) {
-        std::string k; k.reserve(24);
+    // fmt_parse_cache_find runs once per WRITE statement (each write_builder
+    // does exactly one lookup on first value), so building a fresh heap
+    // std::string key every statement costs one malloc+free per statement
+    // (measured: 31 B/statement in a 400k-WRITE formatted-output repro).  A
+    // thread_local scratch buffer reused across lookups removes that: the
+    // key is only needed transiently inside the map find/emplace.
+    inline std::string& fmt_cache_key(int mode, const char* fmt) {
+        thread_local std::string k;
+        k.clear();
         k += char('0' + mode); k += '\n'; k += fmt ? fmt : "";
         return k;
     }
@@ -1970,23 +1977,45 @@ struct write_builder {
     // No leading blank is added for positive values.
     // If the signed representation exceeds w, output w asterisks.
     static void _write_fortran_real(FILE* fp, const char* fmt_spec, double val) {
+        // Parse the printf-style spec (e.g. "%8.3f") inline — this runs once
+        // per VALUE (write_one_fmt dispatches here for every Fw.d real), so a
+        // full sscanf() on the cached spec string is measurable overhead (the
+        // spec text is identical every time).  A hand digit scan mirrors
+        // _write_fortran_int below and avoids the libc scanf machinery.
         int w = 0, d = 6;
         if (fmt_spec && fmt_spec[0] == '%') {
-            sscanf(fmt_spec, "%%%d.%df", &w, &d);
-            if (w == 0) sscanf(fmt_spec, "%%%df", &w);
+            const char* p = fmt_spec + 1;
+            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+            if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         if (w <= 0) w = 12;
         if (d < 0) d = 6;
-        // Format using printf's limited format to get the digits
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "%.*f", d, val);
-        int n = (int)std::strlen(buf);
-        if (n > w) {
-            for (int i = 0; i < w; i++) fputc('*', fp);
+        char buf[160];
+        if (w >= (int)sizeof(buf)) {
+            // Very wide field: the padded output cannot fit the stack buffer.
+            // Format the digits only (%.*f is bounded by the digit count) and
+            // emit the leading-space padding separately — no width bound.
+            int n = std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+            if (n < 0) return;
+            if (n > w) {
+                for (int i = 0; i < w; i++) fputc('*', fp);
+            } else {
+                for (int i = n; i < w; i++) fputc(' ', fp);
+                fwrite(buf, 1, (size_t)n, fp);
+            }
         } else {
-            // Right-justify with leading spaces: pad = w - n
-            for (int i = n; i < w; i++) fputc(' ', fp);
-            fputs(buf, fp);
+            // Common case: "%*.*f" right-justifies with leading spaces in one
+            // call (the Fortran Fw.d rule), producing the whole field, so the
+            // pad-then-digits two-step collapses into one snprintf + one
+            // fwrite.  snprintf returns the would-be length; overflow (n > w)
+            // means Fortran's w-asterisk field.
+            int n = std::snprintf(buf, sizeof(buf), "%*.*f", w, d, val);
+            if (n < 0) return;
+            if (n > w) {
+                for (int i = 0; i < w; i++) fputc('*', fp);
+            } else {
+                fwrite(buf, 1, (size_t)n, fp);
+            }
         }
     }
 

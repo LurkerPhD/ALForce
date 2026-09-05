@@ -103,7 +103,14 @@ python3 scripts_v2/test_perf.py [--max-ratio 1.1] [--runs 5] [name_filter]
   on a 2.03x case).
 - Verdict: ratio `<= limit` → PASS, else FAIL. `limit` = per-case `C PERF_RATIO`
   header override, else `--max-ratio` (default **1.1**, adjustable anytime).
-- Exit non-zero if any case FAILs or errors → usable as a CI gate.
+- **XFAIL registration**: a case whose header carries `C PERF_XFAIL` is a
+  *registered known-slow repro* — it reports XFAIL (does not fail the suite)
+  until its ratio passes. **Remove the marker the moment the ratio passes**;
+  it then becomes a hard ratio gate. This lets a newly-extracted repro be
+  committed into `tests/perf/` and wired into `regression_test.sh` (TEST 4)
+  without blocking the correctness gates while it awaits its fix.
+- Exit non-zero if any non-XFAIL case FAILs or XPASSes (XPASS = marker should
+  have been removed) or errors → usable as a CI gate.
 
 ## Golden deck perf (final acceptance)
 

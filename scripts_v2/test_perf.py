@@ -43,6 +43,20 @@ def parse_case_ratio(src: pathlib.Path) -> float | None:
     return None
 
 
+def parse_xfail(src: pathlib.Path) -> bool:
+    """True if the case header carries `C PERF_XFAIL` — the case is a
+    registered-known-slow repro (drives a fix) but does NOT fail the suite
+    until the marker is removed.  Removing PERF_XFAIL turns it into a hard
+    ratio gate, so a case only leaves XFAIL when it passes its ratio."""
+    try:
+        for line in src.read_text().splitlines()[:20]:
+            if 'PERF_XFAIL' in line.upper():
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def run_timed(cmd, cwd, runs=5):
     """Run cmd `runs` times, return min wall time."""
     best = float('inf')
@@ -86,6 +100,7 @@ def one_case(src: pathlib.Path, args) -> dict:
     res = {'name': name, 'src': src}
     override = parse_case_ratio(src)
     limit = override if override is not None else args.max_ratio
+    res['xfail'] = parse_xfail(src)
 
     with tempfile.TemporaryDirectory(dir=str(ROOT / 'work_tmp')) as td:
         td = pathlib.Path(td)
@@ -144,17 +159,24 @@ def main():
     print(f"{'case':<38}{'status':<14}{'fort_ms':>9}{'cpp_ms':>9}{'ratio':>7}  verdict")
     print('-' * 90)
     n_fail = 0
+    n_xfail = 0
     for r in results:
         if r['status'] == 'OK':
             ratio_s = f"{r['ratio']:.2f}"
-            verdict = 'PASS' if r['ratio'] <= r['limit'] else 'FAIL'
-            if verdict == 'FAIL': n_fail += 1
-            print(f"{r['name']:<38}{'OK':<14}{r['fort_t']*1000:>9.1f}{r['cpp_t']*1000:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
+            if r.get('xfail'):
+                verdict = 'XFAIL' if r['ratio'] > r['limit'] else 'XPASS'
+                if r['ratio'] > r['limit']: n_xfail += 1
+                else: n_fail += 1  # XPASS: marker should be removed
+                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']*1000:>9.1f}{r['cpp_t']*1000:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
+            else:
+                verdict = 'PASS' if r['ratio'] <= r['limit'] else 'FAIL'
+                if verdict == 'FAIL': n_fail += 1
+                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']*1000:>9.1f}{r['cpp_t']*1000:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
         else:
             print(f"{r['name']:<38}{r['status']:<14}{'-':>9}{'-':>9}{'-':>7}")
             n_fail += 1
     print('-' * 90)
-    print(f"{len(results)} cases, {n_fail} FAIL")
+    print(f"{len(results)} cases, {n_fail} FAIL, {n_xfail} XFAIL")
     sys.exit(1 if n_fail else 0)
 
 

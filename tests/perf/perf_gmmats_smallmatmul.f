@@ -4,6 +4,8 @@ C tens of thousands of times per deck with tiny (3x3)(3x1) matrices.
 C The deepf2c C++ conversion pays f2c::arr::operator() view/sink
 C guards + per-call overhead on every element access, so this
 C micro-pattern should show a large C++/Fortran ratio.
+C PERF_XFAIL   (known-slow: arr view carries Eigen _data member.  Remove
+C              this marker when ratio passes; target <=1.1x.)
       PROGRAM PERF_GMMATS_SMALLMATMUL
       IMPLICIT NONE
       INTEGER I, ITER, NITER

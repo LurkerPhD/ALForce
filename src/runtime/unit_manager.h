@@ -1300,9 +1300,9 @@ public:
     // READ or formatted WRITE on the same unit — calls this so no record
     // is stranded in user memory.
     void flush_unf_buf(int unit) {
-        auto it = units_.find(unit);
-        if (it == units_.end() || !it->second.is_open) return;
-        UnitInfo& info = it->second;
+        UnitInfo* _inf = _find_info_ptr(unit);
+        if (!_inf || !_inf->is_open) return;
+        UnitInfo& info = *_inf;
         if (info.unf_buf.empty()) return;
         // A record is mid-assembly (nested I/O on this unit inside a WRITE
         // item list): never land a half record.  Skip; the outer builder
@@ -1345,27 +1345,27 @@ public:
 
     // ── Get FILE* ──
     FILE* get_fp(int unit) {
-        auto it = units_.find(unit);
-        if (it != units_.end() && it->second.is_open) {
+        UnitInfo* _inf = _find_info_ptr(unit);
+        if (_inf && _inf->is_open) {
             // Special handling: Fortran may have redirected standard units
             // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
             // unit whose current connection is still the preconnected stream
             // (not yet redirected) is re-synced with the Fortran runtime so
             // a later OPEN(UNIT=N, FILE=...) is observed.
-            if (is_preconnected(unit, it->second.fp)) {
+            if (is_preconnected(unit, _inf->fp)) {
                 // The input preconnected stream (stdin) carries Fortran
                 // read-ahead state that needs its own sync path; other
                 // preconnected units use the generic sync.
-                if (it->second.fp == stdin)
+                if (_inf->fp == stdin)
                     _sync_fortran_stdin();
                 else
                     _sync_fortran_unit(unit);
                 // Re-check after sync
-                it = units_.find(unit);
-                if (it != units_.end() && it->second.is_open)
-                    return it->second.fp;
+                _inf = _find_info_ptr(unit);
+                if (_inf && _inf->is_open)
+                    return _inf->fp;
             }
-            return it->second.fp;
+            return _inf->fp;
         }
         // Unit unknown to the C++ UnitManager: it may have been opened by
         // the Fortran runtime (mixed build — Fortran main OPENs a unit,
@@ -1374,9 +1374,9 @@ public:
         // f2c::write(7, ...) reaches the same file the Fortran side owns.
         // Returns nullptr when the unit is genuinely not connected.
         _sync_fortran_unit(unit);
-        it = units_.find(unit);
-        if (it != units_.end() && it->second.is_open)
-            return it->second.fp;
+        _inf = _find_info_ptr(unit);
+        if (_inf && _inf->is_open)
+            return _inf->fp;
         return nullptr;
     }
 
@@ -2114,6 +2114,22 @@ public:
         _mru_unit = unit;
         _mru_ptr = &it->second;
         return it->second;
+    }
+
+    // MRU-aware lookup returning a pointer (nullptr when absent).  Hot paths
+    // that only need the pointer (get_fp / flush_unf_buf) share the single
+    // cached lookup instead of each doing their own unordered_map find —
+    // a formatted WRITE to the same unit does 3+ finds per statement
+    // otherwise (the write factory get_fp, the ctor flush_unf_buf).  The
+    // map is never mutated without _mru_clear() first, so _mru_ptr stays
+    // valid between calls.
+    UnitInfo* _find_info_ptr(int unit) {
+        if (unit == _mru_unit && _mru_ptr) return _mru_ptr;
+        auto it = units_.find(unit);
+        if (it == units_.end()) return nullptr;
+        _mru_unit = unit;
+        _mru_ptr = &it->second;
+        return _mru_ptr;
     }
 
     bool is_adopted_unit(int unit) {

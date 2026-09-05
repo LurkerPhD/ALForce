@@ -4,8 +4,8 @@ C format strings via WRITE(6,'(...)') with NO data values.  deepf2c lowers each
 C to a write_builder whose no-data path (write.h _fmt_no_data) runs a FULL
 C fortran_format_to_printf + a second string-strip pass even when the format is
 C pure literal text.  gfortran compiles the literal to a single stream write.
-C PERF_XFAIL   (known-slow: literal-only WRITE no-data path.  Remove when
-C              ratio passes; target <=1.1x.)
+C Fixed: memoized no-data literal output + bulk emit (1.87x -> 1.07x).
+C PERF_RATIO 1.1   (hard gate — ratio must stay <= 1.1)
       PROGRAM PERF_LITERAL_WRITE
       IMPLICIT NONE
       INTEGER I, NITER

@@ -153,6 +153,12 @@ def _get_flags(mode: str) -> tuple[str, str]:
         cxxflags = ' '.join([
             '-std=c++17', '-O2', '-fcf-protection=none', '-MMD', '-MP',
             '-fno-strict-aliasing',
+            # g++ distributes runtime-bounded zero loops into memset calls
+            # (gfortran inlines); for small per-call clears in numeric kernels
+            # the call is overhead (perf_gmmats repro 1.37x -> 1.17x).  The
+            # loop and memset are semantically identical stores, so this only
+            # changes lowering, never results.
+            '-fno-tree-loop-distribute-patterns',
         ])
     else:  # debug
         fflags = ' '.join([

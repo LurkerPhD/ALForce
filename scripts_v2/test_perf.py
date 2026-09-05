@@ -25,8 +25,11 @@ FFLAGS = ('-O2 -w -fno-range-check -fno-automatic -fcray-pointer '
           '-finit-local-zero -fallow-argument-mismatch -fallow-invalid-boz '
           '-fno-tree-copy-prop -fno-tree-dominator-opts -fno-tree-dse '
           '-fno-tree-fre -fno-code-hoisting -fno-tree-pre').split()
+# -fno-tree-loop-distribute-patterns: g++ turns runtime-bounded zero loops
+# into memset calls (gfortran inlines).  Keep perf cases on the same C++
+# flags as the NASTRAN release build (build_nastran95.py).
 CXXFLAGS = ('-std=c++17 -O2 -fcf-protection=none -fno-strict-aliasing '
-            '-w').split()
+            '-fno-tree-loop-distribute-patterns -w').split()
 
 
 def parse_case_ratio(src: pathlib.Path) -> float | None:

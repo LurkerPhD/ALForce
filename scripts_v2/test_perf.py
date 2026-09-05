@@ -102,6 +102,8 @@ def one_case(src: pathlib.Path, args) -> dict:
     limit = override if override is not None else args.max_ratio
     res['xfail'] = parse_xfail(src)
 
+    # work_tmp/ may be absent after a regression run that purged build dirs.
+    (ROOT / 'work_tmp').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(ROOT / 'work_tmp')) as td:
         td = pathlib.Path(td)
         # ── Fortran compile+run ──

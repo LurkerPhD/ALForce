@@ -1,0 +1,25 @@
+C PERF_REPRO: MYSTRAN-style verbose pure-literal formatted WRITE (no data list).
+C Origin: MYSTRAN CORD_PROC/GP_FORCE_BALANCE write many giant literal-only
+C format strings via WRITE(6,'(...)') with NO data values.  deepf2c lowers each
+C to a write_builder whose no-data path (write.h _fmt_no_data) runs a FULL
+C fortran_format_to_printf + a second string-strip pass even when the format is
+C pure literal text.  gfortran compiles the literal to a single stream write.
+C PERF_XFAIL   (known-slow: literal-only WRITE no-data path.  Remove when
+C              ratio passes; target <=1.1x.)
+      PROGRAM PERF_LITERAL_WRITE
+      IMPLICIT NONE
+      INTEGER I, NITER
+      REAL R
+      NITER = 20000
+      OPEN(UNIT=10, STATUS='SCRATCH')
+      DO I = 1, NITER
+        WRITE(10,'(" Phase 3: coord system data logic:")')
+        WRITE(10,'("  (1) final ref to the basic system")')
+        WRITE(10,'("  (2) no circular references")')
+        WRITE(10,'(" Array RCORD cols 1-3 3 ref points")')
+        R = REAL(I)
+        WRITE(10,'("  For system ",I8," pt A is:",3ES14.6)')
+     1  I, R, R*2.0, R*3.0
+      ENDDO
+      CLOSE(UNIT=10)
+      END

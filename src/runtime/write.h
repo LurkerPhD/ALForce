@@ -3952,8 +3952,9 @@ struct sprintf_builder {
         }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's')
+            // Direct pointer test (no std::string copy): is spec "%s"-shaped?
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's')
                 snprintf(part, sizeof(part), "%c", val);
             else
                 snprintf(part, sizeof(part), spec, val);
@@ -3962,11 +3963,11 @@ struct sprintf_builder {
             // snprintf %s right-justifies and stops at NUL, which is wrong for
             // Fortran A format (width-based, preserves NUL bytes embedded in the
             // character array).
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
                 int w = 0;
-                for (size_t i = 1; i + 1 < s.size(); i++) {
-                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
                 }
                 if (w <= 0) w = (int)val.capacity();
                 if (w < (int)val.capacity()) {
@@ -3993,11 +3994,11 @@ struct sprintf_builder {
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
             // A format (%Ns) for non-string types: reinterpret bytes as chars
             // (Fortran A format treats raw bytes of numeric values as characters)
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
                 int w = 0;
-                for (size_t i = 1; i + 1 < s.size(); i++) {
-                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
                 }
                 if (w <= 0) w = (int)sizeof(T);
                 // Fortran A format: when the format width is smaller than the

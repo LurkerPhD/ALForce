@@ -55,6 +55,7 @@ def _collect_var_refs(node, out: Set[str]) -> None:
     """
     from src.cpp_ir.expressions import (
         CppVariableRef, CppArrayRef, CppFortranArrayRef, CppMemberAccess,
+        CppLiteral,
     )
     from src.cpp_ir.nodes import CppFor
     import dataclasses
@@ -63,6 +64,20 @@ def _collect_var_refs(node, out: Set[str]) -> None:
     if isinstance(node, (CppVariableRef, CppArrayRef, CppFortranArrayRef)):
         if node.name:
             out.add(node.name.lower())
+        # CppArrayRef indices may be CppLiteral raw strings (the flat
+        # ``name[(j-1)*rows+(i-1)]`` form emitted for constant-extent
+        # numeric arrays) — the dataclass walk skips str fields, so scan the
+        # rendered index text for the identifiers it references (e.g. ``ny``
+        # inside ``(ny - 1)``).  Without this, the ENTRY unused-declaration
+        # sweep prunes a variable that only appears inside such a flattened
+        # index, breaking the build (xpolck xfilps ``ny``).
+        if isinstance(node, CppArrayRef):
+            for _ix in node.indices:
+                if isinstance(_ix, CppLiteral) and _ix.value:
+                    for _m in re.finditer(r"[A-Za-z_]\w*", str(_ix.value)):
+                        out.add(_m.group(0).lower())
+                elif _ix is not None:
+                    _collect_var_refs(_ix, out)
     if isinstance(node, CppFor):
         # DO-loop bounds/step referencing variables (DO i = lo, hi, s) live
         # in the raw init/incr fragment strings ("i = lo", "i += s") — the

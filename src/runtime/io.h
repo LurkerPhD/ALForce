@@ -537,17 +537,67 @@ namespace read_fmt_detail {
         if (rfm_cache().size() < 4096)
             rfm_cache().emplace(fmt, std::move(in));
     }
+    // Cheap "does this format contain any data edit descriptor?" predicate.
+    // The destructor's record-boundary fixup needs this per READ statement to
+    // decide "empty format → the READ consumed a whole record" from "data
+    // format → probe for mid-record stop".  Doing it via
+    // fortran_format_to_scanf(fmt).empty() re-ran the whole string-building
+    // translation every statement (a top cost on format-heavy decks), so it
+    // is memoized here alongside the parse cache.
+    inline std::unordered_map<std::string, bool>& rfm_dataless() {
+        static std::unordered_map<std::string, bool> c; return c;
+    }
+    inline bool fmt_is_dataless(const char* fmt) {
+        if (!fmt) return true;
+        {
+            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+            auto it = rfm_dataless().find(fmt);
+            if (it != rfm_dataless().end()) return it->second;
+        }
+        // Scan the Fortran format for a data edit descriptor — the exact set
+        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G; note Z is
+        // NOT handled there and falls through to "no spec", so a Z-only
+        // format currently counts as data-less for the empty-format decision
+        // and must stay that way here to preserve behavior).  Everything else
+        // (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is not data, so a
+        // format with only those reads no values (its READ merely advances a
+        // record).
+        bool has_data = false;
+        const char* p = fmt;
+        if (*p == '(') p++;
+        while (*p && *p != ')') {
+            while (*p == ' ') p++;
+            if (!*p || *p == ')') break;
+            if (*p == ',' || *p == '/' || *p == ':' || *p == '$') { p++; continue; }
+            if (*p == '\'' || *p == '"') {           // hollerith / literal text
+                char q = *p++; while (*p && *p != q) p++;
+                if (*p) p++;
+                continue;
+            }
+            // Optional sign then repeat count, then the descriptor letter.
+            if (*p == '+' || *p == '-') p++;
+            while (*p >= '0' && *p <= '9') p++;
+            if (!*p || *p == ')' || *p == ',') break;
+            char c = (char)toupper((unsigned char)*p);
+            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
+                c == 'A' || c == 'L' || c == 'G') {
+                has_data = true;
+                break;
+            }
+            p++;  // X/H/T/P/BN/BZ/Z/unknown — not data, continue
+        }
+        {
+            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+            if (rfm_dataless().size() < 4096)
+                rfm_dataless().emplace(fmt, !has_data);
+        }
+        return !has_data;
+    }
 }
-// Public cache helpers (parity with write.h's fmt_parse_cache_try_get /
-// fmt_parse_cache_find / fmt_parse_cache_store).
-inline bool read_fmt_cache_try_get(const char* fmt, ParsedReadFmt& out) {
-    if (!fmt) return false;
-    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
-    auto it = read_fmt_detail::rfm_cache().find(fmt);
-    if (it == read_fmt_detail::rfm_cache().end()) return false;
-    out = it->second;
-    return true;
-}
+// Public cache helpers (parity with write.h's fmt_parse_cache_find /
+// fmt_parse_cache_store).  No try_get variant: a cache hit must alias the
+// node-stable entry (never deep-copy its vectors) — see the _cached_rfmt
+// accessors in read_builder.
 inline const ParsedReadFmt* read_fmt_cache_find(const char* fmt) {
     if (!fmt) return nullptr;
     std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
@@ -620,6 +670,28 @@ struct read_builder {
     // processing resumes at the start of the innermost format group (not the
     // format start).  Populated by _parse_record_breaks().
     int _reversion_start = 0;
+
+    // ── Format-cache alias (read analog of write_builder::_cached_fmt) ──
+    // On a format-cache hit this points at the immutable cache entry and the
+    // four read-only spec vectors below (r_decimals, _spec_widths, r_specs,
+    // _spec_x_skip) stay EMPTY — the accessors return the cached node's
+    // vectors instead.  Only _spec_record_break is copied per-builder because
+    // consumption clears its flags at reversion (must not disturb the shared
+    // entry).  Node-stable: the cache never erases, so the pointer stays
+    // valid for the process lifetime once stored.
+    const ParsedReadFmt* _cached_rfmt = nullptr;
+    const std::vector<int>& _r_decimals() const {
+        return _cached_rfmt ? _cached_rfmt->r_decimals : r_decimals;
+    }
+    const std::vector<int>& _r_widths() const {
+        return _cached_rfmt ? _cached_rfmt->spec_widths : _spec_widths;
+    }
+    const std::vector<std::string>& _r_specs() const {
+        return _cached_rfmt ? _cached_rfmt->r_specs : r_specs;
+    }
+    const std::vector<int>& _r_xskip() const {
+        return _cached_rfmt ? _cached_rfmt->spec_x_skip : _spec_x_skip;
+    }
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -708,6 +780,7 @@ struct read_builder {
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
           _reversion_start(other._reversion_start), _pread_base(other._pread_base),
+          _cached_rfmt(other._cached_rfmt),
           _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
@@ -716,6 +789,7 @@ struct read_builder {
         _spec_record_break = std::move(other._spec_record_break);
         _spec_x_skip = std::move(other._spec_x_skip);
         other.n_specs = 0;  // source is moved-from: spec vectors are empty
+        other._cached_rfmt = nullptr;
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
@@ -749,6 +823,8 @@ struct read_builder {
             _reversion_start = other._reversion_start;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
+            _cached_rfmt = other._cached_rfmt;
+            other._cached_rfmt = nullptr;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
             r_decimals = std::move(other.r_decimals);
@@ -1346,21 +1422,18 @@ struct read_builder {
                 specs_parsed = true;
                 // Reuse the memoized parse for this exact format text (the
                 // read analog of the write-side format cache).  The parse is
-                // a pure function of fmt, so a hit equals re-parsing.  The
-                // builder still takes its OWN copies because consumption
-                // clears _spec_record_break flags on reversion (below) and
-                // must not disturb the shared cache entry.
-                ParsedReadFmt cached;
-                if (read_fmt_cache_try_get(fmt, cached)) {
-                    r_decimals = std::move(cached.r_decimals);
-                    _spec_widths = std::move(cached.spec_widths);
-                    r_specs = std::move(cached.r_specs);
-                    _spec_record_break = std::move(cached.spec_record_break);
-                    _spec_x_skip = std::move(cached.spec_x_skip);
-                    n_specs = cached.n_specs;
-                    _reversion_start = cached.reversion_start;
-                    _blank_mode = cached.blank_mode;
-                    _scale_factor = cached.scale_factor;
+                // a pure function of fmt, so a hit equals re-parsing.  On a
+                // hit, alias the cache node's READ-ONLY spec vectors via
+                // _cached_rfmt (no per-statement vector<string> deep copy);
+                // only _spec_record_break is copied because consumption
+                // clears its flags at reversion (must not disturb the shared
+                // entry).
+                if ((_cached_rfmt = read_fmt_cache_find(fmt)) != nullptr) {
+                    _spec_record_break = _cached_rfmt->spec_record_break;
+                    n_specs = _cached_rfmt->n_specs;
+                    _reversion_start = _cached_rfmt->reversion_start;
+                    _blank_mode = _cached_rfmt->blank_mode;
+                    _scale_factor = _cached_rfmt->scale_factor;
                 } else {
                 // Pre-compute BN/BZ blank mode and P-scale factor from format string
                 _blank_mode = 0;
@@ -1524,7 +1597,7 @@ struct read_builder {
             // Read the next value
             if (item_index < n_specs) {
                 // Apply X-editing skip accumulated before this spec (1X, 3X, ...)
-                _record_offset += _spec_x_skip[item_index];
+                _record_offset += _r_xskip()[item_index];
                 if constexpr (is_fstring<T>::value) {
                     // A format: Fortran reads w characters from the record.
                     // If the record has fewer than w characters (and PAD='YES',
@@ -1532,7 +1605,7 @@ struct read_builder {
                     // fill w characters. Then:
                     //   w <= len(variable): left-justify, pad remainder with spaces
                     //   w >  len(variable): take rightmost len(variable) chars
-                    int w = _spec_widths[item_index];
+                    int w = _r_widths()[item_index];
                     int cap = (int)val.capacity();
                     if (w <= 0) w = cap;
                     int avail = std::max(0, _record_len - _record_offset);
@@ -1575,13 +1648,13 @@ struct read_builder {
                     // Check r_specs[item_index]: if it ends in 'c' or 's', it's A format.
                     bool is_a_format = false;
                     {
-                        const std::string& sp = r_specs[item_index];
+                        const std::string& sp = _r_specs()[item_index];
                         if (!sp.empty()) {
                             char last = sp.back();
                             is_a_format = (last == 'c' || last == 's');
                         }
                     }
-                    int w = _spec_widths[item_index];
+                    int w = _r_widths()[item_index];
                     if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
                     // avail derives from the tracked record length (_record_len),
                     // which counts NUL bytes — no strlen fallback needed.
@@ -1768,10 +1841,10 @@ struct read_builder {
                             n = 1;
                             _record_offset += w;
                             // Apply d-scaling only if no explicit decimal point
-                            if (!has_decimal && r_decimals[item_index] > 0) {
+                            if (!has_decimal && _r_decimals()[item_index] > 0) {
                                 double dval = static_cast<double>(val);
                                 double scale = 1.0;
-                                for (int _i = 0; _i < r_decimals[item_index]; _i++)
+                                for (int _i = 0; _i < _r_decimals()[item_index]; _i++)
                                     scale *= 10.0;
                                 val = static_cast<T>(dval / scale);
                             }
@@ -1917,8 +1990,7 @@ struct read_builder {
                     return;
                 }
                 // For empty-format READ (just advance record), consume until newline
-                std::string sf = fortran_format_to_scanf(fmt);
-                if (sf.empty()) {
+                if (read_fmt_detail::fmt_is_dataless(fmt)) {
                     int c;
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                     clearerr(fp);

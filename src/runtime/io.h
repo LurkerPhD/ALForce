@@ -1041,13 +1041,22 @@ struct read_builder {
             // 1011 NO CEND ENTRY).  pread reads at a tracked offset; the
             // fd offset stays exactly where the Fortran runtime left it.
             bool saw_nl = false;
+            // Read the record in ONE pread (up to the buffer size), then scan
+            // the chunk for the newline.  The earlier per-byte pread loop did
+            // a syscall PER CHARACTER — a 56K-syscall storm on bulk-data decks
+            // (measured: NASTRAN D06 input read = 56,214 one-byte read()
+            // syscalls vs Fortran's 3,580 total).  pread never moves the
+            // shared kernel offset, so the adopted-stream contract holds.
             int n = 0;
-            while (n < (int)sizeof(_record_buf) - 1) {
-                char c;
-                ssize_t r = pread(fd, &c, 1, off + n);
-                if (r <= 0) break;
-                if (c == '\n') { saw_nl = true; break; }
-                _record_buf[n++] = (char)c;
+            if (off >= 0) {
+                ssize_t want = (ssize_t)sizeof(_record_buf) - 1;
+                ssize_t got = pread(fd, _record_buf, (size_t)want, off);
+                if (got > 0) {
+                    for (ssize_t i = 0; i < got; ++i) {
+                        if (_record_buf[i] == '\n') { saw_nl = true; n = (int)i; break; }
+                        n = (int)i + 1;
+                    }
+                }
             }
             _record_buf[n] = '\0';
             _record_ended_with_nl = saw_nl;

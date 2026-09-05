@@ -60,42 +60,89 @@ def parse_xfail(src: pathlib.Path) -> bool:
     return False
 
 
-def run_timed(cmd, cwd, runs=5):
-    """Run cmd `runs` times, return min wall time."""
-    best = float('inf')
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        dt = time.perf_counter() - t0
-        if r.returncode != 0:
-            return None
-        if dt < best:
-            best = dt
-    return best
+# perf stat availability probe (cached).  perf may be absent (containers) —
+# the cycle metric then degrades to wall.  CPU cycles count the binary's own
+# retired instructions regardless of core frequency or competing load, so the
+# cpp/fort cycle ratio is the load-immune "compute-work" ratio; wall time is
+# contaminated by frequency scaling and other processes stealing the core.
+_PERF_OK = None
 
 
-def run_abab(fort_cmd, cpp_cmd, cwd, pairs=3):
-    """Alternate fort/cpp `pairs` times (ABAB) to cancel system drift;
-    return (fort_min, cpp_min)."""
-    fort_best = cpp_best = float('inf')
+def _perf_available() -> bool:
+    global _PERF_OK
+    if _PERF_OK is None:
+        _PERF_OK = shutil.which('perf') is not None
+    return _PERF_OK
+
+
+def run_wall(cmd, cwd):
+    """Run one binary (bare) and return true wall ms (no perf overhead)."""
+    t0 = time.perf_counter()
+    r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def run_cycles(cmd, cwd):
+    """Run one binary under perf stat; return its user-space cycle count.
+
+    Returns None when perf is unavailable or the run failed.  The cycle count
+    measures the binary's own retired instructions — independent of core
+    frequency and of other processes competing for the core — so the
+    cpp/fort cycle ratio is the load-immune compute-work ratio.
+    """
+    if not _perf_available():
+        return None
+    r = subprocess.run(['perf', 'stat', '-e', 'cycles:u', '-x', ' ', *cmd],
+                       cwd=cwd, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        return None
+    # perf stat -x ' ' emits one line per counter: "<count>  cycles:u"
+    for line in (r.stderr or '').splitlines():
+        if 'cycles:u' in line and not line.startswith('#'):
+            parts = line.split()
+            if parts and parts[0].strip().isdigit():
+                return int(parts[0])
+    return None
+
+
+def run_abab(fort_cmd, cpp_cmd, cwd, pairs=3, want_cycles=False,
+             pin=None):
+    """Alternate fort/cpp `pairs` times (ABAB) to cancel system drift.
+
+    Returns ``(fort_ms, cpp_ms, fort_cycles, cpp_cycles)`` — the min true
+    wall ms (bare runs) and, when *want_cycles* and perf is available, the
+    min cycle count per binary.  *pin* (cpu index) prefixes each run with
+    ``taskset -c N``.
+    """
+    fort_ms = cpp_ms = float('inf')
+    fort_c = cpp_c = float('inf')
     for i in range(pairs):
         # flip order each pair to cancel warmup/drift bias
         order = (fort_cmd, cpp_cmd) if i % 2 == 0 else (cpp_cmd, fort_cmd)
         for cmd in order:
-            t0 = time.perf_counter()
-            r = subprocess.run(cmd, cwd=cwd, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-            dt = time.perf_counter() - t0
-            if r.returncode != 0:
-                return None, None
+            full = list(cmd)
+            if pin is not None:
+                full = ['taskset', '-c', str(pin), *full]
+            # True wall on the bare binary (perf adds ~20ms launch overhead).
+            w = run_wall(full, cwd)
+            if w is None:
+                return None, None, None, None
+            c = run_cycles(full, cwd) if want_cycles else None
             if cmd is fort_cmd:
-                if dt < fort_best:
-                    fort_best = dt
+                if w < fort_ms:
+                    fort_ms = w
+                if c is not None and c < fort_c:
+                    fort_c = c
             else:
-                if dt < cpp_best:
-                    cpp_best = dt
-    return fort_best, cpp_best
+                if w < cpp_ms:
+                    cpp_ms = w
+                if c is not None and c < cpp_c:
+                    cpp_c = c
+    return fort_ms, cpp_ms, fort_c, cpp_c
 
 
 def one_case(src: pathlib.Path, args) -> dict:
@@ -135,12 +182,24 @@ def one_case(src: pathlib.Path, args) -> dict:
 
         # ── ABAB timing: alternate fort/cpp to cancel drift ──
         pairs = max(1, args.runs // 2)
-        fort_t, cpp_t = run_abab([str(td/'fort_exe')], [str(td/'cpp_exe')], td, pairs)
+        want_cycles = (args.metric == 'cycles')
+        fort_t, cpp_t, fort_c, cpp_c = run_abab(
+            [str(td/'fort_exe')], [str(td/'cpp_exe')], td, pairs,
+            want_cycles=want_cycles, pin=args.pin)
         if fort_t is None or cpp_t is None:
             res.update(status='RUN_FAIL', limit=limit); return res
 
+        # Verdict metric: cycle ratio when requested and both cycle counts
+        # were captured; otherwise the wall ratio.  cycles unavailable only
+        # when perf is missing (metric degrades to wall).
+        metric_ratio = None
+        if want_cycles and fort_c != float('inf') and cpp_c != float('inf'):
+            metric_ratio = cpp_c / fort_c
+        ratio = metric_ratio if metric_ratio is not None else cpp_t / fort_t
         res.update(status='OK', fort_t=fort_t, cpp_t=cpp_t,
-                   ratio=cpp_t / fort_t, limit=limit)
+                   ratio=ratio, limit=limit,
+                   fort_c=fort_c, cpp_c=cpp_c,
+                   metric='cycles' if metric_ratio is not None else 'wall')
         return res
 
 
@@ -149,8 +208,16 @@ def main():
     ap.add_argument('--max-ratio', type=float, default=1.1,
                     help='default FAIL threshold cpp/fort (per-case override via C PERF_RATIO)')
     ap.add_argument('--runs', type=int, default=5, help='timing runs per binary')
+    ap.add_argument('--metric', choices=['wall', 'cycles'], default='cycles',
+                    help='verdict metric: wall ms ratio, or CPU-cycle ratio '
+                         '(load/frequency-immune; falls back to wall without perf)')
+    ap.add_argument('--pin', type=int, default=None,
+                    help='pin each run to CPU N via taskset (isolate from scheduler)')
     ap.add_argument('filter', nargs='?', default='', help='substring filter on case name')
     args = ap.parse_args()
+    if args.metric == 'cycles' and not _perf_available():
+        print('perf not found — falling back to wall-time metric')
+        args.metric = 'wall'
 
     cases = sorted(PERF_DIR.glob('*.f'))
     cases = [c for c in cases if args.filter in c.stem]
@@ -161,7 +228,8 @@ def main():
     for c in cases:
         results.append(one_case(c, args))
 
-    print(f"{'case':<38}{'status':<14}{'fort_ms':>9}{'cpp_ms':>9}{'ratio':>7}  verdict")
+    metric_note = ' (cycle ratio)' if args.metric == 'cycles' else ''
+    print(f"{'case':<38}{'status':<14}{'fort_ms':>9}{'cpp_ms':>9}{'ratio':>7}  verdict{metric_note}")
     print('-' * 90)
     n_fail = 0
     n_xfail = 0
@@ -172,16 +240,17 @@ def main():
                 verdict = 'XFAIL' if r['ratio'] > r['limit'] else 'XPASS'
                 if r['ratio'] > r['limit']: n_xfail += 1
                 else: n_fail += 1  # XPASS: marker should be removed
-                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']*1000:>9.1f}{r['cpp_t']*1000:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
+                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']:>9.1f}{r['cpp_t']:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
             else:
                 verdict = 'PASS' if r['ratio'] <= r['limit'] else 'FAIL'
                 if verdict == 'FAIL': n_fail += 1
-                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']*1000:>9.1f}{r['cpp_t']*1000:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
+                print(f"{r['name']:<38}{'OK':<14}{r['fort_t']:>9.1f}{r['cpp_t']:>9.1f}{ratio_s:>7}  {verdict} (limit {r['limit']})")
         else:
             print(f"{r['name']:<38}{r['status']:<14}{'-':>9}{'-':>9}{'-':>7}")
             n_fail += 1
     print('-' * 90)
-    print(f"{len(results)} cases, {n_fail} FAIL, {n_xfail} XFAIL")
+    print(f"{len(results)} cases, {n_fail} FAIL, {n_xfail} XFAIL"
+          + ("  (cycles: " + args.metric + ")" if args.metric == 'cycles' else ''))
     sys.exit(1 if n_fail else 0)
 
 

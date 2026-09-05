@@ -1,9 +1,9 @@
 C PERF_REPRO: formatted floating-point output in a hot loop.
-C Origin: NASTRAN ofp/print paths emit many WRITE(6,'(F8.3)') lines;
-C the C++ write path pays printf/format machinery (printf_buffer,
-C strlen) that gfortran's libgfortran does natively. C++-only cost.
-C PERF_XFAIL  (known-slow repro: format-write machinery.  Remove marker
-C              when ratio passes; target <=1.1x.)
+C Origin: NASTRAN ofp/print paths emit many WRITE(6,'(F8.3)') lines.
+C The C++ write path once re-parsed the cached printf spec with sscanf
+C per value and rebuilt the format-cache key std::string per statement
+C (one malloc+free per WRITE).  Both removed -> at parity with gfortran.
+C PERF_RATIO 1.1   (hard gate: ratio <= 1.1.  Passed 1.06x 2026-09-05.)
       PROGRAM PERF_FORMAT_WRITE
       IMPLICIT NONE
       INTEGER I, NITER

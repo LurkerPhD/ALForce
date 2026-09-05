@@ -208,9 +208,11 @@ def main():
     ap.add_argument('--max-ratio', type=float, default=1.1,
                     help='default FAIL threshold cpp/fort (per-case override via C PERF_RATIO)')
     ap.add_argument('--runs', type=int, default=5, help='timing runs per binary')
-    ap.add_argument('--metric', choices=['wall', 'cycles'], default='cycles',
-                    help='verdict metric: wall ms ratio, or CPU-cycle ratio '
-                         '(load/frequency-immune; falls back to wall without perf)')
+    ap.add_argument('--metric', choices=['wall', 'cycles'], default='wall',
+                    help='verdict metric: wall ms ratio (primary — run on an '
+                         'idle machine for the real user-perceived ratio), or '
+                         'CPU-cycle ratio (load/frequency-immune cross-check '
+                         'of compute-work parity; falls back to wall without perf)')
     ap.add_argument('--pin', type=int, default=None,
                     help='pin each run to CPU N via taskset (isolate from scheduler)')
     ap.add_argument('filter', nargs='?', default='', help='substring filter on case name')

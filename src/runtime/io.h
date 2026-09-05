@@ -47,6 +47,18 @@ template<typename Func> struct implied_do;
 // Use platform-appropriate format specifiers.
 // On LP64 (Linux/Mac), int64_t = long → %ld.
 // On LLP64 (Windows),  int64_t = long long → %lld.
+
+// Append an unsigned integer in decimal to a std::string without the
+// allocation that "std::to_string(n)" + string-concat temporaries cause.
+// Called in the hot format-parsing loops below (fortran_format_to_scanf /
+// the read parse), which run on every format-cache miss.
+inline void _append_uint(std::string& s, unsigned v) {
+    char buf[12];
+    char* e = buf + sizeof(buf);
+    char* w = e;
+    do { *--w = (char)('0' + v % 10); v /= 10; } while (v);
+    s.append(w, (size_t)(e - w));
+}
 inline std::string fortran_format_to_scanf(const char* fmt) {
 #ifdef F2C_INTEGER_IS_I8
     if (!fmt || !*fmt) return "%ld";
@@ -54,6 +66,9 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
     if (!fmt || !*fmt) return "%d";
 #endif
     std::string result;
+    // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
+    // reserve ahead to avoid reallocation during the repeated appends below.
+    if (fmt) result.reserve(std::strlen(fmt) * 3 + 8);
     // Determine the correct integer scanf format for this platform
 #ifdef F2C_INTEGER_IS_I8
     std::string int_fmt = "%ld";  // LP64: long = 64-bit
@@ -79,7 +94,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { int w = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (w == 0) w = 12;
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + int_fmt.substr(1);
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += int_fmt[1] == 'l' ? "ld" : "d"; }
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
@@ -97,7 +112,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                   if (w == 0) w = 12;
                   // Use %wlf for scanf. The decimal count is stored separately
                   // in the spec string using a custom suffix: %wlf_DEC
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf_" + std::to_string(d);
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += "lf_"; _append_uint(result, (unsigned)d); }
                 }
                 break;
             case 'A': case 'a':
@@ -105,7 +120,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   for (int r = 0; r < repeat; r++) {
                     if (w == 0) result += "%c";  // no width: read to end of record
-                    else result += "%" + std::to_string(w) + "c";
+                    else { result += '%'; _append_uint(result, (unsigned)w); result += 'c'; }
                   }
                 }
                 break;
@@ -117,7 +132,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "lg";
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += '.'; _append_uint(result, (unsigned)d); result += "lg"; }
                 }
                 break;
             default: p++; break;

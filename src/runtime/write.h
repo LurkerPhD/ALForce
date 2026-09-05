@@ -651,6 +651,37 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     return fortran_e_format(val, width, decimals, 'E');
 }
 
+// ── Marker-spec decoding helpers ───────────────────────────────
+// fortran_format_to_printf bakes the width/decimals(/scale) of an
+// E/D/G/Z descriptor directly into the control-char marker text
+// ("\x01S14.6,0" etc.).  Decoding that static text with libc sscanf on
+// every formatted value was measurable overhead in hot WRITE loops (the
+// marker never changes), so parse the fixed digit fields with a tiny
+// manual scanner instead.  Mirrors sscanf("%d.%d") / sscanf("%d.%d,%d")
+// exactly: leading non-digit stops, '.' separates w from d, ',' separates
+// scale, and a missing field stays at its default 0.
+inline void _decode_marker_wd(const char* p, int& w, int& d) {
+    w = d = 0;
+    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); ++p; }
+    }
+}
+inline void _decode_marker_wd_scale(const char* p, int& w, int& d, int& scale) {
+    w = d = scale = 0;
+    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); ++p; }
+    }
+    if (*p == ',') {
+        ++p;
+        if (*p == '-') { scale = 0; ++p; while (*p >= '0' && *p <= '9') { scale = scale * 10 + (*p - '0'); ++p; } scale = -scale; }
+        else while (*p >= '0' && *p <= '9') { scale = scale * 10 + (*p - '0'); ++p; }
+    }
+}
+
 // ── Format a value with a custom Fortran marker spec ─────────────
 // fortran_format_to_printf encodes E/D/G/Z formats as control-char
 // markers ("\x01E12.4,0", "\x01G12.4", "\x01Z8.2", ...) because they
@@ -665,7 +696,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     // Custom Fortran G format marker: \x01G<w>.<d>
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
         int w = 0, d = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
@@ -678,7 +709,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     // Custom Fortran Z format marker (hex output): \x01Z<w>.<d>
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
         int w = 0, d = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 1;
         if constexpr (std::is_integral_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_integer> ||
@@ -723,7 +754,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 &&
         (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
         int w = 0, d = 0, scale = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
+        _decode_marker_wd_scale(fmt_spec.c_str() + 2, w, d, scale);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
@@ -1624,6 +1655,104 @@ inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in
         detail::fmt_cache().emplace(detail::fmt_cache_key(mode, fmt), in);
 }
 
+// ── No-data literal output cache ─────────────────────────────
+// A formatted WRITE with NO data items (only literal text / X / / / $
+// in the format) emits bytes that are a pure function of the format
+// string.  The destructor's no-data path used to re-run the full
+// fortran_format_to_printf + specifier-strip on EVERY statement —
+// measured 10% of a pure-literal-WRITE hot loop, and the char-at-a-time
+// _emit_fmt_text another ~24%.  Memoize the cleaned literal bytes (the
+// final text including record-break '\n's and surviving X-spaces) by
+// format string so a repeated WRITE('...') costs one map lookup + one
+// bulk fwrite instead of a per-statement parse + per-char emission.
+namespace detail {
+    inline std::unordered_map<std::string, std::string>& literal_cache() {
+        static std::unordered_map<std::string, std::string> c; return c;
+    }
+    inline std::mutex& literal_cache_mutex() { static std::mutex m; return m; }
+    // Thread-local scratch so the transient lookup key costs no heap
+    // alloc per statement (mirrors fmt_cache_key).
+    inline std::string& literal_cache_key(const char* fmt) {
+        thread_local std::string k;
+        k.clear();
+        k += fmt ? fmt : "";
+        return k;
+    }
+    // True when *bytes* carries no \x08 (tab/positioning) or \x01
+    // (data-descriptor) markers — i.e. it is pure literal text/record
+    // breaks and can be bulk-written verbatim.  The per-char emit path is
+    // only required when a positioning marker must consult the current
+    // column (never for pure literals, where no tab is ever pending).
+    inline bool literal_bytes_are_pure(const std::string& bytes) {
+        return bytes.find('\x08') == std::string::npos &&
+               bytes.find('\x01') == std::string::npos;
+    }
+}
+
+// Parse + clean a no-data format into its final literal bytes (ONCE).
+// Mirrors the destructor's historical inline logic exactly so the cached
+// output is byte-identical to a fresh per-statement parse:
+//   fortran_format_to_printf → drop trailing \n/\r → strip \x02..\x07
+//   group markers and any printf %-specifiers (unfilled data descriptors).
+inline std::string no_data_literal_bytes(const char* fmt) {
+    std::string pf_full = fortran_format_to_printf(fmt);
+    while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+        pf_full.pop_back();
+    std::string clean;
+    for (size_t _i = 0; _i < pf_full.size(); ) {
+        char c = pf_full[_i];
+        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' ||
+            c == '\x06' || c == '\x07') {
+            _i++;
+        } else if (c == '%') {
+            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
+                clean += '%';
+                _i += 2;
+            } else {
+                _i++;
+                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                    _i++;
+                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                    _i++;
+                if (_i < pf_full.size() && pf_full[_i] == '.') {
+                    _i++;
+                    while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                        _i++;
+                }
+                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                    _i++;
+            }
+        } else {
+            clean += c;
+            _i++;
+        }
+    }
+    return clean;
+}
+
+// Fetch (computing + caching on first call) the no-data literal bytes for
+// *fmt*.  Returns a pointer to the immutable cached string (the map never
+// erases, so the pointer stays valid for the process lifetime).
+inline const std::string* no_data_literal_cached(const char* fmt) {
+    if (!fmt) return nullptr;
+    {
+        std::lock_guard<std::mutex> lg(detail::literal_cache_mutex());
+        auto& key = detail::literal_cache_key(fmt);
+        auto it = detail::literal_cache().find(key);
+        if (it != detail::literal_cache().end()) return &it->second;
+    }
+    // Compute outside the lock (fortran_format_to_printf is not re-entrant
+    // safe to hold the map lock across on a cold miss), then store.
+    std::string bytes = no_data_literal_bytes(fmt);
+    std::lock_guard<std::mutex> lg(detail::literal_cache_mutex());
+    if (detail::literal_cache().size() < 4096) {
+        auto r = detail::literal_cache().emplace(fmt ? fmt : "", std::move(bytes));
+        return &r.first->second;
+    }
+    return nullptr;
+}
+
 struct write_builder {
     FILE* fp;
     FILE* _real_fp = nullptr;   // pre-batching fp (memstream flush target)
@@ -1666,6 +1795,8 @@ struct write_builder {
     }
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
+    bool _no_data_cache_hit = false;     // no-data literal bytes came from literal_cache
+    bool _no_data_pure = false;          // cleaned bytes carry no \x08/\x01 (bulk-writable)
     std::string trailing;                // literal text after last spec
     bool trailing_emitted = false;       // trailing has been output during a wrap
     bool ever_wrapped = false;           // true if any format wrap-around occurred
@@ -3330,50 +3461,64 @@ struct write_builder {
         } else {
             if (!fmt_parsed) {
                 // No items were written (format has only literal text).
-                // Convert the format now and output it.
-                pf_full = fortran_format_to_printf(fmt);
-                while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
-                    pf_full.pop_back();
+                // The cleaned literal bytes are a pure function of *fmt*:
+                // memoize them so repeated WRITE('...') statements (the
+                // MYSTRAN verbose-literal pattern) parse once instead of on
+                // every statement.
                 fmt_parsed = true;
                 _fmt_no_data = true;
-                // Strip group boundary markers AND printf format specifiers
-                // (e.g. %3d, %8.4f) since no data-driven specs will consume
-                // them and they'd leak into output as literal text.
-                {
-                    std::string clean;
-                    for (size_t _i = 0; _i < pf_full.size(); ) {
-                        char c = pf_full[_i];
-                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
-                            _i++;
-                        } else if (c == '%') {
-                            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
-                                // Escaped literal '%' (printf %%): keep one
-                                // literal '%' in the cleaned text.
-                                clean += '%';
-                                _i += 2;
-                            } else {
-                                // Skip the entire printf format specifier: %[flags][width][.precision]spec
-                                _i++;  // skip %
-                                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
-                                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
-                                    _i++;
-                                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
-                                    _i++;
-                                if (_i < pf_full.size() && pf_full[_i] == '.') {
-                                    _i++;
+                if (const std::string* _lit = no_data_literal_cached(fmt)) {
+                    _no_data_cache_hit = true;
+                    trailing = *_lit;   // copy — trailing may be mutated by wrap
+                } else {
+                    // Cache full (4096): fall back to a fresh parse.
+                    pf_full = fortran_format_to_printf(fmt);
+                    while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+                        pf_full.pop_back();
+                    // Strip group boundary markers AND printf format specifiers
+                    // (e.g. %3d, %8.4f) since no data-driven specs will consume
+                    // them and they'd leak into output as literal text.
+                    {
+                        std::string clean;
+                        for (size_t _i = 0; _i < pf_full.size(); ) {
+                            char c = pf_full[_i];
+                            if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
+                                _i++;
+                            } else if (c == '%') {
+                                if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
+                                    // Escaped literal '%' (printf %%): keep one
+                                    // literal '%' in the cleaned text.
+                                    clean += '%';
+                                    _i += 2;
+                                } else {
+                                    // Skip the entire printf format specifier: %[flags][width][.precision]spec
+                                    _i++;  // skip %
+                                    while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                                           pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                                        _i++;
                                     while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
                                         _i++;
+                                    if (_i < pf_full.size() && pf_full[_i] == '.') {
+                                        _i++;
+                                        while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                                            _i++;
+                                    }
+                                    if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                                        _i++;  // skip conversion specifier
                                 }
-                                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
-                                    _i++;  // skip conversion specifier
+                            } else {
+                                clean += c;
+                                _i++;
                             }
-                        } else {
-                            clean += c;
-                            _i++;
                         }
+                        trailing = clean;
                     }
-                    trailing = clean;
                 }
+                // A pure-literal no-data record (no \x08 positioning or \x01
+                // data markers in the cleaned text) can be bulk-written in one
+                // fwrite — the \n characters are ordinary record breaks and
+                // no column tracking is in play (no tabs were ever pending).
+                _no_data_pure = detail::literal_bytes_are_pure(trailing);
             }
             // Output trailing literal text (e.g. ')' after last %s).
             // On the original record, trailing is output when all specs consumed.
@@ -3384,7 +3529,28 @@ struct write_builder {
                 // (literal text only, no % specifiers) as trailing text.
                 // The trailing text already includes record-boundary newlines
                 // from the format (e.g. // at the start), so no extra \n needed.
-                if (!trailing.empty()) _emit_fmt_text(fp, trailing.c_str());
+                if (!trailing.empty()) {
+                    if (_no_data_pure && !trailing.empty()) {
+                        // Bulk path: contiguous literal text + record-break
+                        // newlines.  fwrite the whole span in one call; each
+                        // '\n' is a plain record break identical to
+                        // _emit_fmt_text's _fmt_end_record (no high-water / tab
+                        // state, since no \x08 marker was ever present).
+                        const char* _d = trailing.data();
+                        const char* _end = _d + trailing.size();
+                        const char* _run = _d;
+                        for (const char* s = _d; s != _end; ++s) {
+                            if (*s == '\n') {
+                                if (s != _run) fwrite(_run, 1, (size_t)(s - _run), fp);
+                                _fmt_end_record(fp);
+                                _run = s + 1;
+                            }
+                        }
+                        if (_run != _end) fwrite(_run, 1, (size_t)(_end - _run), fp);
+                    } else {
+                        _emit_fmt_text(fp, trailing.c_str());
+                    }
+                }
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
                 // Colon check: if we consumed up to the colon but no items

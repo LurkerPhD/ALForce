@@ -279,9 +279,14 @@ def _pch_rule_make(build_dir: Path, default_goal: str = 'all', cxxflags: str = '
 .DEFAULT_GOAL := {default_goal}
 PCH = $(BUILD_DIR)/pch/runtime/common.h.gch
 PCH_D = $(PCH:.gch=.d)
+# All runtime headers are transitive includes of common.h; any change to one
+# must rebuild the PCH (gcc otherwise silently serves the stale .gch and the
+# edited header is ignored).  $(RUNTIME_DIR)/runtime is src/runtime, the
+# symlink tree under $(BUILD_DIR)/pch/runtime points back to it.
+RUNTIME_HEADERS = $(wildcard $(RUNTIME_DIR)/runtime/*.h)
 PCHFLAGS = {cxxflags} -DF2C_COMPILER_GFORTRAN= -DF2C_ABI_GFORTRAN= -DF2C_FC_GFORTRAN= -I$(BUILD_DIR)/pch -I$(BUILD_DIR) -I$(RUNTIME_DIR) -I$(RUNTIME_DIR)/runtime
 
-$(PCH): $(BUILD_DIR)/pch/runtime/common.h
+$(PCH): $(BUILD_DIR)/pch/runtime/common.h $(RUNTIME_HEADERS)
 \t$(CXX) $(PCHFLAGS) -w -x c++-header -c $< -o $@
 
 -include $(PCH_D)
@@ -702,7 +707,19 @@ def _setup_pch_dir(build_dir: Path) -> None:
         pch_runtime.mkdir(parents=True, exist_ok=True)
 
     pch_runtime.mkdir(parents=True, exist_ok=True)
+    # Never link a .gch from src/: the PCH is a BUILD artifact produced by
+    # make next to common.h in pch/runtime.  If a stale src/runtime/*.gch
+    # were linked here, make would treat $(PCH) as up-to-date (symlink mtime)
+    # and serve a stale precompiled header forever, silently ignoring edits
+    # to array_v2.h etc.  Drop any pre-existing link that points into src/.
+    stale_gch = pch_runtime / 'common.h.gch'
+    if stale_gch.is_symlink() and (stale_gch.resolve() == src_runtime / 'common.h.gch'):
+        stale_gch.unlink()
+    elif stale_gch.exists() and not stale_gch.is_symlink():
+        stale_gch.unlink()
     for item in src_runtime.iterdir():
+        if item.suffix == '.gch':
+            continue  # never symlink precompiled headers out of src/
         dst = pch_runtime / item.name
         if _is_valid_link(dst, item):
             continue

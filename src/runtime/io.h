@@ -620,11 +620,11 @@ inline const ParsedReadFmt* read_fmt_cache_find(const char* fmt) {
     if (it == read_fmt_detail::rfm_cache().end()) return nullptr;
     return &it->second;
 }
-inline void read_fmt_cache_store(const char* fmt, const ParsedReadFmt& in) {
+inline void read_fmt_cache_store(const char* fmt, ParsedReadFmt&& in) {
     if (!fmt) return;
     std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
     if (read_fmt_detail::rfm_cache().size() < 4096)
-        read_fmt_detail::rfm_cache().emplace(fmt, in);
+        read_fmt_detail::rfm_cache().emplace(fmt, std::move(in));
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -967,6 +967,18 @@ struct read_builder {
     void _parse_format_specs() {
         // Build scanf format from Fortran format, then split into individual specs
         std::string full = fortran_format_to_scanf(fmt);
+        // Reserve the spec vectors (one entry per '%' in the scanf string) so
+        // the push_backs below don't realloc — measured _M_realloc_insert at
+        // ~1% of D06 instructions on format-cache misses.
+        {
+            int est = 0;
+            for (const char* q = full.c_str(); *q; ++q) if (*q == '%') est++;
+            if (est > 0) {
+                _spec_widths.reserve((size_t)est);
+                r_decimals.reserve((size_t)est);
+                r_specs.reserve((size_t)est);
+            }
+        }
         const char* s = full.c_str();
         while (*s) {
             if (*s == '%') {
@@ -1546,7 +1558,7 @@ struct read_builder {
                 fresh.reversion_start = _reversion_start;
                 fresh.blank_mode = _blank_mode;
                 fresh.scale_factor = _scale_factor;
-                read_fmt_cache_store(fmt, fresh);
+                read_fmt_cache_store(fmt, std::move(fresh));
                 }
             }
             // Load a record on first call. Fortran reads ONE record

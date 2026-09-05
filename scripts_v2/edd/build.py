@@ -129,11 +129,19 @@ def build_and_bench(ctx, clean: bool = False, prev_converted=None,
     # bare ``benchmark OK`` read as PASS while the batch was judged bad a
     # line later (observed: single-stem MITC4 batch printed OK then
     # ``confirmed bad (DIFF)``).  Label FAIL with the failure summary.
+    #
+    # Report the LOAD-IMMUNE CPU time (sum of per-deck child CPU) when
+    # benchmark.py provides it — the number the regression gate compares for
+    # C++-vs-Fortran parity — falling back to wall elapsed.  Wall is
+    # contaminated by competing load and frequency scaling.
+    bench_cpu = bench.parse_total_cpu(bench_output)
+    time_s = bench_cpu if bench_cpu is not None else bench_elapsed
+    suffix = ' (cpu)' if bench_cpu is not None else ' (wall)'
     if bench_ok and not fail_details:
-        log.action(f"benchmark OK — {bench_elapsed:.1f}s",
+        log.action(f"benchmark OK — {time_s:.3f}s{suffix}",
                    action=Action.OK)
     else:
-        log.action(f"benchmark FAIL — {bench_elapsed:.1f}s"
+        log.action(f"benchmark FAIL — {time_s:.3f}s{suffix}"
                    f" ({fail_details or 'DIFF (unknown)'})",
                    action=Action.FAIL)
 

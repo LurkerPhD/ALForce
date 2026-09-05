@@ -58,6 +58,23 @@ def run_benchmark_suite(exe_path: Path, cfg: dict,
         return (stdout or '') + '\n' + (stderr or ''), False
 
 
+def parse_total_cpu(bench_output: str) -> float | None:
+    """Parse the ``Total CPU time: N.NNNs`` line benchmark.py now prints.
+
+    This is the load-immune deck-compute aggregate (sum of each deck's child
+    CPU user+sys), the value the regression gate compares for C++-vs-Fortran
+    parity.  Returns None when the line is absent (older benchmark.py /
+    non-nastran suite), so callers fall back to wall elapsed.
+    """
+    for line in bench_output.splitlines():
+        if 'Total CPU time' in line:
+            try:
+                return float(line.split(':')[1].strip().rstrip('s'))
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
 def extract_fail_details(bench_output: str, bench_ok: bool) -> str:
     """Collect benchmark failure lines into a '; '-joined summary string."""
     fail_lines = [l.strip() for l in bench_output.splitlines()
@@ -140,7 +157,10 @@ def ensure_origin(ctx, mode: str = 'debug', timeout: int = 1800) -> bool:
     bench_output, bench_ok = run_benchmark_suite(
         exe_path, timeout=timeout, cfg=ctx.cfg,
         origin_dir=origin_dir, keep_going=True)
-    log.action(f"benchmark OK — {time.monotonic() - _bench_t0:.1f}s",
+    _cpu = parse_total_cpu(bench_output)
+    _ts = _cpu if _cpu is not None else time.monotonic() - _bench_t0
+    log.action(f"benchmark OK — {_ts:.3f}s"
+               + (" (cpu)" if _cpu is not None else " (wall)"),
                action=Action.OK)
     bc = count.BenchCounts.parse(bench_output)
     if bc.crash > 0 or bc.timeout > 0:

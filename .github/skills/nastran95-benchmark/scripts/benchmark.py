@@ -28,6 +28,8 @@ Design principles:
 
 import sys
 import re
+import os
+import resource
 import shutil
 import time
 import atexit
@@ -268,6 +270,21 @@ def _clean_dir(d: Path):
             child.unlink()
 
 
+def child_cpu_delta() -> float:
+    """Seconds of CPU time consumed by terminated children since the last call.
+
+    ``resource.RUSAGE_CHILDREN`` is transitive — it includes the CPU of a
+    child's own descendants — so wrapping one nastran ``subprocess.run`` with
+    a before/after delta yields that deck's true compute time (user+sys),
+    excluding this harness's own file copies / scratch setup and immune to
+    other processes competing for the core.  This is the load-immune timing
+    used for the suite aggregate (the wall "Total elapsed" is contaminated by
+    frequency scaling and competing load).
+    """
+    _ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return _ru.ru_utime + _ru.ru_stime
+
+
 def run_nastran(inp_file: Path, nastran_exe: Path, *,
                 work_dir: Path, timeout: int = 300,
                 nastran_root: Path = NASTRAN_ROOT,
@@ -283,7 +300,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
                        Set False for intermediate chain deps so that
                        SOF database (POOL) data survives between runs.
 
-    Returns {ok, elapsed, reason, stderr, outputs}.
+    Returns {ok, elapsed, cpu, reason, stderr, outputs}.
     """
     t0 = time.monotonic()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -325,6 +342,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
 
     stderr_file = work_dir / '.nastran_stderr'
     try:
+        _cpu0 = child_cpu_delta()
         with open(stderr_file, 'w') as stderr_fh:
             r = subprocess.run(
                 [str(nastran_exe), inp_name],
@@ -335,11 +353,13 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
                 timeout=timeout,
                 env=env,
             )
+        _cpu = child_cpu_delta() - _cpu0
         stderr_text = stderr_file.read_text()
     except subprocess.TimeoutExpired:
         stderr_text = stderr_file.read_text() if stderr_file.exists() else ''
         return {'ok': False, 'elapsed': time.monotonic() - t0,
-                'reason': BENCH_TIMEOUT, 'stderr': stderr_text, 'outputs': {}}
+                'cpu': 0.0, 'reason': BENCH_TIMEOUT,
+                'stderr': stderr_text, 'outputs': {}}
 
     # Collect all output files from work_dir
     outputs = {}
@@ -350,6 +370,7 @@ def run_nastran(inp_file: Path, nastran_exe: Path, *,
     ok = r.returncode in (0, 2)
     return {'ok': ok,
             'elapsed': time.monotonic() - t0,
+            'cpu': _cpu,
             'reason': 'OK' if ok else BENCH_CRASHED,
             'stderr': stderr_text,
             'outputs': outputs}
@@ -533,6 +554,7 @@ def main():
             print(f"\n--- Run {_rn}/{args.repeat} ---")
 
         counts = {BENCH_PASS: 0, BENCH_DIFF: 0, BENCH_SKIP: 0, BENCH_NOBASE: 0}
+        total_cpu = 0.0
         summary = []
         _clean_dir(results_dir)
 
@@ -572,6 +594,7 @@ def main():
                 elapsed = r.get('elapsed', 0.0)
                 final_elapsed = elapsed
                 final_r = r
+                total_cpu += r.get('cpu', 0.0)
 
                 # ── Runtime failure? ──
                 if not r['ok']:
@@ -724,6 +747,11 @@ def main():
         print(f"  {BENCH_SKIP}:       {counts[BENCH_SKIP]}")
         print(f"  {BENCH_NOBASE}: {counts[BENCH_NOBASE]}")
         print(f"  TOTAL:      {sum(counts.values())}")
+        # Load-immune deck-compute time: sum of each deck's child CPU
+        # (user+sys), excluding harness spawn/setup and immune to competing
+        # load / frequency scaling.  This is the value the regression gate
+        # compares for C++-vs-Fortran parity.
+        print(f"  Total CPU time: {total_cpu:.3f}s")
 
         if counts[BENCH_DIFF] > 0 and args.repeat == 1:
             sys.exit(1)

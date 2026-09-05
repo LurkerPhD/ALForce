@@ -1073,13 +1073,38 @@ struct read_builder {
             return n;
         }
         int n = 0;
-        int c;
         bool saw_nl = false;
+        // Read the record in chunks (fread) instead of one fgetc per char.
+        // On an UNBUFFERED stream (adopted units use setbuf(fp,NULL) to keep
+        // the shared kernel offset exact) a per-char fgetc loop turns into one
+        // read(fd,&c,1) syscall PER BYTE — a 56K-syscall storm on NASTRAN
+        // bulk-data decks (measured 56,214 one-byte reads vs pure-Fortran's
+        // 3,580 total).  fread reads available bytes in one syscall even on an
+        // unbuffered stream.  If a chunk over-reads past the newline into the
+        // next record, fseek back to just after the newline so those bytes are
+        // not lost (the stream position is restored exactly).
         while (n < (int)sizeof(_record_buf) - 1) {
-            c = fgetc(fp);
-            if (c == EOF) break;
-            if (c == '\n') { saw_nl = true; break; }
-            _record_buf[n++] = (char)c;
+            size_t want = (size_t)(sizeof(_record_buf) - 1 - n);
+            if (want > 4096) want = 4096;
+            size_t got = fread(_record_buf + n, 1, want, fp);
+            if (got == 0) break;  // EOF / error
+            size_t i = 0;
+            for (; i < got; ++i) {
+                if (_record_buf[n + i] == '\n') {
+                    saw_nl = true;
+                    // Found the record terminator.  If we read past it (more
+                    // bytes remain in this chunk), rewind the stream to just
+                    // after the newline so the next record read starts there.
+                    if (i + 1 < got) {
+                        long pos = ftell(fp);                 // after this fread
+                        long back = (long)(got - (i + 1));    // excess bytes
+                        fseek(fp, pos - back, SEEK_SET);
+                    }
+                    break;
+                }
+            }
+            n += (int)i;
+            if (saw_nl) break;
         }
         _record_buf[n] = '\0';
         _record_ended_with_nl = saw_nl;

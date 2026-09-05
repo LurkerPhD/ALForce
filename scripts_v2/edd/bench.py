@@ -67,7 +67,16 @@ def parse_total_cpu(bench_output: str) -> float | None:
     non-nastran suite), so callers fall back to wall elapsed.
     """
     for line in bench_output.splitlines():
-        if 'Total CPU time' in line:
+        # NASTRAN benchmark.py prints "Total CPU time:"; the MYSTRAN
+        # benchmark prints "Benchmark Total CPU time:" (the bare "Total CPU
+        # time =" is MYSTRAN's OWN per-run output line, filtered from .f06).
+        if 'Total CPU time' in line and 'Benchmark Total' not in line \
+                and not line.strip().startswith('Total CPU time ='):
+            try:
+                return float(line.split(':')[1].strip().rstrip('s'))
+            except (IndexError, ValueError):
+                return None
+        if 'Benchmark Total CPU time' in line:
             try:
                 return float(line.split(':')[1].strip().rstrip('s'))
             except (IndexError, ValueError):

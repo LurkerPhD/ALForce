@@ -22,7 +22,9 @@ timestamps, CPU-time, and absolute input paths are ignored.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -421,12 +423,25 @@ def compare_outputs(gen_text: str, base_text: str,
 
 
 # ── Deck execution ─────────────────────────────────────────────
+def child_cpu_delta() -> float:
+    """Seconds of CPU time consumed by terminated children since the last call.
+
+    ``resource.RUSAGE_CHILDREN`` is transitive (includes a child's own
+    descendants), so a before/after delta around one deck subprocess yields
+    that deck's true compute time (user+sys) — excluding this harness's file
+    setup and immune to other processes competing for the core.  This is the
+    load-immune deck-compute aggregate reported alongside wall elapsed.
+    """
+    _ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return _ru.ru_utime + _ru.ru_stime
+
+
 def run_deck(mystran_exe: Path, deck_rel: str, work_dir: Path,
-             timeout: int) -> tuple[bool, str, bytes, float]:
-    """Run one deck and return ``(ok, reason, f06_bytes, elapsed)``."""
+             timeout: int) -> tuple[bool, str, bytes, float, float]:
+    """Run one deck and return ``(ok, reason, f06_bytes, elapsed, cpu)``."""
     deck_path = DECKS_ROOT / deck_rel
     if not deck_path.exists():
-        return False, "MISSING", b"", 0.0
+        return False, "MISSING", b"", 0.0, 0.0
 
     if work_dir.exists():
         shutil.rmtree(work_dir)
@@ -434,6 +449,7 @@ def run_deck(mystran_exe: Path, deck_rel: str, work_dir: Path,
     shutil.copy2(deck_path, work_dir / deck_path.name)
 
     started = time.monotonic()
+    _cpu0 = child_cpu_delta()
     try:
         proc = subprocess.run(
             [str(mystran_exe), deck_path.name],
@@ -444,16 +460,17 @@ def run_deck(mystran_exe: Path, deck_rel: str, work_dir: Path,
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return False, "TIMEOUT", b"", time.monotonic() - started
+        return False, "TIMEOUT", b"", time.monotonic() - started, 0.0
     elapsed = time.monotonic() - started
+    _cpu = child_cpu_delta() - _cpu0
 
     if proc.returncode != 0:
-        return False, "CRASHED", b"", elapsed
+        return False, "CRASHED", b"", elapsed, _cpu
 
     out_path = work_dir / (Path(deck_path.name).stem + ".F06")
     if not out_path.exists():
-        return False, "NOOUTPUT", b"", elapsed
-    return True, "OK", out_path.read_bytes(), elapsed
+        return False, "NOOUTPUT", b"", elapsed, _cpu
+    return True, "OK", out_path.read_bytes(), elapsed, _cpu
 
 
 # ── Self-test for the stress-field exclusion ───────────────────
@@ -617,6 +634,7 @@ def main() -> None:
     fail_count = 0
     timeout_count = 0
     crash_count = 0
+    total_cpu = 0.0
 
     for deck_rel in decks:
         rel_path = Path(deck_rel)
@@ -624,8 +642,9 @@ def main() -> None:
         golden = baseline_dir / out_rel if baseline_dir else None
 
         safe_work = work_base / out_rel.with_suffix("")
-        ok, reason, f06_bytes, elapsed = run_deck(
+        ok, reason, f06_bytes, elapsed, cpu = run_deck(
             exe, deck_rel, safe_work, per_deck_timeout)
+        total_cpu += cpu
 
         if not ok:
             if reason == "TIMEOUT":
@@ -680,6 +699,10 @@ def main() -> None:
         else _C["red"]
     print(f"{status_color}PASS: {pass_count}, FAIL: "
           f"{fail_count + timeout_count + crash_count}, TOTAL: {total}{_C['reset']}")
+    # Load-immune deck-compute aggregate (sum of each deck's child CPU) —
+    # the value the regression gate compares for C++-vs-Fortran parity.
+    # Distinct label from MYSTRAN's own "Total CPU time =" output line.
+    print(f"Benchmark Total CPU time: {total_cpu:.3f}s")
 
     if fail_count + timeout_count + crash_count > 0:
         sys.exit(1)

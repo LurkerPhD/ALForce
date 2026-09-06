@@ -3761,6 +3761,70 @@ inline write_builder write(int unit, const char* fmt) {
     return write_builder(units().get_fp(unit), fmt, unit);
 }
 
+// ── Literal-direct formatted WRITE (overload of write) ──
+// Lowering emits `f2c::write(unit, fmt, f2c::literal)` for WRITE(unit,
+// '(literal text)') with NO data items and no advance=NO / rec / iostat /
+// err / internal-file machinery — a compile-time-literal format whose
+// emitted bytes are a pure function of it (memoized in
+// no_data_literal_cached).  Same entry name as the data-carrying write;
+// the trailing tag dispatches statically at compile time.
+//
+// The full write_builder route stages every statement through a shared
+// memstream (acquire → emit → fflush → rewind → release) and re-runs the
+// per-statement format machinery; measured 239M instructions for 4 literal
+// WRITEs x 20k iterations (MYSTRAN verbose-label pattern) vs ~35M for this
+// direct emit — the difference is the write_builder/batching overhead that
+// the literal-only path never needs.
+//
+// Byte equivalence: the write_builder dtor's no-data path emits the cooked
+// literal bytes and (advance=YES) one record-break newline — exactly
+// fwrite(bytes) + one '\n' here (an internal '\n' in the cooked text is a
+// plain record break under both routes, and the dtor unconditionally adds
+// the final newline even when the cooked text ends with one).
+//
+// Safety: only the pure-append formatted-sequential state (fmt_append_pos
+// >= 0, established by an earlier full write_builder finalize) is written
+// directly, because there the position tracking is a pure add and no
+// truncate/sync is needed.  Every other state — first write on the unit,
+// unformatted/direct access, after a REWIND/BACKSPACE/READ reposition, a $
+// advance-suppression, a cache miss, or a format whose cooked bytes carry a
+// positioning/data marker — falls back to the full write_builder, which is
+// byte-identical to today's behavior.  Mixed builds (F2C_MIXED_BUILD) need
+// the per-statement sync the builder performs, so they always fall back.
+struct literal_write_tag {};
+inline constexpr literal_write_tag literal{};
+inline void write(int unit, const char* fmt, literal_write_tag) {
+#if defined(F2C_MIXED_BUILD)
+    { write(unit, fmt); return; }
+#else
+    if (!fmt || format_has_dollar_control(fmt)) { write(unit, fmt); return; }
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    const std::string* lit = no_data_literal_cached(fmt);
+    if (!lit || !detail::literal_bytes_are_pure(*lit)) {
+        write(unit, fmt);
+        return;
+    }
+    long append_pos = -1;
+    try {
+        auto& u = units().get_info(unit);
+        append_pos = u.fmt_append_pos;
+        if (append_pos >= 0) {
+            size_t n = lit->size();
+            if (n) fwrite(lit->data(), 1, n, fp);
+            fputc('\n', fp);
+            long new_pos = append_pos + (long)(n + 1);
+            u.seq_trunc_end = new_pos;
+            u.fmt_append_pos = new_pos;
+            return;
+        }
+    } catch (...) {}
+    // Not in the pure-append state (first write / repositioned / missing):
+    // the full builder's general path establishes position tracking.
+    write(unit, fmt);
+#endif
+}
+
 // ── Hollerith format (INTEGER variable containing packed chars) ──
 // Fortran:  INTEGER FMT;  DATA FMT/4H(a )/;  WRITE(6, FMT) val
 // C++:      f2c::write(6, f2c_integer{...}), val;

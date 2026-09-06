@@ -389,6 +389,18 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     item_renders = [_render_write_item(item, emit_type, stmt.unformatted)
                     for item in stmt.items if item is not None]
 
+    # Literal-direct overload: WRITE(unit,'(literal only)') with no data
+    # items and no specifier machinery emits f2c::write(unit, fmt,
+    # f2c::literal) — the SAME write entry point as the data-carrying form,
+    # statically dispatched by the trailing tag to the direct-emit overload
+    # (no write_builder/memstream).  Conservative: any disqualifying feature
+    # falls back to the full chain below, and the runtime overload re-verifies
+    # internally (falls back on $ suppression, first write, unformatted, etc).
+    if (_is_literal_direct_write(stmt) and not item_renders
+            and not stmt.err_label and not stmt.end_label):
+        lines.append(I + f"{_RN('write')}({unit}, {fmt}, f2c::literal);")
+        return
+
     if stmt.err_label or stmt.end_label:
         _emit_write_label_handling(stmt, chain, item_renders, lines, I)
     elif item_renders:
@@ -436,6 +448,36 @@ def _emit_internal_write(stmt, fmt, lines, I) -> None:
         lines.append(I + f"{chain}, {', '.join(item_renders)};")
     else:
         lines.append(I + f"{chain};")
+
+
+def _is_literal_direct_write(stmt) -> bool:
+    """True when a WRITE can use the f2c::write(..., f2c::literal) overload.
+
+    Conservative gate — every disqualifying feature falls back to the full
+    write_builder chain, and the runtime overload re-verifies internally.
+    Only compile-time-literal formats with no data items and no specifier
+    machinery qualify: fmt must be a literal string (stmt.fmt, not fmt_expr /
+    "*" / empty), no data items, no NAMELIST, no internal file, no REC, no
+    unformatted, no ADVANCE='NO', no IOSTAT/ERR/END label handling.
+    """
+    if stmt.fmt_expr is not None:
+        return False                     # runtime/expression format
+    if stmt.items:
+        return False                     # has data items
+    if not stmt.fmt or stmt.fmt == "*":
+        return False                     # list-directed
+    if stmt.unformatted:
+        return False
+    if stmt.rec or stmt.internal_file:
+        return False
+    if stmt.nml_group or stmt.namelist_vars:
+        return False
+    if stmt.advance and stmt.advance.upper() == "NO":
+        return False
+    # stmt.fmt is a C++ string literal only when it carries no format
+    # expression and is not a bare label reference; a quoted literal (the
+    # fortran_fmt_to_cpp output) is what the overload expects.
+    return bool(stmt.fmt.startswith('"'))
 
 
 def _write_chain_str(stmt, unit, fmt) -> str:

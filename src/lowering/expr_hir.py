@@ -1268,6 +1268,51 @@ def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
             or (isinstance(_cpp_t, _CAT) and is_param))
 
 
+def _param_view_data_ok(cat, indices) -> bool:
+    """True when a param f2c::arr view element access may emit ``data()[i-1]``.
+
+    Narrow gate — every other shape keeps ``operator()``.  Gate: single 1-D
+    access, lower bound 1, numeric element, not assumed-size /
+    assumed-shape, and an integral (non-double) index expression.  A
+    double-valued index (``f2c::max_double``/``min_double`` results,
+    gap_arpack_lanczos_mij) must keep ``operator()``: its ``int`` parameter
+    truncates the double, whereas a raw ``[]`` on ``data()`` would not.
+    """
+    if len(indices) != 1:
+        return False
+    if not isinstance(cat, _CAT):
+        return False
+    extents = list(getattr(cat, 'extents', []) or [])
+    if len(extents) != 1:
+        return False
+    # Only the genuine ``DIMENSION A(1)`` shape: declared extent exactly 1
+    # (1-based).  A 1-D view of ANY extent (e.g. ``arr(ptr,{14})`` — ARPACK
+    # ipntr) is 1-D with lb 1 too, but those are real working arrays whose
+    # operator()/data() tradeoff is not the micro-dummy-arg case this fast
+    # path targets; keep them on operator() to bound the blast radius
+    # (MYSTRAN all-C++ regressed when every 1-D lb-1 view was flattened).
+    if not (isinstance(extents[0], str) and extents[0].isdigit()
+            and int(extents[0]) == 1):
+        return False
+    if getattr(cat, 'is_assumed_size', False):
+        return False
+    if getattr(cat, 'is_assumed_shape', False):
+        return False
+    lbs = list(getattr(cat, 'lower_bounds', []) or []) or ["1"]
+    if not (str(lbs[0]) == "1"):
+        return False
+    if not _elem_is_numeric(cat):
+        return False
+    # operator()'s int parameter truncates a double-valued index; a raw []
+    # on data() would not.  Keep operator() for double-typed index
+    # expressions (f2c::max_double/min_double/... results) — the flat fast
+    # path is only valid for integral indices (gap_arpack_lanczos_mij).
+    _r0 = indices[0].render().lower() if hasattr(indices[0], 'render') else ''
+    if any(_tok in _r0 for _tok in ('max_double', 'min_double', 'f2c_double')):
+        return False
+    return True
+
+
 def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
                         is_assumed_ptr, param_is_arr, param_extents) -> CppExpression:
     """Lower a C-style parameter subscript (raw ptr / arr view / ptr arith)."""
@@ -1304,6 +1349,18 @@ def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
     # block → use operator() via CppFortranArrayRef (the unit's own dummy
     # parameter declaration).
     if param_is_arr or isinstance(_cpp_t, _CAT):
+        if (_param_view_data_ok(_cpp_t, indices)
+                and len(adj_indices) == 1 and len(indices) == 1):
+            # data()[idx-1]: the branch-free flat deref is measurably faster
+            # than operator() under -fno-strict-aliasing in a goto/complex
+            # loop (the _lb member reload per access blocks g++ hoisting;
+            # perf_goto_countloop).  operator()'s int param truncates a
+            # double index the same way a raw [] on a double would NOT — so
+            # a double-typed index expression (f2c::max_double/min_double
+            # results, gap_arpack_lanczos_mij) is excluded below and keeps
+            # operator().
+            return CppArrayRef(name=f"{safe_name}.data()",
+                               indices=[adj_indices[0]])
         return CppFortranArrayRef(name=safe_name, indices=indices)
     # Scalar parameter accessed with array subscripts (F77 passes a scalar
     # where an array is expected): (&name)[idx-lb] as pointer arithmetic,

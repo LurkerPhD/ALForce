@@ -40,9 +40,18 @@ inline f2c_integer sign_int  (f2c_integer a, f2c_integer b) { return b >= 0 ? st
 // name, so a bare qualified call like ``f2c::sign_real(dble_a,
 // dble_b)`` matched ONLY the float overload, silently rounding
 // REAL*8 operands to single precision (gap_arpack_lanczos_mij).
-template<typename T>
-inline T sign(T a, T b) {
-    return b >= 0 ? static_cast<T>(std::abs(a)) : -static_cast<T>(std::abs(a));
+template<typename A, typename B>
+inline typename std::decay<A>::type sign(A a, B b) {
+    // A/B independently deduced so a COMMON scalar (common_ref<T>) or a
+    // mixed-kind literal (SIGN(1.0, x) with x COMMON) binds: common_ref's
+    // operator T& converts in the body.  The result type follows the FIRST
+    // operand's scalar kind, matching Fortran's generic SIGN result rule.
+    // Same-kind calls (SIGN(a,a), both f2c_real) still deduce A==B and
+    // behave exactly as the old single-T template.
+    using T = typename std::decay<A>::type;
+    T av = static_cast<T>(a);
+    T bv = static_cast<T>(b);
+    return bv >= 0 ? static_cast<T>(std::abs(av)) : -static_cast<T>(std::abs(av));
 }
 
 // ── DIM(a, b) — positive difference max(a-b, 0) ───────────────

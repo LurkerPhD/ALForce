@@ -5,9 +5,16 @@ The main flow (EDD_FLOW) is a composition of atomic modules: setup →
 baseline/stem iteration loop → summary.  CLI-compatible with v1.
 
 Usage:
-  python3 scripts_v2/edd_loop.py -c f2c_nastran95.json [--reset|--resume|--retry]
-                                 [--fix] [-k] [-s clean|overwrite|rotate]
+  python3 scripts_v2/edd_loop.py <resume|reset|retry|allcpp> \
+      -c f2c_nastran95.json [--fix] [-k] [-s clean|overwrite|rotate]
                                  [--advance N] [-j N] [-m debug|release]
+
+  mode is a REQUIRED positional choosing the initial state:
+    resume  continue from the saved f2c_state
+    reset   mark every stem TODO and convert from scratch
+    retry   reset non-PASS stems to TODO and continue
+    allcpp  quick pure-C++ regression check (all stems PASS → baseline
+            builds + benchmarks the whole tree as C++)
 """
 
 
@@ -37,12 +44,16 @@ def main() -> None:
                     help='Path to project JSON config')
     ap.add_argument('--fresh', action='store_true',
                     help='Wipe target directory clean before starting')
-    ap.add_argument('--reset', action='store_true',
-                    help='Reset ALL stems to TODO before starting')
-    ap.add_argument('--resume', action='store_true',
-                    help='Resume from saved state')
-    ap.add_argument('--retry', action='store_true',
-                    help='Reset non-PASS to TODO then resume. Implies --resume.')
+    ap.add_argument(
+        'start', choices=['resume', 'reset', 'retry', 'allcpp'],
+        help='Initial state mode (required positional): '
+             'resume = continue from the saved f2c_state; '
+             'reset = mark every stem TODO and convert from scratch; '
+             'retry = reset non-PASS stems to TODO and continue; '
+             'allcpp = quick pure-C++ regression check — assume every stem '
+             'is already converted (all PASS) so the baseline builds + '
+             'benchmarks the whole tree as C++; a green baseline exits '
+             '(regression free), a failing one aborts.')
     ap.add_argument('-k', '--keep-going', action='store_true',
                     help='Continue after failures')
     ap.add_argument('--fix', action='store_true',
@@ -65,6 +76,13 @@ def main() -> None:
                     help='Number of stems to process (-1 = unlimited)')
     args = ap.parse_args()
 
+    # Positional ``start`` is the single source of truth for the initial
+    # state; derive the boolean flags the EDD modules consume.
+    args.resume = args.start == 'resume'
+    args.reset = args.start == 'reset'
+    args.retry = args.start == 'retry'
+    args.all_cpp = args.start == 'allcpp'
+
     cfg = config.load_config(Path(args.config))
     target_dir = cfg['target_dir']
     if cfg.get('jobs'):
@@ -80,12 +98,9 @@ def main() -> None:
 
     if args.fresh:
         if target_dir.exists():
-            log.action(f"wiping {target_dir} ...", action=Action.ERROR)
+            log.action(f"purging {target_dir} ...", action=Action.PURGE)
             shutil.rmtree(target_dir)
             log.action(f"target directory removed", action=Action.OK)
-    if args.retry:
-        args.resume = True
-
     # ── Context (config + state + environment) ──
     ctx = EddContext(cfg, args)
 

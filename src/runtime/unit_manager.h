@@ -332,11 +332,15 @@ extern "C" void flushqq_(int* unit) __attribute__((weak));
 extern "C" void _gfortran_ftell_i8_sub(int* unit, int64_t* pos) __attribute__((weak));
 
 inline void f2c_flush_fortran_unit(int unit) {
+#if defined(F2C_MIXED_BUILD)
     if (_gfortran_flush_i4) {
         _gfortran_flush_i4(&unit);
     } else if (flushqq_) {
         flushqq_(&unit);
     }
+#else
+    (void)unit;
+#endif
 }
 
 // ── Fortran runtime FSEEK bridge ──
@@ -372,6 +376,10 @@ extern "C" int __msportlib_d_fseek_i8(int64_t unit, int64_t offset, int64_t when
 // is harmless — the runtime keeps its stale position and the next native
 // read re-reads the consumed record, exactly the pre-fix behavior.
 inline void f2c_sync_fortran_logical_position(int unit, FILE* fp, int64_t offset) {
+#if !defined(F2C_MIXED_BUILD)
+    (void)unit; (void)fp; (void)offset;
+    return;  // pure-C++ converted PROGRAM: no native-Fortran I/O to sync
+#endif
     if (offset < 0 || !fp) return;
     if (!_gfortran_fseek_sub && !__msportlib_d_fseek_i8) return;  // pure-C++ program
     // No S_ISREG fstat gate: this ran once per position push (millions of
@@ -487,6 +495,20 @@ struct UnitInfo {
     // Reset on OPEN / REWIND / any position change (position_to /
     // sync_position_from_fortran), where the cached end is no longer valid.
     long seq_trunc_end = -1;
+    // ── Pure-append formatted sequential output position ──
+    // For a formatted SEQUENTIAL unit written monotonically (pure append,
+    // no REWIND/BACKSPACE/overwrite), the FILE* offset after the last
+    // completed statement is tracked in USERSpace by adding each
+    // statement's memstream byte count.  This avoids the per-statement
+    // ftell() (lseek syscall) AND lets the write finalize skip the
+    // per-statement fflush() (write syscall) — gfortran does ~1 write
+    // syscall per 4KB buffer-full while the C++ path was doing 2 syscalls
+    // PER STATEMENT (200k writes → 400k syscalls vs Fortran's 391).
+    // -1 = position unknown (first write, or after REWIND/BACKSPACE/READ/
+    // position change): the slow path uses ftell+fflush+ftruncate exactly
+    // as before.  Reset wherever seq_trunc_end is reset (the two must stay
+    // in sync: both go to -1 on any reposition).
+    long fmt_append_pos = -1;
     // ── Sequential-UNFORMATTED write buffer ──
     // Records accumulate in this user-space buffer (mirroring libgfortran's
     // GFORTRAN_UNFORMATTED_BUFFER_SIZE buffering) and are flushed to the
@@ -817,7 +839,58 @@ public:
             }
         } else {
             f2c_sync_fortran_logical_position(unit, fp, pos);
+            // Track the published position here too (adopted / pure-C++
+            // units have no second connection, but the pull path compares
+            // against last_published_pos to skip its redundant fseeko —
+            // without this it stayed -1 and every pull did a SEEK_SET).
+            it->second.last_published_pos = pos;
         }
+    }
+
+    // ── Publish the C++ side's position after a converted READ ──
+    // Read-path mirror of sync_position_to_fortran.  After a converted
+    // READ consumes a record on a C++-opened unit, a later native Fortran
+    // READ must continue from the same offset — but its connection holds a
+    // stale read-ahead prefetch block, so a bare FSEEK of the LOGICAL
+    // position would leave that block intact and the native read would
+    // re-consume the C++-side record (gap_open_fortran_backspace: C++ READ
+    // + Fortran READ + C++ BACKSPACE interleave).
+    //
+    // sync_position_to_fortran solves that with a close+reopen of the
+    // runtime connection (sync_fortran_runtime_connection) — ~70 fstat
+    // syscalls per call.  Reopen also refreshes gfortran's cached
+    // file_length, which WRITE pushes need for truncate/INQUIRE semantics.
+    // The READ push never changes file size, so that refresh is waste; all
+    // the READ push needs is (a) the runtime's read-ahead discarded and
+    // (b) its logical position moved — both achieved by FLUSH (discards
+    // read-ahead) + FSEEK, ~2 syscalls.  This is the difference between
+    // 3M+ syscalls and ~40K on a card-by-card bulk-data read (MYSTRAN
+    // reads the deck line-by-line: 137K reopens on the slowest deck).
+    //
+    // Kept separate from sync_position_to_fortran (not folded into its
+    // optimistic branch) because the two pushes have different invariants:
+    // the write push MUST eventually reopen to refresh the size cache once
+    // writes diverge (fortran_touched), while the read push must NEVER
+    // reopen — pure reads keep the connection for the whole run.
+    void sync_read_position_to_fortran(int unit, int64_t pos) {
+        auto it = units_.find(unit);
+        if (it == units_.end() || !it->second.is_open) return;
+        FILE* fp = it->second.fp;
+        if (!fp) return;
+        if (it->second.registered_with_fortran
+                && (_gfortran_flush_i4 || flushqq_)) {
+            // Discard the runtime's read-ahead so a subsequent native READ
+            // does not re-consume from a stale prefetch block (the reason
+            // the write push reopens); gfortran FLUSH discards read-ahead,
+            // ifort FLUSH discards AND lseeks to the logical position.
+            f2c_flush_fortran_unit(unit);
+        }
+        // Position the runtime's LOGICAL offset at the C++ read boundary.
+        // gfortran: FSEEK moves unix_stream.logical_offset; ifort: the
+        // FLUSH above already lseek(2)'d the descriptor, and the FSEEK is
+        // then a consistent no-op.
+        f2c_sync_fortran_logical_position(unit, fp, pos);
+        it->second.last_published_pos = pos;
     }
 
     // ── Pull the Fortran runtime's logical position into the C++ stream ──
@@ -935,7 +1008,15 @@ public:
                 if (_buf_end >= 0 && pos != _buf_end)
                     flush_unf_buf(unit);
             }
-            fseeko(fp, (off_t)pos, SEEK_SET);
+            // Only reposition the C++ stream when the pulled position
+            // differs from where it was last published.  In a pure-C++
+            // write chain (no native Fortran I/O intervening) the runtime's
+            // logical position equals last_published_pos on every pull, and
+            // the C++ FILE* already sits there after the previous
+            // finalize — the fseeko is a no-op that costs one lseek per
+            // I/O statement (strace: 16M lseek on a MYSTRAN deck).
+            if (pos != it->second.last_published_pos)
+                fseeko(fp, (off_t)pos, SEEK_SET);
         }
     }
 
@@ -1018,6 +1099,7 @@ public:
                 if (_test) fclose(_test);
                 if (_exists) {
                     info.is_open = false;
+                    _mru_clear();
                     units_[unit] = info;
                     return false;
                 }
@@ -1073,6 +1155,7 @@ public:
         }
 
         info.is_open = true;
+        _mru_clear();
         units_[unit] = info;
 
         // Mixed build: register the connection with the Fortran runtime so
@@ -1090,9 +1173,17 @@ public:
         // per-record-visible instead of buffering (flush_unf_buf has no
         // hook into the Fortran runtime's I/O).  Pure-C++ programs link
         // no runtime → no registration; SCRATCH files are never registered.
+        // A fully-converted executable (PROGRAM converted → no F2C_MIXED_
+        // BUILD) has no native-Fortran I/O that could touch a C++-opened
+        // unit, so the dual-connection registration (and its per-statement
+        // FTELL pull) is dead weight — skip it.
+#if defined(F2C_MIXED_BUILD)
         if ((_gfortran_st_open || for_open) &&
             strcasecmp(info.status.c_str(), "SCRATCH") != 0)
             units_[unit].registered_with_fortran = true;
+#else
+        units_[unit].registered_with_fortran = false;
+#endif
         return true;
     }
 
@@ -1209,9 +1300,9 @@ public:
     // READ or formatted WRITE on the same unit — calls this so no record
     // is stranded in user memory.
     void flush_unf_buf(int unit) {
-        auto it = units_.find(unit);
-        if (it == units_.end() || !it->second.is_open) return;
-        UnitInfo& info = it->second;
+        UnitInfo* _inf = _find_info_ptr(unit);
+        if (!_inf || !_inf->is_open) return;
+        UnitInfo& info = *_inf;
         if (info.unf_buf.empty()) return;
         // A record is mid-assembly (nested I/O on this unit inside a WRITE
         // item list): never land a half record.  Skip; the outer builder
@@ -1254,27 +1345,27 @@ public:
 
     // ── Get FILE* ──
     FILE* get_fp(int unit) {
-        auto it = units_.find(unit);
-        if (it != units_.end() && it->second.is_open) {
+        UnitInfo* _inf = _find_info_ptr(unit);
+        if (_inf && _inf->is_open) {
             // Special handling: Fortran may have redirected standard units
             // via OPEN(UNIT=N, FILE=...). Check periodically.  A preconnected
             // unit whose current connection is still the preconnected stream
             // (not yet redirected) is re-synced with the Fortran runtime so
             // a later OPEN(UNIT=N, FILE=...) is observed.
-            if (is_preconnected(unit, it->second.fp)) {
+            if (is_preconnected(unit, _inf->fp)) {
                 // The input preconnected stream (stdin) carries Fortran
                 // read-ahead state that needs its own sync path; other
                 // preconnected units use the generic sync.
-                if (it->second.fp == stdin)
+                if (_inf->fp == stdin)
                     _sync_fortran_stdin();
                 else
                     _sync_fortran_unit(unit);
                 // Re-check after sync
-                it = units_.find(unit);
-                if (it != units_.end() && it->second.is_open)
-                    return it->second.fp;
+                _inf = _find_info_ptr(unit);
+                if (_inf && _inf->is_open)
+                    return _inf->fp;
             }
-            return it->second.fp;
+            return _inf->fp;
         }
         // Unit unknown to the C++ UnitManager: it may have been opened by
         // the Fortran runtime (mixed build — Fortran main OPENs a unit,
@@ -1283,9 +1374,9 @@ public:
         // f2c::write(7, ...) reaches the same file the Fortran side owns.
         // Returns nullptr when the unit is genuinely not connected.
         _sync_fortran_unit(unit);
-        it = units_.find(unit);
-        if (it != units_.end() && it->second.is_open)
-            return it->second.fp;
+        _inf = _find_info_ptr(unit);
+        if (_inf && _inf->is_open)
+            return _inf->fp;
         return nullptr;
     }
 
@@ -1337,6 +1428,7 @@ public:
             // inode — gfortran opens it on the lowest free fd, not fd 5).
             FILE* fp = _adopt_fortran_fd(nm);
             if (fp) {
+                _mru_clear();
                 units_[5] = UnitInfo{fp, nm, "SEQUENTIAL", "FORMATTED", "OLD"};
                 units_[5].is_open = true;
                 return;
@@ -1363,6 +1455,7 @@ public:
             if (cand_fd >= 0) {
                 FILE* fp = _adopt_fortran_fd_fd(cand_fd);
                 if (fp) {
+                    _mru_clear();
                     units_[5] = UnitInfo{fp, _fd_path(cand_fd),
                                          "SEQUENTIAL", "FORMATTED", "OLD"};
                     units_[5].is_open = true;
@@ -1645,6 +1738,7 @@ public:
     void _record_adopted_unit(int unit, FILE* fp, const std::string& name,
                               int64_t read_off, bool settle,
                               const std::string& form = "FORMATTED") {
+        _mru_clear();
         units_[unit] = UnitInfo{fp, name, "SEQUENTIAL", form, "OLD"};
         units_[unit].is_open = true;
         units_[unit].is_adopted = true;
@@ -1898,6 +1992,7 @@ public:
         // Sequential-write truncate cache no longer valid after the
         // reposition — a later WRITE from BOF is an overwrite again.
         info.seq_trunc_end = -1;
+        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -1963,6 +2058,7 @@ public:
         fseek(fp, target, SEEK_SET);
         // Reposition invalidates the sequential-write truncate cache.
         info.seq_trunc_end = -1;
+        info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so
@@ -2012,13 +2108,36 @@ public:
     // ── Get UnitInfo reference ──
     UnitInfo& get_info(int unit) {
         static UnitInfo empty;
+        if (unit == _mru_unit && _mru_ptr) return *_mru_ptr;
         auto it = units_.find(unit);
-        if (it != units_.end()) return it->second;
-        return empty;
+        if (it == units_.end()) return empty;
+        _mru_unit = unit;
+        _mru_ptr = &it->second;
+        return it->second;
+    }
+
+    // MRU-aware lookup returning a pointer (nullptr when absent).  Hot paths
+    // that only need the pointer (get_fp / flush_unf_buf) share the single
+    // cached lookup instead of each doing their own unordered_map find —
+    // a formatted WRITE to the same unit does 3+ finds per statement
+    // otherwise (the write factory get_fp, the ctor flush_unf_buf).  The
+    // map is never mutated without _mru_clear() first, so _mru_ptr stays
+    // valid between calls.
+    UnitInfo* _find_info_ptr(int unit) {
+        if (unit == _mru_unit && _mru_ptr) return _mru_ptr;
+        auto it = units_.find(unit);
+        if (it == units_.end()) return nullptr;
+        _mru_unit = unit;
+        _mru_ptr = &it->second;
+        return _mru_ptr;
     }
 
     bool is_adopted_unit(int unit) {
         return get_info(unit).is_adopted;
+    }
+
+    bool registered_with_fortran(int unit) {
+        return get_info(unit).registered_with_fortran;
     }
 
     int64_t adopted_read_offset(int unit) {
@@ -2071,14 +2190,27 @@ public:
     }
 
     // ── Can write to unit? ──
+    // Routes through get_info (MRU-cached) so the per-statement ctor + dtor
+    // can_write calls on the same unit share one unit lookup with the rest
+    // of the write path, instead of each doing its own unordered_map find.
     bool can_write(int unit) {
-        auto it = units_.find(unit);
-        if (it == units_.end() || !it->second.is_open) return false;
-        std::string& act = it->second.action;
+        UnitInfo& inf = get_info(unit);
+        if (!inf.is_open) return false;  // unknown / closed unit
+        const std::string& act = inf.action;
         if (act.empty()) return true;  // no action set → assume writable
-        std::string a;
-        for (char c : act) a += (c >= 'a' && c <= 'z') ? c - 32 : c;
-        return a != "READ";
+        // Case-insensitive "is the action READ-only?" — the only case that
+        // forbids writing.  Compare in place without building an uppercase
+        // std::string copy (can_write runs on every WRITE statement's
+        // ctor AND dtor; the old `std::string a; for ... a += ...` built
+        // and heap-allocated a string per call — to_upper_/string churn on
+        // hot F06 output paths).
+        if (act.size() != 4) return true;  // not exactly "READ" → writable
+        const char* p = act.c_str();
+        for (int i = 0; i < 4; ++i, ++p) {
+            char c = (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : *p;
+            if (c != "READ"[i]) return true;  // differs from "READ" → writable
+        }
+        return false;  // action is exactly "READ" (case-insensitive) → read-only
     }
 
     // ── Access all units (for INQUIRE by filename) ──
@@ -2157,39 +2289,51 @@ private:
         //   * no newline before pos at all (single-record file): the
         //     record starts at BOF.
         int fd = raw_fd ? fileno(fp) : -1;
-        long first_nl = -1;
-        long i;
-        for (i = pos - 1; i >= 0; i--) {
-            if (raw_fd) {
-                if (lseek(fd, i, SEEK_SET) < 0) return -1;
-                char c = 0;
-                if (read(fd, &c, 1) != 1) return -1;
-                if (c == '\n') { first_nl = i; break; }
-            } else {
-                fseek(fp, i, SEEK_SET);
-                int c = fgetc(fp);
-                if (c == '\n') { first_nl = i; break; }
-                if (ferror(fp)) { clearerr(fp); return -1; }
+        // Backward newline search in 4 KB windows.  The historical
+        // byte-at-a-time fseek+fgetc (resp. lseek+read) scan cost one
+        // lseek syscall per byte — glibc fseek discards the stdio buffer
+        // and lseek(2)s on every call, so scanning back over a record of
+        // length L issued L syscalls.  MYSTRAN BACKSPACEs once per bulk-
+        // data card (nextc20_ → backspace_unit), and each BACKSPACE that
+        // lands on a record boundary rewinds to the START of the preceding
+        // record (the second scan below), i.e. walks the whole ~80-byte
+        // card backward: the hemisphere deck alone burned ~827K lseeks.
+        // Read one window per chunk (1 fseek + 1 fread, or 1 pread with no
+        // offset move) and scan it in memory instead.
+        static constexpr long kRewindChunk = 4096;
+        auto scan_nl_back = [&](long from) -> long {
+            // Find the last '\n' strictly before `from`, or -1.  `from` is
+            // the exclusive upper bound of the region scanned.
+            long end = from;
+            while (end > 0) {
+                long lo = end - kRewindChunk;
+                if (lo < 0) lo = 0;
+                long len = end - lo;
+                char buf[kRewindChunk];
+                if (raw_fd) {
+                    // pread: the scan must not move the shared descriptor's
+                    // kernel offset (delegate_backspace's raw-fd path).
+                    if (pread(fd, buf, (size_t)len, lo) != (ssize_t)len) return -1;
+                } else {
+                    if (fseek(fp, lo, SEEK_SET) != 0) return -1;
+                    if (fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+                        clearerr(fp);
+                        return -1;
+                    }
+                }
+                for (long k = len - 1; k >= 0; --k) {
+                    if (buf[k] == '\n') return lo + k;
+                }
+                end = lo;
             }
-        }
+            return -1;
+        };
+        long first_nl = scan_nl_back(pos);
         if (first_nl < 0) return 0;  // single-record file: record starts at BOF
         if (pos == first_nl + 1) {
             // Record boundary: rewind to the start of the record just
             // consumed, i.e. just after the PRECEDING newline.
-            long second_nl = -1;
-            for (i = first_nl - 1; i >= 0; i--) {
-                if (raw_fd) {
-                    if (lseek(fd, i, SEEK_SET) < 0) return -1;
-                    char c = 0;
-                    if (read(fd, &c, 1) != 1) return -1;
-                    if (c == '\n') { second_nl = i; break; }
-                } else {
-                    fseek(fp, i, SEEK_SET);
-                    int c = fgetc(fp);
-                    if (c == '\n') { second_nl = i; break; }
-                    if (ferror(fp)) { clearerr(fp); return -1; }
-                }
-            }
+            long second_nl = scan_nl_back(first_nl);
             return second_nl + 1;  // just after the preceding newline
         }
         // Mid-record or after a newline-less final record: the current
@@ -2296,6 +2440,17 @@ private:
     }
 
     std::unordered_map<int, UnitInfo> units_;
+    // Most-recently-used unit cache for get_info(): converted I/O statements
+    // query the same unit's UnitInfo several times per statement (write()
+    // factory unformatted check, ctor can_write/flush_unf_buf, dtor
+    // trunc/get_info, sync) in tight bursts — an unordered_map hash per
+    // query showed as get_info ~2-3% of hot F06-output decks.  A single-slot
+    // MRU (unit + pointer into units_) hits on consecutive same-unit queries.
+    // Invalidated on any units_ mutation (open_unit / close_unit / adopt),
+    // where rehash could move the UnitInfo object the pointer names.
+    int _mru_unit = -1;
+    UnitInfo* _mru_ptr = nullptr;
+    void _mru_clear() { _mru_unit = -1; _mru_ptr = nullptr; }
     // Units for which the Fortran-runtime lazy sync (_sync_fortran_unit)
     // has SETTLED — the connection was adopted, or the gfortran INQUIRE
     // named a real file that could not be adopted, or the ifort fd-table

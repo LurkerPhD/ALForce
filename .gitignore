@@ -32,6 +32,7 @@ Thumbs.db
 f2c_test_output/
 
 # ── Project: temp files ──
+work_tmp/
 *.tmp
 # *.log
 fable_tmp_*
@@ -96,4 +97,4 @@ scripts_v2/tests/fixtures/
 playground/
 *.mod
 .tdd*
-regression_test.sh
+regression_test*

@@ -651,6 +651,37 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     return fortran_e_format(val, width, decimals, 'E');
 }
 
+// ── Marker-spec decoding helpers ───────────────────────────────
+// fortran_format_to_printf bakes the width/decimals(/scale) of an
+// E/D/G/Z descriptor directly into the control-char marker text
+// ("\x01S14.6,0" etc.).  Decoding that static text with libc sscanf on
+// every formatted value was measurable overhead in hot WRITE loops (the
+// marker never changes), so parse the fixed digit fields with a tiny
+// manual scanner instead.  Mirrors sscanf("%d.%d") / sscanf("%d.%d,%d")
+// exactly: leading non-digit stops, '.' separates w from d, ',' separates
+// scale, and a missing field stays at its default 0.
+inline void _decode_marker_wd(const char* p, int& w, int& d) {
+    w = d = 0;
+    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); ++p; }
+    }
+}
+inline void _decode_marker_wd_scale(const char* p, int& w, int& d, int& scale) {
+    w = d = scale = 0;
+    while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); ++p; }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); ++p; }
+    }
+    if (*p == ',') {
+        ++p;
+        if (*p == '-') { scale = 0; ++p; while (*p >= '0' && *p <= '9') { scale = scale * 10 + (*p - '0'); ++p; } scale = -scale; }
+        else while (*p >= '0' && *p <= '9') { scale = scale * 10 + (*p - '0'); ++p; }
+    }
+}
+
 // ── Format a value with a custom Fortran marker spec ─────────────
 // fortran_format_to_printf encodes E/D/G/Z formats as control-char
 // markers ("\x01E12.4,0", "\x01G12.4", "\x01Z8.2", ...) because they
@@ -665,7 +696,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     // Custom Fortran G format marker: \x01G<w>.<d>
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'G') {
         int w = 0, d = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
@@ -678,7 +709,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     // Custom Fortran Z format marker (hex output): \x01Z<w>.<d>
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 && fmt_spec[1] == 'Z') {
         int w = 0, d = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d", &w, &d);
+        _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 1;
         if constexpr (std::is_integral_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_integer> ||
@@ -723,7 +754,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
     if (fmt_spec.size() >= 2 && static_cast<unsigned char>(fmt_spec[0]) == 0x01 &&
         (fmt_spec[1] == 'E' || fmt_spec[1] == 'D' || fmt_spec[1] == 'S' || fmt_spec[1] == 'N')) {
         int w = 0, d = 0, scale = 0;
-        sscanf(fmt_spec.c_str() + 2, "%d.%d,%d", &w, &d, &scale);
+        _decode_marker_wd_scale(fmt_spec.c_str() + 2, w, d, scale);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
@@ -1584,8 +1615,15 @@ namespace detail {
     // The write_builder and sprintf_builder parses differ for group markers
     // (\x02-\x07: write_builder treats them as group boundaries, sprintf
     // as literal text), so the cache key carries the parse mode.
-    inline std::string fmt_cache_key(int mode, const char* fmt) {
-        std::string k; k.reserve(24);
+    // fmt_parse_cache_find runs once per WRITE statement (each write_builder
+    // does exactly one lookup on first value), so building a fresh heap
+    // std::string key every statement costs one malloc+free per statement
+    // (measured: 31 B/statement in a 400k-WRITE formatted-output repro).  A
+    // thread_local scratch buffer reused across lookups removes that: the
+    // key is only needed transiently inside the map find/emplace.
+    inline std::string& fmt_cache_key(int mode, const char* fmt) {
+        thread_local std::string k;
+        k.clear();
         k += char('0' + mode); k += '\n'; k += fmt ? fmt : "";
         return k;
     }
@@ -1598,11 +1636,121 @@ inline bool fmt_parse_cache_try_get(int mode, const char* fmt, ParsedFmt& out) {
     out = it->second;
     return true;
 }
+// Return a pointer to the cached ParsedFmt for *fmt* (or nullptr).  The
+// unordered_map is node-based and never erases, so the returned pointer
+// stays valid for the process lifetime once stored.  Callers use this to
+// reference the immutable parsed vectors without deep-copying them per
+// statement (see write_builder::_specs/_prefixes).
+inline const ParsedFmt* fmt_parse_cache_find(int mode, const char* fmt) {
+    if (!fmt) return nullptr;
+    std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
+    auto it = detail::fmt_cache().find(detail::fmt_cache_key(mode, fmt));
+    if (it == detail::fmt_cache().end()) return nullptr;
+    return &it->second;
+}
 inline void fmt_parse_cache_store(int mode, const char* fmt, const ParsedFmt& in) {
     if (!fmt) return;
     std::lock_guard<std::mutex> lg(detail::fmt_cache_mutex());
     if (detail::fmt_cache().size() < 4096)
         detail::fmt_cache().emplace(detail::fmt_cache_key(mode, fmt), in);
+}
+
+// ── No-data literal output cache ─────────────────────────────
+// A formatted WRITE with NO data items (only literal text / X / / / $
+// in the format) emits bytes that are a pure function of the format
+// string.  The destructor's no-data path used to re-run the full
+// fortran_format_to_printf + specifier-strip on EVERY statement —
+// measured 10% of a pure-literal-WRITE hot loop, and the char-at-a-time
+// _emit_fmt_text another ~24%.  Memoize the cleaned literal bytes (the
+// final text including record-break '\n's and surviving X-spaces) by
+// format string so a repeated WRITE('...') costs one map lookup + one
+// bulk fwrite instead of a per-statement parse + per-char emission.
+namespace detail {
+    inline std::unordered_map<std::string, std::string>& literal_cache() {
+        static std::unordered_map<std::string, std::string> c; return c;
+    }
+    inline std::mutex& literal_cache_mutex() { static std::mutex m; return m; }
+    // Thread-local scratch so the transient lookup key costs no heap
+    // alloc per statement (mirrors fmt_cache_key).
+    inline std::string& literal_cache_key(const char* fmt) {
+        thread_local std::string k;
+        k.clear();
+        k += fmt ? fmt : "";
+        return k;
+    }
+    // True when *bytes* carries no \x08 (tab/positioning) or \x01
+    // (data-descriptor) markers — i.e. it is pure literal text/record
+    // breaks and can be bulk-written verbatim.  The per-char emit path is
+    // only required when a positioning marker must consult the current
+    // column (never for pure literals, where no tab is ever pending).
+    inline bool literal_bytes_are_pure(const std::string& bytes) {
+        return bytes.find('\x08') == std::string::npos &&
+               bytes.find('\x01') == std::string::npos;
+    }
+}
+
+// Parse + clean a no-data format into its final literal bytes (ONCE).
+// Mirrors the destructor's historical inline logic exactly so the cached
+// output is byte-identical to a fresh per-statement parse:
+//   fortran_format_to_printf → drop trailing \n/\r → strip \x02..\x07
+//   group markers and any printf %-specifiers (unfilled data descriptors).
+inline std::string no_data_literal_bytes(const char* fmt) {
+    std::string pf_full = fortran_format_to_printf(fmt);
+    while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+        pf_full.pop_back();
+    std::string clean;
+    for (size_t _i = 0; _i < pf_full.size(); ) {
+        char c = pf_full[_i];
+        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' ||
+            c == '\x06' || c == '\x07') {
+            _i++;
+        } else if (c == '%') {
+            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
+                clean += '%';
+                _i += 2;
+            } else {
+                _i++;
+                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                    _i++;
+                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                    _i++;
+                if (_i < pf_full.size() && pf_full[_i] == '.') {
+                    _i++;
+                    while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                        _i++;
+                }
+                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                    _i++;
+            }
+        } else {
+            clean += c;
+            _i++;
+        }
+    }
+    return clean;
+}
+
+// Fetch (computing + caching on first call) the no-data literal bytes for
+// *fmt*.  Returns a pointer to the immutable cached string (the map never
+// erases, so the pointer stays valid for the process lifetime).
+inline const std::string* no_data_literal_cached(const char* fmt) {
+    if (!fmt) return nullptr;
+    {
+        std::lock_guard<std::mutex> lg(detail::literal_cache_mutex());
+        auto& key = detail::literal_cache_key(fmt);
+        auto it = detail::literal_cache().find(key);
+        if (it != detail::literal_cache().end()) return &it->second;
+    }
+    // Compute outside the lock (fortran_format_to_printf is not re-entrant
+    // safe to hold the map lock across on a cold miss), then store.
+    std::string bytes = no_data_literal_bytes(fmt);
+    std::lock_guard<std::mutex> lg(detail::literal_cache_mutex());
+    if (detail::literal_cache().size() < 4096) {
+        auto r = detail::literal_cache().emplace(fmt ? fmt : "", std::move(bytes));
+        return &r.first->second;
+    }
+    return nullptr;
 }
 
 struct write_builder {
@@ -1633,8 +1781,22 @@ struct write_builder {
     std::string pf_full;                 // full printf format string
     std::vector<std::string> specs;      // one entry per data descriptor
     std::vector<std::string> spec_prefixes;  // literal text before each %
+    // On a format-cache hit, _cached_fmt points at the immutable cache entry
+    // and specs/spec_prefixes stay EMPTY — reads go through _specs()/_prefixes()
+    // so the per-statement vector<string> deep copy is avoided.  The cache
+    // map is node-stable (never erases), so the pointer stays valid.  Set only
+    // on the hit path; the miss path fills the owned vectors as before.
+    const ParsedFmt* _cached_fmt = nullptr;
+    const std::vector<std::string>& _specs() const {
+        return _cached_fmt ? _cached_fmt->specs : specs;
+    }
+    const std::vector<std::string>& _prefixes() const {
+        return _cached_fmt ? _cached_fmt->spec_prefixes : spec_prefixes;
+    }
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
+    bool _no_data_cache_hit = false;     // no-data literal bytes came from literal_cache
+    bool _no_data_pure = false;          // cleaned bytes carry no \x08/\x01 (bulk-writable)
     std::string trailing;                // literal text after last spec
     bool trailing_emitted = false;       // trailing has been output during a wrap
     bool ever_wrapped = false;           // true if any format wrap-around occurred
@@ -1668,6 +1830,11 @@ struct write_builder {
     int _fmt_tab_col = -1;             // pending target column (0-based), -1 none
     long _fmt_line_base = 0;           // memstream offset of current record start
     long _ms_high_water = 0;           // max memstream offset before tab overwrite
+    // Byte count the last _flush_batched() wrote to the real FILE* (the
+    // memstream's high-water length).  The formatted finalize fast path
+    // adds this to UnitInfo::fmt_append_pos to track the file offset in
+    // userspace, avoiding a per-statement ftell()/fflush().
+    size_t _last_flush_len = 0;
 
     // ── IOSTAT ──
     iostat_var iostat_ptr;
@@ -1748,6 +1915,7 @@ struct write_builder {
             // record up to _ms_high_water, so emit that many bytes.
             size_t out_len = _f2c_batch_ms.size;
             if ((long)out_len < _ms_high_water) out_len = (size_t)_ms_high_water;
+            _last_flush_len = out_len;
             if (_real_fp && _f2c_batch_ms.buf && out_len > 0)
                 fwrite(_f2c_batch_ms.buf, 1, out_len, _real_fp);
             // Reuse: keep the stream open for the next statement; reset
@@ -1759,6 +1927,8 @@ struct write_builder {
             _batched = false;
             _ms_high_water = 0;
             if (active_batched_write == this) active_batched_write = nullptr;
+        } else {
+            _last_flush_len = 0;
         }
     }
     void _discard_batching() {
@@ -1938,23 +2108,45 @@ struct write_builder {
     // No leading blank is added for positive values.
     // If the signed representation exceeds w, output w asterisks.
     static void _write_fortran_real(FILE* fp, const char* fmt_spec, double val) {
+        // Parse the printf-style spec (e.g. "%8.3f") inline — this runs once
+        // per VALUE (write_one_fmt dispatches here for every Fw.d real), so a
+        // full sscanf() on the cached spec string is measurable overhead (the
+        // spec text is identical every time).  A hand digit scan mirrors
+        // _write_fortran_int below and avoids the libc scanf machinery.
         int w = 0, d = 6;
         if (fmt_spec && fmt_spec[0] == '%') {
-            sscanf(fmt_spec, "%%%d.%df", &w, &d);
-            if (w == 0) sscanf(fmt_spec, "%%%df", &w);
+            const char* p = fmt_spec + 1;
+            while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
+            if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         if (w <= 0) w = 12;
         if (d < 0) d = 6;
-        // Format using printf's limited format to get the digits
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "%.*f", d, val);
-        int n = (int)std::strlen(buf);
-        if (n > w) {
-            for (int i = 0; i < w; i++) fputc('*', fp);
+        char buf[160];
+        if (w >= (int)sizeof(buf)) {
+            // Very wide field: the padded output cannot fit the stack buffer.
+            // Format the digits only (%.*f is bounded by the digit count) and
+            // emit the leading-space padding separately — no width bound.
+            int n = std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+            if (n < 0) return;
+            if (n > w) {
+                for (int i = 0; i < w; i++) fputc('*', fp);
+            } else {
+                for (int i = n; i < w; i++) fputc(' ', fp);
+                fwrite(buf, 1, (size_t)n, fp);
+            }
         } else {
-            // Right-justify with leading spaces: pad = w - n
-            for (int i = n; i < w; i++) fputc(' ', fp);
-            fputs(buf, fp);
+            // Common case: "%*.*f" right-justifies with leading spaces in one
+            // call (the Fortran Fw.d rule), producing the whole field, so the
+            // pad-then-digits two-step collapses into one snprintf + one
+            // fwrite.  snprintf returns the would-be length; overflow (n > w)
+            // means Fortran's w-asterisk field.
+            int n = std::snprintf(buf, sizeof(buf), "%*.*f", w, d, val);
+            if (n < 0) return;
+            if (n > w) {
+                for (int i = 0; i < w; i++) fputc('*', fp);
+            } else {
+                fwrite(buf, 1, (size_t)n, fp);
+            }
         }
     }
 
@@ -2085,21 +2277,23 @@ struct write_builder {
         // Parse format once (memoized by format text — see fmt_parse_cache_*)
         if (!fmt_parsed) {
             fmt_parsed = true;
-            ParsedFmt _pf;
-            if (fmt_parse_cache_try_get(0, fmt, _pf)) {
-                pf_full = std::move(_pf.pf_full);
-                specs = std::move(_pf.specs);
-                spec_prefixes = std::move(_pf.spec_prefixes);
-                trailing = std::move(_pf.trailing);
-                _outer_prefix = std::move(_pf._outer_prefix);
-                iter_trailing = std::move(_pf.iter_trailing);
-                nspec = _pf.nspec;
-                group_break_spec = _pf.group_break_spec;
-                group_size = _pf.group_size;
-                group_start_spec = _pf.group_start_spec;
-                colon_spec = _pf.colon_spec;
-                data_spec_start = _pf.data_spec_start;
-                has_repeat_group = _pf.has_repeat_group;
+            if ((_cached_fmt = fmt_parse_cache_find(0, fmt)) != nullptr) {
+                // Cache hit: reference the immutable parsed vectors via
+                // _cached_fmt (specs/spec_prefixes read-only downstream) and
+                // copy only the scalar fields + the strings the builder may
+                // mutate (trailing/_outer_prefix/iter_trailing).  This avoids
+                // the per-statement vector<string> deep copy.
+                pf_full = _cached_fmt->pf_full;
+                trailing = _cached_fmt->trailing;
+                _outer_prefix = _cached_fmt->_outer_prefix;
+                iter_trailing = _cached_fmt->iter_trailing;
+                nspec = _cached_fmt->nspec;
+                group_break_spec = _cached_fmt->group_break_spec;
+                group_size = _cached_fmt->group_size;
+                group_start_spec = _cached_fmt->group_start_spec;
+                colon_spec = _cached_fmt->colon_spec;
+                data_spec_start = _cached_fmt->data_spec_start;
+                has_repeat_group = _cached_fmt->has_repeat_group;
             } else {
             pf_full = fortran_format_to_printf(fmt);
             while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
@@ -2232,16 +2426,18 @@ struct write_builder {
             // items have passed the colon point — mark colon_satisfied.
             if (colon_spec >= 0 && item_index == colon_spec)
                 colon_satisfied = true;
+            const auto& _pref = _prefixes();
+            const auto& _spc = _specs();
             if (!skip_prefix) {
-                if (item_index == 0 && !spec_prefixes[0].empty())
-                    _emit_fmt_text(fp, spec_prefixes[0].c_str());
-                else if (item_index > 0 && !spec_prefixes[item_index].empty())
-                    _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
+                if (item_index == 0 && !_pref[0].empty())
+                    _emit_fmt_text(fp, _pref[0].c_str());
+                else if (item_index > 0 && !_pref[item_index].empty())
+                    _emit_fmt_text(fp, _pref[item_index].c_str());
             } else {
                 skip_prefix = false;
             }
             _fmt_resolve_tab(fp);   // a Tn in the prefix positions THIS value
-            auto fmt_spec = specs[item_index];
+            const auto& fmt_spec = _spc[item_index];
 
             // Custom Fortran G / Z / E / D / ES / EN format markers:
             // dispatch to the shared marker formatter (single source of
@@ -2431,10 +2627,11 @@ struct write_builder {
             skip_prefix = !trailing.empty() && trailing.find_first_not_of(" \t\n\r") != std::string::npos;
             // If reverting to a group start, strip the outer prefix that should
             // only appear on the first record (e.g., '>' in '>',2(i2,i3,'_')).
+            const auto& _pref2 = _prefixes();
             if (!skip_prefix && !_outer_prefix.empty() &&
                 data_spec_start >= 0 && (size_t)data_spec_start < nspec &&
-                spec_prefixes[data_spec_start].find(_outer_prefix) == 0) {
-                std::string intra = spec_prefixes[data_spec_start].substr(_outer_prefix.length());
+                _pref2[data_spec_start].find(_outer_prefix) == 0) {
+                std::string intra = _pref2[data_spec_start].substr(_outer_prefix.length());
                 if (!intra.empty()) {
                     _emit_fmt_text(fp, intra.c_str());
                 }
@@ -3155,8 +3352,17 @@ struct write_builder {
                 // size-cache refresh, which would cost an open/close syscall
                 // pair per record (formatted writes use sync_position_to_fortran
                 // because they hit the file immediately).
-                if (_end >= 0 && info.registered_with_fortran)
+                if (_end >= 0 && info.registered_with_fortran) {
                     f2c_sync_fortran_logical_position(unit_num, fp, _end);
+                    // Record the published position so the next statement's
+                    // pull (sync_position_from_fortran) can short-circuit its
+                    // fseeko — without this last_published_pos stayed -1 for
+                    // buffered-unformatted chains and every statement did a
+                    // redundant lseek (WRITE_MATRIX_1: one unformatted WRITE
+                    // per sparse-matrix term).
+                    try { units().get_info(unit_num).last_published_pos = _end; }
+                    catch (...) {}
+                }
                 // Adopted / Fortran-registered units AGGREGATE like native
                 // units (landed at sync points: 64 KiB overflow, CLOSE /
                 // REWIND / READ switch / formatted write on the unit /
@@ -3255,50 +3461,64 @@ struct write_builder {
         } else {
             if (!fmt_parsed) {
                 // No items were written (format has only literal text).
-                // Convert the format now and output it.
-                pf_full = fortran_format_to_printf(fmt);
-                while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
-                    pf_full.pop_back();
+                // The cleaned literal bytes are a pure function of *fmt*:
+                // memoize them so repeated WRITE('...') statements (the
+                // MYSTRAN verbose-literal pattern) parse once instead of on
+                // every statement.
                 fmt_parsed = true;
                 _fmt_no_data = true;
-                // Strip group boundary markers AND printf format specifiers
-                // (e.g. %3d, %8.4f) since no data-driven specs will consume
-                // them and they'd leak into output as literal text.
-                {
-                    std::string clean;
-                    for (size_t _i = 0; _i < pf_full.size(); ) {
-                        char c = pf_full[_i];
-                        if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
-                            _i++;
-                        } else if (c == '%') {
-                            if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
-                                // Escaped literal '%' (printf %%): keep one
-                                // literal '%' in the cleaned text.
-                                clean += '%';
-                                _i += 2;
-                            } else {
-                                // Skip the entire printf format specifier: %[flags][width][.precision]spec
-                                _i++;  // skip %
-                                while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
-                                       pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
-                                    _i++;
-                                while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
-                                    _i++;
-                                if (_i < pf_full.size() && pf_full[_i] == '.') {
-                                    _i++;
+                if (const std::string* _lit = no_data_literal_cached(fmt)) {
+                    _no_data_cache_hit = true;
+                    trailing = *_lit;   // copy — trailing may be mutated by wrap
+                } else {
+                    // Cache full (4096): fall back to a fresh parse.
+                    pf_full = fortran_format_to_printf(fmt);
+                    while (!pf_full.empty() && (pf_full.back() == '\n' || pf_full.back() == '\r'))
+                        pf_full.pop_back();
+                    // Strip group boundary markers AND printf format specifiers
+                    // (e.g. %3d, %8.4f) since no data-driven specs will consume
+                    // them and they'd leak into output as literal text.
+                    {
+                        std::string clean;
+                        for (size_t _i = 0; _i < pf_full.size(); ) {
+                            char c = pf_full[_i];
+                            if (c == '\x02' || c == '\x03' || c == '\x04' || c == '\x05' || c == '\x06' || c == '\x07') {
+                                _i++;
+                            } else if (c == '%') {
+                                if (_i + 1 < pf_full.size() && pf_full[_i + 1] == '%') {
+                                    // Escaped literal '%' (printf %%): keep one
+                                    // literal '%' in the cleaned text.
+                                    clean += '%';
+                                    _i += 2;
+                                } else {
+                                    // Skip the entire printf format specifier: %[flags][width][.precision]spec
+                                    _i++;  // skip %
+                                    while (_i < pf_full.size() && (pf_full[_i] == '-' || pf_full[_i] == '+' ||
+                                           pf_full[_i] == ' ' || pf_full[_i] == '#' || pf_full[_i] == '0'))
+                                        _i++;
                                     while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
                                         _i++;
+                                    if (_i < pf_full.size() && pf_full[_i] == '.') {
+                                        _i++;
+                                        while (_i < pf_full.size() && pf_full[_i] >= '0' && pf_full[_i] <= '9')
+                                            _i++;
+                                    }
+                                    if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
+                                        _i++;  // skip conversion specifier
                                 }
-                                if (_i < pf_full.size() && std::isalpha((unsigned char)pf_full[_i]))
-                                    _i++;  // skip conversion specifier
+                            } else {
+                                clean += c;
+                                _i++;
                             }
-                        } else {
-                            clean += c;
-                            _i++;
                         }
+                        trailing = clean;
                     }
-                    trailing = clean;
                 }
+                // A pure-literal no-data record (no \x08 positioning or \x01
+                // data markers in the cleaned text) can be bulk-written in one
+                // fwrite — the \n characters are ordinary record breaks and
+                // no column tracking is in play (no tabs were ever pending).
+                _no_data_pure = detail::literal_bytes_are_pure(trailing);
             }
             // Output trailing literal text (e.g. ')' after last %s).
             // On the original record, trailing is output when all specs consumed.
@@ -3309,7 +3529,28 @@ struct write_builder {
                 // (literal text only, no % specifiers) as trailing text.
                 // The trailing text already includes record-boundary newlines
                 // from the format (e.g. // at the start), so no extra \n needed.
-                if (!trailing.empty()) _emit_fmt_text(fp, trailing.c_str());
+                if (!trailing.empty()) {
+                    if (_no_data_pure && !trailing.empty()) {
+                        // Bulk path: contiguous literal text + record-break
+                        // newlines.  fwrite the whole span in one call; each
+                        // '\n' is a plain record break identical to
+                        // _emit_fmt_text's _fmt_end_record (no high-water / tab
+                        // state, since no \x08 marker was ever present).
+                        const char* _d = trailing.data();
+                        const char* _end = _d + trailing.size();
+                        const char* _run = _d;
+                        for (const char* s = _d; s != _end; ++s) {
+                            if (*s == '\n') {
+                                if (s != _run) fwrite(_run, 1, (size_t)(s - _run), fp);
+                                _fmt_end_record(fp);
+                                _run = s + 1;
+                            }
+                        }
+                        if (_run != _end) fwrite(_run, 1, (size_t)(_end - _run), fp);
+                    } else {
+                        _emit_fmt_text(fp, trailing.c_str());
+                    }
+                }
             } else if (fmt_parsed && item_index < nspec) {
                 // Fewer values than format specifiers.
                 // Colon check: if we consumed up to the colon but no items
@@ -3332,14 +3573,15 @@ struct write_builder {
                     // Additionally, skip the prefix if it matches iter_trailing
                     // (literal text that will be output separately), to avoid
                     // duplicating it in the destructor.
+                    const auto& _pref3 = _prefixes();
                     bool _at_group_boundary = (group_size == 0) ||
                         ((item_index - data_spec_start) % group_size == 0);
-                    if (_at_group_boundary && !spec_prefixes[item_index].empty()) {
+                    if (_at_group_boundary && !_pref3[item_index].empty()) {
                         bool _is_iter_literal = !iter_trailing.empty() &&
-                            spec_prefixes[item_index] == iter_trailing &&
+                            _pref3[item_index] == iter_trailing &&
                             group_size > 0;
                         if (!_is_iter_literal)
-                            _emit_fmt_text(fp, spec_prefixes[item_index].c_str());
+                            _emit_fmt_text(fp, _pref3[item_index].c_str());
                     }
                     // Output trailing text only if the group iteration is
                     // complete (consumed items = group_size when applicable,
@@ -3367,34 +3609,25 @@ struct write_builder {
         // Flush the batched statement output to the real fp (one fwrite), then
         // the rest of the finalization operates on the real stream.
         _flush_batched();
-        if (fflush(fp) != 0) {
-            write_error = true;
-            iostat_ptr.assign(5007);
-        } else {
-            iostat_ptr.assign(0);
-        }
-        // Check if write errors occurred
-        if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
-        // Truncate file to current position after write (Fortran semantics:
-        // sequential write to existing file truncates remaining old content).
-        // The ftruncate syscall is only needed when the write LANDED BEFORE
-        // the cached file end (overwrite semantics); a pure append leaves
-        // the file exactly as long as its cached end, so the syscall is
-        // skipped (one ftruncate per statement on append-heavy output was
-        // 30% of a small MYSTRAN deck's sys time — strace evidence).
+#if defined(F2C_MIXED_BUILD)
+        // Mixed build: the native-Fortran runtime owns a SECOND connection
+        // to the file and must observe every record's bytes + published
+        // position immediately, so the historical per-statement
+        // fflush + ftell + sync path below is REQUIRED (never the deferred
+        // pure-append fast path, which would strand bytes invisible to it).
         if (fp != stdout && fp != stderr && unit_num > 0) {
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
             long _pos = ftell(fp);
             long _cached_end = -1;
             try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
             catch (...) {}
             if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
-                // Overwrite of prior bytes (write landed before the cached
-                // file end): Fortran sequential semantics drop the old tail.
-                // pos >= cached end needs NO syscall — the file is exactly
-                // cached_end long (pure append) or the write extended it
-                // past a position no old byte ever occupied.  Before the
-                // first write on the unit (cached_end == -1) the file may
-                // hold old content, so the first statement still truncates.
                 int _tmp = ftruncate(fileno(fp), _pos);
                 (void)_tmp;
             } else if (_pos > 0 && _cached_end < 0) {
@@ -3402,15 +3635,105 @@ struct write_builder {
                 (void)_tmp;
             }
             try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
-            // Mixed build: a unit opened by C++ carries a SECOND connection
-            // registered with the Fortran runtime (open_unit →
-            // register_with_fortran_runtime).  Publish the C++ write
-            // position so a later Fortran WRITE/READ on the unit continues
-            // after this record instead of overwriting it from offset 0
-            // (gap_open_fortran_write_overwrite; also applies to adopted
-            // units, whose logical position the runtime owns).
             if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+        } else {
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
         }
+#else
+        if (fp != stdout && fp != stderr && unit_num > 0) {
+            // ── Pure-append formatted-sequential fast path ──
+            // Once a formatted SEQUENTIAL unit is established as a pure
+            // monotonic append (UnitInfo::fmt_append_pos >= 0), every
+            // statement extends the file by exactly _last_flush_len bytes.
+            // Track that offset in USERSpace and skip BOTH the per-statement
+            // fflush(fp) (a write(2) syscall) and the ftell(fp) used for
+            // truncation (an lseek(2) syscall).  The data lands in the
+            // FILE*'s stdio buffer and is flushed at buffer-full / CLOSE —
+            // exactly gfortran's buffering (200k formatted writes → 391
+            // write syscalls vs the C++ path's 200k write + 200k lseek).
+            // Only compiled in pure-C++ builds (!F2C_MIXED_BUILD): nothing
+            // external observes the file mid-run.  Also excluded when an
+            // in-process reposition happened (REWIND/BACKSPACE/READ reset
+            // fmt_append_pos to -1, falling back to the exact slow path
+            // below).
+            long _append_pos = -1;
+            bool _fast = false;
+            try {
+                auto& _u = units().get_info(unit_num);
+                _append_pos = _u.fmt_append_pos;
+                if (_append_pos >= 0) {
+                    // Pure append: new end = tracked pos + this statement's bytes.
+                    long _new_pos = _append_pos + (long)_last_flush_len;
+                    _u.seq_trunc_end = _new_pos;
+                    _u.fmt_append_pos = _new_pos;
+                    _fast = true;
+                }
+            } catch (...) {}
+            if (!_fast) {
+                // ── General path: fflush + ftell + truncate (first write on
+                // the unit, or after a reposition).  Exactly the historical
+                // behavior — Fortran sequential semantics: a write that lands
+                // BEFORE the cached file end truncates the old tail.
+                if (fflush(fp) != 0) {
+                    write_error = true;
+                    iostat_ptr.assign(5007);
+                } else {
+                    iostat_ptr.assign(0);
+                }
+                // Check if write errors occurred
+                if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
+                long _pos = ftell(fp);
+                long _cached_end = -1;
+                try { _cached_end = units().get_info(unit_num).seq_trunc_end; }
+                catch (...) {}
+                if (_pos > 0 && _cached_end >= 0 && _pos < _cached_end) {
+                    // Overwrite of prior bytes (write landed before the cached
+                    // file end): Fortran sequential semantics drop the old tail.
+                    // pos >= cached end needs NO syscall — the file is exactly
+                    // cached_end long (pure append) or the write extended it
+                    // past a position no old byte ever occupied.  Before the
+                    // first write on the unit (cached_end == -1) the file may
+                    // hold old content, so the first statement still truncates.
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                } else if (_pos > 0 && _cached_end < 0) {
+                    int _tmp = ftruncate(fileno(fp), _pos);
+                    (void)_tmp;
+                }
+                try { units().get_info(unit_num).seq_trunc_end = _pos; } catch (...) {}
+                // Establish/refresh the pure-append tracker.  _pos is the
+                // real file offset after this statement (the fflush above
+                // made it observable); a later statement may take the fast
+                // path only while writes stay monotonic appends.
+                try { units().get_info(unit_num).fmt_append_pos = _pos; } catch (...) {}
+                // Mixed build: a unit opened by C++ carries a SECOND connection
+                // registered with the Fortran runtime (open_unit →
+                // register_with_fortran_runtime).  Publish the C++ write
+                // position so a later Fortran WRITE/READ on the unit continues
+                // after this record instead of overwriting it from offset 0
+                // (gap_open_fortran_write_overwrite; also applies to adopted
+                // units, whose logical position the runtime owns).
+                if (_pos >= 0) units().sync_position_to_fortran(unit_num, _pos);
+            }
+        } else {
+            // stdout / stderr / no unit: keep the historical behavior
+            // (fflush so console output is line-visible).
+            if (fflush(fp) != 0) {
+                write_error = true;
+                iostat_ptr.assign(5007);
+            } else {
+                iostat_ptr.assign(0);
+            }
+            // Check if write errors occurred
+            if (ferror(fp)) { write_error = true; iostat_ptr.assign(5007); }
+        }
+#endif  // !F2C_MIXED_BUILD: deferred pure-append fast path
     }
 };
 
@@ -3436,6 +3759,70 @@ inline __attribute__((noinline)) write_builder write(int unit) {
 inline write_builder write(int unit, const char* fmt) {
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
+}
+
+// ── Literal-direct formatted WRITE (overload of write) ──
+// Lowering emits `f2c::write(unit, fmt, f2c::literal)` for WRITE(unit,
+// '(literal text)') with NO data items and no advance=NO / rec / iostat /
+// err / internal-file machinery — a compile-time-literal format whose
+// emitted bytes are a pure function of it (memoized in
+// no_data_literal_cached).  Same entry name as the data-carrying write;
+// the trailing tag dispatches statically at compile time.
+//
+// The full write_builder route stages every statement through a shared
+// memstream (acquire → emit → fflush → rewind → release) and re-runs the
+// per-statement format machinery; measured 239M instructions for 4 literal
+// WRITEs x 20k iterations (MYSTRAN verbose-label pattern) vs ~35M for this
+// direct emit — the difference is the write_builder/batching overhead that
+// the literal-only path never needs.
+//
+// Byte equivalence: the write_builder dtor's no-data path emits the cooked
+// literal bytes and (advance=YES) one record-break newline — exactly
+// fwrite(bytes) + one '\n' here (an internal '\n' in the cooked text is a
+// plain record break under both routes, and the dtor unconditionally adds
+// the final newline even when the cooked text ends with one).
+//
+// Safety: only the pure-append formatted-sequential state (fmt_append_pos
+// >= 0, established by an earlier full write_builder finalize) is written
+// directly, because there the position tracking is a pure add and no
+// truncate/sync is needed.  Every other state — first write on the unit,
+// unformatted/direct access, after a REWIND/BACKSPACE/READ reposition, a $
+// advance-suppression, a cache miss, or a format whose cooked bytes carry a
+// positioning/data marker — falls back to the full write_builder, which is
+// byte-identical to today's behavior.  Mixed builds (F2C_MIXED_BUILD) need
+// the per-statement sync the builder performs, so they always fall back.
+struct literal_write_tag {};
+inline constexpr literal_write_tag literal{};
+inline void write(int unit, const char* fmt, literal_write_tag) {
+#if defined(F2C_MIXED_BUILD)
+    { write(unit, fmt); return; }
+#else
+    if (!fmt || format_has_dollar_control(fmt)) { write(unit, fmt); return; }
+    FILE* fp = units().get_fp(unit);
+    if (!fp) return;
+    const std::string* lit = no_data_literal_cached(fmt);
+    if (!lit || !detail::literal_bytes_are_pure(*lit)) {
+        write(unit, fmt);
+        return;
+    }
+    long append_pos = -1;
+    try {
+        auto& u = units().get_info(unit);
+        append_pos = u.fmt_append_pos;
+        if (append_pos >= 0) {
+            size_t n = lit->size();
+            if (n) fwrite(lit->data(), 1, n, fp);
+            fputc('\n', fp);
+            long new_pos = append_pos + (long)(n + 1);
+            u.seq_trunc_end = new_pos;
+            u.fmt_append_pos = new_pos;
+            return;
+        }
+    } catch (...) {}
+    // Not in the pure-append state (first write / repositioned / missing):
+    // the full builder's general path establishes position tracking.
+    write(unit, fmt);
+#endif
 }
 
 // ── Hollerith format (INTEGER variable containing packed chars) ──
@@ -3479,12 +3866,57 @@ inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
+// ── Hollerith format from f2c::fixed_arr<f2c_integer> ──
+// SAVE-local format arrays (fixed_arr) can serve as the format spec the
+// same way f2c::arr does; decode the packed Hollerith bytes back into a
+// format string.  Mirrors the f2c::arr<f2c_integer, N> overload above.
+template<int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_real>).  Decode the bytes back into a format string.
 template<int N>
 inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        f2c_real fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_real)];
+        std::memcpy(bytes, &fval, sizeof(f2c_real));
+        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+            char c = bytes[bi];
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
+// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+template<int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -3513,6 +3945,22 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
 // by the Fortran format processor, so they are trimmed here.
 template<size_t M, int N>
 inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        const f2c::fstring<M>& el = fmt_arr[ai];
+        _fmt_buf.append(el.data(), M);
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    f2c_sync_position_from_fortran(unit);
+    return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
+// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
+template<size_t M, int N>
+inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -3557,6 +4005,15 @@ struct sprintf_builder {
     // prefix (e.g. "(" in "(%2s") would defeat and fall back to a
     // NUL-terminated %s read of a non-NUL-terminated fstring.
     std::vector<std::string> spec_prefixes;
+    // Format-cache hit: reference the immutable cache entry instead of
+    // deep-copying the spec vectors per sprintf call (see write_builder).
+    const ParsedFmt* _cached_fmt = nullptr;
+    const std::vector<std::string>& _specs() const {
+        return _cached_fmt ? _cached_fmt->specs : specs;
+    }
+    const std::vector<std::string>& _prefixes() const {
+        return _cached_fmt ? _cached_fmt->spec_prefixes : spec_prefixes;
+    }
     std::string trailing;
     // Position edit descriptors (Tn/TLn/TRn): pending target column
     // (0-based, -1 = none), resolved lazily before the next emitted char.
@@ -3623,6 +4080,14 @@ struct sprintf_builder {
     void parse_format() {
         if (parsed) return;
         parsed = true;
+        if ((_cached_fmt = fmt_parse_cache_find(1, fmt)) != nullptr) {
+            // Cache hit: reference the immutable parsed vectors via
+            // _cached_fmt; copy only the scalars + trailing (which the
+            // destructor emits / may normalize).
+            nspec = _cached_fmt->nspec;
+            trailing = _cached_fmt->trailing;
+            return;
+        }
         ParsedFmt _pf;
         if (fmt_parse_cache_try_get(1, fmt, _pf)) {
             specs = std::move(_pf.specs);
@@ -3712,20 +4177,22 @@ struct sprintf_builder {
         char part[128];
         const char* spec = nullptr;
         int used_idx = 0;
+        const auto& _spc_sf = _specs();
         if (spec_idx < nspec) {
             used_idx = spec_idx;
-            spec = specs[spec_idx].c_str();
+            spec = _spc_sf[spec_idx].c_str();
             spec_idx++;
         } else {
             spec_idx = 0;
-            spec = specs[0].c_str();
+            spec = _spc_sf[0].c_str();
             spec_idx = 1;
         }
         // Emit the literal prefix that precedes this specifier.  Prefixes are
         // kept out of the spec itself (see parse_format) so the spec-based
         // dispatch below always sees a pure conversion / marker.
-        if (used_idx < (int)spec_prefixes.size() && !spec_prefixes[used_idx].empty()) {
-            _emit_sf_text(spec_prefixes[used_idx].c_str());
+        const auto& _pref_sf = _prefixes();
+        if (used_idx < (int)_pref_sf.size() && !_pref_sf[used_idx].empty()) {
+            _emit_sf_text(_pref_sf[used_idx].c_str());
         }
         _sf_resolve_tab();   // a Tn in the prefix positions THIS value
         // Custom Fortran E/D/G/Z marker spec: "\x01<type><w>.<d>[,<scale>]".
@@ -3744,8 +4211,9 @@ struct sprintf_builder {
         }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's')
+            // Direct pointer test (no std::string copy): is spec "%s"-shaped?
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's')
                 snprintf(part, sizeof(part), "%c", val);
             else
                 snprintf(part, sizeof(part), spec, val);
@@ -3754,11 +4222,11 @@ struct sprintf_builder {
             // snprintf %s right-justifies and stops at NUL, which is wrong for
             // Fortran A format (width-based, preserves NUL bytes embedded in the
             // character array).
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
                 int w = 0;
-                for (size_t i = 1; i + 1 < s.size(); i++) {
-                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
                 }
                 if (w <= 0) w = (int)val.capacity();
                 if (w < (int)val.capacity()) {
@@ -3785,11 +4253,11 @@ struct sprintf_builder {
         } else if constexpr (std::is_arithmetic_v<std::decay_t<T>>) {
             // A format (%Ns) for non-string types: reinterpret bytes as chars
             // (Fortran A format treats raw bytes of numeric values as characters)
-            std::string s = spec;
-            if (s.size() >= 2 && s.front() == '%' && s.back() == 's') {
+            size_t slen = std::strlen(spec);
+            if (slen >= 2 && spec[0] == '%' && spec[slen - 1] == 's') {
                 int w = 0;
-                for (size_t i = 1; i + 1 < s.size(); i++) {
-                    if (s[i] >= '0' && s[i] <= '9') w = w * 10 + (s[i] - '0');
+                for (size_t i = 1; i + 1 < slen; i++) {
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
                 }
                 if (w <= 0) w = (int)sizeof(T);
                 // Fortran A format: when the format width is smaller than the
@@ -3861,6 +4329,15 @@ struct sprintf_builder {
     // ── operator, for f2c::arr (unified Eigen-based array type) ──
     template<typename T, int D>
     sprintf_builder& operator,(const f2c::arr<T, D>& arr) {
+        for (int _i = 0; _i < arr.capacity(); ++_i) {
+            (*this), arr[_i];
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
+    template<typename T, int D>
+    sprintf_builder& operator,(const f2c::fixed_arr<T, D>& arr) {
         for (int _i = 0; _i < arr.capacity(); ++_i) {
             (*this), arr[_i];
         }

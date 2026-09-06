@@ -11,7 +11,7 @@ namespace f2c {
 template<typename T, int N>
 inline arr<T, N> abs(const arr<T, N>& a) {
     arr<T, N> r; int n = a.capacity();
-    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1);
+    r._data.resize(n); r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data[i] = std::abs(a.data()[i]);
     return r;
 }
@@ -75,7 +75,7 @@ inline arr<T, 2> matmul(const arr<T, 2>& a, const arr<T, 2>& b) {
     Eigen::Map<const Mat> bm(b.data(), b.extent(0), b.extent(1));
     Mat cm = am * bm;
     arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(cm.data(), cm.size());
-    r._dims = {static_cast<int>(cm.rows()), static_cast<int>(cm.cols())}; r._lb.fill(1); return r;
+    r._dims = {static_cast<int>(cm.rows()), static_cast<int>(cm.cols())}; r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // Fortran MATMUL(matrix, vector) → vector: A(m,n) * x(n) = y(m).
@@ -87,7 +87,7 @@ inline arr<T, 1> matmul(const arr<T, 2>& a, const arr<T, 1>& b) {
     Eigen::Map<const Vec> bv(b.data(), b.extent(0));
     Vec rv = am * bv;
     arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
-    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
+    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // Fortran MATMUL(vector, matrix) → vector: x(1,n) * A(n,m) = y(1,m).
@@ -102,7 +102,7 @@ inline arr<T, 1> matmul(const arr<T, 1>& a, const arr<T, 2>& b) {
     // (bmt(k,i) = data[k+i*m]) would mis-index column-major elements.
     Vec rv = bm.transpose() * av;
     arr<T, 1> r; r._data = Eigen::Map<const Vec>(rv.data(), rv.size());
-    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); return r;
+    r._dims = {static_cast<int>(rv.size())}; r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // ── MATMUL over any materializable array operand (descriptor slices) ──
@@ -126,7 +126,7 @@ inline arr<T, 2> transpose(const arr<T, 2>& a) {
     Eigen::Map<const Mat> am(a.data(), a.extent(0), a.extent(1));
     Mat tm = am.transpose();
     arr<T, 2> r; r._data = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(tm.data(), tm.size());
-    r._dims = {static_cast<int>(tm.rows()), static_cast<int>(tm.cols())}; r._lb.fill(1); return r;
+    r._dims = {static_cast<int>(tm.rows()), static_cast<int>(tm.cols())}; r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
@@ -155,7 +155,7 @@ template<typename T, int N>
 inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift, int dim) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
-    r._data.resize(a.capacity());
+    r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     int d = dim - 1;
     if (d < 0 || d >= N) { r = a; return r; }
@@ -190,7 +190,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
                         int dim) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
-    r._data.resize(a.capacity());
+    r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     int d = dim - 1;
     if (d < 0 || d >= N) { r = a; return r; }
@@ -238,7 +238,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim,
                          B boundary) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
-    r._data.resize(a.capacity());
+    r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     int d = dim - 1;
     if (d < 0 || d >= N) { r = a; return r; }
@@ -279,7 +279,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
                          int dim, B boundary) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
-    r._data.resize(a.capacity());
+    r._data.resize(a.capacity()); r._p = r._data.data();
     if (a.capacity() == 0) return r;
     int d = dim - 1;
     if (d < 0 || d >= N) { r = a; return r; }
@@ -331,7 +331,7 @@ inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_logical, N>& mask) {
     f2c_integer cnt = 0;
     const auto* md = mask.data();
     for (long long i = 0; i < na; i++) if (md[i]) cnt++;
-    arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt));
+    arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt)); r._p = r._data.data();
     const T* ad = a._is_view() ? a._view_ptr : a._data.data();
     f2c_integer j = 0;
     for (long long i = 0; i < na; i++) if (md[i]) r._data[j++] = ad[i];
@@ -349,7 +349,7 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_logical, N>& mask,
     T fill = static_cast<T>(fill_val);
     long long nm = mask.capacity();
     arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
-    r._data.resize((int)nm);
+    r._data.resize((int)nm); r._p = r._data.data();
     if constexpr (std::is_arithmetic_v<T>) r._data.setConstant(fill);
     else std::fill(r._data.begin(), r._data.end(), fill);
     const auto* md = mask.data();
@@ -369,7 +369,7 @@ inline arr<T, N> pow(const arr<T, N>& a, I m) {
 template<typename T, int N>
 inline arr<T, N> pow(const arr<T, N>& a, f2c_double y) {
     int n = a.capacity(); auto* d = a.data();
-    arr<T, N> r; r._dims = a.dims(); r._data.resize(n);
+    arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data[i] = static_cast<T>(std::pow(static_cast<f2c_double>(d[i]), y));
     return r;
 }
@@ -378,7 +378,7 @@ inline arr<T, N> pow(const arr<T, N>& a, f2c_double y) {
 template<typename T, int N>
 inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {
     int n = a.capacity(); auto* d = a.data();
-    arr<T, N> r; r._dims = a.dims(); r._data.resize(n);
+    arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data[i] = f2c::pow_int(d[i], m);
     return r;
 }
@@ -404,7 +404,7 @@ inline arr<T, R> _reshape_r(const arr<T, 1>& source,
     r._dims = {};
     for (int k = 0; k < R; ++k) r._dims[k] = dims[k];
     r._lb.fill(1);
-    r._data.resize((int)total);
+    r._data.resize((int)total); r._p = r._data.data();
     if constexpr (std::is_arithmetic_v<T>)
         r._data.setConstant(static_cast<T>(pad));
     else
@@ -518,7 +518,7 @@ template<typename T>
 inline arr<T, 2> reshape(const arr<T, 1>& source, const arr<int, 1>& shape) {
     if (shape.capacity() < 2) return arr<T, 2>(source.data(), {1, 1});
     int nr = shape.data()[0], nc = shape.data()[1];
-    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc);
+    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
     int m = source.capacity();
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : T(0);
     return r;
@@ -538,7 +538,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
         if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
         auto it = shape.begin();
         int nr = *it++, nc = *it++;
-        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(pad_val);
+        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(pad_val); r._p = r._data.data();
         int m = source.capacity();
         for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : pad_val;
         return r;
@@ -546,7 +546,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
         if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
         auto sit = shape.begin();
         int nr = *sit++, nc = *sit++;
-        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc);
+        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._p = r._data.data();
         auto oit = arg3.begin();
         int o1 = *oit++;
         int o2 = *oit;
@@ -570,7 +570,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
     auto it = shape.begin();
     int nr = *it++, nc = *it++;
-    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(static_cast<T>(pad));
+    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(static_cast<T>(pad)); r._p = r._data.data();
     int m = source.capacity();
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : static_cast<T>(pad);
     return r;

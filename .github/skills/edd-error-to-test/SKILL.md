@@ -258,7 +258,7 @@ print(json.dumps(fails, indent=2))
      # 复制配置并将 target_dir 修改为临时目录
      cp f2c_nastran95.json /tmp/debug_cfg.json
      # 编辑 /tmp/debug_cfg.json → 将 "target_dir" 改为 "/tmp/debug_nastran"
-     python3 scripts_v2/edd_loop.py -c /tmp/debug_cfg.json -a edd --resume
+ python3 scripts_v2/edd_loop.py resume -c /tmp/debug_cfg.json -a edd 
      ```
    - 当 edd_loop 为失败的 stem 调用 deepf2c 时，流水线将命中断点
    - 使用 `p`（打印）、`u`（上移栈帧）、`l`（列出源代码）来检查代码生成点的变量和 AST 节点
@@ -609,7 +609,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
    " '$stem'
 
    # 2. 构建纯 Fortran 基线，确认不转换任何文件时 benchmark 全 PASS
-   python3 scripts_v2/edd_loop.py -c /tmp/f2c_state_isolated.json -a edd --resume -k
+ python3 scripts_v2/edd_loop.py resume -c /tmp/f2c_state_isolated.json -a edd -k
 
    # 3. 将 f2c_state 改回只对目标 stem 标记 PASS
    python3 -c "
@@ -639,7 +639,7 @@ convert_only 用 `C CONVERT_ONLY` + `C CHECK:` 断言，单元测试用 pytest �
 
    # 5. 运行：转换目标 stem + 构建 + benchmark
    # （注意：只转换目标 stem，其他 PASS stem 作为 .f 编译）
-   python3 scripts_v2/edd_loop.py -c /tmp/isolated_cfg.json -a edd --resume -k
+ python3 scripts_v2/edd_loop.py resume -c /tmp/isolated_cfg.json -a edd -k
    ```
    如果隔离构建中 crash 消失，说明是跨文件累积交互；如果 crash 仍然出现，说明问题出在目标 stem 自身的 COMMON 声明与其他 PASS stem 生成的 `.cpp` 文件之间的符号冲突。
 

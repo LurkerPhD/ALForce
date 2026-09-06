@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -46,6 +47,18 @@ template<typename Func> struct implied_do;
 // Use platform-appropriate format specifiers.
 // On LP64 (Linux/Mac), int64_t = long → %ld.
 // On LLP64 (Windows),  int64_t = long long → %lld.
+
+// Append an unsigned integer in decimal to a std::string without the
+// allocation that "std::to_string(n)" + string-concat temporaries cause.
+// Called in the hot format-parsing loops below (fortran_format_to_scanf /
+// the read parse), which run on every format-cache miss.
+inline void _append_uint(std::string& s, unsigned v) {
+    char buf[12];
+    char* e = buf + sizeof(buf);
+    char* w = e;
+    do { *--w = (char)('0' + v % 10); v /= 10; } while (v);
+    s.append(w, (size_t)(e - w));
+}
 inline std::string fortran_format_to_scanf(const char* fmt) {
 #ifdef F2C_INTEGER_IS_I8
     if (!fmt || !*fmt) return "%ld";
@@ -53,6 +66,9 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
     if (!fmt || !*fmt) return "%d";
 #endif
     std::string result;
+    // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
+    // reserve ahead to avoid reallocation during the repeated appends below.
+    if (fmt) result.reserve(std::strlen(fmt) * 3 + 8);
     // Determine the correct integer scanf format for this platform
 #ifdef F2C_INTEGER_IS_I8
     std::string int_fmt = "%ld";  // LP64: long = 64-bit
@@ -78,7 +94,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { int w = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (w == 0) w = 12;
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + int_fmt.substr(1);
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += int_fmt[1] == 'l' ? "ld" : "d"; }
                 }
                 break;
             case 'F': case 'f': case 'E': case 'e': case 'D': case 'd':
@@ -96,7 +112,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                   if (w == 0) w = 12;
                   // Use %wlf for scanf. The decimal count is stored separately
                   // in the spec string using a custom suffix: %wlf_DEC
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "lf_" + std::to_string(d);
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += "lf_"; _append_uint(result, (unsigned)d); }
                 }
                 break;
             case 'A': case 'a':
@@ -104,7 +120,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   for (int r = 0; r < repeat; r++) {
                     if (w == 0) result += "%c";  // no width: read to end of record
-                    else result += "%" + std::to_string(w) + "c";
+                    else { result += '%'; _append_uint(result, (unsigned)w); result += 'c'; }
                   }
                 }
                 break;
@@ -116,7 +132,7 @@ inline std::string fortran_format_to_scanf(const char* fmt) {
                 { int w = 0, d = 0; p++; while (*p == ' ') p++;
                   while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
                   if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
-                  for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "lg";
+                  for (int r = 0; r < repeat; r++) { result += '%'; _append_uint(result, (unsigned)w); result += '.'; _append_uint(result, (unsigned)d); result += "lg"; }
                 }
                 break;
             default: p++; break;
@@ -498,6 +514,119 @@ inline void flush(int unit) {
     if (fp) fflush(fp);
 }
 
+// ── Parsed-read-format cache ──
+// READ statements with the same literal format repeat constantly (e.g.
+// fornum_ parsing "12" one digit at a time with "(I1)", or a bulk-data
+// loop re-reading with one format).  The formatted-read parse-once block
+// (BN/BZ+P-scale scan + _parse_format_specs + _parse_record_breaks) runs
+// per READ statement and is a pure function of the format text, so its
+// output is memoized here keyed by the format — the read-side analog of the
+// write format cache in write.h.  Bounded so generated/dynamic formats
+// cannot grow it without limit.
+struct ParsedReadFmt {
+    std::vector<int> r_decimals;
+    std::vector<int> spec_widths;
+    std::vector<std::string> r_specs;
+    std::vector<char> spec_record_break;
+    std::vector<int> spec_x_skip;
+    int n_specs = 0;
+    int reversion_start = 0;
+    int blank_mode = 0;
+    int scale_factor = 0;
+};
+namespace read_fmt_detail {
+    inline std::mutex& rfm_cache_mutex() { static std::mutex m; return m; }
+    inline std::unordered_map<std::string, ParsedReadFmt>& rfm_cache() {
+        static std::unordered_map<std::string, ParsedReadFmt> c; return c;
+    }
+    inline const ParsedReadFmt* rfm_find(const char* fmt) {
+        if (!fmt) return nullptr;
+        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+        auto it = rfm_cache().find(fmt);
+        if (it == rfm_cache().end()) return nullptr;
+        return &it->second;
+    }
+    inline void rfm_store(const char* fmt, ParsedReadFmt&& in) {
+        if (!fmt) return;
+        std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+        if (rfm_cache().size() < 4096)
+            rfm_cache().emplace(fmt, std::move(in));
+    }
+    // Cheap "does this format contain any data edit descriptor?" predicate.
+    // The destructor's record-boundary fixup needs this per READ statement to
+    // decide "empty format → the READ consumed a whole record" from "data
+    // format → probe for mid-record stop".  Doing it via
+    // fortran_format_to_scanf(fmt).empty() re-ran the whole string-building
+    // translation every statement (a top cost on format-heavy decks), so it
+    // is memoized here alongside the parse cache.
+    inline std::unordered_map<std::string, bool>& rfm_dataless() {
+        static std::unordered_map<std::string, bool> c; return c;
+    }
+    inline bool fmt_is_dataless(const char* fmt) {
+        if (!fmt) return true;
+        {
+            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+            auto it = rfm_dataless().find(fmt);
+            if (it != rfm_dataless().end()) return it->second;
+        }
+        // Scan the Fortran format for a data edit descriptor — the exact set
+        // fortran_format_to_scanf emits specs for (I/F/E/D/A/L/G; note Z is
+        // NOT handled there and falls through to "no spec", so a Z-only
+        // format currently counts as data-less for the empty-format decision
+        // and must stay that way here to preserve behavior).  Everything else
+        // (X, H, T, P, BN/BZ, /, :, quotes, $, literals) is not data, so a
+        // format with only those reads no values (its READ merely advances a
+        // record).
+        bool has_data = false;
+        const char* p = fmt;
+        if (*p == '(') p++;
+        while (*p && *p != ')') {
+            while (*p == ' ') p++;
+            if (!*p || *p == ')') break;
+            if (*p == ',' || *p == '/' || *p == ':' || *p == '$') { p++; continue; }
+            if (*p == '\'' || *p == '"') {           // hollerith / literal text
+                char q = *p++; while (*p && *p != q) p++;
+                if (*p) p++;
+                continue;
+            }
+            // Optional sign then repeat count, then the descriptor letter.
+            if (*p == '+' || *p == '-') p++;
+            while (*p >= '0' && *p <= '9') p++;
+            if (!*p || *p == ')' || *p == ',') break;
+            char c = (char)toupper((unsigned char)*p);
+            if (c == 'I' || c == 'F' || c == 'E' || c == 'D' ||
+                c == 'A' || c == 'L' || c == 'G') {
+                has_data = true;
+                break;
+            }
+            p++;  // X/H/T/P/BN/BZ/Z/unknown — not data, continue
+        }
+        {
+            std::lock_guard<std::mutex> lg(rfm_cache_mutex());
+            if (rfm_dataless().size() < 4096)
+                rfm_dataless().emplace(fmt, !has_data);
+        }
+        return !has_data;
+    }
+}
+// Public cache helpers (parity with write.h's fmt_parse_cache_find /
+// fmt_parse_cache_store).  No try_get variant: a cache hit must alias the
+// node-stable entry (never deep-copy its vectors) — see the _cached_rfmt
+// accessors in read_builder.
+inline const ParsedReadFmt* read_fmt_cache_find(const char* fmt) {
+    if (!fmt) return nullptr;
+    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
+    auto it = read_fmt_detail::rfm_cache().find(fmt);
+    if (it == read_fmt_detail::rfm_cache().end()) return nullptr;
+    return &it->second;
+}
+inline void read_fmt_cache_store(const char* fmt, ParsedReadFmt&& in) {
+    if (!fmt) return;
+    std::lock_guard<std::mutex> lg(read_fmt_detail::rfm_cache_mutex());
+    if (read_fmt_detail::rfm_cache().size() < 4096)
+        read_fmt_detail::rfm_cache().emplace(fmt, std::move(in));
+}
+
 // ═══════════════════════════════════════════════════════════════
 // READ builder — chainable like write_builder
 //
@@ -532,6 +661,13 @@ struct read_builder {
     direct_read_err direct_record_error = DIRECT_READ_OK;
     int rec_num = 0;                     // direct access record number (0 = sequential)
     int unit_num = 0;                    // Fortran unit number
+    // Internal-source mode (sscanf from an in-memory CHARACTER buffer):
+    // when _src != nullptr, formatted sequential reads come straight from
+    // the buffer instead of a FILE*.  fp stays nullptr and every FILE*-based
+    // path (direct/unformatted/adopted/list-directed-external) is bypassed.
+    const char* _src = nullptr;
+    size_t _src_len = 0;
+    size_t _src_pos = 0;                 // consumed offset into _src
 
     // ── Parsed formatted read state ──
     int item_index = 0;
@@ -549,6 +685,28 @@ struct read_builder {
     // processing resumes at the start of the innermost format group (not the
     // format start).  Populated by _parse_record_breaks().
     int _reversion_start = 0;
+
+    // ── Format-cache alias (read analog of write_builder::_cached_fmt) ──
+    // On a format-cache hit this points at the immutable cache entry and the
+    // four read-only spec vectors below (r_decimals, _spec_widths, r_specs,
+    // _spec_x_skip) stay EMPTY — the accessors return the cached node's
+    // vectors instead.  Only _spec_record_break is copied per-builder because
+    // consumption clears its flags at reversion (must not disturb the shared
+    // entry).  Node-stable: the cache never erases, so the pointer stays
+    // valid for the process lifetime once stored.
+    const ParsedReadFmt* _cached_rfmt = nullptr;
+    const std::vector<int>& _r_decimals() const {
+        return _cached_rfmt ? _cached_rfmt->r_decimals : r_decimals;
+    }
+    const std::vector<int>& _r_widths() const {
+        return _cached_rfmt ? _cached_rfmt->spec_widths : _spec_widths;
+    }
+    const std::vector<std::string>& _r_specs() const {
+        return _cached_rfmt ? _cached_rfmt->r_specs : r_specs;
+    }
+    const std::vector<int>& _r_xskip() const {
+        return _cached_rfmt ? _cached_rfmt->spec_x_skip : _spec_x_skip;
+    }
 
     // ── Record-based read state ──
     char _record_buf[1024];
@@ -591,6 +749,18 @@ struct read_builder {
     // ── List-directed constructor ──
     explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
 
+    // ── Internal-source formatted constructor ──
+    // Formatted READ from an in-memory CHARACTER buffer (the ``sscanf``
+    // helpers).  Reads the source directly into _record_buf without a
+    // FILE* — no fmemopen/fclose/fgetc per statement.  Only valid for
+    // sequential formatted reads (rec_num==0, no adoption, no unformatted);
+    // any caller needing those paths must use the FILE* constructors.
+    read_builder(const char* src, size_t len, const char* fm)
+        : fp(nullptr), fmt(fm), unit_num(0), _src(src), _src_len(len) {
+        _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0;
+        _blank_mode = 0; _scale_factor = 0;
+    }
+
     // Adopted streams: start the tracked pread offset at the position the
     // Fortran runtime CURRENTLY is.  resync_adopted_read_offset() re-queries
     // the runtime's logical position (FTELL/FLUSH+ftell) so a native
@@ -624,7 +794,9 @@ struct read_builder {
           _unformatted_rec_data_size(other._unformatted_rec_data_size),
           _unformatted_rec_start_pos(other._unformatted_rec_start_pos),
           _unformatted_rec_marker_read(other._unformatted_rec_marker_read),
-          _reversion_start(other._reversion_start), _pread_base(other._pread_base) {
+          _reversion_start(other._reversion_start), _pread_base(other._pread_base),
+          _cached_rfmt(other._cached_rfmt),
+          _src(other._src), _src_len(other._src_len), _src_pos(other._src_pos) {
         std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
         r_specs = std::move(other.r_specs);
         r_decimals = std::move(other.r_decimals);
@@ -632,10 +804,13 @@ struct read_builder {
         _spec_record_break = std::move(other._spec_record_break);
         _spec_x_skip = std::move(other._spec_x_skip);
         other.n_specs = 0;  // source is moved-from: spec vectors are empty
+        other._cached_rfmt = nullptr;
         other.fp = nullptr;
         other.owns_fp = false;
         other.iostat_ptr = {};  // move semantics: source no longer owns it
         other._pread_base = -1; // source must not write the offset back
+        other._src = nullptr;
+        other._src_pos = 0;
     }
     read_builder& operator=(read_builder&& other) noexcept {
         if (this != &other) {
@@ -663,6 +838,8 @@ struct read_builder {
             _reversion_start = other._reversion_start;
             _pread_base = other._pread_base;
             other._pread_base = -1; // source must not write the offset back
+            _cached_rfmt = other._cached_rfmt;
+            other._cached_rfmt = nullptr;
             std::memcpy(_record_buf, other._record_buf, sizeof(_record_buf));
             r_specs = std::move(other.r_specs);
             r_decimals = std::move(other.r_decimals);
@@ -790,6 +967,18 @@ struct read_builder {
     void _parse_format_specs() {
         // Build scanf format from Fortran format, then split into individual specs
         std::string full = fortran_format_to_scanf(fmt);
+        // Reserve the spec vectors (one entry per '%' in the scanf string) so
+        // the push_backs below don't realloc — measured _M_realloc_insert at
+        // ~1% of D06 instructions on format-cache misses.
+        {
+            int est = 0;
+            for (const char* q = full.c_str(); *q; ++q) if (*q == '%') est++;
+            if (est > 0) {
+                _spec_widths.reserve((size_t)est);
+                r_decimals.reserve((size_t)est);
+                r_specs.reserve((size_t)est);
+            }
+        }
         const char* s = full.c_str();
         while (*s) {
             if (*s == '%') {
@@ -835,6 +1024,29 @@ struct read_builder {
     // length is known for binary (Hollerith A4/A8) data.
     int _read_sequential_record() {
         end_of_file = false;
+        if (_src) {
+            // Internal-source mode: copy the next record (up to newline or
+            // end of buffer) straight from _src — no FILE* stream involved.
+            // Mirror the FILE* (fmemopen) semantics: feof() becomes true
+            // once the buffer is consumed, so callers checking end_of_file
+            // (or the destructor's iostat decision) see the same exhaustion
+            // signal.  gfortran's internal-file padding overrides this to
+            // iostat=0 downstream; ifort reports EOF (-1).
+            int n = 0;
+            bool saw_nl = false;
+            while (_src_pos < _src_len && n < (int)sizeof(_record_buf) - 1) {
+                char c = _src[_src_pos++];
+                if (c == '\n') { saw_nl = true; break; }
+                _record_buf[n++] = c;
+            }
+            _record_buf[n] = '\0';
+            _record_ended_with_nl = saw_nl;
+            // EOF only when a record read attempt finds nothing left (the
+            // FILE* path's fgetc returns EOF only on a read past the end,
+            // not after consuming the final bytes of a successful record).
+            if (n == 0 && !saw_nl && _src_pos >= _src_len) end_of_file = true;
+            return n;
+        }
         if (unit_num > 0 && units().is_adopted_unit(unit_num)) {
             // Adopted Fortran-runtime stream (dup+fdopen of the runtime's
             // fd): read via pread at a tracked offset WITHOUT moving the
@@ -856,13 +1068,22 @@ struct read_builder {
             // 1011 NO CEND ENTRY).  pread reads at a tracked offset; the
             // fd offset stays exactly where the Fortran runtime left it.
             bool saw_nl = false;
+            // Read the record in ONE pread (up to the buffer size), then scan
+            // the chunk for the newline.  The earlier per-byte pread loop did
+            // a syscall PER CHARACTER — a 56K-syscall storm on bulk-data decks
+            // (measured: NASTRAN D06 input read = 56,214 one-byte read()
+            // syscalls vs Fortran's 3,580 total).  pread never moves the
+            // shared kernel offset, so the adopted-stream contract holds.
             int n = 0;
-            while (n < (int)sizeof(_record_buf) - 1) {
-                char c;
-                ssize_t r = pread(fd, &c, 1, off + n);
-                if (r <= 0) break;
-                if (c == '\n') { saw_nl = true; break; }
-                _record_buf[n++] = (char)c;
+            if (off >= 0) {
+                ssize_t want = (ssize_t)sizeof(_record_buf) - 1;
+                ssize_t got = pread(fd, _record_buf, (size_t)want, off);
+                if (got > 0) {
+                    for (ssize_t i = 0; i < got; ++i) {
+                        if (_record_buf[i] == '\n') { saw_nl = true; n = (int)i; break; }
+                        n = (int)i + 1;
+                    }
+                }
             }
             _record_buf[n] = '\0';
             _record_ended_with_nl = saw_nl;
@@ -879,13 +1100,38 @@ struct read_builder {
             return n;
         }
         int n = 0;
-        int c;
         bool saw_nl = false;
+        // Read the record in chunks (fread) instead of one fgetc per char.
+        // On an UNBUFFERED stream (adopted units use setbuf(fp,NULL) to keep
+        // the shared kernel offset exact) a per-char fgetc loop turns into one
+        // read(fd,&c,1) syscall PER BYTE — a 56K-syscall storm on NASTRAN
+        // bulk-data decks (measured 56,214 one-byte reads vs pure-Fortran's
+        // 3,580 total).  fread reads available bytes in one syscall even on an
+        // unbuffered stream.  If a chunk over-reads past the newline into the
+        // next record, fseek back to just after the newline so those bytes are
+        // not lost (the stream position is restored exactly).
         while (n < (int)sizeof(_record_buf) - 1) {
-            c = fgetc(fp);
-            if (c == EOF) break;
-            if (c == '\n') { saw_nl = true; break; }
-            _record_buf[n++] = (char)c;
+            size_t want = (size_t)(sizeof(_record_buf) - 1 - n);
+            if (want > 4096) want = 4096;
+            size_t got = fread(_record_buf + n, 1, want, fp);
+            if (got == 0) break;  // EOF / error
+            size_t i = 0;
+            for (; i < got; ++i) {
+                if (_record_buf[n + i] == '\n') {
+                    saw_nl = true;
+                    // Found the record terminator.  If we read past it (more
+                    // bytes remain in this chunk), rewind the stream to just
+                    // after the newline so the next record read starts there.
+                    if (i + 1 < got) {
+                        long pos = ftell(fp);                 // after this fread
+                        long back = (long)(got - (i + 1));    // excess bytes
+                        fseek(fp, pos - back, SEEK_SET);
+                    }
+                    break;
+                }
+            }
+            n += (int)i;
+            if (saw_nl) break;
         }
         _record_buf[n] = '\0';
         _record_ended_with_nl = saw_nl;
@@ -894,7 +1140,7 @@ struct read_builder {
     // Read and discard one record (for READ with no data items).
     // After this call, was_eof() reflects EOF status.
     void _consume_record() {
-        if (!fp) {
+        if (!fp && !_src) {
             // Unopened unit: always an error condition (not EOF)
             read_error = true;
             end_of_file = false;
@@ -917,6 +1163,11 @@ struct read_builder {
                 }
             } else {
                 clearerr(fp);
+            }
+        } else if (_src) {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && end_of_file) {
+                end_of_file = true;
             }
         } else {
             _record_len = _read_sequential_record();
@@ -956,6 +1207,13 @@ struct read_builder {
                 return false;
             }
             clearerr(fp);
+        } else if (_src) {
+            _record_len = _read_sequential_record();
+            if (_record_len == 0 && end_of_file) {
+                end_of_file = true;
+                iostat_ptr.assign(-1);
+                return false;
+            }
         } else {
             _record_len = _read_sequential_record();
             if (_record_len == 0 && (feof(fp) || end_of_file)) {
@@ -1072,7 +1330,7 @@ struct read_builder {
     // ── Array read (Fortran DIMENSION) ──
     template<typename T, size_t N>
     read_builder& operator,(T (&arr)[N]) {
-        if (!fp) {
+        if (!fp && !_src) {
             // Reading from an unopened unit: always treat as an error (not EOF)
             read_error = true;
             end_of_file = false;
@@ -1108,7 +1366,37 @@ struct read_builder {
     // ── operator, for f2c::arr (Eigen-based array type, owns or view) ──
     template<typename T, int N>
     read_builder& operator,(f2c::arr<T, N>& arr) {
-        if (!fp) { read_error = true; end_of_file = false; return *this; }
+        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
+        if (is_unformatted) {
+            _unformatted_read_marker();
+            _seek_to_record();
+            size_t _want = static_cast<size_t>(arr.capacity());
+            // Zero-size array: no-op success (see the T(&)[N] branch above).
+            if (_want == 0) return *this;
+            if (_unf_pread()) {
+                size_t _bytes = sizeof(T) * _want;
+                size_t _got = _unf_pread_bytes(arr.data(), _bytes);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _bytes) _direct_record_short();
+            } else {
+                size_t _got = fread(arr.data(), sizeof(T), _want, fp);
+                if (_got == 0) _direct_record_oob();
+                else if (_got < _want) _direct_record_short();
+            }
+        } else {
+            for (int _i = 0; _i < arr.capacity(); ++_i) {
+                (*this), arr[_i];
+            }
+        }
+        return *this;
+    }
+
+    // ── operator, for f2c::fixed_arr (inline-storage SAVE-local array) ──
+    // Mirrors the f2c::arr branch above; fixed_arr exposes the same
+    // .data()/.capacity()/operator[] surface used here.
+    template<typename T, int N>
+    read_builder& operator,(f2c::fixed_arr<T, N>& arr) {
+        if (!fp && !_src) { read_error = true; end_of_file = false; return *this; }
         if (is_unformatted) {
             _unformatted_read_marker();
             _seek_to_record();
@@ -1135,8 +1423,8 @@ struct read_builder {
 
     template<typename T>
     read_builder& operator,(T& val) {
-        if (!fp) {
-            // No file attached: reading from an unopened unit.
+        if (!fp && !_src) {
+            // No file attached / no internal source: reading from an unopened unit.
             // gfortran: sequential → END= branch (end_of_file), direct → ERR= branch (read_error)
             // ifort:   always → ERR= branch (read_error)
 #if defined(F2C_COMPILER_GFORTRAN)
@@ -1193,6 +1481,21 @@ struct read_builder {
             // (one fgets line = one Fortran formatted record)
             if (!specs_parsed) {
                 specs_parsed = true;
+                // Reuse the memoized parse for this exact format text (the
+                // read analog of the write-side format cache).  The parse is
+                // a pure function of fmt, so a hit equals re-parsing.  On a
+                // hit, alias the cache node's READ-ONLY spec vectors via
+                // _cached_rfmt (no per-statement vector<string> deep copy);
+                // only _spec_record_break is copied because consumption
+                // clears its flags at reversion (must not disturb the shared
+                // entry).
+                if ((_cached_rfmt = read_fmt_cache_find(fmt)) != nullptr) {
+                    _spec_record_break = _cached_rfmt->spec_record_break;
+                    n_specs = _cached_rfmt->n_specs;
+                    _reversion_start = _cached_rfmt->reversion_start;
+                    _blank_mode = _cached_rfmt->blank_mode;
+                    _scale_factor = _cached_rfmt->scale_factor;
+                } else {
                 // Pre-compute BN/BZ blank mode and P-scale factor from format string
                 _blank_mode = 0;
                 _scale_factor = 0;
@@ -1243,6 +1546,20 @@ struct read_builder {
                 _parse_format_specs();
                 // Also parse record breaks from '/' in original Fortran format
                 _parse_record_breaks();
+                // Snapshot the pristine parse (pre-consumption) so later
+                // READ statements with this format skip the parse entirely.
+                ParsedReadFmt fresh;
+                fresh.r_decimals = r_decimals;
+                fresh.spec_widths = _spec_widths;
+                fresh.r_specs = r_specs;
+                fresh.spec_record_break = _spec_record_break;
+                fresh.spec_x_skip = _spec_x_skip;
+                fresh.n_specs = n_specs;
+                fresh.reversion_start = _reversion_start;
+                fresh.blank_mode = _blank_mode;
+                fresh.scale_factor = _scale_factor;
+                read_fmt_cache_store(fmt, std::move(fresh));
+                }
             }
             // Load a record on first call. Fortran reads ONE record
             // per READ statement; remaining items read from the same record
@@ -1272,6 +1589,14 @@ struct read_builder {
                         return *this;
                     }
                     clearerr(fp);
+                } else if (_src) {
+                    _record_len = _read_sequential_record();
+                    if (_record_len == 0 && end_of_file) {
+                        // EOF: set end_of_file for was_eof() check
+                        end_of_file = true;
+                        iostat_ptr.assign(-1);
+                        return *this;
+                    }
                 } else {
                     _record_len = _read_sequential_record();
                     if (_record_len == 0 && (feof(fp) || end_of_file)) {
@@ -1333,7 +1658,7 @@ struct read_builder {
             // Read the next value
             if (item_index < n_specs) {
                 // Apply X-editing skip accumulated before this spec (1X, 3X, ...)
-                _record_offset += _spec_x_skip[item_index];
+                _record_offset += _r_xskip()[item_index];
                 if constexpr (is_fstring<T>::value) {
                     // A format: Fortran reads w characters from the record.
                     // If the record has fewer than w characters (and PAD='YES',
@@ -1341,7 +1666,7 @@ struct read_builder {
                     // fill w characters. Then:
                     //   w <= len(variable): left-justify, pad remainder with spaces
                     //   w >  len(variable): take rightmost len(variable) chars
-                    int w = _spec_widths[item_index];
+                    int w = _r_widths()[item_index];
                     int cap = (int)val.capacity();
                     if (w <= 0) w = cap;
                     int avail = std::max(0, _record_len - _record_offset);
@@ -1384,13 +1709,13 @@ struct read_builder {
                     // Check r_specs[item_index]: if it ends in 'c' or 's', it's A format.
                     bool is_a_format = false;
                     {
-                        const std::string& sp = r_specs[item_index];
+                        const std::string& sp = _r_specs()[item_index];
                         if (!sp.empty()) {
                             char last = sp.back();
                             is_a_format = (last == 'c' || last == 's');
                         }
                     }
-                    int w = _spec_widths[item_index];
+                    int w = _r_widths()[item_index];
                     if (w <= 0) w = is_a_format ? 32 : 12;  // A format default width (no width = read up to variable size)
                     // avail derives from the tracked record length (_record_len),
                     // which counts NUL bytes — no strlen fallback needed.
@@ -1577,10 +1902,10 @@ struct read_builder {
                             n = 1;
                             _record_offset += w;
                             // Apply d-scaling only if no explicit decimal point
-                            if (!has_decimal && r_decimals[item_index] > 0) {
+                            if (!has_decimal && _r_decimals()[item_index] > 0) {
                                 double dval = static_cast<double>(val);
                                 double scale = 1.0;
-                                for (int _i = 0; _i < r_decimals[item_index]; _i++)
+                                for (int _i = 0; _i < _r_decimals()[item_index]; _i++)
                                     scale *= 10.0;
                                 val = static_cast<T>(dval / scale);
                             }
@@ -1667,6 +1992,36 @@ struct read_builder {
     }
 
     ~read_builder() {
+        if (_src && !fp) {
+            // Internal-source mode: no FILE* record-boundary fixup.  The
+            // iostat decision mirrors the gfortran internal-file path below:
+            // a format/field failure is a positive code, EOF after successful
+            // reads is NOT an error (records pad with spaces, PAD='YES'),
+            // and a clean read is 0.
+            if (direct_record_error != DIRECT_READ_OK) {
+#ifdef F2C_COMPILER_IFORT
+                iostat_ptr.assign(36);
+#else
+                iostat_ptr.assign(direct_record_error == DIRECT_READ_OOB ? 5002 : 5016);
+#endif
+            } else if (read_error) {
+                iostat_ptr.assign((rec_num != 0) ? 5001 : 5005);
+            } else if (end_of_file) {
+                // Internal buffer exhausted.  gfortran internal files: EOF
+                // after successful reads is NOT an error (records pad with
+                // spaces).  ifort reports EOF (-1) when a further record is
+                // requested past the buffer end.
+#if defined(F2C_COMPILER_GFORTRAN)
+                if (!read_error) iostat_ptr.assign(0);
+                else iostat_ptr.assign(-1);
+#else
+                iostat_ptr.assign(-1);
+#endif
+            } else {
+                iostat_ptr.assign(0);
+            }
+            return;
+        }
         if (fp) {
             // Capture EOF state BEFORE any fgetc/clearerr calls in the
             // destructor (those destroy the EOF flag).
@@ -1696,8 +2051,7 @@ struct read_builder {
                     return;
                 }
                 // For empty-format READ (just advance record), consume until newline
-                std::string sf = fortran_format_to_scanf(fmt);
-                if (sf.empty()) {
+                if (read_fmt_detail::fmt_is_dataless(fmt)) {
                     int c;
                     do { c = fgetc(fp); } while (c != '\n' && c != EOF);
                     clearerr(fp);
@@ -1832,15 +2186,22 @@ struct read_builder {
             // pread offset — their kernel offset is a prefetch position
             // and never authoritative.  The record-boundary fixup above
             // ran first, so ftell() is exactly the next record start.
-            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)) {
+            if (unit_num > 0 && fp && !units().is_adopted_unit(unit_num)
+                    && units().registered_with_fortran(unit_num)) {
                 long _read_end = ftell(fp);
-                // READ-push MUST keep the close+reopen for registered units
-                // (sync_position_to_fortran): the FSEEK bridge only moves
-                // the runtime's LOGICAL position and leaves its read-ahead
-                // buffer intact — a later native READ then re-reads from
-                // the stale prefetch block (gap_open_fortran_backspace:
-                // C++ READ + Fortran READ + C++ BACKSPACE interleave).
-                if (_read_end >= 0) units().sync_position_to_fortran(unit_num, _read_end);
+                // Read-path position push (sync_read_position_to_fortran):
+                // FLUSH (discard the runtime's stale read-ahead) + FSEEK
+                // (move its logical position) instead of the close+reopen
+                // that sync_position_to_fortran uses for registered units.
+                // The reopen's extra effect — refreshing gfortran's cached
+                // file_length — is only needed for WRITE-side size
+                // semantics; a READ never changes file size, so the
+                // ~70-fstat reopen per statement is pure waste (MYSTRAN
+                // reads the deck card-by-card: 137K reopens on the slowest
+                // deck).  The read-ahead discard that gap_open_fortran_
+                // backspace needs is done by FLUSH (verified: gfortran
+                // _gfortran_flush_i4 discards read-ahead).
+                if (_read_end >= 0) units().sync_read_position_to_fortran(unit_num, _read_end);
             }
             if (owns_fp) fclose(fp);
         } else {
@@ -1922,12 +2283,58 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
+// ── Hollerith format from fixed_arr<f2c_integer> (SAVE-local format arr) ──
+template<int N>
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
 // <f2c_real>).  Decode the bytes back into a format string.
 template<int N>
 inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        f2c_real fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_real)];
+        std::memcpy(bytes, &fval, sizeof(f2c_real));
+        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+            char c = bytes[bi];
+            if (c == '\0') break;
+            _fmt_buf.push_back(c);
+        }
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
+// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+template<int N>
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
@@ -1973,42 +2380,57 @@ inline read_builder read(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr) 
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
+// ── Character array format from fixed_arr<f2c::fstring<M>> (SAVE local) ──
+template<size_t M, int N>
+inline read_builder read(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& fmt_arr) {
+    static thread_local std::string _fmt_buf;
+    _fmt_buf.clear();
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        const f2c::fstring<M>& el = fmt_arr[ai];
+        _fmt_buf.append(el.data(), M);
+    }
+    // Trim trailing spaces
+    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    // Mixed build: pull the Fortran runtime's logical position before
+    // reading (see read(int, const char*) above).
+    f2c::f2c_sync_position_from_fortran(unit);
+    return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
+}
+
 // Read from internal file (CHARACTER variable)
 template<size_t N>
 inline read_builder sscanf(const fstring<N>& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        // NRVO should elide the copy in C++17
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source
+        // buffer — no fmemopen/FILE*/fgetc per statement.
+        return read_builder(buf.data(), buf.capacity(), fmt);
     }
+    FILE* fp = fmemopen((void*)buf.data(), buf.capacity(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - fstring_view overload (for CHARACTER*(*) parameters)
 inline read_builder sscanf(const fstring_view& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.len(), fmt);
     }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - std::string overload (for substrings)
 inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.size(), fmt);
     }
+    FILE* fp = fmemopen((void*)buf.data(), buf.size(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // Read from internal file - fstring_dyn overload (automatic-length
@@ -2016,14 +2438,13 @@ inline read_builder sscanf(const std::string& buf, const char* fmt = nullptr) {
 // runtime-sized, space-padded).  Mirror of the fstring_view overload:
 // the declared length (len() == capacity()) is the record length.
 inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
-    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
     if (fmt) {
-        read_builder r(fp, fmt); r.owns_fp = true;
-        return r;
-    } else {
-        read_builder r(fp); r.owns_fp = true;
-        return r;
+        // Fast path: formatted internal read straight from the source buffer.
+        return read_builder(buf.data(), buf.len(), fmt);
     }
+    FILE* fp = fmemopen(const_cast<char*>(buf.data()), buf.len(), "r");
+    read_builder r(fp); r.owns_fp = true;
+    return r;
 }
 
 // ═══════════════════════════════════════════════════════════════

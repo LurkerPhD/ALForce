@@ -1166,6 +1166,62 @@ def _param_subscript_info(_cpp_t, is_param) -> tuple:
     return lbs, _param_extents, _param_is_arr, is_assumed_ptr
 
 
+def _elem_is_numeric(cpp_type) -> bool:
+    """True when a CppArrayType's element is a fundamental numeric type.
+
+    Mirrors the runtime's Eigen-type set (arithmetic + complex + logical)
+    that decides owning ``f2c::arr`` storage.  Character/string elements
+    (``f2c::fstring<N>`` / ``fstring_dyn``) are excluded: their
+    ``operator[]`` has different conversion semantics from ``operator()``
+    (a ``common_ref<fstring<N>>`` RHS assigns through ``operator()`` but
+    not ``operator[]``), so the branch-free path is only safe for numeric
+    elements (gap class from the reverted df8234f5 blanket change).
+    """
+    if not isinstance(cpp_type, _CAT):
+        return False
+    elem = cpp_type.element_type
+    if isinstance(elem, CppStringType):
+        return False
+    if isinstance(elem, CppFundamentalType):
+        # f2c_* names are the ABI type vocabulary; the arch guard (铁律 2)
+        # permits startswith predicates over them.  Logical is ``f2c_logical``
+        # (a `f2c_l` prefix would not match the L8 spelling ``f2c_l8``... it
+        # does — ``f2c_l8`` starts with ``f2c_l``), so a bare ``f2c_l``
+        # equality below is folded into the startswith set.
+        ename = (elem.name or "").lower()
+        return (ename.startswith("f2c_i") or ename.startswith("f2c_r")
+                or ename.startswith("f2c_l") or ename.startswith("f2c_d")
+                or ename.startswith("f2c_complex")
+                or ename.startswith("f2c_integer"))
+    return False
+
+
+def _arr_extents_constant_nonzero(cat) -> bool:
+    """True if every extent of an f2c::arr CppArrayType is a compile-time
+    positive integer literal.
+
+    A local owning array declared with constant extents (``DIMENSION
+    DA(20,30)`` → extents ``["20","30"]``) is guaranteed non-zero-extent, so
+    its backing ``_p`` is never null and every element access is a plain
+    in-bounds deref — the owning negative-index/null sink in
+    ``f2c::arr::operator()`` is provably dead for it, and emitting the
+    branch-free ``operator[]`` (flat ``name[(j-1)*rows+(i-1)]``) instead
+    gives g++ a constant-stride pointer computation to strength-reduce.
+    Runtime extents (``work(ncol)`` → ``"ncol"``) keep ``operator()`` with
+    the sink: ``ncol`` may be 0 at entry, making ``work`` zero-extent
+    (``_p == nullptr``), which the sink protects
+    (gap_module_auto_array_modvar_dim).  A ``_CAT`` is structurally an
+    f2c::arr only when it reaches here from a local (non-param) symbol; the
+    caller gates ``is_param`` first.
+    """
+    if not isinstance(cat, _CAT) or not cat.extents:
+        return False
+    for e in cat.extents:
+        if not (isinstance(e, str) and e and e.isdigit() and int(e) > 0):
+            return False
+    return True
+
+
 def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
     """True when C-style ``[]`` subscripting applies to this variable.
 
@@ -1187,6 +1243,21 @@ def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
             and param_global_is_bare_array(name, ctx):
         return True
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
+    # LOCAL owning f2c::arr with compile-time-constant non-zero extents AND a
+    # numeric element: the owning negative-index/null sink in operator() is
+    # provably dead (constant positive extent → _p never null) and the 2-D
+    # variadic operator() index-computation loop is pure overhead vs a flat
+    # constant-stride [] deref (measured 3.2x on a dense Gauss-elim kernel,
+    # NASTRAN gauss2_ inflates 7%→16% in SOL9).  Emit the branch-free
+    # operator[] (name[idx-lb] flattened column-major) instead.  Numeric-only
+    # (excludes fstring/common_ref element-assignment breakage) and requires
+    # the array be a *declared local* (equiv views / params / module vars
+    # keep operator()).
+    if (not is_param and sym is not None
+            and isinstance(_cpp_t, _CAT)
+            and _arr_extents_constant_nonzero(_cpp_t)
+            and _elem_is_numeric(_cpp_t)):
+        return True
     _has_name = (isinstance(_cpp_t, (CppFundamentalType, CppTemplateType,
                                      CppNamedType))
                  and not is_void_cpp_type(_cpp_t))
@@ -1743,6 +1814,68 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     if (op in _SUBSTR_COMPARE_RUNTIME and
         (isinstance(left, CppSubstringRef) or isinstance(right, CppSubstringRef)) and
         not (getattr(left, 'is_char_array', False) or getattr(right, 'is_char_array', False))):
+        # SINGLE-CHARACTER substring operands (s(J:J)): the generic path
+        # lowers each side to ``s.substr(J, J)`` — a std::string (heap or
+        # SSO) construction per character compared.  A 1-char Fortran
+        # substring is exactly the string's J-th character, and the runtime
+        # ``fstring::operator()`` returns it by value with NO allocation.
+        # Comparing two chars never needs space-padding (both length 1), so
+        # emit ``f2c::str_eq(s(J), t(K))`` on the char operands.  Hot in
+        # MYSTRAN's ALLOCATED_MEMORY 588-entry linear scan (ARRAY_NAME(J:J)
+        # == ALLOCATED_ARRAY_NAMES(I)(J:J) per char) — thousands of substr
+        # constructions per deck eliminated.
+        import dataclasses
+        def _sc(sr: CppExpression):
+            """Return sr rewritten to the char access s(J) if it is a
+            bounded single-char substring s(J:J), else None."""
+            if not isinstance(sr, CppSubstringRef):
+                return None
+            if sr.is_char_array or sr.address_mode or sr.step is not None:
+                return None
+            if sr.lo is None or sr.hi is None or sr.single_char:
+                return None
+            lo_s = sr.lo.render() if hasattr(sr.lo, 'render') else None
+            hi_s = sr.hi.render() if hasattr(sr.hi, 'render') else None
+            if lo_s is None or lo_s != hi_s:
+                return None  # multi-char span → keep substr + padded compare
+            return dataclasses.replace(sr, single_char=True)
+        def _is_one_char_lit(ce: CppExpression) -> bool:
+            """True when ce is a string literal of exactly one character
+            (e.g. ``" "``, ``"$"``, ``"+"``)."""
+            if not isinstance(ce, CppStringLiteral):
+                return False
+            v = ce.value
+            # value is the quoted C++ literal; strip surrounding quotes.
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                inner = v[1:-1]
+                return len(inner) == 1 and inner not in ('\\', '"')
+            return False
+        lsc = _sc(left)
+        rsc = _sc(right)
+        if lsc is not None and rsc is not None:
+            # Both length-1 substrings → str_eq(char, char).
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[lsc, rsc],
+                is_intrinsic=True,
+            )
+        # Single-char substring vs 1-char literal (s(J:J) == ' '): the
+        # substring side becomes s(J) (char); str_eq(char, " ") compares the
+        # 1-char window against the 1-char literal with correct semantics and
+        # no substr allocation.  Hot in the L1U card readers (TOKCHK/R8FLD/
+        # I4FLD checking token.substr(i,i) against ' '/'$'/'+').
+        if lsc is not None and _is_one_char_lit(right):
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[lsc, right],
+                is_intrinsic=True,
+            )
+        if _is_one_char_lit(left) and rsc is not None:
+            return CppFunctionCall(
+                name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
+                args=[left, rsc],
+                is_intrinsic=True,
+            )
         return CppFunctionCall(
             name=_rn(_SUBSTR_COMPARE_RUNTIME[op]),
             args=[left, right],

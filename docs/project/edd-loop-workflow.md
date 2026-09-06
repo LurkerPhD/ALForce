@@ -40,5 +40,5 @@ TODO → F2C_FAIL          (pipeline conversion failed)
 - **`-k` (keep-going)** continues after failures
 - **`--fix`** invokes AI to auto-fix failures
 - **NASTRAN-95 is fully converted** — routine regression is
-  `python3 scripts_v2/edd_loop.py --mode release --resume`
+ `python3 scripts_v2/edd_loop.py resume --mode release`
   (all-PASS state; do NOT `--fresh`/`--reset` for routine checks)

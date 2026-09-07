@@ -527,6 +527,24 @@ struct UnitInfo {
     // the marker chain).  The outer builder finalizes the record; the next
     // sync point lands it.
     bool unf_record_active = false;
+    // ── Formatted sequential READ strategy ──
+    // Two stream regimes need different record readers in
+    // read_builder::_read_sequential_record:
+    //   • NORMAL buffered stream (plain fopen): the chunked-fread +
+    //     fseek-rewind reader (d6420739) makes every short record's over-read
+    //     force an fseek that discards libc's read-ahead → ~1 read+lseek
+    //     syscall pair per record (MYSTRAN's 2.7MB deck ~265K syscalls).
+    //     fgets reads one line via libc's buffer (~1 read per 4KB) — fast.
+    //   • Stream whose libc read-ahead never persists (NASTRAN's unit-5
+    //     .inp, rdptr==rdend every call): fgets/fgetc refill 1 byte per char
+    //     → ~45K syscalls on a 45KB deck.  The fread+rewind reader does bulk
+    //     reads that bypass the broken per-char buffer — fast.
+    // The regimes are told apart by whether libc retains read-ahead AFTER a
+    // bulk fread: a normal stream keeps rdptr < rdend, the broken one does
+    // not (fread bypasses its empty buffer).  The mode is decided once after
+    // the first record read and cached.  -1 = undecided, 0 = use fread+rewind
+    // (broken stream), 1 = use fgets (normal buffered stream).
+    int rd_fgets_mode = -1;
     // True when this C++-opened unit was registered in the Fortran
     // runtime's unit table (register_with_fortran_runtime).  The Fortran
     // runtime may then read/write the file at any moment through its own

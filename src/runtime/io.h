@@ -1101,15 +1101,46 @@ struct read_builder {
         }
         int n = 0;
         bool saw_nl = false;
-        // Read the record in chunks (fread) instead of one fgetc per char.
-        // On an UNBUFFERED stream (adopted units use setbuf(fp,NULL) to keep
-        // the shared kernel offset exact) a per-char fgetc loop turns into one
-        // read(fd,&c,1) syscall PER BYTE — a 56K-syscall storm on NASTRAN
-        // bulk-data decks (measured 56,214 one-byte reads vs pure-Fortran's
-        // 3,580 total).  fread reads available bytes in one syscall even on an
-        // unbuffered stream.  If a chunk over-reads past the newline into the
-        // next record, fseek back to just after the newline so those bytes are
-        // not lost (the stream position is restored exactly).
+        // Dispatch on the per-unit read strategy (see UnitInfo::rd_fgets_mode).
+        // The first read on a unit goes through the fread+rewind reader; after
+        // it, whether libc retained read-ahead (rdptr < rdend) tells the two
+        // stream regimes apart and the faster reader is cached for the rest.
+        int* mode_ptr = nullptr;
+        if (unit_num > 0) {
+            try { mode_ptr = &units().get_info(unit_num).rd_fgets_mode; }
+            catch (...) { mode_ptr = nullptr; }
+        }
+        int mode = (mode_ptr && *mode_ptr >= 0) ? *mode_ptr
+                   : (mode_ptr ? -1 : 0);   // undecided (-1) or no-unit (0=fread)
+        bool just_decided = false;
+        if (mode == 1) {
+            // Normal buffered stream: fgets reads one line via libc's buffer.
+            // NUL-safe (memchr finds the newline over raw bytes).  Pre-zero the
+            // buffer so a stale '\n' past fgets' terminator can't fake a
+            // record boundary.
+            memset(_record_buf, 0, sizeof(_record_buf));
+            if (fgets(_record_buf, (int)sizeof(_record_buf), fp) == nullptr) {
+                _record_buf[0] = '\0';
+                _record_ended_with_nl = false;
+                return 0;
+            }
+            char* nl = static_cast<char*>(memchr(_record_buf, '\n', sizeof(_record_buf)));
+            if (nl != nullptr) {
+                n = (int)(nl - _record_buf);
+                saw_nl = true;
+            } else if (!feof(fp)) {
+                n = (int)strlen(_record_buf);
+                if (n < (int)sizeof(_record_buf) - 1) n = (int)sizeof(_record_buf) - 1;
+                saw_nl = false;
+            } else {
+                n = (int)strlen(_record_buf);
+                saw_nl = false;
+            }
+            _record_ended_with_nl = saw_nl;
+            return n;
+        }
+        // fread + rewind reader (broken-stream regime, or the first read on a
+        // unit before the mode is decided).
         while (n < (int)sizeof(_record_buf) - 1) {
             size_t want = (size_t)(sizeof(_record_buf) - 1 - n);
             if (want > 4096) want = 4096;
@@ -1119,12 +1150,9 @@ struct read_builder {
             for (; i < got; ++i) {
                 if (_record_buf[n + i] == '\n') {
                     saw_nl = true;
-                    // Found the record terminator.  If we read past it (more
-                    // bytes remain in this chunk), rewind the stream to just
-                    // after the newline so the next record read starts there.
                     if (i + 1 < got) {
-                        long pos = ftell(fp);                 // after this fread
-                        long back = (long)(got - (i + 1));    // excess bytes
+                        long pos = ftell(fp);
+                        long back = (long)(got - (i + 1));
                         fseek(fp, pos - back, SEEK_SET);
                     }
                     break;
@@ -1135,6 +1163,18 @@ struct read_builder {
         }
         _record_buf[n] = '\0';
         _record_ended_with_nl = saw_nl;
+        // First read: decide the regime.  A NORMAL buffered stream keeps libc
+        // read-ahead after a bulk fread (rdptr < rdend); a stream whose
+        // read-ahead never persists does not (fread bypasses its empty buffer).
+        if (mode_ptr && *mode_ptr < 0) {
+#if defined(__GLIBC__) && !defined(_WIN32)
+            *mode_ptr = (fp->_IO_read_ptr < fp->_IO_read_end) ? 1 : 0;
+#else
+            *mode_ptr = 0;
+#endif
+            just_decided = true;
+            (void)just_decided;
+        }
         return n;
     }
     // Read and discard one record (for READ with no data items).

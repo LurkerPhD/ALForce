@@ -297,21 +297,29 @@ public:
         return fortran_str_compare(a, alen, b, blen);
     }
 
-    // Same-type comparison (strncmp is correct: same length, already space-padded)
+    // Same-type comparison.  Both operands are fixed-width space-padded
+    // buffers of exactly N bytes (Fortran fixed-length semantics: an embedded
+    // NUL is a literal byte, not a terminator).  memcmp over the full N bytes
+    // is therefore both correct AND cheaper than strncmp — g++ inlines
+    // memcmp(a,b,const) into a single register compare for small N, whereas
+    // strncmp always emits a libc call (glibc EVEX entry) even for N=8.  The
+    // MAXREQ_OGEL counting loop over LSUB*METYPE*NELE*16 iterations ran ~7x
+    // slower in C++ purely from this per-iteration strncmp call (see
+    // tests/perf/perf_maxreq_char_loop.f).
     bool operator<(const fstring& other) const {
-        return std::strncmp(data_, other.data_, N) < 0;
+        return std::memcmp(data_, other.data_, N) < 0;
     }
     bool operator<=(const fstring& other) const {
-        return std::strncmp(data_, other.data_, N) <= 0;
+        return std::memcmp(data_, other.data_, N) <= 0;
     }
     bool operator>(const fstring& other) const {
-        return std::strncmp(data_, other.data_, N) > 0;
+        return std::memcmp(data_, other.data_, N) > 0;
     }
     bool operator>=(const fstring& other) const {
-        return std::strncmp(data_, other.data_, N) >= 0;
+        return std::memcmp(data_, other.data_, N) >= 0;
     }
     bool operator==(const fstring& other) const {
-        return std::strncmp(data_, other.data_, N) == 0;
+        return std::memcmp(data_, other.data_, N) == 0;
     }
     bool operator!=(const fstring& other) const {
         return !(*this == other);

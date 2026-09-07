@@ -45,6 +45,7 @@ from src.lowering.expr_hir import (
     _member_is_scalar_string,
     _flatten_adj, is_descriptor_view, is_bare_array_view,
     _char_ret_prelude, _wrap_bare_array_view,
+    _arr_extents_constant_nonzero, _elem_is_numeric,
 )
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
@@ -1186,7 +1187,48 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                     ie = lower_expr(idx, ctx)
                     full_indices.append(
                         ie if ie is not None else CppLiteral(value="1"))
-        tgt_ref = CppFortranArrayRef(name=tgt_name, indices=full_indices)
+        # Local owning f2c::arr const-extent numeric target → flat operator[] LHS.
+        # The fused loop writes one element per iteration (bm(1, _lv0) = ...).
+        # For a const-extent numeric local the 2-D variadic operator()'s
+        # index-computation loop reloads _dims/_lb per access (the a606e679 win
+        # on plain scalar refs) — but this section-write path builds CppFortranArrayRef
+        # directly, bypassing _use_cstyle_subscript, so it stays on operator().
+        # Emit the flat column-major [] deref for the same eligible shape.
+        from src.cpp_ir.cpp_types import CppArrayType as _CAT2
+        _t_sym = ctx.global_symbols.get(tgt_name)
+        _t_cat = getattr(_t_sym, 'cpp_type', None) if _t_sym is not None else None
+        _use_flat_lhs = (
+            _t_sym is not None and _t_cat is not None
+            and not (_t_sym.is_dummy or _t_sym.is_allocatable
+                     or _t_sym.is_f90_pointer or _t_sym.is_common
+                     or _t_sym.is_equivalence or _t_sym.is_parameter)
+            and isinstance(_t_cat, _CAT2)
+            and _arr_extents_constant_nonzero(_t_cat)
+            and _elem_is_numeric(_t_cat))
+        if _use_flat_lhs:
+            # Flat column-major index: every dim (ranged → loop var, fixed →
+            # its constant) adjusted by lb, then column-major flattened.
+            _flat_lbs = _t_cat.lower_bounds or (["1"] * len(_t_cat.extents))
+            _adj_by_dim: List[Optional[CppExpression]] = [None] * len(_t_cat.extents)
+            for (ri, _), lv in zip(range_indices, refs):
+                _adj_by_dim[ri] = CppLiteral(
+                    value=f"({lv.render()} - "
+                          f"{_flat_lbs[ri] if ri < len(_flat_lbs) else '1'})")
+            for d, idx in enumerate(tgt.indices):
+                if d >= len(_adj_by_dim) or _adj_by_dim[d] is not None:
+                    continue
+                if isinstance(idx, (list, tuple)):
+                    continue  # ranged dim — already covered by a loop var
+                ie = lower_expr(idx, ctx)
+                _adj_by_dim[d] = CppLiteral(
+                    value=f"({ie.render() if ie else '1'} - "
+                          f"{_flat_lbs[d] if d < len(_flat_lbs) else '1'})")
+            _adj = [a for a in _adj_by_dim if a is not None]
+            tgt_ref = CppArrayRef(
+                name=tgt_name,
+                indices=_flatten_adj(_adj, _t_cat.extents))
+        else:
+            tgt_ref = CppFortranArrayRef(name=tgt_name, indices=full_indices)
     inner_body = [CppExprStmt(expr_obj=CppBinaryOp(
         left=tgt_ref, op=" = ", right=inner_val_expr))]
 
@@ -1463,6 +1505,89 @@ def _hir_has_fullrange_section_read(expr) -> bool:
     return found
 
 
+def _hir_is_section_ref(expr) -> bool:
+    """True when ``expr`` is an array reference with at least one ranged index.
+
+    A ranged index is a list/tuple ``[lo, hi, step]`` — the ``a(1,:)`` /
+    ``a(:,j)`` section form.  A scalar element ref (all indices scalar) is
+    not a section.
+    """
+    from src.hir.nodes import HirArrayRef
+    if not isinstance(expr, HirArrayRef):
+        return False
+    return any(isinstance(i, (list, tuple)) for i in expr.indices)
+
+
+def _hir_pure_additive_scalar_section_rhs(expr) -> bool:
+    """True when ``expr`` is an additive (+/-) chain of ``scalar*section`` terms.
+
+    Each leaf is an array SECTION (``a(1,:)`` / ``a(:,j)``) optionally scaled
+    by loop-invariant scalars (``0.5*(...)*a(1,:)``).  This is the shape that
+    materializes a heap temp per section + per operator if lowered as a whole
+    array expression (MITC4_B Eqn(27a) ``BM(1,:) = c1*BM_A(1,:) + c2*BM_B(1,:)
+    + ...``); routing it to the fused scalar loop instead maps each section's
+    ranged dim onto the loop var and emits one elementwise statement with no
+    temporaries.  A ``*``/``/`` at the top of a chain, a scalar-element read,
+    or any array-valued intrinsic keeps the expression-materializing path.
+    """
+    from src.hir.nodes import HirBinaryOp, HirUnaryOp
+    if isinstance(expr, HirBinaryOp):
+        if expr.op in ("+", "-"):
+            return (_hir_pure_additive_scalar_section_rhs(expr.left)
+                    and _hir_pure_additive_scalar_section_rhs(expr.right))
+        if expr.op in ("*", "/"):
+            # scalar * section (either order): exactly one side must be a
+            # section ref, the other a scalar expression tree (no section).
+            left_sec = _hir_is_section_ref(expr.left)
+            right_sec = _hir_is_section_ref(expr.right)
+            if left_sec and not right_sec:
+                return _hir_no_section(expr.right)
+            if right_sec and not left_sec:
+                return _hir_no_section(expr.left)
+            return False
+        return False
+    if isinstance(expr, HirUnaryOp):
+        return _hir_pure_additive_scalar_section_rhs(expr.operand)
+    # bare section leaf: a(1,:) alone
+    return _hir_is_section_ref(expr)
+
+
+def _hir_no_section(expr) -> bool:
+    """True when ``expr``'s subtree contains no array SECTION reference.
+
+    Scalar element refs (``xel(gp, 1)``) and plain scalars are fine — only
+    ranged/section reads are disallowed (they would materialize a temp and
+    cannot be fused onto the loop var).  Function-call ARGUMENTS are scanned
+    too: ``sqrt(dot_product(a(1,:), a(1,:)))`` has sections inside the call,
+    and fusing it onto the loop var would scalarize the DOT_PRODUCT into a
+    per-element ``dot_product(scalar, scalar)`` (wrong — DOT_PRODUCT reduces
+    over the section; gap_dot_product_array_slice).
+    """
+    from src.hir.nodes import HirArrayRef, HirFunctionCall, HirCallArg
+    from src.hir.nodes import HirBinaryOp, HirUnaryOp
+    if expr is None:
+        return True
+    if isinstance(expr, HirCallArg):
+        return _hir_no_section(expr.expr)
+    if isinstance(expr, HirArrayRef):
+        return not _hir_is_section_ref(expr)
+    if isinstance(expr, HirFunctionCall):
+        # Any argument carrying a section must keep the whole statement on
+        # the materializing path (the call sees the whole section, not one
+        # element).  Elemental calls over a scalarized section are handled by
+        # the general expression lowering, not this fusion.
+        if expr.args:
+            for a in expr.args:
+                if not _hir_no_section(a):
+                    return False
+        return True
+    if isinstance(expr, HirBinaryOp):
+        return _hir_no_section(expr.left) and _hir_no_section(expr.right)
+    if isinstance(expr, HirUnaryOp):
+        return _hir_no_section(expr.operand)
+    return True
+
+
 def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
     """Lower a 2D mixed scalar+range slice via ``.row()``/``.col()``."""
     sym = ctx.global_symbols.get(tgt_name)
@@ -1528,6 +1653,24 @@ def _lower_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[Li
                 leftmost = leftmost.left
             if isinstance(leftmost, HirArrayRef) and _hir_refs_same_ref(leftmost, tgt):
                 return None
+    # ── Plain `=` with an additive scalar×section RHS → fused scalar loop ──
+    # ``a(i,:) = c1*a1(j1,:) + c2*a2(j2,:) + ...`` (a non-compound row/col
+    # assignment whose RHS is a sum of scalar * array-section terms, none of
+    # which read the written array — e.g. MITC4_B Eqn(27a): ``BM(1,:) = ... +
+    # 0.5*(...)*BM_A(1,:) + ...``).  Emitting ``a.row(i) = <materialized
+    # RHS>`` allocates a heap slice temp per ``:`` section + per scalar* +
+    # per + (the runtime slice_proxy/operator* /operator+ all return owning
+    # Eigen arrs) — the malloc churn in element hot loops (~16% of a MITC4
+    # deck).  Falling through to the fused scalar loop (the range replacer
+    # maps each section's ranged dim onto the loop var) emits one elementwise
+    # statement with no temporaries — the same win the compound ``+=`` branch
+    # above gets.  Safe only when the RHS reads none of the written array
+    # (Fortran's whole-RHS-first semantics would need a temporary otherwise).
+    if isinstance(stmt.value, HirBinaryOp) \
+            and _hir_refs_same_ref(stmt.value.left, tgt) is False \
+            and _hir_pure_additive_scalar_section_rhs(stmt.value) \
+            and not _hir_refs_name(stmt.value, tgt_name):
+        return None
     val_expr = lower_expr(stmt.value, ctx)
     if val_expr is None:
         return None

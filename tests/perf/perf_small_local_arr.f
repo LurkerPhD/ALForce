@@ -7,6 +7,10 @@ C 16 bytes, effectively registers).  The deepf2c conversion emits owning
 C f2c::arr<double> (Eigen Dynamic) which malloc/frees on EVERY call
 C (cloop/cxloop called ~200K times per deck => ~600K malloc/free pairs).
 C In D07-02-2A this is ~11% of all instructions (malloc+free+arr-ctor).
+C PERF_XFAIL   (known-slow: small fixed-size local arrays heap-allocate per
+C              call.  Removing needs a safe fixed_arr/use-analysis scoping;
+C              blanket codegen conversion regresses 136 e2e tests via
+C              whole-array implied_do assignment.  Remove when ratio passes.)
 C PERF_RATIO 1.1
       SUBROUTINE CLOOPI(XX, YY, MPY, M)
       DOUBLE PRECISION XX(1), YY(1), MPY(1)

@@ -13,6 +13,7 @@ C read-ahead never persists (NASTRAN unit-5 .inp, where fgets would do 1
 C syscall/byte) keeps fread+rewind.  Wall ratio now ~0.89x vs the ~4.4x
 C pre-fix storm (kernel time, invisible to cycles:u — needs a wall gate).
 C PERF_RATIO 1.1
+      PROGRAM PERF_READ_LINES
       IMPLICIT NONE
       INTEGER, PARAMETER :: NLINES = 200000, LINELEN = 40
       CHARACTER(LEN=LINELEN) :: LINE

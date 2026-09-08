@@ -95,3 +95,69 @@ def _lit_to_str(expr) -> Optional[str]:
             v += ".0"
         return v
     return None
+
+
+def array_layout(dimensions, gs):
+    """Compute a CppArrayType layout from a ``HirDim`` list.
+
+    Returns ``(extents, lower_bounds, is_assumed, is_assumed_shape)`` — the
+    single shared authority for the ``HirDim`` → ``CppArrayType`` shape
+    mapping.  Every consumer (DeclResolutionPass, ParamTypeResolutionPass,
+    declaration/slice lowerers) imports this instead of re-deriving it, so a
+    shape the passes disagree on (expression lower bounds) cannot drift
+    (audit round 4 B1: the two passes' private copies diverged on ``A(l:n)``).
+
+    Extents are C++ expression strings; symbolic bounds resolve through
+    ``cpp_name_of`` so renamed variables (intrinsic collisions) stay
+    consistent between declarations and references.  Parsed expression bounds
+    (``upper_expr``/``lower_expr``) render through ``dim_bound_to_str``.
+    """
+    extents = []
+    lower_bounds = []
+    is_assumed = False
+    is_assumed_shape = False
+
+    def _bound_to_str(expr) -> str:
+        return dim_bound_to_str(expr, lambda n: cpp_name_of(gs, n)) or "0"
+
+    for d in dimensions:
+        if d.lower is not None:
+            lb = d.lower
+            lb_str = str(lb)
+        elif d.lower_expr is not None:
+            lb_str = _bound_to_str(d.lower_expr)
+        else:
+            lb = 1
+            lb_str = "1"
+        if d.upper is not None:
+            if lb_str != "1" and d.lower is None:
+                # Expression lower bound with constant upper:
+                # extent = (upper) - (lb_expr) + 1.
+                extents.append(f"({d.upper})-({lb_str})+1")
+            else:
+                extents.append(str(d.upper - lb + 1))
+        elif d.upper_expr is not None:
+            upper_str = _bound_to_str(d.upper_expr)
+            if lb_str != "1":
+                # Extent = (upper_expr) - lb + 1 (F2018 8.5.8.3).
+                extents.append(f"({upper_str})-({lb_str})+1")
+            else:
+                extents.append(upper_str)
+        elif d.dim_expr:
+            if d.dim_expr in ("*", ":"):
+                extents.append("0")
+                if d.dim_expr == "*":
+                    is_assumed = True
+                else:
+                    is_assumed_shape = True
+            elif lb_str != "1":
+                # Symbolic upper bound with non-1 lower bound.
+                # Extent = (upper_expr) - lb + 1
+                dim_name = cpp_name_of(gs, d.dim_expr)
+                extents.append(f"({dim_name})-({lb_str})+1")
+            else:
+                extents.append(cpp_name_of(gs, d.dim_expr))
+        else:
+            extents.append("0")
+        lower_bounds.append(lb_str)
+    return extents, lower_bounds, is_assumed, is_assumed_shape

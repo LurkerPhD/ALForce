@@ -1,4 +1,4 @@
-# Audit Series — 2026-09-08 (Rounds 1-3)
+# Audit Series — 2026-09-08 (Rounds 1-4)
 
 Independent audits of the `refactor` branch (base = master `dd13bf58`) following
 `.github/skills/code-review/SKILL.md` (铁律) with two priority focus areas:
@@ -125,3 +125,31 @@ src/ regression: the C++ curr output (1221 lines) is byte-identical to the
 known-good backup golden; the freshly-regenerated Fortran origin (1254
 lines) captured a different eigenvalue count. Restored from curr; drifted
 golden kept as `d10011a.out.drifted.bak`.
+
+---
+
+## Round 4
+
+### Fixed
+
+| # | 严重度 | Rule | Location | Fix |
+|---|--------|------|----------|-----|
+| B1 | 🟡 | 铁律14 | `_array_layout` dup in decl_resolution/param_resolution | Same name+contract, DRIFTED on expression lower bounds (`(l:n)` → decl `['(n)-(l)+1']`, param `['n']`). Moved the richer version to the shared `src/hir/dim_expr.py::array_layout` authority; both passes import it (param_resolution gains the correct `lower_expr` handling it was missing). |
+| B2 | 🟡 | 铁律14 | emitter double `_emit_global_var` (3-arg @325 shadowed by 2-arg @1414) | 3-arg twin reachable only via dispatch for statement-position CppGlobalVar (none constructible — all file-scope). Deleted the dead twin + its dispatch entry + unused import; single file-scope emitter remains. |
+| B3 | 🟡 | 铁律14 | hollerith 2-pass helper dup (`_is_character_type` drifted scalar-only vs array-recursing; `_is_numeric_fundamental` narrower than shared) | Added shared `is_fortran_character_cpp_type` (CppStringType or array-of) to cpp_types; both passes delegate to it. Removed char_to_hollerith's dead `_is_character_type` + one-line integer/float wrappers. |
+| C1 | 🟡 | 铁律6 + silent miscompile | `_do_loop_compare` DO-loop runtime-step sign | A bare-variable step (`do i=1,n,k`) lowered to `for(i=1;i<=n;i+=k)` — a runtime-negative k → **infinite loop** where Fortran does zero trips. Runtime-sign-unknown steps now lower to a trip-count loop (`MAX(0,(end-start+step)/step)` fixed at entry), preserving CYCLE/EXIT. Regression test `dostep_var_negative.f` committed first. |
+
+### Part A verified OK (round-3 fixes genuine, no drift)
+
+A1 (hardened Guard 12 scope-aware, synthetic probes confirm it catches direct/indirect/ternary render compares), A2 (A6 slice-step equivalence proven), A3 (emitter {0} structural), A4 (CppSubstringRef step), A5 (is_recursive/HirSymbol.is_pure removal complete).
+
+### Part C
+
+C1 (above) actionable. C2 (P1-1) + C3 (unit_external) deferrals re-confirmed. C4 (module_use_pass startswith("-")) benign note.
+
+---
+
+## Verification (cumulative)
+
+- Round 1-3: unit 819; gfortran e2e 1423 PASS/0 DIFF each; full regressions green.
+- Round 4: unit 819; gfortran e2e **1424 PASS/0 DIFF** (incl. new dostep_var_negative.f); full regression pending.

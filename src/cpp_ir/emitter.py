@@ -22,7 +22,6 @@ from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppVarDecl, CppExprStmt, CppReturn,
     CppPreprocDirective,
     CppFor, CppIf, CppWhile, CppGoto, CppContinue, CppBreak, CppLabel, CppSwitch,
-    CppGlobalVar,
     CppLambda,
     CppWriteStmt, CppReadStmt,
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
@@ -320,44 +319,6 @@ def _emit_switch(stmt: CppSwitch, lines: List[str], indent: int) -> None:
         else:
             lines.append("    " * (indent + 2) + "break;")
     lines.append("    " * indent + "}")
-
-
-def _emit_global_var(stmt: CppGlobalVar, lines: List[str], indent: int) -> None:
-    """Emit a global variable declaration."""
-    prefix = ""
-    if stmt.is_constexpr:
-        prefix = "constexpr "
-    elif stmt.is_static:
-        prefix = "static "
-    elif stmt.is_extern:
-        prefix = "extern "
-    if stmt.alignas:
-        prefix = f"alignas({stmt.alignas}) " + prefix
-    type_str = emit_type(stmt.type)
-    cpp_type = stmt.type
-    # Handle array types with known extents: use (extent) constructor syntax
-    # instead of = {0} (which fails because arr's initializer-list ctor is explicit).
-    if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
-        dim_args = ", ".join(cpp_type.extents)
-        if cpp_type.is_c_array:
-            # Raw C array syntax for global byte buffers, and for PARAMETER
-            # arrays whose initializer list ``{e1, e2, ...}`` attaches
-            # directly (the f2c::arr form has no public initializer-list ctor).
-            elem_str = emit_type(cpp_type.element_type)
-            if stmt.init and stmt.init != "{0}":
-                lines.append("    " * indent +
-                             f"{prefix}{elem_str} {stmt.name}[{dim_args}] = {stmt.init};")
-            else:
-                lines.append("    " * indent +
-                             f"{prefix}{elem_str} {stmt.name}[{dim_args}];")
-            return
-        if stmt.init and stmt.init != "{0}":
-            init = f" = {stmt.init}"
-        else:
-            init = f"({dim_args})"
-    else:
-        init = f" = {stmt.init}" if stmt.init else ""
-    lines.append("    " * indent + f"{prefix}{type_str} {stmt.name}{init};")
 
 
 def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
@@ -963,7 +924,6 @@ _EMIT_STMT_DISPATCH = {
     CppBreak: _emit_break,
     CppLabel: _emit_label,
     CppSwitch: _emit_switch,
-    CppGlobalVar: _emit_global_var,
     CppLambda: _emit_lambda,
     CppWriteStmt: _emit_write,
     CppReadStmt: _emit_read,

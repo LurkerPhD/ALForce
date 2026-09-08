@@ -2008,6 +2008,18 @@ def _lower_counted_do(stmt, ctx, body) -> Optional[List[CppStatement]]:
     # conversion write & read the COMMON storage transparently) and skip the
     # local decl — mirroring the Fortran structure 1:1.
     is_common_loop_var = bool(var_sym is not None and var_sym.is_common)
+
+    # Runtime-sign-unknown step (a bare variable, or an expression whose sign
+    # the compiler cannot fix): the comparison/increment CppFor form is
+    # unsound — Fortran fixes the trip count at entry
+    # (``MAX(0, (end-start+step)/step)``, audit round 4 C1).  A negative
+    # runtime step would make ``for (i=1; i<=n; i+=k)`` an infinite loop
+    # where Fortran executes zero trips.  Lower these as a trip-count loop.
+    if _do_step_is_runtime(step_s):
+        return _lower_counted_do_tripcount(
+            stmt, ctx, body, var, start_s, end_s, step_s,
+            is_common_loop_var)
+
     loop_cond = CppBinaryOp(
         left=CppVariableRef(name=var), op=comp_op,
         right=end_expr if end_expr is not None else CppLiteral(value="1"))
@@ -2064,6 +2076,87 @@ def _do_loop_compare(var, step_s) -> tuple:
     comp_op = " >= " if is_neg_step else " <= "
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
     return comp_op, incr
+
+
+def _do_step_is_runtime(step_s) -> bool:
+    """True when a DO-loop step's sign is not statically knowable.
+
+    A literal step (``_try_int`` succeeds) or a literal unary-minus
+    (``-k``/``-5``) has a known sign.  A bare variable or arbitrary
+    expression (``k``, ``n/2``) has a runtime sign — the CppFor
+    ``<=``/``+=`` form is then unsound (audit round 4 C1).
+    """
+    if step_s is None:
+        return False  # default stride 1 — always positive
+    if _try_int(step_s.strip().lstrip("+")) is not None:
+        return False  # literal with known sign
+    return not step_s.strip().startswith("-")
+
+
+def _lower_counted_do_tripcount(stmt, ctx, body, var, start_s, end_s, step_s,
+                                is_common_loop_var) -> Optional[List[CppStatement]]:
+    """Lower a counted DO with a runtime-sign-unknown step to a trip-count loop.
+
+    Fortran (F2018 11.1.7.4) fixes the trip count ONCE at entry:
+    ``MAX(0, (end - start + step) / step)`` (integer division, truncating
+    toward zero).  A comparison-driven ``for (var=start; var<=end;
+    var+=step)`` is only sound when step's sign is compile-time known — for a
+    runtime step, a negative value must yield ZERO trips, not an infinite
+    descending loop (audit round 4 C1, regression dostep_var_negative.f).
+
+    Lowered shape (keeps CYCLE/EXIT sound: ``var`` advances in the for-incr,
+    which runs after a CYCLE goto to the body-end label):
+
+        f2c_integer _do_step_<n> = <step>;
+        f2c_integer _do_trip_<n> = (<end> - <start> + _do_step_<n>) / _do_step_<n>;
+        if (_do_trip_<n> < 0) _do_trip_<n> = 0;
+        for (var = <start>, _do_it_<n> = 0;
+             _do_it_<n> < _do_trip_<n>; ++_do_it_<n>, var += _do_step_<n>) {
+            BODY
+        }
+
+    ``var`` is declared outside (or is a COMMON member) as in the fast path;
+    after a normal exit it holds ``start + trip*step``, matching gfortran's
+    post-loop value for the fixed-at-entry trip count.
+    """
+    uniq = abs(hash((var, start_s, end_s, step_s))) % 100000
+    step_n = f"_do_step_{uniq}"
+    trip_n = f"_do_trip_{uniq}"
+    it_n = f"_do_it_{uniq}"
+    int_t = F2C_INTEGER_CTOR
+    int_w = ctx.int_width
+
+    def _vdecl(nm):
+        return CppVarDecl(name=nm, type=CppFundamentalType(int_t, int_w))
+
+    pre = [
+        _vdecl(step_n),
+        CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=step_n), op=" = ",
+            right=CppLiteral(value=f"({step_s})"))),
+        _vdecl(trip_n),
+        CppExprStmt(expr_obj=CppBinaryOp(
+            left=CppVariableRef(name=trip_n), op=" = ",
+            right=CppLiteral(
+                value=f"(({end_s}) - ({start_s}) + {step_n}) / {step_n}"))),
+        CppIf(cond_obj=CppBinaryOp(
+            left=CppVariableRef(name=trip_n), op=" < ",
+            right=CppLiteral(value="0")),
+            then_body=[CppExprStmt(expr_obj=CppBinaryOp(
+                left=CppVariableRef(name=trip_n), op=" = ",
+                right=CppLiteral(value="0")))]),
+    ]
+
+    loop = CppFor(
+        init=f"{var} = {start_s}, {it_n} = 0",
+        cond_obj=CppBinaryOp(left=CppVariableRef(name=it_n), op=" < ",
+                             right=CppVariableRef(name=trip_n)),
+        incr=f"++{it_n}, {var} += {step_n}",
+        body=body)
+    if is_common_loop_var:
+        return _wrap_construct_name_for(pre + [loop], stmt.construct_name)
+    return _wrap_construct_name_for(
+        [_vdecl(it_n), _vdecl(var)] + pre + [loop], stmt.construct_name)
 
 
 def _has_open_range_selector(stmt) -> bool:

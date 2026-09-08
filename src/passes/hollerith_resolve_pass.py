@@ -31,24 +31,16 @@ from src.hir.nodes import (
     HirDeclaration,
 )
 from src.cpp_ir.cpp_types import (
-    CppStringType, CppArrayType, CppType,
-    is_integer_cpp_type, is_float_cpp_type,
+    CppArrayType, CppType,
+    is_integer_cpp_type, is_float_cpp_type, is_fortran_character_cpp_type,
 )
 
 
 # ── Helpers ──────────────────────────────────────────────────────
 
 def _is_character_type(cpp_type: Any) -> bool:
-    """Check if a CppType is a CHARACTER (CppStringType or array thereof).
-
-    Handles both scalar ``CHARACTER*N`` (CppStringType) and
-    ``CHARACTER*N arr(M)`` (CppArrayType wrapping CppStringType).
-    """
-    if isinstance(cpp_type, CppStringType):
-        return True
-    if isinstance(cpp_type, CppArrayType):
-        return _is_character_type(cpp_type.element_type)
-    return False
+    """Check if a CppType is a CHARACTER (scalar or array) — shared predicate."""
+    return is_fortran_character_cpp_type(cpp_type)
 
 
 def _is_numeric_fundamental(cpp_type: Any) -> bool:

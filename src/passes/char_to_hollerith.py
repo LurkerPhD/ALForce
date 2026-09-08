@@ -28,30 +28,23 @@ from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
 )
-from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, \
+from src.cpp_ir.cpp_types import CppFundamentalType, \
     is_integer_cpp_type, is_float_cpp_type
 
 
 # ── Type helpers ──────────────────────────────────────────────────
 
-def _is_integer_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a fundamental integer type."""
-    return is_integer_cpp_type(cpp_type)
-
-
-def _is_float_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a fundamental floating-point type."""
-    return is_float_cpp_type(cpp_type)
-
-
 def _is_numeric_fundamental(cpp_type: Any) -> bool:
-    """Check if a CppType is a numeric (integer or float) type."""
-    return _is_integer_fundamental(cpp_type) or _is_float_fundamental(cpp_type)
+    """Check if a CppType is a numeric (integer or float) type.
 
-
-def _is_character_type(cpp_type: Any) -> bool:
-    """Check if a CppType is a CHARACTER (CppStringType)."""
-    return isinstance(cpp_type, CppStringType)
+    Hollerith packing applies to integer/real storage only — logical and
+    complex are excluded (they have their own runtime forms).  Uses the
+    shared structured predicates (audit round 4 B3: the one-line wrapper
+    indirection and the drifted per-pass ``_is_character_type`` copies were
+    removed; character-ness now comes from the shared
+    ``is_fortran_character_cpp_type`` when needed).
+    """
+    return is_integer_cpp_type(cpp_type) or is_float_cpp_type(cpp_type)
 
 
 # ── Assignment check ──────────────────────────────────────────────

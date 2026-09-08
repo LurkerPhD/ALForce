@@ -191,6 +191,21 @@ class CppStringType(CppType):
                             # allocatable/pointer; renders f2c::fstring_dyn
 
 
+def is_fortran_character_cpp_type(t) -> bool:
+    """Check if a CppType is a Fortran CHARACTER type (scalar or array).
+
+    A scalar ``CHARACTER*N`` is a ``CppStringType``; a ``CHARACTER*N arr(M)``
+    is a ``CppArrayType`` wrapping ``CppStringType``.  Single shared
+    predicate (audit round 4 B3): the two Hollerith passes had drifted
+    copies — one scalar-only, one array-recursing.
+    """
+    if isinstance(t, CppStringType):
+        return True
+    if isinstance(t, CppArrayType):
+        return is_fortran_character_cpp_type(t.element_type)
+    return False
+
+
 # ── Pointer types ───────────────────────────────────────────────────
 
 @dataclass

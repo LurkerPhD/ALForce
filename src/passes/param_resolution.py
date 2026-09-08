@@ -16,62 +16,7 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.dim_expr import dim_bound_to_str
-
-
-def _array_layout(dimensions, gs):
-    """Compute (extents, lower_bounds, is_assumed, is_assumed_shape) from HirDim list.
-
-    Extents are C++ expression strings; symbolic bounds resolve through
-    ``gs`` cpp_name so renamed variables (intrinsic collisions) stay
-    consistent between declarations and references.  Parsed expression
-    bounds (``upper_expr``/``lower_expr``) render through the shared HIR
-    ``dim_bound_to_str`` — the same ``FORTRAN_INTRINSIC_TO_C`` mapping
-    statement bounds use, so intrinsic calls (``MAX``/``MIN``/...) resolve
-    exactly like DO-loop bounds.
-    """
-    extents = []
-    lower_bounds = []
-    is_assumed = False
-    is_assumed_shape = False
-
-    def _bound_to_str(expr) -> str:
-        def _resolve_name(name):
-            _s = gs.get(name)
-            return _s.cpp_name if (_s and _s.cpp_name) else name
-        return dim_bound_to_str(expr, _resolve_name) or "0"
-
-    for d in dimensions:
-        lb = d.lower if d.lower is not None else 1
-        if d.upper is not None:
-            extents.append(str(d.upper - lb + 1))
-        elif d.upper_expr is not None:
-            upper_str = _bound_to_str(d.upper_expr)
-            if lb != 1:
-                # Extent = (upper_expr) - lb + 1 (F2018 8.5.8.3).
-                extents.append(f"({upper_str})-({lb})+1")
-            else:
-                extents.append(upper_str)
-        elif d.dim_expr:
-            if d.dim_expr in ("*", ":"):
-                extents.append("0")
-                if d.dim_expr == "*":
-                    is_assumed = True
-                else:
-                    is_assumed_shape = True
-            elif lb != 1:
-                _s = gs.get(d.dim_expr)
-                _name = _s.cpp_name if (_s and _s.cpp_name) else d.dim_expr
-                # Symbolic upper bound expression with non-1 lower bound.
-                # Extent = (upper_expr) - lb + 1, e.g. (-1:sz-2) → (sz-2)-(-1)+1
-                extents.append(f"({_name})-({lb})+1")
-            else:
-                _s = gs.get(d.dim_expr)
-                extents.append(_s.cpp_name if (_s and _s.cpp_name) else d.dim_expr)
-        else:
-            extents.append("0")
-        lower_bounds.append(str(lb))
-    return extents, lower_bounds, is_assumed, is_assumed_shape
+from src.hir.dim_expr import array_layout
 
 
 class ParamTypeResolutionPass(Pass):
@@ -141,7 +86,7 @@ class ParamTypeResolutionPass(Pass):
         dims = getattr(sym, 'dimensions', [])
         if getattr(sym, 'is_array', False) and dims:
             extents, lower_bounds, is_assumed, \
-                is_assumed_shape_flag = _array_layout(dims, gs)
+                is_assumed_shape_flag = array_layout(dims, gs)
             resolved = CppArrayType(
                 element_type=resolved,
                 extents=extents,
@@ -196,7 +141,7 @@ class ParamTypeResolutionPass(Pass):
         if (is_arr and dims
                 and not isinstance(dt, CppArrayType)):
             extents, lower_bounds, is_assumed, \
-                is_assumed_shape_flag = _array_layout(dims, gs)
+                is_assumed_shape_flag = array_layout(dims, gs)
             dt = CppArrayType(
                 element_type=dt,
                 extents=extents,
@@ -257,7 +202,7 @@ class ParamTypeResolutionPass(Pass):
                 pname, ctx.int_width, ctx.real_width)
         local_dims = gs_sym.dimensions
         extents, lower_bounds, is_assumed, is_assumed_shape_flag = \
-            _array_layout(local_dims, gs)
+            array_layout(local_dims, gs)
         return CppArrayType(element_type=elem_type, extents=extents,
                             lower_bounds=lower_bounds,
                             is_assumed_size=is_assumed,

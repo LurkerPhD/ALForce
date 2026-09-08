@@ -147,9 +147,36 @@ A1 (hardened Guard 12 scope-aware, synthetic probes confirm it catches direct/in
 
 C1 (above) actionable. C2 (P1-1) + C3 (unit_external) deferrals re-confirmed. C4 (module_use_pass startswith("-")) benign note.
 
+### Round-4 corrective fix (C1 regression caught by NASTRAN TEST 3)
+
+The round-4 C1 trip-count lowering (`_lower_counted_do_tripcount`) compiled
+all e2e corpus tests yet **aborted NASTRAN TEST 3** with an undeclared
+identifier: ``curv2.cpp:516: error: '_do_it_70961' was not declared in this
+scope``.  Root cause: C1 emitted the per-loop counter declaration
+``f2c_integer _do_it_<n>`` only in the *non-COMMON* control-variable path.
+NASTRAN curv2 ``DO 970 I = IOES1M, NOES1M, INCR`` has a COMMON-member
+control variable (`I` is in `/CURVTB/`) and a runtime step (`INCR`, also
+COMMON) — the common-var branch still emitted a for-header referencing
+``_do_it_<n> = 0`` without declaring it.
+
+The e2e corpus's own ``dostep_var_negative.f`` used a *plain local* control
+variable, so the COMMON-member combination was untested — a real coverage gap
+(note for round 5: C1's regression test must cover the COMMON-control-var
+case; the DO-lowering guard should be audited for other branches that skip
+declarations only in the common path).
+
+- Test committed first: ``tests/e2e_single/dostep_var_common.f`` — DO with
+  COMMON control var + runtime step.  4× `CPP_BUILD_FAIL` against pre-fix
+  src (the exact curv2 error), 4 PASS post-fix.  Commit `2b923f03`.
+- Fix (commit `34c4210d`): emit ``_vdecl(it_n)`` before the step/trip
+  prelude in the common branch too — the counter is a function-local needed
+  by the for-header in both paths; only the control variable's own decl is
+  skipped for COMMON members (it aliases the bound `common_ref`).
+
 ---
 
 ## Verification (cumulative)
 
 - Round 1-3: unit 819; gfortran e2e 1423 PASS/0 DIFF each; full regressions green.
-- Round 4: unit 819; gfortran e2e **1424 PASS/0 DIFF** (incl. new dostep_var_negative.f); full regression pending.
+- Round 4: unit 819; gfortran e2e **1424 PASS/0 DIFF** (incl. new dostep_var_negative.f); full regression aborted at TEST 3 (C1 common-var regression above) → fixed (34c4210d), e2e re-verification + full regression re-run pending.
+- Round 4 corrective: dostep_var_common.f test-first (2b923f03) → fix (34c4210d).

@@ -2153,8 +2153,14 @@ def _lower_counted_do_tripcount(stmt, ctx, body, var, start_s, end_s, step_s,
                              right=CppVariableRef(name=trip_n)),
         incr=f"++{it_n}, {var} += {step_n}",
         body=body)
+    # The per-loop iteration counter (_do_it_<n>) is a plain local regardless
+    # of whether the control variable is a COMMON member — it must be declared
+    # in BOTH paths (the for-init references it).  Only ``var``'s own decl is
+    # skipped for COMMON members (it aliases the bound common_ref; see the
+    # fast-path comment above).
     if is_common_loop_var:
-        return _wrap_construct_name_for(pre + [loop], stmt.construct_name)
+        return _wrap_construct_name_for(
+            [_vdecl(it_n)] + pre + [loop], stmt.construct_name)
     return _wrap_construct_name_for(
         [_vdecl(it_n), _vdecl(var)] + pre + [loop], stmt.construct_name)
 

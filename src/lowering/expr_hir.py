@@ -19,7 +19,7 @@ from src.cpp_ir.expressions import (
     CppInitializerList, CppParenExpr, CppDataRef, CppAddrOf, CppDeref, CppPtrAdd,
     CppReinterpretCast, CppFortranArrayRef,
     CppCommaExpr, CppLambdaExpr, CppPtrDeref, CppMethodCall,
-    CppTemplateInstantiation,
+    CppTemplateInstantiation, is_one_literal,
 )
 from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
@@ -37,6 +37,7 @@ from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR, F2C_LOGICAL_CTOR, F2C_DOUBLE_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.const_expr import eval_kind_constant
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2312,9 +2313,8 @@ def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
             return kind
         sym = ctx.global_symbols.get(name)
         if sym is not None and getattr(sym, 'is_parameter', False):
-            from src.passes.kind_resolution import _eval_kind_constant
-            return _eval_kind_constant(getattr(sym, 'init_value', None),
-                                       ctx.global_symbols)
+            return eval_kind_constant(getattr(sym, 'init_value', None),
+                                      ctx.global_symbols)
     return None
 
 
@@ -3276,7 +3276,7 @@ def _is_implied_do_bare_var(body_exprs, expr) -> bool:
 def _lower_implied_do_ref(expr, start, end, step) -> CppExpression:
     """Lower a bare-variable implied-DO to ``f2c::ido_ref`` (WRITE only)."""
     ido_args = [start, end]
-    if step and step.render() != "1":
+    if step is not None and not is_one_literal(step):
         ido_args.append(step)
     ido_args.append(CppVariableRef(name=expr.var.lower()))
     # f2c::ido_ref is a runtime implied-DO construct (like f2c::pow): mark

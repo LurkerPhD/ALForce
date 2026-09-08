@@ -39,7 +39,7 @@ from __future__ import annotations
 from typing import Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.passes.kind_resolution import _eval_kind_constant
+from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
 from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import (
     HirDeclaration, HirUnitKind, HirLiteral, HirUnaryOp, HirBinaryOp,

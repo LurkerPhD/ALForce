@@ -7,7 +7,6 @@ All functions are pure — state is passed via parameters.
 
 from __future__ import annotations
 from typing import Dict, List, Optional, Any
-import re
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
@@ -51,22 +50,8 @@ from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
-from src.pipeline_utils import PipelineError
+from src.pipeline_utils import PipelineError, try_int as _try_int
 from src.abi.names import F2C_INTEGER_CTOR
-
-
-_INT_RE = re.compile(r'^[+-]?\d+$')
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -166,7 +166,6 @@ class PassContext:
 
     # ── Cross-file data (populated by passes) ──
     global_symbols: ScopedSymbolTable = field(default_factory=ScopedSymbolTable)
-    common_blocks: Dict[str, Any] = field(default_factory=dict)
 
     # ── Phase 1: AST → HIR ──
     hir_units: List[Any] = field(default_factory=list)  # List[HirUnit]
@@ -250,7 +249,6 @@ class PassContext:
     _array_data_inits: Dict[str, Dict[str, Dict[int, str]]] = field(default_factory=dict)
 
     # ── AST lifecycle — once HIR is ready, the raw dict AST must die ──
-    _purged: bool = False                   # True after _purge_ast_after_hir_conversion()
 
     def _purge_ast_after_hir_conversion(self) -> None:
         """Destroy the raw AST dict after HIR is complete.
@@ -270,7 +268,10 @@ class PassContext:
         ║  to HIR.                                                          ║
         ╚══════════════════════════════════════════════════════════════════════╝
         """
-        self._purged = True
+        # The purge-once semantics are driven by the pass index in
+        # _maybe_purge_ast; this method is kept as the named, self-documenting
+        # point where the raw AST is declared dead.
+        pass
 
     @classmethod
     def from_config(cls, config: dict) -> 'PassContext':

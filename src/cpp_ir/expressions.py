@@ -727,6 +727,18 @@ def is_zero_init(expr) -> bool:
     return False
 
 
+def is_one_literal(expr) -> bool:
+    """True when *expr* is structurally the literal ``1``.
+
+    Structured replacement for render-output text judgments (铁律 6): the
+    original check compared ``expr.render() != "1"`` to decide whether an
+    implied-DO step is the default unity.  Match the shape directly so a
+    change to literal rendering (whitespace, type suffix) cannot silently
+    flip the judgment.
+    """
+    return isinstance(expr, CppLiteral) and expr.value == "1"
+
+
 @dataclass
 class CppParenExpr(CppExpression):
     """Parenthesized expression: (expr)."""

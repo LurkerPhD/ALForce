@@ -35,6 +35,7 @@ from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
+from src.pipeline_utils import try_int as _try_int
 
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
@@ -59,7 +60,6 @@ from src.param_expr import (
 )
 
 
-_INT_RE = re.compile(r'^[+-]?\d+$')
 _IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z_]\w*")
 
 
@@ -75,17 +75,6 @@ def _is_cpp_side_impl(unit_name: str) -> bool:
     signal available that the unit has a C++-side twin.
     """
     return unit_name.startswith('cpp_')
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
 
 
 def _extent_is_constant(extents, ctx) -> bool:

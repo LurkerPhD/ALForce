@@ -31,7 +31,8 @@ from src.hir.nodes import (
     HirDeclaration,
 )
 from src.cpp_ir.cpp_types import (
-    CppStringType, CppArrayType, CppFundamentalType, CppType,
+    CppStringType, CppArrayType, CppType,
+    is_integer_cpp_type, is_float_cpp_type,
 )
 
 
@@ -52,11 +53,7 @@ def _is_character_type(cpp_type: Any) -> bool:
 
 def _is_numeric_fundamental(cpp_type: Any) -> bool:
     """Check if a CppType is a numeric fundamental type (integer or float)."""
-    if not isinstance(cpp_type, CppFundamentalType):
-        return False
-    name = cpp_type.name or ""
-    return (name in ("f2c_integer",) or name.startswith("f2c_i") or
-            name.startswith("f2c_r") or name == "f2c_double")
+    return is_integer_cpp_type(cpp_type) or is_float_cpp_type(cpp_type)
 
 
 def _is_hollerith_literal(expr: Any) -> bool:

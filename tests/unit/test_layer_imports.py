@@ -24,33 +24,42 @@ def _get_imports(filepath):
 
     Imports guarded by ``if TYPE_CHECKING:`` are type-only annotations
     (never executed at runtime) and are excluded.
+
+    The walk descends into every statement-bearing container (function
+    bodies, class bodies, ``try``/``except``/``with``/loop blocks) so a
+    function-internal import cannot slip past the layer guard.
     """
     text = filepath.read_text()
     tree = ast.parse(text)
     imports = set()
 
+    def _is_type_checking(test) -> bool:
+        """True when an ``if`` test is a bare ``TYPE_CHECKING`` name."""
+        if isinstance(test, ast.Name):
+            return test.id == "TYPE_CHECKING"
+        if isinstance(test, ast.Compare):
+            left = getattr(test, 'left', None)
+            return isinstance(left, ast.Name) and left.id == "TYPE_CHECKING"
+        return False
+
     def _collect(body):
         for node in body:
-            if isinstance(node, ast.If):
-                test_name = ""
-                if isinstance(node.test, ast.Name):
-                    test_name = node.test.id
-                elif isinstance(node.test, ast.Compare):
-                    left = getattr(node.test, 'left', None)
-                    if isinstance(left, ast.Name):
-                        test_name = left.id
-                if test_name == "TYPE_CHECKING":
-                    continue  # type-only imports, not executed at runtime
-                _collect(node.body)
-                _collect(node.orelse)
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    imports.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level and node.level > 0:
-                    continue
-                if node.module:
-                    imports.add(node.module)
+            if isinstance(node, ast.If) and _is_type_checking(node.test):
+                continue  # type-only imports, not executed at runtime
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imports.add(alias.name)
+                else:  # ImportFrom
+                    if node.level and node.level > 0:
+                        continue
+                    if node.module:
+                        imports.add(node.module)
+            # Descend into any nested block (function, class, try, with,
+            # for/while) so function-internal imports are not missed.
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    _collect([child])
 
     _collect(tree.body)
     return imports

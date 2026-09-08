@@ -17,7 +17,6 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 from __future__ import annotations
 from dataclasses import fields, is_dataclass
 import itertools
-import re as _re
 from typing import Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
@@ -43,6 +42,7 @@ from src.cpp_ir.expressions import (
 )
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
+from src.pipeline_utils import try_int as _try_int
 from src.abi.types import type_to_string
 from src.type_mapping import (
     common_ref_type_name,
@@ -334,20 +334,6 @@ def dedup_cpp_var_decls(body: List[CppStatement],
             s.stmts = dedup_cpp_var_decls(s.stmts or [], set(_seen))
         result.append(s)
     return result
-
-
-_INT_RE = _re.compile(r"^[+-]?\d+$")
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic."""
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
 
 
 def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:

@@ -29,77 +29,14 @@ from typing import Optional, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
-    HirDeclaration, HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp,
+    HirDeclaration, HirVariable,
     HirUnitKind, HirStructureDef,
 )
+from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
 from src.passes.module_type_snapshots import apply_array_shape, \
     sync_module_type_snapshots
 from src.ast_nodes import FortranType
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
-
-
-def _eval_kind_constant(expr, gs, seen: Optional[set] = None) -> Optional[int]:
-    """Evaluate a constant integer expression to a kind value.
-
-    Resolves the named-constant forms a kind type parameter can take: a
-    literal (``DOUBLE = 8``), a simple integer expression, or a reference to
-    another named constant.  Returns ``None`` when the expression is not
-    statically resolvable to an integer (callers then leave the declaration
-    untouched rather than silently picking a wrong kind).
-    """
-    if seen is None:
-        seen = set()
-    if expr is None:
-        return None
-    if isinstance(expr, HirLiteral):
-        if str(expr.lit_type).upper() in ("INTEGER", "REAL", "DOUBLE"):
-            try:
-                return int(expr.value)
-            except (ValueError, TypeError):
-                return None
-        return None
-    if isinstance(expr, HirUnaryOp):
-        v = _eval_kind_constant(expr.operand, gs, seen)
-        if v is None:
-            return None
-        return -v if expr.op == "-" else v
-    if isinstance(expr, HirBinaryOp):
-        left = _eval_kind_constant(expr.left, gs, seen)
-        right = _eval_kind_constant(expr.right, gs, seen)
-        if left is None or right is None:
-            return None
-        if expr.op == "+":
-            return left + right
-        if expr.op == "-":
-            return left - right
-        if expr.op == "*":
-            return left * right
-        if expr.op == "/":
-            return left // right if right != 0 else None
-        return None
-    if isinstance(expr, HirVariable):
-        name = expr.name.lower()
-        if name in seen:
-            return None  # circular reference
-        seen.add(name)
-        sym = gs.lookup_global(name)
-        if sym is None:
-            # ISO_FORTRAN_ENV kind parameters (REAL32, INT64, ...) are
-            # intrinsic-module entities, not symbols: their numeric value
-            # comes from the intrinsic tables.
-            from src.intrinsics import intrinsic_module_kind
-            return intrinsic_module_kind(name)
-        if not sym.is_parameter:
-            # A KIND type parameter (and a CHARACTER length type parameter)
-            # must be a named constant.  A non-PARAMETER symbol whose
-            # ``init_value`` is a variable initializer (e.g. ``INTEGER ::
-            # N = 0``) is NOT a constant expression — resolving it here would
-            # fold ``CHARACTER(N)`` / ``KIND(N)`` to the initializer value
-            # and silently pick a wrong width.  Only PARAMETER symbols carry
-            # a constant value (SCONTR's LSETLN vs PENTIUM_II_KIND's BYTE).
-            return None
-        return _eval_kind_constant(sym.init_value if sym else None, gs, seen)
-    return None
 
 
 class KindResolutionPass(Pass):

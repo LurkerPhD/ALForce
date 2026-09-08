@@ -28,27 +28,20 @@ from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
+from src.cpp_ir.cpp_types import CppStringType, CppFundamentalType, \
+    is_integer_cpp_type, is_float_cpp_type
 
 
 # ── Type helpers ──────────────────────────────────────────────────
 
 def _is_integer_fundamental(cpp_type: Any) -> bool:
     """Check if a CppType is a fundamental integer type."""
-    if not isinstance(cpp_type, CppFundamentalType):
-        return False
-    name = cpp_type.name or ""
-    # f2c_integer, f2c_i1, f2c_i2, f2c_i4, f2c_i8
-    return name in ("f2c_integer",) or name.startswith("f2c_i")
+    return is_integer_cpp_type(cpp_type)
 
 
 def _is_float_fundamental(cpp_type: Any) -> bool:
     """Check if a CppType is a fundamental floating-point type."""
-    if not isinstance(cpp_type, CppFundamentalType):
-        return False
-    name = cpp_type.name or ""
-    # f2c_real, f2c_r4, f2c_r8, f2c_r16, f2c_double
-    return name.startswith("f2c_r") or name == "f2c_double"
+    return is_float_cpp_type(cpp_type)
 
 
 def _is_numeric_fundamental(cpp_type: Any) -> bool:

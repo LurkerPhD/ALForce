@@ -8,8 +8,8 @@ Replaces ``src/lowering/equiv.py`` — eliminates dependency on old dict-AST
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
-import re
 
+from src.pipeline_utils import try_int as _try_int
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppStringType, CppArrayType,
                                   CppType, CppReferenceType,
@@ -188,24 +188,6 @@ def _cpp_decl_name(fname, symtab) -> str:
     # lowercased name, so synthetic names stay lowercase like declarations.
     return safe_ident(fname.lower())
 
-
-_INT_RE = re.compile(r'^[+-]?\d+$')
-
-
-def _try_int(s) -> Optional[int]:
-    """Parse ``s`` as a plain integer literal, or return None if symbolic.
-
-    Explicit type check replaces try/except probes so that a genuinely
-    malformed value propagates as a real error instead of being silently
-    treated as a symbol.
-    """
-    if isinstance(s, bool):
-        return None
-    if isinstance(s, int):
-        return s
-    if isinstance(s, str) and _INT_RE.match(s.strip()):
-        return int(s)
-    return None
 
 
 def _elem_byte_size(t: Optional[CppType]) -> int:

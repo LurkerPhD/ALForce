@@ -118,14 +118,54 @@ def test_pipeline_def_has_purge_enabled():
 
 
 def test_pipeline_purge_fires():
-    """Guard: running the full pipeline must set ctx._purged."""
-    import json
-    from src.passes.pipeline_def import create_full_pipeline
-    fake_ast = {"files": [{"status": "ok", "source_path": "/dev/null/test.f"}]}
+    """Guard: the AST must be purged (discarded) after the HIR bridge pass.
+
+    ``purge_ast_after_n_passes=N`` makes the pipeline discard the pass-N-1
+    output (the raw AST dict) so that every later pass receives ``None`` and
+    MUST read ``ctx.hir_units`` instead.  Verifies the behavioral contract
+    directly: the pass at the purge index produces data, and the next pass
+    observes that data was discarded.
+    """
+    class ProducerPass(Pass):
+        name = "producer"
+        requires = {"parse_result"}
+        produces = {"hir_units"}
+        def run(self, ctx, input_data):
+            ctx.hir_units = ["dummy"]
+            return PassResult.success("AST-DATA")
+
+    observed = {}
+
+    class ObserverPass(Pass):
+        name = "observer"
+        requires = {"hir_units"}
+        produces = set()
+        def run(self, ctx, input_data):
+            observed[self.name] = input_data
+            return PassResult.success(input_data)
+
+    # Two observers so we can assert the purge point (index 0) really discards.
+    class ObserverA(ObserverPass):
+        name = "observer-a"
+    class ObserverB(ObserverPass):
+        name = "observer-b"
+
     ctx = PassContext()
-    pipeline = create_full_pipeline()
-    try:
-        pipeline.run(ctx, fake_ast)
-    except Exception:
-        pass  # may fail on partial inputs — purge may still fire
-    assert ctx._purged, "Pipeline must set ctx._purged after Phase 1"
+    # purge after the FIRST pass (index 0): ProducerPass's "AST-DATA" is
+    # discarded; both observers must see None.
+    pipeline = PassPipeline(
+        [ProducerPass(), ObserverA(), ObserverB()],
+        purge_ast_after_n_passes=1)
+    pipeline.run(ctx, {"files": []})
+    assert observed["observer-a"] is None, (
+        "Pass after the purge index must receive None (AST discarded)")
+    assert observed["observer-b"] is None, (
+        "All passes after the purge index must receive None (AST discarded)")
+
+    # Control: with purge disabled, the producer's data flows through.
+    ctx2 = PassContext()
+    pipeline2 = PassPipeline([ProducerPass(), ObserverA(), ObserverB()],
+                             purge_ast_after_n_passes=0)
+    pipeline2.run(ctx2, {"files": []})
+    assert observed["observer-a"] == "AST-DATA", (
+        "Without purge, the data must flow through unchanged")

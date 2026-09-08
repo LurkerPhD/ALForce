@@ -535,30 +535,6 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                         lower_bounds=lower_bounds)
 
 
-def _cpp_type_to_name(t: CppType) -> str:
-    """Convert a ``CppType`` to its C++ source-code name (string)."""
-    if isinstance(t, CppFundamentalType):
-        return t.name
-    if isinstance(t, CppStringType):
-        if t.deferred:
-            return fstring_dyn_type_name()
-        return fstring_type_name(t.length)
-    if isinstance(t, CppArrayType):
-        elem = _cpp_type_to_name(t.element_type)
-        # f2c::arr is the single array type (owning or view).
-        return arr_type_name(elem, len(t.extents),
-                             assumed_size=t.is_assumed_size)
-    if isinstance(t, CppPointerType):
-        if t.is_function:
-            return t.signature
-        return f"{_cpp_type_to_name(t.pointee_type)}*"
-    if isinstance(t, CppNamedType):
-        return t.name
-    raise PipelineError(
-        f"type_mapping: cannot render unknown CppType {type(t).__name__} "
-        "to a C++ type name — refusing to emit f2c_integer")
-
-
 def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
     """Map one derived-type member to a ``CppStructMember``.
 

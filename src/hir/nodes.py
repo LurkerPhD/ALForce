@@ -51,7 +51,6 @@ class HirUnit:
     return_type: Optional[CppType] = None  # FUNCTION only
     result_name: str = ""  # RESULT variable name (empty if none)
     is_elemental: bool = False
-    is_recursive: bool = False
     is_pure: bool = False
     is_bind_c: bool = False                   # BIND(C): C calling convention
     # ── Module visibility (MODULE units only) ──
@@ -64,8 +63,6 @@ class HirUnit:
     contains: List[HirUnit] = field(default_factory=list)
     # ── ENTRY points (expanded later) ──
     entries: List[HirEntry] = field(default_factory=list)
-    # ── Local symbol table (variables declared in this unit) ──
-    local_symbols: Dict[str, HirSymbol] = field(default_factory=dict)
 
     @property
     def is_function(self) -> bool:
@@ -110,7 +107,6 @@ class HirSymbol:
     is_private: bool = False           # PRIVATE attribute / module member
     # ── Procedure attributes ──
     is_procedure: bool = False           # this name is a program unit / ENTRY (global scope)
-    is_pure: bool = False                # PURE procedure
     # ── Cray pointer ──
     is_cray_pointee: bool = False      # pointee of a Cray pointer
     cray_pointer_name: str = ""        # name of the Cray pointer variable

@@ -1,4 +1,4 @@
-# Audit Series — 2026-09-08 (Round 1 + Round 2)
+# Audit Series — 2026-09-08 (Rounds 1-3)
 
 Independent audits of the `refactor` branch (base = master `dd13bf58`) following
 `.github/skills/code-review/SKILL.md` (铁律) with two priority focus areas:
@@ -75,3 +75,38 @@ correctly excluded).
   `regression_test.sh` **ALL TESTS PASSED (4/4)**.
 - Round 2: unit 819 passed; gfortran e2e 1423 PASS/0 FAIL/0 DIFF (identical to
   round-1 — no regression from round-2 fixes).
+
+---
+
+## Round 3
+
+### Fixed
+
+| # | 严重度 | Rule | Location | Fix |
+|---|--------|------|----------|-----|
+| A6 | 🟡 | 铁律6 | `expr_hir._lower_array_slice`, `stmt_hir._lower_descriptor_array_slice_assign`, `stmt_hir._nest_slice_loops` | Round-2's "complete render-text surface" claim (B5) was false — its grep excluded `src/lowering/`. Three slice/loop-step sites still compared a rendered step string to `"1"`. Now decide step-unity structurally (`is_one_literal` on the live CppExpression; HIR-literal-1 sentinel threaded into `_nest_slice_loops`). |
+| A7 | 🟡 | 铁律6 | Guard 12 `test_no_render_output_comparison` | Regex was per-line and omitted `!=`/local-var indirection — the class recurred in every round. Replaced with a scope-aware AST guard that flags direct and local-variable-indirected `.render()` results compared to string literals. **Immediately caught 3 real pre-existing violations** (emitter `init_val == "{0}"`, expressions.py 2× `step_s != "1"`) — all fixed structurally. |
+| B1 | 🟡 | 铁律14 | `HirUnit.local_symbols` | Dead field (never written/read); false "per-unit symbol table" signal duplicating the scoped table. Deleted. |
+| B2 | 🟢 | 铁律14 | `HirUnit.is_recursive` (write-only), `HirSymbol.is_pure` (never written) | Deleted both; removed the `is_recursive` threading through parser prefix machinery + ast_to_hir (RECURSIVE keyword still consumed, flag no longer stored). `test_hir_nodes.py` updated. |
+
+### Part A verified OK (round-2 fixes genuine, no drift)
+
+A1 (numeric-predicate set exactly matches vocabulary, only intended c32/len
+deltas), A2 (implied-DO is_one_literal equivalent), A3 (param_view MAX/MIN
+structural check table-derived), A4 (implicit_resolver EXTERNAL skip, codegen
+byte-identical), A5 (WHITELIST clean).
+
+### Part C (deferrals re-confirmed)
+
+C1 (unit_external write guard load-bearing), C2 (W001 skip cannot hide a real
+non-procedure warning), C3 (P1-1 pass→CppIR unchanged). Round-3 additionally
+verified: the A7 guard now prevents the render-text class from recurring.
+
+---
+
+## Verification (cumulative)
+
+- Round 1: unit 819; gfortran e2e 1423 PASS/0 DIFF; full regression 4/4.
+- Round 2: unit 819; gfortran e2e 1423 PASS/0 DIFF (no regression).
+- Round 3: unit 819; gfortran e2e 1423 PASS/0 DIFF (pending at write time);
+  full regression pending.

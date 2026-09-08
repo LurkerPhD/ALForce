@@ -224,11 +224,15 @@ def _emit_scalar_var_decl(stmt, prefix, cpp_type_str, cpp_type, comment,
                      + f"auto &{stmt.name} = {stmt.init_expr.render(emit_type)};{comment}")
         return
     if stmt.init_expr is not None:
-        init_val = stmt.init_expr.render(emit_type)
-        if is_string and init_val == "{0}":
+        # Structural 铁律 6: the ``{0}`` brace-zero form renders from a
+        # CppLiteral whose value is ``"{0}"`` (raw ``init="{0}"`` strings
+        # auto-convert to CppLiteral in __post_init__).  Test the value
+        # directly, never the rendered text.
+        if is_string and isinstance(stmt.init_expr, CppLiteral) \
+                and stmt.init_expr.value == "{0}":
             init = ""  # CppStringType cannot be zero-initialized with {0}
         else:
-            init = f" = {init_val}"
+            init = f" = {stmt.init_expr.render(emit_type)}"
     elif is_string:
         lines.append("    " * indent + f"{prefix}{cpp_type_str} {stmt.name};{comment}")
         return

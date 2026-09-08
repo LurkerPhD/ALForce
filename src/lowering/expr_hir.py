@@ -1056,9 +1056,12 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
             # Stride
             if len(i) > 2 and i[2] is not None:
                 step = lower_expr(i[2], ctx)
-                step_s = step.render() if step else "1"
-                if step_s != "1":
-                    slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s, step=step_s))
+                # Decide step inclusion structurally (铁律 6): the default
+                # stride 1 carries no explicit step.  Only render when the
+                # step is a non-unity expression.
+                if step is not None and not is_one_literal(step):
+                    slice_args.append(CppSliceRange(
+                        lo=lo_s, hi=hi_s, step=step.render()))
                 else:
                     slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s))
             else:

@@ -274,22 +274,137 @@ def test_no_intrinsic_table_value_keying():
 def test_no_render_output_comparison():
     """Ironclad 6 — no ``.render()`` output in equality/inclusion tests.
 
-    Extends the regex guard: ``.render() not in ("", "{0}")`` and
-    ``.render() == "..."`` are the same second-source-of-truth judgment as
-    regex-on-render.  Use structured predicates (``is_zero_init`` etc.).
+    AST-based guard covering the full anti-pattern class, including the two
+    shapes that recurred across audit rounds 1-3 and that the original
+    per-line regex could not catch:
+      1. direct: ``X.render() == "1"`` / ``X.render() != "1"`` /
+         ``X.render() in ("", "{0}")``  (``!=`` and ``in`` were regex gaps)
+      2. indirect: ``s = X.render()`` on one line, then ``s != "1"`` /
+         ``s == "..."`` later (the local-variable indirection).
+    The semantic rule: a rendered-text result must never drive a
+    string-literal comparison — that is a second source of truth.  Use
+    structured predicates (``is_one_literal``, ``is_zero_init``, ...) on the
+    live IR node instead.
     """
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
         for pyfile in _get_py_files(layer):
-            text = pyfile.read_text()
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if re.search(r"\.render\(\)\s*(not )?in \(|\.render\(\)\s*==", line) \
-                        and not line.strip().startswith("#"):
-                    violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
+            tree = ast.parse(pyfile.read_text())
+            # Sweep each function body (and the module top level) in its own
+            # scope, so a render-result local in one function is not confused
+            # with an unrelated same-named parameter elsewhere (铁律 6:
+            # scope-blind name matching caused false positives on e.g.
+            # emitter's `fmt` param vs `fmt = expr.render()` in another fn).
+            for scope_body in _module_scope_bodies(tree):
+                render_locals = _render_result_locals(scope_body)
+                scope_mod = ast.Module(body=scope_body, type_ignores=[])
+                for node in ast.walk(scope_mod):
+                    _check_render_compare(node, render_locals,
+                                          violations, pyfile, layer)
     assert not violations, (
         f"No .render() output comparison (铁律 6) — use structured "
         f"predicates.  Violations:\n" + "\n".join(violations)
     )
+
+
+def _is_render_call(node) -> bool:
+    """True for a ``<expr>.render(...)`` call expression."""
+    return (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "render")
+
+
+def _is_string_const(node) -> bool:
+    """True for a string literal constant."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _all_string_consts(nodes) -> bool:
+    """True when every element is a string constant (tuple/list/elts)."""
+    if not nodes:
+        return False
+    for n in nodes:
+        if isinstance(n, (ast.Tuple, ast.List)):
+            if not all(_is_string_const(e) for e in n.elts):
+                return False
+        elif not _is_string_const(n):
+            return False
+    return True
+
+
+def _flag(violations, pyfile, layer, node) -> None:
+    src = ast.get_source_segment(pyfile.read_text(), node) or "<expr>"
+    violations.append(f"{layer}/{pyfile.name}:{node.lineno}: {src}")
+
+
+def _module_scope_bodies(tree) -> list:
+    """Yield independent scopes to sweep for the render-comparison pattern.
+
+    Each module-level FunctionDef is its own scope, plus a synthetic
+    top-level scope holding only the module statements that are NOT inside a
+    function (so a ``fmt = expr.render()`` inside one function never marks an
+    unrelated ``fmt`` parameter elsewhere as a render result).
+    """
+    fn_bodies = [n.body for n in tree.body
+                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    top_stmt = [n for n in tree.body
+                if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return fn_bodies + ([top_stmt] if top_stmt else [])
+
+
+def _render_result_locals(body) -> set:
+    """Names in *body* whose value derives from a ``.render()`` call.
+
+    Covers the direct form (``s = X.render()``) and the ternary guard the
+    slice/step sites use (``s = X.render() if X else "1"``), where the value
+    branch is a render call.
+    """
+    render_locals = set()
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) \
+                        and _value_from_render(node.value):
+                    render_locals.add(tgt.id)
+        elif isinstance(node, ast.AnnAssign) \
+                and isinstance(node.target, ast.Name) \
+                and node.value is not None \
+                and _value_from_render(node.value):
+            render_locals.add(node.target.id)
+    return render_locals
+
+
+def _value_from_render(expr) -> bool:
+    """True when *expr*'s value is (or is guarded by) a ``.render()`` call.
+
+    Matches a direct ``X.render()`` and the ``X.render() if C else D`` /
+    ``D if C else X.render()`` ternary shapes (the value branch is a render
+    call).  A render buried in an arithmetic/argument sub-expression is not
+    the value and is not flagged (avoids noise on legitimate composition).
+    """
+    if _is_render_call(expr):
+        return True
+    if isinstance(expr, ast.IfExp):
+        return _value_from_render(expr.body) or _value_from_render(expr.orelse)
+    return False
+
+
+def _check_render_compare(node, render_locals, violations, pyfile, layer):
+    """Flag a Compare node whose subject is a render result vs a string const."""
+    if not isinstance(node, ast.Compare):
+        return
+    left = node.left
+    is_render_subject = (_is_render_call(left)
+                         or (isinstance(left, ast.Name)
+                             and left.id in render_locals))
+    if not is_render_subject:
+        return
+    if any(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops) \
+            and _is_string_const(node.comparators[0]):
+        _flag(violations, pyfile, layer, node)
+    elif any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops) \
+            and _all_string_consts(node.comparators):
+        _flag(violations, pyfile, layer, node)
 
 
 # ── Guard 12b: No bare ``f2c_`` runtime type-name strings in lowering ──

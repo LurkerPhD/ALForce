@@ -432,7 +432,6 @@ class FortranASTToHIRPass(Pass):
             source_file=source_file,
             file_id=file_id,
             is_elemental=unit.get("is_elemental", False),
-            is_recursive=unit.get("is_recursive", False),
             is_pure=unit.get("is_pure", False),
             is_bind_c=unit.get("is_bind_c", False),
             private_default=unit.get("private_default", False),

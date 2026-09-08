@@ -287,7 +287,7 @@ class FortranParser(_ExprMixin):
         Parses the prefixed function/subroutine and appends it; skips to
         end of line when the prefix is not followed by a unit header.
         """
-        is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+        is_elemental, is_pure = self._skip_func_prefixes()
         if self.peek().kind != TokenKind.KEYWORD:
             return
         keyword = self.peek().value.upper()
@@ -303,7 +303,6 @@ class FortranParser(_ExprMixin):
                 func = self._try_parse_unit(self._parse_typed_function)
                 if func:
                     func.is_elemental = is_elemental
-                    func.is_recursive = func.is_recursive or is_recursive
                     func.is_pure = func.is_pure or is_pure
                     units.append(func)
                     return
@@ -314,7 +313,6 @@ class FortranParser(_ExprMixin):
             func = self._try_parse_unit(self.parse_function)
             if func:
                 func.is_elemental = is_elemental
-                func.is_recursive = func.is_recursive or is_recursive
                 func.is_pure = func.is_pure or is_pure
                 units.append(func)
                 return
@@ -324,7 +322,6 @@ class FortranParser(_ExprMixin):
             sub = self._try_parse_unit(self.parse_subroutine)
             if sub:
                 sub.is_elemental = is_elemental
-                sub.is_recursive = sub.is_recursive or is_recursive
                 sub.is_pure = sub.is_pure or is_pure
                 units.append(sub)
                 return
@@ -709,12 +706,12 @@ class FortranParser(_ExprMixin):
 
     # ── Program units ──────────────────────────────────────────
 
-    def _skip_func_prefixes(self) -> Tuple[bool, bool, bool]:
+    def _skip_func_prefixes(self) -> Tuple[bool, bool]:
         """Consume ELEMENTAL, PURE, RECURSIVE prefixes before FUNCTION/SUBROUTINE.
-        Returns (is_elemental, is_recursive, is_pure).
+        Returns (is_elemental, is_pure).  RECURSIVE is consumed (the keyword
+        must be skipped) but its flag is inert — it drives no codegen.
         """
         is_elemental = False
-        is_recursive = False
         is_pure = False
         while self.peek().kind == TokenKind.KEYWORD and self.peek().value.upper() in ("ELEMENTAL", "PURE", "RECURSIVE"):
             kw = self.peek().value.upper()
@@ -722,12 +719,11 @@ class FortranParser(_ExprMixin):
                 is_elemental = True
                 self.advance()
             elif kw == "RECURSIVE":
-                is_recursive = True
                 self.advance()
             else:  # PURE
                 is_pure = True
                 self.advance()
-        return is_elemental, is_recursive, is_pure
+        return is_elemental, is_pure
 
     def _parse_bind_c_suffix(self) -> bool:
         """Parse a trailing ``BIND(C)`` clause on a procedure definition.
@@ -1008,10 +1004,9 @@ class FortranParser(_ExprMixin):
         return name, params, result_name
 
     def _apply_prefix_flags(self, child, is_elemental: bool,
-                            is_recursive: bool, is_pure: bool) -> None:
-        """Apply ELEMENTAL/PURE/RECURSIVE prefix flags to a parsed unit."""
+                            is_pure: bool) -> None:
+        """Apply ELEMENTAL/PURE prefix flags to a parsed unit."""
         child.is_elemental = is_elemental
-        child.is_recursive = child.is_recursive or is_recursive
         child.is_pure = child.is_pure or is_pure
 
     def _parse_contains_section(self, func) -> bool:
@@ -1044,19 +1039,19 @@ class FortranParser(_ExprMixin):
 
     def _parse_one_contained(self, func) -> None:
         """Parse one CONTAINS subprogram (or skip its line) into *func*."""
-        is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+        is_elemental, is_pure = self._skip_func_prefixes()
         if self.peek().kind != TokenKind.KEYWORD:
             return  # stray token after prefixes — loop re-checks
         kw = self.peek().value.upper()
         if kw == "SUBROUTINE":
             child = self.parse_subroutine()
-            self._apply_prefix_flags(child, is_elemental, is_recursive, is_pure)
+            self._apply_prefix_flags(child, is_elemental, is_pure)
             func.contains.append(child)
             self.skip_eol()
             return
         if kw == "FUNCTION":
             child = self.parse_function()
-            self._apply_prefix_flags(child, is_elemental, is_recursive, is_pure)
+            self._apply_prefix_flags(child, is_elemental, is_pure)
             func.contains.append(child)
             self.skip_eol()
             return
@@ -1068,8 +1063,7 @@ class FortranParser(_ExprMixin):
             self.pos = save
             if is_func:
                 child = self._parse_typed_function()
-                self._apply_prefix_flags(child, is_elemental,
-                                         is_recursive, is_pure)
+                self._apply_prefix_flags(child, is_elemental, is_pure)
                 func.contains.append(child)
                 self.skip_eol()
             else:
@@ -1129,16 +1123,16 @@ class FortranParser(_ExprMixin):
                 self.skip_eol()
                 continue
             # Skip ELEMENTAL/PURE/RECURSIVE prefixes
-            is_elemental, is_recursive, is_pure = self._skip_func_prefixes()
+            is_elemental, is_pure = self._skip_func_prefixes()
             if self.peek().kind != TokenKind.KEYWORD:
                 continue
             kw = self.peek().value.upper()
             if kw == "SUBROUTINE":
                 sub = self.parse_subroutine()
-                self._append_contained(contains, sub, is_elemental, is_recursive, is_pure)
+                self._append_contained(contains, sub, is_elemental, is_pure)
             elif kw == "FUNCTION":
                 func = self.parse_function()
-                self._append_contained(contains, func, is_elemental, is_recursive, is_pure)
+                self._append_contained(contains, func, is_elemental, is_pure)
             elif kw in ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
                         "LOGICAL", "CHARACTER", "BYTE", "DOUBLECOMPLEX"):
                 # Type-prefixed FUNCTION: INTEGER FUNCTION foo(...)
@@ -1149,7 +1143,7 @@ class FortranParser(_ExprMixin):
                 self.pos = save
                 if is_func:
                     func = self._parse_typed_function()
-                    self._append_contained(contains, func, is_elemental, is_recursive, is_pure)
+                    self._append_contained(contains, func, is_elemental, is_pure)
                 else:
                     self.advance()
                     self.skip_to_eol()
@@ -1159,10 +1153,9 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 self.skip_eol()
 
-    def _append_contained(self, contains, unit, is_elemental, is_recursive, is_pure) -> None:
+    def _append_contained(self, contains, unit, is_elemental, is_pure) -> None:
         """Append a contained subprogram with its prefix flags."""
         unit.is_elemental = is_elemental
-        unit.is_recursive = unit.is_recursive or is_recursive
         unit.is_pure = unit.is_pure or is_pure
         contains.append(unit)
         self.skip_eol()

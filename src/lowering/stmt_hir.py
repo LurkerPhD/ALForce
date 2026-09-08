@@ -21,6 +21,7 @@ from src.cpp_ir.expressions import (
     CppFortranArrayRef, CppInitializerList, CppAddrOf,
     CppSliceRef, CppSliceRange, CppRowRef, CppColRef,
     CppArrayRef, CppMethodCall, CppTemplateInstantiation,
+    is_one_literal,
 )
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppTemplateType, CppNamedType,
@@ -35,7 +36,7 @@ from src.hir.nodes import (
     HirPointerAssignment, HirNullify, HirCycle, HirExit,
     HirCppDirective,
     HirVariable, HirArrayRef, HirSubstringRef, HirBinaryOp,
-    HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo,
+    HirUnaryOp, HirFunctionCall, HirCallArg, HirImpliedDo, HirLiteral,
 )
 from src.lowering.expr_hir import (
     lower_expr, expr_to_str, LowerContext, _safe_array_name,
@@ -923,11 +924,28 @@ def _make_range_replacer(dim_pos: int, lv: str) -> Any:
     return _replace_ranges
 
 
+def _hir_is_literal_one(expr) -> bool:
+    """True when a HIR step expression is structurally the integer 1.
+
+    Structural predicate for the slice/loop default-stride test (铁律 6): a
+    bare integer ``1`` step (parser keeps it as an ``int`` or a
+    ``HirLiteral``) is the default, never compared via rendered text.
+    """
+    if isinstance(expr, HirLiteral):
+        try:
+            return int(expr.value) == 1
+        except (TypeError, ValueError):
+            return False
+    return isinstance(expr, int) and expr == 1
+
+
 def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
     """Nest CppFor loops from innermost to outermost for slice assignment."""
     result_loop = None
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
-        incr = f"{loop_var} += {step_s}" if step_s != "1" else f"++{loop_var}"
+        # step_s is None for the default stride 1 (set structurally at the
+        # append site) — emit ++; otherwise += step.
+        incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
         loop = CppFor(
             init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
@@ -965,7 +983,9 @@ def _lower_descriptor_array_slice_assign(
     all_full = True
     for idx in tgt.indices:
         if isinstance(idx, (list, tuple)):
-            lo_s, hi_s, step_s = "0", "0", "1"
+            lo_s, hi_s = "0", "0"
+            step_is_unity = True
+            st_expr = None
             if idx and idx[0] is not None:
                 lo = lower_expr(idx[0], ctx)
                 lo_s = lo.render() if lo else "0"
@@ -975,13 +995,19 @@ def _lower_descriptor_array_slice_assign(
                 hi_s = hi.render() if hi else "0"
                 all_full = False
             if len(idx) > 2 and idx[2] is not None:
-                st = lower_expr(idx[2], ctx)
-                step_s = st.render() if st else "1"
-                if step_s != "1":
+                st_expr = lower_expr(idx[2], ctx)
+                # Decide step unity structurally (铁律 6): only a literal 1
+                # stride is the default; any other expression carries an
+                # explicit step.
+                if st_expr is not None and not is_one_literal(st_expr):
+                    step_is_unity = False
                     all_full = False
-            slice_args.append(
-                CppSliceRange(lo=lo_s, hi=hi_s) if step_s == "1"
-                else CppSliceRange(lo=lo_s, hi=hi_s, step=step_s))
+            if step_is_unity:
+                slice_args.append(CppSliceRange(lo=lo_s, hi=hi_s))
+            else:
+                slice_args.append(CppSliceRange(
+                    lo=lo_s, hi=hi_s,
+                    step=st_expr.render() if st_expr else "1"))
         else:
             # Scalar dimension (``a(i, :)``) — fixed at its own value.
             # Emitted as a bare index (``a.slice(i, {0, 0})``), the same
@@ -1070,7 +1096,13 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
                         else d.dim_expr)
 
         replacer = _make_range_replacer(ri, loop_var)
-        step_s = expr_to_str(step_expr, ctx) if step_expr else "1"
+        # The default stride is 1.  Detect it structurally on the HIR step
+        # (铁律 6): store None for the default so the loop emitter never
+        # compares a rendered step string against "1".
+        if step_expr is None or _hir_is_literal_one(step_expr):
+            step_s = None
+        else:
+            step_s = expr_to_str(step_expr, ctx)
         loop_vars.append((loop_var, lo_s, hi_s, step_s, replacer))
 
     # Build the innermost body first

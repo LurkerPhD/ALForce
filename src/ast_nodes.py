@@ -103,7 +103,6 @@ class Subroutine(ASTNode):
     entries: list = field(default_factory=list)
     alternate_returns: int = 0  # number of * alternate return labels
     is_entry: bool = False       # True when parsed from an ENTRY statement
-    is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention
@@ -123,7 +122,6 @@ class Function(ASTNode):
     entries: list = field(default_factory=list)
     return_type: str = ""  # INTEGER, REAL, etc.
     return_kind: int = 0
-    is_recursive: bool = False
     is_elemental: bool = False
     is_pure: bool = False
     is_bind_c: bool = False           # BIND(C): C calling convention

@@ -453,7 +453,7 @@ class CppSubstringRef(CppExpression):
                 # storage via the runtime helper (Fortran lower bound lb).
                 _raw_slice = _runtime_name("raw_array_slice")
                 if lo_s and hi_s:
-                    if step_s and step_s != "1":
+                    if self.step is not None and not is_one_literal(self.step):
                         return (f"{_raw_slice}<{self.raw_array_elem}>"
                                 f"({prefix}, {lo_s}, {hi_s}, {step_s}, "
                                 f"{self.raw_array_lb})")
@@ -462,7 +462,7 @@ class CppSubstringRef(CppExpression):
                             f"{self.raw_array_lb})")
                 return prefix
             if lo_s and hi_s:
-                if step_s and step_s != "1":
+                if self.step is not None and not is_one_literal(self.step):
                     return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
                 return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
             return prefix

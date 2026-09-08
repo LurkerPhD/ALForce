@@ -100,6 +100,43 @@ def is_float_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name in _FLOAT_FUNDAMENTAL_NAMES
 
 
+_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_logical", "f2c_l1", "f2c_l2", "f2c_l8", "f2c_l16",
+})
+
+_COMPLEX_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_complex", "f2c_dcomplex", "f2c_c32",
+})
+
+
+def is_logical_cpp_type(t) -> bool:
+    """Check if a CppType is a Fortran logical fundamental type."""
+    return isinstance(t, CppFundamentalType) and t.name in _LOGICAL_FUNDAMENTAL_NAMES
+
+
+def is_complex_cpp_type(t) -> bool:
+    """Check if a CppType is a Fortran complex fundamental type."""
+    return isinstance(t, CppFundamentalType) and t.name in _COMPLEX_FUNDAMENTAL_NAMES
+
+
+_NUMERIC_FUNDAMENTAL_NAMES = (
+    _INTEGER_FUNDAMENTAL_NAMES | _FLOAT_FUNDAMENTAL_NAMES
+    | _LOGICAL_FUNDAMENTAL_NAMES | _COMPLEX_FUNDAMENTAL_NAMES
+)
+
+
+def is_numeric_fundamental_cpp_type(t) -> bool:
+    """Check if a CppType is a Fortran arithmetic/logical fundamental type.
+
+    Integer + real + complex + logical — the numeric fundamental vocabulary
+    (mirrors the runtime's arithmetic storage set).  Structural predicate so
+    lowering never recovers numeric-ness from rendered type-name text (which
+    silently misses kinds like ``f2c_c32`` or over-matches prefixes like
+    ``f2c_l`` catching ``f2c_len``).
+    """
+    return isinstance(t, CppFundamentalType) and t.name in _NUMERIC_FUNDAMENTAL_NAMES
+
+
 # ── Fundamental types ───────────────────────────────────────────────
 
 @dataclass

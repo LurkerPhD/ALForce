@@ -25,7 +25,7 @@ from src.cpp_ir.nodes import CppStatement  # type-checking only (annotation)
 from src.cpp_ir.cpp_types import (
     CppStringType, CppFundamentalType, CppType, CppArrayType as _CAT,
     CppTemplateType, CppNamedType, KIND_PTR_ARRAY, is_void_cpp_type,
-    is_integer_cpp_type,
+    is_integer_cpp_type, is_numeric_fundamental_cpp_type,
 )
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slice
@@ -1183,18 +1183,7 @@ def _elem_is_numeric(cpp_type) -> bool:
     elem = cpp_type.element_type
     if isinstance(elem, CppStringType):
         return False
-    if isinstance(elem, CppFundamentalType):
-        # f2c_* names are the ABI type vocabulary; the arch guard (铁律 2)
-        # permits startswith predicates over them.  Logical is ``f2c_logical``
-        # (a `f2c_l` prefix would not match the L8 spelling ``f2c_l8``... it
-        # does — ``f2c_l8`` starts with ``f2c_l``), so a bare ``f2c_l``
-        # equality below is folded into the startswith set.
-        ename = (elem.name or "").lower()
-        return (ename.startswith("f2c_i") or ename.startswith("f2c_r")
-                or ename.startswith("f2c_l") or ename.startswith("f2c_d")
-                or ename.startswith("f2c_complex")
-                or ename.startswith("f2c_integer"))
-    return False
+    return is_numeric_fundamental_cpp_type(elem)
 
 
 def _arr_extents_constant_nonzero(cat) -> bool:
@@ -1306,10 +1295,14 @@ def _param_view_data_ok(cat, indices) -> bool:
         return False
     # operator()'s int parameter truncates a double-valued index; a raw []
     # on data() would not.  Keep operator() for double-typed index
-    # expressions (f2c::max_double/min_double/... results) — the flat fast
-    # path is only valid for integral indices (gap_arpack_lanczos_mij).
-    _r0 = indices[0].render().lower() if hasattr(indices[0], 'render') else ''
-    if any(_tok in _r0 for _tok in ('max_double', 'min_double', 'f2c_double')):
+    # expressions — the flat fast path is only valid for integral indices
+    # (gap_arpack_lanczos_mij).  The generic MAX/MIN intrinsics resolve to
+    # the double-returning runtime functions when any argument is double, so
+    # their results are non-integral; key the check on the intrinsic table
+    # (via runtime_name) rather than the rendered runtime-name text.
+    _idx = indices[0]
+    if isinstance(_idx, CppFunctionCall) and _idx.name in (
+            _rn("MAX"), _rn("MIN")):
         return False
     return True
 
@@ -3253,10 +3246,8 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
 
     lam = _implied_do_lambda(body_exprs, expr, ctx)
     ido_args = [start, end]
-    if step:
-        step_val = step.render()
-        if step_val != "1":
-            ido_args.append(step)
+    if step is not None and not is_one_literal(step):
+        ido_args.append(step)
     ido_args.append(lam)
 
     # f2c::ido is a runtime implied-DO construct (like f2c::pow): mark

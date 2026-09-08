@@ -268,8 +268,8 @@ class ImplicitResolverPass(Pass):
                                          first_locs)
 
         unit_types = self._type_undeclared_vars(
-            all_refs, declared, func_call_names, rules, flags,
-            cray_ptr_names, hu, first_locs)
+            all_refs, declared, func_call_names, unit_external,
+            rules, flags, cray_ptr_names, hu, first_locs)
         self._type_implicit_params(hu, unit_types, rules, flags)
         func_types = self._type_func_call_names(func_call_names, rules, flags)
 
@@ -321,12 +321,19 @@ class ImplicitResolverPass(Pass):
         return declared, unit_external
 
     def _type_undeclared_vars(self, all_refs, declared, func_call_names,
-                              rules, flags, cray_ptr_names, hu,
+                              unit_external, rules, flags, cray_ptr_names, hu,
                               first_locs) -> Dict[str, CppType]:
         """Compute implicit types for undeclared variables (Step 4)."""
         unit_types: Dict[str, CppType] = {}
         for vname in sorted(all_refs):
             if vname in declared or vname in func_call_names:
+                continue
+            if vname in unit_external:
+                # A per-unit EXTERNAL declaration names a procedure, not a
+                # variable — never implicitly type it (nor warn W001) here.
+                # The name is resolved via the global EXTERNAL symbol / ABI
+                # procedure path; minting a unit-local variable symbol (or a
+                # misleading "implicitly typed" warning) would shadow it.
                 continue
             if intrinsic_module_entity(vname):
                 # An intrinsic-module entity (ISO_C_BINDING C_INT, ...) is

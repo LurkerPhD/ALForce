@@ -108,5 +108,20 @@ verified: the A7 guard now prevents the render-text class from recurring.
 
 - Round 1: unit 819; gfortran e2e 1423 PASS/0 DIFF; full regression 4/4.
 - Round 2: unit 819; gfortran e2e 1423 PASS/0 DIFF (no regression).
-- Round 3: unit 819; gfortran e2e 1423 PASS/0 DIFF (pending at write time);
-  full regression pending.
+- Round 3: unit 819; gfortran e2e 1423 PASS/0 DIFF. Full regression TEST 1+2
+  PASS; TEST 3 (NASTRAN) hit the documented D10-01-1A SOL 10 golden
+  nondeterminism (fresh-origin regeneration captured a drifted 1254-line
+  eigenvalue set vs the reliable 1221-line C++ output) — NOT a round-3
+  regression. Golden restored from the reliable curr output per
+  [[nastran-sol10-nondeterministic-golden]]; TEST 3 rerun PASS (all 1846
+  stems). TEST 4 (MYSTRAN) validated separately.
+
+### Round-3 non-regression note (D10-01-1A)
+
+The only full-regression failure across rounds 1-3 was TEST 3's D10-01-1A,
+reproducing the known SOL 10 complex-eigensolver nondeterminism (see
+memory [[nastran-sol10-nondeterministic-golden]]). Evidence it was not a
+src/ regression: the C++ curr output (1221 lines) is byte-identical to the
+known-good backup golden; the freshly-regenerated Fortran origin (1254
+lines) captured a different eigenvalue count. Restored from curr; drifted
+golden kept as `d10011a.out.drifted.bak`.

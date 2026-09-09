@@ -344,3 +344,49 @@ Both within the acceptable efficiency envelope — the audit commits are
 regression-clean on the pure remote base (the 6 local perf commits that were
 in every prior green tree are no longer in `master`'s ancestry; they live on
 the `tmp` branch).
+
+---
+
+## Round 7
+
+### Findings (independent audit — no 🔴; the two convergence items verified dead)
+
+The round-7 audit (on the rebased `master`) verified the round-6 A1 fix is
+root-correct and complete (sibling scan found no other cross-run leak on
+`LowerToCppIRPass`), confirmed the rebase introduced no drift, and — with the
+root-cause lens the loop was converging on — independently verified the two
+铁律-14 dead-code items are genuinely dead and safe to remove:
+
+- **B1 (铁律 14, dead code, scope expanded)**: `Pass._lower_hir_assign`
+  (lower_to_cppir.py) has ZERO callers (dead since the direct-lowering
+  architecture).  The whole dead sidecar hangs off it: `_stmt_func_names` pass
+  attr + the seed into `LowerContext.stmt_func_names` (a write-only field),
+  `_lctx_cache_dirty = True` (the repo's only True-writer) + the dirty branch,
+  and two empty-set consumers.  Statement-function semantics are fully carried
+  by the scoped-symbol `is_stmt_func` attribute (StatementFunctionPass) — the
+  sidecar was always empty at runtime and carried a FALSE architecture signal
+  (comments describing a mid-body rebuild that can never happen).
+- **B2 (铁律 14, write-only)**: `ctx.f2c_assign_vars` (LowerContext field +
+  3 `.add()` stores in stmt_hir) never read — the `_f2c_assign_<var>` decl set
+  is pre-scanned per unit in `_lower_unit_main_body` and threaded as a param.
+- **🟢 minor (唯一真源)**: `unit_hir.py` re-concatenated `_f2c_len__ret_<name>_`
+  though `abi/calling.py::hidden_len_param_name` is the single authority.
+
+Deferrals re-confirmed (unit_external re-scan load-bearing; P1-1 unchanged).
+Full iron-rule sweep clean (guards 30 passed, type-mapping 84 passed).
+
+### Fixes (this round)
+
+- B2: deleted the `LowerContext.f2c_assign_vars` field + 3 dead `.add()` stores.
+- B1: deleted the dead `Pass._lower_hir_assign` method, the `_stmt_func_names`
+  attr + its ctx seed + the two empty-set consumers + the write-only
+  `LowerContext.stmt_func_names` field, the `_lctx_cache_dirty` machinery
+  (kept the run()-cache-clear + `_invalidate_lctx` harvest which the A1
+  regression guards), and the stale comments describing the dead behavior.
+- unit_hir: result-slot name derives from `hidden_len_param_name`.
+
+### Verification
+
+- Guards + type-name-judgment + pass-diagnostics + layer-imports: 41 passed.
+- Unit suite: 47 PASS / 2 SKIP.
+- gfortran-i4 e2e re-run pending at doc time; full regression after.

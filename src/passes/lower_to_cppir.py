@@ -612,7 +612,16 @@ class LowerToCppIRPass(Pass):
         self._dc = DiagnosticCollector()
         self._ctx = ctx  # preserved for _build_lower_ctx
         # Reset the synthesized-temp counter authority: fresh run → fresh
-        # monotonic sequence (see the _temp_* field comments).
+        # monotonic sequence (see the _temp_* field comments).  The cached
+        # LowerContext from a PRIOR run must be discarded FIRST: otherwise the
+        # first _invalidate_lctx() of this run would _harvest_lctx_counters()
+        # from the stale cache and re-seed the prior run's final counter values
+        # into this run's head — the reset would be a dead letter and two runs
+        # on the shared module-level pass instance would drift (audit round 6
+        # A1: unit tests / future in-process reuse run the pipeline twice on
+        # the same LowerToCppIRPass).
+        self._lctx_cache = None
+        self._lctx_cache_dirty = False
         self._temp_do_trip_counter = 0
         self._temp_char_ret_counter = 0
 

@@ -588,5 +588,4 @@ semantics.  Verdict NOT CLEAN.
 ## Verification (in progress)
 
 All 6 slice_ctor_rank3* e2e pass across i4/i8 × gfortran/ifort (new expr/
-param/descstep + round-9/10 step/lb0/mixed).  Full `regression_test.sh`
-(4/4) running at e6f891a9.
+param/descstep + round-9/10 step/lb0/mixed).  Full `regression_test.sh` at e6f891a9: **ALL TESTS PASSED (4/4)** — TEST 1 e2e 1478 PASS/0 DIFF; TEST 2 perf 0 FAIL; TEST 3 NASTRAN origin 3.675s → all-C++ 3.835s (1.044x CPU) PASS(131); TEST 4 MYSTRAN origin 46.888s → all-C++ 54.410s (1.160x CPU) PASS.

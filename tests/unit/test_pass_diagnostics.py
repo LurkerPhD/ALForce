@@ -169,3 +169,52 @@ def test_pipeline_purge_fires():
     pipeline2.run(ctx2, {"files": []})
     assert observed["observer-a"] == "AST-DATA", (
         "Without purge, the data must flow through unchanged")
+
+
+def test_pipeline_runs_reset_lowering_temp_counters():
+    """Two runs of the shared pipeline must emit byte-identical CppIR.
+
+    ``create_full_pipeline()`` returns a module-level pass list whose
+    ``LowerToCppIRPass`` instance is SHARED across calls (the _PHASE4_PASSES
+    list is built at import).  Audit round 6 A1: the pass resets its
+    synthesized-temp counter authority (_temp_do_trip_counter /
+    _temp_char_ret_counter) at run() entry, but before the fix the STALE
+    per-unit LowerContext cache from a prior run survived, so the first
+    _invalidate_lctx() of the new run _harvest_lctx_counters() re-seeded the
+    prior run's final counter values — two runs on one instance produced
+    drifting _do_step_<n>/_f2c_desc_<n> suffixes, breaking 铁律 10
+    determinism.  run() must clear the stale cache BEFORE resetting the
+    counters so the new run's first harvest is a no-op.
+    """
+    from src.passes.pipeline_def import create_full_pipeline
+    from src.passes.infrastructure import PassContext
+    from src.steps.step3_parse import parse_file
+
+    # Runtime-step counted DO (forces _do_step_<n>/_do_trip_<n>/_do_it_<n>).
+    src_text = """      SUBROUTINE S(N)
+      INTEGER N, I, K
+      K = 2
+      DO I = 1, N, K
+        PRINT *, I
+      END DO
+      END
+"""
+    parse_result = {"step": "parse", "files": [parse_file(
+        src_text, "a1.f", free_format=False)]}
+    parse_result["files"][0]["id"] = "a1"
+
+    def _run_once():
+        ctx = PassContext.from_config({
+            "int_width": 4, "real_width": 4, "name_suffix": "_",
+            "fortran_compiler": "gfortran", "saveall": True,
+        })
+        res = create_full_pipeline().run(ctx, parse_result, fail_fast=False)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        return repr(getattr(ctx, "_cpp_units", None))
+
+    first = _run_once()
+    second = _run_once()  # shared module-level LowerToCppIRPass instance
+    assert first == second, (
+        "Two runs of the shared pipeline must emit byte-identical CppIR — "
+        "a stale LowerContext cache re-seeding the prior run's temp counters "
+        "into the new run breaks 铁律 10 determinism (audit round 6 A1)")

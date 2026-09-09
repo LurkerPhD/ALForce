@@ -14,7 +14,6 @@ from typing import Dict, Tuple, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.type_mapping import TypeMappingFlags, double_precision_size
-from src.cpp_ir.cpp_types import is_i8_cpp_type
 from src.hir.implicit import default_implicit_base
 from src.hir.nodes import HirDeclaration, HirSymbol
 
@@ -91,10 +90,25 @@ class CommonLayoutPass(Pass):
         """Compute a COMMON member's (type, dims, elem_size, total_size)."""
         vname = sym.name.lower()
         vtype, mdims = self._resolve_common_member(vname, sym, gs_sym, flags)
-        if gs_sym and is_i8_cpp_type(getattr(gs_sym, 'cpp_type', None)):
-            vtype = 'INTEGER'
-            elem_size = 8
-        else:
+        # The element size's SINGLE authority is the member's resolved C++
+        # type (produced by type_mapping — f2c_dcomplex is 16 bytes, an i8 is
+        # 8, etc.), NOT a hand-maintained Fortran-string→byte table.  A
+        # COMMON member is always a scalar-or-array of a fundamental type, so
+        # the fundamental's .size is authoritative; the character-length
+        # fallback keeps CHARACTER*N members correct.  (Audit round 12 F7 /
+        # round 13 R13-D5: _fort_type_size was a DUPLICATE that drifted — it
+        # missed DOUBLE COMPLEX, sizing a two-member block 8 bytes when the
+        # runtime binder strides 16.)
+        elem_size = None
+        if gs_sym is not None:
+            _ct = getattr(gs_sym, 'cpp_type', None)
+            from src.cpp_ir.cpp_types import CppArrayType as _CArrT
+            if isinstance(_ct, _CArrT):
+                _ct = _ct.element_type
+            if _ct is not None and hasattr(_ct, 'size') \
+                    and getattr(_ct, 'size', None):
+                elem_size = _ct.size
+        if elem_size is None:
             elem_size = self._fort_type_size(vtype, flags)
         total_size = elem_size
         for d in mdims:

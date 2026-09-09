@@ -189,7 +189,8 @@ class ImplicitResolverPass(Pass):
                 compiler=file_flags.compiler,
             )
             first = hu.name[0].lower()
-            ft = _DEFAULT_IMPLICIT.get(first, "REAL")
+            _rule_t = _DEFAULT_IMPLICIT.get(first, ("REAL", 0))
+            ft = _rule_t[0] if isinstance(_rule_t, tuple) else _rule_t
             if ft == "INTEGER":
                 hu.return_type = CppFundamentalType(F2C_INTEGER_CTOR,
                                                     flags.int_width)
@@ -347,14 +348,20 @@ class ImplicitResolverPass(Pass):
                 unit_types[vname] = CppFundamentalType(int_type_name(8), 8)
                 continue
             first_letter = vname[0] if vname else 'i'
-            fort_type = rules.get(first_letter, "REAL")
+            fort_type = rules.get(first_letter, ("REAL", 0))
             unit_types[vname] = self._fort_str_to_cpp(fort_type, flags)
+            _ft_disp = (f"{fort_type[0]}*{fort_type[1]}"
+                        if isinstance(fort_type, (tuple, list))
+                        and len(fort_type) > 1 and fort_type[1]
+                        else (fort_type[0] if isinstance(fort_type,
+                                                          (tuple, list))
+                              else fort_type))
             self._dc.emit(Diagnostic.warning(
                 "W001",
-                f"Implicitly typed variable '{vname}' as {fort_type}",
+                f"Implicitly typed variable '{vname}' as {_ft_disp}",
                 first_locs.get(vname) or SourceLocation(file=hu.source_file),
             ).add_note(
-                f"implicit rule for '{first_letter}': {fort_type} "
+                f"implicit rule for '{first_letter}': {_ft_disp} "
                 f"(IMPLICIT/IMPLICIT NONE absent)"))
         return unit_types
 
@@ -365,7 +372,7 @@ class ImplicitResolverPass(Pass):
                 _pname = _p.name.lower()
                 if _pname not in unit_types:
                     _first = _pname[0] if _pname else 'i'
-                    _ft = rules.get(_first, "REAL")
+                    _ft = rules.get(_first, ("REAL", 0))
                     unit_types[_pname] = self._fort_str_to_cpp(_ft, flags)
 
     def _type_func_call_names(self, func_call_names, rules, flags) -> dict:
@@ -373,7 +380,7 @@ class ImplicitResolverPass(Pass):
         func_types: Dict[str, CppType] = {}
         for fname in sorted(func_call_names):
             first_letter = fname[0] if fname else 'i'
-            fort_type = rules.get(first_letter, "REAL")
+            fort_type = rules.get(first_letter, ("REAL", 0))
             func_types[fname] = self._fort_str_to_cpp(fort_type, flags)
         return func_types
 
@@ -572,21 +579,41 @@ class ImplicitResolverPass(Pass):
                 ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
 
     @staticmethod
-    def _fort_str_to_cpp(fort_type: str, flags: TypeMappingFlags) -> CppType:
-        if fort_type == "INTEGER":
+    def _fort_str_to_cpp(fort_type, flags: TypeMappingFlags) -> CppType:
+        """Map an implicit rule value (``(type, kind)`` tuple — kind 0 is the
+        default width) to its C++ type.  A kind-typed rule (``IMPLICIT REAL*8
+        (A-H)``) must NOT silently demote to the default real width (audit
+        round 9 F2) — delegate the kind to type_mapping's single authority.
+        """
+        if isinstance(fort_type, (tuple, list)) and len(fort_type) >= 1:
+            base, kind = fort_type[0], (fort_type[1] if len(fort_type) > 1
+                                        else 0)
+        else:
+            base, kind = fort_type, 0
+        base = (base or "").upper()
+        if base == "INTEGER":
+            if kind and kind != flags.int_width:
+                return CppFundamentalType(int_type_name(kind), kind)
             return CppFundamentalType(F2C_INTEGER_CTOR, flags.int_width)
-        if fort_type == "REAL":
+        if base == "REAL":
+            if kind and kind != flags.real_width:
+                # REAL*8 / REAL*4 rule → the exact-width fundamental, never a
+                # silent demotion (type_mapping's kind table is the source).
+                return fortran_to_cpp_type(
+                    FortranType.from_decl("REAL", kind, 0), flags)
             return CppFundamentalType(F2C_REAL_CTOR, flags.real_width)
-        if fort_type in ("DOUBLE PRECISION", "DOUBLE"):
+        if base in ("DOUBLE PRECISION", "DOUBLE"):
             return CppFundamentalType(F2C_DOUBLE_CTOR, 8)
-        if fort_type == "COMPLEX":
+        if base == "COMPLEX":
             # Bare COMPLEX follows the real width: f2c_dcomplex under -r8,
             # f2c_complex otherwise (delegates to the single type-mapping
-            # source of truth in src/type_mapping.py).
-            return fortran_to_cpp_type(FortranType.from_decl("COMPLEX", 0, 0), flags)
-        if fort_type == "LOGICAL":
+            # source of truth in src/type_mapping.py).  COMPLEX*N threads its
+            # component kind the same way.
+            return fortran_to_cpp_type(
+                FortranType.from_decl("COMPLEX", kind or 0, 0), flags)
+        if base == "LOGICAL":
             return CppFundamentalType(F2C_LOGICAL_CTOR, flags.int_width)
-        if fort_type == "CHARACTER":
+        if base == "CHARACTER":
             return CppFundamentalType("char", 1)
-        ft = FortranType.from_decl(fort_type, kind=0, length=0)
+        ft = FortranType.from_decl(base, kind=0, length=0)
         return fortran_to_cpp_type(ft, flags)

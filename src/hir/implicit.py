@@ -21,16 +21,30 @@ from src.ast_nodes import FortranType
 from src.cpp_ir.cpp_types import CppFundamentalType
 
 
-_DEFAULT_IMPLICIT: Dict[str, str] = {}
+def _rule(base: str, kind: int = 0):
+    """Normalize an implicit-rule value to ``(type, kind)``.
+
+    Rule values are ``(type, kind)`` tuples — kind 0 = the default width
+    (audit round 9 F2 threads an explicit ``IMPLICIT REAL*8`` kind into the
+    rule).  Accepts a bare type string (historical form) and the JSON
+    round-trip ``[type, kind]`` list form for robustness.
+    """
+    if isinstance(base, (tuple, list)) and len(base) == 2:
+        return (base[0], base[1])
+    return (base, kind)
+
+
+# Default F77 rules use the (type, kind) tuple form throughout.
+_DEFAULT_IMPLICIT: Dict[str, tuple] = {}
 for _c in range(ord('a'), ord('z') + 1):
     _letter = chr(_c)
     if _letter in 'ijklmn':
-        _DEFAULT_IMPLICIT[_letter] = "INTEGER"
+        _DEFAULT_IMPLICIT[_letter] = ("INTEGER", 0)
     else:
-        _DEFAULT_IMPLICIT[_letter] = "REAL"
+        _DEFAULT_IMPLICIT[_letter] = ("REAL", 0)
 
 
-def default_implicit_rules() -> Dict[str, str]:
+def default_implicit_rules() -> Dict[str, tuple]:
     """Copy of the F77 default implicit-type table (first letter → type)."""
     return dict(_DEFAULT_IMPLICIT)
 
@@ -60,7 +74,7 @@ def collect_implicit_rules(hu) -> tuple:
                 is_implicit_none = True
                 rules = {}
             elif isinstance(ir, dict) and ir:
-                rules.update(ir)
+                rules.update({k: _rule(v) for k, v in ir.items()})
     return rules, is_implicit_none
 
 

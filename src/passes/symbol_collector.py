@@ -501,11 +501,17 @@ class SymbolCollectorPass(Pass):
             cpp_type = fortran_to_cpp_type(
                 FortranType.from_decl(ft_sym, stmt.kind, stmt.length), flags)
         if cpp_type is None:
-            imp_type = self._implicit_rules.get(vname[0], "REAL")
+            _rule_t = self._implicit_rules.get(vname[0], ("REAL", 0))
+            _rule_t = _rule_t if isinstance(_rule_t, (tuple, list)) \
+                else (_rule_t, 0)
+            imp_type = _rule_t[0]
+            imp_kind = _rule_t[1] if len(_rule_t) > 1 else 0
             # Single source of truth: delegate every implicit base to
             # type_mapping — never hardcode f2c_* names or a fixed width.
+            # An explicit kind (IMPLICIT REAL*8) is threaded so the member is
+            # not silently demoted (audit round 9 F2).
             cpp_type = fortran_to_cpp_type(
-                FortranType.from_decl(imp_type, 0, 0), flags)
+                FortranType.from_decl(imp_type, imp_kind or 0, 0), flags)
         return cpp_type, imp_type
 
     def _register_common_global(self, vname, hdims, eff_cpp, eff_ft,
@@ -683,9 +689,14 @@ class SymbolCollectorPass(Pass):
                 ft_obj = FortranType.from_decl(ft, kind, length)
                 cpp_type = fortran_to_cpp_type(ft_obj, flags)
         if cpp_type is None:
-            imp_type = self._implicit_rules.get(vname[0]) if vname else "REAL"
+            _rule_t = (self._implicit_rules.get(vname[0]) if vname
+                       else ("REAL", 0)) or ("REAL", 0)
+            _rule_t = _rule_t if isinstance(_rule_t, (tuple, list)) \
+                else (_rule_t, 0)
+            imp_type = _rule_t[0]
+            imp_kind = _rule_t[1] if len(_rule_t) > 1 else 0
             cpp_type = fortran_to_cpp_type(
-                FortranType.from_decl(imp_type, 0, 0), flags)
+                FortranType.from_decl(imp_type, imp_kind or 0, 0), flags)
 
         # A declaration always lands in the current unit's scope, even when
         # the same name already exists globally (e.g. a COMMON member declared

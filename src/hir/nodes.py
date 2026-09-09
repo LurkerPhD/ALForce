@@ -346,7 +346,7 @@ class HirDeclaration(HirStmt):
     is_meta: bool = False
     variables: List[HirSymbol] = field(default_factory=list)
     common_name: str = ""                  # for COMMON blocks
-    implicit_rules: Dict[str, str] = field(default_factory=dict)  # first_letter → type
+    implicit_rules: dict = field(default_factory=dict)  # first_letter → (type, kind)
     attributes: List[str] = field(default_factory=list)  # SAVE, PARAMETER, ALLOCATABLE...
 
 

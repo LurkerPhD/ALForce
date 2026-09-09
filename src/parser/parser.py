@@ -3110,14 +3110,20 @@ class FortranParser(_ExprMixin):
             type_tok = self.advance()
             var_type = self._normalize_double_type(type_tok.value.upper())
 
-            # Parse optional kind: *4, *8
+            # Parse optional kind: *4, *8  (mirror the *kind handling of
+            # ordinary type declarations, incl. COMPLEX*N → N/2 component
+            # kind).  The kind is carried into the rule VALUE so implicit
+            # typing honors REAL*8 instead of silently demoting to single
+            # precision (audit round 9 F2).
             kind = 0
             if self.match(TokenKind.OPERATOR, "*"):
                 self.advance()
                 if self.peek().kind == TokenKind.INTEGER_LIT:
                     kind = int(self.advance().value)
+                    if var_type == "COMPLEX":
+                        kind = kind // 2
 
-            self._parse_implicit_letter_ranges(rules, var_type)
+            self._parse_implicit_letter_ranges(rules, var_type, kind)
 
             # Next rule or end
             if not self.match(TokenKind.DELIMITER, ","):
@@ -3126,8 +3132,16 @@ class FortranParser(_ExprMixin):
 
         return Declaration(var_type="IMPLICIT", implicit_rules=rules)
 
-    def _parse_implicit_letter_ranges(self, rules: dict, var_type: str) -> None:
-        """Parse ``(A-Z)`` / ``(A-H, O-Z)`` letter ranges into *rules*."""
+    def _parse_implicit_letter_ranges(self, rules: dict, var_type: str,
+                                      kind: int = 0) -> None:
+        """Parse ``(A-Z)`` / ``(A-H, O-Z)`` letter ranges into *rules*.
+
+        Rule values are ``(type, kind)`` tuples so implicit typing honors an
+        explicit kind (``IMPLICIT REAL*8 (A-H)`` → (\"REAL\", 8)) instead of
+        silently demoting to the default width (audit round 9 F2).  A kind of
+        0 (the default) keeps the historical bare-type consumers working via a
+        single helper (see collect_implicit_rules).
+        """
         if not self.match(TokenKind.DELIMITER, "("):
             return
         self.advance()
@@ -3143,7 +3157,7 @@ class FortranParser(_ExprMixin):
             else:
                 letter2 = letter1
             for c in range(ord(letter1), ord(letter2) + 1):
-                rules[chr(c)] = var_type
+                rules[chr(c)] = (var_type, kind)
         if self.match(TokenKind.DELIMITER, ")"):
             self.advance()
 

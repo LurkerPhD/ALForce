@@ -1618,6 +1618,22 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = static_cast<T>(val); });
 }
+// Initializer-list source: an array-constructor RHS distributed over the
+// section positionally (Fortran ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` — a strided
+// line on a rank>=3 target).  Builds a temporary 1-D arr so the same
+// _raw_section_walk distributes one element per section position.
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<T> il) {
+    arr<T, 1> src(il);
+    int out = 0;
+    std::initializer_list<int> ones{1};
+    _raw_section_walk(base, extents, lb, lo, hi, ones,
+                      [&](T& v) { v = src(++out); });
+}
 
 // ── fixed_arr: inline-storage fixed-size array for SAVE locals ──
 // A file-static f2c::arr stores its data in a heap Eigen::Matrix, so for a

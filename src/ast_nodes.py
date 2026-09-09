@@ -303,7 +303,7 @@ class Declaration(ASTNode):
     attributes: list = field(default_factory=list)  # INTENT, OPTIONAL, SAVE, ALLOCATABLE, POINTER, TARGET, etc.
     common_name: str = ""    # if in COMMON block
     dimension: list = field(default_factory=list)  # dimension bounds
-    implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: Fortran_type}
+    implicit_rules: dict = field(default_factory=dict)  # IMPLICIT rules: {first_letter: (type, kind)}
     fortran_type: Any = None  # Optional[FortranType] — structured type (currently unused by codegen)
 
     def __post_init__(self) -> None:

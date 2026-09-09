@@ -1025,6 +1025,115 @@ def _lower_descriptor_array_slice_assign(
         left=target, op=" = ", right=val))]
 
 
+def _lower_single_range_ctor_raw_write(
+        tgt, tgt_name, range_indices, stmt, ctx, is_bare, ext_info,
+        ext_cat) -> Optional[List[CppStatement]]:
+    """Lower a single-ranged-dim section with array-constructor RHS to
+    ``raw_array_slice_write`` (audit round 9 F1).
+
+    The section selects a strided line on a rank>=2 target: one ranged dim
+    plus scalar dims fixed at their values (``c(1, 1:5, 2) = (/1,2,3,4,5/)``
+    on a 3-D array).  The runtime column-major section walk writes one
+    constructor element per selected position — the only correct distribution
+    for a strided line.  Returns None when the extents are not statically
+    known (the caller falls through to the generic loop / descriptor path).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    # Extents + lower bounds: bare external → ext_cat; local owning f2c::arr
+    # → the symbol's resolved CppArrayType.  A deferred/assumed-size dim
+    # (runtime-only extent) has no static extent → bail to the loop path.
+    sym = ctx.global_symbols.get(tgt_name)
+    # A COMMON-member / EQUIVALENCE view target aliases shared storage — the
+    # loop's _use_flat_lhs guard already excludes those from the flat path;
+    # the raw writer over data() is equally unsafe (the view's data() is not
+    # the whole block).  Fall through to the generic loop.
+    if sym is not None and (sym.is_common or sym.is_equivalence):
+        return None
+    if is_bare:
+        extents = list(ext_cat.extents or [])
+        lbs = list(ext_cat.lower_bounds or (["1"] * len(extents)))
+        base = CppVariableRef(name=ext_info["name"],
+                              module_name=ext_info["module"])
+        _static_extents = all(str(e) for e in extents)
+    else:
+        _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
+        if not isinstance(_ct, _CAT) or not _ct.extents:
+            return None
+        # A deferred-shape local (ALLOCATABLE/POINTER) resizes at runtime, so
+        # the declared placeholder extents are 0 — resolve real extents/lower
+        # bounds from the arr view's own runtime members (.extent(i)/
+        # .lbound(i)), the same authority the scalar loop's operator() uses.
+        _deferred = bool(sym is not None
+                         and (sym.is_allocatable or sym.is_f90_pointer
+                              or sym.is_dummy))
+        if not _deferred and not _arr_extents_constant_nonzero(_ct):
+            return None
+        extents = list(_ct.extents)
+        lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
+        if _deferred:
+            _dimn = len(extents)
+            extents = [f"{tgt_name}.extent({d + 1})" for d in range(_dimn)]
+            lbs = [f"{tgt_name}.lbound({d + 1})" for d in range(_dimn)]
+            _static_extents = False
+        else:
+            _static_extents = all(str(e) for e in extents)
+        base = CppMethodCall(
+            target=CppVariableRef(name=tgt_name), method="data")
+    if not extents:
+        return None
+
+    (ri, (lo_expr, hi_expr)) = range_indices[0]
+    los: List[str] = []
+    his: List[str] = []
+    for d, idx in enumerate(tgt.indices):
+        if d == ri:
+            lo_s = "1"
+            if lo_expr is not None:
+                le = lower_expr(lo_expr, ctx)
+                lo_s = le.render() if le else "1"
+            elif d < len(lbs):
+                lo_s = lbs[d]
+            hi_s = lo_s
+            if hi_expr is not None:
+                he = lower_expr(hi_expr, ctx)
+                hi_s = he.render() if he else "1"
+            elif d < len(extents) and str(extents[d]):
+                hi_s = f"({extents[d]})+({lo_s})-1"
+            los.append(lo_s)
+            his.append(hi_s)
+        else:
+            # Scalar dimension fixed at its own value: lo == hi == the index.
+            ie = lower_expr(idx, ctx)
+            ss = ie.render() if ie else "1"
+            los.append(ss)
+            his.append(ss)
+    # Constructor element list → C++ initializer list (the runtime overload
+    # materializes a positional 1-D arr from it).
+    from src.hir.nodes import HirImpliedDo
+    elems = stmt.value.elements
+    if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
+        # implied-DO constructor: lower to f2c::ido and let the src overload
+        # take the arr value (raw writer needs an arr src) — but no ido
+        # overload exists here; the generic loop already handles implied-DO
+        # via .slice() for contiguous and would mis-handle strided.  Bail to
+        # the loop path (same as pre-fix) for implied-DO inside a constructor.
+        return None
+    val_strs = []
+    for el in elems:
+        le = lower_expr(el, ctx)
+        if le is None:
+            return None
+        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"),
+        args=[base,
+              CppLiteral(value="{" + ", ".join(extents) + "}"),
+              CppLiteral(value="{" + ", ".join(lbs) + "}"),
+              CppLiteral(value="{" + ", ".join(los) + "}"),
+              CppLiteral(value="{" + ", ".join(his) + "}"),
+              CppLiteral(value="{" + ", ".join(val_strs) + "}")]))]
+
+
 def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     # A USE-imported external-module EXPLICIT-shape array is a bare C array
     # (flat column-major storage): its section-write loop must subscript the
@@ -1046,6 +1155,29 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         # COMMON member of another unit, gap_common_var_pollutes_module_
         # array).  Delegate to the descriptor's own runtime section write.
         return _lower_descriptor_array_slice_assign(tgt, stmt, ctx, ext_info)
+
+    # ── Array-constructor RHS over a SINGLE ranged dim (strided line) ──
+    # ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` on a rank>=3 target is a strided line
+    # (the ranged dim's flat stride is the product of the preceding extents).
+    # The generic per-element loop below would assign the WHOLE constructor
+    # list to each element (audit round 9 F1: E030 crash pre-fix from an
+    # undefined `tgt`, then whole-list-per-element after the crash was fixed).
+    # Emit the runtime positional writer ``raw_array_slice_write(data(),
+    # {extents}, {lbs}, {los}, {his}, {ctor elements})`` — one section walk,
+    # distributing one constructor element per section position, correct for
+    # every owning representation (const/allocatable local f2c::arr via
+    # ``.data()``) and for a bare external-module array (mangled symbol
+    # base).  Multi-range sections (the constructor fills a 2-D+ block) and
+    # non-constructor RHS keep the generic loop below.
+    from src.hir.nodes import HirArrayConstructor
+    if len(range_indices) == 1 \
+            and isinstance(stmt.value, HirArrayConstructor):
+        _raw = _lower_single_range_ctor_raw_write(
+            tgt, tgt_name, range_indices, stmt, ctx, is_bare, ext_info,
+            ext_cat)
+        if _raw is not None:
+            return _raw
+
     extents = ext_cat.extents if is_bare else []
     lbs = (ext_cat.lower_bounds if is_bare and ext_cat.lower_bounds else [])
 
@@ -1316,7 +1448,7 @@ def _lower_hir_slice_assign(stmt, ctx: LowerContext) -> Optional[List[CppStateme
         if row_col is not None:
             return row_col
         cons = _lower_1d_slice_constructor(
-            tgt_name, range_indices, stmt, ctx)
+            tgt, tgt_name, range_indices, stmt, ctx)
         if cons is not None:
             return cons
 
@@ -1830,8 +1962,12 @@ def _lower_external_row_col_slice(tgt, tgt_name, range_indices, stmt, ctx,
               val_expr]))]
 
 
-def _lower_1d_slice_constructor(tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
-    """Lower a 1D slice with array-constructor RHS via ``slice()``."""
+def _lower_1d_slice_constructor(tgt, tgt_name, range_indices, stmt, ctx) -> Optional[List[CppStatement]]:
+    """Lower a 1D slice with array-constructor RHS via ``slice()``.
+
+    ``tgt`` is the HirArrayRef target (used to count its TOTAL indices); the
+    single ranged dimension to fill is ``range_indices``.
+    """
     from src.hir.nodes import HirArrayConstructor
     if not isinstance(stmt.value, HirArrayConstructor):
         return None

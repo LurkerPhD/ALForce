@@ -1065,24 +1065,17 @@ def _lower_single_range_ctor_raw_write(
         _deferred = bool(sym is not None
                          and (sym.is_allocatable or sym.is_f90_pointer
                               or sym.is_dummy))
-        if not _deferred:
-            # Non-deferred local: gate on the DECLARED dimensions being
-            # literal-bounded (a const array — C(10,10,10) or C(0:9,0:9,0:9)),
-            # not on the extent string being a plain digit literal.  The
-            # latter wrongly excluded literal-bound expressions like
-            # (9)-(0)+1, which ARE compile-time constant and drive the raw
-            # walk correctly (audit round 10 F1-B).  A runtime-bound local
-            # (work(ncol), extent "ncol") has no literal dims and falls
-            # through to the generic loop.
-            _dims_ok = True
-            for _d in (getattr(sym, 'dimensions', None) or []):
-                _up = getattr(_d, 'upper', None)
-                _upx = getattr(_d, 'upper_expr', None)
-                if _up is None and _upx is not None:
-                    _dims_ok = False
-                    break
-            if not _dims_ok:
-                return None
+        # Non-deferred local (a const or automatic array — C(10,10,10),
+        # C(0:9,0:9,0:9), C(0:2*4+1,...), C(0:NP1+1,...), C(0:N,...)): every
+        # extent in ``_ct.extents`` is a concrete C++ expression the runtime
+        # walker evaluates as ``initializer_list<int>`` AT RUNTIME — so any
+        # non-empty lowerable extent is correct, whatever form the declared
+        # bound took (audit round 11 C-1: the old gate judged the bound's
+        # parser representation — ``upper_expr`` vs literal/name — and wrongly
+        # rejected expression-form constants and runtime automatics, falling
+        # to the whole-ctor-per-element loop).  No form gate here; a
+        # non-deferred local always has usable extents.  Deferred/dummy dims
+        # were branched above to the runtime .extent()/.lbound() view.
         extents = list(_ct.extents)
         lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
         if _deferred:

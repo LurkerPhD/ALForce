@@ -1507,11 +1507,14 @@ inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
 // All three entry points share one column-major traversal core
 // (``_raw_section_walk``): reading materializes an ``arr<T, 1>`` value,
 // writing either copies a 1D value in or broadcasts a scalar (Fortran
-// section-assignment semantics).  An empty section (``lo > hi``, legal
-// Fortran) visits nothing.  ``step`` (per-dimension, default 1) selects
-// strided sections ``a(1:5:2)``; strided writes are NOT supported (a
-// strided section is a value, not a writable view — the write paths only
-// ever pass step=1).  A contiguous section (all stride-1, one flat run —
+// section-assignment semantics).  An empty section visits nothing: legal
+// Fortran ``a(1:0)`` under an ascending stride and ``a(9:1)`` under a
+// descending stride both yield zero elements.  ``step`` (per-dimension,
+// default 1) selects strided sections ``a(1:5:2)`` (ascending) or
+// ``a(5:1:-2)`` (descending, negative step); the odometer rolls in the
+// stride's own direction.  Strided sections written through
+// ``raw_array_slice_write`` distribute one source element per visited
+// position, in walk order.  A contiguous section (all stride-1, one flat run —
 // e.g. a column slice ``a(:, k)``) returns a NON-OWNING view over the raw
 // storage so writes through it (INTENT(OUT) call actuals) land in the
 // caller's array; a non-contiguous section copies — the compiler
@@ -1535,8 +1538,14 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
     k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
     k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
     k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
+    // A section whose loop is empty (no index in [lo,hi] is reached by the
+    // stride, e.g. a(1:0) or a(1:5:2) with only evens in a 1..4 range) visits
+    // nothing — legal Fortran.  Tested per dimension against the stride's own
+    // direction: a negative stride (a(9:1:-2)) walks DOWN from lo to hi.
     for (int d = 0; d < n; ++d) {
-        if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
+        if (s[d] == 0) return;                 // degenerate stride — no elements
+        if (s[d] > 0 && l[d] > h[d]) return;   // ascending, empty
+        if (s[d] < 0 && l[d] < h[d]) return;   // descending, empty
         idx[d] = l[d];
     }
     while (true) {
@@ -1544,7 +1553,15 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
         for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
         fn(base[flat]);
         int d = 0;
-        while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
+        // Odometers roll in the stride's own direction: ascending dims
+        // overflow past hi, descending dims underflow past hi.
+        while (d < n) {
+            idx[d] += s[d];
+            bool over = (s[d] > 0) ? (idx[d] > h[d]) : (idx[d] < h[d]);
+            if (!over) break;
+            idx[d] = l[d];
+            ++d;
+        }
         if (d >= n) break;
     }
 }

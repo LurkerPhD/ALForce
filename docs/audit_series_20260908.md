@@ -431,4 +431,9 @@ files; guards 41 passed; unit 47 PASS/2 SKIP.
 
 ### Verification
 
-- gfortran-i4 e2e + full regression re-run pending at doc time.
+- gfortran-i4 e2e **1472 PASS/0 DIFF**.  Full regression at 5f02f27d:
+  **ALL TESTS PASSED (4/4)** — TEST 1 e2e green; TEST 2 perf unchanged;
+  TEST 3 NASTRAN baseline PASS + benchmark PASS; TEST 4 MYSTRAN baseline PASS
+  + benchmark PASS.  Benchmark CPU: NASTRAN 3.686s → 3.837s (**1.04x**),
+  MYSTRAN 46.865s → 48.055s (**1.03x**) — F1-F10 removals corpus-clean, no
+  perf cost.

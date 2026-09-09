@@ -330,3 +330,17 @@ ancestry (they remain on local `master` — nothing lost).  Backup branch:
 `refactor_pre_rebase_7e97c9cc`.  Full regression re-run after rebase is
 mandatory (the perf commits were present in every prior green run's working
 tree).
+
+### Rebased-master full regression — ALL PASS (4/4)
+
+`regression_test.sh` **ALL TESTS PASSED (4/4)** on the rebased `master`
+(HEAD `37009c60`, base = `origin/master` `92cde5b4`, working tree clean):
+TEST 1 e2e green; TEST 2 perf unchanged; TEST 3 NASTRAN baseline PASS +
+benchmark PASS; TEST 4 MYSTRAN baseline PASS + benchmark PASS.
+
+Benchmark CPU (origin = pure Fortran, curr = pure C++):
+NASTRAN 3.664s → 3.845s (**1.05x**); MYSTRAN 46.931s → 48.729s (**1.04x**).
+Both within the acceptable efficiency envelope — the audit commits are
+regression-clean on the pure remote base (the 6 local perf commits that were
+in every prior green tree are no longer in `master`'s ancestry; they live on
+the `tmp` branch).

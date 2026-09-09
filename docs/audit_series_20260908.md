@@ -652,3 +652,45 @@ regression interlude (see round-11.5).
 ## Verification (in progress)
 
 Full `regression_test.sh` at 1b376391: **ALL TESTS PASSED (4/4)** — TEST 1 e2e 1484 PASS/0 DIFF/0 FAIL; TEST 2 perf 0 FAIL; TEST 3 NASTRAN origin 3.664s → all-C++ 3.805s (1.038x CPU) PASS(131); TEST 4 MYSTRAN origin 47.070s → all-C++ 47.450s (1.008x CPU) PASS.
+
+---
+
+# Round 13 — full-project audit fixes (2026-09-09)
+
+Round-13 audit (NOT CLEAN, R13-D1..D6).  Verdict's structural theme: the
+round-12 F1-F6 fixes were SYMPTOM-NARROW — each fixed only the exact tested
+sub-path (1-D-only / rank>=2-only / scalar-RHS-only / WRITE-side-only),
+leaving sibling paths on ascending-only, absolute-index, or write-proxy
+semantics.  The recurring array-section class was NOT closed by narrowing
+each fix to the failing probe.
+
+## Fixes (test-first)
+
+- R13-D1 (`1b9a5485` test, `0d74d6fb` fix): `_nest_slice_loops` multi-dim
+  section-write loop CONDITION follows the stride's direction (negative step →
+  >=); a descending B(9:1:-2,5:1:-2)=9 never ran (all zeros).
+- R13-D2 (`1b9a5485` test, `0d74d6fb` fix): 1-D STRIDED section write with an
+  ARRAY-CONSTRUCTOR RHS emits raw_array_slice_write (extents/lb/lo/hi/step +
+  ctor elements) — the runtime 1-D slice(range) ignored step (contiguous).
+- R13-D3 (`1b9a5485` test, `0d74d6fb` fix): whole-array RHS section copy shifts
+  each RHS index by -(lhs_lo - rhs_lb) — X(2:4,2:4)=A on A(3,3) was reading A
+  at indices 2..4 (OOB); round-12 F6 test used X(1:5,1:5)=A where abs==rel.
+- R13-D5 (`c35112d9`): COMMON member element size now from the resolved
+  cpp_type.size (type_mapping authority), not the hand-maintained
+  `_fort_type_size` duplicate table (which round-12 F7 had extended).
+- R13-D4 (`94373d52` test, `e6a7c28d` fix): rank-1 numeric section READS.
+  CppSubstringRef gains a numeric_slice flag; open-end numeric reads render
+  slice({lo,0}) (runtime ubound), not the whole array; bare-':' lo + open-end
+  hi resolve from declared dims (F5 sibling on the rank-1 read+write side);
+  intrinsic args materialize via .to_arr() (owning arr) so SUM/MAXVAL bind the
+  const arr& overloads — keyed on operand shape, never intrinsic name;
+  call-arg write-through / read-into-section aliasing keep slice_proxy.
+- R13-D6 (deferred, 🟢 routing): intrinsics re-export shim at ast_nodes.py:720
+  — ~8 consumers import FORTRAN_INTRINSIC_TO_C from ast_nodes instead of
+  src/intrinsics.  Pure routing, no behavioral impact; mechanical repoint
+  deferred to avoid churn in this round.
+
+## Verification (in progress)
+
+Full `regression_test.sh` running at e6a7c28d.  Unit 823 + slice e2e corpus
+all pass pre-gate; D4's full e2e_single gfortran-i4 was 1142 PASS / 0 DIFF.

@@ -173,10 +173,44 @@ declarations only in the common path).
   by the for-header in both paths; only the control variable's own decl is
   skipped for COMMON members (it aliases the bound `common_ref`).
 
+### Round-4 corrective fix #2 (deeper C1 regression, also NASTRAN TEST 3)
+
+Fixing curv2 (34c4210d) let TEST 3's baseline build advance past curv2 only
+to abort on **fbs2/fbs1/fbs3/fbs4/fbs21**: ``'_do_step_28617' was not
+declared in this scope`` — *all three* temps (`_do_step_`/`_do_trip_`/
+`_do_it_`) undeclared, with the SAME suffix across five files.
+
+Root cause: `_lower_counted_do_tripcount` named its temps by
+``uniq = abs(hash((var, start_s, end_s, step_s))) % 100000`` — a hash of
+the control **content**.  fbs2 has two DISTINCT DO statements with identical
+control (``DO 15 K = 1,LAST,NBRITM`` nested in the outer ``DO 35 J`` body vs
+``DO 55 K = 1,LAST,NBRITM`` at function scope after it), so both collided on
+``_do_28617``.  ``dedup_cpp_var_decls`` — correct for Fortran's single
+function scope — folded the second statement's temp declarations as
+duplicates of the first's, but the first's live inside the J-loop's closed
+body block, leaving the second statement's for-header with no visible decls.
+
+This is the *symptom-vs-root-cause* lesson in miniature: the first fix
+(34c4210d) addressed the visible branch (undeclared counter in the COMMON
+path) but not the underlying design defect — temps named by content, which
+also made generated names depend on ``hash()`` randomization
+(``PYTHONHASHSEED``).  The root-cause fix makes temp identity unique per DO
+*statement* via a per-unit monotonic counter on ``LowerContext`` (the
+``char_ret_temp_counter`` precedent), independent of control content.
+
+- Test committed first: ``tests/e2e_single/dostep_samecontent_siblings.f`` —
+  exact fbs2 shape (two same-content runtime-step DOs, one nested, one at
+  function scope).  `CPP_BUILD_FAIL` pre-fix (undeclared `_do_step_83317`),
+  distinct `_do_1`/`_do_2` post-fix, CNT=6/I=5 matching gfortran.  Commit
+  ``8bc55038``.
+- Fix (commit `138a221c`): add ``LowerContext.do_trip_counter`` (per-unit
+  monotonic) and derive ``<n>`` from it in ``_lower_counted_do_tripcount``.
+
 ---
 
 ## Verification (cumulative)
 
 - Round 1-3: unit 819; gfortran e2e 1423 PASS/0 DIFF each; full regressions green.
 - Round 4: unit 819; gfortran e2e **1424 PASS/0 DIFF** (incl. new dostep_var_negative.f); full regression aborted at TEST 3 (C1 common-var regression above) → fixed (34c4210d), e2e re-verification + full regression re-run pending.
-- Round 4 corrective: dostep_var_common.f test-first (2b923f03) → fix (34c4210d).
+- Round 4 corrective #1 (curv2 COMMON-var undeclared counter): dostep_var_common.f test-first (2b923f03) → fix (34c4210d).
+- Round 4 corrective #2 (fbs2 sibling same-content temp collision): dostep_samecontent_siblings.f test-first (8bc55038) → fix (138a221c) — per-DO-statement monotonic temp naming replaces the content-hash (also removes PYTHONHASHSEED nondeterminism).  gfortran-i4 e2e + full regression re-run pending.

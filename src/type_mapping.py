@@ -193,6 +193,66 @@ def double_precision_size(flags: TypeMappingFlags = None) -> int:
     return 8
 
 
+def fortran_scalar_size(ftype: str, flags: TypeMappingFlags = None) -> int:
+    """Byte size of a scalar Fortran type string — single authority.
+
+    The one place a consumer resolves a Fortran type string (``"DOUBLE
+    COMPLEX"``, ``"INTEGER*8"``, ``"CHARACTER*10"``) to a byte count.
+    Promoted from ``CommonLayoutPass._fort_type_size``, which was a
+    hand-maintained DUPLICATE of ``_SIZE_MAP`` + ``_fundamental_size`` and
+    drifted (audit round 12 F7: it missed DOUBLE COMPLEX, sizing a
+    two-member block 8 bytes where the runtime binder strides 16).
+
+    Semantics (identical to the original COMMON-layout fallback):
+      - bare ``INTEGER``/``LOGICAL`` → ``flags.int_width`` (flag-aware;
+        ``_SIZE_MAP``'s bare 4 is *not* consulted for these)
+      - bare ``REAL`` → ``flags.real_width``
+      - bare ``COMPLEX`` → ``flags.real_width * 2``
+      - ``DOUBLE PRECISION`` / ``DOUBLE`` → ``double_precision_size`` (8)
+      - ``DOUBLE COMPLEX`` → 16
+      - ``CHARACTER`` → 1; ``CHARACTER*N`` → N
+      - ``INTEGER*N`` / ``REAL*N`` / ``COMPLEX*N`` / ``LOGICAL*N`` → N —
+        the TOTAL byte size (``COMPLEX*16`` → 16), the ``_SIZE_MAP`` key
+        convention, never a component width
+
+    An unrecognized type string raises ``PipelineError`` rather than
+    silently sizing as the default integer (the old table's last-resort
+    fallback).  ``flags=None`` → i4/r4 defaults.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    base = str(ftype).strip().upper()
+
+    if base == "CHARACTER":
+        return 1
+    if base.startswith("CHARACTER*"):
+        m = re.match(r"CHARACTER\*(\d+)$", base)
+        if m:
+            return int(m.group(1))
+        raise PipelineError(
+            f"type_mapping: cannot parse CHARACTER length in '{ftype}' — "
+            "refusing to guess a byte size")
+
+    # Kinded non-character types: ``*N`` IS the total byte size
+    # (COMPLEX*16 → 16, INTEGER*8 → 8), matching the _SIZE_MAP keys.
+    m = re.match(r"(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)$", base)
+    if m:
+        return int(m.group(2))
+
+    # Bare LOGICAL follows the integer width (-i4/-i8), the historical
+    # COMMON-layout rule; _SIZE_MAP's flag-independent 4 would mis-size an
+    # -i8 block.
+    if base == "LOGICAL":
+        return flags.int_width
+
+    # Remaining bare/named types (INTEGER, REAL, COMPLEX, DOUBLE PRECISION,
+    # DOUBLE, DOUBLE COMPLEX, BYTE, ...): flag-aware through
+    # _fundamental_size (bare REAL/COMPLEX use the effective width, DOUBLE
+    # PRECISION goes through double_precision_size, everything else reads
+    # _SIZE_MAP).
+    return _fundamental_size(base, _resolve_width(base, flags), flags)
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════════

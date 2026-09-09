@@ -13,7 +13,7 @@ from typing import Dict, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.type_mapping import TypeMappingFlags, double_precision_size
+from src.type_mapping import TypeMappingFlags, fortran_scalar_size
 from src.hir.implicit import default_implicit_base
 from src.hir.nodes import HirDeclaration, HirSymbol
 
@@ -96,9 +96,11 @@ class CommonLayoutPass(Pass):
         # COMMON member is always a scalar-or-array of a fundamental type, so
         # the fundamental's .size is authoritative; the character-length
         # fallback keeps CHARACTER*N members correct.  (Audit round 12 F7 /
-        # round 13 R13-D5: _fort_type_size was a DUPLICATE that drifted — it
-        # missed DOUBLE COMPLEX, sizing a two-member block 8 bytes when the
-        # runtime binder strides 16.)
+        # round 13 R13-D5: the old _fort_type_size fallback was a DUPLICATE
+        # that drifted — it missed DOUBLE COMPLEX, sizing a two-member block
+        # 8 bytes when the runtime binder strides 16.  Deleted; the fallback
+        # now delegates to type_mapping.fortran_scalar_size, the single
+        # Fortran-string→byte-size authority.)
         elem_size = None
         if gs_sym is not None:
             _ct = getattr(gs_sym, 'cpp_type', None)
@@ -109,7 +111,10 @@ class CommonLayoutPass(Pass):
                     and getattr(_ct, 'size', None):
                 elem_size = _ct.size
         if elem_size is None:
-            elem_size = self._fort_type_size(vtype, flags)
+            # type_mapping.fortran_scalar_size is the single authority for
+            # Fortran type string → byte size (deleted the local duplicate
+            # table that used to live here as _fort_type_size).
+            elem_size = fortran_scalar_size(vtype, flags)
         total_size = elem_size
         for d in mdims:
             if isinstance(d, list) and len(d) >= 2:
@@ -247,35 +252,3 @@ class CommonLayoutPass(Pass):
             else:
                 mdims.append([])
         return mdims
-
-    @staticmethod
-    def _fort_type_size(ftype: str, flags: TypeMappingFlags) -> int:
-        import re
-        if ftype in ("INTEGER",):
-            return flags.int_width
-        if ftype in ("REAL",):
-            return flags.real_width
-        if ftype in ("DOUBLE PRECISION", "DOUBLE"):
-            return double_precision_size(flags)
-        if ftype in ("COMPLEX",):
-            return flags.real_width * 2
-        if ftype in ("DOUBLE COMPLEX",):
-            # 16 bytes (two f2c_dcomplex components of 8) — the same size
-            # type_mapping._SIZE_MAP['DOUBLE COMPLEX'] carries.  Audit round
-            # 12 F7: this arm was missing, so a two-DOUBLE-COMPLEX block was
-            # sized 8 bytes and the runtime common binder (16-byte stride)
-            # overflowed the block by 24 bytes.
-            return 16
-        if ftype in ("LOGICAL",):
-            return flags.int_width
-        if ftype == "CHARACTER":
-            return 1
-        if ftype.startswith("CHARACTER*"):
-            m = re.search(r'\*(\d+)', ftype)
-            if m:
-                return int(m.group(1))
-            return 1
-        m = re.match(r'(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)', ftype)
-        if m:
-            return int(m.group(2))
-        return flags.int_width

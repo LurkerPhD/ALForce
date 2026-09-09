@@ -389,4 +389,11 @@ Full iron-rule sweep clean (guards 30 passed, type-mapping 84 passed).
 
 - Guards + type-name-judgment + pass-diagnostics + layer-imports: 41 passed.
 - Unit suite: 47 PASS / 2 SKIP.
-- gfortran-i4 e2e re-run pending at doc time; full regression after.
+- gfortran-i4 e2e: **1472 PASS/0 DIFF**.  Full regression at af43c97e:
+  **ALL TESTS PASSED (4/4)** — TEST 1 e2e green; TEST 2 perf unchanged;
+  TEST 3 NASTRAN baseline PASS + benchmark PASS; TEST 4 MYSTRAN baseline PASS
+  + benchmark PASS.  Benchmark CPU: NASTRAN 3.665s → 3.803s (**1.04x**),
+  MYSTRAN 46.925s → 48.305s (**1.03x**) — dead-code removal is corpus-clean
+  with no perf cost.  (The first TEST-3 attempt aborted only because the src
+  fixes were not yet committed — the edd_loop harness refuses uncommitted
+  critical-path changes by design.)

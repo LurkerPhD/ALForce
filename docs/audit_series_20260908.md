@@ -617,3 +617,38 @@ without perturbing the hot shared core.
 Verified: full regression ALL PASS (4/4) — MYSTRAN back to 48.978s (1.050x),
 NASTRAN 0.95x, e2e 0 DIFF/0 FAIL.  The two dead-end walker commits (e15e597e
 dispatch, and the C-2 sign-test in e6f891a9) are superseded by the revert.
+
+---
+
+# Round 12 — full-project audit fixes (2026-09-09)
+
+Round-12 audit (NOT CLEAN, 8 findings F1-F8) — all in the array-section
+domain, two systemic roots: (1) lower-bound / 1-based uniformity, (2)
+stride-direction/count uniformity across sibling sites.  Plus the perf
+regression interlude (see round-11.5).
+
+## Fixes (test-first)
+
+- F1 (`e35cfe3e` test, `e5d331ef` fix): `arr::slice_stride` walks in the
+  stride's direction — descending A(9:1:-2) read was zero-filled.
+- F8 (`e35cfe3e` test, `e5d331ef` fix): `implied_do`/`implied_do_ref`
+  `for_each` iterates in the step's direction — descending (A(I),I=5,1,-1)
+  emitted NOTHING.
+- F2 (`unit test`, `e5d331ef` fix): FUNCTION with RESULT(r) is typed by the
+  RESULT variable's implicit type, not the function name letter.
+- F7 (`e5d331ef` fix): `_fort_type_size` DOUBLE COMPLEX arm (16 bytes) — a
+  two-DOUBLE-COMPLEX COMMON block was sized 8 and the binder overflowed by 24.
+- F3 (`812c75af` test, `d30b7fb2` fix): 1-D strided write drops step →
+  element loop over the stride (direction-aware), not the contiguous slice
+  proxy.
+- F4 (`812c75af` test, `d30b7fb2` fix): open-ended A(lo:) upper bound resolved
+  from declared dims (was collapsed to lo).
+- F6 (`812c75af` test, `d30b7fb2` fix): whole-array RHS under a multi-range
+  LHS section (X(1:5,1:5)=A) rewritten to per-element array ref.
+- F5 (`ba475575` test, `1b376391` fix): parser fabricated Literal 1 for a bare
+  ':' lower bound; now None, and lowering resolves lo from the array's own
+  declared lower bound — A(0:9,3), A(:,3) reads rows 0..9.
+
+## Verification (in progress)
+
+Full `regression_test.sh` running at 1b376391.

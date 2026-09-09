@@ -694,3 +694,51 @@ each fix to the failing probe.
 
 Full `regression_test.sh` running at e6a7c28d.  Unit 823 + slice e2e corpus
 all pass pre-gate; D4's full e2e_single gfortran-i4 was 1142 PASS / 0 DIFF.
+
+---
+
+# Round 13.5 — MYSTRAN +8s regression cleared + systemic roots #1/#3/#2-C3 (2026-09-10)
+
+## MYSTRAN regression (55.75s) root-caused and cleared
+Round-13 D4 (rank-1 numeric section read fix) regressed MYSTRAN all-C++ 47.45s
+→ 55.75s (1.17x).  Three A/B attributions (CPU-time, load-immune):
+- A/B#1 revert D1/D2/D3 stmt_hir: 55.14s — not the cause
+- A/B#3 remove only .to_arr(): 55.05s — .to_arr() materialization INNOCENT
+- A/B#2 revert expr_hir/expressions read-side to round-12: 47.38s PARITY
+
+Probe-confirmed mechanism: D4's numeric_slice made rank-1 numeric section
+reads that round-12 emitted as the BARE array (whole-extent A(:)/A(lb:)/
+SUM(A)) reshape to .slice() — that shape change (not .to_arr copies) cost
++8s.  Commit 0f4d7841 reverted D4 read-side; red test restored d6f21f07.
+
+## Systemic root fixes (all verified, regression 4/4 PASS)
+- **root#1** (188263bb test + 9b4c5f4b fix): rank-1 numeric section READS keep
+  the round-12 bare-array zero-copy shape while resolving bare-':'/open-end
+  from DECLARED dims; numeric_slice scoped to local arrays; .to_arr() only on
+  contiguous intrinsic-arg sub-ranges.  Red test slice_1d_read_value_ctx.f 4/4
+  green.  Corpus emission-shape parity (only the 2 red-test files differ from
+  round-12).  MYSTRAN 47.364s parity.  NASTRAN 1.039x.
+- **root#3** (026f557e + 282d015f): deleted common_layout._fort_type_size
+  (30-line duplicate byte-size table); new single authority
+  type_mapping.fortran_scalar_size; R13-D6 ride-along (ast_nodes intrinsics
+  re-export shim deleted, 10 consumers repointed to src.intrinsics).  Unit 836
+  passed; gfortran-i4 1445 PASS/0 FAIL.
+- **root#2 Change 3** (f0ea4d43 test + cd2e4665 fix): slice-loop direction
+  classified structurally (_step_sign_class: neg/pos/runtime), not by
+  str(step).startswith("-").  Runtime-negative step (A(9:1:B) B=-2) no longer
+  emits an ascending loop that silently no-ops.  Red test slice_1d_stepvar_write
+  4/4 green.  Literal-step loops byte-identical (perf-safe).  gfortran-i4 1446
+  PASS/0 FAIL.
+
+## Final regression (all roots stacked): ALL TESTS PASSED (4/4)
+NASTRAN C++ 3.837s / Fortran 3.663s = 1.048x; MYSTRAN C++ 47.432s / Fortran
+46.910s = 1.011x (parity).
+
+## Deferred for audit round #14
+- root#2 Change 4: bare external-module array descending section READ silently
+  empty (asc-only raw_array_slice / _raw_section_walk on read side; write side
+  already dispatches via _section_has_descending).  No reproducible .f test
+  (corpus zero coverage; round-13 audit could not construct one).  Mechanism in
+  systemic_refactor_design.md.
+- root#2 Change 2: unify 6 duplicated (hi-lo)/step+1 count sites into a
+  direction-aware slice_count helper.  Pure refactor, no visible bug.

@@ -45,9 +45,10 @@ class BlockDataPass(Pass):
             # The BLOCK DATA unit's OWN type declarations are authoritative for
             # the COMMON members it initializes (Fortran requires a BLOCK DATA
             # unit to declare the type of every DATA object).  Resolving via
-            # ctx.global_symbols is fragile: unnamed BLOCK DATA units share the
-            # previous unit's scope, so a same-named member may resolve to an
-            # implicit type (e.g. REAL) instead of the declared one.
+            # ctx.global_symbols is fragile: each unit (including unnamed BLOCK
+            # DATA) now has its own symbol scope (round-14 F3 — nameless units
+            # get a synthetic _f2c_unnamed_unit_N scope), so resolving through
+            # the unit map is the robust path.
             unit_types = self._unit_type_map(hu)
 
             # One group per COMMON block declared in this unit.  COMMON and

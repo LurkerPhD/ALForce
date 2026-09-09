@@ -1,7 +1,7 @@
 """
 BlockDataGenPass — generate BLOCK DATA constructor CppIR functions.
 
-The CppIR statement construction lives in ``src/lowering/blockdata_hir.py``
+The CppIR statement construction lives in ``src/cpp_ir/blockdata.py``
 ``build_blockdata_init_stmts`` / ``build_once_guard_body`` — this pass only
 groups the BLOCK DATA entries and wraps the per-unit constructor functions
 (audit B2).

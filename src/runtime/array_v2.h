@@ -1494,15 +1494,30 @@ inline void equivalence(arr<T, 1>& view, arr<T, 1>& source, int start_elem) {
 template<typename T>
 inline arr<T, 1> raw_array_slice(T* base, int lo, int hi, int step = 1,
                                  int lb = 1) {
-    if (lo > hi) {
-        return arr<T, 1>(0);   // empty section a(1:0) — legal Fortran
+    // Direction-aware 1-D section (audit round 14 F1): a negative step is a
+    // legal Fortran DESCENDING read (a(9:1:-2) → 9 7 5 3 1) and walks from
+    // lo DOWN to hi.  Only a wrong-direction section is EMPTY — lo > hi under
+    // a positive step (a(1:0), legal) or lo < hi under a negative step
+    // (a(1:9:-2), legal empty) — mirroring arr::slice_stride.  step == 0 is
+    // illegal Fortran but must not divide by zero.  step == 1 keeps the
+    // contiguous non-owning view fast path (writes through it reach the
+    // caller's storage).  ``step`` is a runtime int, so the walk bound is a
+    // per-iteration ternary — the compiler hoists the loop-invariant sign.
+    if (step == 0) return arr<T, 1>(0);    // degenerate stride — no elements
+    int cnt;
+    if (step > 0) {
+        if (lo > hi) return arr<T, 1>(0);  // ascending, empty — legal Fortran
+        cnt = (hi - lo) / step + 1;
+    } else {
+        if (lo < hi) return arr<T, 1>(0);  // descending, empty — legal Fortran
+        cnt = (lo - hi) / (-step) + 1;
     }
     if (step == 1) {
-        return arr<T, 1>(base + (lo - lb), std::array<int, 1>{hi - lo + 1});
+        return arr<T, 1>(base + (lo - lb), std::array<int, 1>{cnt});
     }
-    arr<T, 1> result((hi - lo) / step + 1);
+    arr<T, 1> result(cnt);
     int out = 0;
-    for (int i = lo; i <= hi; i += step) {
+    for (int i = lo; step > 0 ? i <= hi : i >= hi; i += step) {
         result(++out) = base[i - lb];
     }
     return result;
@@ -1661,6 +1676,30 @@ inline arr<T, 1> raw_array_slice(T* base, std::initializer_list<int> extents,
             stride *= e[d];
         }
         return arr<T, 1>(base + start_flat, (int)cnt);
+    }
+    // Descending read (audit round 14 F1): a negative stride in any dim
+    // dispatches to the descending-capable _raw_section_walk_desc with a
+    // direction-aware element count — the read-side sibling of the write
+    // overloads' dispatch below.  The pure-ascending path keeps the exact
+    // original count + fast _raw_section_walk core (this wrapper runs inside
+    // element loops; only the shared walker's untouched shape matters).
+    if (_section_has_descending(step)) {
+        int cnt = 1;
+        for (int d = 0; d < n; ++d) {
+            int c;
+            if (s[d] == 0) c = 0;                       // degenerate stride
+            else if (s[d] > 0)
+                c = (l[d] <= h[d]) ? (h[d] - l[d]) / s[d] + 1 : 0;  // ascending
+            else
+                c = (l[d] >= h[d]) ? (l[d] - h[d]) / (-s[d]) + 1 : 0;  // descending
+            cnt *= c;
+        }
+        if (cnt == 0) return arr<T, 1>(0);   // empty section — legal Fortran
+        arr<T, 1> result(cnt);
+        int out = 0;
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { result(++out) = v; });
+        return result;
     }
     int cnt = 1;
     for (int d = 0; d < n; ++d) {

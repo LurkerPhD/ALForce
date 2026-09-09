@@ -385,7 +385,6 @@ def _lower_assign_stmt(stmt, ctx) -> Optional[List[CppStatement]]:
     if val is None:
         return None
     assign_var = f"_f2c_assign_{raw_name}"
-    ctx.f2c_assign_vars.add(raw_name)
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=CppVariableRef(name=assign_var), op=" = ", right=val))]
 
@@ -2425,7 +2424,6 @@ def _lower_assigned_goto_list(stmt, ctx) -> Optional[List[CppStatement]]:
             ))
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
     assign_var = f"_f2c_assign_{label_var}"
-    ctx.f2c_assign_vars.add(label_var)
     expr_obj = CppVariableRef(name=assign_var)
     cases = []
     for lbl in stmt.computed_labels:
@@ -2455,7 +2453,6 @@ def _lower_assigned_goto_var(stmt, ctx) -> Optional[List[CppStatement]]:
         cases.append(CppCase(value="", body=[CppBreak()], is_default=True))
         return [CppSwitch(expr_obj=expr_obj, cases=cases)]
     assign_var = f"_f2c_assign_{label_var}"
-    ctx.f2c_assign_vars.add(label_var)
     expr_obj = CppVariableRef(name=assign_var)
     targets = ctx.assigned_targets.get(label_var, set())
     if not targets:

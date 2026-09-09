@@ -61,7 +61,6 @@ class LowerContext:
 
     # ── Global knowledge ──
     global_symbols: Dict[str, Any] = field(default_factory=dict)
-    stmt_func_names: Set[str] = field(default_factory=set)
     contained_names: Set[str] = field(default_factory=set)  # CONTAINS subprogram names
     cray_pointer_names: Set[str] = field(default_factory=set)  # pointer vars carrying a pointee
     cray_pointee_names: Set[str] = field(default_factory=set)  # pointee var names (project-wide)
@@ -110,7 +109,9 @@ class LowerContext:
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 
     # ── ASSIGN statement tracking ──
-    f2c_assign_vars: Set[str] = field(default_factory=set)  # vars used in ASSIGN label TO var
+    # (The _f2c_assign_<var> declaration set is pre-scanned per unit in
+    # lower_to_cppir._lower_unit_main_body and threaded as a param — the old
+    # write-only ctx.f2c_assign_vars field was removed, audit round 7 B2.)
     assigned_targets: Dict[str, Set[int]] = field(default_factory=dict)  # var_name → {label_N, ...}
     assign_label_codes: Dict[int, int] = field(default_factory=dict)  # label → 1-based code (ifort -i8 style)
 

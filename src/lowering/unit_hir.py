@@ -190,9 +190,12 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
             name=f"_ret_{name}_",
             type=CppFundamentalType("void", 0),
             is_void_ptr=True, is_assumed_char=True))
-        # Hidden length param: expand_void_params expects `_f2c_len__ret_{name}_`
+        # Hidden length param: expand_void_params expects
+        # `_f2c_len__ret_{name}_`.  Derive from the single-authority
+        # hidden_len_param_name (abi/calling.py forbids re-concatenating the
+        # _f2c_len_ prefix elsewhere — audit round 7 tidy).
         params.append(CppParam(
-            name=f"_f2c_len__ret_{name}_",
+            name=hidden_len_param_name(f"_ret_{name}_"),
             type=CppFundamentalType(f2c_len_type_name(), 4),
             is_void_ptr=False, is_assumed_char=False))
     # ── Array-valued function result: add hidden result slot param ──
@@ -212,7 +215,8 @@ def hidden_ret_params(ctx, params, name, is_array_ret,
     # ``f_(T**, ...)`` on ifort).  build_unit_params already places the
     # visible hidden lengths after all visible args; here only the result
     # params are moved to the front, in that relative order.
-    ret_param_names = {f"_ret_{name}_", f"_f2c_len__ret_{name}_",
+    ret_param_names = {f"_ret_{name}_",
+                       hidden_len_param_name(f"_ret_{name}_"),
                        "_f2c_array_result_"}
     params = ([p for p in params if p.name in ret_param_names]
               + [p for p in params if p.name not in ret_param_names])

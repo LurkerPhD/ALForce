@@ -316,10 +316,8 @@ class LowerToCppIRPass(Pass):
         # (unit name, params, ENTRY names, flow, ...) is set once at the
         # start of each unit and does not change while its body is lowered,
         # so rebuilding the context per statement is wasted work.  The cache
-        # is invalidated at every unit/context switch and whenever
-        # ``_stmt_func_names`` mutates mid-unit (see _lower_hir_assign).
+        # is invalidated at every unit/context switch (_invalidate_lctx).
         self._lctx_cache: Optional[LowerContext] = None
-        self._lctx_cache_dirty: bool = False
 
         # ── Synthesized-temp counters (AUTHORITATIVE here, not on LowerContext) ──
         # _do_step_/_do_trip_/_do_it_<n> and _f2c_desc_<n>/_f2c_retbuf_<n>
@@ -354,18 +352,18 @@ class LowerToCppIRPass(Pass):
         """
         self._harvest_lctx_counters()
         self._lctx_cache = None
-        self._lctx_cache_dirty = False
 
     # ── LowerContext builder ─────────────────────────────────────────
 
     def _build_lower_ctx(self) -> LowerContext:
         """Return the LowerContext for the current unit, cached per unit."""
-        if self._lctx_cache is not None and not self._lctx_cache_dirty:
+        if self._lctx_cache is not None:
             return self._lctx_cache
-        self._harvest_lctx_counters()  # a dirty cache still owns counter state
+        # Cache is None only after _invalidate_lctx() (which already harvested
+        # the counters) or run()'s cache-clear (which deliberately discards
+        # them) — nothing to harvest here.
         ctx = self._build_lower_ctx_uncached()
         self._lctx_cache = ctx
-        self._lctx_cache_dirty = False
         return ctx
 
     def _current_flow_state(self) -> tuple:
@@ -412,7 +410,6 @@ class LowerToCppIRPass(Pass):
             optional_params=getattr(self, '_current_optional_params', set()).copy(),
             unit_param_names=getattr(self, '_current_unit_param_names', set()).copy(),
             global_symbols=getattr(self, '_global_symbols', {}),
-            stmt_func_names=getattr(self, '_stmt_func_names', set()).copy(),
             contained_names=getattr(self, '_current_contained_names', set()).copy(),
             cray_pointer_names=ctx_pass.cray_pointer_names,
             cray_pointee_names=ctx_pass.cray_pointee_names,
@@ -621,7 +618,6 @@ class LowerToCppIRPass(Pass):
         # A1: unit tests / future in-process reuse run the pipeline twice on
         # the same LowerToCppIRPass).
         self._lctx_cache = None
-        self._lctx_cache_dirty = False
         self._temp_do_trip_counter = 0
         self._temp_char_ret_counter = 0
 
@@ -2161,13 +2157,9 @@ class LowerToCppIRPass(Pass):
     def _init_unit_context(self, hu, ctx, file_id) -> None:
         """Make global symbols available and set the per-unit lowering state."""
         self._global_symbols = ctx.global_symbols
-        # Statement function names — collected per-unit during lowering
-        # (_lower_hir_assign adds each is_stmt_func assignment as it is
-        # lowered).  The project-wide ctx.stmt_func_names is NOT used here:
-        # a statement function is local to its defining unit, so a same-named
-        # procedure in another unit must keep its CppVarDecl / implicit
-        # declaration (cross-unit scope pollution).
-        self._stmt_func_names: set = set()
+        # (The old per-unit _stmt_func_names sidecar + its ctx field were dead —
+        # statement-function role is stamped on the scoped symbol by
+        # StatementFunctionPass; removed, audit round 7 B1.)
 
         self._current_unit_name = hu.name.lower() if hu.name else ""
         ctx.global_symbols.set_current_unit(self._current_unit_name)
@@ -2319,15 +2311,6 @@ class LowerToCppIRPass(Pass):
         param_names = {hp.name.lower() for hp in hu.params}
         body = [s for s in body
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
-        # Remove CppVarDecl for statement function names (emitted as lambdas)
-        stmt_func_names = getattr(self, '_stmt_func_names', set())
-        if stmt_func_names:
-            from src.abi.mangle import safe_ident as _si_sf
-            stmt_func_safe = {_si_sf(n) for n in stmt_func_names}
-            body = [s for s in body
-                    if not (isinstance(s, CppVarDecl)
-                            and (s.name.lower() in stmt_func_names
-                                 or s.name in stmt_func_safe))]
         return body
 
     def _add_unit_return_var(self, hu, ctx, body, name, is_func) -> bool:
@@ -2426,7 +2409,6 @@ class LowerToCppIRPass(Pass):
         use_imported |= set((ctx.external_module_use or {}).get(
             unit_key, {}).keys())
         skip_names = param_names_set | common_names_set | use_imported
-        stmt_func_names_safe = getattr(self, '_stmt_func_names', set())
         gs = ctx.global_symbols
         # Iterate THIS unit's declared names — the semantic authority for
         # "what is declared in this unit" — instead of the project-wide
@@ -2445,8 +2427,6 @@ class LowerToCppIRPass(Pass):
                 continue
             if getattr(gs_sym, 'is_external', False):
                 continue  # EXTERNAL functions — not local variables
-            if vname in stmt_func_names_safe:
-                continue  # statement function — emitted as lambda
             safe_name = _safe_ident(vname)
             decl_name = gs_sym.cpp_name if gs_sym.cpp_name else safe_name
             # Skip if the variable (or its safe version) is a known procedure
@@ -3223,8 +3203,7 @@ class LowerToCppIRPass(Pass):
             is_data = isinstance(stmt, HirDataStmt)
             r = self._lower_hir_stmt(stmt, hu, ctx, declared)
             # Flush pending char-ret materializations for THIS statement.
-            # Re-fetch the LowerContext: a statement-function assignment
-            # rebuilds it mid-body, so a captured reference would go stale.
+            # Re-fetch the LowerContext (a ctx switch can invalidate it).
             lctx = self._build_lower_ctx()
             if lctx.pending_char_ret:
                 result.extend(_char_ret_prelude(lctx.pending_char_ret))
@@ -3482,21 +3461,6 @@ class LowerToCppIRPass(Pass):
         from src.cpp_ir.transform import build_array_static_init_list
         return build_array_static_init_list(
             cpp_type, array_data_inits.get(name, {}))
-
-    def _lower_hir_assign(self, stmt, ctx) -> Any:
-        """Lower HirAssignment to CppExprStmt — delegates to stmt_hir."""
-
-        is_stmt_func = getattr(stmt, 'is_stmt_func', False)
-        if is_stmt_func:
-            name = stmt.target.name.lower()
-            self._stmt_func_names.add(name)
-            self._lctx_cache_dirty = True  # per-unit stmt_func set must refresh
-
-        # Pre-process: function return value renaming for direct assignments
-        # The HIR-level lowering handles the rest
-        from src.lowering.stmt_hir import _lower_hir_assign as _impl
-        return _impl(stmt, self._build_lower_ctx())
-
 
     def _collect_common_data(self, ctx: PassContext, pair, target_base: str,
                              mixed: bool = False) -> None:

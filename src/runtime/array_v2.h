@@ -1538,40 +1538,53 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
     k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
     k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
     k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
-    // Dispatch ONCE on whether any stride is negative: the all-positive case
-    // (every real deck — Fortran sections and MYSTRAN's raw_array_slice calls
-    // all use ascending strides) keeps the ORIGINAL branch-free hot odometer
-    // below; the signed core (audit round 11 C-2) only runs when a
-    // descending stride is actually present.  Hoisting the sign test out of
-    // the per-element loop matters: this walker runs inside element loops
-    // (MYSTRAN invokes it ~6×/element), and an in-loop sign branch measured
-    // +10-15% on the all-ascending case.
-    bool any_desc = false;
+    // Reverted to the round-10 ASCENDING-ONLY core (audit round 11 C-2's
+    // negative-step support was moved OUT of this shared hot walker — see the
+    // step-taking raw_array_slice_write overloads, which handle a descending
+    // stride with a dedicated local walker).  This function runs inside
+    // element loops across MYSTRAN's MITC kernels; any added sign-dispatch or
+    // second-loop structure measurably regressed the corpus (48.5s → 54.4s,
+    // CPU-time A/B) even when the ascending code path was textually identical
+    // — a codegen/inlining interaction at scale.  Keep this the exact
+    // original single-tight-loop shape.
     for (int d = 0; d < n; ++d) {
-        if (s[d] == 0) return;   // degenerate stride — no elements
-        if (s[d] < 0) any_desc = true;
+        if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
+        idx[d] = l[d];
     }
-    if (!any_desc) {
-        // Ascending core — the odometer carry must stay the exact original
-        // shape (inc + single cmp, no per-element branch) for codegen parity.
-        for (int d = 0; d < n; ++d) {
-            if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
-            idx[d] = l[d];
-        }
-        while (true) {
-            int flat = 0, mult = 1;
-            for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
-            fn(base[flat]);
-            int d = 0;
-            while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
-            if (d >= n) break;
-        }
-        return;
+    while (true) {
+        int flat = 0, mult = 1;
+        for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
+        fn(base[flat]);
+        int d = 0;
+        while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
+        if (d >= n) break;
     }
-    // Descending core: at least one negative stride, so odometers roll in
-    // the stride's own direction (ascending dims overflow past hi, descending
-    // dims underflow past hi).  Rare — not the hot path.
+}
+
+// Descending-capable section walk (audit round 11 C-2).  Kept SEPARATE from
+// the hot ascending-only ``_raw_section_walk`` above: this one is only
+// reached by the step-taking ``raw_array_slice_write`` overloads when a
+// negative stride is actually present (a Fortran descending section write
+// like ``c(1, 9:1:-2, 2) = (/1,2,3,4,5/)``) — rare, never the MYSTRAN MITC
+// element-loop path.  Odometers roll in the stride's own direction: ascending
+// dims overflow past hi, descending dims underflow past hi.
+template<typename T, typename Fn>
+inline void _raw_section_walk_desc(T* base, std::initializer_list<int> extents,
+                                   std::initializer_list<int> lb,
+                                   std::initializer_list<int> lo,
+                                   std::initializer_list<int> hi,
+                                   std::initializer_list<int> step, Fn&& fn) {
+    int n = static_cast<int>(extents.size());
+    int e[8], b[8], l[8], h[8], s[8], idx[8];
+    for (int i = 0; i < 8; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = idx[i] = 0; }
+    for (int i = 0; i < 8 && i < n; ++i) { e[i] = b[i] = l[i] = h[i] = s[i] = 1; idx[i] = 0; }
+    int k = 0; for (int v : extents) { if (k < n && k < 8) e[k] = v; ++k; }
+    k = 0; for (int v : lb) { if (k < n && k < 8) b[k] = v; ++k; }
+    k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
+    k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
+    k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
     for (int d = 0; d < n; ++d) {
+        if (s[d] == 0) return;                 // degenerate stride — no elements
         if (s[d] > 0 && l[d] > h[d]) return;   // ascending, empty
         if (s[d] < 0 && l[d] < h[d]) return;   // descending, empty
         idx[d] = l[d];
@@ -1590,6 +1603,14 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
         }
         if (d >= n) break;
     }
+}
+
+// True if any per-dimension stride is negative — the step-taking write
+// overloads dispatch to ``_raw_section_walk_desc`` when so (descending write),
+// else to the fast ascending ``_raw_section_walk``.
+inline bool _section_has_descending(std::initializer_list<int> step) {
+    for (int v : step) if (v < 0) return true;
+    return false;
 }
 
 template<typename T>
@@ -1653,7 +1674,10 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
 }
 // Strided section source (a stepped single-range write like
 // ``c(1, 1:9:2, 2) = (/1,2,3,4,5/)``): threads the per-dim step list so the
-// column-major walk visits every `step`th element of the ranged dim.
+// column-major walk visits every `step`th element of the ranged dim.  A
+// NEGATIVE step (descending write, ``c(1, 9:1:-2, 2) = ...``) dispatches to
+// the separate ``_raw_section_walk_desc`` so the shared ascending-only walker
+// stays the untouched fast core (audit round 11 C-2 / round-11 perf revert).
 template<typename T>
 inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<int> lb,
@@ -1662,8 +1686,13 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<int> step,
                                   const arr<T, 1>& src) {
     int out = 0;
-    _raw_section_walk(base, extents, lb, lo, hi, step,
-                      [&](T& v) { v = src(++out); });
+    if (_section_has_descending(step)) {
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { v = src(++out); });
+    } else {
+        _raw_section_walk(base, extents, lb, lo, hi, step,
+                          [&](T& v) { v = src(++out); });
+    }
 }
 // Strided section + initializer-list source.
 template<typename T>
@@ -1675,8 +1704,13 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<T> il) {
     arr<T, 1> src(il);
     int out = 0;
-    _raw_section_walk(base, extents, lb, lo, hi, step,
-                      [&](T& v) { v = src(++out); });
+    if (_section_has_descending(step)) {
+        _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                               [&](T& v) { v = src(++out); });
+    } else {
+        _raw_section_walk(base, extents, lb, lo, hi, step,
+                          [&](T& v) { v = src(++out); });
+    }
 }
 template<typename T, typename S>
 inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,

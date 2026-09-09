@@ -1853,7 +1853,7 @@ class FortranASTToHIRPass(Pass):
                 name=raw_name.lower(),
                 indices=[self._convert_expr(a) for a in raw_indices],
             )
-        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import INTRINSIC_NAMES
         # If the name shadows an intrinsic via a statement function definition,
         # do NOT mark it as intrinsic — the statement function takes precedence.
         is_intrin = node.get("is_intrinsic", False)

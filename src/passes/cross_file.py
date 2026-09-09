@@ -365,7 +365,7 @@ class CrossFileIncludePass(Pass):
         if cname_lower in sc.local_var_names:
             return
         # Skip intrinsic subroutine/function names
-        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import INTRINSIC_NAMES
         if cname_lower.upper() in INTRINSIC_NAMES:
             return
         if cname_lower in sc.struct_names:

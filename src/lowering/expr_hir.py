@@ -892,7 +892,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
         return ref
 
     # Fallback: avoid collision with Fortran intrinsic function names
-    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
     if name.upper() in _FITC or name.upper() in _IN:
         from src.cpp_ir.emitter import emit_abi_func_name
         return CppVariableRef(name=emit_abi_func_name(name))
@@ -1531,7 +1531,7 @@ def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
 
 def _safe_array_name(name: str) -> str:
     """Avoid collision with Fortran intrinsic names."""
-    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C as _FITC, INTRINSIC_NAMES as _IN
     if name.upper() in _FITC or name.upper() in _IN:
         from src.cpp_ir.emitter import emit_abi_func_name
         return emit_abi_func_name(name)
@@ -2519,7 +2519,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             if _info is not None and is_bare_array_view(_info.get("cpp_type")):
                 ae = _wrap_bare_array_view(ae, _info)
         args_exprs.append(ae)
-    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
     c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
 

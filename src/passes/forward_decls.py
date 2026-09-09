@@ -222,7 +222,7 @@ class ForwardDeclPass(Pass):
     @staticmethod
     def _collect_file_call_targets(h_units, gs, ctx, external_lower):
         """Collect per-source-file CALL/function targets for fallback decls."""
-        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import INTRINSIC_NAMES
         # Only functions a file actually calls may get a fallback decl;
         # functions defined elsewhere are handled via cross-file #include.
         interface_map: Dict[str, list] = ctx.interface_map or {}

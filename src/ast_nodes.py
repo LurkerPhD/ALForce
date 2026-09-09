@@ -715,11 +715,6 @@ class FunctionCall(ASTNode):
         self.node_type = NodeType.FUNCTION_CALL
 
 
-# Re-exported from src.intrinsics.py for backward compatibility
-# (architecture audit N-6: data table separated from AST node definitions)
-from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
-
-
 # ── Derived Type Support ──────────────────────────────────────────
 
 @dataclass

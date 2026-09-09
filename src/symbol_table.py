@@ -52,7 +52,7 @@ class ScopedSymbolTable:
         lowering layer reads for variables/functions.  ``is_intrinsic()``
         consults this table instead.
         """
-        from src.ast_nodes import INTRINSIC_NAMES
+        from src.intrinsics import INTRINSIC_NAMES
         from src.intrinsics import runtime_name as _rn
         for name in INTRINSIC_NAMES:
             low = name.lower()

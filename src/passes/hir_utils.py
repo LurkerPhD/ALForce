@@ -211,7 +211,7 @@ def _record_call_name(node, result: Set[str], include_names: Set[str],
     it as a call target.
     """
     from src.hir.nodes import HirFunctionCall, HirCall
-    from src.ast_nodes import INTRINSIC_NAMES
+    from src.intrinsics import INTRINSIC_NAMES
 
     if isinstance(node, HirCall):
         if node.name.upper() not in INTRINSIC_NAMES or (include_names and node.name.lower() in include_names):

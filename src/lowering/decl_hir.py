@@ -20,7 +20,7 @@ from src.type_mapping import int_type_name
 
 def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
     """True when *vname* must NOT get an implicit CppVarDecl."""
-    from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+    from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
     gs = ctx.global_symbols
     # PARAMETER constants are program-unit scoped: only THIS unit's own
     # symbol being a PARAMETER skips the local decl (the reference resolves

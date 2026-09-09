@@ -90,7 +90,7 @@ class DeclResolutionPass(Pass):
         # cpp_name would never be escaped (e.g. a dummy param ``int`` shadowed
         # by another unit's local ``int`` keeps the raw C++ keyword).  The
         # array-wrapping section below relies on the same per-scope iteration.
-        from src.ast_nodes import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
+        from src.intrinsics import FORTRAN_INTRINSIC_TO_C, INTRINSIC_NAMES
         for _unit, vname, sym in gs.items_each_scope():
             sym.cpp_name = safe_ident(sym.cpp_name or vname)
             # Ensure _ suffix when Fortran variable name collides with an intrinsic

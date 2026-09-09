@@ -213,4 +213,23 @@ also made generated names depend on ``hash()`` randomization
 - Round 1-3: unit 819; gfortran e2e 1423 PASS/0 DIFF each; full regressions green.
 - Round 4: unit 819; gfortran e2e **1424 PASS/0 DIFF** (incl. new dostep_var_negative.f); full regression aborted at TEST 3 (C1 common-var regression above) → fixed (34c4210d), e2e re-verification + full regression re-run pending.
 - Round 4 corrective #1 (curv2 COMMON-var undeclared counter): dostep_var_common.f test-first (2b923f03) → fix (34c4210d).
-- Round 4 corrective #2 (fbs2 sibling same-content temp collision): dostep_samecontent_siblings.f test-first (8bc55038) → fix (138a221c) — per-DO-statement monotonic temp naming replaces the content-hash (also removes PYTHONHASHSEED nondeterminism).  gfortran-i4 e2e + full regression re-run pending.
+- Round 4 corrective #2 (fbs2 sibling same-content temp collision): dostep_samecontent_siblings.f test-first (8bc55038) → fix (138a221c) — per-DO-statement monotonic temp naming replaces the content-hash (also removes PYTHONHASHSEED nondeterminism).  gfortran-i4 e2e 1471 PASS/0 DIFF.
+
+### Round 4 full regression — ALL PASS (after corrective #2)
+
+`regression_test.sh` **ALL TESTS PASSED (4/4)** at 138a221c + doc 331437b9:
+TEST 1 e2e 5640 PASS/0 DIFF (4 configs); TEST 2 perf unchanged (no perf
+regression); TEST 3 NASTRAN all-C++ baseline PASS + benchmark PASS(131);
+TEST 4 MYSTRAN all-C++ baseline PASS + benchmark PASS.
+
+Benchmark CPU (origin = pure Fortran, curr = pure C++):
+NASTRAN 3.640s → 3.393s (**0.93x**, under parity); MYSTRAN 46.857s →
+46.821s (**1.00x**, parity).  Both at/under parity — the two corrective
+fixes introduce no performance cost.
+
+The round-4 C1 regression saga is a clean symptom-vs-root-cause case: the
+first visible failure (curv2, undeclared counter in the COMMON path) was a
+*manifestation*; the underlying defect was content-hash temp naming that
+collided across distinct same-control DO statements (fbs2) and depended on
+`PYTHONHASHSEED`.  Both addressed at root (per-statement uniqueness), with a
+test-first regression for each.

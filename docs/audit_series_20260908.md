@@ -397,3 +397,38 @@ Full iron-rule sweep clean (guards 30 passed, type-mapping 84 passed).
   with no perf cost.  (The first TEST-3 attempt aborted only because the src
   fixes were not yet committed — the edd_loop harness refuses uncommitted
   critical-path changes by design.)
+
+---
+
+## Round 8
+
+### Findings (independent audit — no 🔴, ten mechanical 铁律-14 dead-code items)
+
+The round-8 audit verified the round-7 removals (af43c97e) are fully
+behavior-neutral (whole-tree grep: zero remaining refs to the removed
+`_stmt_func_names`/`_lctx_cache_dirty`/`f2c_assign_vars` field/dead method;
+statement-function semantics carried by `HirAssignment.is_stmt_func` + scoped
+symbol; A1 regression passes; pyflakes delta clean).  Full sweep otherwise
+clean (guards 41, deferrals stand).
+
+It reported ten mechanical dead-code items (verdict NOT CLEAN until cleared):
+
+- 🟡 F1/F2/F3 — dead imports **the audit series itself introduced in round 1**
+  and missed across rounds 2-7: type_mapping.py `CppPointerType`,
+  kind_resolution.py `typing.Optional`, hir/const_expr.py `typing.Set`.
+- 🟡 F10 — stmt_func_detect.py docstring still claimed the round-7-deleted
+  `self._stmt_func_names` collection mechanism (same false-architecture-signal
+  class round-7 B1 cleared).
+- 🟢 F4-F9 — pre-existing dead imports/locals in the round-7 files: stmt_hir
+  fn-local `CppArrayType`/`_at`/stale comment; expr_hir duplicate+unused CTOR
+  imports, three unused `hidden_len_safe_name`, dead `hi_s`; unit_hir
+  `CppArrayType`; lower_to_cppir `is_equiv_buffer_name` + `flow_info`.
+
+### Fix (commit `5f02f27d`)
+
+Deleted all ten — mechanical, behavior-neutral.  Pyflakes clean on the 8 edited
+files; guards 41 passed; unit 47 PASS/2 SKIP.
+
+### Verification
+
+- gfortran-i4 e2e + full regression re-run pending at doc time.

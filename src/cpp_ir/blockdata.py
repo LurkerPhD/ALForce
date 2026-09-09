@@ -21,12 +21,10 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
-from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
-                       F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
-                       complex_ctor_name)
+from src.abi.names import F2C_INTEGER_CTOR
 from src.type_mapping import (
     TypeMappingFlags, hollerith_chars, hollerith_type_name,
-    fstring_type_name, double_precision_size,
+    fortran_scalar_cpp_name, fortran_scalar_size,
 )
 
 
@@ -192,7 +190,11 @@ def bd_var_offsets(vars_list, member_offsets, flags) -> tuple:
     elem_sizes = {}
     running = 0
     for vname, vtype, vdims in vars_list:
-        elem_size = type_size(vtype, flags)
+        # type_mapping.fortran_scalar_size is the single authority for the
+        # Fortran-string→byte-size mapping (deleted the hand-maintained
+        # local duplicate type_size — audit round 13 F2 — that drifted on
+        # DOUBLE COMPLEX, sizing a 16-byte member as the default integer).
+        elem_size = fortran_scalar_size(vtype, flags)
         elem_sizes[vname] = elem_size
         offsets[vname] = member_offsets.get(vname, running)
         if vdims:
@@ -223,8 +225,8 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     elem_size = flags.int_width
     for vn, vt, vd in vars_list:
         if vn == base_name:
-            cpp_type_str = cpp_type(vt)
-            elem_size = elem_sizes.get(vn, type_size(vt, flags))
+            cpp_type_str = fortran_scalar_cpp_name(vt, flags)
+            elem_size = elem_sizes.get(vn, fortran_scalar_size(vt, flags))
             var_dims = vd
             break
     # Dimensions are authoritative in the COMMON layout (the BLOCK DATA
@@ -240,8 +242,8 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     # REAL COMMON member.
     ft = (target_types or {}).get(var_name)
     if ft:
-        cpp_type_str = cpp_type(ft)
-        elem_size = type_size(ft, flags)
+        cpp_type_str = fortran_scalar_cpp_name(ft, flags)
+        elem_size = fortran_scalar_size(ft, flags)
     # Values: a single literal, or a list for array-valued initializers
     # (DATA A /1,2,3/ — one element per value).
     values = init_val if isinstance(init_val, list) else [init_val]
@@ -280,49 +282,6 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
             op=" = ",
             right=init_value_expr(val, cpp_type_str, is_char))))
     return stmts
-
-
-def type_size(ftype: str, flags: TypeMappingFlags = None) -> int:
-    flags = flags or TypeMappingFlags()
-    upper = ftype.upper()
-    if upper in ("INTEGER", "LOGICAL"):
-        return flags.int_width
-    if upper in ("REAL",):
-        return flags.real_width
-    if upper in ("DOUBLE PRECISION", "DOUBLE"):
-        return double_precision_size(flags)
-    if upper in ("COMPLEX",):
-        return flags.real_width * 2
-    m = re.match(r'(CHARACTER|INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)', upper)
-    if m:
-        return int(m.group(2))
-    if upper == "CHARACTER":
-        return 1
-    return flags.int_width
-
-
-def cpp_type(ftype: str) -> str:
-    upper = ftype.upper()
-    if upper == "INTEGER": return F2C_INTEGER_CTOR
-    if upper == "REAL": return F2C_REAL_CTOR
-    if upper in ("DOUBLE PRECISION", "DOUBLE"): return F2C_DOUBLE_CTOR
-    if upper == "COMPLEX": return complex_ctor_name(False)
-    if upper == "LOGICAL": return F2C_LOGICAL_CTOR
-    m = re.match(r'CHARACTER\*(\d+)', upper)
-    if m:
-        return fstring_type_name(int(m.group(1)))
-    m = re.match(r'(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)', upper)
-    if m:
-        sz = int(m.group(2))
-        base = m.group(1)
-        if base == "INTEGER":
-            return {1: 'f2c_i1', 2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}.get(sz, 'f2c_integer')
-        if base == "REAL":
-            return {4: 'f2c_r4', 8: 'f2c_r8'}.get(sz, 'f2c_real')
-        if base == "COMPLEX":
-            return complex_ctor_name(sz != 8)
-        return F2C_LOGICAL_CTOR
-    return F2C_INTEGER_CTOR
 
 
 def is_char_ftype(ftype: str) -> bool:

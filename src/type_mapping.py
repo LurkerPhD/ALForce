@@ -253,6 +253,69 @@ def fortran_scalar_size(ftype: str, flags: TypeMappingFlags = None) -> int:
     return _fundamental_size(base, _resolve_width(base, flags), flags)
 
 
+def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
+    """C++ scalar type name for a Fortran type string — single authority.
+
+    The C++-name counterpart of ``fortran_scalar_size``: the one place a
+    consumer resolves a Fortran type string (``"DOUBLE COMPLEX"``,
+    ``"INTEGER*8"``, ``"CHARACTER*10"``) to the C++ type name it stores
+    through.  Promoted from ``src/cpp_ir/blockdata.cpp_type``, which was a
+    hand-maintained DUPLICATE of ``_BASE_MAP``/``_fundamental_name`` and
+    drifted (audit round 13 F2: it missed DOUBLE COMPLEX, naming a 16-byte
+    member ``f2c_integer``).
+
+    Semantics follow the type_mapping tables for every legal type string —
+    the old blockdata table returned the same names for everything the
+    corpus exercised; the drift cases (DOUBLE COMPLEX, kinded ``*N`` widths
+    outside the old inline maps, bare CHARACTER) now follow the authority:
+      - bare ``INTEGER``/``REAL``/``DOUBLE PRECISION``/``LOGICAL`` →
+        f2c_integer / f2c_real / f2c_double / f2c_logical
+      - bare ``COMPLEX`` → f2c_complex (f2c_dcomplex under -r8)
+      - ``DOUBLE COMPLEX`` → f2c_dcomplex
+      - ``CHARACTER`` → char; ``CHARACTER*N`` → ``f2c::fstring<N>``
+      - ``INTEGER*N``/``REAL*N``/``COMPLEX*N``/``LOGICAL*N``/``BYTE`` →
+        the ``_BASE_MAP`` entry (``INTEGER*8``→f2c_i8, ``REAL*8``→f2c_r8,
+        ``COMPLEX*8``→f2c_complex, ``COMPLEX*16``→f2c_dcomplex,
+        ``LOGICAL*1``→f2c_l1, ...)
+
+    An unrecognized type string raises ``PipelineError`` rather than
+    silently naming it ``f2c_integer`` (the old table's last-resort
+    fallback).  ``flags=None`` → i4/r4 defaults.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    base = str(ftype).strip().upper()
+
+    # CHARACTER*N → the fixed-length runtime string type (bare CHARACTER is
+    # the raw ``char`` fundamental from _BASE_MAP).
+    if base == "CHARACTER":
+        return _BASE_MAP["CHARACTER"]  # "char"
+    if base.startswith("CHARACTER*"):
+        m = re.match(r"CHARACTER\*(\d+)$", base)
+        if m:
+            return fstring_type_name(int(m.group(1)))
+        raise PipelineError(
+            f"type_mapping: cannot parse CHARACTER length in '{ftype}' — "
+            "refusing to guess a C++ type name")
+
+    # Kinded non-character types: the *_N key is in _BASE_MAP verbatim
+    # (INTEGER*8 → f2c_i8, COMPLEX*16 → f2c_dcomplex, LOGICAL*1 → f2c_l1).
+    m = re.match(r"(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)$", base)
+    if m:
+        name = _BASE_MAP.get(base)
+        if name:
+            return name
+        raise PipelineError(
+            f"type_mapping: no C++ type name for '{ftype}' — refusing to "
+            "silently fall back to f2c_integer")
+
+    # Remaining bare/named types (INTEGER, REAL, COMPLEX, LOGICAL, DOUBLE
+    # PRECISION, DOUBLE, DOUBLE COMPLEX, BYTE, ...): flag-aware through
+    # _fundamental_name (bare REAL/COMPLEX use the effective width, every
+    # other named type reads _BASE_MAP; an unmatched base raises).
+    return _fundamental_name(base, _resolve_width(base, flags))
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════════

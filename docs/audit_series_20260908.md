@@ -437,3 +437,50 @@ files; guards 41 passed; unit 47 PASS/2 SKIP.
   + benchmark PASS.  Benchmark CPU: NASTRAN 3.686s → 3.837s (**1.04x**),
   MYSTRAN 46.865s → 48.055s (**1.03x**) — F1-F10 removals corpus-clean, no
   perf cost.
+
+---
+
+## Round 9
+
+### Findings (independent audit — NOT CLEAN, two real correctness defects)
+
+The round-9 convergence-check audit (first-ever ABSOLUTE whole-src pyflakes
+pass — prior rounds ran only per-edit deltas) surfaced two real correctness
+defects in valid-Fortran parsing/lowering, both PRE-EXISTING (git provenance
+2026-06-09…08-26), plus mechanical 铁律-14 backlog:
+
+- 🔴 F1 (lowering NameError, `_lower_1d_slice_constructor` stmt_hir.py): the
+  mixed-section guard read `len(tgt.indices)` against an UNDEFINED `tgt` (never
+  a parameter, since commit a728d1f0 2026-08-26).  Any rank>=3 mixed-section +
+  array-constructor assignment (`c(1,1:5,2)=(/1,2,3,4,5/)`) crashed the pipeline
+  E030.  The 2-D analog works (row/col path), so the rank>=3 class was never
+  exercised.  Threading `tgt` in exposed the deeper defect: `_lower_array_slice_loops`
+  assigned the WHOLE constructor list to every element — a strided line was never
+  distributed positionally.
+- 🔴 F2 (silent precision demotion, parser.py): the IMPLICIT parser parsed
+  `REAL*8`'s `*KIND` then DISCARDED it (rules mapped letters to bare "REAL").
+  `IMPLICIT REAL*8 (A-H)` silently demoted implicitly-typed variables to
+  4-byte `f2c_real` — a double→float change.  Undetectable by the e2e stdout
+  diff (f2c_diff's 5% float tolerance masks single-vs-double rounding).
+- 🟡 F3-F5: dead TYPE_CHECKING imports + dangling annotation names (F3/F4);
+  mechanical dead code (F5).
+
+### Fixes (this round)
+
+- F1 test-first (`ca2672ef` slice_ctor_rank3_mixed.f, 4x CPP_BUILD_FAIL
+  pre-fix) + fix (`7214ecb8`): dedicated lowering emits the runtime positional
+  writer `raw_array_slice_write(tgt.data(), ...)` for a single-ranged-dim
+  constructor write — one column-major section walk distributing one element
+  per position, correct for const/allocatable local f2c::arr (via data(),
+  deferred extents via .extent()/.lbound()) and bare external.  Runtime gained
+  an initializer-list overload.
+- F2 test-first (`b8d21b1f` unit test asserting f2c_r8 — the stdout diff
+  cannot catch the demotion) + fix (`7214ecb8`): implicit rule values are now
+  `(type, kind)`; consumers (implicit_resolver._fort_str_to_cpp,
+  symbol_collector) honor the kind through type_mapping, tolerating the JSON
+  round-trip list form.
+- F3-F5 (`009234e8`): mechanical cleanups (see commit).
+
+### Verification
+
+- gfortran-i4 e2e re-run pending at doc time; full regression after.

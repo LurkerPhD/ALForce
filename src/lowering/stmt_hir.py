@@ -552,6 +552,55 @@ def _lower_simple_substring_assign(stmt, tgt, ctx: LowerContext, lo, hi,
         stmt, tgt, ctx, sym, sname, val_expr, lo_s, hi_s, loop_var)
 
 
+def _resolve_numeric_slice_bounds(tgt, sym, ctx, lo_s, hi_s):
+    """Resolve the final lo/hi/step strings for a 1-D numeric array-section
+    slice write from the HIR target, fixing two lowering gaps (audit round
+    12 F3/F4):
+
+    - F3 (dropped step): ``tgt.step`` (A(1:9:2)) must thread into the
+      CppSliceRange — the substring path never consulted it.
+    - F4 (open end collapsed): ``A(lo:)`` arrives with ``tgt.end is None``
+      and the caller collapsed hi to lo (only valid for CHARACTER substrings
+      whose runtime resolves ``s(lo:)`` via .len()); for a numeric array the
+      open end runs to the array's DECLARED upper bound.
+
+    Returns ``(lo_s, hi_s, step_s)`` where step_s is None for the default
+    (unity) stride — preserving the contiguous slice fast path.
+    """
+    step_s = None
+    if getattr(tgt, "step", None) is not None:
+        from src.hir.nodes import HirLiteral
+        _se = lower_expr(tgt.step, ctx)
+        if _se is not None:
+            _render = getattr(_se, "render", None)
+            _step_str = _render() if _render else str(_se)
+            # Structural unity test (铁律 6): only a literal 1 is the default.
+            _one = isinstance(tgt.step, HirLiteral) \
+                and str(tgt.step.value) in ("1", "1.0")
+            if not _one:
+                step_s = _step_str
+    # Open-ended numeric section (A(lo:)): resolve hi from the declared dim.
+    if getattr(tgt, "end", None) is None and sym is not None:
+        dims = getattr(sym, "dimensions", None) or []
+        if dims:
+            d0 = dims[0]
+            up = getattr(d0, "upper", None)
+            if up is not None:
+                hi_s = str(up)
+            elif getattr(d0, "upper_expr", None) is not None:
+                from src.lowering.stmt_hir import dim_bound_to_str
+                hi_s = dim_bound_to_str(
+                    d0.upper_expr,
+                    lambda n: cpp_name_of(ctx.global_symbols, n)) or hi_s
+            elif getattr(d0, "dim_expr", None) in (":", "*"):
+                hi_s = f"{hi_s}"  # runtime marker handled below
+        # Runtime-bound / deferred: emit the runtime full-range marker 0 so
+        # arr::slice resolves lo: → ubound (same convention as the read path).
+        if hi_s == lo_s:
+            hi_s = "0"
+    return lo_s, hi_s, step_s
+
+
 def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
                                       sname, val_expr, lo_s, hi_s,
                                       loop_var) -> Optional[List[CppStatement]]:
@@ -581,6 +630,38 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
                 right=CppLiteral(value=hi_s)),
             incr=f"++{loop_var}",
             body=body)]
+    # Numeric array slice: resolve step (F3) + open-end upper bound (F4).
+    lo_s, hi_s, step_s = _resolve_numeric_slice_bounds(tgt, sym, ctx,
+                                                       lo_s, hi_s)
+    # A STRIDED numeric section write with a scalar RHS (A(1:9:2) = 1) must
+    # NOT use the contiguous slice_proxy (it has no step and would broadcast
+    # to every element — audit round 12 F3).  Emit an element loop over the
+    # stride.  Array-constructor / arr RHS with a step falls through to the
+    # strided runtime write; only the scalar broadcast needs this loop.
+    from src.hir.nodes import HirArrayConstructor
+    if step_s is not None and not isinstance(stmt.value, HirArrayConstructor):
+        _sv = lower_expr(stmt.value, ctx)
+        if _sv is None:
+            return None
+        loop_var = "_lv_st"
+        # Element write on the f2c::arr: 1-based operator() form ``a(lv)``
+        # (CppFortranArrayRef), the same LHS the fused slice loop uses.  The
+        # loop runs in the stride's own direction (A(1:9:2) ascends,
+        # A(9:1:-2) descends).
+        _desc = step_s.startswith("-")
+        lhs_ref = CppFortranArrayRef(
+            name=sname, indices=[CppVariableRef(name=loop_var)])
+        body = [CppExprStmt(expr_obj=CppBinaryOp(
+            left=lhs_ref, op=" = ", right=_sv))]
+        cmp_op = " >= " if _desc else " <= "
+        return [CppFor(
+            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
+            cond_obj=CppBinaryOp(
+                left=CppVariableRef(name=loop_var),
+                op=cmp_op,
+                right=CppLiteral(value=hi_s)),
+            incr=f"{loop_var} += {step_s}",
+            body=body)]
     # Array slice: arr(lo:hi) = rhs
     # Own-module array (host association): a CONTAINS child writes its own
     # PUBLIC module array section through the Fortran-mangled symbol — the
@@ -595,15 +676,21 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
     if isinstance(stmt.value, HirArrayConstructor):
         val_expr = lower_expr(stmt.value, ctx)
         if val_expr is not None:
+            _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
+                    if step_s is not None
+                    else CppSliceRange(lo=lo_s, hi=hi_s))
             slice_ref = CppSliceRef(
                 name=sname, module_name=mod,
-                slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+                slices=[_rng])
             return [CppExprStmt(expr_obj=CppBinaryOp(
                 left=slice_ref, op=" = ", right=val_expr))]
     # Use slice() assignment — runtime handles element-by-element via slice_proxy
+    _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
+            if step_s is not None
+            else CppSliceRange(lo=lo_s, hi=hi_s))
     slice_ref = CppSliceRef(
         name=sname, module_name=mod,
-        slices=[CppSliceRange(lo=lo_s, hi=hi_s)])
+        slices=[_rng])
     return [CppExprStmt(expr_obj=CppBinaryOp(
         left=slice_ref, op=" = ", right=val_expr))]
 def _lower_substring_assign(stmt, tgt, ctx: LowerContext) -> Optional[List[CppStatement]]:
@@ -1263,6 +1350,45 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     # Apply all replacers in order to build the final inner expression
     inner_tgt = tgt
     inner_val = stmt.value
+    # ── Whole-array RHS under a multi-range LHS section (audit round 12 F6) ──
+    # ``X(1:5,1:5) = A`` — the RHS ``A`` is a bare HirVariable naming an
+    # array; the range replacers pass it through unchanged, so the inner body
+    # would emit ``x[flat] = a`` (whole arr to one element, CPP_BUILD_FAIL).
+    # Rewrite it into a HirArrayRef subscripted by the SAME range indices as
+    # the LHS section, so the replacers substitute the per-dim loop vars and
+    # each element gets ``a(_lv0, _lv1)`` — a section-to-section element copy.
+    from src.hir.nodes import HirVariable, HirArrayRef
+    if isinstance(inner_val, HirVariable) \
+            and not isinstance(stmt.value, HirArrayConstructor):
+        _rhs_sym = ctx.global_symbols.get(inner_val.name.lower()) \
+            if inner_val.name else None
+        if _rhs_sym is not None and getattr(_rhs_sym, 'is_array', False) \
+                and range_indices:
+            # Build the RHS array ref with the LHS section's range indices in
+            # the SAME positions (X(1:5,1:5) = A → A(1:5, 1:5)).  Each ranged
+            # dim carries the range list [lo,hi,step] so the per-dim replacer
+            # (which matches ``isinstance(idx,(list,tuple)) and j==dim_pos``)
+            # substitutes the loop var; a dim the section does not range (a
+            # fixed scalar on the LHS, e.g. X(:, k)) keeps the scalar value.
+            _rhs_indices = []
+            _rpos = 0
+            for _ri2, _idx in enumerate(tgt.indices):
+                if isinstance(_idx, (list, tuple)):
+                    # ranged LHS dim → the matching RHS range (all-range
+                    # whole-array copy: X(1:5,1:5)=A, A is full-extent).
+                    _rhs_indices.append(_idx)
+                    _rpos += 1
+                else:
+                    # fixed LHS dim → RHS dim is a scalar section (A(:,k)):
+                    # A full range would be wrong; keep a scalar at the same
+                    # position by using the LHS's own fixed index.
+                    _rhs_indices.append(_idx)
+            # The RHS array may have MORE dims than the section ranges (e.g.
+            # X(1:5) = A on a rank-2 RHS is illegal Fortran — shapes must
+            # conform) so length is bounded by the LHS rank.
+            if len(_rhs_indices) == len(tgt.indices):
+                inner_val = HirArrayRef(name=inner_val.name,
+                                        indices=_rhs_indices)
     for loop_var, lo_s, hi_s, _, replacer in loop_vars:
         inner_tgt = replacer(inner_tgt)
         inner_val = replacer(inner_val)

@@ -368,20 +368,6 @@ class CppSubstringRef(CppExpression):
     hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
     step: Optional[CppExpression] = None  # stride for array section slices
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
-    numeric_slice: bool = False          # True → the sliced base is a NUMERIC /
-                                         # logical (non-CHARACTER) 1-D array, so
-                                         # the section is a value-section (not a
-                                         # character substring).  The runtime 1-D
-                                         # ``.slice({lo, hi})`` returns a WRITE-
-                                         # handle ``slice_proxy`` that cannot bind
-                                         # to consumers requiring ``const
-                                         # arr<T,1>&`` (f2c::sum / maxval / ...);
-                                         # ``_lower_intrinsic_call`` materializes
-                                         # those args with ``.to_arr()``.  In the
-                                         # renderer the flag also stops an
-                                         # open-ended A(lo:) from falling back to
-                                         # the bare whole array.  audit round-13
-                                         # R13-D4: SUM(A(1:5)) failed to compile.
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
     fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
     flat_0based_indices: bool = False    # True → indices is ONE already-flattened
@@ -474,34 +460,6 @@ class CppSubstringRef(CppExpression):
                     return (f"{_raw_slice}<{self.raw_array_elem}>"
                             f"({prefix}, {lo_s}, {hi_s}, 1, "
                             f"{self.raw_array_lb})")
-                return prefix
-            if self.numeric_slice:
-                # Numeric / logical 1-D array SECTION read.  The runtime
-                # ``arr::slice({lo, hi})`` returns a WRITE-handle
-                # ``slice_proxy`` that aliases the section's storage — the
-                # form WRITE items / READ items / call actuals / section
-                # arithmetic all consume (a contiguous call actual must alias
-                # the parent so the callee's writes reach it).  The one place
-                # ``slice_proxy`` cannot bind is an array INTRINSIC argument
-                # (f2c::sum / maxval / matmul take ``const arr<T,1>&``);
-                # ``_lower_intrinsic_call`` wraps those args with ``.to_arr()``
-                # to materialize an OWNING 1-based arr.  audit round-13
-                # R13-D4 #1: SUM(A(1:5)) emitted ``f2c::sum(a.slice({1,5}))``
-                # with a slice_proxy arg → no matching function.
-                #
-                # An open-ended A(lo:) whose upper bound lowering could not
-                # resolve statically (symbolic / deferred dim) must NOT render
-                # the bare array: that printed the WHOLE array, dropping the lo
-                # cutoff (R13-D4 #2).  ``end == 0`` is the runtime full-range
-                # marker (arr::slice resolves end 0 → ubound) — but only when a
-                # lower bound is known; ``A(:)`` (neither bound) is the whole
-                # array value and keeps the bare-array render.
-                if lo_s and hi_s:
-                    if self.step is not None and not is_one_literal(self.step):
-                        return f"{prefix}.slice_stride({{{lo_s}, {hi_s}, {step_s}}})"
-                    return f"{prefix}.slice({{{lo_s}, {hi_s}}})"
-                if lo_s:
-                    return f"{prefix}.slice({{{lo_s}, 0}})"
                 return prefix
             if lo_s and hi_s:
                 if self.step is not None and not is_one_literal(self.step):

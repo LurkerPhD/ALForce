@@ -321,6 +321,30 @@ class LowerToCppIRPass(Pass):
         self._lctx_cache: Optional[LowerContext] = None
         self._lctx_cache_dirty: bool = False
 
+        # ── Synthesized-temp counters (AUTHORITATIVE here, not on LowerContext) ──
+        # _do_step_/_do_trip_/_do_it_<n> and _f2c_desc_<n>/_f2c_retbuf_<n>
+        # names must be unique within the ONE generated C++ function they land
+        # in.  LowerContext is REBUILT at unit/ENTRY/label-copy boundaries
+        # (audit round 5): an ENTRY's own body and its GOTO-copied tail are
+        # lowered under two fresh contexts but assembled into one child()
+        # function — a per-ctx counter resets to 1 for each and they collide.
+        # The counters therefore live here (per pass run, reset in run()),
+        # are harvested from the cached ctx before every rebuild, and are
+        # seeded into every fresh ctx (_build_lower_ctx_uncached).
+        self._temp_do_trip_counter: int = 0
+        self._temp_char_ret_counter: int = 0
+
+    def _harvest_lctx_counters(self) -> None:
+        """Copy the cached ctx's temp counters back to the pass authority.
+
+        Call before discarding/rebuilding the cached LowerContext so a fresh
+        ctx (e.g. for an ENTRY label-copy phase) continues the sequence instead
+        of restarting at 1 inside the same generated function.
+        """
+        if self._lctx_cache is not None:
+            self._temp_do_trip_counter = self._lctx_cache.do_trip_counter
+            self._temp_char_ret_counter = self._lctx_cache.char_ret_temp_counter
+
     def _invalidate_lctx(self) -> None:
         """Discard the per-unit LowerContext cache.
 
@@ -328,6 +352,7 @@ class LowerToCppIRPass(Pass):
         params, ENTRY names, ...) changes, so the next _build_lower_ctx
         rebuilds with the fresh context.
         """
+        self._harvest_lctx_counters()
         self._lctx_cache = None
         self._lctx_cache_dirty = False
 
@@ -337,6 +362,7 @@ class LowerToCppIRPass(Pass):
         """Return the LowerContext for the current unit, cached per unit."""
         if self._lctx_cache is not None and not self._lctx_cache_dirty:
             return self._lctx_cache
+        self._harvest_lctx_counters()  # a dirty cache still owns counter state
         ctx = self._build_lower_ctx_uncached()
         self._lctx_cache = ctx
         self._lctx_cache_dirty = False
@@ -417,6 +443,13 @@ class LowerToCppIRPass(Pass):
             assumed_char_returns=ctx_pass.assumed_char_returns,
             array_result_functions=ctx_pass.array_result_functions or set(),
             array_result_shapes=ctx_pass.array_result_shapes or {},
+            # Seed the synthesized-temp counters from the pass authority (see
+            # the field comment on _temp_do_trip_counter / _temp_char_ret_counter):
+            # every fresh ctx continues the run-wide monotonic sequence, so
+            # temps stay unique across ctx rebuilds within one generated
+            # function (audit round 5 — ENTRY body + label-copy tail).
+            do_trip_counter=self._temp_do_trip_counter,
+            char_ret_temp_counter=self._temp_char_ret_counter,
         )
 
     def _current_unit_equiv_groups(self, ctx_pass) -> list:
@@ -578,6 +611,10 @@ class LowerToCppIRPass(Pass):
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         self._ctx = ctx  # preserved for _build_lower_ctx
+        # Reset the synthesized-temp counter authority: fresh run → fresh
+        # monotonic sequence (see the _temp_* field comments).
+        self._temp_do_trip_counter = 0
+        self._temp_char_ret_counter = 0
 
         # ── Direct HIR lowering (ONLY path) ──
         hir_units = ctx.hir_units or None

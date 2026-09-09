@@ -90,16 +90,20 @@ class LowerContext:
     # (_lower_body / _lower_hir_body) flush these as
     # [temp_decl, call_stmt] immediately before the enclosing statement.
     pending_char_ret: List[Tuple[str, Any, Any, Optional[Any]]] = field(default_factory=list)
-    char_ret_temp_counter: int = 0  # per-unit counter for unique temp names
+    char_ret_temp_counter: int = 0  # snapshot of the pass-level counter (see
+                                    # LowerToCppIRPass._temp_char_ret_counter)
 
     # ── Counted-DO trip-count temporaries ──
-    # Per-unit monotonic counter for the synthesized temps a runtime-step
-    # counted DO lowers to (_do_step_/_do_trip_/_do_it_<n>).  A content-derived
-    # name is wrong: two DISTINCT DO statements with identical control would
-    # share one <n>, and dedup_cpp_var_decls (one Fortran function scope)
-    # drops the second statement's declarations while its for-header still
-    # references them in a sibling C++ scope (NASTRAN fbs2 DO 15 vs DO 55 —
-    # audit round-4 corrective).  Sibling of char_ret_temp_counter.
+    # Snapshot of the pass-level _do_step_/_do_trip_/_do_it_<n> counter
+    # (LowerToCppIRPass._temp_do_trip_counter).  A content-derived name is
+    # wrong: two DISTINCT DO statements with identical control would share one
+    # <n>, and dedup_cpp_var_decls (one Fortran function scope) drops the
+    # second statement's declarations while its for-header still references
+    # them in a sibling C++ scope (NASTRAN fbs2 DO 15 vs DO 55 — audit round-4
+    # corrective).  The counter lives on the PASS (not here) because
+    # LowerContext is rebuilt at unit/ENTRY/label-copy boundaries — a per-ctx
+    # counter would restart at 1 for each section of one generated entry
+    # function and collide (audit round 5).
     do_trip_counter: int = 0
 
     # ── Alternate return tracking ──

@@ -651,4 +651,4 @@ regression interlude (see round-11.5).
 
 ## Verification (in progress)
 
-Full `regression_test.sh` running at 1b376391.
+Full `regression_test.sh` at 1b376391: **ALL TESTS PASSED (4/4)** — TEST 1 e2e 1484 PASS/0 DIFF/0 FAIL; TEST 2 perf 0 FAIL; TEST 3 NASTRAN origin 3.664s → all-C++ 3.805s (1.038x CPU) PASS(131); TEST 4 MYSTRAN origin 47.070s → all-C++ 47.450s (1.008x CPU) PASS.

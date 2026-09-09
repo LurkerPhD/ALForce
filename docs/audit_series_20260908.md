@@ -543,3 +543,50 @@ inconsistent on the FUNCTION-return side.  Verdict NOT CLEAN.
 Unit suite 822 passed (821 + the new F2-A test).  Both new e2e tests convert,
 compile, and print exactly gfortran's output.  Full `regression_test.sh`
 (4/4) running at f0cf8bb3.
+
+---
+
+# Round 11 (2026-09-09)
+
+Independent audit at abba2b06 (round-11 report) verified F2-A and F1-C
+closed at root cause, but found the F1 raw-write path still form-dependent
+and the new step-write path unguarded to the walker's ascending-only
+semantics.  Verdict NOT CLEAN.
+
+## Findings
+
+- 🔴 C-1 — F1-B sibling: the widened gate still rejects any dim whose upper
+  bound is a parsed HIR expression (`upper_expr`), even compile-time
+  constants (`C(0:2*4+1,...)`, `PARAMETER (NP1=9); C(0:NP1+1,...)`) and
+  runtime automatics (`C(0:N+1,...)`), falling to the whole-ctor-per-element
+  loop → CPP_BUILD_FAIL.  The raw writer's extents are runtime
+  `initializer_list<int>` values, so any non-empty lowerable extent is
+  correct regardless of bound form — the gate judged parser representation,
+  not extent usability (a proxy-fix gap, 铁律 0).
+- 🟡 C-2 — F1-A sibling: round-10 first let a STEP reach the write path, but
+  `_raw_section_walk` only rolled ASCENDING — a gfortran-valid descending
+  ctor slice `C(1, 9:1:-2, 2) = (/1,2,3,4,5/)` was treated as an empty
+  section and silently wrote nothing (all zeros).  Pre-round-10 it crashed
+  loudly (E030); post-round-10 it silently miscompiled.
+- 🟢 C-3 / C-4 — stale comments (array_v2.h "strided writes NOT supported"
+  now false; stmt_hir gate comment misdescribed which locals fall through).
+
+## Fixes (this round)
+
+- Tests first (`3f7f783b`): slice_ctor_rank3_exprdim.f,
+  slice_ctor_rank3_parambound.f, slice_ctor_rank3_descstep.f (all fail at
+  HEAD).
+- Fix (`e6f891a9`):
+  - stmt_hir: drop the `_dims_ok` form gate in
+    `_lower_single_range_ctor_raw_write`; the deferred/dummy branch above it
+    already routes runtime-only extents to `.extent()/.lbound()`, and any
+    non-deferred local has usable extent strings.  Comment updated (C-4).
+  - array_v2: `_raw_section_walk` supports NEGATIVE strides — the
+    empty-section test and the odometer carry/reset follow the stride's own
+    direction.  Comment updated (C-3).
+
+## Verification (in progress)
+
+All 6 slice_ctor_rank3* e2e pass across i4/i8 × gfortran/ifort (new expr/
+param/descstep + round-9/10 step/lb0/mixed).  Full `regression_test.sh`
+(4/4) running at e6f891a9.

@@ -742,3 +742,37 @@ NASTRAN C++ 3.837s / Fortran 3.663s = 1.048x; MYSTRAN C++ 47.432s / Fortran
   systemic_refactor_design.md.
 - root#2 Change 2: unify 6 duplicated (hi-lo)/step+1 count sites into a
   direction-aware slice_count helper.  Pure refactor, no visible bug.
+
+---
+
+# Round 14 — independent audit + finding fixes (2026-09-10)
+
+Round-14 audit (HEAD cd2e4665) VERDICT NOT CLEAN: 0 🔴, 3 🟡, 1 🟢.  The 8
+round-13.5 commits individually sound; findings were completion work.
+
+## Fixes (all test-first, regression 4/4 PASS after)
+- **F2** (`ea566bfb`): src/cpp_ir/blockdata.py duplicate type_size/cpp_type
+  tables deleted → new single authority type_mapping.fortran_scalar_cpp_name;
+  DOUBLE COMPLEX 4→16 drift fixed. Unit 847 passed.
+- **F1** (`ec72a479` test + `c2054b64` fix): 1-D + rank>=2 raw_array_slice READ
+  direction-aware (descending section read silently empty). Mirrors
+  slice_stride; multi-dim read dispatches to _raw_section_walk_desc. Mixed
+  multi-file e2e tests/e2e_multi/mod_array_desc_read/. i4/gfortran 1448 PASS.
+- **F3** (`c55adb20` test + `364642bd` fix): nameless BLOCK DATA never entered a
+  per-unit symbol scope (hu.name==""), so kinded type decls fell to global and
+  the COMMON branch overwrote f2c_i8 with an implicit 4-byte symbol → 8-byte
+  block. Fix: _scope_name_for(hu) gives nameless units a synthetic _f2c_unnamed_
+  unit_N scope; BLOCK_DATA enters scope unconditionally. i4 1450 / i8 1449 PASS.
+
+## Final regression (round-14 fixes stacked): ALL TESTS PASSED (4/4)
+NASTRAN C++ 3.803s / Fortran 3.639s = 1.045x; MYSTRAN C++ 47.345s / Fortran
+46.868s = 1.010x (parity — F1 runtime change no corpus perf regression).
+One transient gap_unf_cpp_write_clobbers_fortran_variant DIFF (i4_ifort) in the
+first gate run was a false positive — isolated rerun PASS, full rerun PASS.
+
+## Flagged for round-15 (pre-existing, from F3 subagent)
+A DOUBLE COMPLEX literal in a DATA statement does not emit valid C++:
+init_value_expr (src/cpp_ir/blockdata.py) renders the complex pair as a Python
+repr, producing uncompilable code.  Parser represents DATA complex-literal parts
+as plain strings while assignment complex literals get proper Literal sub-nodes.
+DC BLOCK DATA test is convert-only (structural) because of this.

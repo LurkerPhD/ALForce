@@ -483,4 +483,14 @@ defects in valid-Fortran parsing/lowering, both PRE-EXISTING (git provenance
 
 ### Verification
 
-- gfortran-i4 e2e re-run pending at doc time; full regression after.
+- gfortran-i4 e2e **1473 PASS/0 DIFF**.  Full regression at 57b978a7:
+  **ALL TESTS PASSED (4/4)** — TEST 1 e2e green; TEST 2 perf unchanged;
+  TEST 3 NASTRAN baseline PASS + benchmark PASS; TEST 4 MYSTRAN baseline PASS
+  + benchmark PASS.  Benchmark CPU: NASTRAN 3.658s → 3.548s (**0.97x**),
+  MYSTRAN 46.900s → 48.611s (**1.04x**) — F1/F2 fixes corpus-clean, no perf
+  cost.
+- One transient TEST-1 DIFF (`gap_read_1x_skip_all_specs_variant` [i8_ifort])
+  in the first gate run did NOT recur in the standalone full e2e nor the
+  re-run gate — a read-path parallel-load flake (unrelated to round-9 domains;
+  consistent with the documented read-path syscall/buffering sensitivities),
+  not a code regression.

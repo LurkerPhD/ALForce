@@ -233,3 +233,51 @@ class TestEndToEndFill:
         assert ret is not None and getattr(ret, "name", "") == "f2c_r8", (
             f"IMPLICIT REAL*8 must give FUNCTION g an f2c_r8 return, got "
             f"{ret!r} (caller/callee kind mismatch, audit round 10 F2-A)")
+
+    def test_function_result_clause_types_by_result_var_not_name(self):
+        """A FUNCTION with RESULT(r) is typed by the RESULT variable's implicit
+        type, not the function name's first letter (audit round 12 F2).
+
+        ``FUNCTION IG() RESULT(RES); RES = 2.5`` — 'i' defaults INTEGER but the
+        RESULT name RES is implicitly REAL, and per F2008 12.6.2.2 the function
+        type follows the RESULT variable.  gfortran (with the RESULT visible via
+        an explicit interface) calls IG() as REAL and prints 2.5; deepf2c typed
+        the callee return by the name letter 'i' → f2c_integer, truncating to
+        2.0.  Assert the FUNCTION unit's return type resolves to the RESULT
+        variable's implicit type.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      FUNCTION IG() RESULT(RES)\n"
+            "      RES = 2.5\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        fns = [hu for hu in ctx.hir_units
+               if getattr(hu.kind, "name", "") == "FUNCTION"
+               and hu.name and hu.name.lower() == "ig"]
+        assert len(fns) == 1, f"expected one FUNCTION ig, found {len(fns)}"
+        assert fns[0].result_name == "res", fns[0].result_name
+        ret = getattr(fns[0], "return_type", None)
+        assert ret is not None and getattr(ret, "name", "") == "f2c_real", (
+            f"RESULT(r) must give FUNCTION ig a REAL (f2c_real) return from the "
+            f"RESULT variable, got {ret!r} (name-letter typing, audit round 12 F2)")

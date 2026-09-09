@@ -245,6 +245,13 @@ class CommonLayoutPass(Pass):
             return double_precision_size(flags)
         if ftype in ("COMPLEX",):
             return flags.real_width * 2
+        if ftype in ("DOUBLE COMPLEX",):
+            # 16 bytes (two f2c_dcomplex components of 8) — the same size
+            # type_mapping._SIZE_MAP['DOUBLE COMPLEX'] carries.  Audit round
+            # 12 F7: this arm was missing, so a two-DOUBLE-COMPLEX block was
+            # sized 8 bytes and the runtime common binder (16-byte stride)
+            # overflowed the block by 24 bytes.
+            return 16
         if ftype in ("LOGICAL",):
             return flags.int_width
         if ftype == "CHARACTER":

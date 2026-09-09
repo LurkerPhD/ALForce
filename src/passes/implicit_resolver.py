@@ -197,7 +197,13 @@ class ImplicitResolverPass(Pass):
                 compiler=file_flags.compiler,
             )
             rules, _is_none = collect_implicit_rules(hu)
-            first = hu.name[0].lower()
+            # With a RESULT clause, the function's type follows the RESULT
+            # variable, not the function name (F2008 12.6.2.2): ``FUNCTION
+            # IG() RESULT(RES)`` where RES is implicitly REAL is a REAL
+            # function even though 'i' → INTEGER (audit round 12 F2).
+            # ``hu.result_name`` is the (lowercased) RESULT variable name.
+            type_name = hu.result_name or hu.name
+            first = type_name[0].lower()
             fort_type = rules.get(first, ("REAL", 0))
             hu.return_type = ImplicitResolverPass._fort_str_to_cpp(fort_type,
                                                                    flags)

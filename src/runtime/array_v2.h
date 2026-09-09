@@ -975,15 +975,29 @@ struct arr {
         return {_data.data() + idx, cnt};
     }
 
-    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10
+    // Strided 1D slice: arr.slice_stride({1, 10, 3}) → elements 1, 4, 7, 10;
+    // a descending step ({9, 1, -2}) → 9, 7, 5, 3, 1 (audit round 12 F1).
+    // Walks in the stride's own direction: ascending from s up to e, or a
+    // negative step descending from s down to e.  A wrong-direction section
+    // (e.g. {1, 9, -2} — lo<hi with a negative step) is legal-Fortran EMPTY
+    // and yields zero elements (count clamps to 0).
     template<int M = N, std::enable_if_t<M == 1, int> = 0>
     arr<T, 1> slice_stride(range r) {
         int s = _range_start(r, 0);
         int e = _range_end(r, 0);
-        int cnt = (e - s) / r.step + 1;
+        int st = r.step;
+        if (st == 0) return arr<T, 1>(0);      // degenerate stride — no elements
+        int cnt;
+        if (st > 0) {
+            if (s > e) return arr<T, 1>(0);    // ascending, empty
+            cnt = (e - s) / st + 1;
+        } else {
+            if (s < e) return arr<T, 1>(0);    // descending, empty
+            cnt = (s - e) / (-st) + 1;
+        }
         arr<T, 1> result(cnt);
         int out = 0;
-        for (int i = s; i <= e; i += r.step) {
+        for (int i = s; st > 0 ? i <= e : i >= e; i += st) {
             int flat = i - _lb[0];
             result._data[out++] = _is_view() ? _view_ptr[flat] : _data.data()[flat];
         }

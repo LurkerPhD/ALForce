@@ -94,6 +94,11 @@ class SymbolCollectorPass(Pass):
         self._symbols = ctx.global_symbols
         self._cray_pointer_map = {}
         self._dc = DiagnosticCollector()
+        # Per-unit scope keys for unnamed program units (a BLOCK DATA may be
+        # nameless).  Collected in phase 1 and reused by phase 2's annotate so
+        # both phases resolve the same scope for the same unit.
+        self._scope_keys: Dict[int, str] = {}
+        self._unnamed_unit_count = 0
 
         for hu in ctx.hir_units:
             file_flags = flags_for_file(ctx, hu.file_id)
@@ -141,7 +146,7 @@ class SymbolCollectorPass(Pass):
 
         def _annotate(hu, inherited=None, host_name=None) -> None:
             self._symbols.set_current_unit(
-                hu.name.lower() if hu.name else None, host_name=host_name)
+                self._scope_name_for(hu), host_name=host_name)
             imported = _use_imported_local_names(hu, inherited)
             self._annotate_unit_usage(hu, imported)
             for child in getattr(hu, 'contains', []):
@@ -340,6 +345,33 @@ class SymbolCollectorPass(Pass):
                         extents = [str(d.upper) if d.upper else "0" for d in hdims]
                         sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
 
+    def _scope_name_for(self, hu) -> str:
+        """The symbol-scope key for one HIR program unit.
+
+        Named units scope under their lowercased name.  An unnamed unit — in
+        practice only BLOCK DATA, which Fortran allows to be nameless (a
+        nameless main program is normalized to ``implied_program`` by the
+        parser) — scopes under a synthetic key so its declarations land in
+        its OWN scope.  Without a scope a nameless BLOCK DATA unit would
+        collect its type declarations into whatever scope the previous unit
+        left current (or the global scope when it is the first unit), and the
+        COMMON branch would then clobber the authoritative merged member type
+        (e.g. ``INTEGER*8 I8`` → ``f2c_i8``) with the implicit type — the
+        exact failure per-unit scopes exist to prevent, unreachable by a unit
+        with no name.  The synthetic key starts with ``_`` (not a legal
+        Fortran identifier start), so it cannot collide with a real unit
+        name; the leading underscore also distinguishes it from
+        ``implied_program``.
+        """
+        if hu.name:
+            return hu.name.lower()
+        key = self._scope_keys.get(id(hu))
+        if key is None:
+            self._unnamed_unit_count += 1
+            key = f"_f2c_unnamed_unit_{self._unnamed_unit_count}"
+            self._scope_keys[id(hu)] = key
+        return key
+
     def _collect_from_hir_unit(self, hu, flags: TypeMappingFlags) -> None:
         """Collect symbols from a single HIR unit."""
         uname = hu.name.lower() if hu.name else ""
@@ -353,11 +385,15 @@ class SymbolCollectorPass(Pass):
         # too: its type declarations (e.g. ``CHARACTER UFM*23`` before
         # ``COMMON /XMSSG/ UFM``) must land in its OWN scope, not the global
         # one — otherwise the COMMON branch clobbers the authoritative
-        # merged member type with the implicit type.
-        if uname and hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
-                                 HirUnitKind.PROGRAM, HirUnitKind.MODULE,
-                                 HirUnitKind.BLOCK_DATA):
-            self._symbols.enter_scope(uname)
+        # merged member type with the implicit type.  This applies to
+        # NAMELESS BLOCK DATA as well, which enters a synthetic scope
+        # (``_scope_name_for``): the ``uname and`` guard below would otherwise
+        # skip it, dropping its declarations into the previous unit's scope
+        # (position-dependent pollution) or the global scope.
+        if hu.kind in (HirUnitKind.SUBROUTINE, HirUnitKind.FUNCTION,
+                       HirUnitKind.PROGRAM, HirUnitKind.MODULE,
+                       HirUnitKind.BLOCK_DATA):
+            self._symbols.enter_scope(self._scope_name_for(hu))
 
         # ── Register unit symbols ──
         self._register_unit_symbols(hu, uname)

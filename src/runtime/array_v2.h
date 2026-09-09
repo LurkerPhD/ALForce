@@ -1608,6 +1608,33 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = src(++out); });
 }
+// Strided section source (a stepped single-range write like
+// ``c(1, 1:9:2, 2) = (/1,2,3,4,5/)``): threads the per-dim step list so the
+// column-major walk visits every `step`th element of the ranged dim.
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  const arr<T, 1>& src) {
+    int out = 0;
+    _raw_section_walk(base, extents, lb, lo, hi, step,
+                      [&](T& v) { v = src(++out); });
+}
+// Strided section + initializer-list source.
+template<typename T>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  std::initializer_list<T> il) {
+    arr<T, 1> src(il);
+    int out = 0;
+    _raw_section_walk(base, extents, lb, lo, hi, step,
+                      [&](T& v) { v = src(++out); });
+}
 template<typename T, typename S>
 inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
                                   std::initializer_list<int> lb,

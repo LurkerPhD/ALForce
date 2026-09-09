@@ -13,7 +13,7 @@ from typing import Dict, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppStringType,
+    CppType, CppFundamentalType,
 )
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, int_type_name
 from src.ast_nodes import FortranType
@@ -28,7 +28,6 @@ from src.hir.nodes import (
     HirImpliedDo, HirSymbol,
 )
 from src.hir.implicit import (
-    _DEFAULT_IMPLICIT,
     collect_implicit_rules,
 )
 from src.intrinsics import intrinsic_module_entity
@@ -176,7 +175,16 @@ class ImplicitResolverPass(Pass):
 
     @staticmethod
     def _resolve_function_return_types(h_units, ctx) -> None:
-        """Resolve FUNCTION return types using IMPLICIT rules (I-N etc.)."""
+        """Resolve FUNCTION return types using IMPLICIT rules (I-N etc.).
+
+        A FUNCTION's return type is set by the unit's OWN implicit rules —
+        an ``IMPLICIT REAL*8 (A-H,O-Z)`` in the function's body must give
+        it an r8 return.  Round-9 F2 threaded the kind into per-unit rules
+        for VARIABLES; this is the sibling FUNCTION-return consumer (audit
+        round-10 F2-A).  It reads the same ``collect_implicit_rules`` walk
+        as the variable path and delegates to ``_fort_str_to_cpp`` so a
+        kind-typed rule is never silently demoted.
+        """
         for hu in h_units:
             if hu.kind.name != 'FUNCTION' or hu.return_type is not None \
                     or not hu.name:
@@ -188,30 +196,11 @@ class ImplicitResolverPass(Pass):
                 name_suffix=ctx.name_suffix,
                 compiler=file_flags.compiler,
             )
+            rules, _is_none = collect_implicit_rules(hu)
             first = hu.name[0].lower()
-            _rule_t = _DEFAULT_IMPLICIT.get(first, ("REAL", 0))
-            ft = _rule_t[0] if isinstance(_rule_t, tuple) else _rule_t
-            if ft == "INTEGER":
-                hu.return_type = CppFundamentalType(F2C_INTEGER_CTOR,
-                                                    flags.int_width)
-            elif ft == "REAL":
-                hu.return_type = CppFundamentalType(F2C_REAL_CTOR,
-                                                    flags.real_width)
-            elif ft == "COMPLEX":
-                # Bare COMPLEX follows the real width (single source of truth
-                # in src/type_mapping.py).
-                hu.return_type = fortran_to_cpp_type(
-                    FortranType.from_decl("COMPLEX", 0, 0), flags)
-            elif ft in ("DOUBLE PRECISION", "DOUBLE"):
-                hu.return_type = CppFundamentalType(F2C_DOUBLE_CTOR, 8)
-            elif ft == "LOGICAL":
-                hu.return_type = CppFundamentalType(F2C_LOGICAL_CTOR,
-                                                    flags.int_width)
-            elif ft.startswith("CHARACTER"):
-                hu.return_type = CppStringType(length=1)
-            else:
-                hu.return_type = CppFundamentalType(F2C_REAL_CTOR,
-                                                    flags.real_width)
+            fort_type = rules.get(first, ("REAL", 0))
+            hu.return_type = ImplicitResolverPass._fort_str_to_cpp(fort_type,
+                                                                   flags)
 
     def _resolve_hir_unit(self, hu,
                            result: Dict[tuple, Dict[str, CppType]],

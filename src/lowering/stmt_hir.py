@@ -1054,7 +1054,6 @@ def _lower_single_range_ctor_raw_write(
         lbs = list(ext_cat.lower_bounds or (["1"] * len(extents)))
         base = CppVariableRef(name=ext_info["name"],
                               module_name=ext_info["module"])
-        _static_extents = all(str(e) for e in extents)
     else:
         _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
         if not isinstance(_ct, _CAT) or not _ct.extents:
@@ -1066,25 +1065,43 @@ def _lower_single_range_ctor_raw_write(
         _deferred = bool(sym is not None
                          and (sym.is_allocatable or sym.is_f90_pointer
                               or sym.is_dummy))
-        if not _deferred and not _arr_extents_constant_nonzero(_ct):
-            return None
+        if not _deferred:
+            # Non-deferred local: gate on the DECLARED dimensions being
+            # literal-bounded (a const array — C(10,10,10) or C(0:9,0:9,0:9)),
+            # not on the extent string being a plain digit literal.  The
+            # latter wrongly excluded literal-bound expressions like
+            # (9)-(0)+1, which ARE compile-time constant and drive the raw
+            # walk correctly (audit round 10 F1-B).  A runtime-bound local
+            # (work(ncol), extent "ncol") has no literal dims and falls
+            # through to the generic loop.
+            _dims_ok = True
+            for _d in (getattr(sym, 'dimensions', None) or []):
+                _up = getattr(_d, 'upper', None)
+                _upx = getattr(_d, 'upper_expr', None)
+                if _up is None and _upx is not None:
+                    _dims_ok = False
+                    break
+            if not _dims_ok:
+                return None
         extents = list(_ct.extents)
         lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
         if _deferred:
             _dimn = len(extents)
             extents = [f"{tgt_name}.extent({d + 1})" for d in range(_dimn)]
             lbs = [f"{tgt_name}.lbound({d + 1})" for d in range(_dimn)]
-            _static_extents = False
-        else:
-            _static_extents = all(str(e) for e in extents)
         base = CppMethodCall(
             target=CppVariableRef(name=tgt_name), method="data")
     if not extents:
         return None
 
-    (ri, (lo_expr, hi_expr)) = range_indices[0]
+    # The ranged-dim index is [lo, hi] or [lo, hi, step] (a stepped section).
+    (ri, _ridx) = range_indices[0]
+    lo_expr = _ridx[0] if _ridx else None
+    hi_expr = _ridx[1] if len(_ridx) > 1 else None
+    step_expr = _ridx[2] if len(_ridx) > 2 else None
     los: List[str] = []
     his: List[str] = []
+    steps: List[str] = []
     for d, idx in enumerate(tgt.indices):
         if d == ri:
             lo_s = "1"
@@ -1101,12 +1118,19 @@ def _lower_single_range_ctor_raw_write(
                 hi_s = f"({extents[d]})+({lo_s})-1"
             los.append(lo_s)
             his.append(hi_s)
+            st_s = "1"
+            if step_expr is not None:
+                se = lower_expr(step_expr, ctx)
+                if se is not None and not is_one_literal(se):
+                    st_s = se.render() if hasattr(se, 'render') else str(se)
+            steps.append(st_s)
         else:
             # Scalar dimension fixed at its own value: lo == hi == the index.
             ie = lower_expr(idx, ctx)
             ss = ie.render() if ie else "1"
             los.append(ss)
             his.append(ss)
+            steps.append("1")
     # Constructor element list → C++ initializer list (the runtime overload
     # materializes a positional 1-D arr from it).
     from src.hir.nodes import HirImpliedDo
@@ -1124,14 +1148,20 @@ def _lower_single_range_ctor_raw_write(
         if le is None:
             return None
         val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    # A stepped section (any step != 1 on the ranged dim) needs the step list
+    # threaded (the runtime's 7-arg overload); a unit-step section omits it.
+    _stepped = any(s != "1" for s in steps)
+    call_args = [base,
+                 CppLiteral(value="{" + ", ".join(extents) + "}"),
+                 CppLiteral(value="{" + ", ".join(lbs) + "}"),
+                 CppLiteral(value="{" + ", ".join(los) + "}"),
+                 CppLiteral(value="{" + ", ".join(his) + "}")]
+    if _stepped:
+        call_args.append(CppLiteral(
+            value="{" + ", ".join(steps) + "}"))
+    call_args.append(CppLiteral(value="{" + ", ".join(val_strs) + "}"))
     return [CppExprStmt(expr_obj=CppFunctionCall(
-        name=_rn("raw_array_slice_write"),
-        args=[base,
-              CppLiteral(value="{" + ", ".join(extents) + "}"),
-              CppLiteral(value="{" + ", ".join(lbs) + "}"),
-              CppLiteral(value="{" + ", ".join(los) + "}"),
-              CppLiteral(value="{" + ", ".join(his) + "}"),
-              CppLiteral(value="{" + ", ".join(val_strs) + "}")]))]
+        name=_rn("raw_array_slice_write"), args=call_args))]
 
 
 def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:

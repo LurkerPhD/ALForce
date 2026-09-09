@@ -10,7 +10,7 @@ re-implemented per layer (AGENTS Rule #8).
 """
 
 from __future__ import annotations
-from typing import Optional, Set
+from typing import Optional
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp,

@@ -12,7 +12,7 @@ arguments.
 from __future__ import annotations
 from src.cpp_ir.nodes import CppParam, CppReturn
 from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, is_void_cpp_type,
+    CppFundamentalType, CppStringType, is_void_cpp_type,
 )
 from src.abi.mangle import safe_ident
 from src.abi.calling import (

@@ -19,12 +19,10 @@ before ``f(x) = ...``), so we do NOT require the name to be undeclared.
 
 After this pass:
   - Affected HirAssignment nodes have ``is_stmt_func = True``
-  - statement function names are marked ``is_stmt_func`` on unit-scope
-    symbols and collected per-unit during lowering (self._stmt_func_names)
   - Each statement function name is registered as a symbol with
     ``is_stmt_func=True`` and ``stmt_func_params`` (audit finding #3), so the
     function's category and dummy-argument list are queryable from the symbol
-    table instead of only a sidecar set.
+    table (no separate collection during lowering).
 """
 
 from __future__ import annotations

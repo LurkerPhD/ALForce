@@ -1258,14 +1258,6 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
             _lexpr = lower_expr(_aref, ctx)
             if _lexpr is None:
                 continue
-            # const type must match the array element type (f2c_real for
-            # default REAL in -i4, f2c_r8 in r8 builds) — hardcoding f2c_r8
-            # widened float reads and broke float-typed assignments.
-            # Element type from the HIR array ref's resolved semantic type
-            # (unwrapped from the array type to its element) — lower_expr's
-            # cpp_type on a scalar access is often unset at this point.
-            from src.cpp_ir.cpp_types import CppArrayType
-            _at = getattr(_aref, 'cpp_type', None)
             pre.append(CppVarDecl(
                 name=_name,
                 type=CppFundamentalType("auto", 0),

@@ -22,7 +22,6 @@ from src.cpp_ir.cpp_types import (
     CppFundamentalType,
     CppArrayType,
     CppStringType,
-    CppPointerType,
     CppNamedType,
 )
 

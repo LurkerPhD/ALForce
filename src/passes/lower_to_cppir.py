@@ -1753,7 +1753,7 @@ class LowerToCppIRPass(Pass):
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope."""
         if not equiv_groups:
             return body, set()
-        from src.lowering.equiv_hir import emit_equiv_aliases, is_equiv_buffer_name, \
+        from src.lowering.equiv_hir import emit_equiv_aliases, \
             _common_anchored_names
         _, static_data_inited = emit_equiv_aliases(
             body, equiv_groups, declared,
@@ -3261,7 +3261,6 @@ class LowerToCppIRPass(Pass):
             self._collect_data_stmt(stmt, hu, ctx)
 
         # ── Delegate to stmt_hir ──
-        flow_info = getattr(self, '_unit_flow', {}) or {}
         do_flow_by_key = getattr(self, '_do_flow_by_key', {}) or {}
         return _lower_stmt(stmt, hu, self._build_lower_ctx(), declared,
                           call_lowerer=_lower_call, flow_info=do_flow_by_key)

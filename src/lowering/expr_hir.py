@@ -1756,9 +1756,41 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
                                hi=hi, step=step, is_char_array=True,
                                raw_array_elem=raw_elem,
                                raw_array_lb=raw_lb)
+    # Numeric (non-character) 1-D array section in a READ/VALUE context:
+    # resolve a bare ':' lower bound and an open-ended upper bound from the
+    # array's DECLARED dims, mirroring the rank>=2 expression path (round-12
+    # F5).  A fabricated lo=1 on A(0:9) read rows 1..hi, dropping row 0, and
+    # A(5:) with hi None rendered the WHOLE array (audit round 13 R13-D4).
+    if not is_char and not is_char_arr and sym is not None \
+            and getattr(sym, 'is_array', False):
+        dims = getattr(sym, 'dimensions', None) or []
+        if dims:
+            d0 = dims[0]
+            if lo is None and getattr(d0, 'lower', None) is not None:
+                lo = CppLiteral(value=str(d0.lower))
+            if hi is None:
+                up = getattr(d0, 'upper', None)
+                if up is not None:
+                    hi = CppLiteral(value=str(up))
+                elif getattr(d0, 'dim_expr', None) in (":", "*"):
+                    # Deferred: full-range marker 0 (runtime lbound/ubound).
+                    hi = CppLiteral(value="0")
+                    if lo is None:
+                        lo = CppLiteral(value="0")
+    # Numeric (non-CHARACTER) array slice: the base element type is not a
+    # string, so this is a numeric/logical array SECTION value (R13-D4).
+    # ``numeric_slice`` marks it for the renderer's open-ended-A(lo:) guard
+    # (never emit the bare whole array) and for ``_lower_intrinsic_call``'s
+    # ``.to_arr()`` materialization when the section is an array-intrinsic
+    # argument (SUM(A(1:5)) must bind ``const arr<T,1>&``).  Character arrays
+    # keep ``numeric_slice=False`` (their consumers expect the .slice()
+    # write-handle / character section semantics); bare-C raw arrays render
+    # through ``raw_array_slice`` (already returns an arr), so the flag is
+    # inert there.
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                            hi=hi, step=step, is_char_array=True,
+                           numeric_slice=(not is_char and not is_char_arr),
                            raw_array_elem=raw_elem,
                            raw_array_lb=raw_lb)
 
@@ -2529,6 +2561,24 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
                 present_args.append(args_exprs[i])
         return CppFunctionCall(name=c_name, args=present_args, is_intrinsic=True)
 
+    # A numeric 1-D array SECTION argument (SUM(A(1:5)), MAXVAL(A(2:)),
+    # DOT_PRODUCT(A(1:5), B), ...) lowers to a CppSubstringRef whose render
+    # is a slice_proxy — the aliasing section handle that WRITE/READ/call
+    # actuals use.  The runtime array intrinsics take ``const arr<T,1>&``,
+    # which slice_proxy cannot bind (template deduction does not consider
+    # user conversions), so a bare section argument FAILED TO COMPILE
+    # (audit round-13 R13-D4 #1).  Materialize an OWNING 1-based arr via the
+    # runtime ``.to_arr()`` — the same materialization the whole-array
+    # assignment / matmul machinery already performs — generically over every
+    # intrinsic (keyed on the OPERAND being a numeric slice, never the
+    # intrinsic name, so SUM/DOT_PRODUCT/MAXLOC/... stay uniform).  A strided
+    # section already renders ``.slice_stride`` (owning arr) and a bare-C-array
+    # raw slice already returns an arr, so ``.to_arr()`` is harmless for them
+    # (arr::to_arr returns itself); only the bounded/whole slice_proxy form
+    # actually copies.
+    for _i, _ae in enumerate(args_exprs):
+        if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice:
+            args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
     if c_name:
         # Rank-generic RESHAPE: derive the result rank R from the
         # compile-time SHAPE literal length (CppInitializerList), so the

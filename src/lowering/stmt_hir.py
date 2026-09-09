@@ -627,6 +627,19 @@ def _resolve_numeric_slice_bounds(tgt, sym, ctx, lo_s, hi_s):
                 and str(tgt.step.value) in ("1", "1.0")
             if not _one:
                 step_s = _step_str
+    # A bare ':' LOWER bound (A(:hi), A(:) on a non-1-lb array) resolves to
+    # the array's declared lower bound, not the fabricated 1 the caller
+    # defaulted to (audit round 13 R13-D4 write side / round-12 F5 read side).
+    if getattr(tgt, "start", None) is None and sym is not None:
+        dims = getattr(sym, "dimensions", None) or []
+        if dims:
+            d0 = dims[0]
+            if getattr(d0, "lower", None) is not None:
+                lo_s = str(d0.lower)
+            elif getattr(d0, "lower_expr", None) is not None:
+                _le = lower_expr(d0.lower_expr, ctx)
+                if _le is not None:
+                    lo_s = _le.render() if hasattr(_le, 'render') else str(_le)
     # Open-ended numeric section (A(lo:)): resolve hi from the declared dim.
     if getattr(tgt, "end", None) is None and sym is not None:
         dims = getattr(sym, "dimensions", None) or []

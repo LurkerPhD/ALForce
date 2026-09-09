@@ -92,6 +92,16 @@ class LowerContext:
     pending_char_ret: List[Tuple[str, Any, Any, Optional[Any]]] = field(default_factory=list)
     char_ret_temp_counter: int = 0  # per-unit counter for unique temp names
 
+    # ── Counted-DO trip-count temporaries ──
+    # Per-unit monotonic counter for the synthesized temps a runtime-step
+    # counted DO lowers to (_do_step_/_do_trip_/_do_it_<n>).  A content-derived
+    # name is wrong: two DISTINCT DO statements with identical control would
+    # share one <n>, and dedup_cpp_var_decls (one Fortran function scope)
+    # drops the second statement's declarations while its for-header still
+    # references them in a sibling C++ scope (NASTRAN fbs2 DO 15 vs DO 55 —
+    # audit round-4 corrective).  Sibling of char_ret_temp_counter.
+    do_trip_counter: int = 0
+
     # ── Alternate return tracking ──
     has_alt_return: bool = False  # subroutine uses RETURN N (alt return mechanism)
 

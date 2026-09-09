@@ -2119,7 +2119,11 @@ def _lower_counted_do_tripcount(stmt, ctx, body, var, start_s, end_s, step_s,
     after a normal exit it holds ``start + trip*step``, matching gfortran's
     post-loop value for the fixed-at-entry trip count.
     """
-    uniq = abs(hash((var, start_s, end_s, step_s))) % 100000
+    # Per-DO-statement unique suffix (per-unit monotonic counter, NOT a hash
+    # of the control content — two distinct DOs with identical control must
+    # not share one temp namespace; see dostep_samecontent_siblings.f).
+    ctx.do_trip_counter += 1
+    uniq = ctx.do_trip_counter
     step_n = f"_do_step_{uniq}"
     trip_n = f"_do_trip_{uniq}"
     it_n = f"_do_it_{uniq}"

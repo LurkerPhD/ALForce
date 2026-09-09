@@ -494,3 +494,52 @@ defects in valid-Fortran parsing/lowering, both PRE-EXISTING (git provenance
   re-run gate — a read-path parallel-load flake (unrelated to round-9 domains;
   consistent with the documented read-path syscall/buffering sensitivities),
   not a code regression.
+
+---
+
+# Round 10 (2026-09-09)
+
+Independent audit (round-10 report) at 97a16a10 verified round-9 F1/F2
+mechanics but found the F1 raw-write path incomplete and the F2 change
+inconsistent on the FUNCTION-return side.  Verdict NOT CLEAN.
+
+## Findings
+
+- 🔴 F1-A — stepped rank>=3 ctor-slice write CRASHES (round-9 F1 fix
+  destructured `[lo,hi]` but the range index is 3-element `[lo,hi,step]`
+  → E030 at HEAD).
+- 🔴 F1-B — non-1-lb rank>=3 ctor-slice falls to a whole-ctor-per-element
+  loop (CPP_BUILD_FAIL); raw path gated on plain-digit extent strings,
+  rejected the constant extent `(9)-(0)+1`.
+- 🔴 F2-A — FUNCTION return type under per-unit IMPLICIT *KIND still
+  demoted: `_resolve_function_return_types` read only `_DEFAULT_IMPLICIT`,
+  never the unit's own rules.  Round-9 F2 made the CALLER variable f2c_r8
+  but the CALLEE function return stayed f2c_real — a caller/callee kind
+  mismatch introduced by the round-9 change.
+- 🟢 F1-C — dead `_static_extents` local (铁律 14).
+- 🟡 F2-B — pre-existing module IMPLICIT not propagated to CONTAINS children
+  (host association); out of round-9 scope, deferred.
+
+## Fixes (this round)
+
+- Tests first (`9a22e0fd`): `slice_ctor_rank3_step.f`, `slice_ctor_rank3_lb0.f`
+  (both CPP_BUILD_FAIL/crash at HEAD), unit test
+  `test_implicit_real8_kind_resolves_function_return_to_r8` (fails at HEAD).
+- Fix (`f0cf8bb3`):
+  - `stmt_hir.py` `_lower_single_range_ctor_raw_write` threads per-dim
+    `[lo,hi,step]` into the runtime walker (was E030 on the 3-element range);
+    the constant-extent gate relaxes to literal-bounded dims so a non-1-lb
+    local uses the raw writer; dead `_static_extents` local removed (F1-C).
+  - `array_v2.h` `raw_array_slice_write` gains step-taking + lower-bound
+    overloads.
+  - `implicit_resolver.py` `_resolve_function_return_types` now consults the
+    unit's OWN rules via `collect_implicit_rules` and delegates to
+    `_fort_str_to_cpp` — a FUNCTION under `IMPLICIT REAL*8` keeps an f2c_r8
+    return (was demoted f2c_real); the hand-rolled type branch and its now-dead
+    imports (`_DEFAULT_IMPLICIT`, `CppStringType`) are removed (铁律 14).
+
+## Verification (in progress)
+
+Unit suite 822 passed (821 + the new F2-A test).  Both new e2e tests convert,
+compile, and print exactly gfortran's output.  Full `regression_test.sh`
+(4/4) running at f0cf8bb3.

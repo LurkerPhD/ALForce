@@ -315,3 +315,18 @@ counters, so the new run's first harvest is a no-op — the reset contract
 - A2-A7 + Part C re-confirmations: CONTAINS/ENTRY separate-scope safety,
   within-run determinism (PYTHONHASHSEED-invariant), char_ret consumers sound,
   no new rule violations, deferrals (unit_external, P1-1) stand.
+
+---
+
+## Base correction (user-directed)
+
+`refactor` was originally branched from LOCAL `master` (`dd13bf58`), which
+carried 6 UNPUSHED perf commits (`652c67af`…`dd13bf58`) ahead of
+`origin/master` (`92cde5b4`, verified live via `git ls-remote`).  The user
+directed a rebase onto `origin/master`: `git rebase --onto origin/master
+dd13bf58 refactor` replayed the 19 audit commits (rounds 1-6) onto the true
+remote base and dropped the 6 local-only perf commits from the branch's
+ancestry (they remain on local `master` — nothing lost).  Backup branch:
+`refactor_pre_rebase_7e97c9cc`.  Full regression re-run after rebase is
+mandatory (the perf commits were present in every prior green run's working
+tree).

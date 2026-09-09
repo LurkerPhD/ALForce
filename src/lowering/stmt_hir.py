@@ -6,6 +6,7 @@ All functions are pure — state is passed via parameters.
 """
 
 from __future__ import annotations
+import re
 from typing import Dict, List, Optional, Any
 
 from src.cpp_ir.nodes import (
@@ -662,6 +663,77 @@ def _resolve_numeric_slice_bounds(tgt, sym, ctx, lo_s, hi_s):
     return lo_s, hi_s, step_s
 
 
+# ─────────────────────────────────────────────────────────────────────
+# Rendered-step direction classification (system root cause #2 Change 3).
+#
+# The section-write loops below used to pick their direction with
+# ``str(step_s).startswith("-")``.  A RUNTIME step variable renders as its
+# bare name (``A(9:1:B)`` → step_s "b"), which startswith misreads as
+# ascending — emitting ``for (_lv_st = 9; _lv_st <= 1; _lv_st += b)``: zero
+# iterations for the negative b, a silent all-zeros write where gfortran
+# writes 9,7,5,3,1.  Direction is now classified into a static sign (only a
+# literal has one) vs a runtime sign, and a runtime step lowers to a
+# runtime direction condition (ternary on the step's sign) instead of a
+# fixed comparison operator.  Literal steps keep the static comparison —
+# codegen for the hot literal-step loops is unchanged.
+# ─────────────────────────────────────────────────────────────────────
+def _step_sign_class(step_s) -> str:
+    """Classify a rendered slice/DO step string's direction.
+
+    Returns "neg", "pos" or "runtime":
+      - "neg": statically a NEGATIVE literal (``-2``, ``(-2)``, ``-2.0``).
+      - "pos": statically a POSITIVE literal (``2``, ``2.0``, ``+2``).
+      - "runtime": the sign cannot be fixed at compile time (``b``,
+        ``k - 3``, ``2*k - 1``, ``-k``) — direction must be decided at
+        runtime, not by a static comparison operator.
+
+    Only a PURE numeric literal has a statically-known sign; anything
+    carrying a variable or an operator is runtime even when it starts with a
+    digit (``2*k-1``) or a minus (``-k``).  Fully-enclosing parentheses are
+    peeled first, so ``( -2 )`` and ``(-2)`` classify like ``-2``.
+    """
+    if step_s is None:
+        return "pos"        # default unity stride — always ascending
+    s = str(step_s).strip()
+    while len(s) >= 2 and s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    if not s:
+        return "runtime"
+    compact = re.sub(r"\s+", "", s)          # "- 2" ≡ "-2"
+    if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", compact):
+        return "neg" if compact.startswith("-") else "pos"
+    if compact.startswith("-(") and compact.endswith(")"):
+        inner = compact[2:-1]                # "-(2)" ≡ "-2"
+        if re.match(r"^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$", inner):
+            return "neg"
+    return "runtime"
+
+
+def _section_step_cond(loop_var, hi_s, step_s):
+    """Loop-condition CppExpression for a hand-emitted section write loop.
+
+    - neg  → ``lv >= hi`` (descending literal step).
+    - pos  → ``lv <= hi`` (ascending literal step / default stride).
+    - runtime → ``((step) > 0 ? lv <= (hi) : lv >= (hi))``: the direction
+      is known only at runtime, so the comparison branches on the step's
+      sign.  A runtime-negative step must descend (A(9:1:B) = v writes
+      9,7,5,3,1); a runtime-positive step either ascends or iterates zero
+      times when lo is already past hi — the same non-empty/empty semantics
+      Fortran gives the section triple.  Literal steps keep the static
+      comparison, so the hot literal-step loops get no extra branch.
+    """
+    cls = _step_sign_class(step_s)
+    lv = CppVariableRef(name=loop_var)
+    hi = CppLiteral(value=hi_s)
+    if cls == "neg":
+        return CppBinaryOp(left=lv, op=" >= ", right=hi)
+    if cls == "runtime":
+        return CppLiteral(value=(
+            f"(({step_s}) > 0 ? {loop_var} <= ({hi_s}) : "
+            f"{loop_var} >= ({hi_s}))"))
+    return CppBinaryOp(left=lv, op=" <= ", right=hi)
+
+
 def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
                                       sname, val_expr, lo_s, hi_s,
                                       loop_var) -> Optional[List[CppStatement]]:
@@ -708,19 +780,18 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
         # Element write on the f2c::arr: 1-based operator() form ``a(lv)``
         # (CppFortranArrayRef), the same LHS the fused slice loop uses.  The
         # loop runs in the stride's own direction (A(1:9:2) ascends,
-        # A(9:1:-2) descends).
-        _desc = step_s.startswith("-")
+        # A(9:1:-2) descends).  Direction is classified structurally
+        # (_step_sign_class, root cause #2 Change 3): a RUNTIME step
+        # (A(9:1:B), step_s "b") lowers to a runtime direction condition —
+        # the old str(step).startswith("-") misread "b" as ascending and
+        # emitted a ``<=`` loop that silently no-ops for a negative step.
         lhs_ref = CppFortranArrayRef(
             name=sname, indices=[CppVariableRef(name=loop_var)])
         body = [CppExprStmt(expr_obj=CppBinaryOp(
             left=lhs_ref, op=" = ", right=_sv))]
-        cmp_op = " >= " if _desc else " <= "
         return [CppFor(
             init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
-            cond_obj=CppBinaryOp(
-                left=CppVariableRef(name=loop_var),
-                op=cmp_op,
-                right=CppLiteral(value=hi_s)),
+            cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=f"{loop_var} += {step_s}",
             body=body)]
     # Array slice: arr(lo:hi) = rhs
@@ -1105,15 +1176,15 @@ def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
         # follow the stride's direction: a negative step (descending section
         # B(9:1:-2) = v) walks DOWN from lo to hi, so the guard is >=, not <=
         # — an ascending-only <= with a negative step never ran (audit round
-        # 13 R13-D1: silent no-op, all zeros).
+        # 13 R13-D1: silent no-op, all zeros).  Each dim's condition is built
+        # structurally from its own step (_section_step_cond / root cause #2
+        # Change 3): a RUNTIME step (B(9:1:K)) gets a runtime direction
+        # condition — str(step).startswith("-") misread the rendered "k" as
+        # ascending and emitted a no-op <= loop for a negative runtime step.
         incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
-        _desc = step_s is not None and str(step_s).startswith("-")
         loop = CppFor(
             init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
-            cond_obj=CppBinaryOp(
-                left=CppVariableRef(name=loop_var),
-                op=" >= " if _desc else " <= ",
-                right=CppLiteral(value=hi_s)),
+            cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=incr,
             body=inner_body if result_loop is None else result_loop)
         result_loop = [loop]
@@ -2458,15 +2529,11 @@ def _wrap_construct_name_while(stmts, cname) -> list:
 
 def _do_loop_compare(var, step_s) -> tuple:
     """Comparison op and increment for a DO loop step (negative → ``>=``)."""
-    is_neg_step = False
-    if step_s is not None:
-        step_val = _try_int(step_s.strip().lstrip("+"))
-        if step_val is not None:
-            is_neg_step = step_val < 0
-        else:
-            # Symbolic step: negative only for a unary-minus expression.
-            is_neg_step = step_s.strip().startswith("-")
-    comp_op = " >= " if is_neg_step else " <= "
+    # Only a statically-negative literal gets the descending ``>=`` guard.
+    # A runtime-sign step's ``comp_op`` is never emitted by the caller
+    # (_do_step_is_runtime routes those to the trip-count loop below); the
+    # ``<=`` here is just the fallback so the tuple is always well-formed.
+    comp_op = " >= " if _step_sign_class(step_s) == "neg" else " <= "
     incr = f"{var} += {step_s}" if step_s else f"++{var}"
     return comp_op, incr
 
@@ -2474,16 +2541,16 @@ def _do_loop_compare(var, step_s) -> tuple:
 def _do_step_is_runtime(step_s) -> bool:
     """True when a DO-loop step's sign is not statically knowable.
 
-    A literal step (``_try_int`` succeeds) or a literal unary-minus
-    (``-k``/``-5``) has a known sign.  A bare variable or arbitrary
-    expression (``k``, ``n/2``) has a runtime sign — the CppFor
-    ``<=``/``+=`` form is then unsound (audit round 4 C1).
+    Only a pure numeric literal (``_step_sign_class`` returns "neg"/"pos")
+    has a known sign.  A bare variable or arbitrary expression (``k``,
+    ``-k``, ``n/2``, ``2*k-1``) has a runtime sign — the CppFor
+    ``<=``/``+=`` form is then unsound (audit round 4 C1).  A negated
+    variable ``-k`` is runtime too: its sign is the negation of ``k``'s
+    runtime value, so it goes to the trip-count loop exactly like ``k``
+    (root cause #2 Change 3 — the old rendered-text ``startswith("-")``
+    special-cased ``-k`` as statically negative).
     """
-    if step_s is None:
-        return False  # default stride 1 — always positive
-    if _try_int(step_s.strip().lstrip("+")) is not None:
-        return False  # literal with known sign
-    return not step_s.strip().startswith("-")
+    return _step_sign_class(step_s) == "runtime"
 
 
 def _lower_counted_do_tripcount(stmt, ctx, body, var, start_s, end_s, step_s,

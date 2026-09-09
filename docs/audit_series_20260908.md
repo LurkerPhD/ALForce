@@ -275,3 +275,43 @@ within one generated function, and reset per pass run.
   + benchmark PASS(131); TEST 4 MYSTRAN baseline PASS + benchmark PASS.
   Benchmark CPU: NASTRAN 3.665s → 3.435s (**0.94x**), MYSTRAN 46.864s →
   46.888s (**1.00x**) — both at/under parity, no perf cost from the fix.
+
+---
+
+## Round 6
+
+### Finding (independent audit — round-5 fix's run()-reset is a dead letter)
+
+The round-6 audit verified round-5's pass-as-authority fix (1ec42a78) and
+found a residual defect: `LowerToCppIRPass` is a module-level SHARED instance
+(`_PHASE4_PASSES` built at import), and `run()` reset
+`_temp_do_trip_counter`/`_temp_char_ret_counter` but NOT the stale per-unit
+`_lctx_cache` from a prior run.  The first `_invalidate_lctx()` of the new run
+then harvested the stale cache and re-seeded the prior run's final counter
+values — the run()-reset was a dead letter, and two runs on one instance
+produced drifting `_do_step_<n>` suffixes (run 1 `_do_it_1`, run 2 `_do_it_2`),
+breaking 铁律 10 determinism for any in-process reuse (unit tests, future
+batch mode).  Verified empirically: shared instance across
+`create_full_pipeline()` calls; stale cache (do_trip_counter=7) survives run()
+and the first invalidate re-seeds 7.
+
+Also flagged (pre-existing, not from the round-5 fix): B1 dead
+`Pass._lower_hir_assign` + dirty-flag machinery (铁律 14); B2 write-only
+`ctx.f2c_assign_vars` dead field (铁律 14).
+
+### Fix (root cause, commit `a46eb945`)
+
+`run()` now clears `_lctx_cache`/`_lctx_cache_dirty` BEFORE resetting the
+counters, so the new run's first harvest is a no-op — the reset contract
+(fresh run → fresh monotonic sequence) actually holds.
+
+### Verification
+
+- Test committed first: `tests/unit/test_pass_diagnostics.py`
+  `::test_pipeline_runs_reset_lowering_temp_counters` (commit `add68fe8`) —
+  two shared-pipeline runs on a runtime-step-DO source assert byte-identical
+  `_cpp_units`.  Fails pre-fix (second run drifts to `_do_it_2`), passes
+  post-fix.
+- A2-A7 + Part C re-confirmations: CONTAINS/ENTRY separate-scope safety,
+  within-run determinism (PYTHONHASHSEED-invariant), char_ret consumers sound,
+  no new rule violations, deferrals (unit_external, P1-1) stand.

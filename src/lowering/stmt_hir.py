@@ -552,6 +552,54 @@ def _lower_simple_substring_assign(stmt, tgt, ctx: LowerContext, lo, hi,
         stmt, tgt, ctx, sym, sname, val_expr, lo_s, hi_s, loop_var)
 
 
+def _lower_strided_ctor_write_1d(stmt, ctx, sym, sname, mod,
+                                 lo_s, hi_s, step_s):
+    """Lower a 1-D STRIDED section write with an array-constructor RHS
+    (``A(1:9:2) = (/1,2,3,4,5/)``, ``A(9:1:-2) = (/11,.../)``).
+
+    The runtime 1-D ``arr::slice(range)`` IGNORES a step and writes
+    contiguously, so this cannot go through the slice-proxy path (audit round
+    13 R13-D2).  For a LOCAL owning ``f2c::arr`` target the strided write is
+    one ``raw_array_slice_write(base, {extent}, {lb}, {lo}, {hi}, {step},
+    {ctor-elements})`` runtime call — the same positional walker the rank>=3
+    ctor-slice path uses (correct for ascending AND descending steps).  For a
+    non-owning / module base fall back to the contiguous emit (no step) so we
+    never emit wrong code.
+    """
+    from src.cpp_ir.cpp_types import CppArrayType as _CAT
+    from src.hir.nodes import HirImpliedDo
+    _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
+    if not isinstance(_ct, _CAT) or not _ct.extents or len(_ct.extents) != 1:
+        return None   # not a 1-D owning arr → caller falls to contiguous emit
+    if sym is not None and (sym.is_common or sym.is_equivalence
+                            or sym.is_dummy or sym.is_allocatable
+                            or sym.is_f90_pointer):
+        return None   # aliasing / runtime-only extents → not raw-writable
+    elems = stmt.value.elements
+    if len(elems) == 1 and isinstance(elems[0], HirImpliedDo):
+        return None
+    val_strs = []
+    for el in elems:
+        le = lower_expr(el, ctx)
+        if le is None:
+            return None
+        val_strs.append(le.render() if hasattr(le, 'render') else str(le))
+    extents = list(_ct.extents)
+    lbs = list(_ct.lower_bounds or (["1"] * len(extents)))
+    base = CppMethodCall(target=CppVariableRef(name=sname), method="data")
+    call_args = [
+        base,
+        CppLiteral(value="{" + ", ".join(extents) + "}"),
+        CppLiteral(value="{" + ", ".join(lbs) + "}"),
+        CppLiteral(value="{" + lo_s + "}"),
+        CppLiteral(value="{" + hi_s + "}"),
+        CppLiteral(value="{" + step_s + "}"),
+        CppLiteral(value="{" + ", ".join(val_strs) + "}"),
+    ]
+    return [CppExprStmt(expr_obj=CppFunctionCall(
+        name=_rn("raw_array_slice_write"), args=call_args))]
+
+
 def _resolve_numeric_slice_bounds(tgt, sym, ctx, lo_s, hi_s):
     """Resolve the final lo/hi/step strings for a 1-D numeric array-section
     slice write from the HIR target, fixing two lowering gaps (audit round
@@ -671,9 +719,19 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
     from src.lowering.expr_hir import _own_module_var_ref
     own_ref = _own_module_var_ref(sname, ctx)
     mod = own_ref.module_name if own_ref is not None else ""
-    # Check if RHS is an array constructor → use slice() + initializer list
+    # Check if RHS is an array constructor → use slice() + initializer list.
+    # A STRIDED ctor write (A(1:9:2) = (/1,2,3,4,5/)) cannot use the runtime
+    # 1-D slice(range): it IGNORES step and writes contiguously (audit round
+    # 13 R13-D2).  Emit a counted loop walking the strided positions and
+    # assigning successive constructor elements via a materialized temp arr:
+    #   f2c::arr<T,1> _c{1,2,3,4,5};
+    #   for (_lv_st = lo, _lv_ck = 1; <dir cond>; _lv_st += step, ++_lv_ck)
+    #       a(_lv_st) = _c(_lv_ck);
     from src.hir.nodes import HirArrayConstructor
     if isinstance(stmt.value, HirArrayConstructor):
+        if step_s is not None:
+            return _lower_strided_ctor_write_1d(
+                stmt, ctx, sym, sname, mod, lo_s, hi_s, step_s)
         val_expr = lower_expr(stmt.value, ctx)
         if val_expr is not None:
             _rng = (CppSliceRange(lo=lo_s, hi=hi_s, step=step_s)
@@ -1030,13 +1088,18 @@ def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
     result_loop = None
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
         # step_s is None for the default stride 1 (set structurally at the
-        # append site) — emit ++; otherwise += step.
+        # append site) — emit ++; otherwise += step.  The loop CONDITION must
+        # follow the stride's direction: a negative step (descending section
+        # B(9:1:-2) = v) walks DOWN from lo to hi, so the guard is >=, not <=
+        # — an ascending-only <= with a negative step never ran (audit round
+        # 13 R13-D1: silent no-op, all zeros).
         incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
+        _desc = step_s is not None and str(step_s).startswith("-")
         loop = CppFor(
             init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
-                op=" <= ",
+                op=" >= " if _desc else " <= ",
                 right=CppLiteral(value=hi_s)),
             incr=incr,
             body=inner_body if result_loop is None else result_loop)
@@ -1358,6 +1421,7 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
     # the LHS section, so the replacers substitute the per-dim loop vars and
     # each element gets ``a(_lv0, _lv1)`` — a section-to-section element copy.
     from src.hir.nodes import HirVariable, HirArrayRef
+    _rhs_offsets = {}   # {dim_pos: (lhs_lo, rhs_lb)} for post-replacer shift
     if isinstance(inner_val, HirVariable) \
             and not isinstance(stmt.value, HirArrayConstructor):
         _rhs_sym = ctx.global_symbols.get(inner_val.name.lower()) \
@@ -1370,22 +1434,30 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
             # (which matches ``isinstance(idx,(list,tuple)) and j==dim_pos``)
             # substitutes the loop var; a dim the section does not range (a
             # fixed scalar on the LHS, e.g. X(:, k)) keeps the scalar value.
+            # A whole-array RHS is indexed RELATIVE to the section: the loop
+            # var runs over the LHS range [lhs_lo, lhs_hi], and the RHS (lb
+            # rhs_lb) element at that step is rhs_lb + (lv - lhs_lo) — the
+            # post-replacer pass below subtracts (lhs_lo - rhs_lb).  (round-12
+            # F6 was symptom-narrow: X(1:5,1:5)=A with both lo==1 hid the
+            # offset; X(2:4,2:4)=A mis-indexed — audit round 13 R13-D3.)
             _rhs_indices = []
-            _rpos = 0
+            _rhs_dims = getattr(_rhs_sym, 'dimensions', None) or []
             for _ri2, _idx in enumerate(tgt.indices):
                 if isinstance(_idx, (list, tuple)):
-                    # ranged LHS dim → the matching RHS range (all-range
-                    # whole-array copy: X(1:5,1:5)=A, A is full-extent).
                     _rhs_indices.append(_idx)
-                    _rpos += 1
+                    # LHS range lo (the loop var start) and RHS declared lb.
+                    _lhs_lo = (_idx[0].value if len(_idx) and _idx[0]
+                               is not None and hasattr(_idx[0], 'value')
+                               else None)
+                    _rhs_lb = 1
+                    if _ri2 < len(_rhs_dims) \
+                            and getattr(_rhs_dims[_ri2], 'lower', None) \
+                            is not None:
+                        _rhs_lb = _rhs_dims[_ri2].lower
+                    if _lhs_lo is not None:
+                        _rhs_offsets[_ri2] = (_lhs_lo, _rhs_lb)
                 else:
-                    # fixed LHS dim → RHS dim is a scalar section (A(:,k)):
-                    # A full range would be wrong; keep a scalar at the same
-                    # position by using the LHS's own fixed index.
                     _rhs_indices.append(_idx)
-            # The RHS array may have MORE dims than the section ranges (e.g.
-            # X(1:5) = A on a rank-2 RHS is illegal Fortran — shapes must
-            # conform) so length is bounded by the LHS rank.
             if len(_rhs_indices) == len(tgt.indices):
                 inner_val = HirArrayRef(name=inner_val.name,
                                         indices=_rhs_indices)
@@ -1396,6 +1468,38 @@ def _lower_array_slice_loops(tgt, range_indices, stmt, ctx: LowerContext) -> Opt
         cross = _make_cross_dim_replacer(
             set(ri for (ri, _) in range_indices), loop_vars[0][0])
         inner_val = cross(inner_val)
+
+    # ── Whole-array RHS section-relative index shift (audit round 13 R13-D3) ──
+    # After the replacers, the RHS is A(_lv0, _lv1) with _lv running the LHS
+    # range.  For X(2:4,2:4)=A on A(3,3), _lv is 2..4 but A must be read at
+    # 1..3: subtract (lhs_lo - rhs_lb) from each ranged index.
+    if _rhs_offsets:
+        def _shift_rhs(e):
+            if isinstance(e, HirArrayRef) and e.name == inner_val.name \
+                    and not isinstance(e, HirSubstringRef):
+                ni = []
+                for _dj, _ix in enumerate(e.indices):
+                    if _dj in _rhs_offsets:
+                        _lhs_lo, _rhs_lb = _rhs_offsets[_dj]
+                        _off = _lhs_lo - _rhs_lb
+                        if _off != 0:
+                            from src.hir.nodes import HirLiteral
+                            ni.append(HirBinaryOp(
+                                op="-", left=_ix,
+                                right=HirLiteral(value=_off,
+                                                 lit_type="INTEGER")))
+                        else:
+                            ni.append(_ix)
+                    else:
+                        ni.append(_ix)
+                return HirArrayRef(name=e.name, indices=ni)
+            if isinstance(e, HirBinaryOp):
+                return HirBinaryOp(op=e.op, left=_shift_rhs(e.left),
+                                   right=_shift_rhs(e.right))
+            if isinstance(e, HirUnaryOp):
+                return HirUnaryOp(op=e.op, operand=_shift_rhs(e.operand))
+            return e
+        inner_val = _shift_rhs(inner_val)
 
     # ── Loop-invariant scalar hoist (fused single-range slice) ──
     # A scalar arr read that does not reference the inner loop var (e.g.

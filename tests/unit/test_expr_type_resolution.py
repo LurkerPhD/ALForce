@@ -184,3 +184,52 @@ class TestEndToEndFill:
         assert cpp is not None and getattr(cpp, "name", "") == "f2c_r8", (
             f"IMPLICIT REAL*8 must type x as f2c_r8, got {cpp!r} "
             "(silent double->float demotion, audit round 9 F2)")
+
+    def test_implicit_real8_kind_resolves_function_return_to_r8(self):
+        """A FUNCTION under IMPLICIT REAL*8 must get an f2c_r8 return type.
+
+        Audit round 10 F2-A: round-9 F2 threaded *KIND into per-unit rules for
+        IMPLICIT VARIABLES, but ``_resolve_function_return_types`` still read
+        only the F77 default table — a callee FUNCTION whose body declares
+        ``IMPLICIT REAL*8`` kept a demoted f2c_real return while the caller's
+        variable became f2c_r8 (caller/callee inconsistency, real double
+        result truncated to float).  The e2e stdout diff cannot catch it
+        (f2c_diff's 5% float tolerance masks single-vs-double rounding), so
+        assert the FUNCTION unit's resolved return type directly.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      FUNCTION G()\n"
+            "      IMPLICIT REAL*8 (A-H, O-Z)\n"
+            "      G = 1.0D0/3.0D0\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        # The FUNCTION's return type is set by its own IMPLICIT REAL*8 rule.
+        fns = [hu for hu in ctx.hir_units
+               if getattr(hu.kind, "name", "") == "FUNCTION"
+               and hu.name and hu.name.lower() == "g"]
+        assert len(fns) == 1, f"expected one FUNCTION g, found {len(fns)}"
+        ret = getattr(fns[0], "return_type", None)
+        assert ret is not None and getattr(ret, "name", "") == "f2c_r8", (
+            f"IMPLICIT REAL*8 must give FUNCTION g an f2c_r8 return, got "
+            f"{ret!r} (caller/callee kind mismatch, audit round 10 F2-A)")

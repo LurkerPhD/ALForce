@@ -233,3 +233,45 @@ first visible failure (curv2, undeclared counter in the COMMON path) was a
 collided across distinct same-control DO statements (fbs2) and depended on
 `PYTHONHASHSEED`.  Both addressed at root (per-statement uniqueness), with a
 test-first regression for each.
+
+---
+
+## Round 5
+
+### Finding (independent audit — round-4 corrective #2 keyed to the wrong scope)
+
+The round-5 independent audit verified round-4 corrective #2 (138a221c) and
+found it was **keyed to the wrong authoritative structure**: `do_trip_counter`
+(and the sibling `char_ret_temp_counter`) live on `LowerContext`, which
+`LowerToCppIRPass` REBUILDS at unit/ENTRY/label-copy boundaries
+(`_invalidate_lctx`).  An ENTRY subroutine whose own IF-wrapped runtime-step
+DO and a GOTO-reachable shared tail DO both land in the ONE generated child()
+function were lowered under two fresh contexts, so each restarted the counter
+at 1 and both emitted `_do_<1>` — dedup then folded the tail's redeclarations
+as duplicates of the IF-block's (closed C++ scope), leaving the tail's
+for-header referencing undeclared temps: the **same fbs2 compile-failure class,
+now reachable through the ENTRY label-copy path**.  The audit called this the
+symptom-vs-root-cause lesson repeated: 138a221c relocated uniqueness from
+content-hash to a counter keyed to the wrong scope (per-LowerContext) instead
+of the generated function.
+
+### Fix (root cause, commit `1ec42a78`)
+
+Move the counter authority to the pass: `LowerToCppIRPass` owns
+`_temp_do_trip_counter`/`_temp_char_ret_counter` (reset in `run()` — monotonic
+per run), harvests them from the cached ctx before every invalidate/rebuild,
+and seeds every fresh ctx from them.  Temps are now unique across ctx rebuilds
+within one generated function, and reset per pass run.
+
+### Verification
+
+- Test committed first: `tests/e2e_single/dostep_entry_tail.f` (driver-wrapped
+  per entry_1.f convention) — 4× `CPP_BUILD_FAIL` pre-fix (the exact
+  entry-collision error), distinct `_do_3`/`_do_4` across the body+tail
+  boundary post-fix, CNT=2/CNT=2 matching gfortran.
+- gfortran-i4 e2e **1472 PASS/0 DIFF**; dostep family 20/20; guards 43 passed.
+- Full regression at 1ec42a78: **ALL TESTS PASSED (4/4)** — TEST 1 e2e 5644
+  PASS/0 DIFF (4 configs); TEST 2 perf unchanged; TEST 3 NASTRAN baseline PASS
+  + benchmark PASS(131); TEST 4 MYSTRAN baseline PASS + benchmark PASS.
+  Benchmark CPU: NASTRAN 3.665s → 3.435s (**0.94x**), MYSTRAN 46.864s →
+  46.888s (**1.00x**) — both at/under parity, no perf cost from the fix.

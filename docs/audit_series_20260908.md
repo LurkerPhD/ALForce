@@ -589,3 +589,31 @@ semantics.  Verdict NOT CLEAN.
 
 All 6 slice_ctor_rank3* e2e pass across i4/i8 × gfortran/ifort (new expr/
 param/descstep + round-9/10 step/lb0/mixed).  Full `regression_test.sh` at e6f891a9: **ALL TESTS PASSED (4/4)** — TEST 1 e2e 1478 PASS/0 DIFF; TEST 2 perf 0 FAIL; TEST 3 NASTRAN origin 3.675s → all-C++ 3.835s (1.044x CPU) PASS(131); TEST 4 MYSTRAN origin 46.888s → all-C++ 54.410s (1.160x CPU) PASS.
+
+---
+
+# Round 11.5 — MYSTRAN perf regression (1.16x) root-caused & reverted
+
+Between round-10 (MYSTRAN all-C++ 48.5s) and round-11 (54.4s) MYSTRAN
+regressed to 1.16x.  A/B isolation (CPU-time, load-immune):
+- round-10 source = 48.5s; full round-11 = 54.4s
+- round-10 stmt_hir + HEAD array_v2 (C-1 removed) = 54.3s → stmt_hir NOT the cause
+- HEAD stmt_hir + round-10 array_v2 (C-2 removed) = 48.9s → array_v2 IS the cause
+
+Root cause: round-11 C-2's negative-stride support in `_raw_section_walk`
+(first a per-element sign test, then a once-dispatch + second core).  Both
+forms regressed the corpus 48.5 → 54.4s even though isolated micro-
+benchmarks of the walker showed parity or better — a codegen/inlining
+interaction at corpus scale (the walker inlines into MITC element-loop
+decks).  Micro-benchmarks CANNOT be trusted to predict this class.
+
+Fix (`f635b4fe`): reverted `_raw_section_walk` to the exact round-10
+ascending single-tight-loop body.  Descending (negative-step) section writes
+— reachable only via the step-taking `raw_array_slice_write` overloads —
+dispatch to a NEW separate `_raw_section_walk_desc`, so round-11 C-2
+correctness is preserved (slice_ctor_rank3_descstep.f still matches gfortran)
+without perturbing the hot shared core.
+
+Verified: full regression ALL PASS (4/4) — MYSTRAN back to 48.978s (1.050x),
+NASTRAN 0.95x, e2e 0 DIFF/0 FAIL.  The two dead-end walker commits (e15e597e
+dispatch, and the C-2 sign-test in e6f891a9) are superseded by the revert.

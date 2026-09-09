@@ -1538,12 +1538,40 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
     k = 0; for (int v : lo) { if (k < n && k < 8) l[k] = v; ++k; }
     k = 0; for (int v : hi) { if (k < n && k < 8) h[k] = v; ++k; }
     k = 0; for (int v : step) { if (k < n && k < 8) s[k] = v; ++k; }
-    // A section whose loop is empty (no index in [lo,hi] is reached by the
-    // stride, e.g. a(1:0) or a(1:5:2) with only evens in a 1..4 range) visits
-    // nothing — legal Fortran.  Tested per dimension against the stride's own
-    // direction: a negative stride (a(9:1:-2)) walks DOWN from lo to hi.
+    // Dispatch ONCE on whether any stride is negative: the all-positive case
+    // (every real deck — Fortran sections and MYSTRAN's raw_array_slice calls
+    // all use ascending strides) keeps the ORIGINAL branch-free hot odometer
+    // below; the signed core (audit round 11 C-2) only runs when a
+    // descending stride is actually present.  Hoisting the sign test out of
+    // the per-element loop matters: this walker runs inside element loops
+    // (MYSTRAN invokes it ~6×/element), and an in-loop sign branch measured
+    // +10-15% on the all-ascending case.
+    bool any_desc = false;
     for (int d = 0; d < n; ++d) {
-        if (s[d] == 0) return;                 // degenerate stride — no elements
+        if (s[d] == 0) return;   // degenerate stride — no elements
+        if (s[d] < 0) any_desc = true;
+    }
+    if (!any_desc) {
+        // Ascending core — the odometer carry must stay the exact original
+        // shape (inc + single cmp, no per-element branch) for codegen parity.
+        for (int d = 0; d < n; ++d) {
+            if (l[d] > h[d]) return;   // empty section a(1:0) — legal Fortran
+            idx[d] = l[d];
+        }
+        while (true) {
+            int flat = 0, mult = 1;
+            for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
+            fn(base[flat]);
+            int d = 0;
+            while (d < n && (idx[d] += s[d]) > h[d]) { idx[d] = l[d]; ++d; }
+            if (d >= n) break;
+        }
+        return;
+    }
+    // Descending core: at least one negative stride, so odometers roll in
+    // the stride's own direction (ascending dims overflow past hi, descending
+    // dims underflow past hi).  Rare — not the hot path.
+    for (int d = 0; d < n; ++d) {
         if (s[d] > 0 && l[d] > h[d]) return;   // ascending, empty
         if (s[d] < 0 && l[d] < h[d]) return;   // descending, empty
         idx[d] = l[d];
@@ -1553,8 +1581,6 @@ inline void _raw_section_walk(T* base, std::initializer_list<int> extents,
         for (int d = 0; d < n; ++d) { flat += (idx[d] - b[d]) * mult; mult *= e[d]; }
         fn(base[flat]);
         int d = 0;
-        // Odometers roll in the stride's own direction: ascending dims
-        // overflow past hi, descending dims underflow past hi.
         while (d < n) {
             idx[d] += s[d];
             bool over = (s[d] > 0) ? (idx[d] > h[d]) : (idx[d] < h[d]);

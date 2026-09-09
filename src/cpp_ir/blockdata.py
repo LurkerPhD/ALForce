@@ -21,7 +21,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import F2C_INTEGER_CTOR, complex_ctor_name
 from src.type_mapping import (
     TypeMappingFlags, hollerith_chars, hollerith_type_name,
     fortran_scalar_cpp_name, fortran_scalar_size,
@@ -95,11 +95,64 @@ def flat_element_offset(flat_idx: int, dims, elem_size: int) -> int:
     return offset * elem_size
 
 
+def _complex_part_text(part) -> Optional[str]:
+    """C++ literal text for one COMPLEX real/imag DATA part.
+
+    A DATA complex literal reaches blockdata as a two-element list.  Numeric
+    parts are typed scalar literals (the representation the expression and
+    local-variable DATA paths share); the HIR also carries the historical
+    numeric-name shape (``HirVariable(name='1.0')``) for parts that arrive as
+    raw numeric text.  Both yield their numeric text.  A genuine identifier
+    (PARAMETER reference) part is not resolvable to a constructor literal —
+    return None so init_value_expr falls back to the unrendered-value path
+    (the historical behavior for that pathological case).
+    """
+    lit_type = getattr(part, 'lit_type', None)
+    if lit_type and str(lit_type).upper() in ("INTEGER", "REAL", "DOUBLE"):
+        return str(getattr(part, 'value', part))
+    name = getattr(part, 'name', None)
+    if name:
+        return name if _is_numeric_text(name) else None
+    if isinstance(part, str):
+        return part if _is_numeric_text(part) else None
+    return None
+
+
+def _is_numeric_text(s: str) -> bool:
+    """True when *s* is a plain Fortran/C++ numeric token (``1.0``, ``-2.5e0``).
+
+    Used to tell a numeric real/imag part carried as a name (the HIR models
+    raw DATA numeric text as a variable whose name is the text) from a real
+    identifier (PARAMETER) reference.  The D→E exponent normalization has
+    already run at parse time, so the text is C++-valid.
+    """
+    t = s.strip()
+    if not t:
+        return False
+    if t[0] in "+-":
+        t = t[1:]
+    if not t:
+        return False
+    # INTEGER text (no radix / exponent marker)
+    if t.isdigit():
+        return True
+    # REAL/DOUBLE text: digits with '.', 'e'/'E', or both; reject '_'-kind
+    # suffixes and identifiers ('1.0_8', 'rp').
+    if "_" in t or not any(c.isdigit() for c in t):
+        return False
+    return all(c.isdigit() or c in ".eE+-" for c in t)
+
+
 def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
     """Build the RHS CppExpression for one DATA initializer value.
 
     Hollerith literals (``4HEQSS``) are packed with the runtime helper
     ``f2c::hollerith<T>`` — the same mapping the expression lowering uses.
+    COMPLEX / DOUBLE COMPLEX values emit the runtime complex constructor
+    (``f2c_complex(re, im)`` / ``f2c_dcomplex(re, im)``) keyed to the parsed
+    member type — the HIR value is a two-element real/imag list, so a bare
+    ``CppLiteral(value=str(raw))`` would render the Python repr into the
+    generated C++ (audit F-1).
     """
     lit_type = getattr(val, 'lit_type', None)
     raw = getattr(val, 'value', val)
@@ -114,6 +167,20 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
                 args=[CppStringLiteral(value=f'"{chars}"')])
     if is_char:
         return CppStringLiteral(value=fortran_char_to_cpp(raw))
+    if lit_type and str(lit_type).upper() in ("COMPLEX", "DOUBLE_COMPLEX") \
+            and isinstance(raw, list) and len(raw) >= 2:
+        re_text = _complex_part_text(raw[0])
+        im_text = _complex_part_text(raw[1])
+        if re_text is not None and im_text is not None:
+            # Constructor keyed to the member's parsed C++ type (the semantic
+            # authority), never to a rendered literal form.  The double check
+            # compares against the ABI-name authority (complex_ctor_name),
+            # never a hand-written "f2c_..." literal (铁律 2 extension).
+            is_double = (cpp_type_str == complex_ctor_name(True))
+            return CppFunctionCall(
+                name=complex_ctor_name(is_double),
+                args=[CppLiteral(value=re_text),
+                      CppLiteral(value=im_text)])
     return CppLiteral(value=str(raw))
 
 

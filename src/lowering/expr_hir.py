@@ -1756,9 +1756,86 @@ def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
                                hi=hi, step=step, is_char_array=True,
                                raw_array_elem=raw_elem,
                                raw_array_lb=raw_lb)
+    # ── Numeric (non-character) 1-D array SECTION (value/read context) ──
+    # A rank-1 numeric section A(lo:hi) / A(lo:) / A(:hi) / A(:) is a VALUE
+    # section: it must read exactly the selected rows, and as a READ it must
+    # keep round-12's fast ZERO-COPY form (the bare array) whenever the
+    # selected range is the array's WHOLE declared extent — converting those
+    # reads to a .slice() proxy was the round-13 D4 +8s MYSTRAN regression
+    # (audit A/B#2: reverting expr_hir+expressions read-side to round-12
+    # restored 47.38s parity).  Correctness work is confined to sections
+    # round-12 got WRONG: a fabricated lo=1 on A(0:9) read rows 1..hi
+    # (dropping row 0) and an open-ended A(lo:) with hi None rendered the
+    # WHOLE array, dropping the lo cutoff.
+    #
+    # Lower-bound / upper-bound authority = the array's DECLARED dims (the
+    # single shared authority for this rank-1 read core — Root #1 uniformity):
+    #   bare ':'  → declared lower bound
+    #   open end  → declared upper bound (literal when constant; the runtime
+    #               0 marker when the upper is deferred/symbolic)
+    #
+    # ``numeric_slice`` is restricted to LOCAL (current-unit / dummy) arrays:
+    # an external-module member (ext_info set) is either a bare-C array
+    # (handled by the ``raw_array_slice`` path above) or a native-Fortran
+    # descriptor (f2c::fortran_array) whose whole-colon / open-end sections
+    # round-12 emitted as the bare descriptor or an explicit-1 slice — those
+    # shapes are NOT to be touched here (module-array section handling has its
+    # own descriptor slice_view machinery).  numeric_slice only re-routes the
+    # rank-1 READ core for genuine f2c::arr locals, where the D4 .slice()/
+    # whole-array-shape distinction actually applies.
+    numeric_slice = (not is_char_arr) and ext_info is None
+    whole_array = False                       # read covers the array's full extent
+    if numeric_slice and sym is not None and getattr(sym, 'is_array', False):
+        dims = getattr(sym, 'dimensions', None) or []
+        if dims:
+            d0 = dims[0]
+            # A whole-colon A(:) is the entire array regardless of declared
+            # bounds, and a declared-lower open end A(lb:) likewise spans the
+            # full extent — both keep the bare-array render (round-12 parity).
+            _hi_was_none = hi is None
+            _lo_was_none = lo is None
+            _step_is_unity = step is None or is_one_literal(step)
+            if _step_is_unity and _hi_was_none and _lo_was_none:
+                # A(:) — whole-array-colon read: never build a slice.
+                whole_array = True
+            elif hi is None:
+                # Open-ended A(lo:) / A(lo::st): only a whole-array read when
+                # lo is a CONSTANT equal to the declared lower bound (A(lb:)).
+                _decl_lb = d0.lower if getattr(d0, 'lower', None) is not None else 1
+                _lo_matches_lb = (
+                    _step_is_unity and lo is not None
+                    and isinstance(lo, CppLiteral)
+                    and str(lo.value).strip() == str(_decl_lb))
+                if _lo_matches_lb:
+                    whole_array = True
+                else:
+                    # Genuine partial read: resolve the missing upper bound so
+                    # the renderer can emit the cutoff (never the bare array).
+                    if lo is None:
+                        # A(:) with a stride (A(::st)): lo starts at declared lb.
+                        lo = (CppLiteral(value=str(d0.lower))
+                              if getattr(d0, 'lower', None) is not None
+                              else CppLiteral(value="0"))
+                    if hi is None:
+                        up = getattr(d0, 'upper', None)
+                        if up is not None:
+                            hi = CppLiteral(value=str(up))
+                        elif getattr(d0, 'dim_expr', None) in (":", "*"):
+                            # Deferred: full-range marker 0 (runtime ubound).
+                            hi = CppLiteral(value="0")
+            elif lo is None:
+                # Bare-':' lower bound with a present upper: resolve to the
+                # declared lower (NOT a fabricated 1 — A(:5) on A(0:9) must
+                # read row 0..5).  Unresolvable (deferred lb) → the runtime
+                # 0 marker (start==0 → lbound), correct for any declared lb.
+                lo = (CppLiteral(value=str(d0.lower))
+                      if getattr(d0, 'lower', None) is not None
+                      else CppLiteral(value="0"))
     # Array slice (no indices for slices)
     return CppSubstringRef(name=sname, module_name=module_name, lo=lo,
                            hi=hi, step=step, is_char_array=True,
+                           numeric_slice=numeric_slice,
+                           whole_array=whole_array,
                            raw_array_elem=raw_elem,
                            raw_array_lb=raw_lb)
 
@@ -2528,6 +2605,31 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
             else:
                 present_args.append(args_exprs[i])
         return CppFunctionCall(name=c_name, args=present_args, is_intrinsic=True)
+
+    # A numeric 1-D array SECTION argument in a genuine sub-range
+    # (SUM(A(1:5)), MAXVAL(A(2:)), DOT_PRODUCT(A(1:5), B), ...) lowers to a
+    # CppSubstringRef whose render is a slice_proxy — the aliasing section
+    # handle that WRITE/READ/call actuals use.  The runtime array intrinsics
+    # take ``const arr<T,1>&``, which slice_proxy cannot bind (template
+    # deduction does not consider user conversions), so a bounded/partial
+    # section argument FAILED TO COMPILE (audit round-13 R13-D4 #1).
+    # Materialize an OWNING 1-based arr via the runtime ``.to_arr()`` — the
+    # same materialization the whole-array assignment / matmul machinery
+    # already performs — generically over every intrinsic (keyed on the
+    # OPERAND being a numeric sub-range slice, never the intrinsic name, so
+    # SUM/DOT_PRODUCT/MAXLOC/... stay uniform).  A WHOLE-array numeric
+    # section (A(:) / A(lb:) — ``whole_array``) renders the BARE arr and
+    # binds directly: no .to_arr() wrap, preserving round-12's emission
+    # byte-for-byte (the D4 +8s regression came from reshaping those reads).
+    # A strided section already renders ``.slice_stride`` (owning arr) and a
+    # bare-C-array raw slice already returns an arr, so the wrap keys on the
+    # contiguous slice_proxy form only (numeric_slice, not whole_array,
+    # unity/None step).
+    for _i, _ae in enumerate(args_exprs):
+        if isinstance(_ae, CppSubstringRef) and _ae.numeric_slice \
+                and not _ae.whole_array \
+                and (_ae.step is None or is_one_literal(_ae.step)):
+            args_exprs[_i] = CppMethodCall(target=_ae, method="to_arr", args=[])
 
     if c_name:
         # Rank-generic RESHAPE: derive the result rank R from the

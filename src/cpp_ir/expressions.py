@@ -368,6 +368,30 @@ class CppSubstringRef(CppExpression):
     hi: Optional[CppExpression] = None   # 1-based end index (None = to end)
     step: Optional[CppExpression] = None  # stride for array section slices
     is_char_array: bool = False          # True → .slice({lo, hi}) instead of .substr
+    numeric_slice: bool = False          # True → the sliced base is a NUMERIC /
+                                         # logical (non-CHARACTER) 1-D array, so
+                                         # the section is a value-section (not a
+                                         # character substring).  The runtime 1-D
+                                         # ``.slice({lo, hi})`` returns a WRITE-
+                                         # handle ``slice_proxy`` that cannot bind
+                                         # to consumers requiring ``const
+                                         # arr<T,1>&`` (f2c::sum / maxval / ...);
+                                         # ``_lower_intrinsic_call`` materializes
+                                         # those args with ``.to_arr()``.  audit
+                                         # round-13 R13-D4: SUM(A(1:5)) failed to
+                                         # compile.
+    whole_array: bool = False            # True → the numeric 1-D section reads the
+                                         # array's WHOLE declared extent (A(:) /
+                                         # A(lb:)), the exact form round-12 emitted
+                                         # as the bare array.  Render the bare
+                                         # array (zero-copy, the dedicated arr
+                                         # read/write/intrinsic overloads) — never
+                                         # a .slice() proxy: round-13 D4's blanket
+                                         # .slice() for these reads was the +8s
+                                         # MYSTRAN regression.  Lowering resolves
+                                         # the missing bounds from the declared
+                                         # dims before setting this; the renderer
+                                         # never fabricates lower/upper bounds.
     indices: List[CppExpression] = field(default_factory=list)  # arr indices for arr(i)(start:end)
     fortran_style_indices: bool = False  # True → arr(i) 1-based operator() (descriptor arrays)
     flat_0based_indices: bool = False    # True → indices is ONE already-flattened
@@ -460,6 +484,40 @@ class CppSubstringRef(CppExpression):
                     return (f"{_raw_slice}<{self.raw_array_elem}>"
                             f"({prefix}, {lo_s}, {hi_s}, 1, "
                             f"{self.raw_array_lb})")
+                return prefix
+            if self.numeric_slice:
+                # Numeric / logical 1-D array SECTION read.  Lowering has
+                # already resolved bare-':' and open-end bounds from the
+                # array's declared dims, so lo/hi here are authoritative —
+                # the renderer never fabricates a "1" lower bound (Root #1
+                # uniformity).  Two shapes:
+                #  - ``whole_array``: the section IS the whole array (A(:),
+                #    A(lb:)) — render the BARE array.  This is round-12's
+                #    fast form (zero-copy, the dedicated arr read/write /
+                #    intrinsic overloads); round-13 D4's blanket .slice()
+                #    here was the MYSTRAN +8s regression.
+                #  - otherwise the section is a genuine sub-range and the
+                #    .slice() proxy (or .slice_stride() owning arr for a
+                #    stride) carries the cutoff.  A bound left None after
+                #    lowering (deferred/symbolic extent) is the runtime
+                #    full-range marker 0 (start==0 → lbound, end==0 →
+                #    ubound); 0 is never a legal Fortran index.
+                if self.whole_array:
+                    return prefix
+                _nls = self.lo.render(emit_type) if self.lo is not None else None
+                _nhs = self.hi.render(emit_type) if self.hi is not None else None
+                if self.step is not None and not is_one_literal(self.step):
+                    if _nls is None:
+                        _nls = "0"
+                    if _nhs is None:
+                        _nhs = "0"
+                    return f"{prefix}.slice_stride({{{_nls}, {_nhs}, {step_s}}})"
+                if _nls is not None and _nhs is not None:
+                    return f"{prefix}.slice({{{_nls}, {_nhs}}})"
+                if _nls is not None:
+                    return f"{prefix}.slice({{{_nls}, 0}})"
+                if _nhs is not None:
+                    return f"{prefix}.slice({{0, {_nhs}}})"
                 return prefix
             if lo_s and hi_s:
                 if self.step is not None and not is_one_literal(self.step):

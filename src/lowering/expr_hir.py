@@ -1006,6 +1006,21 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
            and ext_cat.lower_bounds else [])
     for dim_pos, i in enumerate(expr.indices):
         if isinstance(i, (list, tuple)):
+            # Resolve the array's DECLARED lower bound for this dim up front:
+            # a bare ':' (or ':hi') lower bound is None after the round-12 F5
+            # parser fix, so ``_lb_s`` (not a fabricated 1) must drive lo_s.
+            _lb_s = "1"
+            if sym is not None and sym.is_array \
+                    and hasattr(sym, 'dimensions') \
+                    and dim_pos < len(sym.dimensions):
+                _d0 = sym.dimensions[dim_pos]
+                if getattr(_d0, 'lower', None) is not None:
+                    _lb_s = str(_d0.lower)
+                elif getattr(_d0, 'lower_expr', None) is not None:
+                    _lb_e = lower_expr(_d0.lower_expr, ctx)
+                    if _lb_e is not None:
+                        _lb_s = (_lb_e.render()
+                                 if hasattr(_lb_e, 'render') else str(_lb_e))
             lo = lower_expr(i[0], ctx) if i and i[0] is not None else None
             if len(i) > 1 and i[1] is not None:
                 hi = lower_expr(i[1], ctx)
@@ -1032,6 +1047,14 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
                         dims = sym.dimensions
                         if dim_pos < len(dims):
                             d = dims[dim_pos]
+                            # A non-1 lower bound on a LOCAL array's ':'
+                            # must carry through (audit round 12 F5):
+                            # ``A(0:9, 3)`` ':' reads rows 0..9, not 1..9.
+                            # The read slice is [lb, ub], so both the lower
+                            # bound (lo marker / _lb_s) and the upper bound
+                            # below come from the declared dim.
+                            if getattr(d, 'lower', None) is not None:
+                                _lb_s = str(d.lower)
                             if d.upper is not None:
                                 hi_s = str(d.upper)
                             elif d.upper_expr is not None:

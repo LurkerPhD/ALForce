@@ -192,8 +192,11 @@ class _ExprMixin:
         """Parse ``name(first:second[, dim...])`` multi-dim range array ref."""
         self.advance()  # consume ':'
         indices = []
-        first_range = [first if first is not None
-                       else Literal(value=1, lit_type="INTEGER")]
+        # A bare ':' lower bound stays None (not a fabricated literal 1): the
+        # array's OWN declared lower bound must resolve it — a non-1-lb array
+        # A(0:9,3), A(:,k) reads rows 0..9 (audit round 12 F5).  A fabricated
+        # 1 is indistinguishable from an explicit ``1:`` at lowering time.
+        first_range = [first if first is not None else None]
         second = self.parse_expression()
         first_range.append(second if second is not None else None)
         if self.match(TokenKind.DELIMITER, ":"):
@@ -208,8 +211,7 @@ class _ExprMixin:
             if self.match(TokenKind.DELIMITER, ":"):
                 self.advance()
                 dim_hi = self.parse_expression()
-                dim_range = [dim_lo if dim_lo is not None
-                             else Literal(value=1, lit_type="INTEGER")]
+                dim_range = [dim_lo if dim_lo is not None else None]
                 dim_range.append(dim_hi if dim_hi is not None else None)
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
@@ -228,8 +230,11 @@ class _ExprMixin:
         if self.match(TokenKind.DELIMITER, ":"):
             self.advance()  # consume ':'
             # Fortran section shorthand: B(:j1) / B(:) / B(::stride),
-            # and multi-dim sections like B(:,2) / B(:,:,1).
-            indices = [[Literal(value=1, lit_type="INTEGER")]]  # lo=1
+            # and multi-dim sections like B(:,2) / B(:,:,1).  A bare ':'
+            # lower bound is None (resolved to the array's own lbound at
+            # lowering — audit round 12 F5); a bare scalar dim with no ':'
+            # keeps the fabricated 1 (it is an invalid ``A(,j)`` anyway).
+            indices = [[None]]  # bare ':' lower bound → None
             second = self.parse_expression()
             indices[0].append(second if second is not None else None)
             if self.match(TokenKind.DELIMITER, ":"):
@@ -243,8 +248,7 @@ class _ExprMixin:
                 if self.match(TokenKind.DELIMITER, ":"):
                     self.advance()
                     dim_hi = self.parse_expression()
-                    dim_range = [dim_lo if dim_lo is not None
-                                 else Literal(value=1, lit_type="INTEGER")]
+                    dim_range = [dim_lo if dim_lo is not None else None]
                     dim_range.append(dim_hi if dim_hi is not None else None)
                     if self.match(TokenKind.DELIMITER, ":"):
                         self.advance()

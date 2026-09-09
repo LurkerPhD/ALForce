@@ -195,7 +195,7 @@ def cmd_clean(work_dir: str, quiet: bool = False) -> None:
     if out.exists():
         shutil.rmtree(out)
         if not quiet:
-            print(f"Cleaned .f2c_output/")
+            print("Cleaned .f2c_output/")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

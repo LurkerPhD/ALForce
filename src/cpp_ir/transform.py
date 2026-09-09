@@ -21,6 +21,12 @@ from typing import Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
+    CppVariableRef, CppLiteral, CppDataRef,
+    CppReinterpretCast, CppArrayRef, CppFortranArrayRef,
+    CppUnaryOp, CppStaticCast, CppDeref, CppAddrOf,
+    CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
+    CppF2CCommonBind, CppLambdaExpr, CppF2CAbiCall,
+    CppSubstringRef, CppSubstringWrite, CppSliceRef,
 )
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppFor, CppWhile, CppIf, CppCompound,
@@ -29,17 +35,6 @@ from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
                                    CppReferenceType, CppTemplateType,
                                    CppNamedType, KIND_COMMON_REF)
-from src.cpp_ir.expressions import (
-    CppBinaryOp, CppVariableRef, CppLiteral, CppDataRef,
-    CppReinterpretCast, CppArrayRef, CppFortranArrayRef,
-    CppUnaryOp, CppStaticCast, CppDeref, CppAddrOf,
-    CppMemberAccess, CppTemplateInstantiation, CppPtrAdd,
-    CppVariableRef, CppLiteral, CppF2CCommonBind, CppLambdaExpr,
-    CppF2CAbiCall,
-)
-from src.cpp_ir.expressions import (
-    CppSubstringRef, CppSubstringWrite, CppSliceRef,
-)
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.pipeline_utils import try_int as _try_int
@@ -882,7 +877,6 @@ def pointee_extents(gs, sym, raw_extents) -> list:
 def replace_pointee_refs_in_body(gs, body: list,
                                  pointee_name: str, safe_ptr: str) -> None:
     """Replace all CppVariableRef for the pointee with a dereference expr."""
-    safe_pointee = _safe_ident(pointee_name)
     pointee_lower = pointee_name.lower() if pointee_name else ""
     pointee_type = get_pointee_type_name(gs, pointee_name)
     for i, s in enumerate(body):

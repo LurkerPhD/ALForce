@@ -115,7 +115,6 @@ def parse_file(file_text: str, source_file: str, free_format: bool) -> dict:
     result_status = "error" if not units_dict and errors else "ok"
 
     return {
-        "status": "ok",
         "units": units_dict,
         "errors": result_errors,
         "diagnostics": parse_diags,

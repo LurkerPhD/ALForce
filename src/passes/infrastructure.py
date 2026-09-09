@@ -81,9 +81,12 @@ def _absorb(dst: DiagnosticCollector, src: DiagnosticCollector) -> None:
             print(f"[WARN] Failed to absorb diagnostic: {d}", file=sys.stderr)
 
 if TYPE_CHECKING:
-    from src.hir.nodes import HirUnit, HirSymbol
-    from src.cpp_ir.nodes import CppCommonBlock, CppTranslationUnit
-    from src.passes.flow_analysis import FlowUnitInfo
+    # Only names actually used as live annotations belong here.  The string
+    # annotation ``array_result_shapes: Dict[str, "CppArrayType"]`` resolves
+    # through this import; the former HirUnit/HirSymbol/CppCommonBlock/
+    # CppTranslationUnit/FlowUnitInfo entries were referenced only in
+    # comments/docstrings (audit round 9 F3).
+    from src.cpp_ir.cpp_types import CppArrayType
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -517,15 +520,14 @@ class PassPipeline:
         errors = []
         # Collect all fields produced by any pass in the pipeline
         all_produced: Set[str] = {"parse_result"}  # initial input
-        pass_names = {p.name for p in self.passes}
         for p in self.passes:
             all_produced.update(p.produces)
 
         for p in self.passes:
             missing = p.requires - all_produced
-            for field in sorted(missing):
+            for _miss in sorted(missing):
                 errors.append(
-                    f"{p.name}: requires '{field}' which no pass produces"
+                    f"{p.name}: requires '{_miss}' which no pass produces"
                 )
 
         # ── Check topological ordering: at least one producer must run before consumer ──

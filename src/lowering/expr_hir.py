@@ -8,8 +8,11 @@ never via mutable instance state.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Any, Set, Tuple
 import re
+
+if TYPE_CHECKING:
+    from src.hir.nodes import HirExpr  # annotations only (audit round 9 F4)
 
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef,
@@ -3554,7 +3557,7 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
             body = CppMemberAccess(
                 target=CppArrayRef(
                     name=slice_base,
-                    indices=[CppLiteral(value=f"(_i - 1)", lit_type="INTEGER")],
+                    indices=[CppLiteral(value="(_i - 1)", lit_type="INTEGER")],
                 ),
                 member=expr.member,
             )

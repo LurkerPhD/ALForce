@@ -3839,7 +3839,7 @@ class FortranParser(_ExprMixin):
         # %member or .member after array subscript: o%items(1)%value / pts(i).x
         while self.match(TokenKind.DELIMITER, "%") \
                 or self.match(TokenKind.DELIMITER, "."):
-            delim = self.advance().value
+            self.advance()  # consume the % or . delimiter
             m = ""
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
                 m = self.advance().value

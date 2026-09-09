@@ -3,10 +3,10 @@ Step 6: TRANSPILE — Run the full 40-pass pipeline: parse.json → HIR → CppI
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os, json, shutil, subprocess
+import sys, os, json, shutil
 
 import argparse
-from typing import List, Dict
+from typing import List
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
 
 
@@ -33,8 +33,6 @@ def _bundle_runtime(output_dir: str) -> None:
     try:
         os.symlink(runtime_src, runtime_dst)
     except OSError:
-        import shutil
-
         def _ignore_build_artifacts(_d, names) -> List[str]:
             return [n for n in names
                     if n.endswith((".gch", ".d", ".o", ".a"))

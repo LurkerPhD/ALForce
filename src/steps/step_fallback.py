@@ -82,8 +82,8 @@ def _fallback_cpp(filename: str, func_names: list, rel_base: str = None) -> str:
     inc_path = (rel_base or base) + '.h'
     lines = [
         f"// Fallback stub for unconverted Fortran file: {filename}",
-        f'#include "runtime/common.h"',
-        f'#include "runtime/abi_mangle.h"',
+        '#include "runtime/common.h"',
+        '#include "runtime/abi_mangle.h"',
         f'#include "{inc_path}"',
         "",
         'extern "C" {',

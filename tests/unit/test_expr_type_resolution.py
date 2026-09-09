@@ -139,3 +139,48 @@ class TestEndToEndFill:
     def test_external_function_call_implicit_type(self):
         res, _ = self._run("tests/e2e_single/call_grids3_para.f", False)
         assert res.ok, [d.message for d in res.diagnostics.errors()]
+
+    def test_implicit_real8_kind_resolves_to_r8(self):
+        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_real.
+
+        Audit round 9 F2: the parser discarded IMPLICIT *KIND, silently
+        demoting implicitly-typed variables to the default real width.  The
+        e2e stdout diff cannot catch it (f2c_diff's 5% float tolerance masks
+        the single-vs-double rounding), so assert the resolved C++ type
+        directly.
+        """
+        import sys
+        sys.path.insert(0, ".")
+        from src.passes.infrastructure import PassContext, PassPipeline
+        from src.passes.pipeline_def import _PIPELINE_PASSES
+        from src.compile_commands import FileCompileFlags
+        from src.lexer.lexer import tokenize
+        from src.parser.parser import FortranParser
+        from src.steps.step3_parse import ast_to_dict
+
+        text = (
+            "      SUBROUTINE S\n"
+            "      IMPLICIT REAL*8 (A-H, O-Z)\n"
+            "      X = 1.0D0\n"
+            "      END\n"
+        )
+        ast = FortranParser(tokenize(text, source_file="imp.f",
+                                     free_format=False), "imp.f").parse()
+        units = [ast_to_dict(u) for u in ast]
+        pr = {"files": [{"status": "ok", "units": units,
+                         "source_path": "imp.f", "id": "f001",
+                         "flags": {}}]}
+        ctx = PassContext.from_config(
+            {"int_width": 4, "real_width": 4, "name_suffix": "_",
+             "fortran_compiler": "gfortran", "saveall": False})
+        ctx.file_flags = {"f001": FileCompileFlags()}
+        res = PassPipeline(_PIPELINE_PASSES).run(ctx, pr)
+        assert res.ok, [d.message for d in res.diagnostics.errors()]
+        # X is implicitly typed by the REAL*8 rule → resolved cpp_type r8.
+        from src.symbol_table import ScopedSymbolTable
+        sym = ctx.global_symbols.lookup("x")
+        assert sym is not None, "x must be minted as an implicit variable"
+        cpp = getattr(sym, "cpp_type", None)
+        assert cpp is not None and getattr(cpp, "name", "") == "f2c_r8", (
+            f"IMPLICIT REAL*8 must type x as f2c_r8, got {cpp!r} "
+            "(silent double->float demotion, audit round 9 F2)")

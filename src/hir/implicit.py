@@ -86,7 +86,8 @@ def default_implicit_base(name: str) -> str:
     case-insensitive, matching Fortran semantics.
     """
     first = name[0].lower() if name else 'i'
-    return _DEFAULT_IMPLICIT.get(first, "REAL")
+    _v = _DEFAULT_IMPLICIT.get(first, ("REAL", 0))
+    return _v[0] if isinstance(_v, (tuple, list)) else _v
 
 
 def default_implicit_cpp_type(name: str, int_width: int = 4,

@@ -16,6 +16,7 @@ from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirLiteral,
 )
+from src.hir.implicit import collect_implicit_rules
 from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
 
 
@@ -132,7 +133,7 @@ class ParamCollectPass(Pass):
         if vname in seen:
             return
         seen.add(vname)
-        cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags)
+        cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
         init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
         if init_str:
             self._param_values[vname] = init_str
@@ -151,15 +152,30 @@ class ParamCollectPass(Pass):
                      else vname)
         result.append((vname, cpp_type, init_str, src_file, _cpp_name))
 
-    def _param_target_type(self, sym, stmt, vname, ctx, flags) -> CppType:
+    def _param_target_type(self, sym, stmt, vname, ctx, flags, hu=None) -> CppType:
         """Resolve a PARAMETER's target CppType (symbol or declaration)."""
         gs_sym = ctx.global_symbols.get(vname) if ctx else None
         if gs_sym and gs_sym.cpp_type:
             return gs_sym.cpp_type
-        # Meta declarations (PARAMETER etc.) carry fortran_type="" — the
-        # default INTEGER applies, matching Fortran's implicit-typing
-        # fallback for a bare constant.
-        ft = sym.fortran_type or "INTEGER"
+        # Meta declarations (PARAMETER etc.) carry fortran_type="" and the
+        # implicit-typing resolver only mints a type for a name it actually
+        # saw referenced in an expression — so a PARAMETER that nothing else
+        # uses (e.g. one referenced only by a DATA statement) arrives with no
+        # resolved type.  A PARAMETER is a DECLARATION entity: its type is
+        # the explicit type declaration or, failing that, the unit's IMPLICIT
+        # rules for the name's first letter — never whatever another
+        # statement happens to do (audit round-17 F-2).  Same authority the
+        # FUNCTION-return path (ImplicitResolverPass) reads.
+        kind = stmt.kind
+        ft = sym.fortran_type
+        if not ft:
+            rules, _is_implicit_none = collect_implicit_rules(hu) \
+                if hu is not None else ({}, False)
+            ft, implicit_kind = rules.get(vname[:1], ("INTEGER", 0))
+            # An explicit IMPLICIT kind (IMPLICIT REAL*8 (A-H,O-Z)) must not
+            # be silently demoted to the default width.
+            kind = kind or implicit_kind or 0
+        ft = ft or "INTEGER"
         from src.ast_nodes import FortranType
         if ft.startswith("CHARACTER"):
             cl = 0
@@ -167,7 +183,7 @@ class ParamCollectPass(Pass):
                 cl = sym.cpp_type.length
             return CppStringType(length=cl) if cl > 0 \
                 else CppFundamentalType("char", 1)
-        ft_obj = FortranType.from_decl(ft, stmt.kind, 0)
+        ft_obj = FortranType.from_decl(ft, kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
 
     def _resolve_hir_expr(self, expr, flags, target_cpp_type: Optional[Any] = None) -> str:

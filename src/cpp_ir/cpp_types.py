@@ -114,6 +114,30 @@ def is_logical_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name in _LOGICAL_FUNDAMENTAL_NAMES
 
 
+# LOGICAL kinds whose C++ storage type COLLIDES with an INTEGER kind:
+# ``src/runtime/common.h`` defines ``f2c_l1 = int8_t = f2c_i1``,
+# ``f2c_l2 = int16_t = f2c_i2`` and ``f2c_l16 = __int128 = f2c_i16``.  A
+# value of one of these types carries no logical-ness the runtime could
+# recover, so list-directed output printed " 1"/" 0" instead of " T"/" F"
+# (LOGICAL*4 → f2c_logical and LOGICAL*8 → f2c_l8 are distinct runtime
+# types and were already correct).  The emitter tags exactly these kinds
+# with ``f2c::as_logical`` (src/runtime/write.h) for list-directed WRITE.
+_ALIASED_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
+    "f2c_l1", "f2c_l2", "f2c_l16",
+})
+
+
+def is_aliased_logical_cpp_type(t) -> bool:
+    """Check if a CppType is a LOGICAL kind whose C++ type aliases an INTEGER.
+
+    Structural predicate (sibling of ``is_logical_cpp_type``) so lowering
+    never compares rendered type-name text to decide which logical kinds
+    need tagging for list-directed output.
+    """
+    return isinstance(t, CppFundamentalType) \
+        and t.name in _ALIASED_LOGICAL_FUNDAMENTAL_NAMES
+
+
 def is_complex_cpp_type(t) -> bool:
     """Check if a CppType is a Fortran complex fundamental type."""
     return isinstance(t, CppFundamentalType) and t.name in _COMPLEX_FUNDAMENTAL_NAMES

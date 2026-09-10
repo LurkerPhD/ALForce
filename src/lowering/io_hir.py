@@ -16,9 +16,11 @@ from src.cpp_ir.nodes import (
     CppOpenStmt, CppCloseStmt, CppInquireStmt,
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
-from src.cpp_ir.cpp_types import CppNamedType, CppArrayType
+from src.cpp_ir.cpp_types import (
+    CppNamedType, CppArrayType, is_aliased_logical_cpp_type,
+)
 from src.cpp_ir.expressions import (
-    CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
+    CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
 )
 from src.hir.nodes import (
     HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall,
@@ -324,7 +326,23 @@ def _resolve_io_fmt(stmt, fmt_raw_orig, format_labels, ctx):
         fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     return fmt_raw, fmt_expr, fmt
 
-def _lower_io_items(io_type, io_items, ctx, is_formatted=True):
+def _is_aliased_logical_item(item) -> bool:
+    """True if an I/O list item's type is a LOGICAL kind aliasing an INTEGER.
+
+    These are the kinds whose list-directed output must be tagged with
+    ``f2c::as_logical`` — see ``is_aliased_logical_cpp_type``.  An array
+    (or array component) item carries the element type under
+    ``CppArrayType``, so unwrap it — the runtime tag takes the whole array
+    and emits one T/F field per element.
+    """
+    t = getattr(item, 'cpp_type', None)
+    if isinstance(t, CppArrayType):
+        t = t.element_type
+    return is_aliased_logical_cpp_type(t)
+
+
+def _lower_io_items(io_type, io_items, ctx, is_formatted=True,
+                    list_directed=False):
     """Lower I/O list items; READ context captures implied-DO lambdas by reference.
 
     Formatted / list-directed items that are derived-type expressions are
@@ -332,6 +350,11 @@ def _lower_io_items(io_type, io_items, ctx, is_formatted=True):
     ``_expand_derived_type_item``) so each component consumes its own data
     edit descriptor — the runtime has no Fortran knowledge of which fields
     a ``struct`` carries.
+
+    ``list_directed`` → wrap LOGICAL items whose C++ storage type aliases an
+    INTEGER kind in ``f2c::as_logical`` (see ``is_aliased_logical_cpp_type``
+    and ``f2c::as_logical`` in src/runtime/write.h): without the tag the
+    runtime prints " 1"/" 0" for LOGICAL*1/*2/*16 instead of " T"/" F".
     """
     # ── Build item expressions ──
     # READ context: implied-DO lambdas must capture by reference so that
@@ -343,6 +366,8 @@ def _lower_io_items(io_type, io_items, ctx, is_formatted=True):
         for sub in _expand_derived_type_item(item, ctx, is_formatted):
             e = lower_expr(sub, ctx)
             if e is not None:
+                if list_directed and _is_aliased_logical_item(sub):
+                    e = CppAsLogical(inner=e)
                 item_exprs.append(e)
     if io_type == "READ":
         ctx.is_read_context = False
@@ -631,11 +656,20 @@ def lower_io(stmt, ctx: LowerContext,
     # unformatted records transfer the whole value as one binary record.
     no_format = not (getattr(stmt, 'fmt', '') or '') and not stmt.fmt_label
     is_formatted = (not no_format) or fmt_expr is not None
-    item_exprs = _lower_io_items(io_type, io_items, ctx,
-                                 is_formatted=is_formatted)
 
     internal_file_str, internal_file_lo, internal_file_hi, unit_override = \
         _resolve_internal_file(stmt, ctx)
+    # List-directed external output: explicit "*" with no format expression,
+    # and not an internal-file WRITE (internal list-directed output formats
+    # through sprintf_list_builder, a different value path that the
+    # logical-item tag does not feed).
+    list_directed = (is_formatted and fmt_expr is None
+                     and not internal_file_str
+                     and fmt_raw_orig.strip() == "*")
+    item_exprs = _lower_io_items(io_type, io_items, ctx,
+                                 is_formatted=is_formatted,
+                                 list_directed=list_directed)
+
     if unit_override:
         unit = unit_override
 

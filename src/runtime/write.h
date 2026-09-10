@@ -1219,6 +1219,107 @@ struct has_size_and_bracket<T, std::void_t<
     !is_fstring_dyn<std::decay_t<T>>::value
   > {};
 
+// ═══════════════════════════════════════════════════════════════
+// List-directed logical item tagging — f2c::as_logical
+//
+// LOGICAL*1, LOGICAL*2 and LOGICAL*16 are C++ aliases of INTEGER*1,
+// INTEGER*2 and INTEGER*16 (int8_t / int16_t / __int128), so the runtime
+// cannot recover logical-ness from the value type alone: list-directed
+// output printed " 1"/" 0" for them where Fortran prints " T"/" F".
+// (LOGICAL*4 → f2c_logical and LOGICAL*8 → f2c_l8 have distinct runtime
+// types, so they were already correct.)  A runtime-only fix is impossible
+// — tagging INTEGER*1/*2/*16 as logical would break their own " 1"/" 0" —
+// so the emitter wraps each LOGICAL*1/*2/*16 item of a list-directed WRITE
+// in f2c::as_logical().
+//
+// The helper converts the tagged operand into shapes the EXISTING write
+// path already formats correctly, so no write_builder overload has to
+// learn about logical kinds:
+//   * scalar / scalar-like wrapper → bool      (write_default_fp's bool
+//       branch: " T"/" F", 2-char field, est=2 and col_pos += 2)
+//   * array-shaped operand         → std::vector<f2c_logical> (the
+//       existing vector overload emits one field per element)
+// Fortran defines a logical as true iff its storage is non-zero, hence the
+// static_cast<bool> per element.  Conversion is per ITEM, so unformatted
+// and formatted WRITEs (which pass logical kinds through their own
+// branches) are untouched — the emitter only tags list-directed output.
+// ═══════════════════════════════════════════════════════════════
+
+namespace detail {
+// Canonical logical element: f2c_logical's Fortran .TRUE. representation
+// (-1) / .FALSE. (0).  Only truthiness is carried across — the source kind
+// is irrelevant to list-directed output, which prints T/F for every kind.
+inline f2c_logical logical_elem(bool b) { return f2c_logical(b ? -1 : 0); }
+
+template<typename Container>
+inline std::vector<f2c_logical> logical_vec(const Container& c, int n) {
+    std::vector<f2c_logical> r;
+    if (n > 0) r.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) r.push_back(logical_elem(static_cast<bool>(c[i])));
+    return r;
+}
+}  // namespace detail
+
+// Array-shaped operand (f2c::arr, common_arr, std::vector, ptr_array,
+// slice_proxy, C array): one tagged value per element in storage order.
+template<typename T>
+inline std::enable_if_t<has_size_and_bracket<T>::value || std::is_array_v<T>,
+                        std::vector<f2c_logical>>
+as_logical(const T& c) {
+    if constexpr (std::is_array_v<T>) {
+        return detail::logical_vec(c, static_cast<int>(std::extent_v<T>));
+    } else {
+        return detail::logical_vec(c, static_cast<int>(c.size()));
+    }
+}
+
+// Scalar operand: a logical-kind variable, array element, expression result
+// (bool / f2c_logical / f2c_l8 / int8_t / int16_t / __int128) or a scalar
+// wrapper (common_ref<T>, data_var<T>) exposing a bool conversion.
+template<typename T>
+inline std::enable_if_t<!has_size_and_bracket<T>::value && !std::is_array_v<T>,
+                        bool>
+as_logical(const T& v) { return static_cast<bool>(v); }
+
+// Module deferred-shape array (fortran_array view): element access is the
+// descriptor's own 1-based operator() — it has size() but no operator[],
+// so the shape trait cannot classify it.
+template<typename T, int N>
+inline std::vector<f2c_logical> as_logical(const f2c::fortran_array<T, N>& a) {
+    std::vector<f2c_logical> r;
+    const ptrdiff_t n = a.size();
+    if (n > 0) r.reserve(static_cast<size_t>(n));
+    for (ptrdiff_t i = 1; i <= n; ++i)
+        r.push_back(detail::logical_elem(static_cast<bool>(a(i))));
+    return r;
+}
+
+// F90 scalar POINTER: auto-dereference, exactly like the write operator.
+template<typename T>
+inline bool as_logical(const f2c::scalar_ptr<T>& p) {
+    return static_cast<bool>(*static_cast<const T*>(p.data()));
+}
+
+// Implied-DO: for_each already flattens nested implied-DO / tuple terms
+// into leaf values, so collect them in write order.
+template<typename F>
+inline std::vector<f2c_logical> as_logical(const f2c::implied_do<F>& ido) {
+    std::vector<f2c_logical> r;
+    ido.for_each([&r](const auto& v) {
+        r.push_back(detail::logical_elem(static_cast<bool>(v)));
+    });
+    return r;
+}
+
+template<typename T>
+inline std::vector<f2c_logical> as_logical(const f2c::implied_do_ref<T>& ido) {
+    std::vector<f2c_logical> r;
+    ido.for_each([&r](const T& v) {
+        r.push_back(detail::logical_elem(static_cast<bool>(v)));
+    });
+    return r;
+}
+
 // ── Trait: detect types exposing data() and size() ────────────
 // The fallback output path of write_default_fp.  Distinct from
 // has_size_and_bracket: fstring_dyn / fortran_char reach the fallback

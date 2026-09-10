@@ -384,6 +384,18 @@ def resolve_len_name() -> str:
     return "::f2c::resolve_len"
 
 
+def as_logical_fn_name() -> str:
+    """C++ runtime helper tagging a list-directed LOGICAL item (write.h).
+
+    LOGICAL*1 / LOGICAL*2 / LOGICAL*16 alias their INTEGER storage types in
+    the runtime (int8_t / int16_t / __int128), so list-directed output
+    printed " 1"/" 0" for them.  Lowering marks exactly those items with
+    ``CppAsLogical``; this helper is the single authority for the runtime
+    name that implements the tag.
+    """
+    return "f2c::as_logical"
+
+
 def arr_type_name(elem_name: str, ndim: int,
                   assumed_size: bool = False, omit_rank: bool = False) -> str:
     """C++ runtime array type name (f2c::arr).

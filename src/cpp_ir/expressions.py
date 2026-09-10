@@ -18,7 +18,7 @@ from src.abi.names import (
 )
 from src.abi.target import DEFAULT_TARGET
 from src.intrinsics import runtime_name as _runtime_name
-from src.type_mapping import range_type_name
+from src.type_mapping import as_logical_fn_name, range_type_name
 
 
 if TYPE_CHECKING:
@@ -953,6 +953,26 @@ class CppLambdaExpr(CppExpression):
         body_str = self.body.render(emit_type) if self.body else ""
         ret = f" -> {self.return_type}" if self.return_type else ""
         return f"[{self.capture}]({param_str}){ret}{{ return {body_str}; }}"
+
+
+@dataclass
+class CppAsLogical(CppExpression):
+    """List-directed logical item tag — ``f2c::as_logical(expr)``.
+
+    LOGICAL*1 / LOGICAL*2 / LOGICAL*16 alias their INTEGER storage type in
+    the runtime (int8_t / int16_t / __int128), so a value of one of those
+    types is indistinguishable from its INTEGER counterpart and
+    list-directed output printed " 1"/" 0".  The emitter wraps exactly
+    those items of a list-directed WRITE; the runtime helper (spelled via
+    ``type_mapping.as_logical_fn_name``, implemented in
+    src/runtime/write.h) converts the operand to the bool / f2c_logical
+    shape the existing output path already formats as " T"/" F".
+    """
+    inner: Optional[CppExpression] = None
+
+    def render(self, emit_type: EmitTypeFn = None) -> str:
+        inner = self.inner.render(emit_type) if self.inner is not None else ""
+        return f"{as_logical_fn_name()}({inner})"
 
 
 @dataclass

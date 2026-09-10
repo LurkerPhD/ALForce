@@ -57,6 +57,7 @@ from src.cpp_ir.expressions import (
     CppF2CCommonBind,
     CppDeref,
     CppPtrAdd,
+    CppAsLogical,
     CppCommaExpr,
     CppFunctionPtrCall,
     CppTemplateInstantiation,

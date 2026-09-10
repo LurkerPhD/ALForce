@@ -99,12 +99,15 @@ class BlockDataGenPass(Pass):
         # no shared name, so each COMMON entry stands alone.
         unit_entries, entry_order = self._group_units(inits)
 
+        param_maps: Dict[str, Dict[str, str]] = {}
         for key in entry_order:
             bd_list = unit_entries[key]
             init_stmts = []
             for bd in bd_list:
-                param_values = self._param_value_map(
-                    ctx, bd.get("source_file", ""))
+                src_file = bd.get("source_file", "")
+                if src_file not in param_maps:
+                    param_maps[src_file] = self._param_value_map(ctx, src_file)
+                param_values = param_maps[src_file]
                 init_stmts.extend(_build_blockdata_init_stmts(
                     bd, layouts, flags, param_values))
 

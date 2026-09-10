@@ -230,11 +230,11 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool,
                 args=[CppLiteral(value=re_text),
                       CppLiteral(value=im_text)])
         # A COMPLEX DATA value whose real/imag part is not renderable as a C++
-        # literal (a genuine PARAMETER identifier reference, which blockdata
-        # cannot resolve without the parameter table) must FAIL LOUDLY — the
-        # previous fallthrough emitted the Python repr of the node list into
-        # the generated C++, which cannot compile (audit round-16 F-2).  A
-        # loud conversion error is the same contract round-14 F2 applied to
+        # literal (neither numeric text nor a constant this file defines, e.g.
+        # a variable reference — DATA requires a constant) must FAIL LOUDLY:
+        # the previous fallthrough emitted the Python repr of the node list
+        # into the generated C++, which cannot compile (audit round-16 F-2).
+        # A loud conversion error is the same contract round-14 F2 applied to
         # unknown type strings.
         raise PipelineError(
             "BLOCK DATA complex DATA value has an unresolvable real/imag part "

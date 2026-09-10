@@ -261,6 +261,30 @@ def _ensure_overlay(build_dir: Path,
         f'include_directories("${{CMAKE_SOURCE_DIR}}/INCLUDE")\n'
         f'include_directories("{runtime_include}")\n'
         f'include_directories("${{PROJECT_SOURCE_DIR}}/cpp_candidates")')
+    # Precompiled header: runtime/common.h force-includes the whole runtime
+    # (array/io/write/intrinsics/...), so every generated TU re-parses the
+    # same ~160k-line preprocessed header set.  A PCH caches that parse.
+    #
+    # The PCH is only used if its preprocessor state matches the consuming
+    # TU's at the #include; otherwise GCC silently ignores it and every TU
+    # re-parses anyway (a no-op, not an error).  Generated TUs #define the
+    # gfortran F2C_* macros (empty) before including common.h — MYSTRAN builds
+    # with gfortran (see _get_flags) — so the target must define the same
+    # empty-valued macros.  CMake reuses the target's own flags for the PCH,
+    # so there is no separate PCHFLAGS to keep in sync (unlike NASTRAN's
+    # hand-written makefile, which had to strip -fPIC).
+    cmake_text = cmake_text.rstrip() + (
+        '\n\n'
+        'target_compile_definitions(mystran PRIVATE\n'
+        '  F2C_COMPILER_GFORTRAN= F2C_ABI_GFORTRAN= F2C_FC_GFORTRAN=)\n'
+        # The COMPILE_LANGUAGE guard is required: mystran also compiles C
+        # sources (bundled SUPERLU/GKlib/LAPACK), and an unguarded PCH makes
+        # CMake build a C precompiled header for common.h too — which is a
+        # C++ header (cstdint/vector) and fails.  Restricting the header to
+        # the CXX language keeps the PCH to the generated TUs only.
+        '# PCH only for the generated C++ TUs (not the bundled C sources)\n'
+        'target_precompile_headers(mystran PRIVATE\n'
+        f'  "$<$<COMPILE_LANGUAGE:CXX>:{runtime_include}/runtime/common.h>")\n')
     cmake_path.write_text(cmake_text)
 
     return overlay_dir

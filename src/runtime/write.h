@@ -4535,7 +4535,14 @@ struct sprintf_list_builder {
     template<typename T>
     sprintf_list_builder& operator,(const T& val) {
         char tmp[128];
-        if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
+        if constexpr (std::is_same_v<T, bool>) {
+            // Fortran LOGICAL: list-directed output spells " T"/" F", never
+            // the storage value.  The emitter tags every LOGICAL kind with
+            // f2c::as_logical (→ bool) and logical expression results lower
+            // to bool directly, so bool is the logical vocabulary of this
+            // path.  Must precede is_integral_v below, which bool satisfies.
+            snprintf(tmp, sizeof(tmp), " %c", val ? 'T' : 'F');
+        } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
             snprintf(tmp, sizeof(tmp), "%12d", (int)val);
         } else if constexpr (std::is_same_v<T, f2c_real>) {
             std::string s = fortran_list_real<9>((double)val);
@@ -4549,6 +4556,14 @@ struct sprintf_list_builder {
         memcpy(_buf + _pos, tmp, clen);
         _pos += clen;
         _buf[_pos] = '\0';
+        return *this;
+    }
+
+    // ── Tagged logical array ──
+    // f2c::as_logical(<array-shaped logical item>) yields one canonical
+    // element per element in storage order; emit one T/F field each.
+    sprintf_list_builder& operator,(const std::vector<f2c_logical>& vals) {
+        for (const f2c_logical& v : vals) (*this), static_cast<bool>(v);
         return *this;
     }
 

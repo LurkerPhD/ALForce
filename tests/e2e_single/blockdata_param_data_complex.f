@@ -1,8 +1,10 @@
 C The COMPLEX sibling of blockdata_param_data.f: the BLOCK DATA DATA value
 C is a whole COMPLEX named constant, so the value reaches the blockdata
 C value path as a single identifier rather than as a (re,im) literal list —
-C it must be emitted as the parameter symbol reference, exactly like the
-C local DATA path does (audit round-17 F-1).
+C it must be folded to the constant's value (audit round-17 F-1).  A symbol
+C reference would read zero: the BLOCK DATA constructor runs before this
+C translation unit's dynamic initialization and f2c_complex is not a
+C literal type.
 C
 C Expected gfortran output:
 C              (1.00000000,2.00000000)

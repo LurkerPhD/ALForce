@@ -8,8 +8,10 @@ C branch for an identifier reference, so it fell through to a
 C CppLiteral(str(node)) that rendered the Python repr of the HIR node into
 C the generated C++ (`= HirVariable(...name='k')`).  The C++ then failed to
 C compile while the conversion itself still reported 0 error(s) — a silent
-C bad translation.  A local (non-BLOCK DATA) DATA statement emits the
-C parameter symbol reference (`= k`); the BLOCK DATA path must do the same.
+C bad translation.  The BLOCK DATA path must turn the value into the
+C constant's VALUE (the same text its file-scope definition carries); a
+C symbol reference would not do, because the BLOCK DATA constructor runs
+C before this translation unit's dynamic initialization.
 C
 C Expected gfortran output:
 C            5

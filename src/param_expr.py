@@ -33,7 +33,6 @@ constant table.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Dict, Optional
 
 from src.hir.nodes import (
@@ -41,6 +40,7 @@ from src.hir.nodes import (
     HirArrayConstructor,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
+from src.type_mapping import split_literal_kind_suffix
 
 
 def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
@@ -147,7 +147,9 @@ def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
     if lit_type == "INTEGER":
         return str(value)
     if lit_type in ("REAL", "DOUBLE"):
-        v = re.sub(r'_[a-zA-Z_]\w*$', '', str(value))  # strip KIND suffix
+        # KIND suffix stripped by the single authority (named AND digit
+        # forms — ``2.5_8`` must not reach the C++ literal).
+        v = split_literal_kind_suffix(str(value))[0]
         if "." not in v and "e" not in v.lower():
             v += ".0"
         return v

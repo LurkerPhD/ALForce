@@ -35,7 +35,9 @@ from src.abi.call_lowering import pack_descriptor_slice as _pack_descriptor_slic
 from src.intrinsics import runtime_name as _rn, F2C_IADD, F2C_ISUB, F2C_IMUL, \
     intrinsic_module_constant_ref, ELEMENTAL_ARRAY_IMPLIED_DO, \
     ELEMENTAL_INTRINSICS, FORTRAN_INTRINSIC_TO_C
-from src.type_mapping import hollerith_type_name, hollerith_chars, f2c_len_type_name, int_type_name
+from src.type_mapping import (hollerith_type_name, hollerith_chars,
+                              f2c_len_type_name, int_type_name,
+                              split_literal_kind_suffix)
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR)
@@ -262,8 +264,13 @@ def _get_hollerith_template_type(expr) -> str:
 
 
 def _strip_kind_suffix(v: str) -> str:
-    """Strip a Fortran KIND suffix (``1.0_r8`` → ``1.0``)."""
-    return re.sub(r'_[a-zA-Z_]\w*$', '', v)
+    """Strip a Fortran KIND suffix (``1.0_r8`` / ``1.0_8`` → ``1.0``).
+
+    Thin wrapper over the single authority
+    (``type_mapping.split_literal_kind_suffix``); callers that need the
+    named width use that directly.
+    """
+    return split_literal_kind_suffix(v)[0]
 
 
 def _lower_char_literal(value) -> CppStringLiteral:
@@ -320,11 +327,17 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
                           lit_type="INTEGER")
 
     if lit_type in ("REAL", "DOUBLE"):
-        v = _strip_kind_suffix(str(value))
+        # The literal's KIND suffix names its width: a digit suffix
+        # (``1.5_4`` / ``1.5E0_8``) is stripped and its byte width selects
+        # the C++ literal shape — a single-precision literal must stay a
+        # float literal, a wider one must not be narrowed.  Named suffixes
+        # (``1.5_r8`` / ``1.5D0``) were already folded into ``lit_type`` by
+        # the parser, so they report kind 0 and keep the default-width rule.
+        v, kind = split_literal_kind_suffix(str(value))
         if "." not in v and "e" not in v.lower():
             v += ".0"
         if lit_type == "REAL" and "." in v:
-            rw = ctx.real_width if ctx else 4
+            rw = kind if kind else (ctx.real_width if ctx else 4)
             if rw <= 4:
                 v += "f"
         # Keep the DOUBLE/DEFAULT distinction on the CppLiteral so the ABI

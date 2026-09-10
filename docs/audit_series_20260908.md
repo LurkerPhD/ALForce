@@ -776,3 +776,34 @@ init_value_expr (src/cpp_ir/blockdata.py) renders the complex pair as a Python
 repr, producing uncompilable code.  Parser represents DATA complex-literal parts
 as plain strings while assignment complex literals get proper Literal sub-nodes.
 DC BLOCK DATA test is convert-only (structural) because of this.
+
+---
+
+# Round 15 — independent audit + finding fixes (2026-09-10)
+
+Round-15 audit (HEAD 6b5a1457) VERDICT NOT CLEAN: 1 🔴, 1 🟡, 3 🟢.  Round-14
+fixes (F1/F2/F3) root-cause-correct, no new violations; F-1 was the
+round-14-flagged DC-literal-in-DATA item, elevated to blocking.
+
+## Fixes
+- **F-1** (`07a87499` test + `bae2b780` fix): COMPLEX/DOUBLE COMPLEX literal in
+  a BLOCK DATA DATA statement emitted uncompilable C++ (init_value_expr
+  rendered the parsed complex-parts list as a Python repr).  Fix: detect the
+  two-part COMPLEX/DOUBLE_COMPLEX HirLiteral, emit complex_ctor_name(is_double)
+  (re, im) keyed on the resolved member type.  DC convert-only test upgraded to
+  runnable (now validates the 16-byte DC stride at runtime).  gfortran-i4
+  1451 PASS/0 FAIL.
+- **F-3** (`6d685457`): stale docstrings — blockdata_gen_pass.py cited a
+  non-existent src/lowering/blockdata_hir.py; blockdata_pass.py's "unnamed
+  units share previous scope" comment obsolete since round-14 F3.
+- F-2 (process: F2 unit test same-commit as fix) accepted for a pure refactor.
+
+## D10-01-1A golden drift (interlude, not a regression)
+First gate run after F-1 failed TEST 3: baseline D10-01-1A DIFF (SOL 10
+eigensolver nondeterministic in pure Fortran; --fresh regenerated a drifted
+1254-line golden).  Restored golden from the deterministic C++ curr output
+(1221 lines) per nastran-sol10-nondeterministic-golden procedure.
+
+## Final regression (round-15 fixes stacked): ALL TESTS PASSED (4/4)
+NASTRAN C++ 3.826s / Fortran 3.674s = 1.041x; MYSTRAN C++ 47.262s / Fortran
+46.748s = 1.011x (parity).

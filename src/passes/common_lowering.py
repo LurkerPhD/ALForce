@@ -179,22 +179,21 @@ class CommonLoweringPass(Pass):
 
     @staticmethod
     def _get_elem_size(gs_sym, flags: TypeMappingFlags) -> int:
-        """Get element byte size from a global symbol or default."""
+        """Get element byte size from a global symbol or default.
+
+        The lowered C++ type's ``.size`` is the authority (``type_mapping``
+        produced it).  The name→bytes chain this method used to carry after
+        the ``.size`` branch was unreachable — every CppType that has a
+        ``.size`` (CppFundamentalType, CppNamedType) returned before it,
+        and the types without one (CppStringType) carry none of those names
+        (audit round 17 F-5: dead duplicate of the size authority).
+        """
         if gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type:
             ct = gs_sym.cpp_type
             if hasattr(ct, 'element_type'):
                 ct = ct.element_type
             if hasattr(ct, 'size'):
                 return ct.size
-            if hasattr(ct, 'name'):
-                if ct.name in ('f2c_integer', 'f2c_logical'):
-                    return flags.int_width
-                if ct.name in ('f2c_real',):
-                    return flags.real_width
-                if ct.name in ('f2c_double',):
-                    return double_precision_size(flags)
-                if ct.name in ('f2c_i8',):
-                    return 8
         return flags.int_width
 
     @staticmethod

@@ -13,7 +13,9 @@ from typing import Dict, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.type_mapping import TypeMappingFlags, fortran_scalar_size
+from src.type_mapping import (
+    TypeMappingFlags, fortran_scalar_size, cpp_name_to_fortran_base,
+)
 from src.hir.implicit import default_implicit_base
 from src.hir.nodes import HirDeclaration, HirSymbol
 
@@ -179,7 +181,16 @@ class CommonLayoutPass(Pass):
 
     @staticmethod
     def _common_member_vtype(gs_sym, vname) -> str:
-        """Resolve a COMMON member's Fortran type string from the symbol."""
+        """Resolve a COMMON member's Fortran type string from the symbol.
+
+        With no explicit ``fortran_type`` on the symbol, the member's
+        lowered C++ type is reversed through
+        ``type_mapping.cpp_name_to_fortran_base`` — the single authority
+        (audit round 17 F-5; the local table this replaced drifted, e.g.
+        ending with a last-resort ``return 'INTEGER'`` that mislabelled
+        every unlisted REAL kind and named COMPLEX*16 "COMPLEX").  An
+        unknown C++ type falls through to the variable's implicit rule.
+        """
         from src.cpp_ir.cpp_types import CppStringType, CppArrayType
         if gs_sym and gs_sym.fortran_type:
             vtype = gs_sym.fortran_type
@@ -200,21 +211,9 @@ class CommonLayoutPass(Pass):
                 return f"CHARACTER*{ct.length}" if ct.length > 1 \
                     else "CHARACTER"
             if hasattr(ct, 'name') and ct and ct.name:
-                cn = ct.name
-                if cn in ('f2c_integer', 'f2c_i8', 'int', 'long'):
-                    return 'INTEGER'
-                if cn in ('f2c_real', 'float'):
-                    return 'REAL'
-                if cn in ('f2c_double', 'double'):
-                    return 'DOUBLE PRECISION'
-                if cn in ('f2c_logical', 'bool'):
-                    return 'LOGICAL'
-                if cn.startswith('f2c_complex') \
-                        or cn in ('f2c_dcomplex', 'f2c_c32'):
-                    return 'COMPLEX'
-                if cn.startswith('char'):
-                    return 'CHARACTER'
-                return 'INTEGER'
+                base = cpp_name_to_fortran_base(ct.name)
+                if base:
+                    return base
             return default_implicit_base(vname) if vname else 'REAL'
         return default_implicit_base(vname) if vname else 'REAL'
 

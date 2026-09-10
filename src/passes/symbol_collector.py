@@ -34,27 +34,30 @@ def _cpp_type_name(tp) -> str:
 
 
 def _cpp_type_to_fort(tp) -> str:
-    """Best-effort Fortran type string from a CppType (for COMMON layout)."""
+    """Best-effort Fortran type string from a CppType (for COMMON layout).
+
+    The fundamental-name → Fortran base lookup is delegated to
+    ``type_mapping.cpp_name_to_fortran_base`` — the single reverse
+    authority.  An unknown name yields ``""`` so the caller's ``or`` chain
+    keeps its own fallback (never a guessed type).
+    """
     ct = tp
     if isinstance(ct, CppArrayType):
         ct = ct.element_type
     if isinstance(ct, CppStringType):
         return f"CHARACTER*{ct.length}" if ct.length > 1 else "CHARACTER"
     if isinstance(ct, CppFundamentalType) and ct.name:
-        name_map = {
-            "f2c_integer": "INTEGER", "f2c_i8": "INTEGER", "f2c_i4": "INTEGER",
-            "f2c_real": "REAL", "f2c_double": "DOUBLE PRECISION",
-            "f2c_logical": "LOGICAL", "f2c_complex": "COMPLEX",
-            "f2c_dcomplex": "DOUBLE COMPLEX",
-        }
-        return name_map.get(ct.name, "")
+        return cpp_name_to_fortran_base(ct.name) or ""
     return ""
 
 
 from src.cpp_ir.cpp_types import (
     CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
 )
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, int_type_name
+from src.type_mapping import (
+    fortran_to_cpp_type, TypeMappingFlags, int_type_name,
+    cpp_name_to_fortran_base,
+)
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.hir.implicit import default_implicit_rules, collect_implicit_rules
 

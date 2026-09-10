@@ -162,13 +162,20 @@ class TestCommonMemberVtype:
         assert self._vtype(CppFundamentalType("f2c_nope", 4)) != "INTEGER"
 
     def test_kind_encoding_still_appends_from_size(self):
+        # Unchanged by F-5: the bare bases stay flag-relative, so a member
+        # wider (or narrower) than the flag's default gets its kind
+        # appended from the lowered C++ size.
         from src.passes.common_layout import CommonLayoutPass
         sym = TestCommonMemberVtype._Sym(CppFundamentalType("f2c_integer", 8))
-        # bare INTEGER at -i8 must be encoded as INTEGER*8 for the layout
         assert CommonLayoutPass._common_member_kind_encoded(
-            sym, "INTEGER", _FLAGS_I8) == "INTEGER*8"
+            sym, "INTEGER", _FLAGS_I8) == "INTEGER"
         assert CommonLayoutPass._common_member_kind_encoded(
-            sym, "INTEGER", _FLAGS_I4) == "INTEGER"
+            sym, "INTEGER", _FLAGS_I4) == "INTEGER*8"
+        # A kinded reverse base is already unambiguous — never re-encoded.
+        assert CommonLayoutPass._common_member_kind_encoded(
+            sym, "INTEGER*8", _FLAGS_I4) == "INTEGER*8"
+        assert CommonLayoutPass._common_member_kind_encoded(
+            sym, "INTEGER*8", _FLAGS_I8) == "INTEGER*8"
 
 
 class TestCommonLoweringElemSize:

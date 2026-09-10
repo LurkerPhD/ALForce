@@ -320,6 +320,55 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
 # Public API
 # ═══════════════════════════════════════════════════════════════════
 
+# Reverse of _BASE_MAP: C++ fundamental name → the Fortran type string it
+# was produced from.  The forward map is not injective (INTEGER and BYTE
+# both name f2c_i1-family types; bare INTEGER is flag-dependent), so each
+# C++ name maps to the UNAMBIGUOUS Fortran spelling that `_BASE_MAP` /
+# `_fundamental_name` turn back into the same C++ name and the same byte
+# size under every -i4/-i8/-r8 combination — a kinded spelling wherever
+# the bare one would be flag-dependent (COMPLEX*8, not COMPLEX, because
+# bare COMPLEX becomes f2c_dcomplex under -r8).
+#
+# This is the single authority for "I already hold a lowered CppType, what
+# Fortran type is it?" (audit round 17 F-5: symbol_collector,
+# common_layout, common_lowering and cray_pointer_resolver each kept their
+# own table and drifted).
+_CPP_TO_FORTRAN_BASE: Dict[str, str] = {
+    F2C_INTEGER_CTOR: "INTEGER",
+    "f2c_i1":         "INTEGER*1",
+    "f2c_i2":         "INTEGER*2",
+    "f2c_i4":         "INTEGER*4",
+    "f2c_i8":         "INTEGER*8",
+    "f2c_i16":        "INTEGER*16",
+    F2C_REAL_CTOR:    "REAL",
+    "f2c_r4":         "REAL*4",
+    "f2c_r8":         "REAL*8",
+    "f2c_r16":        "REAL*16",
+    "f2c_double":     "DOUBLE PRECISION",
+    "f2c_complex":    "COMPLEX*8",
+    "f2c_dcomplex":   "COMPLEX*16",
+    "f2c_c32":        "COMPLEX*32",
+    "f2c_logical":    "LOGICAL",
+    "f2c_l1":         "LOGICAL*1",
+    "f2c_l2":         "LOGICAL*2",
+    "f2c_l8":         "LOGICAL*8",
+    "f2c_l16":        "LOGICAL*16",
+    "char":           "CHARACTER",
+}
+
+
+def cpp_name_to_fortran_base(cpp_name: str) -> Optional[str]:
+    """Fortran type string for a lowered C++ fundamental name — or ``None``.
+
+    The reverse of ``_BASE_MAP``: every name ``type_mapping`` produces has
+    an entry, and each entry round-trips through
+    ``fortran_scalar_cpp_name`` / ``fortran_scalar_size``.  ``None`` (not a
+    guessed default) for anything else, so a caller keeps its own fallback
+    instead of silently force-labelling an unknown type.
+    """
+    return _CPP_TO_FORTRAN_BASE.get(cpp_name)
+
+
 # ═══════════════════════════════════════════════════════════════
 # Runtime C++ type name helpers — single source of truth
 # ═══════════════════════════════════════════════════════════════

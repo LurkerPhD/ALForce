@@ -807,3 +807,27 @@ eigensolver nondeterministic in pure Fortran; --fresh regenerated a drifted
 ## Final regression (round-15 fixes stacked): ALL TESTS PASSED (4/4)
 NASTRAN C++ 3.826s / Fortran 3.674s = 1.041x; MYSTRAN C++ 47.262s / Fortran
 46.748s = 1.011x (parity).
+
+---
+
+# Round 16 — independent audit + finding fixes (2026-09-10)
+
+Round-16 audit (HEAD 645a031f) VERDICT NOT CLEAN: 0 🔴, 3 🟡, 1 🟢.  Round-15
+F-1 root-correct for the numeric-literal class; findings were completion work.
+
+## Fixes (`d89d2e13`)
+- **F-1**: blockdata.py imported only Dict but annotates `-> Optional[str]`;
+  added Optional.  (Latent under `from __future__ import annotations`.)
+- **F-2**: a BLOCK DATA COMPLEX/DOUBLE_COMPLEX DATA value whose real/imag part
+  is an unrenderable PARAMETER reference now raises PipelineError instead of
+  emitting the Python repr of the node list (uncompilable C++) — the same
+  loud-error contract round-14 F2 applied to unknown type strings.  Verified:
+  probe bd_param_complex.f now errors loudly.
+- **F-3**: expr_type_resolution.py deleted the duplicate _REAL/_COMPLEX_
+  FUNDAMENTAL_NAMES frozensets (铁律 14); _kind_of delegates to
+  is_float_cpp_type / is_complex_cpp_type.  Local complex set had drifted with
+  the non-runtime f2c_c8/f2c_c16.
+
+## Final regression (round-16 fixes stacked): ALL TESTS PASSED (4/4)
+NASTRAN C++ 3.816s / Fortran 3.669s = 1.040x; MYSTRAN C++ 47.343s / Fortran
+46.841s = 1.011x (parity).

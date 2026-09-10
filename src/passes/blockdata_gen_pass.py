@@ -8,6 +8,7 @@ groups the BLOCK DATA entries and wraps the per-unit constructor functions
 """
 
 from __future__ import annotations
+import os
 import re
 from typing import Dict, List, Set
 
@@ -26,7 +27,7 @@ class BlockDataGenPass(Pass):
     description = "Generate BlockData constructor functions"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"blockdata_inits", "common_layouts"}
+    requires: Set[str] = {"blockdata_inits", "common_layouts", "param_globals"}
     produces: Set[str] = {"blockdata_constructors"}
 
     @staticmethod
@@ -57,6 +58,34 @@ class BlockDataGenPass(Pass):
             unit_entries[key].append(bd)
         return unit_entries, entry_order
 
+    @staticmethod
+    def _param_value_map(ctx: PassContext, source_file: str) -> Dict[str, str]:
+        """``name → rendered constant`` for this file's PARAMETER constants.
+
+        A BLOCK DATA may initialize a COMMON member from a named constant
+        (``DATA I /K/``) or from a constant expression over named constants.
+        The initializer must carry the constant's VALUE: the BLOCK DATA
+        constructor is a file-scope ``__attribute__((constructor))`` that
+        runs before this translation unit's dynamic initialization, so a
+        reference to a constant whose definition is not a compile-time
+        constant would read it as zero (``static f2c_complex z =
+        f2c_complex{...}`` — a non-constexpr constructor).
+
+        ``ctx.param_globals`` (ParamCollectPass) is the authority for both
+        which constants exist in this file and what each renders to — the
+        very text its file-scope definition is emitted with — so folding
+        against it can never disagree with the definition.  Parameters are
+        per-file entities, so only the entries owned by *source_file* are
+        visible.
+        """
+        src_norm = os.path.normpath(source_file or "")
+        values: Dict[str, str] = {}
+        for pname, _ptype, pinit, psrc, _pcpp_name in (
+                ctx.param_globals or []):
+            if pinit and os.path.normpath(psrc or "") == src_norm:
+                values[pname] = pinit
+        return values
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         inits = ctx.blockdata_inits or []
         layouts = ctx.common_layouts or {}
@@ -74,7 +103,10 @@ class BlockDataGenPass(Pass):
             bd_list = unit_entries[key]
             init_stmts = []
             for bd in bd_list:
-                init_stmts.extend(_build_blockdata_init_stmts(bd, layouts, flags))
+                param_values = self._param_value_map(
+                    ctx, bd.get("source_file", ""))
+                init_stmts.extend(_build_blockdata_init_stmts(
+                    bd, layouts, flags, param_values))
 
             if init_stmts:
                 bd = bd_list[0]

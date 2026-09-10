@@ -23,6 +23,7 @@ from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.abi.names import F2C_INTEGER_CTOR, complex_ctor_name
 from src.pipeline_utils import PipelineError
+from src.param_expr import resolve_hir_param_expr
 from src.type_mapping import (
     TypeMappingFlags, hollerith_chars, hollerith_type_name,
     fortran_scalar_cpp_name, fortran_scalar_size,
@@ -96,27 +97,31 @@ def flat_element_offset(flat_idx: int, dims, elem_size: int) -> int:
     return offset * elem_size
 
 
-def _complex_part_text(part) -> Optional[str]:
+def _complex_part_text(part, param_values: Optional[Dict[str, str]] = None
+                       ) -> Optional[str]:
     """C++ literal text for one COMPLEX real/imag DATA part.
 
     A DATA complex literal reaches blockdata as a two-element list.  Numeric
     parts are typed scalar literals (the representation the expression and
     local-variable DATA paths share); the HIR also carries the historical
     numeric-name shape (``HirVariable(name='1.0')``) for parts that arrive as
-    raw numeric text.  Both yield their numeric text.  A genuine identifier
-    (PARAMETER reference) part is not resolvable to a constructor literal —
-    return None so init_value_expr raises a loud conversion error rather than
-    emitting the unrendered node into the generated C++ (audit round-16 F-2).
+    raw numeric text.  Both yield their numeric text.  A part that names a
+    constant (``DATA C /(K,2.0)/`` with ``K`` a PARAMETER) folds to that
+    constant's value through the shared constant-expression renderer
+    (*param_values* is this file's PARAMETER table).  A part that resolves to
+    neither yields None, so init_value_expr raises a loud conversion error
+    rather than emitting the unrendered node into the generated C++ (audit
+    round-16 F-2).
     """
     lit_type = getattr(part, 'lit_type', None)
     if lit_type and str(lit_type).upper() in ("INTEGER", "REAL", "DOUBLE"):
         return str(getattr(part, 'value', part))
     name = getattr(part, 'name', None)
-    if name:
-        return name if _is_numeric_text(name) else None
-    if isinstance(part, str):
-        return part if _is_numeric_text(part) else None
-    return None
+    if name and _is_numeric_text(name):
+        return name
+    if isinstance(part, str) and _is_numeric_text(part):
+        return part
+    return resolve_hir_param_expr(part, param_values)
 
 
 def _is_numeric_text(s: str) -> bool:
@@ -144,16 +149,38 @@ def _is_numeric_text(s: str) -> bool:
     return all(c.isdigit() or c in ".eE+-" for c in t)
 
 
-def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
+def init_value_expr(val, cpp_type_str: str, is_char: bool,
+                    param_values: Optional[Dict[str, str]] = None) -> CppExpression:
     """Build the RHS CppExpression for one DATA initializer value.
 
     Hollerith literals (``4HEQSS``) are packed with the runtime helper
     ``f2c::hollerith<T>`` — the same mapping the expression lowering uses.
+    A value that names a constant (``DATA I /K/`` with ``K`` a PARAMETER) —
+    the standard Fortran idiom — or a constant expression over named
+    constants is folded to its constant VALUE through
+    ``resolve_hir_param_expr`` (the shared HIR constant-expression renderer
+    that ParamCollectPass / ModuleUsePass also use), with *param_values*
+    carrying this file's PARAMETER table (name → rendered constant).
     COMPLEX / DOUBLE COMPLEX values emit the runtime complex constructor
     (``f2c_complex(re, im)`` / ``f2c_dcomplex(re, im)``) keyed to the parsed
     member type — the HIR value is a two-element real/imag list, so a bare
     ``CppLiteral(value=str(raw))`` would render the Python repr into the
     generated C++ (audit F-1).
+
+    Folding rather than referencing the file-scope constant is required by
+    the BLOCK DATA constructor's execution order: it is emitted as a
+    file-scope ``__attribute__((constructor))``, which runs BEFORE this
+    translation unit's dynamic initialization, so a reference to a
+    constant whose own definition needs dynamic initialization (``static
+    f2c_complex z = f2c_complex{1.0, 2.0};`` — a non-constexpr constructor)
+    would read it as zero.  The folded value is the same text the constant
+    is defined with, so the two can never disagree.
+
+    The tail is STRUCTURED (audit round-17 F-1): only a representation this
+    function knows how to render (scalar literal / hollerith / folded
+    constant expression / two-part complex list) may reach the generated
+    C++.  Anything else raises — stringifying an unrendered node produces
+    C++ that cannot compile while the conversion still reports success.
     """
     lit_type = getattr(val, 'lit_type', None)
     raw = getattr(val, 'value', val)
@@ -166,12 +193,32 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
             return CppFunctionCall(
                 name=hollerith_type_name(cpp_type_str),
                 args=[CppStringLiteral(value=f'"{chars}"')])
+    if lit_type is None:
+        # ── Named constant / constant expression value ──
+        # A plain Python scalar is an already-rendered literal (the value is
+        # the C++ text).  bool is checked first: it is an int subclass, and
+        # its C++ spelling is not the Python one.
+        if isinstance(val, bool):
+            return CppLiteral(value="true" if val else "false")
+        if isinstance(val, (int, float)):
+            return CppLiteral(value=str(val))
+        ref_name = getattr(val, 'name', None)
+        if isinstance(ref_name, str) and _is_numeric_text(ref_name):
+            # Historical HIR shape: raw DATA numeric text modelled as a
+            # variable whose name is the text (see _complex_part_text).
+            return CppLiteral(value=ref_name.strip())
+        folded = resolve_hir_param_expr(val, param_values)
+        if folded is not None:
+            return CppLiteral(value=folded)
+        raise PipelineError(
+            "BLOCK DATA DATA value is not a renderable compile-time constant "
+            f"({val!r}) — cannot emit a C++ initializer for it")
     if is_char:
         return CppStringLiteral(value=fortran_char_to_cpp(raw))
     if lit_type and str(lit_type).upper() in ("COMPLEX", "DOUBLE_COMPLEX") \
             and isinstance(raw, list) and len(raw) >= 2:
-        re_text = _complex_part_text(raw[0])
-        im_text = _complex_part_text(raw[1])
+        re_text = _complex_part_text(raw[0], param_values)
+        im_text = _complex_part_text(raw[1], param_values)
         if re_text is not None and im_text is not None:
             # Constructor keyed to the member's parsed C++ type (the semantic
             # authority), never to a rendered literal form.  The double check
@@ -193,7 +240,23 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
             "BLOCK DATA complex DATA value has an unresolvable real/imag part "
             f"({raw!r}) — cannot emit a C++ complex constructor for member "
             f"type '{cpp_type_str}'")
-    return CppLiteral(value=str(raw))
+    # ── Scalar literal: the only remaining renderable representation ──
+    if lit_type is not None:
+        kind = str(lit_type).upper()
+        if kind in ("INTEGER", "REAL", "DOUBLE"):
+            return CppLiteral(value=str(raw))
+        if kind == "LOGICAL":
+            # The parser models a LOGICAL literal's value as a Python bool,
+            # so stringifying it would emit `= True` (not C++).  Same mapping
+            # the expression-literal lowering applies.
+            if isinstance(raw, (bool, int, float)):
+                return CppLiteral(value="true" if raw else "false")
+            return CppLiteral(
+                value="true" if str(raw).upper() in (".TRUE.", "TRUE", "T", ".T.")
+                else "false")
+    raise PipelineError(
+        "BLOCK DATA DATA value is not a representation this path can render "
+        f"({val!r}) — refusing to stringify it into the generated C++")
 
 
 def build_once_guard_body(init_stmts: list) -> list:
@@ -213,7 +276,8 @@ def build_once_guard_body(init_stmts: list) -> list:
 
 
 def build_blockdata_init_stmts(bd: dict, layouts: dict,
-                               flags: TypeMappingFlags) -> list:
+                               flags: TypeMappingFlags,
+                               param_values: Optional[Dict[str, str]] = None) -> list:
     """Build the write statements initializing one COMMON block."""
     cname = bd.get("common_name", "")
     vars_list = bd.get("vars", [])
@@ -232,7 +296,7 @@ def build_blockdata_init_stmts(bd: dict, layouts: dict,
     for var_name, init_val in data_inits.items():
         init_stmts.extend(bd_emit_data_init(
             var_name, init_val, vars_list, offsets, elem_sizes,
-            member_dims, cb_sym, flags, target_types))
+            member_dims, cb_sym, flags, target_types, param_values))
     return init_stmts
 
 
@@ -295,7 +359,8 @@ def bd_var_offsets(vars_list, member_offsets, flags) -> tuple:
 
 def bd_emit_data_init(var_name, init_val, vars_list, offsets,
                       elem_sizes, member_dims, cb_sym, flags,
-                      target_types: Dict[str, str] = None) -> list:
+                      target_types: Dict[str, str] = None,
+                      param_values: Optional[Dict[str, str]] = None) -> list:
     """Emit the write statements for one DATA variable's values."""
     base_name, indices = parse_var_name(var_name)
     var_offset = offsets.get(base_name, 0)
@@ -359,7 +424,7 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
                     op=" + ",
                     right=CppLiteral(value=str(total_offset))))),
             op=" = ",
-            right=init_value_expr(val, cpp_type_str, is_char))))
+            right=init_value_expr(val, cpp_type_str, is_char, param_values))))
     return stmts
 
 

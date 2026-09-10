@@ -20,6 +20,7 @@ import re
 from typing import Dict, List, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.hir.implicit import default_implicit_base
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirDataStmt,
 )
@@ -99,6 +100,7 @@ class BlockDataPass(Pass):
                     blockdata_inits.append({
                         "common_name": group["common_name"],
                         "unit_name": hu.name or "",
+                        "file_id": hu.file_id,
                         "vars": group["vars"],
                         "inits": data_inits,
                         "target_types": group_type_maps[gidx],
@@ -297,7 +299,11 @@ class BlockDataPass(Pass):
         (scope-fragile) global symbol lookup.
         """
         vname = sym.name.lower()
-        vtype = sym.fortran_type or "INTEGER"
+        # No declared type: fall to the F77 default implicit rule for the
+        # name's first letter (I-N → INTEGER, else REAL) — the same authority
+        # common_layout uses.  A hardcoded "INTEGER" mislabels every
+        # untyped member whose name starts outside I-N (audit round-18 F-5).
+        vtype = sym.fortran_type or default_implicit_base(vname)
         global_sym = None
         if vname in unit_types:
             vtype = unit_types[vname]

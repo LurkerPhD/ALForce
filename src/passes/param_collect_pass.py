@@ -12,7 +12,9 @@ from typing import Dict, Optional, Any, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppStringType)
-from src.type_mapping import TypeMappingFlags, fortran_to_cpp_type
+from src.type_mapping import (
+    TypeMappingFlags, fortran_rule_to_cpp_type, fortran_to_cpp_type,
+)
 from src.hir.nodes import (
     HirDeclaration, HirLiteral,
 )
@@ -28,7 +30,7 @@ class ParamCollectPass(Pass):
     input_type = dict
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols", "external_module_use"}
-    produces: Set[str] = {"param_globals"}
+    produces: Set[str] = {"param_globals", "param_values_by_unit"}
 
     def __init__(self) -> None:
         self._param_values = {}
@@ -49,6 +51,14 @@ class ParamCollectPass(Pass):
         # declarations instead of merging them into one project-wide symbol
         # (gap_char_param_global_ref).
         seen_by_file: Dict[str, set] = {}
+        # name → rendered constant, per DECLARING unit of this file: the
+        # program-unit scope a BLOCK DATA constant fold must resolve against.
+        # Two units of one file may declare same-named PARAMETERs with
+        # different values (Fortran scopes a PARAMETER to its program unit);
+        # the flat file-level table is first-wins, so a fold that read it
+        # would take whichever unit happened to be scanned first (audit
+        # round-18 F-3).
+        self._unit_param_values: Dict[str, Dict[str, str]] = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(hu.name.lower())
             # Seed the constant table with THIS unit's USE-imported module
@@ -64,6 +74,7 @@ class ParamCollectPass(Pass):
         ctx.global_symbols.set_current_unit(None)
 
         ctx.param_globals = result
+        ctx.param_values_by_unit = self._unit_param_values
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
@@ -129,12 +140,28 @@ class ParamCollectPass(Pass):
 
     def _collect_param_symbol(self, sym, stmt, hu, vname, init_expr, flags,
                               ctx, result, seen) -> None:
-        """Second pass: collect one PARAMETER with full expression resolution."""
+        """Second pass: collect one PARAMETER with full expression resolution.
+
+        Recorded TWICE: in the declaring-unit table (``_unit_param_values``,
+        per program unit) and — unless a same-named PARAMETER was already
+        collected in this FILE — in the file-scope emission list.  The two
+        scopes are independent: ``seen`` implements the per-file dedup that
+        keeps cross-file redefinitions from colliding (gap_char_param_global_ref),
+        but it must not hide a sibling unit's same-named constant from the
+        unit-scoped table (audit round-18 F-3).
+        """
+        cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
+        init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
+        # Declaring-unit table (see run()): a consumer that must resolve a
+        # constant in its OWN program unit's scope (the BLOCK DATA fold)
+        # reads this instead of the first-wins flat per-file table.
+        if init_str:
+            self._unit_param_values.setdefault(
+                (getattr(hu, 'file_id', None), (hu.name or "").lower()),
+                {})[vname] = init_str
         if vname in seen:
             return
         seen.add(vname)
-        cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
-        init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
         if init_str:
             self._param_values[vname] = init_str
         # The entry carries its declaring file: PARAMETERs are per-file
@@ -152,8 +179,13 @@ class ParamCollectPass(Pass):
                      else vname)
         result.append((vname, cpp_type, init_str, src_file, _cpp_name))
 
-    def _param_target_type(self, sym, stmt, vname, ctx, flags, hu=None) -> CppType:
-        """Resolve a PARAMETER's target CppType (symbol or declaration)."""
+    def _param_target_type(self, sym, stmt, vname, ctx, flags, hu) -> CppType:
+        """Resolve a PARAMETER's target CppType (symbol or declaration).
+
+        *hu* is the unit that DECLARES the PARAMETER; it is the scope the
+        implicit rules are read from and is always supplied by the only
+        caller, ``_collect_param_symbol``.
+        """
         gs_sym = ctx.global_symbols.get(vname) if ctx else None
         if gs_sym and gs_sym.cpp_type:
             return gs_sym.cpp_type
@@ -164,18 +196,16 @@ class ParamCollectPass(Pass):
         # resolved type.  A PARAMETER is a DECLARATION entity: its type is
         # the explicit type declaration or, failing that, the unit's IMPLICIT
         # rules for the name's first letter — never whatever another
-        # statement happens to do (audit round-17 F-2).  Same authority the
-        # FUNCTION-return path (ImplicitResolverPass) reads.
-        kind = stmt.kind
+        # statement happens to do (audit round-17 F-2).
         ft = sym.fortran_type
+        kind = stmt.kind
+        implicit = False
         if not ft:
-            rules, _is_implicit_none = collect_implicit_rules(hu) \
-                if hu is not None else ({}, False)
+            rules, _is_implicit_none = collect_implicit_rules(hu)
             # A rule value is a ``(type, kind)`` tuple (the module also
             # tolerates the bare type string historical form), so normalize
             # before unpacking — a bare string would otherwise split into two
-            # characters and mint a garbage type.  Same shape handling as the
-            # FUNCTION-return consumer (ImplicitResolverPass._fort_str_to_cpp).
+            # characters and mint a garbage type.
             rule = rules.get(vname[:1], ("INTEGER", 0))
             if isinstance(rule, (tuple, list)):
                 ft = rule[0]
@@ -185,14 +215,23 @@ class ParamCollectPass(Pass):
             # An explicit IMPLICIT kind (IMPLICIT REAL*8 (A-H,O-Z)) must not
             # be silently demoted to the default width.
             kind = kind or implicit_kind or 0
+            implicit = True
         ft = ft or "INTEGER"
-        from src.ast_nodes import FortranType
-        if ft.startswith("CHARACTER"):
+        if ft.upper().startswith("CHARACTER"):
             cl = 0
             if isinstance(sym.cpp_type, CppStringType):
                 cl = sym.cpp_type.length
             return CppStringType(length=cl) if cl > 0 \
                 else CppFundamentalType("char", 1)
+        if implicit:
+            # The rule value is the SAME shape the implicit-typing consumer
+            # (ImplicitResolverPass) receives, so the conversion must be the
+            # same one: ``type_mapping.fortran_rule_to_cpp_type`` is the
+            # single forward (type, kind) → CppType authority (audit round-18
+            # F-2 — the two paths used to disagree on kinded rules, e.g.
+            # INTEGER*8 → f2c_integer here vs f2c_i8 there).
+            return fortran_rule_to_cpp_type((ft, kind), flags)
+        from src.ast_nodes import FortranType
         ft_obj = FortranType.from_decl(ft, kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
 

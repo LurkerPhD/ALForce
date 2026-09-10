@@ -27,7 +27,8 @@ class BlockDataGenPass(Pass):
     description = "Generate BlockData constructor functions"
     input_type = dict
     output_type = dict
-    requires: Set[str] = {"blockdata_inits", "common_layouts", "param_globals"}
+    requires: Set[str] = {"blockdata_inits", "common_layouts", "param_globals",
+                          "param_values_by_unit"}
     produces: Set[str] = {"blockdata_constructors"}
 
     @staticmethod
@@ -59,8 +60,9 @@ class BlockDataGenPass(Pass):
         return unit_entries, entry_order
 
     @staticmethod
-    def _param_value_map(ctx: PassContext, source_file: str) -> Dict[str, str]:
-        """``name → rendered constant`` for this file's PARAMETER constants.
+    def _param_value_map(ctx: PassContext, source_file: str, file_id=None,
+                         unit_name: str = "") -> Dict[str, str]:
+        """``name → rendered constant`` for the DECLARING unit's PARAMETERs.
 
         A BLOCK DATA may initialize a COMMON member from a named constant
         (``DATA I /K/``) or from a constant expression over named constants.
@@ -71,19 +73,29 @@ class BlockDataGenPass(Pass):
         constant would read it as zero (``static f2c_complex z =
         f2c_complex{...}`` — a non-constexpr constructor).
 
-        ``ctx.param_globals`` (ParamCollectPass) is the authority for both
-        which constants exist in this file and what each renders to — the
-        very text its file-scope definition is emitted with — so folding
-        against it can never disagree with the definition.  Parameters are
-        per-file entities, so only the entries owned by *source_file* are
-        visible.
+        ``ctx.param_values_by_unit`` (ParamCollectPass) is the authority for
+        what each of THIS unit's constants renders to — the same text its
+        declaration would be emitted with — so folding against it can never
+        disagree with the constant's own value.
+
+        Resolution is PROGRAM-UNIT scoped, not file scoped: Fortran scopes a
+        PARAMETER to its program unit, so a same-named PARAMETER in a sibling
+        unit of the same file is a different constant with a different value
+        (``SUBROUTINE S`` with ``PARAMETER (K=99)`` + ``BLOCK DATA BD`` with
+        ``PARAMETER (K=5)`` must fold BD's ``DATA I /K/`` to 5 — audit
+        round-18 F-3; the flat per-file ``ctx.param_globals`` is first-wins
+        and folded 99).  ``ctx.param_globals`` remains the safety net for a
+        unit the per-unit table did not record (a ctx built before this table
+        existed), where it reproduces the previous file-scoped behavior.
         """
+        values: Dict[str, str] = dict(
+            (ctx.param_values_by_unit or {}).get(
+                (file_id, (unit_name or "").lower()), {}) or {})
         src_norm = os.path.normpath(source_file or "")
-        values: Dict[str, str] = {}
         for pname, _ptype, pinit, psrc, _pcpp_name in (
                 ctx.param_globals or []):
             if pinit and os.path.normpath(psrc or "") == src_norm:
-                values[pname] = pinit
+                values.setdefault(pname, pinit)
         return values
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -99,15 +111,21 @@ class BlockDataGenPass(Pass):
         # no shared name, so each COMMON entry stands alone.
         unit_entries, entry_order = self._group_units(inits)
 
-        param_maps: Dict[str, Dict[str, str]] = {}
+        # Cache keyed by DECLARING UNIT, not file: two units of one file have
+        # independent PARAMETER tables (audit round-18 F-3).
+        param_maps: Dict[tuple, Dict[str, str]] = {}
         for key in entry_order:
             bd_list = unit_entries[key]
             init_stmts = []
             for bd in bd_list:
                 src_file = bd.get("source_file", "")
-                if src_file not in param_maps:
-                    param_maps[src_file] = self._param_value_map(ctx, src_file)
-                param_values = param_maps[src_file]
+                unit_key = (src_file, bd.get("file_id"),
+                            bd.get("unit_name", ""))
+                if unit_key not in param_maps:
+                    param_maps[unit_key] = self._param_value_map(
+                        ctx, src_file, bd.get("file_id"),
+                        bd.get("unit_name", ""))
+                param_values = param_maps[unit_key]
                 init_stmts.extend(_build_blockdata_init_stmts(
                     bd, layouts, flags, param_values))
 

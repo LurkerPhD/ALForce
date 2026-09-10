@@ -208,6 +208,13 @@ class PassContext:
     # (name, cpp_type, init_str, source_file, cpp_name) — cpp_name resolved
     # against the DECLARING unit's scope by ParamCollectPass.
     param_globals: List[tuple] = field(default_factory=list)
+    # (file_id, unit_name) → {PARAMETER name → rendered constant}: the
+    # program-unit-scoped companion of ``param_globals``.  ``param_globals``
+    # is deduplicated per FILE (first wins), so two units of one file that
+    # declare same-named PARAMETERs collapse to one entry; a consumer that
+    # must fold a constant in the scope of the unit that declared it (the
+    # BLOCK DATA DATA fold) reads this table instead (audit round-18 F-3).
+    param_values_by_unit: Dict[tuple, Dict[str, str]] = field(default_factory=dict)
     blockdata_constructors: list = field(default_factory=list)
     module_vars: Dict[str, Any] = field(default_factory=dict)
     module_use_map: Dict[str, Any] = field(default_factory=dict)

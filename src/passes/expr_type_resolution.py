@@ -44,15 +44,8 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
 from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
-from src.cpp_ir.cpp_types import is_integer_cpp_type
-
-
-_REAL_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_real", "f2c_r4", "f2c_r8", "f2c_double", "f2c_r16",
-})
-_COMPLEX_FUNDAMENTAL_NAMES = frozenset({
-    complex_ctor_name(False), complex_ctor_name(True), "f2c_c8", "f2c_c16", "f2c_c32",
-})
+from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
+    is_complex_cpp_type
 
 
 def _is_numeric_literal(name: str) -> bool:
@@ -87,11 +80,9 @@ def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
         """Numeric kind: 1=integer, 2=real, 3=complex, 0=other."""
         if is_integer_cpp_type(t):
             return 1
-        if isinstance(t, CppFundamentalType) \
-                and t.name in _REAL_FUNDAMENTAL_NAMES:
+        if is_float_cpp_type(t):
             return 2
-        if isinstance(t, CppFundamentalType) \
-                and t.name in _COMPLEX_FUNDAMENTAL_NAMES:
+        if is_complex_cpp_type(t):
             return 3
         return 0
 

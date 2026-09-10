@@ -9,7 +9,7 @@ The pass keeps grouping / naming / orchestration.
 
 from __future__ import annotations
 import re
-from typing import Dict
+from typing import Dict, Optional
 
 from src.cpp_ir.nodes import (
     CppVarDecl, CppExprStmt, CppIf, CppFunction,
@@ -22,6 +22,7 @@ from src.cpp_ir.expressions import (
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
 from src.abi.names import F2C_INTEGER_CTOR, complex_ctor_name
+from src.pipeline_utils import PipelineError
 from src.type_mapping import (
     TypeMappingFlags, hollerith_chars, hollerith_type_name,
     fortran_scalar_cpp_name, fortran_scalar_size,
@@ -104,8 +105,8 @@ def _complex_part_text(part) -> Optional[str]:
     numeric-name shape (``HirVariable(name='1.0')``) for parts that arrive as
     raw numeric text.  Both yield their numeric text.  A genuine identifier
     (PARAMETER reference) part is not resolvable to a constructor literal —
-    return None so init_value_expr falls back to the unrendered-value path
-    (the historical behavior for that pathological case).
+    return None so init_value_expr raises a loud conversion error rather than
+    emitting the unrendered node into the generated C++ (audit round-16 F-2).
     """
     lit_type = getattr(part, 'lit_type', None)
     if lit_type and str(lit_type).upper() in ("INTEGER", "REAL", "DOUBLE"):
@@ -171,6 +172,8 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
             and isinstance(raw, list) and len(raw) >= 2:
         re_text = _complex_part_text(raw[0])
         im_text = _complex_part_text(raw[1])
+        re_text = _complex_part_text(raw[0])
+        im_text = _complex_part_text(raw[1])
         if re_text is not None and im_text is not None:
             # Constructor keyed to the member's parsed C++ type (the semantic
             # authority), never to a rendered literal form.  The double check
@@ -181,6 +184,17 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
                 name=complex_ctor_name(is_double),
                 args=[CppLiteral(value=re_text),
                       CppLiteral(value=im_text)])
+        # A COMPLEX DATA value whose real/imag part is not renderable as a C++
+        # literal (a genuine PARAMETER identifier reference, which blockdata
+        # cannot resolve without the parameter table) must FAIL LOUDLY — the
+        # previous fallthrough emitted the Python repr of the node list into
+        # the generated C++, which cannot compile (audit round-16 F-2).  A
+        # loud conversion error is the same contract round-14 F2 applied to
+        # unknown type strings.
+        raise PipelineError(
+            "BLOCK DATA complex DATA value has an unresolvable real/imag part "
+            f"({raw!r}) — cannot emit a C++ complex constructor for member "
+            f"type '{cpp_type_str}'")
     return CppLiteral(value=str(raw))
 
 

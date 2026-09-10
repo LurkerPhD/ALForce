@@ -172,8 +172,6 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool) -> CppExpression:
             and isinstance(raw, list) and len(raw) >= 2:
         re_text = _complex_part_text(raw[0])
         im_text = _complex_part_text(raw[1])
-        re_text = _complex_part_text(raw[0])
-        im_text = _complex_part_text(raw[1])
         if re_text is not None and im_text is not None:
             # Constructor keyed to the member's parsed C++ type (the semantic
             # authority), never to a rendered literal form.  The double check

@@ -171,7 +171,17 @@ class ParamCollectPass(Pass):
         if not ft:
             rules, _is_implicit_none = collect_implicit_rules(hu) \
                 if hu is not None else ({}, False)
-            ft, implicit_kind = rules.get(vname[:1], ("INTEGER", 0))
+            # A rule value is a ``(type, kind)`` tuple (the module also
+            # tolerates the bare type string historical form), so normalize
+            # before unpacking — a bare string would otherwise split into two
+            # characters and mint a garbage type.  Same shape handling as the
+            # FUNCTION-return consumer (ImplicitResolverPass._fort_str_to_cpp).
+            rule = rules.get(vname[:1], ("INTEGER", 0))
+            if isinstance(rule, (tuple, list)):
+                ft = rule[0]
+                implicit_kind = rule[1] if len(rule) > 1 else 0
+            else:
+                ft, implicit_kind = rule, 0
             # An explicit IMPLICIT kind (IMPLICIT REAL*8 (A-H,O-Z)) must not
             # be silently demoted to the default width.
             kind = kind or implicit_kind or 0

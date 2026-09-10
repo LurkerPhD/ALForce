@@ -15,8 +15,9 @@ from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType,
 )
-from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags, int_type_name
-from src.ast_nodes import FortranType
+from src.type_mapping import (
+    TypeMappingFlags, fortran_rule_to_cpp_type, int_type_name,
+)
 from src.abi.mangle import safe_ident
 from src.hir.nodes import (
     HirDeclaration, HirStmt,
@@ -31,7 +32,6 @@ from src.hir.implicit import (
     collect_implicit_rules,
 )
 from src.intrinsics import intrinsic_module_entity
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR
 
 
 class ImplicitResolverPass(Pass):
@@ -576,39 +576,14 @@ class ImplicitResolverPass(Pass):
     @staticmethod
     def _fort_str_to_cpp(fort_type, flags: TypeMappingFlags) -> CppType:
         """Map an implicit rule value (``(type, kind)`` tuple — kind 0 is the
-        default width) to its C++ type.  A kind-typed rule (``IMPLICIT REAL*8
-        (A-H)``) must NOT silently demote to the default real width (audit
-        round 9 F2) — delegate the kind to type_mapping's single authority.
+        default width) to its C++ type.
+
+        Pure delegation to ``type_mapping.fortran_rule_to_cpp_type`` — the
+        single forward ``(type, kind) → CppType`` authority, shared with
+        ParamCollectPass's untyped-PARAMETER path so implicit typing and
+        PARAMETER typing can never disagree (audit round 18 F-2).  A
+        kind-typed rule (``IMPLICIT REAL*8 (A-H)``) must NOT silently demote
+        to the default real width (audit round 9 F2) — the authority threads
+        the kind through the type-name/size tables.
         """
-        if isinstance(fort_type, (tuple, list)) and len(fort_type) >= 1:
-            base, kind = fort_type[0], (fort_type[1] if len(fort_type) > 1
-                                        else 0)
-        else:
-            base, kind = fort_type, 0
-        base = (base or "").upper()
-        if base == "INTEGER":
-            if kind and kind != flags.int_width:
-                return CppFundamentalType(int_type_name(kind), kind)
-            return CppFundamentalType(F2C_INTEGER_CTOR, flags.int_width)
-        if base == "REAL":
-            if kind and kind != flags.real_width:
-                # REAL*8 / REAL*4 rule → the exact-width fundamental, never a
-                # silent demotion (type_mapping's kind table is the source).
-                return fortran_to_cpp_type(
-                    FortranType.from_decl("REAL", kind, 0), flags)
-            return CppFundamentalType(F2C_REAL_CTOR, flags.real_width)
-        if base in ("DOUBLE PRECISION", "DOUBLE"):
-            return CppFundamentalType(F2C_DOUBLE_CTOR, 8)
-        if base == "COMPLEX":
-            # Bare COMPLEX follows the real width: f2c_dcomplex under -r8,
-            # f2c_complex otherwise (delegates to the single type-mapping
-            # source of truth in src/type_mapping.py).  COMPLEX*N threads its
-            # component kind the same way.
-            return fortran_to_cpp_type(
-                FortranType.from_decl("COMPLEX", kind or 0, 0), flags)
-        if base == "LOGICAL":
-            return CppFundamentalType(F2C_LOGICAL_CTOR, flags.int_width)
-        if base == "CHARACTER":
-            return CppFundamentalType("char", 1)
-        ft = FortranType.from_decl(base, kind=0, length=0)
-        return fortran_to_cpp_type(ft, flags)
+        return fortran_rule_to_cpp_type(fort_type, flags)

@@ -316,6 +316,71 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
     return _fundamental_name(base, _resolve_width(base, flags))
 
 
+def fortran_rule_to_cpp_type(rule, flags: TypeMappingFlags = None) -> CppType:
+    """C++ type for a Fortran implicit-typing rule value — single authority.
+
+    ``rule`` is an IMPLICIT-statement rule value exactly as the parser stores
+    it: the ``(type, kind)`` tuple (kind 0 = the default width), the
+    historical bare type string, or the JSON round-trip ``[type, kind]``
+    list.  This is the ONE forward ``(type, kind) → CppType`` conversion for
+    *rule* values: ``ImplicitResolverPass`` (implicitly-typed variables
+    / dummies / FUNCTION return types) and ``ParamCollectPass`` (a PARAMETER
+    with no explicit type on its declaration) both call it, so the two can
+    never disagree about what ``IMPLICIT REAL*8 (A-H)`` means — the same
+    drift class audit round-17 found in the reverse direction.
+
+    The kind is threaded through the type-name/size authorities
+    (``fortran_scalar_cpp_name`` / ``fortran_scalar_size``): ``REAL*8``
+    → ``f2c_r8``/8, ``INTEGER*2`` → ``f2c_i2``/2, ``LOGICAL*1`` →
+    ``f2c_l1``/1 — an explicit kind is never silently demoted to the default
+    width (audit round 9 F2, kept).  A kind that the authorities have no
+    legal spelling for (``DOUBLE PRECISION``, ``BYTE``, ...: the parser
+    cannot attach ``*N`` to them) is dropped rather than invented.
+
+    A kind EQUAL to the flag's default width (``INTEGER*4`` under -i4,
+    ``REAL*8`` under -r8) keeps the plain ``f2c_integer`` / ``f2c_real``
+    spelling rather than the ``f2c_i4`` / ``f2c_r8`` alias: the two are the
+    same underlying type in that configuration and the plain name preserves
+    the historical "this is the default kind" identity that consumers of
+    implicit types have always seen.  ``LOGICAL`` is the exception — its
+    ``*N`` widths are distinct storage types (``f2c_l1`` = int8_t), so a
+    kinded LOGICAL always takes the ``*N`` spelling; that is the one place
+    the pre-round-18 implicit resolver lost the kind's width.
+
+    ``CHARACTER`` keeps the raw ``char`` fundamental — the spelling both
+    consumers have always emitted for an ``IMPLICIT CHARACTER`` rule.
+
+    An unrecognized base raises ``PipelineError`` (via the name authority)
+    rather than silently minting ``f2c_integer``.  ``flags=None`` → i4/r4.
+    """
+    if flags is None:
+        flags = TypeMappingFlags()
+    if isinstance(rule, (tuple, list)) and len(rule) >= 1:
+        base, kind = rule[0], (rule[1] if len(rule) > 1 else 0)
+    else:
+        base, kind = rule, 0
+    base = (base or "").upper()
+    if base == "CHARACTER":
+        return CppFundamentalType("char", 1)
+    if base in ("INTEGER", "REAL") and (not kind or kind == _resolve_width(
+            base, flags)):
+        # Default-width rule (bare, or an explicit kind that IS the default):
+        # the flag-aware ctor name — see the docstring.
+        ctor = F2C_INTEGER_CTOR if base == "INTEGER" else F2C_REAL_CTOR
+        return CppFundamentalType(ctor, _resolve_width(base, flags))
+    # Kinded rules (and bare LOGICAL/COMPLEX): resolve through the single
+    # name/size authorities.  COMPLEX's rule kind is the COMPONENT width
+    # (the parser halves ``COMPLEX*N``), while the authorities key on the
+    # total byte size (COMPLEX*16 = 2 × 8-byte components).
+    if kind and base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX"):
+        spelling = f"COMPLEX*{kind * 2}" if base == "COMPLEX" \
+            else f"{base}*{kind}"
+    else:
+        spelling = base
+    return CppFundamentalType(fortran_scalar_cpp_name(spelling, flags),
+                              fortran_scalar_size(spelling, flags))
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Public API
 # ═══════════════════════════════════════════════════════════════════

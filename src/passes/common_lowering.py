@@ -25,7 +25,10 @@ from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType, CppStringType,
     is_i8_cpp_type,
 )
-from src.type_mapping import TypeMappingFlags, double_precision_size
+from src.type_mapping import (
+    TypeMappingFlags, double_precision_size,
+    fortran_scalar_cpp_name, fortran_scalar_size,
+)
 from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
 
 
@@ -278,21 +281,24 @@ class CommonLoweringPass(Pass):
 
     @staticmethod
     def _kind_suffixed_type(fort_type: str) -> Optional[CppType]:
-        """Map ``TYPE*N`` (INTEGER*4, REAL*8, ...) to a CppType, else None."""
+        """Map ``TYPE*N`` (INTEGER*4, REAL*8, ...) to a CppType, else None.
+
+        Both the C++ name AND the byte size come from the type-mapping
+        authorities (``fortran_scalar_cpp_name`` / ``fortran_scalar_size``),
+        so a COMMON member can never be labelled with a width its C++ type
+        does not have.  The hand-written table this replaced had drifted:
+        ``INTEGER*1``/``INTEGER*16`` came out as ``f2c_integer`` (declared
+        size 1/16 — no such type), ``REAL*16`` as ``f2c_r4``, ``LOGICAL*8``
+        as ``f2c_logical``, ``COMPLEX*32`` as ``f2c_complex`` (audit round-18
+        F-2; the same drift class round 17 F-5 removed from the other four
+        consumers).
+        """
         import re
-        _KIND_MAPS = (
-            ('INTEGER', {2: 'f2c_i2', 4: 'f2c_i4', 8: 'f2c_i8'}, 'f2c_integer'),
-            ('REAL', {4: 'f2c_r4', 8: 'f2c_r8'}, 'f2c_r4'),
-            ('LOGICAL', {1: 'f2c_l1', 2: 'f2c_l2', 4: 'f2c_logical'},
-             'f2c_logical'),
-            ('COMPLEX', {8: 'f2c_complex', 16: 'f2c_dcomplex'}, 'f2c_complex'),
-        )
-        for base, name_map, default in _KIND_MAPS:
-            m = re.match(rf'({base})\*(\d+)', fort_type)
-            if m:
-                sz = int(m.group(2))
-                return CppFundamentalType(name_map.get(sz, default), sz)
-        return None
+        if not re.match(r'(INTEGER|REAL|LOGICAL|COMPLEX)\*\d+$', fort_type):
+            return None
+        return CppFundamentalType(
+            fortran_scalar_cpp_name(fort_type),
+            fortran_scalar_size(fort_type))
 
     @staticmethod
     def _dim_size(d) -> Any:

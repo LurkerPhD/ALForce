@@ -831,3 +831,43 @@ F-1 root-correct for the numeric-literal class; findings were completion work.
 ## Final regression (round-16 fixes stacked): ALL TESTS PASSED (4/4)
 NASTRAN C++ 3.816s / Fortran 3.669s = 1.040x; MYSTRAN C++ 47.343s / Fortran
 46.841s = 1.011x (parity).
+
+---
+
+# Round 17 — independent audit + finding fixes (2026-09-10)
+
+Round-17 audit (HEAD 73f0621f) VERDICT NOT CLEAN: 2 🔴, 4 🟡, 2 🟢.
+
+## Fixes (all test-first)
+- **🔴 F-1** (`563604c8`/`6e2a0d6f`): BLOCK DATA `DATA <var> /<param>/` (and any
+  other unhandled DATA value shape) emitted `str(HIR node)` — a Python repr —
+  into C++ (uncompilable, exit 0).  Round-16 F-2 had guarded only the 2-element
+  complex shape (symptom-narrow).  Root fix: fold named constants to their
+  VALUE via resolve_hir_param_expr (a symbol reference would read 0 — the
+  BLOCK DATA constructor runs before the TU's dynamic init; probe-proven), and
+  make the tail STRUCTURED (scalar literal incl. LOGICAL — which had emitted
+  `= True` — / hollerith / folded constant / 2-part complex; else raise).
+- **🔴 F-2** (`946bbd0d`/`4ee5d3b0`): param_collect_pass hardcoded "INTEGER" for
+  an implicitly-typed PARAMETER with no expression use site → PARAMETER(P=2.5)
+  demoted to INTEGER (printed 2.0 vs 2.5); explicit IMPLICIT ignored.  Fix:
+  resolve the type from the unit's IMPLICIT rules (collect_implicit_rules, the
+  same authority implicit_resolver uses) with the rule's kind.
+- **🟡 F-3** (`b9558101`): removed a duplicated re_text/im_text pair the round-16
+  fix left behind.
+- **🟡 F-4** (`c160d08d`/`c0ceda65`): LOGICAL*1/*2/*16 list-directed PRINT
+  printed 1/0 not T/F.  f2c_l1/l2/l16 are the SAME C++ types as f2c_i1/i2/i16,
+  so a runtime-only fix is impossible; tagged those items with CppAsLogical at
+  the emitter + runtime f2c::as_logical overloads (formatted/unformatted/
+  internal WRITE untouched).
+- **🟡 F-5** (`6dcaa150`/`b6f3df3d`): added type_mapping.cpp_name_to_fortran_base
+  reverse authority; 4 drifting duplicate reverse maps converge (cray pointer
+  predicate deleted → is_integer_cpp_type; common_lowering unreachable chain
+  deleted; symbol_collector/common_layout delegated).  185/185 COMMON+Cray tests
+  byte-identical.
+- **🟡 F-6**: test-first discipline applied — every fix above has a committed
+  red test before it.
+
+## Final regression (round-17 fixes stacked): ALL TESTS PASSED (4/4)
+NASTRAN C++ 3.561s / Fortran 3.667s = 0.971x; MYSTRAN C++ 46.778s / Fortran
+47.751s = 0.980x (parity).  One transient `print` [i8_gfortran] DIFF in the
+first gate run was a false positive — isolated + full-config rerun PASS.

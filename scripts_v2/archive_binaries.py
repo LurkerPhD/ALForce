@@ -110,20 +110,41 @@ def _gate_timings(root: Path | None = None) -> dict:
     if not log.exists():
         return {}
     text = log.read_text(errors='replace')
-    cpu = re.findall(r'benchmark OK — ([0-9.]+)s \(cpu\)', text)
-    if '✘' in text or 'FAILED — aborting' in text:
+    if '\u2718' in text or 'FAILED \u2014 aborting' in text:
         verdict = 'FAIL'
-    elif text.count('✔') >= 4:
+    elif text.count('\u2714') >= 4:
         verdict = 'PASS'
     else:
         verdict = 'UNKNOWN'
-    # Gate order is TEST3 (nastran origin, nastran curr), then TEST4
-    # (mystran origin, mystran curr).
+
+    # Attribute each time to its TEST *by position in the log*, not by the
+    # order the numbers happen to appear in.  A gate emits four benchmark
+    # lines when both reference builds are measured, but only two when the
+    # origin is already built and just re-verified — reading the numbers
+    # ordinally then shifted MYSTRAN's time into NASTRAN's column.
     out = {'gate': verdict}
-    names = ['nastran_origin_s', 'nastran_curr_s',
-             'mystran_origin_s', 'mystran_curr_s']
-    for name, val in zip(names, cpu):
-        out[name] = val
+    blocks = re.split(r'^\s+TEST (\d+) \u2014 ', text, flags=re.M)
+    # blocks = [preamble, '3', body3, '4', body4, ...]
+    for i in range(1, len(blocks) - 1, 2):
+        num, body = blocks[i], blocks[i + 1]
+        proj = 'nastran' if num == '3' else 'mystran' if num == '4' else None
+        if proj is None:
+            continue
+        # Within a TEST, the origin build's benchmark follows the origin
+        # build marker; anything else is the curr build.  Take the LAST of
+        # each, which is the figure the gate reports.
+        origin = re.findall(r'origin[^\n]*\n(?:[^\n]*\n){0,8}?[^\n]*benchmark OK \u2014 ([0-9.]+)s',
+                            body)
+        allt = re.findall(r'benchmark OK \u2014 ([0-9.]+)s', body)
+        if origin:
+            out[f'{proj}_origin_s'] = origin[-1]
+        if allt:
+            out[f'{proj}_curr_s'] = allt[-1]
+        if origin and allt:
+            try:
+                out[f'{proj}_ratio'] = f'{float(allt[-1]) / float(origin[-1]):.3f}'
+            except (ValueError, ZeroDivisionError):
+                pass
     return out
 
 
@@ -264,14 +285,16 @@ def _index_row(name, rev, branch, dirty, label, sha, timings,
     """
     mo, mc = timings.get('mystran_origin_s', '-'), timings.get('mystran_curr_s', '-')
     no, nc = timings.get('nastran_origin_s', '-'), timings.get('nastran_curr_s', '-')
+    mr = timings.get('mystran_ratio') or _ratio(mc, mo)
+    nr = timings.get('nastran_ratio') or _ratio(nc, no)
     return '\t'.join([
         name, rev, branch, 'dirty' if dirty else 'clean', label,
         sha.get('mystran_curr', '-')[:12],
         sha.get('nastran_curr', '-')[:12],
         # MYSTRAN (wall-independent CPU seconds, pure Fortran vs C++)
-        mo, mc, _ratio(mc, mo),
+        mo, mc, mr,
         # NASTRAN
-        no, nc, _ratio(nc, no),
+        no, nc, nr,
         src_sha[:12] if src_sha else '-',
         timings.get('gate', '-'),
     ])

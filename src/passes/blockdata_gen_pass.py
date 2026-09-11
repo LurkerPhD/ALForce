@@ -92,8 +92,8 @@ class BlockDataGenPass(Pass):
             (ctx.param_values_by_unit or {}).get(
                 (file_id, (unit_name or "").lower()), {}) or {})
         src_norm = os.path.normpath(source_file or "")
-        for pname, _ptype, pinit, psrc, _pcpp_name in (
-                ctx.param_globals or []):
+        for _entry in (ctx.param_globals or []):
+            pname, _ptype, pinit, psrc = _entry[:4]
             if pinit and os.path.normpath(psrc or "") == src_norm:
                 values.setdefault(pname, pinit)
         return values

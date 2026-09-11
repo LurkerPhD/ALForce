@@ -208,6 +208,14 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             if _a_sym is not None \
                     and str(getattr(_a_sym, 'intent', '')).upper() == "IN":
                 is_const_lvalue = True
+            # A PARAMETER is a named constant and emits as `constexpr`, so its
+            # address is `const void*` and cannot bind the callee's `void*`.
+            # Fortran passes the constant's VALUE by reference (it has no
+            # storage of its own), so the adapter that const_casts to the
+            # constant itself is exactly right — the callee reads, and any
+            # write would be a Fortran error the constant form makes visible.
+            if _a_sym is not None and getattr(_a_sym, 'is_parameter', False):
+                is_const_lvalue = True
         # Assumed-shape callee dummy: the slot is a descriptor pointer
         # (the unified assumed-shape ABI — f2c::fortran_array<T,N>*).
         # This REPLACES the normal array wrapping (which would emit the

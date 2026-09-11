@@ -15,6 +15,7 @@ This pass ONLY handles:
 """
 
 from __future__ import annotations
+import re
 from typing import Dict, List, Optional, Any, Set
 import os, re
 
@@ -27,12 +28,202 @@ from src.cpp_ir.nodes import (CppTranslationUnit, CppExternBlock,
     CppReturn, CppGlobalVar, CppCommonBlock, CppLabel, CppLambda,
     CppWriteStmt)
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
-    CppArrayType, CppReferenceType,
+    CppArrayType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
     collect_named_type_names)
 from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
+
+
+# A C++ literal that is a valid constant expression: an optional sign, then
+# digits with an optional fraction and/or exponent, with an optional
+# f/F/l/L suffix.  Anything else — a function call (``f2c::kind(1.0)``), a
+# brace constructor (``f2c_complex{1.0, 2.0}``), an identifier — is not.
+_CONSTEXPR_LITERAL_RE = re.compile(
+    r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fFlL]?$')
+
+# Integer/character/logical literals constexpr accepts verbatim.
+_CONSTEXPR_OTHER_LITERALS = ("true", "false", "nullptr")
+
+
+def _param_values_for_unit(ctx, hu, file_id=None) -> dict:
+    """The PARAMETER name → value map of one program unit.
+
+    *hu* is either a HIR unit (which carries its own ``file_id``) or the
+    unit's lowercase NAME, in which case *file_id* must be supplied.
+    ``ctx.param_values_by_unit`` is the declaring-unit table ParamCollectPass
+    builds; reading it here (rather than the flat project-wide table) keeps a
+    same-named constant from a sibling unit out of the fold.
+    """
+    if isinstance(hu, str):
+        unit_low, fid = hu, file_id
+    else:
+        unit_low = (getattr(hu, 'name', '') or "").lower()
+        fid = getattr(hu, 'file_id', None)
+    return dict((ctx.param_values_by_unit or {}).get((fid, unit_low), {}) or {})
+
+
+def _all_param_values(ctx) -> dict:
+    """Every PARAMETER name → value known to this conversion.
+
+    The file-scope fold cannot ask "which unit declared this name" — the
+    declaration it is fixing belongs to no unit — so it accepts the union.
+    That is sound because the fold only applies to file-scope objects, whose
+    initializers legitimately reference only constants that are themselves
+    compile-time values; a name that is a unit-local non-constant in some
+    other unit is simply not in this map and is left untouched.
+    """
+    out: dict = {}
+    for _v in (getattr(ctx, 'param_values_by_unit', None) or {}).values():
+        for k, v in (_v or {}).items():
+            out.setdefault(k.lower(), v)
+    for _e in (getattr(ctx, 'param_globals', None) or []):
+        if len(_e) > 2 and _e[2]:
+            out.setdefault(_e[0].lower(), _e[2])
+    return out
+
+
+def _module_param_values(ctx, module) -> dict:
+    """PARAMETER name → value for every constant of *module*.
+
+    Used to fold one module constant's initializer when it names another of
+    the same module; a named constant is a compile-time value in Fortran, so
+    the reference is not live.
+    """
+    if not module:
+        return {}
+    out: dict = {}
+    for _e in (getattr(ctx, 'param_globals', None) or []):
+        if len(_e) > 6 and _e[6] and _e[2]:
+            out.setdefault(_e[0].lower(), _e[2])
+    for _v in (getattr(ctx, 'param_values_by_unit', None) or {}).values():
+        out.update({k: v for k, v in (_v or {}).items() if k not in out})
+    return out
+
+
+def _fold_param_extents_in_decl(decl, param_values):
+    """A CppVarDecl whose array TYPE names unit-scoped PARAMETERs, folded.
+
+    Returns *decl* unchanged when its type has no extents to fold.
+    """
+    _t = getattr(decl, 'type', None)
+    if _t is None:
+        return decl
+    _new = _fold_param_type_extents(_t, param_values)
+    if _new is _t:
+        return decl
+    from dataclasses import replace as _replace
+    try:
+        return _replace(decl, type=_new)
+    except Exception:
+        return decl
+
+
+def _fold_param_type_extents(cpp_type, param_values):
+    """Rewrite PARAMETER names inside an array type's extents to their values.
+
+    The companion of :func:`_fold_param_refs` for the SHAPE half of a
+    declaration that is being hoisted out of its unit: a file-scope object
+    cannot name a unit-scoped constant.  Whole-identifier replacement only,
+    so a longer name sharing a prefix is untouched.
+    """
+    if not param_values:
+        return cpp_type
+    from src.cpp_ir.cpp_types import CppArrayType
+    if not isinstance(cpp_type, CppArrayType) or not cpp_type.extents:
+        return cpp_type
+    new = [_fold_param_refs(e, param_values) for e in cpp_type.extents]
+    if new == list(cpp_type.extents):
+        return cpp_type
+    return CppArrayType(
+        element_type=cpp_type.element_type, extents=new,
+        lower_bounds=list(cpp_type.lower_bounds),
+        is_c_array=cpp_type.is_c_array,
+        is_assumed_size=cpp_type.is_assumed_size,
+        is_assumed_shape=cpp_type.is_assumed_shape,
+        view_base=cpp_type.view_base)
+
+
+def _fold_param_refs(text: str, param_values) -> str:
+    """Replace PARAMETER references in rendered C++ *text* with their values.
+
+    A file-scope initializer cannot reference a unit-scoped constant, and
+    Fortran does not either — a named constant is a compile-time value, so
+    ``DATA R /P/`` initializes R with P's VALUE.
+
+    The substitution is applied ONLY to identifier tokens in CODE.  A
+    literal is data, not code: MYSTRAN writes ``'F O R E L E M E N T  T Y P E
+    B U S H'``, whose separated letters make ``S`` a standalone word — a
+    word-boundary regex over the whole line rewrote it to ``B U (0.0) H``,
+    corrupting every deck that printed it.  String/character literals,
+    comments and preprocessor lines are therefore copied verbatim.
+
+    Values are wrapped in parentheses so a negative or compound constant
+    keeps its precedence (``x + k`` with ``k`` = ``-1`` must not read
+    ``x + -1`` and re-associate).
+    """
+    if not text or not param_values:
+        return text
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        # Literals and comments are data — copy them through untouched.
+        if c == '"' or c == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == '\\':
+                    j += 2
+                    continue
+                if text[j] == c:
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            j = text.find('\n', i)
+            j = n if j < 0 else j
+            out.append(text[i:j])
+            i = j
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '*':
+            j = text.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+            out.append(text[i:j])
+            i = j
+            continue
+        if c.isalpha() or c == '_':
+            j = i
+            while j < n and (text[j].isalnum() or text[j] == '_'):
+                j += 1
+            word = text[i:j]
+            val = param_values.get(word.lower())
+            out.append(f"({val})" if val is not None else word)
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _is_literal_constant_text(text: str) -> bool:
+    """True when *text* is a C++ literal usable in a ``constexpr`` init.
+
+    ``constexpr`` requires a constant expression and a literal type, so this
+    gates PARAMETER-as-constexpr emission: a value that renders to a function
+    call or a non-literal-type constructor (``f2c::kind(1.0)``,
+    ``f2c_complex{..}``) must keep the object form, which C++ accepts.
+    Testing the rendered text decides exactly what the compiler will see.
+    """
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _CONSTEXPR_OTHER_LITERALS.count(s) or s.startswith('"') or s.startswith("'"):
+        return True
+    return bool(_CONSTEXPR_LITERAL_RE.match(s))
 from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
 from src.pipeline_utils import try_int as _try_int
@@ -542,9 +733,13 @@ class LowerToCppIRPass(Pass):
         # the DECLARING unit's scope by ParamCollectPass (carried in the
         # entry's cpp_name), exactly as ``_build_param_globals`` names them.
         param_def_names: Dict[str, Set[str]] = {}
-        for pname, ptype, pinit, psrc, pcpp_name in (ctx.param_globals or []):
-            if not pinit:
-                continue  # no file-scope definition emitted for it
+        for _entry in (ctx.param_globals or []):
+            pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
+            _unit, _is_module = (_entry[5], _entry[6]) if len(_entry) > 6 else ("", False)
+            # Only MODULE constants live at file scope, so only they can be
+            # shadowed by a same-named file-scope SAVE local.
+            if not pinit or not _is_module:
+                continue
             _resolved = pcpp_name if pcpp_name else pname
             param_def_names.setdefault(
                 os.path.normpath(psrc or ""), set()).add(_resolved.lower())
@@ -711,7 +906,8 @@ class LowerToCppIRPass(Pass):
     def _fix_common_symbolic_sizes(ctx) -> None:
         """Fix COMMON block sizes for symbolic (PARAMETER-referenced) dims."""
         _cb_param_map = {}
-        for _pn, _pt, _pi, _psrc, _pcpp in (ctx.param_globals or []):
+        for _entry in (ctx.param_globals or []):
+            _pn, _pt, _pi, _psrc = _entry[:4]
             if _pi:
                 _iv = _try_int(_pi)
                 if _iv is not None:
@@ -966,12 +1162,21 @@ class LowerToCppIRPass(Pass):
         global_vars = []
         param_globals = ctx.param_globals or []
         src_norm = os.path.normpath(source_path)
-        for pname, ptype, pinit, psrc, pcpp_name in param_globals:
+        for _entry in param_globals:
+            pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
+            unit_low, is_module = (_entry[5], _entry[6]) if len(_entry) > 6 \
+                else ("", True)
             # Skip parameters with no init value
             if not pinit:
                 continue
             if os.path.normpath(psrc or "") != src_norm:
                 continue  # declared in a different file — independent entity
+            # A program-unit PARAMETER is scoped to that unit (F2018 19.3.1)
+            # and is emitted INSIDE its body by ``_build_unit_param_decls`` —
+            # only a MODULE constant belongs at file scope, where the module's
+            # other entities can share it.
+            if not is_module:
+                continue
             # Definition name resolved against the DECLARING unit's scope by
             # ParamCollectPass (intrinsic-name collisions get cpp_name); never
             # re-resolved here — the current unit at this point is an
@@ -994,13 +1199,88 @@ class LowerToCppIRPass(Pass):
                     is_assumed_size=ptype.is_assumed_size,
                     is_assumed_shape=ptype.is_assumed_shape,
                     view_base=ptype.view_base)
+            _ce = self._param_constexpr_ok(emit_type, pinit)
             global_vars.append(CppGlobalVar(
                 name=resolved_name,
                 type=emit_type,
-                is_static=True,     # internal linkage: this file's own copy
+                # A PARAMETER is a named compile-time CONSTANT with no link
+                # symbol and no storage, so it is a `constexpr`, not a mutable
+                # static.  Namespace-scope constexpr already has internal
+                # linkage, so no `static` is needed (and adding one would be
+                # redundant).  C++ requires a literal type and a constant
+                # expression, so an array / CHARACTER / COMPLEX / LOGICAL or a
+                # non-constant initializer keeps the object form.
+                is_constexpr_def=_ce,
+                is_static=not _ce,
                 init=pinit,         # definition in this file's .cpp
             ))
         return global_vars
+
+    @staticmethod
+    def _param_constexpr_ok(cpp_type, init_str: str) -> bool:
+        """True when this PARAMETER can be a C++ ``constexpr``.
+
+        constexpr needs a literal type AND a constant expression.  The runtime
+        wrappers (``f2c::arr``, ``fstring``, the complex/LOGICAL helpers) are
+        not literal types, and their initializers are brace constructors or
+        function calls, so those PARAMETERs keep the object form — the same
+        set gfortran gives real storage for when the constant is used in a
+        context that needs an object (e.g. a CHARACTER constant).
+        """
+        if isinstance(cpp_type, (CppArrayType, CppStringType)):
+            return False
+        return _is_literal_constant_text(init_str)
+
+    def _build_unit_param_decls(self, ctx, hu) -> List[CppVarDecl]:
+        """This unit's OWN PARAMETER constants, as unit-scope declarations.
+
+        A PARAMETER declared in a program unit is scoped to that unit (F2018
+        19.3.1 — no link symbol), so it is emitted at the top of the unit's
+        body: visible to the unit and its CONTAINS children through host
+        association, and to no sibling unit.  That scope IS the fix for the
+        same-name collision a file-scope definition caused — two units of one
+        file declaring ``K`` with different values used to collapse into a
+        single object holding the first value.
+
+        Module constants are emitted at file scope instead (``_build_param_globals``);
+        BLOCK DATA has no body to hold them, so it keeps the file-scope form
+        as the visible fallback.
+        """
+        from src.hir.nodes import HirUnitKind
+        if getattr(hu, 'kind', None) in (HirUnitKind.MODULE,
+                                         HirUnitKind.BLOCK_DATA):
+            return []
+        src_norm = os.path.normpath(getattr(hu, 'source_file', '') or "")
+        unit_low = (hu.name or "").lower()
+        decls: List[CppVarDecl] = []
+        for _entry in (ctx.param_globals or []):
+            pname, ptype, pinit, psrc, pcpp_name = _entry[:5]
+            _unit, _is_module = (_entry[5], _entry[6]) if len(_entry) > 6 \
+                else ("", True)
+            if not pinit or _is_module:
+                continue
+            if os.path.normpath(psrc or "") != src_norm or _unit != unit_low:
+                continue  # another file's, or another unit's, constant
+            emit_type = ptype
+            if isinstance(ptype, CppArrayType) and ptype.extents:
+                # Same raw-C-array form a file-scope PARAMETER array uses, so
+                # ``kp[0]`` in a bound and ``kp`` in an actual argument are
+                # spelled the same wherever the constant is emitted.
+                emit_type = CppArrayType(
+                    element_type=ptype.element_type,
+                    extents=list(ptype.extents),
+                    lower_bounds=list(ptype.lower_bounds),
+                    is_c_array=True,
+                    is_assumed_size=ptype.is_assumed_size,
+                    is_assumed_shape=ptype.is_assumed_shape,
+                    view_base=ptype.view_base)
+            decls.append(CppVarDecl(
+                name=pcpp_name if pcpp_name else pname,
+                type=emit_type,
+                is_constexpr=self._param_constexpr_ok(emit_type, pinit),
+                init=pinit,
+            ))
+        return decls
 
     def _build_external_module_var_globals(self, ctx, units, source_path
                                            ) -> List[CppGlobalVar]:
@@ -1068,6 +1348,12 @@ class LowerToCppIRPass(Pass):
                         if ("__param_arr__", name) in seen:
                             continue
                         seen.add(("__param_arr__", name))
+                        # A USE-imported PARAMETER array whose initializer
+                        # names other named constants of the SAME module:
+                        # every one of them is a compile-time value, so the
+                        # elements are folded rather than referencing a live
+                        # object (Fortran has no such reference — a named
+                        # constant carries no storage).
                         global_vars.append(CppGlobalVar(
                             name=name, module_name="", type=local_type,
                             is_extern=False, is_static=True,
@@ -1110,6 +1396,22 @@ class LowerToCppIRPass(Pass):
         # COMMON block refs
         for cb in local_commons_all:
             common_refs.append(cb)
+        # ── One constraint, enforced once ──
+        # A file-scope object's initializer and shape are evaluated OUTSIDE
+        # any unit, so neither may NAME a unit-scoped PARAMETER — and Fortran
+        # does not name one either: a named constant is a compile-time value,
+        # so `PARAMETER(P=2.5); DATA R /P/`, `PARAMETER(N=6); COMMON /C/ A(N)`
+        # and `REAL B(MAX_COEFFS-1)` all fold to the constant's VALUE, exactly
+        # as gfortran folds them.  Every file-scope declaration passes through
+        # here, so folding at this single point covers init, array extents and
+        # COMMON member shapes alike — rather than one hand-placed fold per
+        # producer, where the next producer added is the next leak.
+        _pv_all = _all_param_values(ctx)
+        if _pv_all:
+            for _gv in global_vars:
+                _gv.type = _fold_param_type_extents(_gv.type, _pv_all)
+                if _gv.init:
+                    _gv.init = _fold_param_refs(_gv.init, _pv_all)
         return global_vars
 
     def _build_translation_unit(self, source_path, base, includes, cpp_includes,
@@ -1240,11 +1542,12 @@ class LowerToCppIRPass(Pass):
         # cannot discriminate the two (gap_module_var_param_shadow; the same
         # lesson as param_global_is_bare_array / gap_param_global_name_shadow).
         param_global_names = {
-            (pcpp_name if pcpp_name else pname).lower()
-            for pname, _ptype, pinit, psrc, pcpp_name in (
-                ctx.param_globals or [])
-            if pinit
-            and os.path.normpath(psrc or "")
+            (_e[4] if _e[4] else _e[0]).lower()
+            for _e in (ctx.param_globals or [])
+            # Only a MODULE constant is emitted at file scope, so only those
+            # can shadow a same-named module variable.
+            if _e[2] and (len(_e) < 7 or _e[6])
+            and os.path.normpath(_e[3] or "")
             == os.path.normpath(hu.source_file or "")
         }
         # Per-name PRIVATE/PUBLIC visibility — the single semantic authority
@@ -1453,7 +1756,8 @@ class LowerToCppIRPass(Pass):
         ctx = getattr(self, '_ctx', None)
         values: Dict[str, str] = {}
         src_norm = os.path.normpath(getattr(hu, 'source_file', '') or '')
-        for pname, _ptype, pinit, psrc, pcpp_name in (ctx.param_globals or []):
+        for _entry in (ctx.param_globals or []):
+            pname, _ptype, pinit, psrc, pcpp_name = _entry[:5]
             if not pinit:
                 continue
             if os.path.normpath(psrc or '') != src_norm:
@@ -1778,7 +2082,8 @@ class LowerToCppIRPass(Pass):
         _save_primaries = self._save_equiv_primaries(
             equiv_groups, ctx.global_symbols, _common_anchored)
         return self._hoist_equiv_decls(
-            body, file_static_vars, _save_primaries, shared_var_names), \
+            body, file_static_vars, _save_primaries, shared_var_names,
+            _param_values_for_unit(ctx, hu)), \
             static_data_inited
 
     @staticmethod
@@ -1820,7 +2125,7 @@ class LowerToCppIRPass(Pass):
 
     @staticmethod
     def _hoist_equiv_decls(body, file_static_vars, save_primaries,
-                           shared_var_names) -> list:
+                           shared_var_names, param_values=None) -> list:
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope.
 
         Two kinds of storage move to file scope:
@@ -1887,6 +2192,13 @@ class LowerToCppIRPass(Pass):
                 _hoisted_names.add(_s.name.lower())
                 _init_s = _s.init_expr.render() \
                     if _s.init_expr is not None else ""
+                # A hoisted initializer that names a PARAMETER must be folded
+                # to the constant's VALUE.  The PARAMETER is a compile-time
+                # constant now emitted inside its unit's body, so a file-scope
+                # static referring to it by name would not compile — and
+                # Fortran has no such reference either: `REAL R; PARAMETER
+                # (P=2.5); DATA R /P/` initializes R with 2.5, not with a
+                # live object (gfortran folds it exactly the same way).
                 file_static_vars.append(CppGlobalVar(
                     name=_s.name, type=_s.type,
                     is_static=True, is_extern=False, init=_init_s,
@@ -1938,6 +2250,18 @@ class LowerToCppIRPass(Pass):
         child_body = self._bind_module_aliases(
             child_hu, ctx, child_body,
             host_unit_name=self._current_parent_unit_name)
+
+        # The child's OWN PARAMETER constants, declared at the top of its
+        # lambda body exactly as the top-level path declares them at the top
+        # of its function body.  Without this the child's constants are never
+        # emitted — they are scoped to the CHILD unit, so the host's own
+        # declarations do not cover them, and a reference in the child body
+        # (or, worse, in a CALL argument the host's scope renders) names a
+        # symbol no declaration creates (MYSTRAN ELEM_TRANSFORM_LBG's
+        # NROW in GET_KE_OFFSET).
+        _child_params_decl = self._build_unit_param_decls(ctx, child_hu)
+        if _child_params_decl:
+            child_body = list(_child_params_decl) + child_body
 
         # Add return variable declaration for functions
         if is_child_func and child_ret and not is_void_cpp_type(child_ret):
@@ -2455,7 +2779,7 @@ class LowerToCppIRPass(Pass):
         param_names = {hp.name.lower() for hp in hu.params}
         entry_param_names = self._unit_entry_param_names(hu)
         body_init_values, equiv_var_names = self._save_body_inits(
-            body, equiv_groups)
+            body, equiv_groups, _param_values_for_unit(ctx, hu))
         shared_var_names, body_static_vars = self._hoist_unit_saves(
             hu, ctx, declared, body_init_values, equiv_var_names,
             file_static_vars, param_names, entry_param_names)
@@ -2486,7 +2810,7 @@ class LowerToCppIRPass(Pass):
         return entry_param_names
 
     @staticmethod
-    def _save_body_inits(body, equiv_groups):
+    def _save_body_inits(body, equiv_groups, param_values=None):
         """Collect body declaration init values and EQUIVALENCE member names."""
         # Collect init values from body declarations before removal.
         # CppVarDecl.__post_init__ converts raw str init → init_expr, then
@@ -2600,6 +2924,12 @@ class LowerToCppIRPass(Pass):
                 continue  # stays in body; _strip_save_assignments marks it
             shared_var_names.add(safe_vname)
             existing_fsv_names.add(safe_vname)
+            # The declaration moves to FILE scope, so both its initializer and
+            # any PARAMETER named in its ARRAY EXTENTS must be folded to the
+            # constant's value: a file-scope initializer cannot name a
+            # unit-scoped constant, and Fortran does not name one either (a
+            # named constant is a compile-time value — `REAL B(MAX_COEFFS-1)`
+            # sizes B from 6, and gfortran folds it the same way).
             file_static_vars.append(CppGlobalVar(
                 name=safe_vname, type=cpp_type,
                 is_static=True,
@@ -2790,6 +3120,17 @@ class LowerToCppIRPass(Pass):
             exclude_vars=exclude_vars,
             default_int_width=ctx.int_width,
             unit_common_order=_collect_unit_common_order(hu.body))
+        # A COMMON member's shape is declared at FILE scope (the block is one
+        # object shared by every unit), so a PARAMETER named in its extent
+        # cannot stay a live reference to a unit-scoped constant — Fortran
+        # has no such reference either: `PARAMETER(N=6); COMMON /C/ A(N)`
+        # sizes A from 6, exactly as gfortran folds it.  This is NOT covered
+        # by the file-scope fold in ``_build_file_storage``: the binding is a
+        # BODY declaration, not a file-scope global.
+        _cpv = _param_values_for_unit(ctx, hu)
+        if _cpv:
+            common_body = [_fold_param_extents_in_decl(_d, _cpv)
+                           for _d in common_body]
         # Remove body-declared CppVarDecls that overlap with COMMON member
         # names (COMMON section already declares them).
         body = [s for s in body
@@ -3185,6 +3526,15 @@ class LowerToCppIRPass(Pass):
         params, ret_type, func_name, body = self._build_unit_signature(
             hu, ctx, body, name, is_func, is_prog, has_alt_return,
             is_array_ret)
+        # The unit's OWN PARAMETER constants — emitted into ``early_decls``
+        # so they precede the void*-dereference block.  An array's shape is
+        # recovered THERE (``std::array<int,1>{nums_size}`` from the dummy's
+        # declared extent), so a constant used in a bound must already be
+        # declared — putting these in the body would leave the shape
+        # referencing a name declared below it (dynamic_parameters_1).
+        unit_params = self._build_unit_param_decls(ctx, hu)
+        if unit_params:
+            early_decls = list(early_decls) + unit_params
         body = self._bind_module_aliases(hu, ctx, body)
         return self._unit_functions(
             hu, ctx, func_name, ret_type, params, early_decls, body, is_prog,

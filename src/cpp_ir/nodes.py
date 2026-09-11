@@ -287,6 +287,10 @@ class CppGlobalVar:
     is_extern: bool = True
     is_static: bool = False  # file-scope static (for entry shared locals)
     is_constexpr: bool = False  # constexpr file-scope constant (e.g. PARAMETER)
+    # A `constexpr` DEFINITION emitted in the .cpp (a PARAMETER at file
+    # scope), as opposed to `is_constexpr`, whose value lives in the header.
+    # Namespace-scope constexpr has internal linkage already, so no `static`.
+    is_constexpr_def: bool = False
     alignas: str = ""                    # alignment specifier, e.g. "16" → `alignas(16)`
     module_name: str = ""                # parent module (non-empty → F2C_ABI_MODULE)
     init: Optional[str] = None

@@ -143,30 +143,42 @@ class ParamCollectPass(Pass):
         """Second pass: collect one PARAMETER with full expression resolution.
 
         Recorded TWICE: in the declaring-unit table (``_unit_param_values``,
-        per program unit) and — unless a same-named PARAMETER was already
-        collected in this FILE — in the file-scope emission list.  The two
-        scopes are independent: ``seen`` implements the per-file dedup that
-        keeps cross-file redefinitions from colliding (gap_char_param_global_ref),
-        but it must not hide a sibling unit's same-named constant from the
-        unit-scoped table (audit round-18 F-3).
+        per program unit) and in the emission list.  The two scopes are
+        independent: ``seen`` implements the dedup that keeps a name from
+        being defined twice, but it must not hide a sibling unit's same-named
+        constant from the unit-scoped table (audit round-18 F-3).
+
+        The dedup key follows the SCOPE the constant will be emitted in — the
+        declaring unit for a program-unit constant, the file for a module
+        constant.  Two same-named PARAMETERs in sibling units of one file are
+        different entities with different values (F2018 19.3.1: a named
+        constant is program-unit scoped and carries no link symbol), so a
+        per-NAME dedup would silently drop one — the collision this model
+        exists to fix.
         """
+        from src.hir.nodes import HirUnitKind
         cpp_type = self._param_target_type(sym, stmt, vname, ctx, flags, hu)
         init_str = self._resolve_hir_expr(init_expr, flags, cpp_type)
+        unit_low = (hu.name or "").lower()
+        is_module = getattr(hu, 'kind', None) == HirUnitKind.MODULE
         # Declaring-unit table (see run()): a consumer that must resolve a
         # constant in its OWN program unit's scope (the BLOCK DATA fold)
         # reads this instead of the first-wins flat per-file table.
         if init_str:
             self._unit_param_values.setdefault(
-                (getattr(hu, 'file_id', None), (hu.name or "").lower()),
-                {})[vname] = init_str
-        if vname in seen:
+                (getattr(hu, 'file_id', None), unit_low), {})[vname] = init_str
+        # A module constant is one entity per file; a program-unit constant is
+        # one per (unit, name).  Keying both by name alone would merge the
+        # sibling units' constants.
+        _key = (("", vname) if is_module else (unit_low, vname))
+        if _key in seen:
             return
-        seen.add(vname)
+        seen.add(_key)
         if init_str:
             self._param_values[vname] = init_str
-        # The entry carries its declaring file: PARAMETERs are per-file
-        # entities (a same-named PARAMETER in another file is independent),
-        # and file-scope emission must know which file owns which entry.
+        # The entry carries its declaring file, declaring unit and unit kind:
+        # emission must know which file owns the entry, and whether it belongs
+        # at file scope (module) or inside the unit's own body.
         src_file = getattr(hu, 'source_file', None)
         # Resolve the file-scope definition name against the DECLARING unit's
         # scope (run() has set current_unit to *hu*) and carry it in the
@@ -177,7 +189,8 @@ class ParamCollectPass(Pass):
         _gs_sym = ctx.global_symbols.get(vname) if ctx else None
         _cpp_name = (_gs_sym.cpp_name if _gs_sym and _gs_sym.cpp_name
                      else vname)
-        result.append((vname, cpp_type, init_str, src_file, _cpp_name))
+        result.append((vname, cpp_type, init_str, src_file, _cpp_name,
+                       unit_low, is_module))
 
     def _param_target_type(self, sym, stmt, vname, ctx, flags, hu) -> CppType:
         """Resolve a PARAMETER's target CppType (symbol or declaration).

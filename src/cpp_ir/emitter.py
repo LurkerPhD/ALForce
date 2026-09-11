@@ -1125,6 +1125,12 @@ def _emit_header_global_vars(tu, lines) -> None:
     for gv in tu.global_vars:
         if gv.is_static and not gv.is_constexpr:
             continue
+        if gv.is_constexpr_def:
+            # A PARAMETER is DEFINED in the .cpp as a `constexpr` with internal
+            # linkage; declaring it `extern` here would both conflict with that
+            # definition and expose a name the linker cannot resolve.  The
+            # definition is the single declaration.
+            continue
         if gv.is_constexpr:
             prefix = "constexpr "
         elif gv.is_extern:
@@ -1368,11 +1374,18 @@ def _emit_global_var(gv, lines: List[str]) -> None:
     """Emit one file-scope global variable definition."""
     if gv.is_constexpr:
         return  # constexpr goes in header only
-    if gv.is_extern and not gv.init:
+    if gv.is_constexpr_def:
+        # A PARAMETER: a named compile-time constant.  Namespace-scope
+        # constexpr is implicitly const and internally linked, so it needs
+        # neither `static` nor `extern`.
+        _cprefix = "constexpr "
+    elif gv.is_extern and not gv.init:
         return  # pure extern → header only
-    if not gv.is_static and not gv.init:
+    elif not gv.is_static and not gv.init:
         return  # extern with no init → header only
-    prefix = "static " if gv.is_static else ""
+    else:
+        _cprefix = "static " if gv.is_static else ""
+    prefix = _cprefix
     if gv.alignas:
         prefix = f"alignas({gv.alignas}) " + prefix
     # Array types use (extent) constructor syntax (arr's initializer-list

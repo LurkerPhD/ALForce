@@ -87,15 +87,25 @@ def _revision() -> tuple:
 
 
 def _gate_timings() -> dict:
-    """CPU timings recorded by the last regression run, when present."""
+    """CPU timings and verdict from the last regression run, when present.
+
+    The verdict is read from the per-TEST ``✔``/``✘`` lines rather than the
+    closing banner: the archive hook runs BEFORE that banner is printed, so
+    a banner-based check records ``UNKNOWN`` on every run.  The TEST lines
+    are already on disk at archive time.
+    """
     import re
     log = ROOT / 'regression_test.sh.log'
     if not log.exists():
         return {}
     text = log.read_text(errors='replace')
     cpu = re.findall(r'benchmark OK — ([0-9.]+)s \(cpu\)', text)
-    verdict = ('PASS' if 'ALL TESTS PASSED' in text
-               else 'FAIL' if 'FAILED' in text else 'UNKNOWN')
+    if '✘' in text or 'FAILED — aborting' in text:
+        verdict = 'FAIL'
+    elif text.count('✔') >= 4:
+        verdict = 'PASS'
+    else:
+        verdict = 'UNKNOWN'
     # Gate order is TEST3 (nastran origin, nastran curr), then TEST4
     # (mystran origin, mystran curr).
     out = {'gate': verdict}

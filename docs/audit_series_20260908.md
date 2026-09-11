@@ -951,3 +951,35 @@ instruction count in both builds (ratio **1.004**; same netlib source, same
 data, identical solver statistics L=14918387/U=30997936), while the non-BLAS
 part is **1.173** (114.8G → 134.7G instructions). The lever is instruction
 count in f2c-generated code and the C++ runtime, not layout.
+
+## Round 18.5 addendum — the earlier "regressions" were layout, verified
+
+Layout-controlled A/B: the pre-SAVE sources were re-converted and rebuilt
+**with alignment**, so both sides sit at `dgemv_` mod 64 = 0.
+
+| comparison | min-ratio | mean-ratio | ranges disjoint? |
+|---|---|---|---|
+| confounded (as originally measured) | 1.1447 | 1.1434 | YES |
+| **layout-controlled** | **1.0208** | **1.0197** | no (48.449 < 48.694) |
+
+Alignment's effect per side: pre-SAVE 0.9963 (already good phase), post-SAVE
+1.1254 (bad phase → aligned). So ~12.5 of the original 14.4 points was layout,
+and the residue is ~2 points at the same boundary as the alignment residue.
+
+**Consequences:**
+
+* The SAVE → function-local-static change (`1fb64840`/`fccb08b3`/`8f4d11b2`)
+  carries **no material regression**. No revert is needed; the previously
+  planned "revert to `e9702e0b`" is dropped.
+* The same confounded signature was used to revert the PARAMETER work
+  (`f1375724`, `990b29da`). Those reverts rest on the same bad reasoning and
+  should not be cited as evidence that `static constexpr` costs performance.
+* Caveat kept explicit: the layout-controlled ranges **overlap**, so the honest
+  claim is "≈1.02, indistinguishable from the alignment residue at this sample
+  size" — not a precise 1.0197.
+
+Method note for repeat runs: `archive_state.py` cannot snapshot a revision that
+predates it (`e9702e0b` has no such file). Convert that revision's sources first,
+then build from the on-disk tree — `build_mystran/cpp_candidates` and
+`f2c_state.json` are gitignored, so checking out another revision does not
+disturb them.

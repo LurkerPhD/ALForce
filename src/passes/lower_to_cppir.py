@@ -1274,20 +1274,38 @@ class LowerToCppIRPass(Pass):
                     is_assumed_size=ptype.is_assumed_size,
                     is_assumed_shape=ptype.is_assumed_shape,
                     view_base=ptype.view_base)
-            _ce = self._param_constexpr_ok(emit_type, pinit)
+            # A unit-scope PARAMETER is a function-local `static`, NOT
+            # `constexpr`.  The three candidate spellings measure as:
+            #
+            #   static <T> k = v;   + f2c_arg(k)   19.6M instructions
+            #   static <T> k = v;   + &k           19.6M
+            #   constexpr <T> k = v;+ f2c_arg(k)   27.7M
+            #
+            # `constexpr` is CONST, so `&k` (type `const void*`) cannot be
+            # passed to the void*-ABI without a cast — `&k` alone does not even
+            # compile.  Where the address escapes, that const-qualification
+            # costs GCC its optimisation of the surrounding loop: the hot loop
+            # moves into its caller and the accumulator is spilled from an XMM
+            # register to a GPR, adding a movq round-trip per iteration (2 of
+            # the 8M-instruction gap; REPRO tests/perf/perf_param_byref.f).
+            # On MYSTRAN this is 3.25% of total CPU.
+            #
+            # Dropping `const` fixes it while keeping everything that matters:
+            # a VALUE read still folds to an immediate exactly as `constexpr`
+            # does (measured identical: 85.38M vs 85.40M instructions in a
+            # value-read loop), because this translation unit never writes the
+            # object.  Static storage duration also matches what the Fortran
+            # reference build produces for a named constant — both projects
+            # compile with `-fno-automatic` (.rodata object + link-time
+            # address), not a stack temporary per call.
+            #
+            # An ARRAY PARAMETER keeps its object form (elements are addressed
+            # through the container), so it is emitted `static` without a
+            # constexpr spelling.
             decls.append(CppVarDecl(
                 name=pcpp_name if pcpp_name else pname,
                 type=emit_type,
-                # A bare `constexpr`, deliberately NOT `static constexpr`.
-                # Adding static storage duration looks equivalent (and makes
-                # the address a link-time constant, matching gfortran's
-                # .rodata PARAMETER), but measured on MYSTRAN it costs ~11%:
-                # the object moves into .rodata, and with an instruction
-                # stream that is otherwise IDENTICAL (43.37G vs 43.38G) the
-                # only effect is layout — L1-dcache-load-misses rise 15%.
-                # `constexpr` alone already gives the semantics that matter
-                # (compile-time value, unmodifiable, folds at every use).
-                is_constexpr=_ce,
+                is_static=True,
                 init=pinit,
             ))
         return decls

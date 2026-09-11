@@ -16,7 +16,7 @@
 # sub.f90 is converted to C++; mod.f90 (defines the ALLOCATABLE arrays) and
 # main.f90 stay native Fortran — the mixed-build shape that makes I_KLL a
 # native-Fortran module descriptor (`F2C_ABI_MODULE(gap_kll_mod, i_kll)`),
-# where stmt_hir._lower_external_array_whole_assign lowers the whole-array
+# where stmt_hir._lower_module_array_whole_assign lowers the whole-array
 # assignment to `.fill(val)` regardless of whether val is a scalar.
 #
 # deepf2c:   FAIL (BUILD_FAIL — cannot convert 'f2c::arr<int, 1>' to 'const int&')

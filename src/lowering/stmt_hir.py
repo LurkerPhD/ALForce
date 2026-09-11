@@ -134,22 +134,14 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
     if _is_slice_assign(stmt):
         return _lower_hir_slice_assign(stmt, ctx)
 
-    # USE-imported external-module array whole-array assignment
-    # (``me = val`` where ``me`` is a native-Fortran flat array): lower to a
-    # flat fill loop over the mangled F2C_ABI_MODULE symbol.
-    whole = _lower_external_array_whole_assign(stmt, ctx)
-    if whole is not None:
-        return whole
-
-    # Own-module ALLOCATABLE/POINTER array (host association from a CONTAINS
-    # child): whole-array assignment targets the module descriptor
-    # (``F2C_ABI_MODULE(mod, me)``) which has no scalar ``operator=`` — lower
-    # to the descriptor's own contiguous ``.fill(val)``, the mirror of the
-    # external-module path, so the two never diverge on how a whole-array
-    # scalar broadcast is emitted.
-    whole_own = _lower_own_module_array_whole_assign(stmt, ctx)
-    if whole_own is not None:
-        return whole_own
+    # Module-scoped whole-array assignment (``me = val``): the target is
+    # either a USE-imported external-module array or the defining module's own
+    # descriptor reached through host association.  One lowering for both —
+    # the emission depends on the storage's form, not on which source
+    # resolved it, so the two can never diverge.
+    whole_module = _lower_module_array_whole_assign(stmt, ctx)
+    if whole_module is not None:
+        return whole_module
 
     # Statement function definition
     if getattr(stmt, 'is_stmt_func', False):
@@ -200,21 +192,31 @@ def _flat_size_expr(extents) -> str:
     return " * ".join(parts) if parts else "1"
 
 
-def _lower_external_array_whole_assign(
-        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower ``me = val`` for a USE-imported external-module array.
+def _resolve_module_array_target(stmt, ctx: LowerContext):
+    """Resolve a whole-array assignment target to module-scoped storage.
 
-    The defining module stays native Fortran, so ``me`` is flat column-major
-    storage referenced through ``F2C_ABI_MODULE(mod, name)`` — there is no
-    ``f2c::arr`` wrapper to broadcast a scalar through.  Lower to an explicit
-    flat fill loop (element i ← val), preserving Fortran whole-array
-    assignment semantics.
+    Returns ``(name, module_name, cpp_type, info)``, or ``None`` when the
+    target is not a module-scoped array.  ``info`` is the USE-import record
+    for an external-module array, and ``None`` for the second source.
+
+    Two sources, in the order the former two code paths ran:
+
+    1. A USE-imported external-module array.  Its defining module stays
+       native Fortran, so the symbol is flat column-major storage referenced
+       through ``F2C_ABI_MODULE(mod, name)`` — there is no ``f2c::arr``
+       wrapper to broadcast a scalar through.
+    2. The defining module's OWN deferred-shape array, reached through host
+       association from a CONTAINS child.  Those are DEFINED under the
+       Fortran-mangled symbol as native-Fortran descriptors
+       (``f2c::fortran_array`` — see LowerToCppIRPass._lower_module_body),
+       which expose no scalar ``operator=``.
+
+    The two acceptance rules differ and are preserved exactly: the external
+    source accepts a bare variable OR a whole-array slice (``me(:,:) = v``,
+    an HirSubstringRef with no bounds — a subscript or ranged slice belongs
+    to the slice paths), while the own-module source accepts only a bare
+    variable, and only when its unit-scope type is a descriptor view.
     """
-    # A whole-array assignment target is either a bare variable reference
-    # (``me = val`` → HirVariable) or a whole-array slice (``me(:,:) = val`` →
-    # HirSubstringRef with no start/end).  Both name the same external-module
-    # array and must lower to a fill; a subscript (HirArrayRef) or a ranged
-    # slice is handled by the slice paths.
     if isinstance(stmt.target, HirVariable):
         tname = stmt.target.name.lower()
     elif isinstance(stmt.target, HirSubstringRef):
@@ -226,24 +228,50 @@ def _lower_external_array_whole_assign(
     info = external_module_var_info(
         tname, ctx.external_module_use, ctx.file_id, ctx.unit_name,
         ctx.parent_unit_name, ctx.global_symbols)
-    if info is None or not isinstance(info.get("cpp_type"), CppArrayType):
+    if info is not None and isinstance(info.get("cpp_type"), CppArrayType):
+        return (info["name"], info["module"], info["cpp_type"], info)
+    if not isinstance(stmt.target, HirVariable):
         return None
+    from src.lowering.expr_hir import _own_module_var_ref
+    own_ref = _own_module_var_ref(tname, ctx)
+    if own_ref is None:
+        return None
+    sym = ctx.global_symbols.get(tname)
+    if sym is None or not is_descriptor_view(sym.cpp_type):
+        return None
+    return (own_ref.name, own_ref.module_name, sym.cpp_type, None)
+
+
+def _lower_module_array_whole_assign(
+        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
+    """Lower ``me = val`` for a module-scoped array.
+
+    Both sources resolve to storage referenced through the Fortran-mangled
+    symbol; how the assignment is emitted depends on the storage's FORM, not
+    on which source it came from — a descriptor takes its own contiguous
+    ``.fill(val)``, flat storage takes an explicit element loop.
+    """
+    resolved = _resolve_module_array_target(stmt, ctx)
+    if resolved is None:
+        return None
+    name, module_name, cpp_type, info = resolved
     val = lower_expr(stmt.value, ctx)
     if val is None:
         return None
-    cat = info["cpp_type"]
     # ALLOCATABLE (deferred-shape) module array: the symbol is a Fortran
     # array descriptor.  Whole-array assignment → the descriptor's own
     # contiguous fill (``F2C_ABI_MODULE(mod, me).fill(val)``), which reads the
     # runtime extents/strides — the compile-time "0" extents must not size it.
-    if is_descriptor_view(cat):
-        target = CppVariableRef(name=info["name"], module_name=info["module"])
+    if is_descriptor_view(cpp_type):
+        target = CppVariableRef(name=name, module_name=module_name)
         call = CppMethodCall(target=target, method="fill", args=[val])
         return [CppExprStmt(expr_obj=call)]
-    total = _flat_size_expr(cat.extents)
+    # Flat (non-descriptor) storage: external-module only — the own-module
+    # resolver accepts descriptor views exclusively.
+    total = _flat_size_expr(cpp_type.extents)
     loop_var = "_f2c_wi"
     target = CppArrayRef(
-        name=info["name"], module_name=info["module"],
+        name=name, module_name=module_name,
         indices=[CppLiteral(value=loop_var)])
     # ``arr = (/v1, v2, .../)``: the RHS is a CppInitializerList — assign
     # element-wise (arr[i] = vals[i]) instead of broadcasting the whole list
@@ -254,7 +282,7 @@ def _lower_external_array_whole_assign(
         for i, elem in enumerate(val.elements):
             body.append(CppExprStmt(expr_obj=CppBinaryOp(
                 left=CppArrayRef(
-                    name=info["name"], module_name=info["module"],
+                    name=name, module_name=module_name,
                     indices=[CppLiteral(value=str(i))]),
                 op=" = ",
                 right=elem)))
@@ -272,8 +300,7 @@ def _lower_external_array_whole_assign(
     # matmul/transpose special case.
     if _rhs_is_array_valued(stmt.value, ctx):
         view = _wrap_bare_array_view(
-            CppVariableRef(name=info["name"], module_name=info["module"]),
-            info)
+            CppVariableRef(name=name, module_name=module_name), info)
         return [CppExprStmt(expr_obj=CppBinaryOp(left=view, op=" = ", right=val))]
     body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
     return [CppFor(
@@ -284,39 +311,6 @@ def _lower_external_array_whole_assign(
             right=CppLiteral(value=total)),
         incr=f"++{loop_var}",
         body=body)]
-
-
-def _lower_own_module_array_whole_assign(
-        stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
-    """Lower ``me = val`` for an own-module descriptor array.
-
-    A CONTAINS child of the defining module references its own PUBLIC
-    ALLOCATABLE/POINTER (deferred-shape) arrays through host association;
-    those are DEFINED under the Fortran-mangled symbol (``F2C_ABI_MODULE(mod,
-    me)`` — see LowerToCppIRPass._lower_module_body) as native-Fortran array
-    descriptors (``f2c::fortran_array``), which expose no scalar
-    ``operator=``.  Whole-array assignment to such a descriptor lowers to its
-    own contiguous ``.fill(val)`` — the exact mirror of the external-module
-    path (``_lower_external_array_whole_assign``'s descriptor branch), so
-    own-module and USE-imported descriptors never diverge on how a
-    whole-array scalar broadcast is emitted.
-    """
-    if not isinstance(stmt.target, HirVariable):
-        return None
-    from src.lowering.expr_hir import _own_module_var_ref
-    name = stmt.target.name.lower()
-    own_ref = _own_module_var_ref(name, ctx)
-    if own_ref is None:
-        return None
-    sym = ctx.global_symbols.get(name)
-    if sym is None or not is_descriptor_view(sym.cpp_type):
-        return None
-    val = lower_expr(stmt.value, ctx)
-    if val is None:
-        return None
-    target = CppVariableRef(name=own_ref.name, module_name=own_ref.module_name)
-    call = CppMethodCall(target=target, method="fill", args=[val])
-    return [CppExprStmt(expr_obj=call)]
 
 
 def _rhs_is_array_valued(value, ctx: LowerContext) -> bool:
@@ -1202,7 +1196,7 @@ def _lower_descriptor_array_slice_assign(
     same-named COMMON member of another unit (gap_common_var_pollutes_module_
     array).  A full-range section (``me(:,:) = v``) is exactly Fortran's
     whole-array assignment → the descriptor's own contiguous ``.fill(v)``
-    (mirror of ``_lower_external_array_whole_assign``); any other section
+    (mirror of ``_lower_module_array_whole_assign``); any other section
     → ``.slice({l, h}, ...) = v`` with 0-bound markers (0 → runtime
     lbound/ubound), the exact mirror of the read path ``_lower_array_slice``
     and the substring path ``_lower_external_array_slice_assign``.

@@ -37,6 +37,30 @@ DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 
 BINARY_NAME = 'mystran'
 
+# Pin the embedded BLAS/LAPACK to 64-byte function alignment.
+#
+# Rationale (measured, 2026-09-12): a hot function's speed depends on which
+# 64-byte phase its code sits at. Same machine code, same data, only the link
+# address moved -> instructions IDENTICAL, cycles +31.5%,
+# stalled-cycles-frontend 0.275G -> 4.871G (17.7x). Minimal reproduction:
+# tests/perf/repro_code_alignment/.
+#
+# For MYSTRAN the affected routines are the third-party BLAS: dgemv_ accounts
+# for 87% and dtrsv_ 12% of the measured cycle excess. Both the C++ build and
+# the pure-Fortran reference put dgemv_ in a bad phase (mod 64 = 16 and 32),
+# so this is applied to BOTH — aligning only the C++ side would improve the
+# gate's printed curr/origin ratio merely by leaving the denominator unlucky.
+#
+# Scoped to BLAS-only rather than global on evidence: global
+# -falign-functions=64 measured 48.691-49.510s against BLAS-only 48.042-48.653s
+# (non-overlapping ranges), i.e. aligning everything pushes some non-BLAS
+# function into a bad phase. BLAS-only also costs +4 KB instead of +303 KB.
+#
+# This is NOT an f2c codegen issue; it is a code-layout property of any large
+# program, and it is why a codegen change with identical instruction counts can
+# still move wall time by double digits.
+DEFAULT_BLAS_FLAGS = '-falign-functions=64'
+
 _C = {
     'green': '\033[32m', 'red': '\033[31m',
     'yellow': '\033[33m', 'cyan': '\033[36m',
@@ -202,7 +226,7 @@ def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
 def _ensure_overlay(build_dir: Path,
                      cpp_candidates: Path | None = None,
                      extra_cxx_flags: str = '',
-                     extra_blas_flags: str = '') -> Path:
+                     extra_blas_flags: str = DEFAULT_BLAS_FLAGS) -> Path:
     """Create overlay dir under build_dir if it doesn't exist."""
     overlay_dir = build_dir / 'src_overlay'
     if overlay_dir.exists():
@@ -575,7 +599,7 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  prev_converted: set[str] | None = None,
                  extra_cxx_flags: str = '',
                  extra_fflags: str = '',
-                 extra_blas_flags: str = '') -> tuple[bool, str]:
+                 extra_blas_flags: str = DEFAULT_BLAS_FLAGS) -> tuple[bool, str]:
     """Mixed Fortran/C++ build with incremental overlay updates."""
     stem_status = f2c_state.get('stem_status', {})
     pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
@@ -696,7 +720,7 @@ def main():
                              "is a separate subproject: only a global flag "
                              "reaches dgemv_/dtrsv_, which is where the "
                              "code-layout effect was measured.")
-    parser.add_argument("--extra-blas-flags", default="",
+    parser.add_argument("--extra-blas-flags", default=DEFAULT_BLAS_FLAGS,
                         help="extra options for the embedded BLAS/LAPACK "
                              "OBJECT libraries only (blas_obj/lapack_obj). "
                              "Scoped alternative to --extra-fflags, for "

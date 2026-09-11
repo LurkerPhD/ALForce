@@ -55,20 +55,42 @@ template<size_t N>
 class fstring {
 public:
     // ── Constructors ──
+    //
+    // These are `constexpr` as far as the language allows.  The reason is
+    // code generation, not style: a function-local `static f2c::fstring<N>`
+    // whose initializer is NOT a constant expression needs a thread-safe
+    // initialization guard — GCC emits a guard variable plus a
+    // `__cxa_guard_acquire` check on EVERY function entry, and cannot fold
+    // the object away.  Making the initializer a constant expression makes
+    // the declaration a static initialization, so the guard disappears and
+    // the value folds to an immediate:
+    //
+    //   static f2c::fstring<1> cr13 = static_cast<char>(13);
+    //   guard version:  movzbl guard,%eax; test; je slow; movzbl cr13,%eax
+    //   constexpr:      mov $0xd,%eax
+    //
+    // Fortran CHARACTER objects are frequently SAVE'd and assigned a
+    // literal, which is exactly this shape (measured on MYSTRAN: 68 sites
+    // initialised from a char, 56 from a string literal).
+    //
+    // `fstring(const std::string&)` stays non-constexpr — std::string is not
+    // usable in constant expressions in C++17 — which is fine: a type is
+    // literal as long as ONE constructor is constexpr.
 
-    fstring() {
-        // Leave uninitialized as zeros (Fortran doesn't initialize
-        // CHARACTER variables; zeros match typical Fortran behavior,
-        // while space-padding is applied on every assignment).
-        std::memset(data_, 0, N);
+    constexpr fstring() : data_{} {
+        // Zero-filled: Fortran does not initialize CHARACTER variables, and
+        // zeros match its typical behavior (space-padding is applied on
+        // every assignment, not at declaration).
+        for (size_t i = 0; i < N; ++i) data_[i] = 0;
     }
 
-    fstring(const char* s) {
-        std::memset(data_, ' ', N);
+    constexpr fstring(const char* s) : data_{} {
+        for (size_t i = 0; i < N; ++i) data_[i] = ' ';
         if (s) {
-            size_t len = std::strlen(s);
+            size_t len = 0;
+            while (s[len]) ++len;
             size_t copy = len < N ? len : N;
-            std::memcpy(data_, s, copy);
+            for (size_t i = 0; i < copy; ++i) data_[i] = s[i];
         }
     }
 
@@ -80,8 +102,8 @@ public:
 
     // Single-char constructor: fstring<1> x = 'a';
     // (Fortran CHARACTER literal 'a' is a length-1 string, not a char)
-    fstring(char c) {
-        std::memset(data_, ' ', N);
+    constexpr fstring(char c) : data_{} {
+        for (size_t i = 0; i < N; ++i) data_[i] = ' ';
         data_[0] = c;
     }
 

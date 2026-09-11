@@ -1044,20 +1044,15 @@ def _emit_function_params(func) -> str:
 
 
 def _emit_function_name(func) -> str:
-    """Compute the C++ symbol name for a function definition."""
-    if func.is_program:
-        # The Fortran PROGRAM ABI boundary is MAIN__ — the entry symbol
-        # native Fortran runtimes call from their injected `main`
-        # (ifort: for_main.o, gfortran: libgfortranbegin).  Keeping the
-        # ABI name lets a converted PROGRAM link into a Fortran-driven
-        # mixed build; the emitter pairs it with a weak C++ `main` that
-        # forwards (see emit_translation_unit).
-        return DEFAULT_TARGET.program_entry_symbol()
-    if func.is_bind_c:
-        return func.name  # bare C symbol — no module prefix/underscore
-    if func.module_name:
-        return DEFAULT_TARGET.module_symbol(func.module_name, func.name)
-    return DEFAULT_TARGET.proc_symbol(func.name)
+    """Compute the C++ symbol name for a function definition.
+
+    Delegates the choice to ``AbiTarget.declared_symbol`` — the single
+    authority shared with the forward-declaration path (``emit_fwd_decl``)
+    and the lowering-side resolution, so the definition and its declaration
+    can never disagree on the spelling.
+    """
+    return DEFAULT_TARGET.declared_symbol(
+        func.name, func.module_name, func.is_bind_c, func.is_program)
 
 
 # ── Header emission ─────────────────────────────────────────────
@@ -1122,9 +1117,7 @@ def _emit_struct_defs(tu, lines) -> None:
 
 def _global_var_name(gv) -> str:
     """C++ identifier for a global variable — module-mangled when parent set."""
-    if gv.module_name:
-        return DEFAULT_TARGET.module_symbol(gv.module_name, gv.name)
-    return gv.name
+    return DEFAULT_TARGET.global_var_symbol(gv.name, gv.module_name)
 
 
 def _emit_header_global_vars(tu, lines) -> None:
@@ -1647,7 +1640,7 @@ def emit_abi_func_name(name: str) -> str:
 
 
 def emit_abi_fwd_decl(ret: str, name: str, n_args: int,
-                      mod_name: str = "") -> str:
+                      mod_name: str = "", is_bind_c: bool = False) -> str:
     """Emit an ABI forward declaration string.
 
     Produces ``ret F2C_ABI_PROC(name)(void*, void*, ...);`` for a plain
@@ -1656,12 +1649,14 @@ def emit_abi_fwd_decl(ret: str, name: str, n_args: int,
     (``abi_mangle.h``), and a native-Fortran defining module defines only that
     spelling, never the bare ``name_`` (gap_char_dummy_shadow_module_array:
     a converted caller forwarding to a native module's CONTAINS procedure).
+
+    ``is_bind_c`` keeps the bare C name: a BIND(C) procedure's linker symbol
+    is the C symbol, never the Fortran-mangled one.  Symbol choice goes
+    through ``AbiTarget.declared_symbol`` so it matches the DEFINITION
+    spelling exactly (``emitter._emit_function_name``).
     """
     args = ", ".join(["void*"] * n_args)
-    if mod_name:
-        sym = DEFAULT_TARGET.module_symbol(mod_name, name)
-    else:
-        sym = DEFAULT_TARGET.proc_symbol(name)
+    sym = DEFAULT_TARGET.declared_symbol(name, mod_name, is_bind_c)
     return f"{ret} {sym}({args});"
 
 

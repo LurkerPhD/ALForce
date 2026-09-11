@@ -273,9 +273,8 @@ class CppF2CAbiCall(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         rendered_args = [a.render(emit_type) for a in self.args]
-        if self.mod_name:
-            return f"{DEFAULT_TARGET.module_symbol(self.mod_name, self.name)}({', '.join(rendered_args)})"
-        return f"{DEFAULT_TARGET.proc_symbol(self.name)}({', '.join(rendered_args)})"
+        sym = DEFAULT_TARGET.call_symbol(self.name, self.mod_name)
+        return f"{sym}({', '.join(rendered_args)})"
 
 
 @dataclass

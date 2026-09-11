@@ -423,6 +423,57 @@ class AbiTarget:
         """
         return "MAIN__"
 
+    # ── Symbol-name selection ────────────────────────────────────
+    # One authority for "which macro spells this name".  Whether a symbol
+    # is module-contained, BIND(C), or a PROGRAM entry is a property of the
+    # symbol ALONE — never of the call site, the emitter function, or the
+    # reference class that happens to render it.  Every consumer routes
+    # through one of the three methods below so the decision cannot drift.
+    #
+    # They are three methods rather than one because the fallback genuinely
+    # differs by symbol KIND: a non-module PROCEDURE is underscore-mangled
+    # (``F2C_ABI_PROC(name)``), while a non-module VARIABLE is referenced by
+    # its bare name.  Collapsing them would silently change one of the two.
+
+    def call_symbol(self, name: str, module_name: str = "") -> str:
+        """Symbol for a CALL to a procedure.
+
+        BIND(C) is absent by construction: a BIND(C) call lowers to a plain
+        ``CppFunctionCall`` with the bare C name, never through the
+        Fortran ABI call form (see ``call_hir._build_call_expr``).
+        """
+        if module_name:
+            return self.module_symbol(module_name, name)
+        return self.proc_symbol(name)
+
+    def declared_symbol(self, name: str, module_name: str = "",
+                        is_bind_c: bool = False,
+                        is_program: bool = False) -> str:
+        """Symbol for a procedure DEFINITION or forward declaration.
+
+        Precedence mirrors the Fortran ABI: a PROGRAM is called by the
+        runtime at a fixed entry symbol; a BIND(C) procedure keeps its bare
+        C name; a module-contained procedure is module-mangled; anything
+        else is underscore-mangled.
+        """
+        if is_program:
+            return self.program_entry_symbol()
+        if is_bind_c:
+            return name
+        return self.call_symbol(name, module_name)
+
+    def global_var_symbol(self, name: str, module_name: str = "") -> str:
+        """Symbol for a file-scope global VARIABLE.
+
+        A PUBLIC module variable is defined by the defining module and
+        referenced through its module-mangled symbol; every other global
+        variable is referenced by its bare name — variable names are never
+        underscore-mangled (that is a procedure convention).
+        """
+        if module_name:
+            return self.module_symbol(module_name, name)
+        return name
+
     def safe_ident(self, name: str) -> str:
         """Escape a C++ identifier if it collides with a reserved keyword
         or a C standard library global function name.

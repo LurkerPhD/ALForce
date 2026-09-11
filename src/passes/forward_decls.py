@@ -68,7 +68,8 @@ class ForwardDeclPass(Pass):
         decls.extend(self._extern_fwd_decls(
             local_targets, sf_call_stmts, external_names, func_def_file,
             all_param_names, h_unit_names, _resolve_ret, call_arg_counts,
-            gs, seen, module_proc_map))
+            gs, seen, module_proc_map,
+            bind_c_interface_names or {}))
         decls.extend(self._call_target_fwd_decls(
             local_targets, func_def_file, all_units_lower, all_param_names,
             sf_names_by_source, source_path, struct_names, seen, _resolve_ret,
@@ -81,7 +82,8 @@ class ForwardDeclPass(Pass):
     def _extern_fwd_decls(self, local_targets, sf_call_stmts, external_names,
                           func_def_file, all_param_names, h_unit_names,
                           _resolve_ret, call_arg_counts, gs, seen,
-                          module_proc_map) -> List[str]:
+                          module_proc_map,
+                          bind_c_interface_names=None) -> List[str]:
         """Fallback decls for EXTERNAL-declared functions THIS FILE calls.
 
         An EXTERNAL declaration shadows the intrinsic of the same name
@@ -104,9 +106,17 @@ class ForwardDeclPass(Pass):
             else:
                 ret = _resolve_ret(name, gs[name])
             n_args = call_arg_counts.get(name, 1)
-            sig = emit_abi_fwd_decl(
-                ret, name, n_args,
-                mod_name=(module_proc_map or {}).get(name, ""))
+            # A BIND(C) procedure's linker symbol is its bare C name — the
+            # declared_symbol authority must see is_bind_c here, or the
+            # declaration would disagree with the call site (which invokes
+            # the bare C symbol) and with the definition.
+            _bind_c_name = (bind_c_interface_names or {}).get(name)
+            if _bind_c_name:
+                sig = f"{ret} {_bind_c_name}({', '.join(['void*'] * n_args)});"
+            else:
+                sig = emit_abi_fwd_decl(
+                    ret, name, n_args,
+                    mod_name=(module_proc_map or {}).get(name, ""))
             if sig not in seen:
                 decls.append((sig, name))
                 seen.add(sig)

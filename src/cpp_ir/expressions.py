@@ -41,6 +41,21 @@ class CppExpression:
         """Render this expression to C++ source text."""
         raise NotImplementedError
 
+    def _named_base(self, fallback: str) -> str:
+        """The identifier a named reference renders under.
+
+        A USE-imported cross-file module variable is referenced through its
+        module-mangled linker symbol; everything else renders as the local
+        spelling.  *fallback* is passed in rather than derived here because
+        it genuinely differs by reference class — a keyword-escaped
+        ``safe_name`` where the class precomputes one, the raw ``name``
+        (already escaped by its own ``__post_init__``) where it does not.
+        Deriving it here would silently change one of the two.
+        """
+        if self.module_name:
+            return DEFAULT_TARGET.module_symbol(self.module_name, self.name)
+        return fallback
+
 
 @dataclass
 class CppLiteral(CppExpression):
@@ -70,9 +85,7 @@ class CppVariableRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        if self.module_name:
-            return DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-        return self.safe_name
+        return self._named_base(self.safe_name)
 
 
 @dataclass
@@ -293,8 +306,7 @@ class CppArrayRef(CppExpression):
         idx_strs = [i.render(emit_type) for i in self.indices]
         # Flatten colon indices: [lo, hi] → "lo, hi" for multi-dim
         # See transformer._transform_array_ref for Fortran→C index logic
-        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-                if self.module_name else self.name)
+        base = self._named_base(self.name)
         return f"{base}[{', '.join(idx_strs)}]"
 
 
@@ -436,8 +448,7 @@ class CppSubstringRef(CppExpression):
             self.safe_name = safe_ident(self.name)
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        sn = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-              if self.module_name else self.safe_name)
+        sn = self._named_base(self.safe_name)
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else None
         step_s = self.step.render(emit_type) if self.step else None
@@ -582,8 +593,7 @@ class CppSubstringWrite(CppExpression):
         lo_s = self.lo.render(emit_type) if self.lo else "1"
         hi_s = self.hi.render(emit_type) if self.hi else "1"
         val_s = self.value.render(emit_type) if self.value else ""
-        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-                if self.module_name else self.safe_name)
+        base = self._named_base(self.safe_name)
         prefix = base
         if self.indices:
             idx_strs = [idx.render(emit_type) for idx in self.indices]
@@ -663,8 +673,7 @@ class CppSliceRef(CppExpression):
         return f"{range_type_name()}{{{inner}}}"
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-                if self.module_name else self.safe_name)
+        base = self._named_base(self.safe_name)
         if self.raw_array:
             # Bare C array: flattened slice over raw column-major storage.
             _raw = _runtime_name("raw_array_slice")
@@ -875,8 +884,7 @@ class CppFortranArrayRef(CppExpression):
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         idx_strs = [i.render(emit_type) for i in self.indices]
-        base = (DEFAULT_TARGET.module_symbol(self.module_name, self.name)
-                if self.module_name else self.safe_name)
+        base = self._named_base(self.safe_name)
         return f"{base}({', '.join(idx_strs)})"
 
 

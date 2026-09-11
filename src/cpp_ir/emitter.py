@@ -1167,7 +1167,7 @@ def _emit_header_global_vars(tu, lines) -> None:
             from src.type_mapping import fortran_char_type_name
             lines.append(
                 f"{prefix}{fortran_char_type_name()} "
-                f"F2C_ABI_CHAR_LEN_SYM({gv.module_name}, {gv.name});")
+                f"{DEFAULT_TARGET.char_len_module_symbol(gv.module_name, gv.name)};")
             continue
         # Module explicit-shape array (module_name set → the defining module
         # provides the symbol): its linker symbol is flat column-major data,
@@ -1406,7 +1406,7 @@ def _emit_global_var(gv, lines: List[str]) -> None:
         from src.type_mapping import fortran_char_type_name
         lines.append(
             f"{prefix}{fortran_char_type_name()} "
-            f"F2C_ABI_CHAR_LEN_SYM({gv.module_name}, {gv.name}) = {{}};")
+            f"{DEFAULT_TARGET.char_len_module_symbol(gv.module_name, gv.name)} = {{}};")
         return
     # Module explicit-shape array: the symbol is flat column-major data — the
     # Fortran ABI for explicit-shape module variables, whether the defining

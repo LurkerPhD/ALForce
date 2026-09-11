@@ -474,6 +474,17 @@ class AbiTarget:
             return self.module_symbol(module_name, name)
         return name
 
+    def char_len_module_symbol(self, module: str, name: str) -> str:
+        """Symbol for a deferred-length ALLOCATABLE CHARACTER module variable.
+
+        gfortran splits such a variable into two linker symbols — the data
+        field and a hidden length field — so the descriptor view anchors on
+        the length symbol via an ``asm`` label.  The macro (``abi_mangle.h``)
+        carries that per-compiler rule; this method keeps the macro name out
+        of the emitter, so the module-symbol family stays one authority.
+        """
+        return f"F2C_ABI_CHAR_LEN_SYM({module}, {name})"
+
     def safe_ident(self, name: str) -> str:
         """Escape a C++ identifier if it collides with a reserved keyword
         or a C standard library global function name.

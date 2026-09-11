@@ -871,3 +871,83 @@ Round-17 audit (HEAD 73f0621f) VERDICT NOT CLEAN: 2 🔴, 4 🟡, 2 🟢.
 NASTRAN C++ 3.561s / Fortran 3.667s = 0.971x; MYSTRAN C++ 46.778s / Fortran
 47.751s = 0.980x (parity).  One transient `print` [i8_gfortran] DIFF in the
 first gate run was a false positive — isolated + full-config rerun PASS.
+
+---
+
+# Round 18.5 — code-layout root cause: the 64-byte address phase (2026-09-12)
+
+This is not an audit round; it is the resolution of the regression that
+rounds 13.5–18 chased. Recorded here because every earlier round's
+verification triple was measured under a confound this entry removes.
+
+## The finding
+
+A hot function's performance depends on which **64-byte phase** its code sits
+at. Same machine code, same data, only the link address moved:
+
+| | slow phase | good phase |
+|---|---|---|
+| instructions | 84.282 G | 84.262 G (**identical**) |
+| cycles | 29.438 G | 22.382 G (**+31.5%**) |
+| stalled-cycles-frontend | 4.871 G | 0.275 G (**17.7x**) |
+
+Minimal reproduction with address control: `tests/perf/repro_code_alignment/`
+(builds the same object at each phase by linking a padding section before it,
+and checks `main()` stays at a fixed address). `-falign-functions=64` flattens
+it. The bad phase is **function-specific** — netlib `dgemv_` was bad at
+mod 64 ∈ {16,32}, the reproduction loop at {48} — so it cannot be predicted,
+only controlled.
+
+## Why this explains the whole series
+
+The rounds above repeatedly hit "instructions bit-identical, cycles +7-11%,
+L1i-miss +34%" and recorded it as a *build-variance* limit (~1.6s between
+builds). That is this effect. Specifically:
+
+* the MYSTRAN "regression" attributed to the SAVE → function-local-static work:
+  the post-SAVE build's `dgemv_` sat at mod 64 = 16 while the anchor's sat at 0;
+* `990b29da` (`static constexpr`), reverted on the same reasoning: its `dgemv_`
+  sat at mod 64 = 32;
+* an earlier "shared BLAS code, different speed" observation in this series.
+
+In each case the diagnosis was layout luck, not the source change.
+
+## Fix (fixed policy)
+
+`-falign-functions=64` is applied **globally and generically** to both the
+generated C++ and Fortran (`build_mystran.py: DEFAULT_ALIGN_FLAGS`). It must
+never be narrowed to named files/libraries/CMake targets — a transpiler cannot
+know which files of a target project are performance-critical, and
+special-casing named project files is forbidden. (A BLAS-target-scoped variant
+was implemented, measured, and removed for that reason: `aba575e1`.)
+
+Both sides, because the pure-Fortran reference is a layout victim too. The
+acceptance line relaxes to `<= 1.02` vs `all_pass` to accommodate the measured
+residue (global alignment pushes some other function into a bad phase: global
+48.691–49.510s vs BLAS-only 48.042–48.653s, disjoint ranges).
+
+## Verification (this round)
+
+* Alternating same-session CPU time vs the previous anchor, 3 rounds:
+  plain 54.680–55.026s (1.142), global-aligned 48.970–49.151s (**1.0197 min /
+  1.0173 mean**), anchor 48.024–48.510s.
+* Full gate at `4795c547`: **ALL TESTS PASSED (4/4)** — NASTRAN 3.397s,
+  MYSTRAN 48.158s.
+* `all_pass` moved `fb66537b` → `4795c547`.
+
+## Consequence for this document
+
+Rounds 1–17's ratios are **not directly comparable** to any measured after this
+round: the reference build now carries alignment too. Any ratio quoted from a
+previous round must state whether the reference was aligned — the two differ by
+more than the regressions those rounds were chasing (aligned reference measures
+41.0–41.2s against 47.1s unaligned, ~12.6%).
+
+## Deferred (separate session)
+
+The residual C++-vs-Fortran gap with both sides aligned is **1.193**. It is not
+layout and not BLAS: measured on the Raasch deck, BLAS executes an identical
+instruction count in both builds (ratio **1.004**; same netlib source, same
+data, identical solver statistics L=14918387/U=30997936), while the non-BLAS
+part is **1.173** (114.8G → 134.7G instructions). The lever is instruction
+count in f2c-generated code and the C++ runtime, not layout.

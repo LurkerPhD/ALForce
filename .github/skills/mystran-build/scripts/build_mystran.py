@@ -201,7 +201,8 @@ def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
 
 def _ensure_overlay(build_dir: Path,
                      cpp_candidates: Path | None = None,
-                     extra_cxx_flags: str = '') -> Path:
+                     extra_cxx_flags: str = '',
+                     extra_blas_flags: str = '') -> Path:
     """Create overlay dir under build_dir if it doesn't exist."""
     overlay_dir = build_dir / 'src_overlay'
     if overlay_dir.exists():
@@ -298,6 +299,30 @@ def _ensure_overlay(build_dir: Path,
             'target_compile_options(mystran PRIVATE\n'
             f'  "$<$<COMPILE_LANGUAGE:CXX>:{extra_cxx_flags}>")\n')
         _info(f"extra C++ flags: {extra_cxx_flags}")
+    # Scoped alternative to --extra-fflags: pin only the embedded BLAS.
+    #
+    # The options MUST go on the OBJECT libraries, not on the ``blas`` library
+    # that name-aliases them.  ``add_library(${BLASLIB} $<TARGET_OBJECTS:...>)``
+    # only aggregates already-compiled objects; it compiles no source, so
+    # ``target_compile_options(blas ...)`` silently changes nothing.  The
+    # compile units are ``${BLASLIB}_obj`` — see
+    # BLAS/SRC/CMakeLists.txt:121 add_library(${BLASLIB}_obj OBJECT ${SOURCES}),
+    # with the 64-bit variant at :128.  Same trap family as
+    # --cpp-candidates-without---f2c-state: it fails quietly.
+    #
+    # This text is appended AFTER add_subdirectory(.../lapack) in the MYSTRAN
+    # CMakeLists, so the targets already exist at configure time.
+    if extra_blas_flags:
+        cmake_text = cmake_text.rstrip() + (
+            '\n\n'
+            '# Scoped layout options for the embedded BLAS only (see the\n'
+            '# build script for why these are OBJECT libraries).\n'
+            'foreach(_t blas_obj blas_64_obj lapack_obj lapack_64_obj)\n'
+            '  if(TARGET ${_t})\n'
+            f'    target_compile_options(${{_t}} PRIVATE {extra_blas_flags})\n'
+            '  endif()\n'
+            'endforeach()\n')
+        _info(f"extra BLAS-only flags: {extra_blas_flags}")
     cmake_path.write_text(cmake_text)
 
     return overlay_dir
@@ -549,7 +574,8 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  cpp_candidates_dir: Path | None = None,
                  prev_converted: set[str] | None = None,
                  extra_cxx_flags: str = '',
-                 extra_fflags: str = '') -> tuple[bool, str]:
+                 extra_fflags: str = '',
+                 extra_blas_flags: str = '') -> tuple[bool, str]:
     """Mixed Fortran/C++ build with incremental overlay updates."""
     stem_status = f2c_state.get('stem_status', {})
     pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
@@ -561,7 +587,7 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
         build_dir.mkdir(parents=True, exist_ok=True)
         _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
         overlay_dir = _ensure_overlay(build_dir, cpp_candidates,
-                                  extra_cxx_flags)
+                                      extra_cxx_flags, extra_blas_flags)
         for stem in pass_wip:
             _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
         return _cmake_build(overlay_dir, build_dir, jobs,
@@ -572,7 +598,7 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
     _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
     overlay_existed = (build_dir / 'src_overlay').exists()
     overlay_dir = _ensure_overlay(build_dir, cpp_candidates,
-                                  extra_cxx_flags)
+                                  extra_cxx_flags, extra_blas_flags)
     need_reconfigure = False
 
     # find_bad_apples changes the temporary PASS set between batches, but
@@ -670,6 +696,12 @@ def main():
                              "is a separate subproject: only a global flag "
                              "reaches dgemv_/dtrsv_, which is where the "
                              "code-layout effect was measured.")
+    parser.add_argument("--extra-blas-flags", default="",
+                        help="extra options for the embedded BLAS/LAPACK "
+                             "OBJECT libraries only (blas_obj/lapack_obj). "
+                             "Scoped alternative to --extra-fflags, for "
+                             "pinning just the routines that dominate the "
+                             "code-layout effect (dgemv_/dtrsv_).")
     parser.add_argument("--extra-cxx-flags", default="",
                         help="extra options for the generated C++ TUs only "
                              "(language-guarded, so bundled C sources are "
@@ -702,7 +734,8 @@ def main():
                              clean=args.clean, incremental=args.incremental,
                              cpp_candidates_dir=args.cpp_candidates,
                              extra_cxx_flags=args.extra_cxx_flags,
-                             extra_fflags=args.extra_fflags)
+                             extra_fflags=args.extra_fflags,
+                             extra_blas_flags=args.extra_blas_flags)
     else:
         fflags, _ = _get_flags(args.mode)
         ok, _ = _build_fort(build_dir, args.jobs, fflags, clean=args.clean)

@@ -360,7 +360,8 @@ def manual_diff(plan: dict, proj: str) -> Path | None:
 
 def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
           mode: str = 'release', clean: bool = True,
-          extra_cxx_flags: str = '', extra_fflags: str = '') -> Path:
+          extra_cxx_flags: str = '', extra_fflags: str = '',
+          extra_blas_flags: str = '') -> Path:
     """Build *proj* from the materialized scratch tree; return the binary."""
     if proj not in plan['projects']:
         _fail(f'archive has no {proj} sources (has: '
@@ -376,10 +377,16 @@ def build(plan: dict, proj: str = 'mystran', jobs: int | None = None,
            '--project-root', plan['scratch'],
            '--f2c-state', p['f2c_state'],
            '--cpp-candidates', p['cpp_candidates']]
+    # ``--flag=value``, never ``--flag value``: these values start with a dash
+    # (``-falign-functions=64``), and argparse reads a following ``-x`` token as
+    # another option and aborts with "expected one argument".  A build that
+    # fails this way looks like a build problem, not a quoting problem.
     if extra_cxx_flags:
-        cmd += ['--extra-cxx-flags', extra_cxx_flags]
+        cmd.append(f'--extra-cxx-flags={extra_cxx_flags}')
     if extra_fflags:
-        cmd += ['--extra-fflags', extra_fflags]
+        cmd.append(f'--extra-fflags={extra_fflags}')
+    if extra_blas_flags:
+        cmd.append(f'--extra-blas-flags={extra_blas_flags}')
     if clean:
         cmd.append('--clean')
     print('build:', ' '.join(cmd))
@@ -448,6 +455,10 @@ def main() -> int:
                    help='print one generated file from the archive')
     g.add_argument('--list', action='store_true', help='list archives')
 
+    ap.add_argument('--extra-blas-flags', default='',
+                    help='extra options for the embedded BLAS/LAPACK object '
+                         'libraries only (blas_obj/lapack_obj) — the scoped '
+                         'form of --extra-fflags.')
     ap.add_argument('--extra-fflags', default='',
                     help='extra options for Fortran compilation, applied '
                          'globally on the Fortran side (dgemv_/dtrsv_ live in '
@@ -503,7 +514,8 @@ def main() -> int:
 
     exe = build(plan, args.project, args.jobs, args.mode, clean=True,
                 extra_cxx_flags=args.extra_cxx_flags,
-                extra_fflags=args.extra_fflags)
+                extra_fflags=args.extra_fflags,
+                extra_blas_flags=args.extra_blas_flags)
     print(f'\nbuilt: {exe}')
     if args.verify:
         verify(plan, exe, args.project)

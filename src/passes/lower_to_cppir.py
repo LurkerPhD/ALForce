@@ -3178,45 +3178,10 @@ class LowerToCppIRPass(Pass):
                 elif self._is_decl_lowering_companion(s, decl_names):
                     pass
                 elif not isinstance(s, CppVarDecl):
-                    # A plain assignment writes exactly its own target, and
-                    # a declaration's entry-time re-seed writes only itself.
-                    # Charging an assignment to EVERY tracked variable would
-                    # let one such statement (e.g. `name = "BD_MAT8"`, whose
-                    # target is a body-declared object rather than a SAVE
-                    # one) poison the dedup for all the others.
-                    _tgt = self._assigned_target_name(eo)
-                    if _tgt is not None:
-                        written.add(_tgt)
-                    else:
-                        written.update(save_vars_with_init)
+                    written.update(save_vars_with_init)
                 new_body.append(s)
         body = new_body
         return body
-
-    @staticmethod
-    def _assigned_target_name(eo) -> Optional[str]:
-        """The single variable an assignment statement writes, else None.
-
-        ``x = ...`` and ``x(i) = ...`` write exactly ``x`` (array-element
-        writes included — this unit's declaration is the only storage the
-        name can bind to).  Anything else — a call, a READ, control flow —
-        returns None, meaning the statement's write set is unknown.
-        """
-        from src.cpp_ir.expressions import CppFunctionCall as _Call
-        from src.cpp_ir.expressions import (CppArrayRef as _ArrRef,
-                                           CppFortranArrayRef as _FArrRef)
-        from src.cpp_ir.transform import _ASSIGN_OP
-        if not isinstance(eo, CppBinaryOp) or eo.op != _ASSIGN_OP:
-            return None
-        left = getattr(eo, 'left', None)
-        if isinstance(left, CppVariableRef):
-            return left.name.lower()
-        for ref in (_ArrRef, _FArrRef, _Call):
-            if isinstance(left, ref):
-                _n = getattr(left, 'name', None)
-                if _n:
-                    return str(_n).lower()
-        return None
 
     @staticmethod
     def _is_decl_lowering_companion(stmt, decl_names) -> bool:

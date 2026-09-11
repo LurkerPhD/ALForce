@@ -2478,18 +2478,25 @@ class LowerToCppIRPass(Pass):
                     eo = getattr(s, 'expr_obj', None)
                     if isinstance(eo, CppF2CCommonBind):
                         continue
-                    if (isinstance(eo, CppMethodCall)
-                            and eo.method in ("resize", "resize_each")
-                            and isinstance(getattr(eo, 'target', None),
-                                           CppVariableRef)
-                            and eo.target.name.lower() in body_decl_names):
+                    if self._is_decl_lowering_companion(s, body_decl_names):
                         continue  # declaration-lowering companion initializer
                     if (isinstance(eo, CppBinaryOp)
                             and eo.op == _assign_op
                             and isinstance(getattr(eo, 'left', None),
-                                           CppVariableRef)
-                            and eo.left.name.lower() not in body_decl_names):
-                        continue  # initializer for body-external storage
+                                           CppVariableRef)):
+                        # A declaration's initializer, wherever its storage
+                        # lives: a SAVE'd local hoisted to file scope (removed
+                        # declaration, `name = "HELLO"` left in place), a
+                        # COMMON member, or a body-declared object whose
+                        # automatic storage re-initializes on every entry
+                        # (`CHARACTER(LEN=n) :: name` with DATA — gfortran
+                        # -fno-automatic does NOT SAVE automatic-length
+                        # objects, so its re-seed is required).  None of them
+                        # is executable code: the prologue has no executable
+                        # statement that could reference the lambdas, so
+                        # scanning past them only ever moves the insertion
+                        # point later, which is safe.
+                        continue  # declaration initializer / prologue assign
                 break
             body = body[:insert_pos] + contains_lambdas + body[insert_pos:]
 
@@ -3076,6 +3083,12 @@ class LowerToCppIRPass(Pass):
         # the initial state and must be kept.  Regular runtime assignments
         # like `num = num + 1` never match.
         from src.cpp_ir.transform import _ASSIGN_OP
+        # Every object this body declares — the companion/assignment rules
+        # below are stated in terms of "targets a name declared in this
+        # body", which is what makes a statement prologue rather than
+        # executable code.
+        decl_names = {s.name.lower() for s in body
+                      if isinstance(s, CppVarDecl)}
         written: set = set()
         new_body = []
         for s in body:
@@ -3148,11 +3161,95 @@ class LowerToCppIRPass(Pass):
                         _bname = s.internal_file.split("(")[0].strip().lower()
                         if _bname in save_vars_with_init:
                             written.add(_bname)
+                # A statement that may write an init variable (call, control
+                # flow, READ, ...) disqualifies it from further dedup.
+                # Internal-file WRITE (WRITE(buf, ...)) writes its target
+                # variable; external WRITE is read-only.  A DECLARATION or a
+                # declaration's own lowering companion (a `resize`/
+                # `resize_each`/`set_lbound` method call on one of this
+                # unit's declared objects) writes nothing else: it is part
+                # of the prologue, not executable code.  Treating it as an
+                # opaque write would poison the whole dedup for the unit —
+                # every SAVE variable's entry-time re-seed then survives and
+                # the object is reset on every call
+                # (gap_save_reseed_after_lowering_companion; in MYSTRAN's
+                # BD_MAT8 the surviving `subr_name = "BD_MAT8"` also broke
+                # the CONTAINS lambda insertion scan).
+                elif self._is_decl_lowering_companion(s, decl_names):
+                    pass
                 elif not isinstance(s, CppVarDecl):
-                    written.update(save_vars_with_init)
+                    # A plain assignment writes exactly its own target, and
+                    # a declaration's entry-time re-seed writes only itself.
+                    # Charging an assignment to EVERY tracked variable would
+                    # let one such statement (e.g. `name = "BD_MAT8"`, whose
+                    # target is a body-declared object rather than a SAVE
+                    # one) poison the dedup for all the others.
+                    _tgt = self._assigned_target_name(eo)
+                    if _tgt is not None:
+                        written.add(_tgt)
+                    else:
+                        written.update(save_vars_with_init)
                 new_body.append(s)
         body = new_body
         return body
+
+    @staticmethod
+    def _assigned_target_name(eo) -> Optional[str]:
+        """The single variable an assignment statement writes, else None.
+
+        ``x = ...`` and ``x(i) = ...`` write exactly ``x`` (array-element
+        writes included — this unit's declaration is the only storage the
+        name can bind to).  Anything else — a call, a READ, control flow —
+        returns None, meaning the statement's write set is unknown.
+        """
+        from src.cpp_ir.expressions import CppFunctionCall as _Call
+        from src.cpp_ir.expressions import (CppArrayRef as _ArrRef,
+                                           CppFortranArrayRef as _FArrRef)
+        from src.cpp_ir.transform import _ASSIGN_OP
+        if not isinstance(eo, CppBinaryOp) or eo.op != _ASSIGN_OP:
+            return None
+        left = getattr(eo, 'left', None)
+        if isinstance(left, CppVariableRef):
+            return left.name.lower()
+        for ref in (_ArrRef, _FArrRef, _Call):
+            if isinstance(left, ref):
+                _n = getattr(left, 'name', None)
+                if _n:
+                    return str(_n).lower()
+        return None
+
+    @staticmethod
+    def _is_decl_lowering_companion(stmt, decl_names) -> bool:
+        """True for a statement that belongs to a declaration's prologue.
+
+        A declaration is not always a single statement: lowering emits
+        companion statements that fix up run-time properties of the object
+        it introduces —
+
+          * ``v.resize(<len>)`` / ``v.resize_each(<len>)`` — the length of
+            an automatic-length ``CHARACTER`` object, fixed at procedure
+            entry;
+          * ``v.set_lbound(<dim>, <lb>)`` — a non-default lower bound.
+
+        Each targets an object DECLARED IN THIS BODY (that is what makes it
+        a companion rather than a real call) and mutates only that object.
+        Two consumers need exactly this notion and must agree on it: the
+        SAVE redundant-assignment dedup (such a statement does not write
+        any other variable, so it must not poison the dedup) and the
+        CONTAINS lambda insertion scan (the lambda must be placed after the
+        whole prologue, companions included, or the host objects the lambda
+        captures are not yet declared).
+        """
+        from src.cpp_ir.expressions import CppVariableRef as _VarRef
+        if not isinstance(stmt, CppExprStmt):
+            return False
+        eo = getattr(stmt, 'expr_obj', None)
+        if not isinstance(eo, CppMethodCall):
+            return False
+        target = getattr(eo, 'target', None)
+        if not isinstance(target, _VarRef):
+            return False
+        return target.name.lower() in decl_names
 
     def _unit_common_exclusions(self, hu, ctx, is_prog, is_mod):
         """COMMON member/block names + BLOCK DATA vars excluded from binding."""

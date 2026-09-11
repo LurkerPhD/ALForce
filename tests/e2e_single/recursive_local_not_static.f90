@@ -9,7 +9,16 @@
 !
 ! So a recursive local that deepf2c staticised would be a single shared
 ! object: the recursive call would clobber the caller's value and the result
-! would be silently wrong (here FIB(15) would not be 610).
+! would be silently wrong.
+!
+! SENSITIVITY (verified by deliberately staticising the generated locals):
+!   staticised:  SUMSQ(10)=385  FIB(15)=8      <- WRONG
+!   correct:     SUMSQ(10)=385  FIB(15)=610
+! FIB is the case that carries this test.  SUMSQ stays correct even when
+! staticised, because its recursion writes TMP and reads it back with no
+! intervening recursive call; FIB's two calls (A = FIB(N-1); B = FIB(N-2))
+! make the second clobber the first.  Keep FIB -- dropping it would leave a
+! test that passes either way.
       PROGRAM RECURSIVE_LOCAL_NOT_STATIC
       IMPLICIT NONE
       INTEGER R

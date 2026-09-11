@@ -1278,20 +1278,16 @@ class LowerToCppIRPass(Pass):
             decls.append(CppVarDecl(
                 name=pcpp_name if pcpp_name else pname,
                 type=emit_type,
+                # A bare `constexpr`, deliberately NOT `static constexpr`.
+                # Adding static storage duration looks equivalent (and makes
+                # the address a link-time constant, matching gfortran's
+                # .rodata PARAMETER), but measured on MYSTRAN it costs ~11%:
+                # the object moves into .rodata, and with an instruction
+                # stream that is otherwise IDENTICAL (43.37G vs 43.38G) the
+                # only effect is layout — L1-dcache-load-misses rise 15%.
+                # `constexpr` alone already gives the semantics that matter
+                # (compile-time value, unmodifiable, folds at every use).
                 is_constexpr=_ce,
-                is_static=_ce,
-                # STATIC storage duration, deliberately.  A bare `constexpr`
-                # local has AUTOMATIC storage duration, so taking its address
-                # (the void*-ABI actual `f2c_arg(one)`) materializes a fresh
-                # stack temporary per call — plus stack-alignment and canary
-                # traffic.  Measured cost was ~2% of MYSTRAN's runtime: the
-                # Lanczos inner loop passes `one` to matmult_sff on every
-                # iteration.  With static storage the address is a link-time
-                # constant (`leaq sym(%rip), %rdi`) — exactly what gfortran
-                # emits for a PARAMETER used by reference (.rodata), while a
-                # VALUE read still folds to the literal.  `constexpr` (not a
-                # mutable `static`) keeps it unmodifiable and constant-folds it
-                # everywhere a value is wanted.
                 init=pinit,
             ))
         return decls

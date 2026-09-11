@@ -191,9 +191,9 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
 def _var_decl_prefix(stmt) -> str:
     """Compute the C++ declaration prefix (constexpr/static/const/extern/alignas).
 
-    ``static`` precedes ``constexpr`` — the storage-class specifier comes
-    before the decl-specifier in C++ (``static constexpr int x``; the reverse
-    order does not compile).
+    When both are present, ``static`` is emitted first: the storage-class
+    specifier precedes the decl-specifier in C++ (``static constexpr int x``;
+    the reverse order does not compile).
     """
     prefix = ""
     if stmt.is_static:

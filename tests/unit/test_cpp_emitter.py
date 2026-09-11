@@ -336,25 +336,15 @@ class TestCppEmitterClass:
         assert "#pragma once" in hdr or "T_H" in hdr
 
 
-# ── PARAMETER storage-class ordering ─────────────────────────────
+# ── Declaration prefix (storage-class / decl-specifier order) ────
 
-class TestParameterDeclPrefix:
-    """A program-unit PARAMETER emits as a function-local ``static constexpr``.
+class TestVarDeclPrefix:
+    """``static`` and ``constexpr`` combine in exactly one valid order.
 
-    Both halves of that spelling are load-bearing, so each gets a test:
-
-    ``constexpr`` — the value must stay a compile-time constant (it folds at
-    every use, and it cannot be assigned).
-
-    ``static`` — a BARE local ``constexpr`` has AUTOMATIC storage duration.
-    Fortran's PARAMETER has no storage at all, so the only reason a storage
-    duration enters the picture is that the value is passed BY REFERENCE
-    (the void*-ABI actual ``f2c_arg(one)``).  Taking the address of an
-    automatic object forces the compiler to materialize a fresh stack
-    temporary per call, while gfortran passes the address of one read-only
-    ``.rodata`` object (``leaq .LC0(%rip), %rdi`` + tail call).  Measured
-    cost of getting this wrong: ~2% of MYSTRAN's runtime, because the
-    ARPACK Lanczos inner loop passes ``one`` on every iteration.
+    The storage-class specifier precedes the decl-specifier in C++, so
+    ``static constexpr int k`` compiles and ``constexpr static int k`` does
+    not.  This is a general emitter contract — it is what lets a caller set
+    both flags when a declaration genuinely needs both.
     """
 
     def _decl(self, **kw):
@@ -370,27 +360,23 @@ class TestParameterDeclPrefix:
                 return line.strip()
         raise AssertionError(f"no decl line emitted in:\n{cpp}")
 
-    def test_parameter_is_static_constexpr(self):
+    def test_static_precedes_constexpr(self):
         line = self._first_body_line(self._decl(is_constexpr=True,
                                                 is_static=True))
         assert line.startswith("static constexpr ")
-
-    def test_static_precedes_constexpr(self):
-        # Storage-class specifier comes before the decl-specifier; the
-        # reverse order (`constexpr static int`) is not valid C++.
-        line = self._first_body_line(self._decl(is_constexpr=True,
-                                                is_static=True))
         assert line.index("static") < line.index("constexpr")
 
-    def test_bare_constexpr_is_still_constexpr(self):
-        # A constexpr WITHOUT static must not silently grow one: the name is
-        # only spelled `static` where the caller asked for static storage.
+    def test_bare_constexpr_does_not_grow_static(self):
+        # The emitter must not invent storage duration the caller did not
+        # ask for.  A program-unit PARAMETER is emitted as a BARE local
+        # `constexpr`: measured on MYSTRAN, adding `static` (which moves the
+        # constant into .rodata) costs ~11% with an otherwise identical
+        # instruction stream — L1-dcache-load-misses rise 15%.
         line = self._first_body_line(self._decl(is_constexpr=True))
         assert not line.startswith("static")
 
     def test_constexpr_does_not_double_emit_const(self):
-        # `constexpr` implies `const`; emitting both is redundant.  The only
-        # "const" in the line is the one inside "constexpr".
+        # `constexpr` implies `const`; the only "const" is inside "constexpr".
         line = self._first_body_line(self._decl(is_constexpr=True,
                                                 is_static=True, is_const=True))
         assert line.count("const") == 1

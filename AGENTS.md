@@ -464,6 +464,80 @@ Full key table and `--agent` semantics → [`docs/scripts.md`](docs/scripts.md#c
 
 Full usage & flags for every script → [`docs/scripts.md`](docs/scripts.md).
 
+### Archiving the complete state of a version
+
+A measured number is uninterpretable without the state that produced it, and
+the build directories are purged by the next run. `scripts_v2/archive_state.py`
+therefore captures **everything** a run consisted of, into
+`benchmarks/history/<stamp>_<rev>[_label]/`:
+
+| Captured | Why it is needed |
+|---|---|
+| binaries (`mystran_curr`, `nastran_curr`, ...) | what was actually measured |
+| `<proj>_cpp_candidates.tar.zst` | the generated C++ — what you diff between revisions |
+| `<proj>_f2c_state.json` | which stems were C++ (full-C++ baseline is 1964 PASS) |
+| `src.tar.zst` | the compiler's `src/`, incl. `runtime/` headers the generated code includes |
+| flags (from the build's `CMakeCache.txt`) | how it was compiled |
+| `uncommitted.diff` | a **dirty** tree's version — it has no commit id at all |
+| `META` | revision, digests, timings, ratios, gate verdict |
+
+`cpp_candidates` + `src` are together *sufficient* for a full-C++ build:
+`scripts_v2/rebuild_from_archive.py` reconstructs one in a scratch tree.
+
+```bash
+python3 scripts_v2/archive_state.py                  # after a gate run (the gate does this)
+python3 scripts_v2/archive_state.py --list           # timings index
+python3 scripts_v2/archive_state.py --list-sources   # what each archive holds
+python3 scripts_v2/archive_state.py --prune-behind all_pass   # drop superseded archives
+```
+
+### Building a version that is not the current tree — the only allowed way
+
+**With `rebuild_from_archive.py` available, writing any manual/ad-hoc build
+script is forbidden.** Three jobs, one tool:
+
+```bash
+# 1. inspect a version's sources
+python3 scripts_v2/rebuild_from_archive.py --list
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --cat EMG4/MITC4.cpp
+python3 scripts_v2/rebuild_from_archive.py --diff <revA> <revB> [--full]
+
+# 2. reproduce a version, quickly and identically
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> [--verify]
+
+# 3. try a temporary manual edit to the generated C++, then build it
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --extract-only
+$EDITOR /tmp/f2c_rebuild/cc/mystran/<subdir>/<STEM>.cpp
+python3 scripts_v2/rebuild_from_archive.py --rev <rev> --build-only
+```
+
+Job 3 is the supported substitute for every hand-rolled build: the scratch
+tree persists, `--build-only` reuses it so edits survive, and the diff against
+the archive is written to `<scratch>/manual.diff` so a temporary version — a
+version with no commit id — stays recoverable. Use `--reset` to discard edits.
+
+Three rules these tools enforce, each learned from a silent failure:
+
+* **Content, not revision, decides identity.** Every archive is addressed by a
+  digest of the generated tree and of `src/`. A revision is not enough: a
+  dirty tree has no revision at all. Materialization re-extracts and re-checks
+  the digests, so an archive that is not a faithful copy fails loudly.
+* **A build must not silently use the main tree's runtime.** The build script
+  derives its runtime include path from its own location, so
+  `build_mystran.py --project-root <dir>` exists to repoint it. Without it a
+  build outside the checkout compiles against this checkout's `src/` and the
+  result is *not* the archived binary.
+* **`--cpp-candidates` only takes effect together with `--f2c-state`.** Given
+  alone, `main()` takes the pure-Fortran path and produces a plausible
+  pure-Fortran binary with no error. Likewise the generated tree must be in
+  subdirectory layout, not flat, or every stem logs "*.cpp not found" and
+  silently falls back to Fortran. Verify a rebuilt binary by size (~21MB C++
+  vs ~6MB Fortran) and `nm -C | grep -c 'f2c::'`, never by "it built".
+
+Sanity check that the whole chain is honest: a rebuild of an archived
+revision reproduces the archived binary — `edd_loop` reports `build hash:
+<sha>` and it matches `mystran_sha` in `benchmarks/history/index.tsv`.
+
 ## 📖 Project Reference
 
 ### Most Common Commands

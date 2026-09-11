@@ -229,6 +229,33 @@ would have caught it.
 - "I think" is not acceptable — show output, logs, or test results.
 - If you cannot test, say so explicitly and explain why.
 
+### No Root-Cause Claim Without a Minimal Reproduction
+
+**This applies to EVERY class of problem — conversion, build, correctness, and
+performance alike. There is no exception for "it's obviously the overhead of X".**
+
+A stated cause is a conclusion, and a conclusion requires a minimal reproduction
+case that demonstrates the mechanism. A plausible story about the code is not
+evidence, and neither is correlation:
+
+- **A measured difference is not a cause.** An A/B ratio proves the difference is
+  REAL; it never says WHY. Reporting "X is slower" is a measurement; reporting "X is
+  slower because of Y" is a claim, and it needs a reduction that shows Y.
+- **A count that cannot account for the magnitude is not a cause.** "There are N more
+  guard checks" does not explain a 17% regression unless N × per-check-cost ≈ 17%.
+  Do the arithmetic before believing the story — and if it does not add up, the story
+  is wrong, not the measurement.
+- **Code that "looks like" the cause is not a cause.** Being able to point at the
+  diff is the beginning of the investigation, not the end of it.
+
+Until a minimal reproduction exists, the only permitted output is the measured fact
+plus the next experiment. Never the explanation. If a claim was already stated
+without one, retract it explicitly and say so.
+
+Performance work additionally requires: an isolated micro-benchmark that reproduces
+the effect with the same direction and roughly the same magnitude, plus the full-corpus
+A/B to confirm the fix moves the real number.
+
 ### Never Assume Generated Code Is Stale
 
 **Check timestamps before claiming code is outdated.** The pipeline (`scripts_v2/run_pipeline.py`) and edd loop (`scripts_v2/edd_loop.py`) regenerate `.cpp`/`.h` files into `cpp_candidates/` whenever `src/` changes. If `cpp_candidates/<stem>.cpp` is **newer** than all files in `src/`, the generated code is current — do NOT suggest re-running the pipeline.
@@ -436,6 +463,170 @@ Full key table and `--agent` semantics → [`docs/scripts.md`](docs/scripts.md#c
 **Testing rule (hard):** Never write a self-made script to run tests (batch convert/compile/diff loops are forbidden). All test verification — single test or subset — MUST go through `python3 scripts_v2/test.py` (use `--filter` / positional names / `--fc` / `-i` to scope it). Manual compile-and-run of generated code is allowed only as an intermediate diagnostic, never as the regression gate.
 
 Full usage & flags for every script → [`docs/scripts.md`](docs/scripts.md).
+
+## 📖 Project Reference
+
+### Most Common Commands
+
+| Task | Command |
+|------|---------|
+| Full regression test | `python3 scripts_v2/test.py run` |
+| 4-byte only | `python3 scripts_v2/test.py run -i 4` |
+| 8-byte only | `python3 scripts_v2/test.py run -i 8` |
+| Run + generate todo_v2.yml | `python3 scripts_v2/test.py update` |
+| Summarize saved results | `python3 scripts_v2/test.py report` |
+| Single test | `python3 scripts_v2/test.py run <test_name>` |
+| Filter tests by name | `python3 scripts_v2/test.py run --filter <substring>` |
+| Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
+| Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
+| EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd` |
+| Benchmark NASTRAN | `python3 .github/skills/nastran95-benchmark/scripts/benchmark.py -x <nastran_exe>` |
+| Auto-TDD loop | `python3 scripts_v2/tdd_loop.py` (backend from `config.json["agent"]`) |
+
+> **⚠️ 关于 `-i`：** `-i 4` = 只跑 4-byte 整数。并行度没有开关 —— `test.py` 恒用全部逻辑核。
+
+### Compiler & Build Flags
+
+- Default: all 4 configs (ifort+gfortran × i4+i8); filter via `--fc` / `-i`
+- Default C++ compiler: **g++**
+- Cached Fortran outputs: `tests/cache/<name>_ifort_i4.txt`, `tests/cache/<name>_gfortran_i8.txt`, etc.
+
+### Pipeline
+
+```
+discover → survey → preproc → parse → fallback → analyze → transform →
+generate → package
+```
+
+The transform stage runs the canonical 38-pass pipeline
+(`src/passes/pipeline_def.py`). Pipeline intermediates use `__type__`
+discriminator JSON with `NodeType` integer enum. JSON intermediates are
+incremental — resume from any step.
+
+### Source Tree
+
+```
+src/
+├── ast_nodes.py        @dataclass AST nodes, NodeType enum, intrinsic table
+├── intrinsics.py       Fortran→C++ runtime function mapping (single source)
+├── pipeline.py         Pipeline orchestrator
+├── pipeline_utils.py   Shared utilities
+├── lexer/              Dual-mode: fixed-format (.f) / free-format (.f90)
+├── parser/             Recursive-descent + Pratt expression parser
+├── hir/                Typed HIR nodes (HirUnit, HirStmt, HirExpr, HirSymbol)
+├── cpp_ir/             CppIR nodes, expressions, types, emitter, analysis
+├── passes/             Analysis/lowering passes (1 file per pass)
+│   └── pipeline_def.py Canonical pipeline — single source of truth
+├── lowering/           HIR→CppIR lowering, by domain:
+│   ├── expr_hir.py     HIR expression → CppExpression
+│   ├── stmt_hir.py     HIR statement → CppStatement
+│   ├── call_hir.py     HIR call → CppStatement (ABI wrapping)
+│   ├── decl_hir.py     Implicit declaration generation
+│   ├── common_hir.py   COMMON block bindings
+│   ├── io_hir.py       I/O → CppWriteStmt / CppReadStmt
+│   ├── equiv_hir.py    EQUIVALENCE alias generation
+│   └── entry_hir.py    ENTRY point lowering
+├── abi/                ABI adaptation (calling conventions, name mangling)
+├── runtime/            Header-only C++ runtime (incl. Eigen3)
+└── steps/              S1–S7 pipeline step scripts
+
+scripts_v2/
+├── run_pipeline.py     Pipeline entry point
+├── test.py             Test runner v2
+├── tdd_loop.py         TDD repair loop
+├── edd_loop.py         EDD loop engine (1-by-1 incremental replacement)
+└── build_nastran_manual.sh  Pure-Fortran NASTRAN build
+
+tests/                  900+ test cases (.f/.f90 files + multi-file dirs)
+├── e2e_single/         Single-file tests
+├── e2e_multi/          Multi-file tests
+├── unit/               Python unit tests
+├── cmake/              CMake modules + diff scripts
+└── blacklist.json      Known unsupported patterns (do NOT fix — user-controlled)
+```
+
+### Runtime Library (header-only)
+
+| Header | Purpose |
+|--------|---------|
+| `common.h` | Type aliases (`f2c_integer`, `f2c_real`), platform macros |
+| `fortran_string.h` | Fixed-length `f2c_string<N>`, space padding, 1-based slicing |
+| `intrinsics.h` | SIGN, DIM, MOD, MODULO, NINT, AINT, etc. |
+| `array.h` / `array_v2.h` | Multi-dimensional arrays, column-major, 1-based |
+| `common_manager.h` | COMMON block memory |
+| `unit_manager.h` | I/O unit management |
+| `write.h` / `stop.h` / `io.h` | I/O statement implementations |
+| `eigen3/` | Bundled Eigen3 for linear algebra |
+
+### Test System
+
+- **CMake-based**: `tests/CMakeLists.txt` auto-globs `.f`/`.f90`
+- **3 targets per test**: Fortran exe, f2c convert, C++ exe
+- **Diff via CTest**: `scripts_v2/util/f2c_diff.py` compares stdout character-for-character
+- **Fortran output cache**: `tests/cache/<name>_{FC}_{mode}.txt` (git-managed)
+- **Multi-file tests**: subdirectories with own `CMakeLists.txt` + `f2c_convert.txt`
+- **Gap tests**: `gap_*.f` are known-unsupported patterns — do not fix them
+- **Blacklist**: `tests/blacklist.json` — never modify (user-controlled)
+
+### NASTRAN-95 Integration
+
+```
+target_dir/
+├── f2c_state.json      System state — NEVER manually edit (only edd_loop.py writes this)
+├── curr/               Current mixed build
+├── latest/             Last known-good (renamed from curr on PASS)
+├── cpp_candidates/     deepf2c-generated .cpp/.h files
+└── f2c_log/            Build logs per stem
+```
+
+### 🔁 EDD Three-Layer Pipeline
+
+```
+Error Production (edd-loop)  →  Gap Extraction (f2c-error-to-test)  →  TDD Fix (deepf2c-tdd)
+(outer loop: 1-by-1             (bridge: isolate minimal test       (inner loop: fix src/ via TDD,
+ replacement on real project,    case, produces tests/gap_*.f)        full regression)
+ verified by build+benchmark,
+ never modifies src/)
+```
+
+1. **`edd-loop` (Error Production)** (`edd_loop.py`) — production-driven incremental replacement; verifies each stem via build + benchmark. Never modifies `src/`.
+2. **`f2c-error-to-test` (Gap Extraction)** — isolates a failing pattern into a minimal `tests/gap_*.f`. Commits the test case. Never modifies `src/`.
+3. **`deepf2c-tdd` (TDD Fix)** (`tdd_loop.py`) — picks the first failing entry from `todo_v2.yml`, fixes `src/`, runs full regression, commits. Only modifies `src/`.
+
+Each layer has its own skill definition in `.github/skills/`.
+
+### NASTRAN Benchmark Criterion
+
+The NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
+Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
+
+### Bilingual Convention
+
+- Python/C++ comments: English
+- Problem descriptions / spec docs: Chinese
+- Git commits: English (with `Co-Authored-By: Claude Code <noreply@anthropic.com>`)
+- Test `.f`/`.f90` files: Fortran
+
+### O1 Optimization Roadmap
+
+[`ROADMAP.md`](ROADMAP.md) defines an O1 pipeline performing 11 "safe equivalent
+transformations" at the AST level (no CFG construction). O1c must operate on the
+pass pipeline — never bypass the existing lowering structure. Not yet implemented.
+
+### Documentation Index
+
+| File | Content |
+|------|---------|
+| [`README.md`](README.md) | Project overview, quick start, feature summary |
+| [`ROADMAP.md`](ROADMAP.md) | O1 optimization pipeline plan |
+| [`docs/architecture.md`](docs/architecture.md) | Pipeline, source tree, AST node reference, test system |
+| [`docs/project/workflows.md`](docs/project/workflows.md) | TDD / EDD / find_bad_apples 三套流水线的伪代码 + 流程图 |
+| [`docs/codegen.md`](docs/codegen.md) | Code generation conventions |
+| [`docs/compatibility.md`](docs/compatibility.md) | ABI compatibility, compiler differences |
+| [`docs/syntax/`](docs/syntax/) | Per-feature Fortran→C++ mapping documentation |
+| [`docs/reference/pitfalls.md`](docs/reference/pitfalls.md) | Common pitfalls |
+| [`docs/scripts.md`](docs/scripts.md) | Full usage & flags for every script |
+| [`.github/skills/`](.github/skills/) | Skill definitions (EDD layers, code-review, convert, nastran95-build, nastran95-benchmark) |
 
 ---
 

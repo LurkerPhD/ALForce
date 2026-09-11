@@ -1274,10 +1274,24 @@ class LowerToCppIRPass(Pass):
                     is_assumed_size=ptype.is_assumed_size,
                     is_assumed_shape=ptype.is_assumed_shape,
                     view_base=ptype.view_base)
+            _ce = self._param_constexpr_ok(emit_type, pinit)
             decls.append(CppVarDecl(
                 name=pcpp_name if pcpp_name else pname,
                 type=emit_type,
-                is_constexpr=self._param_constexpr_ok(emit_type, pinit),
+                is_constexpr=_ce,
+                is_static=_ce,
+                # STATIC storage duration, deliberately.  A bare `constexpr`
+                # local has AUTOMATIC storage duration, so taking its address
+                # (the void*-ABI actual `f2c_arg(one)`) materializes a fresh
+                # stack temporary per call — plus stack-alignment and canary
+                # traffic.  Measured cost was ~2% of MYSTRAN's runtime: the
+                # Lanczos inner loop passes `one` to matmult_sff on every
+                # iteration.  With static storage the address is a link-time
+                # constant (`leaq sym(%rip), %rdi`) — exactly what gfortran
+                # emits for a PARAMETER used by reference (.rodata), while a
+                # VALUE read still folds to the literal.  `constexpr` (not a
+                # mutable `static`) keeps it unmodifiable and constant-folds it
+                # everywhere a value is wanted.
                 init=pinit,
             ))
         return decls

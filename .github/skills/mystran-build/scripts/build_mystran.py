@@ -200,7 +200,8 @@ def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
 
 
 def _ensure_overlay(build_dir: Path,
-                     cpp_candidates: Path | None = None) -> Path:
+                     cpp_candidates: Path | None = None,
+                     extra_cxx_flags: str = '') -> Path:
     """Create overlay dir under build_dir if it doesn't exist."""
     overlay_dir = build_dir / 'src_overlay'
     if overlay_dir.exists():
@@ -285,6 +286,18 @@ def _ensure_overlay(build_dir: Path,
         '# PCH only for the generated C++ TUs (not the bundled C sources)\n'
         'target_precompile_headers(mystran PRIVATE\n'
         f'  "$<$<COMPILE_LANGUAGE:CXX>:{runtime_include}/runtime/common.h>")\n')
+    # Extra C++-only options, opt-in from the command line.  Used to A/B a
+    # code-layout fix: a hot function's performance depends on its 64-byte
+    # address phase (measured — see tests/perf/repro_code_alignment/), so
+    # --extra-cxx-flags=-falign-functions=64 pins every function to a known
+    # phase.  Language-guarded for the same reason the PCH is: mystran also
+    # compiles bundled C sources, and gcc rejects Fortran-only flags there.
+    if extra_cxx_flags:
+        cmake_text = cmake_text.rstrip() + (
+            '\n\n'
+            'target_compile_options(mystran PRIVATE\n'
+            f'  "$<$<COMPILE_LANGUAGE:CXX>:{extra_cxx_flags}>")\n')
+        _info(f"extra C++ flags: {extra_cxx_flags}")
     cmake_path.write_text(cmake_text)
 
     return overlay_dir
@@ -436,7 +449,8 @@ def _restore_overlay_from_source(overlay_dir: Path) -> None:
 # ── CMake build ──────────────────────────────────────────────
 
 def _cmake_build(src_dir: Path, build_dir: Path, jobs: int, mode: str,
-                 reconfigure: bool = False) -> tuple[bool, str]:
+                 reconfigure: bool = False,
+                 extra_fflags: str = '') -> tuple[bool, str]:
     """CMake configure + build. Returns (ok, output)."""
     # relwithdebinfo: -O2/-O3 + -g — 与 Release 同级的优化级别, 附带
     # 调试信息供 perf record 符号化 (timebench 火焰图/热点函数需要)。
@@ -461,6 +475,10 @@ def _cmake_build(src_dir: Path, build_dir: Path, jobs: int, mode: str,
              "-S", str(src_dir), "-B", str(build_out),
              f"-DCMAKE_BUILD_TYPE={build_type}",
              "-DCMAKE_Fortran_FLAGS_RELEASE:STRING=-O3 -U NDEBUG",
+             # Global (not a target option): the embedded BLAS/LAPACK is a
+             # separate subproject, so only a global CMAKE_Fortran_FLAGS
+             # reaches dgemv_/dtrsv_ — the routines a layout fix targets.
+             *([f"-DCMAKE_Fortran_FLAGS={extra_fflags}"] if extra_fflags else []),
              "-DMYSTRAN_BLAS_LAPACK=EMBEDDED",
              "-DUSE_SUPERLU_MT=OFF",
              "-Denable_examples=OFF", "-Denable_tests=OFF"],
@@ -529,7 +547,9 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
                  fflags: str, cxxflags: str,
                  clean: bool, incremental: bool,
                  cpp_candidates_dir: Path | None = None,
-                 prev_converted: set[str] | None = None) -> tuple[bool, str]:
+                 prev_converted: set[str] | None = None,
+                 extra_cxx_flags: str = '',
+                 extra_fflags: str = '') -> tuple[bool, str]:
     """Mixed Fortran/C++ build with incremental overlay updates."""
     stem_status = f2c_state.get('stem_status', {})
     pass_wip = {s for s, st in stem_status.items() if st in ('PASS', 'WIP')}
@@ -540,17 +560,19 @@ def _build_mixed(build_dir: Path, f2c_state: dict, jobs: int,
             shutil.rmtree(build_dir)
         build_dir.mkdir(parents=True, exist_ok=True)
         _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
-        overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
+        overlay_dir = _ensure_overlay(build_dir, cpp_candidates,
+                                  extra_cxx_flags)
         for stem in pass_wip:
             _apply_cpp_replacement(overlay_dir, stem, cpp_candidates)
         return _cmake_build(overlay_dir, build_dir, jobs,
                             _infer_build_type(fflags),
-                            reconfigure=True)
+                            reconfigure=True, extra_fflags=extra_fflags)
 
     build_dir.mkdir(parents=True, exist_ok=True)
     _setup_build_dir(build_dir, cpp_candidates_dir=cpp_candidates_dir)
     overlay_existed = (build_dir / 'src_overlay').exists()
-    overlay_dir = _ensure_overlay(build_dir, cpp_candidates)
+    overlay_dir = _ensure_overlay(build_dir, cpp_candidates,
+                                  extra_cxx_flags)
     need_reconfigure = False
 
     # find_bad_apples changes the temporary PASS set between batches, but
@@ -631,7 +653,42 @@ def main():
                              "partial-conversion copy with only a subset of "
                              "stems as C++ (see edd-error-to-test skill: "
                              "single-stem attribution check).")
+    parser.add_argument("--project-root", type=Path, default=None,
+                        help="treat this directory as the project root, so "
+                             "MYSTRAN sources come from <root>/benchmarks/"
+                             "MYSTRAN and the runtime headers from <root>/src. "
+                             "Required by an archived rebuild "
+                             "(scripts_v2/rebuild_from_archive.py), where the "
+                             "runtime must be the ARCHIVED src/ — without it "
+                             "the include path silently points at this "
+                             "checkout's src/, and the rebuilt binary is not "
+                             "the one that was archived.")
+    parser.add_argument("--extra-fflags", default="",
+                        help="extra options for Fortran compilation, applied "
+                             "GLOBALLY (CMAKE_Fortran_FLAGS).  Global, not a "
+                             "target option, because the embedded BLAS/LAPACK "
+                             "is a separate subproject: only a global flag "
+                             "reaches dgemv_/dtrsv_, which is where the "
+                             "code-layout effect was measured.")
+    parser.add_argument("--extra-cxx-flags", default="",
+                        help="extra options for the generated C++ TUs only "
+                             "(language-guarded, so bundled C sources are "
+                             "unaffected).  Used to A/B a code-layout fix: a "
+                             "hot function's speed depends on its 64-byte "
+                             "address phase (see "
+                             "tests/perf/repro_code_alignment/), so "
+                             "--extra-cxx-flags=-falign-functions=64 pins "
+                             "every function to a known phase.")
     args = parser.parse_args()
+
+    # Rebind the module-level roots BEFORE anything reads them, so an isolated
+    # rebuild compiles against its own MYSTRAN sources and runtime.
+    if args.project_root:
+        global PROJECT_ROOT, MYSTRAN_ROOT, RUNTIME_DIR
+        PROJECT_ROOT = args.project_root.resolve()
+        MYSTRAN_ROOT = PROJECT_ROOT / "benchmarks" / "MYSTRAN"
+        RUNTIME_DIR = PROJECT_ROOT / "src"
+        _info(f"project root overridden -> {PROJECT_ROOT}")
 
     build_dir = args.build_dir.resolve()
 
@@ -643,7 +700,9 @@ def main():
         fflags, cxxflags = _get_flags(args.mode)
         ok, _ = _build_mixed(build_dir, state, args.jobs, fflags, cxxflags,
                              clean=args.clean, incremental=args.incremental,
-                             cpp_candidates_dir=args.cpp_candidates)
+                             cpp_candidates_dir=args.cpp_candidates,
+                             extra_cxx_flags=args.extra_cxx_flags,
+                             extra_fflags=args.extra_fflags)
     else:
         fflags, _ = _get_flags(args.mode)
         ok, _ = _build_fort(build_dir, args.jobs, fflags, clean=args.clean)

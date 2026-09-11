@@ -29,16 +29,64 @@ def cpp_name_of(gs, name: str) -> str:
     return sym.cpp_name if (sym and sym.cpp_name) else name
 
 
-def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]]) -> Optional[str]:
+def is_param_array(gs, name: str) -> bool:
+    """True when *name* is a PARAMETER array (emitted as a bare C array).
+
+    Uses the scoped symbol table; the caller must have set the current unit
+    (both extent-rendering sites do).
+    """
+    import os as _os, sys as _sys
+    sym = gs.get(name.lower()) if gs is not None else None
+    if _os.environ.get('F2C_TRACE_PARAM'):
+        print(f"PARAM {name!r} scope={getattr(gs,'_current_unit',None)!r} "
+              f"sym={sym is not None} isp={getattr(sym,'is_parameter',None)} "
+              f"arr={getattr(sym,'is_array',None)}", file=_sys.stderr)
+    if sym is None or not getattr(sym, 'is_parameter', False):
+        return False
+    from src.cpp_ir.cpp_types import CppArrayType
+    return isinstance(getattr(sym, 'cpp_type', None), CppArrayType)
+
+
+def raw_array_names_from_param_globals(param_globals) -> set:
+    """Names emitted as a bare C array because they are PARAMETER arrays.
+
+    The accessor form differs by CONTAINER, not by name: a bare C array has
+    no subscript operator, so an element is ``kp[i]``; every runtime array
+    class (``f2c::arr``, ``f2c::fixed_arr``) exposes Fortran 1-based
+    ``operator()``, so an element is ``arr(i)``.  Emitting ``kp(1)`` for a
+    bare array is a hard compile error ("'kp' cannot be used as a function"),
+    and emitting ``arr[i - lb]`` for a runtime class double-subtracts the
+    bound — the two forms are not interchangeable.
+
+    ``param_globals`` is ``ctx.param_globals``, the SAME authority
+    ``_build_param_globals`` reads to decide who is emitted as a bare C array
+    (``is_c_array=True`` there, built as an emit-time copy — the
+    symbol-table type keeps ``is_c_array`` False, so reading that flag at a
+    bound site reports every PARAMETER array as a runtime class).
+    """
+    from src.cpp_ir.cpp_types import CppArrayType
+    return {
+        p[0].lower() for p in (param_globals or [])
+        if len(p) > 1 and isinstance(p[1], CppArrayType)
+    }
+
+
+def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]],
+                     is_raw_array: Callable[[str], bool] = None) -> Optional[str]:
     """Convert a parsed dimension-bound ``HirExpr`` to a C++ expression string.
 
     ``resolve_name(name)`` maps a Fortran variable name to its C++ identifier
     (``global_symbols`` ``cpp_name`` lookup at the call site); it may return
-    ``None`` or the raw name for unknown symbols.  Returns ``None`` when the
-    expression is outside the supported constant/symbolic subset.
+    ``None`` or the raw name for unknown symbols.  ``is_raw_array(name)``
+    answers whether that name is backed by a raw C array (the caller's
+    ``raw_names`` set); it is consulted ONLY for array-element bounds,
+    and defaults to "no" so callers without a symbol table keep the previous
+    behaviour.  Returns ``None`` when the expression is outside the supported
+    constant/symbolic subset.
     """
     from src.hir.nodes import (
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
+        HirArrayRef,
     )
     from src.intrinsics import runtime_name
 
@@ -49,22 +97,22 @@ def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]]) -> Opti
     if isinstance(expr, HirVariable):
         name = (expr.name or "").lower()
         return resolve_name(name) or name
-    if isinstance(expr, HirBinaryOp):
-        left = dim_bound_to_str(expr.left, resolve_name)
-        right = dim_bound_to_str(expr.right, resolve_name)
-        if left is None or right is None:
+    if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
+        opnd = ((expr.left, expr.right) if isinstance(expr, HirBinaryOp)
+                else (expr.operand,))
+        parts = [dim_bound_to_str(o, resolve_name, is_raw_array) for o in opnd]
+        if any(p is None for p in parts):
             return None
+        if isinstance(expr, HirUnaryOp):
+            return f"-{parts[0]}" if expr.op == "-" else f"+{parts[0]}"
         if expr.op == "**":
-            return f"{runtime_name('POW')}({left}, {right})"
+            return f"{runtime_name('POW')}({parts[0]}, {parts[1]})"
         # No outer parens: precedence is C++-identical for the integer
         # arithmetic subset, and every caller wraps the whole bound in
         # parens when it participates in an extent formula.
-        return f"{left} {expr.op} {right}"
-    if isinstance(expr, HirUnaryOp):
-        operand = dim_bound_to_str(expr.operand, resolve_name)
-        if operand is None:
-            return None
-        return f"-{operand}" if expr.op == "-" else f"+{operand}"
+        return f"{parts[0]} {expr.op} {parts[1]}"
+    if isinstance(expr, HirArrayRef):
+        return _array_element_to_str(expr, resolve_name, is_raw_array)
     if isinstance(expr, HirFunctionCall):
         c_name = runtime_name(expr.name or "")
         if c_name == (expr.name or ""):
@@ -74,12 +122,111 @@ def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]]) -> Opti
         args = []
         for a in expr.args:
             inner = getattr(a, "expr", a)
-            s = dim_bound_to_str(inner, resolve_name)
+            s = dim_bound_to_str(inner, resolve_name, is_raw_array)
             if s is None:
                 return None
             args.append(s)
         return f"{c_name}({', '.join(args)})"
     return None
+
+
+def _array_element_to_str(expr, resolve_name, is_raw_array) -> Optional[str]:
+    """Render an array ELEMENT used as an array bound.
+
+    An array element is a legal specification expression (F2018 8.5.8.2) —
+    ``REAL(8) :: A(K(1))`` takes its extent from an element of the PARAMETER,
+    dummy or module array ``K``.  Without this case the bound rendered as
+    ``None`` and the caller's ``or "0"`` fallback silently produced a
+    zero-length array whose every later ``A(i)`` ran off the end.
+
+    Element access is spelled per CONTAINER, and the two are NOT
+    interchangeable:
+
+    * raw C array (``static f2c_integer kp[3]`` — how a PARAMETER array is
+      emitted): its Fortran lower bound is not carried on the object, so the
+      element renders ``kp[i - lb]`` against the declaration's own lb,
+      exactly as the expression path renders the same element.
+    * runtime array class (``f2c::arr``): ``operator()`` already subtracts the
+      object's ``_lb``, so the element is ``arr(i)``.  Applying the raw-array
+      form here would subtract lb twice (index (i-lb)-lb).
+
+    Where the container cannot be determined (no symbol table) the runtime
+    class form is used, matching how the overwhelming majority of arrays are
+    declared.
+    """
+    name = (expr.name or "").lower()
+    cpp = resolve_name(name) or name
+    if not expr.indices or any(isinstance(i, list) for i in expr.indices):
+        return None  # a section is not an element
+    idx_strs = [dim_bound_to_str(i, resolve_name, is_raw_array)
+                for i in expr.indices]
+    if any(s is None for s in idx_strs):
+        return None
+    if is_raw_array is not None and is_raw_array(name):
+        # Bare C array: no subscript operator, and its Fortran lower bounds
+        # are not carried on the object, so the element is a flat offset —
+        # column-major, against the declaration's own bounds.
+        off = _flat_offset(name, idx_strs, resolve_name)
+        return f"{cpp}[{off}]" if off else None
+    # Runtime array class: 1-based operator(); rank-1 is arr(i), rank>1 is
+    # the variadic arr(i, j, ...).
+    return f"{cpp}({', '.join(idx_strs)})"
+
+
+def _flat_offset(name: str, idx_strs, resolve_name) -> Optional[str]:
+    """Column-major flat offset of an element of a bare C array.
+
+    Rank 1 with the default lower bound is the overwhelmingly common case and
+    needs no symbol-table access: the offset is ``idx - 1``.  A higher rank
+    needs the declared shape, which this module can only obtain through a
+    caller-supplied lookup; without one it returns ``None`` so the caller
+    falls back rather than inventing an index.
+    """
+    if len(idx_strs) == 1:
+        lb = _raw_array_lower_bound(name, resolve_name)
+        return _offset_expr(idx_strs[0], lb)
+    shape = _raw_array_shape(name, resolve_name)
+    if shape is None:
+        return None
+    terms, stride = [], "1"
+    for idx, (lb, ext) in zip(reversed(idx_strs), reversed(shape)):
+        terms.append(f"({idx} - {lb}) * {stride}" if stride != "1"
+                     else f"({idx} - {lb})")
+        stride = ext if stride == "1" else f"{stride} * {ext}"
+    return " + ".join(reversed(terms))
+
+
+def _offset_expr(idx: str, lb: str) -> str:
+    """``idx - lb``, folded to a literal when both are integer literals.
+
+    The subtraction is ALWAYS applied — a bare C array is 0-based while the
+    Fortran bound is not, so the default lower bound of 1 still means
+    ``KP(1)`` is ``kp[0]``.  Folding keeps the common case readable
+    (``kp[0]`` rather than ``kp[1 - 1]``).
+    """
+    try:
+        return str(int(idx) - int(lb))
+    except ValueError:
+        return f"{idx} - {lb}"
+
+
+def _raw_array_shape(name: str, resolve_name):
+    """Declared ``(lower bound, extent)`` per dimension of a bare C array."""
+    fn = getattr(resolve_name, "shape_of", None)
+    return fn(name) if fn is not None else None
+
+
+def _raw_array_lower_bound(name: str, resolve_name) -> str:
+    """The declared Fortran lower bound of a raw C array.
+
+    ``resolve_name`` is the only symbol access this module has, so the bound
+    is read through a companion lookup the callers pass in the same closure
+    family; absent one, Fortran's default lower bound of 1 applies — which is
+    also the only case the raw-array form needs to special-case.
+    """
+    fn = getattr(resolve_name, "lower_bound_of", None)
+    lb = fn(name) if fn is not None else None
+    return str(lb) if lb is not None else "1"
 
 
 def _lit_to_str(expr) -> Optional[str]:
@@ -118,7 +265,8 @@ def array_layout(dimensions, gs):
     is_assumed_shape = False
 
     def _bound_to_str(expr) -> str:
-        return dim_bound_to_str(expr, lambda n: cpp_name_of(gs, n)) or "0"
+        return dim_bound_to_str(expr, lambda n: cpp_name_of(gs, n),
+                                lambda n: is_param_array(gs, n)) or "0"
 
     for d in dimensions:
         if d.lower is not None:

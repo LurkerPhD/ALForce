@@ -16,7 +16,9 @@ from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.dim_expr import array_layout
+from src.hir.dim_expr import (
+    array_layout, raw_array_names_from_param_globals,
+)
 
 
 class ParamTypeResolutionPass(Pass):

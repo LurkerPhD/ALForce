@@ -696,10 +696,21 @@ class SymbolCollectorPass(Pass):
                     name=vname, cpp_name=vname, is_save=True)
 
     def _apply_decl_attributes(self, existing, attributes) -> None:
-        """Apply declaration attributes (SAVE/POINTER/TARGET/...) to a symbol."""
+        """Apply declaration attributes (SAVE/POINTER/TARGET/...) to a symbol.
+
+        PARAMETER is recorded here, with the other declaration attributes,
+        because it is a property of the DECLARATION and every later consumer
+        needs it from the moment the symbol exists.  It used to be registered
+        only by SaveParamPass (pass #33), so any consumer running before that
+        pass saw an ordinary variable: the dimension-bound renderer (pass #15)
+        treated a PARAMETER array as a runtime class and emitted ``kp(1)`` —
+        a call on a bare C array — for ``REAL(8) :: A(KP(1))``.
+        """
         for _a in attributes:
             _au = _a.upper()
-            if _au == "SAVE":
+            if _au == "PARAMETER":
+                existing.is_parameter = True
+            elif _au == "SAVE":
                 existing.is_save = True
             elif _au == "POINTER":
                 existing.is_f90_pointer = True

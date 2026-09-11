@@ -34,7 +34,9 @@ from src.cpp_ir.cpp_types import (
 from src.abi.mangle import safe_ident
 from src.type_mapping import ptr_array_type_name, scalar_ptr_type_name
 from src.abi.names import F2C_INTEGER_CTOR
-from src.hir.dim_expr import dim_bound_to_str, array_layout
+from src.hir.dim_expr import (
+    dim_bound_to_str, array_layout, is_param_array,
+)
 
 
 class DeclResolutionPass(Pass):
@@ -246,7 +248,8 @@ class DeclResolutionPass(Pass):
                         elif d.upper_expr is not None:
                             upper_str = dim_bound_to_str(
                                 d.upper_expr,
-                                lambda n: _resolve_dim_expr(n, gs)) or "0"
+                                lambda n: _resolve_dim_expr(n, gs),
+                                lambda n: is_param_array(gs, n)) or "0"
                             if lo != 1:
                                 extents.append(f"({upper_str})-({lo})+1")
                             else:

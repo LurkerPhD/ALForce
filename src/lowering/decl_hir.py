@@ -11,7 +11,9 @@ from typing import Dict, List
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import LowerContext
-from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.hir.dim_expr import (
+    dim_bound_to_str, cpp_name_of, is_param_array,
+)
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.abi.names import F2C_INTEGER_CTOR
@@ -85,6 +87,7 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
             arr_type = cpp_type
         else:
             extents = []
+            from src.hir import dim_expr as _de; _de._array_element_to_str._ctx = ctx
             for d in gs_sym.dimensions:
                 lb = d.lower if d.lower is not None else 1
                 if d.upper is not None and d.upper > 0:
@@ -92,7 +95,8 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
                 elif d.upper_expr is not None:
                     up = dim_bound_to_str(
                         d.upper_expr,
-                        lambda n: cpp_name_of(ctx.global_symbols, n)) or "0"
+                        lambda n: cpp_name_of(ctx.global_symbols, n),
+                        lambda n: is_param_array(ctx.global_symbols, n)) or "0"
                     extents.append(up if lb == 1 else f"({up})-({lb})+1")
                 elif d.dim_expr:
                     extents.append(d.dim_expr

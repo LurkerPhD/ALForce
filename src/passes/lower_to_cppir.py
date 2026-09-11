@@ -31,7 +31,7 @@ from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType, CppReferenceType, CppStringType,
     CppTemplateType, KIND_COMMON_REF, is_auto_cpp_type, is_void_cpp_type,
     collect_named_type_names)
-from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, is_zero_init
+from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppFunctionCall, CppF2CCommonBind, CppTemplateInstantiation, CppMethodCall, contains_call, is_zero_init
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 
@@ -2823,7 +2823,7 @@ class LowerToCppIRPass(Pass):
             unit_common_member_names, exclude_vars)
         body = self._finish_unit_body(
             ctx, body, shared_var_names, f2c_assign_vars, file_static_vars,
-            equiv_static_inited)
+            equiv_static_inited, body_static_vars)
         body = self._apply_array_result_view(body, is_array_ret)
         return body, early_decls
 
@@ -2936,6 +2936,21 @@ class LowerToCppIRPass(Pass):
             # so a deferred char with neither attribute is automatic-length.
             if _is_deferred_char_object(cpp_type, gs_sym):
                 continue
+            # A SAVE'd local is emitted as a function-local ``static``: the
+            # storage is initialized once and persists across calls — exactly
+            # the Fortran SAVE semantics — and it stays per-unit, so two
+            # units in one file declaring the same local no longer collide
+            # (gap_save_hoist_same_name_shadow).
+            #
+            # EXCEPTION — a unit with ENTRY points keeps file-scope hoisting.
+            # All entries of one procedure share a single set of locals
+            # (F2018 15.5.2.4) and deepf2c lowers each entry to its own C++
+            # function, where a function-local static would be per-FUNCTION:
+            # gap_implicit_save's INITCOUNT/SHOWCOUNT counter, gap_sgino's
+            # PTAPE and gap_entry_data_uninit's DLD all break that way.
+            if not hu.entries:
+                body_static_vars.add(safe_vname)
+                continue  # stays in body; _strip_save_assignments marks it
             if safe_vname in existing_fsv_names:
                 # File-scope name collision: the same mangled name was
                 # already hoisted for an earlier unit in this file.  Fortran
@@ -2943,11 +2958,8 @@ class LowerToCppIRPass(Pass):
                 # the existing file-scope static (merges two independent
                 # SAVE objects) nor silently skipping (the variable falls
                 # back to a plain function-local — SAVE state is lost and it
-                # is re-initialized on every call) is correct.  Keep the
-                # variable in this unit's body as a function-local ``static``
-                # (gap_save_hoist_same_name_shadow): C++ function-static
-                # storage is initialized once and persists across calls —
-                # exactly the Fortran SAVE semantics — and stays per-unit.
+                # is re-initialized on every call) is correct.  Keep it in
+                # this unit's body as a function-local ``static``.
                 body_static_vars.add(safe_vname)
                 continue  # stays in body; _strip_save_assignments marks it
             shared_var_names.add(safe_vname)
@@ -2991,12 +3003,41 @@ class LowerToCppIRPass(Pass):
             is_body_static = _lname in body_static_vars
             if not (is_hoisted or is_body_static):
                 continue
-            if is_hoisted and _lname in array_data_inits:
-                # SAVE array with a compile-time DATA initializer — the
-                # file-scope static declaration carries the values.  A
-                # body-static array keeps the entry-time element
-                # assignments (no compile-time carrier for them).
+            if _lname in array_data_inits and isinstance(s.type, _CppArrType):
+                # SAVE array with a compile-time DATA initializer.  BOTH
+                # storages carry the values in the declaration — the
+                # file-scope static via its initializer, the body-local
+                # static via the one baked just below — so the entry-time
+                # element assignments are redundant and must be dropped:
+                # keeping them would re-seed the array on every call and
+                # lose the SAVE state (gap_data_array_crosscall).
+                init_list = self._build_array_static_init(
+                    _lname, s.type, array_data_inits)
+                if init_list is not None:
+                    s.init_expr = None
+                    s.init = init_list
+                    save_vars_with_init.add(_lname)
+            # An F90 declaration initializer on an array (`INTEGER, SAVE ::
+            # X(12) = 3`) arrives as a scalar-shaped ``init_expr``.  Moving it
+            # to the raw ``init`` field lets the emitter render the array form
+            # (`arr<T> x(12, 3)`); left as ``init_expr`` it emits `= 3`, which
+            # is not even valid C++ for an array
+            # (f90_assign_array_at_decl / f90_initialized_data_objects).
+            # A rank>=2 element list moves too: `= {1,2,3,4}` carries no
+            # shape, and only the raw-init path emits the dims+list ctor.
+            if is_body_static and isinstance(s.type, _CppArrType) \
+                    and s.init_expr is not None:
+                _rend = s.init_expr.render().strip()
+                if not _rend.startswith('{') or len(s.type.extents) > 1:
+                    s.init_expr = None
+                    s.init = _rend
+                # The declaration now carries the entry value, so the
+                # entry-time assignment is redundant and must be dropped —
+                # keeping it would re-seed the object on every call and lose
+                # the SAVE state.  Record it here: the generic collection
+                # below keys off ``init_expr``, which the move just cleared.
                 save_vars_with_init.add(_lname)
+                save_var_init_vals[_lname] = _rend
             has_data_init = _lname in local_data_inits_early
             # For array types with function-call DATA inits (e.g.
             # f2c::hollerith), keep the body assignment — can't use as a
@@ -3034,7 +3075,6 @@ class LowerToCppIRPass(Pass):
         # after `X = 7` with DATA X/5/ — is a real runtime write restoring
         # the initial state and must be kept.  Regular runtime assignments
         # like `num = num + 1` never match.
-        from src.cpp_ir.expressions import CppLiteral, CppInitializerList
         from src.cpp_ir.transform import _ASSIGN_OP
         written: set = set()
         new_body = []
@@ -3047,9 +3087,21 @@ class LowerToCppIRPass(Pass):
                     and eo.left.name.lower() in save_vars_with_init):
                 vn = eo.left.name.lower()
                 rhs = getattr(eo, 'right', None)
-                if (isinstance(rhs, (CppLiteral, CppInitializerList))
-                        and rhs.render().strip()
-                            == save_var_init_vals.get(vn, None)
+                # Match on the RENDERED text, not on a node-type whitelist.
+                # A Fortran declaration initializer is a constant expression,
+                # but it is not always a bare literal: `REAL :: X = 1.0/3.0`
+                # lowers to a binary op, and a whitelist silently keeps the
+                # re-seed for every such shape — resetting a SAVE'd object on
+                # every call (gap_contains_host_local_char_expr_init).  Text
+                # equality is the right test: both sides are lowerings of the
+                # same source expression.  A CALL on the right stays put —
+                # dropping it would drop its side effects, the same
+                # conservative stance the array-DATA path takes.
+                _decl_init = save_var_init_vals.get(vn)
+                if (_decl_init is not None
+                        and rhs is not None
+                        and not contains_call(rhs)
+                        and rhs.render().strip() == _decl_init.strip()
                         and vn not in written):
                     continue  # redundant — init already sets this value
                 written.add(vn)
@@ -3180,7 +3232,8 @@ class LowerToCppIRPass(Pass):
         return _remaining, early_decls
 
     def _finish_unit_body(self, ctx, body, shared_var_names, f2c_assign_vars,
-                          file_static_vars, equiv_static_inited=None) -> list:
+                          file_static_vars, equiv_static_inited=None,
+                          body_static_vars=None) -> list:
         """Deduplicate, add ASSIGN tracking vars, and apply DATA inits."""
         from src.cpp_ir.transform import (dedup_cpp_var_decls, apply_data_inits,
                                           insert_assign_tracking_var)
@@ -3192,6 +3245,7 @@ class LowerToCppIRPass(Pass):
         # scoping: every reference must bind to the single function/file-scoped
         # variable, never a shadowing block-local.
         body = dedup_cpp_var_decls(body, {n.lower() for n in shared_var_names})
+        _body_static = {n.lower() for n in (body_static_vars or set())}
         # ── ASSIGN tracking variable declarations ──
         # ifort -i8 stores the label code directly in the variable (no tracking var).
         use_label_codes = ctx.fortran_compiler == "ifort" and ctx.int_width == 8
@@ -3203,11 +3257,21 @@ class LowerToCppIRPass(Pass):
                 # assigned label must live there too or it is lost between
                 # calls (gap_assigned_goto_save).  Otherwise keep it local.
                 assign_var = f"_f2c_assign_{var_name}"
+                # The tracking var mirrors the HOST variable's storage, wherever
+                # that is: file scope (a unit with ENTRY) or a function-local
+                # static.  A plain local would reset the assigned label every
+                # call, so a resuming `GO TO ICONT, (...)` matches no case and
+                # falls through (gap_assigned_goto_save).
                 hoisted_var = (var_name in shared_var_names
                                or _safe_ident(var_name) in shared_var_names)
+                body_saved = (var_name in _body_static
+                              or _safe_ident(var_name) in _body_static)
                 already_file = any(gv.name == assign_var
                                    for gv in file_static_vars)
-                if hoisted_var:
+                if body_saved and not hoisted_var:
+                    body = insert_assign_tracking_var(body, var_name,
+                                                      is_static=True)
+                elif hoisted_var:
                     # Mirror the host variable's file-scope storage; a
                     # tracking var hoisted by an earlier unit in this file
                     # is shared storage — reference it, never shadow it with

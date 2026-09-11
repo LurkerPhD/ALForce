@@ -171,6 +171,28 @@ def _emit_var_decl(stmt: CppVarDecl, lines: List[str], indent: int) -> None:
             init = f" = {stmt.init_expr.render(emit_type)}"
             lines.append("    " * indent
                          + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
+        elif stmt.init is not None:
+            # An initialized array declaration, in the two forms the
+            # file-scope path uses:
+            #   element list  `arr<T> v = {304, 0, ...}`   (init already braced)
+            #   scalar fill   `arr<T> v(12, 3)`            (dims, value)
+            # A body-local static array needs it: its declaration is the
+            # single initialization, so a DATA value cannot live in a
+            # per-call assignment (gap_data_array_crosscall).
+            _iv = stmt.init.strip()
+            if _iv.startswith('{'):
+                # Brace init.  A 1-D ``arr`` takes its initializer-list ctor
+                # (dim derived from the list length); a rank>=2 ``arr`` needs
+                # the dims+initializer-list ctor, because the flat element
+                # list alone cannot carry the shape — the same form the
+                # file-scope path emits (_emit_global_var).
+                init = (f" = {_iv}" if len(cpp_type.extents) == 1
+                        else f"(std::array<int, {len(cpp_type.extents)}>"
+                             f"{{{dim_args}}}, {_iv})")
+            else:
+                init = f"({dim_args}, {_iv})"
+            lines.append("    " * indent
+                         + f"{prefix}{cpp_type_str} {stmt.name}{init};{comment}")
         else:
             init = f"({dim_args})"
             lines.append("    " * indent

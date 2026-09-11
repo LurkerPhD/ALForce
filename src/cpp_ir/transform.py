@@ -488,9 +488,14 @@ def _apply_data_init_to_decl(s, dv, is_commontype_fn,
 
 
 def insert_assign_tracking_var(
-    body: List[CppStatement], var_name: str
+    body: List[CppStatement], var_name: str, is_static: bool = False
 ) -> List[CppStatement]:
-    """Insert an ASSIGN tracking variable declaration if not already present."""
+    """Insert an ASSIGN tracking variable declaration if not already present.
+
+    *is_static* mirrors the ASSIGN'd variable's storage duration: the
+    tracking var must outlive the call whenever the variable it stands for
+    does, or the assigned label is lost between calls.
+    """
     safe = f"_f2c_assign_{var_name}"
     for s in body:
         if isinstance(s, CppVarDecl) and s.name == safe:
@@ -498,6 +503,7 @@ def insert_assign_tracking_var(
     body.insert(0, CppVarDecl(
         name=safe,
         type=CppFundamentalType(F2C_INTEGER_CTOR, 4),
+        is_static=is_static,
         init="{0}",
     ))
     return body

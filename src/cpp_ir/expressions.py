@@ -6,7 +6,7 @@ objects.  Each node has a ``render(emit_type_fn)`` method that produces
 the C++ source text, given a type-to-string emitter function.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from typing import Optional, Callable, List, Any, TYPE_CHECKING
 
 from src.abi.names import (
@@ -1025,3 +1025,31 @@ class CppTemplateInstantiation(CppExpression):
         if self.is_aggregate:
             return f"{self.template_name}<{tpl}>{{{cargs}}}"
         return f"{self.template_name}<{tpl}>({cargs})"
+
+
+def contains_call(expr) -> bool:
+    """True when ``expr`` performs an invocation anywhere in its tree.
+
+    Structured predicate for the SAVE re-seed removal: a declaration
+    initializer that is a *value* expression may be duplicated by the
+    entry-time assignment it replaces, but one that calls something may
+    not — the assignment's call could have side effects (a Hollerith
+    fill, an allocation) that simply dropping the statement would lose.
+    """
+    if expr is None:
+        return False
+    if isinstance(expr, (CppFunctionCall, CppF2CAbiCall, CppMethodCall,
+                         CppFunctionPtrCall, CppTemplateInstantiation,
+                         CppLambdaExpr)):
+        return True
+    if not isinstance(expr, CppExpression):
+        return False  # a raw string or opaque payload — no call inside
+    for f in dataclass_fields(expr):
+        v = getattr(expr, f.name, None)
+        if isinstance(v, CppExpression):
+            if contains_call(v):
+                return True
+        elif isinstance(v, (list, tuple)):
+            if any(contains_call(x) for x in v):
+                return True
+    return False

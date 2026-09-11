@@ -717,17 +717,30 @@ layout victim too (its `dgemv_` sat at mod 64 = 32). Aligning only one side
 would improve the printed `curr/origin` ratio partly by leaving the other
 unlucky.
 
-Known, accepted residue: global alignment removes the layout regression
-(1.142 → 1.017) but does **not** beat the old anchor, because aligning everything
-pushes some other function into a bad phase (measured: global 48.691–49.510s vs
-BLAS-only 48.042–48.653s, disjoint ranges). That residue is why the line is
-1.02, and it is reported as measured rather than tuned away with special cases.
+Known, accepted residue: global alignment removes the layout regression but
+does **not** beat the old anchor. Measured, aligning the C++ side only:
+1.142 → 1.017 (48.691–49.510s vs the unaligned anchor 47.865–48.997s). Aligning
+everything pushes some other function into a bad phase, so a purely
+C++-side number still overstates the fix — see the like-for-like figure below.
+That residue is why the line is 1.02, and it is reported as measured rather
+than tuned away with special cases.
 
-Part of the deficit is a genuine instruction-count difference, not layout: on a
+**The reference is a layout victim too, and by more than the C++ side.** Once
+the reference is also aligned it measures ~12.6% faster (41.183s vs 47.147s on
+round 1), so the aligned-vs-aligned ratio is **≈1.18**, not 1.017. The 1.017
+figure compares aligned C++ against an *unlucky* reference and therefore
+flatters the C++ side; anyone quoting a C++-vs-Fortran ratio must state whether
+the reference was aligned, because the two differ by more than the regression
+being chased.
+
+Part of that ~1.18 is a genuine instruction-count difference, not layout: on a
 BLAS-heavy deck the pure-Fortran build executes ~10% fewer instructions
-(194.4G vs 214.3G) and wins on the suite *despite* a worse layout phase.
-Alignment narrows the gap by removing layout luck; it does not close a real
-code-density gap.
+(194.4G vs 214.3G). The two builds link the **same** netlib BLAS and call it
+with the same data, so `dgemv_`/`dtrsv_` execute identical instruction counts —
+the delta is **outside** BLAS, i.e. in the f2c-generated code and the C++
+runtime. Alignment removes layout luck; it does not close a code-density gap.
+The baseline for acceptance remains `all_pass` (measured as a C++-vs-C++ ratio),
+never the Fortran reference.
 
 ### Bilingual Convention
 

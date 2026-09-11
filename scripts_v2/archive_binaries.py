@@ -56,7 +56,7 @@ INDEX_HEADER = '\t'.join([
     'mystran_sha', 'nastran_sha',
     'mystran_origin_s', 'mystran_curr_s', 'mystran_ratio',
     'nastran_origin_s', 'nastran_curr_s', 'nastran_ratio',
-    'gate',
+    'src_sha', 'gate',
 ])
 
 # (label in the archive, source path).  Missing sources are reported, not
@@ -127,6 +127,58 @@ def _gate_timings(root: Path | None = None) -> dict:
     return out
 
 
+def _source_state(root: Path) -> dict:
+    """Describe exactly which sources produced the archived binaries.
+
+    A revision alone is not enough: a build may be made from a worktree
+    that is DIRTY (uncommitted src/ edits — a temporary version with no
+    commit id at all), and without recording what those edits were the
+    archive cannot be rebuilt or interpreted later.
+
+    Records:
+      * the sha256 of every tracked file under src/ (one digest for the
+        whole tree) — identifies the compiler that ran;
+      * a per-file diff summary (status, path, added/removed line counts)
+        so a dirty build states WHAT was different;
+      * the diff text itself, appended to the archive as ``uncommitted.diff``
+        when the tree is dirty, so the temporary version is recoverable.
+    """
+    import hashlib
+    files = _git('ls-files', 'src', cwd=root).splitlines()
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        f = root / rel
+        if not f.exists():
+            continue
+        h.update(rel.encode())
+        h.update(f.read_bytes())
+    out = {
+        'src_tracked_files': len(files),
+        'src_tree_sha256': h.hexdigest(),
+        'head_commit_subject': _git('log', '-1', '--pretty=%s', cwd=root),
+        'head_commit_date': _git('log', '-1', '--pretty=%cI', cwd=root),
+    }
+    # `--numstat` gives "added<TAB>removed<TAB>path"; `git status --porcelain`
+    # gives the status letter (M/A/D/R) including untracked files.
+    status = {}
+    for line in _git('status', '--porcelain', cwd=root).splitlines():
+        if len(line) > 3:
+            status[line[3:].strip()] = line[:2].strip()
+    changes = []
+    for line in _git('diff', 'HEAD', '--numstat', cwd=root).splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3:
+            changes.append({'status': status.get(parts[2], 'M'),
+                            'added': parts[0], 'removed': parts[1],
+                            'path': parts[2]})
+    for path, st in status.items():
+        if st == '??' and path not in {c['path'] for c in changes}:
+            changes.append({'status': '??', 'added': 'new',
+                            'removed': '-', 'path': path})
+    out['uncommitted'] = changes
+    return out
+
+
 def archive(label: str = '', root: Path | None = None) -> Path:
     """Copy a tree's build artifacts into the history.
 
@@ -160,17 +212,28 @@ def archive(label: str = '', root: Path | None = None) -> Path:
         'artifacts': copied,
         'missing': missing,
         'timings': _gate_timings(src_root),
+        'source_state': _source_state(src_root),
         # The binary hash is what identifies "the artifact I measured";
         # two builds of the same revision can differ (~1.6s of variance).
         'sha256': {n: _sha256(dest / n) for n in copied},
     }
+    # A dirty build is a version with no commit id — keep the actual diff
+    # next to the binary so it can be reproduced and diffed later.
+    diff = _git('diff', 'HEAD', cwd=src_root)
+    if diff:
+        (dest / 'uncommitted.diff').write_text(diff + '\n')
+        untracked = [c['path'] for c in meta['source_state']['uncommitted']
+                     if c['status'] == '??']
+        if untracked:
+            (dest / 'untracked.txt').write_text('\n'.join(untracked) + '\n')
     (dest / 'META').write_text(json.dumps(meta, indent=2) + '\n')
 
     with INDEX.open('a') as f:
         if f.tell() == 0:
             f.write(INDEX_HEADER + '\n')
         f.write(_index_row(dest.name, rev, branch, dirty, label,
-                           meta['sha256'], meta['timings']) + '\n')
+                           meta['sha256'], meta['timings'],
+                           meta['source_state']['src_tree_sha256']) + '\n')
 
     print(f'archived {len(copied)} binar{"y" if len(copied) == 1 else "ies"} '
           f'-> {dest.relative_to(ROOT)}')
@@ -188,7 +251,8 @@ def _ratio(num, den) -> str:
     return f'{n / d:.3f}' if d else '-'
 
 
-def _index_row(name, rev, branch, dirty, label, sha, timings) -> str:
+def _index_row(name, rev, branch, dirty, label, sha, timings,
+               src_sha: str = '-') -> str:
     """One TSV row of the archive index.
 
     Both sides of every benchmark are recorded — the pure-Fortran ``origin``
@@ -208,6 +272,7 @@ def _index_row(name, rev, branch, dirty, label, sha, timings) -> str:
         mo, mc, _ratio(mc, mo),
         # NASTRAN
         no, nc, _ratio(nc, no),
+        src_sha[:12] if src_sha else '-',
         timings.get('gate', '-'),
     ])
 
@@ -253,7 +318,8 @@ def rebuild_index() -> int:
         rows.append(_index_row(
             d.name, meta.get('revision', '?'), meta.get('branch', '?'),
             meta.get('dirty_worktree', False), meta.get('label', ''),
-            meta.get('sha256', {}), meta.get('timings', {})))
+            meta.get('sha256', {}), meta.get('timings', {}),
+            meta.get('source_state', {}).get('src_tree_sha256', '')))
     INDEX.write_text(INDEX_HEADER + '\n' + ''.join(r + '\n' for r in rows))
     print(f'rebuilt {INDEX.relative_to(ROOT)} from {len(rows)} archives')
     return 0

@@ -27,6 +27,7 @@ Usage::
     python3 scripts_v2/archive_binaries.py --list          # show the index
     python3 scripts_v2/archive_binaries.py --rebuild-index # from META files
     python3 scripts_v2/archive_binaries.py --prune 10      # keep newest 10
+    python3 scripts_v2/archive_binaries.py --root /tmp/wt_allpass --label all_pass
 
 The directory is under the already-ignored ``benchmarks/`` tree, so archives
 never enter git history.
@@ -70,32 +71,42 @@ ARTIFACTS = [
 ]
 
 
-def _git(*args: str) -> str:
+def _git(*args: str, cwd: Path | None = None) -> str:
     try:
-        return subprocess.run(['git', *args], cwd=ROOT, capture_output=True,
-                              text=True, timeout=30).stdout.strip()
+        return subprocess.run(['git', *args], cwd=cwd or ROOT,
+                              capture_output=True, text=True,
+                              timeout=30).stdout.strip()
     except Exception:
         return ''
 
 
-def _revision() -> tuple:
-    """(short hash, description) of the working tree being archived."""
-    rev = _git('rev-parse', '--short', 'HEAD') or 'unknown'
-    branch = _git('rev-parse', '--abbrev-ref', 'HEAD') or 'detached'
-    dirty = bool(_git('status', '--porcelain'))
+def _revision(root: Path | None = None) -> tuple:
+    """(short hash, branch, dirty) of the tree being archived.
+
+    Read from *root* so archiving a second checkout (``--root``) records
+    THAT revision, not the one this script happens to live in.
+    """
+    cwd = root or ROOT
+    rev = _git('rev-parse', '--short', 'HEAD', cwd=cwd) or 'unknown'
+    branch = _git('rev-parse', '--abbrev-ref', 'HEAD', cwd=cwd) or 'detached'
+    dirty = bool(_git('status', '--porcelain', cwd=cwd))
     return rev, branch, dirty
 
 
-def _gate_timings() -> dict:
-    """CPU timings and verdict from the last regression run, when present.
+def _gate_timings(root: Path | None = None) -> dict:
+    """CPU timings and verdict from that tree's last regression run.
 
     The verdict is read from the per-TEST ``✔``/``✘`` lines rather than the
     closing banner: the archive hook runs BEFORE that banner is printed, so
     a banner-based check records ``UNKNOWN`` on every run.  The TEST lines
     are already on disk at archive time.
+
+    The log is read from *root*, never from this checkout: archiving another
+    tree (``--root``) must not paste THIS tree's last gate numbers onto that
+    tree's binaries — they are a different build on a different run.
     """
     import re
-    log = ROOT / 'regression_test.sh.log'
+    log = (root or ROOT) / 'regression_test.sh.log'
     if not log.exists():
         return {}
     text = log.read_text(errors='replace')
@@ -116,8 +127,16 @@ def _gate_timings() -> dict:
     return out
 
 
-def archive(label: str = '') -> Path:
-    rev, branch, dirty = _revision()
+def archive(label: str = '', root: Path | None = None) -> Path:
+    """Copy a tree's build artifacts into the history.
+
+    *root* defaults to this checkout.  Pointing it at another checkout
+    (a worktree of a different revision, say) archives THAT build, labelled
+    with its own revision — which is how a comparison against a baseline
+    keeps the exact binary it measured.
+    """
+    src_root = root or ROOT
+    rev, branch, dirty = _revision(src_root)
     stamp = time.strftime('%Y%m%d-%H%M%S')
     name = f'{stamp}_{rev}' + ('' if not label else f'_{label}')
     dest = HISTORY / name
@@ -125,7 +144,7 @@ def archive(label: str = '') -> Path:
 
     copied, missing = [], []
     for name, rel in ARTIFACTS:
-        src = ROOT / rel
+        src = src_root / rel
         if not src.exists():
             missing.append(rel)
             continue
@@ -140,7 +159,7 @@ def archive(label: str = '') -> Path:
         'archived_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'artifacts': copied,
         'missing': missing,
-        'timings': _gate_timings(),
+        'timings': _gate_timings(src_root),
         # The binary hash is what identifies "the artifact I measured";
         # two builds of the same revision can differ (~1.6s of variance).
         'sha256': {n: _sha256(dest / n) for n in copied},
@@ -258,6 +277,8 @@ def main() -> int:
                    help='keep only the newest N archives')
     p.add_argument('--rebuild-index', action='store_true',
                    help='regenerate index.tsv from every archive META')
+    p.add_argument('--root', type=Path, default=None, metavar='DIR',
+                   help='archive the build artifacts of another checkout')
     args = p.parse_args()
     HISTORY.mkdir(parents=True, exist_ok=True)
     if args.list:
@@ -266,7 +287,7 @@ def main() -> int:
         return rebuild_index()
     if args.prune is not None:
         return prune(args.prune)
-    archive(args.label)
+    archive(args.label, root=args.root)
     show_index()
     return 0
 

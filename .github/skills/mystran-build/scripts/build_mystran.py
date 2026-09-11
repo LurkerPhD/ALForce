@@ -37,6 +37,34 @@ DEFAULT_BUILD_DIR = PROJECT_ROOT / "build_mystran"
 
 BINARY_NAME = 'mystran'
 
+# Pin every function to 64-byte alignment, for the generated C++ and for
+# Fortran alike.
+#
+# Rationale (measured, 2026-09-12): a hot function's speed depends on which
+# 64-byte phase its code lands at. Same machine code, same data, only the link
+# address moved -> instructions IDENTICAL, cycles +31.5%,
+# stalled-cycles-frontend 0.275G -> 4.871G (17.7x). Minimal reproduction with
+# address control: tests/perf/repro_code_alignment/.
+#
+# Applied globally and generically — no target names, no file lists. Which
+# routines a project embeds is not something a transpiler can know, so the
+# alignment decision is made for the whole program rather than for named
+# parts of it.
+#
+# Both sides get it. The pure-Fortran reference is a layout victim too
+# (measured: dgemv_ at mod 64 = 32, the highest dgemv_ share of any build at
+# 37.9%, IPC 3.45 against 4.18 for good-phase C++), so aligning only the C++
+# side would improve the gate's printed curr/origin ratio partly by leaving
+# the denominator unlucky.
+#
+# Measured effect (MYSTRAN suite, alternating CPU time vs the all_pass
+# anchor 47.865-48.997s): 1.142 -> 1.017. It removes the layout regression
+# but does not beat the anchor: aligning everything pushes some other
+# function into a bad phase (global 48.691-49.510 vs BLAS-only
+# 48.042-48.653, disjoint ranges). That residue is real and is reported as
+# measured rather than tuned away with per-file special cases.
+DEFAULT_ALIGN_FLAGS = '-falign-functions=64'
+
 _C = {
     'green': '\033[32m', 'red': '\033[31m',
     'yellow': '\033[33m', 'cyan': '\033[36m',
@@ -201,7 +229,7 @@ def _link_cpp_candidates(overlay_dir: Path, cpp_candidates: Path) -> None:
 
 def _ensure_overlay(build_dir: Path,
                      cpp_candidates: Path | None = None,
-                     extra_cxx_flags: str = '') -> Path:
+                     extra_cxx_flags: str = DEFAULT_ALIGN_FLAGS) -> Path:
     """Create overlay dir under build_dir if it doesn't exist."""
     overlay_dir = build_dir / 'src_overlay'
     if overlay_dir.exists():
@@ -450,7 +478,7 @@ def _restore_overlay_from_source(overlay_dir: Path) -> None:
 
 def _cmake_build(src_dir: Path, build_dir: Path, jobs: int, mode: str,
                  reconfigure: bool = False,
-                 extra_fflags: str = '') -> tuple[bool, str]:
+                 extra_fflags: str = DEFAULT_ALIGN_FLAGS) -> tuple[bool, str]:
     """CMake configure + build. Returns (ok, output)."""
     # relwithdebinfo: -O2/-O3 + -g — 与 Release 同级的优化级别, 附带
     # 调试信息供 perf record 符号化 (timebench 火焰图/热点函数需要)。
@@ -663,14 +691,14 @@ def main():
                              "the include path silently points at this "
                              "checkout's src/, and the rebuilt binary is not "
                              "the one that was archived.")
-    parser.add_argument("--extra-fflags", default="",
+    parser.add_argument("--extra-fflags", default=DEFAULT_ALIGN_FLAGS,
                         help="extra options for Fortran compilation, applied "
                              "GLOBALLY (CMAKE_Fortran_FLAGS).  Global, not a "
                              "target option, because the embedded BLAS/LAPACK "
                              "is a separate subproject: only a global flag "
                              "reaches dgemv_/dtrsv_, which is where the "
                              "code-layout effect was measured.")
-    parser.add_argument("--extra-cxx-flags", default="",
+    parser.add_argument("--extra-cxx-flags", default=DEFAULT_ALIGN_FLAGS,
                         help="extra options for the generated C++ TUs only "
                              "(language-guarded, so bundled C sources are "
                              "unaffected).  Used to A/B a code-layout fix: a "

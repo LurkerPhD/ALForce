@@ -600,6 +600,26 @@ Each layer has its own skill definition in `.github/skills/`.
 The NASTRAN benchmark must always show `PASS: 129, FAIL: 0` — no exceptions.
 Do not relax timeouts or accept TIMEOUT/DIFF as "good enough."
 
+### Efficiency Criterion — `all_pass` Is a Rolling Baseline
+
+**The acceptance line is "no worse than `all_pass`": `current / all_pass <= 1.0`.**
+
+- `all_pass` is a **rolling tag**: it always points at the newest commit that passed
+  the full gate. Only it is the comparison anchor — versions older than it are
+  superseded and their numbers are irrelevant.
+- **When any commit measures stably `<= all_pass`, move the tag forward**
+  (`git tag -f all_pass <rev>`). That is an obligation, not an option; the old
+  anchor then drops out of the comparison set.
+- "Stably" means alternating same-session A/B with **non-overlapping ranges**, not a
+  single reading. Absolute seconds are never comparable across sessions.
+- Confirm what the tag points at (`git rev-parse --short all_pass`) before using it.
+  An archive **directory name** containing "all_pass" is not authoritative — one such
+  directory held a revision 22 commits older than the real tag, which produced a
+  wrong attribution.
+- The pure-Fortran build is a **load reference**, never the acceptance line; the
+  reference binary does not depend on `src/`, so its number is stable and is what the
+  ratio's denominator is persisted from.
+
 ### Bilingual Convention
 
 - Python/C++ comments: English

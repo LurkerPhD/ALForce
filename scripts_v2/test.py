@@ -163,7 +163,7 @@ def cmd_run(args) -> int:
     purge_build_dirs(force=args.purge)
     prog = _make_progress(tests, args)
     results = runner.run_all(tests, fc=args.fc, int8=args.i,
-                             jobs=args.jobs, mode=args.mode, cc=args.cc,
+                             jobs=None, mode=args.mode, cc=args.cc,
                              on_result=prog.update)
     runner.save_results(results)
     # Every run updates todo_v2.yml, unconditionally (full or partial):
@@ -202,7 +202,6 @@ def main() -> int:
     p_run.add_argument('--fc', default=None, help='fortran compiler (default: both)')
     p_run.add_argument('-i', type=int, choices=[4, 8], default=None,
                        help='integer size (default: both)')
-    p_run.add_argument('-j', '--jobs', type=int, default=None)
     p_run.add_argument('--purge', action='store_true',
                        help='full clean-build purge (default: only when the '
                             'test set changed)')
@@ -230,7 +229,6 @@ def main() -> int:
         args.kind = None
         args.fc = None
         args.i = None
-        args.jobs = None
         args.mode = 'release'
         args.cc = 'g++'
         args.verbose = False

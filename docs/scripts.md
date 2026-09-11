@@ -138,7 +138,6 @@ Agent selection is configured once in `config.json["agent"]` — a list of named
 | `--agent` | Agent profile name from `config.json["agent"]` (default: first profile) |
 | `--incremental / -i` | Preserve `.o` files |
 | `--strategy clean\|overwrite\|rotate` | Build strategy (default: overwrite) |
-| `--jobs / -j N` | Parallel jobs |
 **EDD loop flow:**
 1. Read `f2c_state.json` from target dir
 2. Build baseline (current PASS stems as C++, rest as Fortran) + benchmark

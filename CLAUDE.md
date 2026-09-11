@@ -19,9 +19,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | Summarize saved results | `python3 scripts_v2/test.py report` |
 | Single test | `python3 scripts_v2/test.py run <test_name>` |
 | Filter tests by name | `python3 scripts_v2/test.py run --filter <substring>` |
-| Parallel build | `python3 scripts_v2/test.py run -j 16` |
 
-> **⚠️ 不要混淆 `-i` 和 `-j`：** `-i 4` = 只跑 4-byte 整数，`-j 4` = 4 个并行任务。加 `-j` 不加 `-i` 会跑全部 4 个配置 (gfortran+i4, gfortran+i8, ifort+i4, ifort+i8)。
+> **⚠️ 关于 `-i`：** `-i 4` = 只跑 4-byte 整数。并行度没有开关 —— `test.py` 恒用全部逻辑核。
 | Convert Fortran→C++ | `pypy3 scripts_v2/run_pipeline.py <path>` |
 | Build pure Fortran NASTRAN | `./scripts_v2/build_nastran_manual.sh` |
 | EDD loop (incremental replacement) | `pypy3 scripts_v2/edd_loop.py resume -c <config>.json -a edd` |
@@ -32,7 +31,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - Default: all 4 configs (ifort+gfortran × i4+i8); filter via `--fc` / `-i`
 - Default C++ compiler: **g++**
-- Pass `-j4` for parallel build
 - Cached Fortran outputs: `tests/cache/<name>_ifort_i4.txt`, `tests/cache/<name>_gfortran_i8.txt`, etc.
 
 ---

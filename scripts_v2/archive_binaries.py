@@ -25,6 +25,7 @@ Usage::
     python3 scripts_v2/archive_binaries.py                 # after a gate run
     python3 scripts_v2/archive_binaries.py --label "..."   # annotate
     python3 scripts_v2/archive_binaries.py --list          # show the index
+    python3 scripts_v2/archive_binaries.py --rebuild-index # from META files
     python3 scripts_v2/archive_binaries.py --prune 10      # keep newest 10
 
 The directory is under the already-ignored ``benchmarks/`` tree, so archives
@@ -45,6 +46,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HISTORY = ROOT / 'benchmarks' / 'history'
 INDEX = HISTORY / 'index.tsv'
+
+# All times are the load-immune CPU aggregate the gate prints
+# ("Benchmark Total CPU time"), in seconds.  <proj>_origin = pure Fortran
+# reference, <proj>_curr = the C++ build, <proj>_ratio = curr/origin.
+INDEX_HEADER = '\t'.join([
+    'dir', 'rev', 'branch', 'state', 'label',
+    'mystran_sha', 'nastran_sha',
+    'mystran_origin_s', 'mystran_curr_s', 'mystran_ratio',
+    'nastran_origin_s', 'nastran_curr_s', 'nastran_ratio',
+    'gate',
+])
 
 # (label in the archive, source path).  Missing sources are reported, not
 # fatal: a partial run archives what it has.
@@ -126,20 +138,49 @@ def archive(label: str = '') -> Path:
     (dest / 'META').write_text(json.dumps(meta, indent=2) + '\n')
 
     with INDEX.open('a') as f:
-        t = meta['timings']
-        f.write('\t'.join([
-            dest.name, rev, branch, 'dirty' if dirty else 'clean', label,
-            meta['sha256'].get('mystran_curr', '-')[:12],
-            meta['sha256'].get('nastran_curr', '-')[:12],
-            t.get('mystran_curr_s', '-'), t.get('nastran_curr_s', '-'),
-            t.get('gate', '-'),
-        ]) + '\n')
+        if f.tell() == 0:
+            f.write(INDEX_HEADER + '\n')
+        f.write(_index_row(dest.name, rev, branch, dirty, label,
+                           meta['sha256'], meta['timings']) + '\n')
 
     print(f'archived {len(copied)} binar{"y" if len(copied) == 1 else "ies"} '
           f'-> {dest.relative_to(ROOT)}')
     if missing:
         print(f'  (not built in this run: {", ".join(missing)})')
     return dest
+
+
+def _ratio(num, den) -> str:
+    """``num/den`` to 3 decimals, or ``-`` when either side is missing/zero."""
+    try:
+        n, d = float(num), float(den)
+    except (TypeError, ValueError):
+        return '-'
+    return f'{n / d:.3f}' if d else '-'
+
+
+def _index_row(name, rev, branch, dirty, label, sha, timings) -> str:
+    """One TSV row of the archive index.
+
+    Both sides of every benchmark are recorded — the pure-Fortran ``origin``
+    reference and the ``curr`` C++ build — plus their ratio.  The origin time
+    is not decoration: it drifts with machine load between runs (the SAME
+    reference sources measured 47.504s and 49.503s on consecutive gates), so
+    a ``curr`` number is uninterpretable without the origin measured
+    alongside it.  ``curr/origin`` is the figure to compare across rows.
+    """
+    mo, mc = timings.get('mystran_origin_s', '-'), timings.get('mystran_curr_s', '-')
+    no, nc = timings.get('nastran_origin_s', '-'), timings.get('nastran_curr_s', '-')
+    return '\t'.join([
+        name, rev, branch, 'dirty' if dirty else 'clean', label,
+        sha.get('mystran_curr', '-')[:12],
+        sha.get('nastran_curr', '-')[:12],
+        # MYSTRAN (wall-independent CPU seconds, pure Fortran vs C++)
+        mo, mc, _ratio(mc, mo),
+        # NASTRAN
+        no, nc, _ratio(nc, no),
+        timings.get('gate', '-'),
+    ])
 
 
 def _sha256(path: Path) -> str:
@@ -155,11 +196,37 @@ def show_index() -> int:
     if not INDEX.exists():
         print('no archives yet')
         return 0
-    header = ('dir\trev\tbranch\tstate\tlabel\tmystran_sha\tnastran_sha\t'
-              'mystran_s\tnastran_s\tgate')
-    print(header)
+    print(INDEX_HEADER)
     for line in INDEX.read_text().splitlines():
+        if line.startswith('dir\t'):
+            continue  # the file's own header; already printed above
         print(line)
+    return 0
+
+
+def rebuild_index() -> int:
+    """Regenerate ``index.tsv`` from every archive's META.
+
+    META is the source of truth (it holds the full timing set); the index is
+    a derived view.  Rebuilding is how a format change — e.g. adding the
+    origin times and ratios — reaches rows written by an older version,
+    instead of leaving the file half in each schema.
+    """
+    rows = []
+    for d in sorted(p for p in HISTORY.iterdir() if p.is_dir()):
+        meta_path = d / 'META'
+        if not meta_path.exists():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text())
+        except (OSError, ValueError):
+            continue
+        rows.append(_index_row(
+            d.name, meta.get('revision', '?'), meta.get('branch', '?'),
+            meta.get('dirty_worktree', False), meta.get('label', ''),
+            meta.get('sha256', {}), meta.get('timings', {})))
+    INDEX.write_text(INDEX_HEADER + '\n' + ''.join(r + '\n' for r in rows))
+    print(f'rebuilt {INDEX.relative_to(ROOT)} from {len(rows)} archives')
     return 0
 
 
@@ -179,10 +246,14 @@ def main() -> int:
     p.add_argument('--list', action='store_true', help='show the index')
     p.add_argument('--prune', type=int, metavar='N',
                    help='keep only the newest N archives')
+    p.add_argument('--rebuild-index', action='store_true',
+                   help='regenerate index.tsv from every archive META')
     args = p.parse_args()
     HISTORY.mkdir(parents=True, exist_ok=True)
     if args.list:
         return show_index()
+    if args.rebuild_index:
+        return rebuild_index()
     if args.prune is not None:
         return prune(args.prune)
     archive(args.label)

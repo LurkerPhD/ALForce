@@ -843,11 +843,26 @@ template<typename T>
 struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
     : std::is_pointer<decltype(std::declval<T&>().data())> {};
 
-// Plain scalar values → address of the value itself.
+// Plain scalar values → address of storage that outlives the call.
+//
+// A PRVALUE (a literal or a converted temporary, e.g. `f2c_i8(31)`) must not
+// be addressed directly: its lifetime ends at the end of the full expression,
+// so the callee reads freed stack — under -i8 the 8-byte slot was reliably
+// clobbered by the callee's own frame, and the native CHARACTER array dummy
+// looped off the end of its target (gap_module_char_array_len_arg SIGSEGV in
+// parse_char_string_'s memset).  Copy it into per-thread storage that lives
+// across the call.  An LVALUE (a real variable) is still addressed directly;
+// it already outlives the statement, and copying it would break write-back.
 template<typename T, typename D = std::decay_t<T>,
          std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
-    return const_cast<void*>(static_cast<const volatile void*>(&val));
+    if constexpr (std::is_lvalue_reference_v<T&&>) {
+        return const_cast<void*>(static_cast<const volatile void*>(&val));
+    } else {
+        static thread_local D _f2c_arg_slot;
+        _f2c_arg_slot = val;
+        return static_cast<void*>(&_f2c_arg_slot);
+    }
 }
 
 // Array views/temporaries (arr, slice_proxy, ...) → address of their data().

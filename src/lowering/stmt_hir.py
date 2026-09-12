@@ -7,7 +7,7 @@ All functions are pure — state is passed via parameters.
 
 from __future__ import annotations
 import re
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from src.cpp_ir.nodes import (
     CppStatement, CppExprStmt, CppVarDecl, CppCompound,
@@ -3165,8 +3165,56 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
                 left=stat_ref, op=" == ", right=CppLiteral(value="0")),
             then_body=[assign])
 
+    def _bound_stmts(target: CppExpression,
+                     bounds: List[Tuple[int, CppExpression]]
+                     ) -> List[CppStatement]:
+        """``set_lbound(dim, lo)`` for each explicitly-bounded dimension.
+
+        Fortran ``ALLOCATE(v(lo:hi))`` keeps ``lo`` as the array's lower
+        bound; ``resize`` only sizes the storage and leaves the runtime's
+        default lower bound of 1.  Emitting the bound is what makes
+        ``v(lo)`` address element 0 instead of element lo-1 (round-20 audit
+        E1: MYSTRAN's ``ALLOCATE(LOGICAL_VEC(NROW1:NROW2))`` then indexed the
+        vector from NROW1, walking off the front of the allocation).
+        """
+        out: List[CppStatement] = []
+        for dim, lo in bounds:
+            out.append(CppExprStmt(expr_obj=CppMethodCall(
+                target=target, method="set_lbound",
+                args=[CppLiteral(value=str(dim)), lo])))
+        return out
+
     for alloc in stmt.allocations:
-        dim_exprs = [lower_expr(s, ctx) or CppLiteral(value="0") for s in alloc.shape]
+        # An allocation shape is a subscript-triplet list: each dimension is
+        # either a bare extent expression (ALLOCATE(z(n)) → n elements) or a
+        # bound pair (ALLOCATE(v(lo:hi)) → hi-lo+1 elements with LOWER BOUND
+        # lo, not 1).  ``resize`` takes an ELEMENT COUNT and ``set_lbound``
+        # carries the lower bound, so the pair is folded here — the data-layer
+        # form the runtime wants.  Passing the pair through (or, as before the
+        # round-20 audit, only its lo) silently mis-sizes the array.
+        dim_exprs: List[CppExpression] = []
+        bound_sets: List[Tuple[int, CppExpression]] = []
+        for _dim, _spec in enumerate(alloc.shape):
+            if isinstance(_spec, (list, tuple)):
+                _lo = lower_expr(_spec[0], ctx) if len(_spec) > 0 and _spec[0] is not None else None
+                _hi = lower_expr(_spec[1], ctx) if len(_spec) > 1 and _spec[1] is not None else None
+                if _lo is None and _hi is None:
+                    dim_exprs.append(CppLiteral(value="0"))
+                    continue
+                if _lo is None:
+                    # `:hi` — the lower bound defaults to 1.
+                    _lo = CppLiteral(value="1")
+                if _hi is None:
+                    # `lo:` with no upper bound is not a legal ALLOCATE shape;
+                    # fall back to the lower bound (visible, not silent).
+                    _hi = _lo
+                dim_exprs.append(CppBinaryOp(
+                    op=" - ",
+                    left=CppBinaryOp(op=" + ", left=_hi, right=CppLiteral(value="1")),
+                    right=_lo))
+                bound_sets.append((_dim, _lo))
+                continue
+            dim_exprs.append(lower_expr(_spec, ctx) or CppLiteral(value="0"))
         # ALLOCATE of a derived-type member chain (``eig_params(1)%eigen_val``):
         # the allocation target is a member array, lowered through the same
         # expression path as reads/writes so the generated C++ stays the
@@ -3177,6 +3225,7 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
             if tgt is not None:
                 stmts.append(_resize_stmt(CppMethodCall(
                     target=tgt, method="resize", args=dim_exprs)))
+                stmts.extend(_bound_stmts(tgt, bound_sets))
                 continue
         # ALLOCATE(CHARACTER(LEN=expr) :: var) — type-spec allocation of a
         # deferred-length allocatable string: the type-spec length is the
@@ -3197,6 +3246,7 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         if ext_ref is not None and not isinstance(ext_ref, CppLiteral):
             stmts.append(_resize_stmt(CppMethodCall(
                 target=ext_ref, method="resize", args=dim_exprs)))
+            stmts.extend(_bound_stmts(ext_ref, bound_sets))
             continue
         # Replace Fortran % with C++ . for struct member access
         safe_name = alloc.name.lower().replace('%', '.')
@@ -3209,6 +3259,7 @@ def _lower_hir_allocate(stmt: HirAllocate, ctx: LowerContext) -> Optional[List[C
         tgt_ref = _own_module_ref_or_ident(alloc.name.lower(), ctx, safe_name)
         stmts.append(_resize_stmt(CppMethodCall(
             target=tgt_ref, method="resize", args=dim_exprs)))
+        stmts.extend(_bound_stmts(tgt_ref, bound_sets))
     return stmts if stmts else None
 
 

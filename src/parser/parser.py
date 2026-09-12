@@ -4224,15 +4224,14 @@ class FortranParser(_ExprMixin):
                     m = self.advance().value
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        expr = self.parse_expression()
-                        if expr is not None:
-                            alloc_shape.append(expr)
-                        else:
-                            break
+                    # The allocation shape is a subscript-triplet list, so it
+                    # is parsed by the SAME authority array subscripts use
+                    # (_parse_expression_list, which yields [[lo, hi(, step)],
+                    # ...]).  A plain parse_expression() loop has no concept of
+                    # ':' — it returned None at the colon and the collector
+                    # `break`ed, silently discarding the upper bound and every
+                    # later dimension / allocation item (round-20 audit E1).
+                    alloc_shape.extend(self._parse_expression_list())
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                     target_ast = MemberAccess(target=base, member=m.lower())
@@ -4254,15 +4253,14 @@ class FortranParser(_ExprMixin):
                 if self.match(TokenKind.DELIMITER, "("):
                     # Member shape: %member(shape...) — the allocation shape.
                     self.advance()
-                    while not self.match(TokenKind.DELIMITER, ")"):
-                        if self.match(TokenKind.DELIMITER, ","):
-                            self.advance()
-                            continue
-                        expr = self.parse_expression()
-                        if expr is not None:
-                            alloc_shape.append(expr)
-                        else:
-                            break
+                    # The allocation shape is a subscript-triplet list, so it
+                    # is parsed by the SAME authority array subscripts use
+                    # (_parse_expression_list, which yields [[lo, hi(, step)],
+                    # ...]).  A plain parse_expression() loop has no concept of
+                    # ':' — it returned None at the colon and the collector
+                    # `break`ed, silently discarding the upper bound and every
+                    # later dimension / allocation item (round-20 audit E1).
+                    alloc_shape.extend(self._parse_expression_list())
                     if self.match(TokenKind.DELIMITER, ")"):
                         self.advance()
                     target_ast = MemberAccess(target=base, member=m.lower())
@@ -4274,15 +4272,8 @@ class FortranParser(_ExprMixin):
         elif self.match(TokenKind.DELIMITER, "("):
             # Bare array: arr(shape) — the parentheses are the shape.
             self.advance()
-            while not self.match(TokenKind.DELIMITER, ")"):
-                if self.match(TokenKind.DELIMITER, ","):
-                    self.advance()
-                    continue
-                expr = self.parse_expression()
-                if expr is not None:
-                    alloc_shape.append(expr)
-                else:
-                    break
+            # Subscript-triplet authority — see the member-shape branch.
+            alloc_shape.extend(self._parse_expression_list())
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
         return alloc_name, alloc_shape, target_ast

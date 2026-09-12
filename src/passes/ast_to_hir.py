@@ -1088,7 +1088,13 @@ class FortranASTToHIRPass(Pass):
         for a in node.get("allocations", []):
             allocs.append(HirAllocation(
                 name=a.get("name", ""),
-                shape=[self._convert_expr(s) for s in a.get("shape", [])],
+                # The shape is a subscript-triplet list ([[lo, hi(, step)], ...]),
+                # so it goes through the same converter array subscripts use.
+                # A bare _convert_expr per element returns None for the list
+                # form — the "already a literal value" branch has no case for
+                # it — which lowered ALLOCATE(v(lo:hi)) to a ZERO-size resize
+                # (round-20 audit E1).
+                shape=self._convert_mixed_indices(a.get("shape", [])),
                 target=self._convert_expr(a.get("target"))
                 if a.get("target") else None,
                 char_len=self._convert_expr(a.get("char_len"))

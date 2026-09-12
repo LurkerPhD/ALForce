@@ -967,10 +967,10 @@ inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 // entries — SIZE(ARR) is the total element count, SIZE(ARR, DIM=k) the extent
 // of the k-th dimension (DIM is 1-based in Fortran, the extent lookup is
 // 0-based, matching the arr overload's dim-1 indexing).
-template<typename T, int Rank>
-inline f2c_i4 size(const fortran_array<T, Rank>& a, int dim = 0) {
-    return dim > 0 ? static_cast<f2c_i4>(a._extent(dim - 1))
-                   : static_cast<f2c_i4>(a.size());
+template<typename R = f2c_i4, typename T, int Rank>
+inline R size(const fortran_array<T, Rank>& a, int dim = 0) {
+    return dim > 0 ? static_cast<R>(a._extent(dim - 1))
+                   : static_cast<R>(a.size());
 }
 
 // ── LEN intrinsic for a native-Fortran CHARACTER array descriptor ──

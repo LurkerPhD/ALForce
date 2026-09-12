@@ -838,9 +838,10 @@ inline void ensure_command_args() {
 }
 
 // IARGC() — returns number of command-line arguments (excluding program name)
-inline f2c_i4 iargc() {
+template<typename R = f2c_i4>
+inline R iargc() {
     ensure_command_args();
-    return static_cast<f2c_i4>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
+    return static_cast<R>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
 }
 
 // CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine).

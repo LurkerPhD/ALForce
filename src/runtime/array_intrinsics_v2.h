@@ -47,17 +47,17 @@ template<typename T, int N> inline T minval(const arr<T, N>& a) {
 }
 
 // ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
-template<typename T, int N> inline f2c_i4 maxloc(const arr<T, N>& a) {
+template<typename R = f2c_i4, typename T, int N> inline R maxloc(const arr<T, N>& a) {
     int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] > a.data()[idx]) idx = i;
-    return static_cast<f2c_i4>(idx + 1);
+    return static_cast<R>(idx + 1);
 }
-template<typename T, int N> inline f2c_i4 minloc(const arr<T, N>& a) {
+template<typename R = f2c_i4, typename T, int N> inline R minloc(const arr<T, N>& a) {
     int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
-    return static_cast<f2c_i4>(idx + 1);
+    return static_cast<R>(idx + 1);
 }
 
 // ── SIZE ────────────────────────────────────────────────────────
-template<typename T, int N> inline f2c_i4 size(const arr<T, N>& a, int dim = 0) {
+template<typename R = f2c_i4, typename T, int N> inline R size(const arr<T, N>& a, int dim = 0) {
     return dim > 0 ? a.extent(dim - 1) : a.capacity();
 }
 
@@ -136,7 +136,7 @@ template<int N> inline bool any(const arr<f2c_l4, N>& a) {
 template<int N> inline bool all(const arr<f2c_l4, N>& a) {
     for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
 }
-template<int N> inline f2c_i4 count(const arr<f2c_l4, N>& a) {
+template<typename R = f2c_i4, int N> inline R count(const arr<f2c_l4, N>& a) {
     f2c_i4 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
 }
 // 8-byte LOGICAL: the file's default LOGICAL under -i8, or an explicit
@@ -148,7 +148,7 @@ template<int N> inline bool any(const arr<f2c_l8, N>& a) {
 template<int N> inline bool all(const arr<f2c_l8, N>& a) {
     for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
 }
-template<int N> inline f2c_i8 count(const arr<f2c_l8, N>& a) {
+template<typename R = f2c_i4, int N> inline R count(const arr<f2c_l8, N>& a) {
     f2c_i8 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
 }
 

@@ -1708,3 +1708,85 @@ queue); only comparing a row against the source revealed it.
 advisory in both the docstring and its own output — it exists to order human
 review, and a threshold rule here would be permanently red across 84
 functions.
+
+---
+
+## Round 19 补充 — 19-10 收口:mypy 归零 + 门禁落地
+
+**注意:round 18(`63c16afa`/`435bec23` 等)从未写入本文档。** 这是本文档
+"增量写、不新建文件"约定的一个漏洞——它只防了崩溃,没防"忘了写"。补记在此:
+round 18 的修复已提交且通过门禁,内容为审计 17 轮遗留项;若后续需要其逐条
+明细,应回溯 `git log 63c16afa` 而非依赖本文档。
+
+### 静态检查:从"未检查"到"全绿"
+
+`mypy src/` **862 → 0**(105 文件)。六个 agent 分组修,每组只改自己那批文件,
+全部"修类型而不是修检查器"——没有新增 `# type: ignore`、没有 `cast()`、
+没有为消错而放宽到 `Any`。
+
+配套:`ruff` 207 → 0;`vulture`/`bandit`/`import-linter`(4 契约)配置并绿。
+
+### 门禁落地(**先修绿,再上锁**)
+
+`.githooks/pre-commit` 新增 `scripts_v2/util/check_type_checking_runtime.py`
+(仓库自带,非第三方工具,故不受"本地装了才跑"规则约束)。
+
+**验证方式不是"它存在",而是构造真实违规走完整 staged 流程**:
+
+| 工具 | 结果 |
+|---|---|
+| ruff | All checks passed |
+| vulture | clean |
+| mypy | Success: no issues found in 105 source files |
+| **TYPE_CHECKING 检查** | **FAILED → 提交被拦** |
+
+其余全部放行、只有它抓到——盲区与拦截能力同时被证明。
+
+### 🔴 本轮最重要的发现:注解活动本身会引入行为缺陷
+
+提交 `92ca94ef` 声称 2306 行改动"都是注解"。**e2e 直接推翻**:
+**36 DIFF + 28 CPP_BUILD_FAIL**,而基线全 PASS。四次编辑都在满足类型检查器时
+**改变了运行时语义**,模式完全一致——**为让检查器满意而改动了一个运行时决策**:
+
+| 位置 | 错误 | 后果 |
+|---|---|---|
+| `stmt_hir._nest_slice_loops` | 哨兵 `result_loop is None` 被初始化成 `[]`(为让注解成立) | 哨兵恒假 → 最内层循环**空体** → `X(1:5,1:5)=A` 静默不赋值(4 配置全 DIFF) |
+| `expr_hir._lower_array_ref` | 新增 `assert sym is not None` | 打死"USE 导入的模块保持原生 Fortran、本单元符号表无此名"这条**合法且有既有 guard** 的路径(`_lower_array_slice` 内部处处 `if sym is not None`),8 配置全 CPP_BUILD_FAIL |
+| `stmt_hir._lower_strided_ctor_write_1d` | 新增 `isinstance(stmt.value, CppInitializerList)`——**CppIR 类查 HIR 值** | 恒真 → 整条 strided 写入路径变死代码,静默退回 contiguous emit(忽略 step) |
+| `common_hir._emit_common_block_bindings` | `if m is None and gs is not None` 削成 `if m is None` | 跳过范围扩大到 fallback 分支,COMMON 成员从布局中丢失 |
+
+**每一处的正解都是准确类型,不是放宽检查**:该 `Optional` 就 `Optional`、
+该用 HIR 类就用 HIR 类(`_HAC` 而非 `_CIL`)、该保留原条件就保留原条件
+(并顺带补上 HEAD 靠运气躲过的 `m.array_extents` 空指针解引用)。
+
+**这条记录的意义超出本轮**:它说明"注解改动不会改行为"这个前提**不成立**,
+而四个缺陷里**没有一个被 mypy、ruff、vulture、bandit 或 1066 个单元测试发现**——
+只有真实 e2e 抓到了。任何大范围注解活动必须以全量 e2e 收口,不能只凭静态绿。
+
+### 同类第二例:注解引入静默非确定性
+
+一处"纯类型"编辑把 `set(...keys())` 传给按序迭代的 `build_implicit_decls`,
+使生成体顺序依赖 per-process 字符串哈希序。三层门禁结构性抓不到它
+(pytest 每次跑都通过——没有东西在比较两次运行;e2e-golden 也通过)。
+已用保序 `_DeclaredNames` 修复,并新增 `tests/unit/test_codegen_determinism.py`
+(子进程 × 3 个 `PYTHONHASHSEED` 比字节),**注入故障验证过它以正确的理由变红**。
+
+### 结果
+
+`all_pass` **前移** `91e14e8f → 24cdd801`:unit 1072 passed、e2e **0 DIFF/0 FAIL**(0 open
+entries)、`regression_test.sh` ALL TESTS PASSED (4/4)、`mystran_curr`/`nastran_curr`
+与 all_pass **md5/sha256/cmp 全部逐字节相同** ⇒ 性能劣化 0%,远在 1.02x 内。
+
+归档:`benchmarks/history/20260913-052218_24cdd801_24cdd801`。
+生成源码有 8 个文件差异,全部是 `f2c_arg(arr)` → `arr.data()`——
+按 runtime 自身定义(`src/runtime/common.h:868` 的模板特化,`f2c_has_data_ptr`
+为真时返回 `val.data()`)两者返回同一指针,故二进制相同。
+
+### Round 20 启动
+
+**全项目审计**(非 diff 范围),5 个独立只读审计员按层切分覆盖全部 105 个文件:
+lowering+hir / passes 前半 / passes 后半 / cpp_ir+abi+steps / src 顶层+parser+lexer。
+每个 brief 强制:逐条依 SKILL.md 铁律;每条须给 `file:line` + 违规代码 +
+**证明确实有害的调用方**;必须**自我证伪**后才上报;手工覆盖测试盲区
+(`abi/→hir/`、`cpp_ir/→lowering/`、`passes/→cpp_ir/`)。排序用
+`scripts_v2/util/audit_hotspots.py`(榜首 `cpp_ir/expressions.py::render`,22 修复/32 触碰)。

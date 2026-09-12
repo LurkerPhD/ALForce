@@ -38,11 +38,10 @@ class TypeDeclPass(Pass):
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params"}
 
-    # The diagnostic collector, created at construction rather than in
+    # The diagnostic collector, created at construction rather than only in
     # ``run`` so a derivation entry point called on its own reports the same
-    # way the pass does.
-    _dc: DiagnosticCollector = None
-
+    # way the pass does — the same pattern implicit_resolver / entry_expander /
+    # lower_to_cppir use.
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._dc = DiagnosticCollector()

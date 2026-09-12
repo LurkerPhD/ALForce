@@ -2160,13 +2160,16 @@ inline void idate(T* arr) {
 
 // ITIME — g77 extension, returns hour/minute/second as INTEGER(3)
 // CALL ITIME(t)  →  t = [hour, minute, second]
-inline void itime(void* m) {
+// The elements are the caller's DECLARED integer kind — 8 bytes under -i8 —
+// so the array is templated: casting to f2c_i4* wrote 4 of every 8 bytes and
+// left the high halves zero (the same defect as idate()).
+template<typename T>
+inline void itime(T* arr) {
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    auto* arr = static_cast<f2c_i4*>(m);
-    arr[0] = static_cast<f2c_i4>(tm->tm_hour);
-    arr[1] = static_cast<f2c_i4>(tm->tm_min);
-    arr[2] = static_cast<f2c_i4>(tm->tm_sec);
+    arr[0] = static_cast<T>(tm->tm_hour);
+    arr[1] = static_cast<T>(tm->tm_min);
+    arr[2] = static_cast<T>(tm->tm_sec);
 }
 
 // ── TRIM() — free function for Fortran TRIM intrinsic ──

@@ -39,9 +39,8 @@ from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               f2c_len_type_name, int_type_name,
                               split_literal_kind_suffix)
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
-                           complex_ctor_name, F2C_REAL_CTOR,
-                           F2C_INTEGER_CTOR, F2C_INTEGER_NAME,
-                           F2C_REAL_NAME)
+                           complex_ctor_name, default_int_type_name,
+                           F2C_REAL_CTOR, F2C_INTEGER_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.hir.const_expr import eval_kind_constant
 
@@ -239,7 +238,7 @@ def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
 # Literal
 # ═══════════════════════════════════════════════════════════════════
 
-def _get_hollerith_template_type(expr) -> str:
+def _get_hollerith_template_type(expr, int_width: int = 4) -> str:
     """Determine the C++ template type for a HOLLERITH literal.
 
     Uses the ``cpp_type`` field on the HirLiteral (set by upstream passes)
@@ -249,7 +248,7 @@ def _get_hollerith_template_type(expr) -> str:
     (bit shifts) and floating-point types (memcpy), so using the exact
     type name is always correct.
 
-    Falls back to ``f2c_integer`` when no type info is available.
+    Falls back to the FILE's default INTEGER when no type info is available.
     """
     from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
     cpp_type = getattr(expr, 'cpp_type', None)
@@ -261,7 +260,7 @@ def _get_hollerith_template_type(expr) -> str:
             name = cpp_type.name or ""
             if name:
                 return name
-    return F2C_INTEGER_NAME
+    return default_int_type_name(int_width)
 
 
 def _strip_kind_suffix(v: str) -> str:
@@ -297,12 +296,13 @@ def _lower_complex_literal(value, lit_type: str, ctx) -> CppExpression:
     return CppLiteral(value=str(value))
 
 
-def _lower_hollerith_literal(expr) -> CppExpression:
+def _lower_hollerith_literal(expr, ctx: LowerContext = None) -> CppExpression:
     """Lower a HOLLERITH literal via the ``f2c::hollerith<T>`` template."""
     chars = hollerith_chars(str(expr.value))
     if chars is None:
         return CppLiteral(value=str(expr.value))
-    template_type = _get_hollerith_template_type(expr)
+    template_type = _get_hollerith_template_type(
+        expr, ctx.int_width if ctx is not None else 4)
     chars = chars.replace("\\", "\\\\").replace('"', '\\"')
     return CppFunctionCall(
         name=hollerith_type_name(template_type),
@@ -362,7 +362,7 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
         return _lower_complex_literal(value, lit_type, ctx)
 
     if lit_type == "HOLLERITH":
-        return _lower_hollerith_literal(expr)
+        return _lower_hollerith_literal(expr, ctx)
 
     return CppLiteral(value=str(value))
 
@@ -924,7 +924,7 @@ def _lower_optional_param_ref(name, ctx) -> CppExpression:
     if sym and sym.cpp_type:
         target_type = _emit_type_str(sym.cpp_type)
     else:
-        target_type = F2C_INTEGER_NAME  # fallback; actual type unknown
+        target_type = default_int_type_name(ctx.int_width)  # unknown type → file default
     ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0),
                               is_void_ptr=True))
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
@@ -1889,7 +1889,8 @@ _INT_WRAP_OPS = ("+", "-", "*")
 _INT_WRAP_RUNTIME = {"+": F2C_IADD, "-": F2C_ISUB, "*": F2C_IMUL}
 
 
-def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
+def _widen_int_literal(e: Optional[CppExpression],
+                       int_width: int) -> Optional[CppExpression]:
     """Wrap a pure integer-literal expression in ``f2c_integer(...)``.
 
     A bare C++ integer literal is ``int`` (4 bytes) even under
@@ -1904,7 +1905,7 @@ def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
     if e is None:
         return None
     if CppF2CArg._is_integer_literal_expr(e):
-        return CppFunctionCall(name=F2C_INTEGER_NAME, args=[e])
+        return CppFunctionCall(name=default_int_type_name(int_width), args=[e])
     return e
 
 
@@ -2081,7 +2082,8 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
                 and is_integer_cpp_type(lt) and lt == rt):
             return CppFunctionCall(
                 name=_INT_WRAP_RUNTIME[op],
-                args=[_widen_int_literal(left), _widen_int_literal(right)],
+                args=[_widen_int_literal(left, ctx.int_width),
+                         _widen_int_literal(right, ctx.int_width)],
             )
 
     cpp_op = _FORTRAN_OP_MAP.get(op)
@@ -2574,12 +2576,12 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
         return _lower_intrinsic_elemental_call(c_name, raw_args, ctx)
 
     # Inquiry intrinsics dispatch on the type of their argument, not its
-    # value.  A bare C++ integer literal is always int (4 bytes), even under
-    # F2C_INTEGER_IS_I8; wrap it in f2c_integer() so HUGE(0) / KIND(0) /
-    # SIZEOF(0) report the file's default INTEGER kind.
+    # value.  A bare C++ integer literal is always int (4 bytes); wrap it in
+    # the FILE's default INTEGER so HUGE(0) / KIND(0) / SIZEOF(0) report
+    # that kind — 8 bytes under -i8.
     if expr.name.upper() in ("HUGE", "KIND", "SIZEOF"):
         args_exprs = [
-            CppFunctionCall(name=F2C_INTEGER_NAME, args=[a])
+            CppFunctionCall(name=default_int_type_name(ctx.int_width), args=[a])
             if isinstance(a, CppLiteral) and a.lit_type == "INTEGER" else a
             for a in args_exprs
         ]

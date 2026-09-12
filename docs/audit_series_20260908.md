@@ -983,3 +983,494 @@ predates it (`e9702e0b` has no such file). Convert that revision's sources first
 then build from the on-disk tree — `build_mystran/cpp_candidates` and
 `f2c_state.json` are gitignored, so checking out another revision does not
 disturb them.
+
+---
+
+# Round 19 — independent audit (2026-09-12)
+
+Read-only independent audit of the whole `src/` tree (105 .py, ~55.6k lines, plus
+first-party `src/runtime/*.h`; `src/runtime/eigen3/` excluded as vendored) at
+`module_unify_v2` HEAD `3733516d`, per `.github/skills/code-review/SKILL.md`
+(铁律 0–15, 建议 10–18, H1–H10) and `AGENTS.md` §0 Rule #8 + Compiler Invariants.
+
+### Automated gates (all commands run at this revision)
+
+| gate | command | result |
+|---|---|---|
+| unit tests | `python3 -m pytest tests/unit -q -p no:cacheprovider --no-cov` | **1065 passed** in 20.04s |
+| arch + type-name guards | `python3 -m pytest tests/unit/test_arch_guards.py tests/unit/test_type_name_judgment_guards.py -q` | **21 passed** in 9.46s |
+| layer imports | `python3 -m pytest tests/unit/test_layer_imports.py -q` | **11 passed** in 0.18s |
+| pass metadata | `python3 scripts_v2/util/check_pass_metadata.py` | `PASS: produces declarations consistent with ctx writes in all 43 pass files` |
+| ruff | `ruff check src/ scripts_v2/ tests/` | **NOT RUNNABLE** — `ruff` not installed (`No module named ruff`; `.venv/bin` has only pytest). Unchecked, not clean. |
+| mypy | `mypy src/` | **NOT RUNNABLE** — `mypy` not installed (`No module named mypy`). Unchecked, not clean. |
+
+### Findings (independent audit — VERDICT NOT CLEAN: 3 🔴, 7 🟡, 2 🟢)
+
+| # | severity | rule | location | what |
+|---|---|---|---|---|
+| 19-1 | 🔴 | 铁律0 / AGENTS §5 (root cause, dependency inversion) + 铁律15 | `src/passes/pipeline_def.py:112` vs `:157`; `src/passes/symbol_collector.py:637-638`; `src/passes/type_decl_pass.py:271-290` | **The F14 bound fold runs before the pass that creates the symbol it reads.** `SymbolCollectorPass` (pipeline position **2**) returns early on `var_type == "PARAMETER"` (`symbol_collector.py:637-638  # handled by separate pass`), so a unit-local PARAMETER has **no** symbol at position 14 — where `TypeDeclPass` runs. The symbol with `init_value` is minted later, by `ParamCollectPass` at pipeline position **34** (`pipeline_def.py:157`). The fold therefore silently resolves to `None` for **every** unit-local PARAMETER and returns the raw symbolic bound. Measured directly (probe printing `items_each_scope()` at the top of `TypeDeclPass.run`): the unit scope already holds `['n', 'v']`, but `n` has `init_value=None` while `lookup_flat('n')` returns the same symbol — the name resolved, the *value* did not exist yet. Module PARAMETERs work only because `ModuleUsePass` (position 3) populates them. See Evidence 19-1. |
+| 19-2 | 🔴 | AGENTS §5 + Compiler Invariant 3 | `src/type_mapping.py:896-905` + `src/cpp_ir/emitter.py:1140-1142` | A symbolic bound that does **not** fold is still appended raw: `extents.append(hi_str if lo_str == "1" else f"({hi_str})-({lo_str})+1")`. `_emit_struct_defs` writes `array_extents` verbatim into the struct **in the emitted header**, where a program-unit-local name is out of scope → the header does not compile (`error: 'n' was not declared in this scope`). The pre-fix code emitted a scalar member (wrong but compilable); the fold added the uncompilable path. See Evidence 19-2. |
+| 19-3 | 🟡 | 铁律14 (dead code) | `src/type_mapping.py:535` | `real_type_name(width)` has **zero** call sites in `src/`, `tests/`, `scripts_v2/`. Its live twin is `src/abi/names.py:73 default_real_type_name(width)`; the sibling helpers named in `test_arch_guards.py:418` (`int_type_name`, `complex_ctor_name`, `f2c_len_type_name`) are all live. Orphaned half of a helper family. |
+| 19-4 | 🔴 | 铁律0 / AGENTS §5 (proxy fix) | `src/type_mapping.py` `_fold_bound` + `src/lowering/expr_hir.py:3764-3768` | **A plain-C-array struct member of rank ≥ 2 does not compile.** `_fold_bound` (new in `71586bff`) folds only when **both** bounds resolve; `_member_c_array_extents` (`expr_hir.py:3671`) reads the same extents list, and when it is non-empty the member takes the 0-based `CppArrayRef` path. That path renders **one** index: `f"{base}[" + ", ".join(idxs) + "]"` (`expressions.py:313-318`) → `v.a[(2 - 1), (3 - 1)]` — a comma operator, so the lvalue is `float[3]`, not `float`. The plain-array path emits the flat expression instead (`a[((3-1))*((1)*(2)) + ((2-1))]`). Present **before and after** `71586bff` (the member was already a C array for literal bounds); rank-1 is fine. No runtime flattening helper is applied on this path (`grep -rn 'as_index_v' src/` returns nothing). See Evidence 19-4. |
+| 19-5 | 🟡 | 铁律7 (swallow + degrade) | `src/passes/module_use_pass.py:1251-1258` | `except Exception: continue` in the `_derive_native_modules` directory walk. An unreadable/unparseable candidate module source is skipped **with no diagnostic at all**, so the module silently never enters `module_sources` and every `USE` of it degrades to "no type info". The sibling `_scan_external_module` (line 1568-1580) does emit `W043`; this path has no `warn` parameter and emits nothing. |
+| 19-6 | 🟡 | 铁律7 (swallow + degrade) | `src/passes/lower_to_cppir.py:117-120` | `_fold_param_extents_in_decl`: `except Exception: return decl` — a failed `dataclasses.replace` returns the **unfolded** declaration, which is then hoisted to file scope where a unit-scoped PARAMETER is not in scope. No diagnostic; the caller cannot distinguish "nothing to fold" from "fold failed". Other `except` sites in the same file (`119`) are the only `except Exception` in `lower_to_cppir.py`. |
+| 19-7 | 🟡 | import/architecture | `src/cpp_ir/expressions.py:20` ↔ `src/type_mapping.py:19` + `src/cpp_ir/__init__.py:43` | **Order-dependent circular import.** `import src.type_mapping` first raises `ImportError: cannot import name 'as_logical_fn_name' from partially initialized module 'src.type_mapping'`; `import src.cpp_ir` first succeeds. `src.type_mapping` is the **only** one of 105 `src/*.py` modules that cannot be imported standalone (evidence below) — and it is exactly the module the SKILL's documented 铁律 12 command imports first, so that documented command **cannot run at all**. `tests/unit/test_native_module_session_widths.py:23` works around it with `import src.cpp_ir  # noqa: F401  (break the type_mapping circular import)`. |
+
+### Evidence 19-1 — the fold reads a symbol that does not exist yet (reproduced)
+
+`_bound_resolver` (`src/passes/type_decl_pass.py:271-290`) reads
+`gs.get(name).init_value` and folds it via `eval_kind_constant`. The symbol it reads
+must exist **with its `init_value` populated** at the moment TypeDeclPass runs. The
+pipeline order defeats that:
+
+```
+pipeline_def.py:112   TypeDeclPass(),                # 14 type declaration collection
+pipeline_def.py:157   ParamCollectPass(),            # 34 PARAMETER constant collection
+```
+
+and `src/passes/symbol_collector.py:637-638` (position 2):
+
+```python
+        if var_type == "PARAMETER":
+            return  # handled by separate pass
+```
+
+Direct measurement — probe printing `items_each_scope()` at the **top of
+`TypeDeclPass.run`**, on `p.f90` (PROGRAM-local `INTEGER, PARAMETER :: n = 4`, TYPE `t`
+with `real a(1:n)`):
+
+```
+UNIT P kind HirUnitKind.PROGRAM
+   scope keys: ['n', 'v']              # the name IS in the unit scope already
+SCOPE0 keys: []
+merged 'n': HirSymbol(name='n', ... is_parameter=True, is_dummy=False, ...,
+                      init_value=None)      # ← but the VALUE is still absent
+```
+
+Because `init_value is None`, `_fold_int` returns `None`, `_bound_resolver` returns
+`None`, `_fold_bound` gives the name back unchanged, and the extents list receives the
+raw symbol. The same probe on the module-typed F14 test shows the contrast — there
+`ModuleUsePass` (position 3) has already populated the symbol:
+
+```
+### unit gap_sym_bound_mod
+   member a extents= ['4']
+   'n' in get(): HirSymbol(... is_parameter=True, init_value=HirLiteral(value=4) ...)
+```
+
+The value is present for **only** those PARAMETERs that some earlier pass happens to
+mint: module-level ones (ModuleUsePass) — and for those, `_fold_bound` folds because
+both bounds resolve. The whole end-to-end repro follows.
+
+```
+$ gfortran -o /tmp/r19/fortA /tmp/r19/p.f90 && /tmp/r19/fortA
+   3.00000000               4            # pure Fortran: valid program
+$ python3 scripts_v2/run_pipeline.py --single /tmp/r19/projA/p.f90 -o /tmp/r19/outA -w /tmp/r19/wA --force
+Generated 1 file(s), 0 error(s), 2 output(s)      # deepf2c claims success
+$ cat /tmp/r19/outA/p.h
+struct t {
+    f2c_r4 a[n];                                  # ← n out of scope in the header
+};
+$ cat /tmp/r19/outA/p.cpp
+    t v;
+    static f2c_i4 n = 4;
+    v.a[(2 - 1)] = 3.0f;                          # ← use site indexes as an array
+$ g++ -std=c++17 -c -I/tmp/r19/outA -I/home/lurker/deepf2c/src /tmp/r19/outA/p.cpp
+/tmp/r19/outA/p.h:9:14: error: 'n' was not declared in this scope; did you mean 'yn'?
+/tmp/r19/outA/p.cpp:17:7: error: 'struct t' has no member named 'a'
+/tmp/r19/outA/p.cpp:18:22: error: 'struct t' has no member named 'a'
+```
+
+Also reproduced for a SUBROUTINE-local PARAMETER + local TYPE (`s1.f90`, identical
+errors) and for a non-PARAMETER symbolic bound (`s2.f90`:
+`struct t { f2c_r4 a[(m)-(lo)+1]; };` → `error: 'm' was not declared in this scope`).
+A module-level PARAMETER reached by host association from a CONTAINS child **does** fold
+(`s3.f90` → `f2c_r4 a[4];`, compiles) — because that route goes through the module
+symbol table, not because the unit scope is consulted.
+
+This is the 铁律 0 / AGENTS §5 failure mode in its sharpest form: the fix reads an
+**authority that is not populated yet** and cannot tell "this bound is not a constant"
+from "the constant's value has not been computed yet", so it silently degrades to the
+symbolic emission that does not compile. A variant-correct fix has to either (a) move /
+duplicate the PARAMETER value collection ahead of TypeDeclPass, or (b) defer the struct
+extent resolution until the value exists — not add another lookup on the same table.
+
+### Evidence 19-2 — the unfolded symbolic bound is emitted verbatim into the header
+
+`src/type_mapping.py:896-905` (new in `71586bff`):
+
+```python
+                lo_sym = _fold_bound(lo, resolve_bound)
+                hi_sym = _fold_bound(hi, resolve_bound)
+                if isinstance(lo_sym, int) and isinstance(hi_sym, int):
+                    extents.append(str(hi_sym - lo_sym + 1))
+                else:
+                    lo_str = str(lo_sym).strip().lower()
+                    hi_str = str(hi_sym).strip().lower()
+                    extents.append(hi_str if lo_str == "1"
+                                   else f"({hi_str})-({lo_str})+1")
+```
+
+`src/cpp_ir/emitter.py:1140-1142`:
+
+```python
+            if m.array_extents:
+                lines.append(f"    {mtype} {m.name}[{']['.join(m.array_extents)}]{init};")
+```
+
+That text goes into the `.h` (see the `p.h`/`s2.h` dumps above). Before the fold the
+non-literal branch appended nothing (the loop body was guarded by
+`isinstance(lo,(int,float)) and isinstance(hi,(int,float))`), so the member stayed a
+**scalar** — wrong, but it compiled. The new `else` branch makes an unresolvable
+symbol produce a non-compiling header. `s2.f90` is the minimal case:
+`struct t { f2c_r4 a[(m)-(lo)+1]; };`.
+
+### Evidence 19-3 — `real_type_name` is dead
+
+```
+$ grep -rnE "(^|[^_a-zA-Z])real_type_name\b" src/ tests/ scripts_v2/ --include='*.py' | grep -v default_real_type_name
+src/type_mapping.py:535:def real_type_name(width: int) -> str:          # the definition, no caller
+tests/unit/test_arch_guards.py:418:  (int_type_name / real_type_name / complex_ctor_name / f2c_len_type_name).   # docstring text only
+```
+
+Siblings for comparison (all have real callers):
+`int_type_name` — `decl_hir.py:20,78,142`, `expr_hir.py:39,326`, `implicit_resolver.py:19,343`,
+`symbol_collector.py:58,327,330`, `expr_type_resolution.py:46,407`, `transform.py:44,1011`;
+`complex_ctor_name` — `expr_hir.py:292`, `common_lowering.py:264-265`, `operator_overload_resolve.py`,
+`generic_interface_resolve.py`, `expr_type_resolution.py`, `blockdata.py`;
+`f2c_len_type_name` — `abi/calling.py:245,261`, `unit_hir.py`, `entry_hir.py`, `expr_hir.py`,
+`lower_to_cppir.py`. `real_type_name` has none. It was left orphaned by `0dc3c22e`
+("centralize bare f2c_ runtime type names") which introduced
+`src/abi/names.py::default_real_type_name` as the live authority.
+
+### Evidence 19-4 — rank ≥ 2 plain-C-array struct member does not compile
+
+Repro (`/tmp/r19/v2/r2.f90`, valid Fortran, `gfortran` builds and runs it):
+
+```fortran
+      PROGRAM R2
+      TYPE :: T
+        REAL :: A(2,3)
+      END TYPE T
+      TYPE(T) :: V
+      V%A(2,3) = 1.0
+      PRINT *, V%A(2,3)
+      END
+```
+
+`python3 scripts_v2/run_pipeline.py --single /tmp/r19/v2/r2.f90 -o ... --force` reports
+success; output:
+
+```
+$ grep -A4 "^struct" /tmp/r19/or2/r2.h
+struct t {
+    f2c_r4 a[2][3];
+};
+$ grep -n "v\.a" /tmp/r19/or2/r2.cpp
+15:    v.a[(2 - 1), (3 - 1)] = 1.0f;
+16:    f2c::write(6), v.a[(2 - 1), (3 - 1)];
+$ g++ -std=c++17 -fsyntax-only -I/tmp/r19/or2 -I/home/lurker/deepf2c/src /tmp/r19/or2/r2.cpp
+r2.cpp:15:27: error: incompatible types in assignment of ‘float’ to ‘f2c_r4 [3]’ {aka ‘float [3]’}
+```
+
+`(2 - 1), (3 - 1)` is the **C++ comma operator**, so the lvalue is the rank-1 sub-array
+`float[3]`, not an element. Cause chain, verified:
+
+1. `_member_c_array_extents` (`src/lowering/expr_hir.py:3671-3684`) returns the member's
+   extents list when non-empty, so the member takes the C-array branch.
+2. `_lower_member_access` (`expr_hir.py:3764-3768`):
+   ```python
+   if _member_c_array_extents(ctx, expr.target, expr.member):
+       adj = [CppLiteral(value=f"({i.render()} - 1)") for i in idxs]
+       base = f"{target.render()}.{expr.member}"
+       return CppArrayRef(name=base, indices=adj)
+   ```
+   — one `CppArrayRef` for **all** indices, with no call to `_flatten_adj`.
+3. `CppArrayRef.render` (`src/cpp_ir/expressions.py:313-318`) does
+   `f"{base}[{', '.join(idx_strs)}]"`.
+4. The plain-array path, by contrast, goes through `_flatten_adj`
+   (`expr_hir.py:1158-1170`) → `a[((3 - 1)) * ((1) * (2)) + ((2 - 1))]`.
+
+Instrumented real-pipeline trace (patch of `_lower_cstyle_ref` / `_lower_member_access` /
+`_flatten_adj`):
+
+```
+Counter({'_lower_member_access': 2})
+('_lower_member_access', 'HirMemberAccess(cpp_type=CppFundamentalType(name=f2c_r4 ...)')
+('_lower_member_access', 'HirMemberAccess(cpp_type=CppFundamentalType(name=f2c_r4 ...)')
+```
+
+`_lower_cstyle_ref` (whose dotted-name branch `expr_hir.py:1186-1191` would also emit a
+comma index) is never reached, so this finding is scoped to `_lower_member_access`.
+Rank-1 is unaffected and compiles (`V%A(2)` → `v.a[(2 - 1)]`). The module-member and
+PROGRAM-member variants both fail (`mod2.f90` identical errors), so this is not the
+module/native path. This is pre-existing (literal `a(2,3)` bounds already took the
+C-array branch before `71586bff`); the fold changes only which members **reach** it.
+
+### Evidence 19-5 / 19-6 — silent swallow sites
+
+```python
+# src/passes/module_use_pass.py:1251-1258 (inside the _derive_native_modules os.walk)
+                    try:
+                        text = open(path, 'r', errors='replace').read()
+                        lexer = FortranLexer(text, path, free_format=is_free_format(path))
+                        units = FortranParser(lexer.tokenize(), path).parse()
+                    except Exception:
+                        continue
+```
+No `warn`/`self._dc` call anywhere in the handler. Contrast
+`src/passes/module_use_pass.py:1568-1580`, the sibling path, which emits `W042`/`W043`.
+AST census of every `except` handler in `src/` (105 files, 71 `except` sites, handlers
+classified by whether the body contains any diagnostic/raise): the module_use_pass:1257
+and lower_to_cppir:119 handlers are among the 48 with no diagnostic call; the rest were
+inspected and are best-effort parse/fold fallbacks (`(ValueError, TypeError)` around
+`int()`/`float()`), where returning the default is the documented contract.
+
+```python
+# src/passes/lower_to_cppir.py:117-120
+    try:
+        return _replace(decl, type=_new)
+    except Exception:
+        return decl
+```
+
+### Gate results for the rules that are clean (with the command that shows it)
+
+| rule | command | result |
+|---|---|---|
+| 铁律 1 | `grep -rnE "if\s+.*\b(name\|file\|path\|stem)\b.*==\s*['\"]" src/ --include="*.py"` | 9 hits, **all** intrinsic-name / C-kind tables (`expr_hir.py:2562,2614,2661` — `INDEX`/`PRESENT`/`RESHAPE`; `type_mapping.py:688` `C_PTR`; `param_expr.py:316,321` `SELECTED_*_KIND`; `parser.py:118,133,140`). Explicit SKILL exemption ("Fortran 内建函数名查 `intrinsics.py` 表"). Clean. |
+| 铁律 2 | `grep -rnE '"f2c::' src/ --include="*.py" \| grep -vE '(intrinsics\|type_mapping)\.py'` | **0 hits**. Clean. |
+| 铁律 3 | `grep -rnE '\bname\s*\+\s*["'"'"'_]' src/ --include="*.py"` | 1 hit: `src/abi/target.py:496` inside `AbiTarget.safe_ident` — the keyword/CLIB-escape authority itself. Clean. |
+| 铁律 4 | `grep -rn "hir\." src/cpp_ir/ --include="*.py"`; `grep -nE "'\([A-Z]\d" src/cpp_ir/emitter.py` | 1 hit, `emitter.py:370` — a **comment** naming `io_hir.fortran_fmt_to_cpp` (the producer); 0 format-literal hits. Clean. |
+| 铁律 5 | `grep -rnE "in\s+'[ijklmn]+'" src/lowering/ --include="*.py"` | **0 hits**. Clean. |
+| 铁律 6 | `grep -rnE '\.render\(\).*re\.(match\|search\|findall\|sub)' src/*.py`; `grep -rnE '\.render\(\)\s*(not )?in \(\|\.render\(\)\s*=='` | 0 / 1 hit (`expressions.py:808`, a docstring recounting a removed check). Clean. |
+| 铁律 6b | `grep -rnE "'[a-z_]+' in .*\.type\.name"`; `grep -rnE 'Cpp(Fundamental\|Named)Type\(f?"[^"]*[&*<]'` | **0 / 0 hits**; `test_type_name_judgment_guards.py` 21 passed. Clean. |
+| 铁律 6c | `grep -rnE 'c_name\s*==\s*"\|c_name\.startswith\("' src/lowering/` | **0 hits**. Clean. |
+| 铁律 6d | `grep -rnE '\.startswith\("_f2c_' src/lowering/ src/passes/` | 2 hits — `equiv_hir.py:42 is_equiv_buffer_name()`, `expr_hir.py:3017 is_retbuf_name()` — both **are** the SKILL-prescribed helper form ("在拥有命名约定的模块暴露 `is_equiv_buffer_name()`"). Clean. |
+| 铁律 8 | `python3 -m pytest tests/unit/test_layer_imports.py -q` (11 passed) **plus** the three documented blind spots checked manually: `abi/ → hir/` 0 hits; `cpp_ir/ → lowering\|passes` 0 hits; `lowering/ → passes` 0 hits; `passes/ → cpp_ir` has 40+ hits. | Clean / pre-existing (see 19-8). |
+| 铁律 9 | `grep -rnE "BLACKLIST\|_C_KEYWORDS" src/ --include="*.py"` | 2 hits, both `src/steps/step2_preproc.py:33,62` — a **local** `_FORT_C_KEYWORDS` set for cpp-keyword detection, unrelated to the protected `_C_KEYWORDS`/`BLACKLIST`. Clean. |
+| 铁律 10 | `python3 scripts_v2/util/check_determinism.py --single tests/e2e_single/2int.f` → `PASS: output identical across seeds (0, 1, 2) (9 files)`; plus a manual `PYTHONHASHSEED={0,1,2}` 3-way `diff -r` on a derived-type deck → identical. Clean. |
+| 铁律 11 | `grep -rnE "span.*=\|def __init__.*span" src/cpp_ir/ --include="*.py"` | **0 hits** — CppIR nodes still carry no span parameter. Clean. |
+| 铁律 12 | the SKILL's documented command | **cannot run** — see 19-7. The enumeration was re-run after `import src.cpp_ir`: `done` with **no `GAP:` line** (all 100 base×kind×flags combinations map). Table clean; the documented command is broken. |
+| 铁律 13 | `grep -rn "enter_scope\|set_current_unit\|lookup_current" src/`; `grep -rnE "unit_\w+_vars\|is flat\|may have its type overwritten\|flat across all"` | Scope class **is** on the main path (`symbol_collector.py:399 enter_scope`, 60+ `set_current_unit` callers, `lookup_current` consumers in `common_hir`/`decl_hir`/`stmt_hir`); the only "flat" hits are the **storage-shape** sense of flat column-major arrays, not symbol-table flatness. Clean. |
+| 铁律 14 | AST dead-symbol sweep + `grep -rn "class .*SymbolTable\|class .*Symbol\b"`; `grep -rn "def fortran_to_cpp\|FORTRAN_INTRINSIC_TO_C"` | One symbol table (`ScopedSymbolTable`), one intrinsic table (`intrinsics.py`), one type-mapping entry (`type_mapping.fortran_to_cpp_type`). No duplicate authority. One orphaned function (19-3). |
+| 铁律 15 | `grep -rnE "is flat\|type overwritten\|flat across\|more reliable than\|workaround\|hack\|avoid the"`; `grep -rnE "unit_[a-z_]+_vars\|local_vars = set"` | 0 self-admission comments (all "flat" hits are the storage sense); 0 per-unit variable-set recomputes. Defensive `getattr(sym,'is_x',False)` exists in quantity in `lowering/`, but is the documented attribute-presence contract on `HirSymbol`/`CppArrayType`, not a symbol-field-completeness workaround. Clean. |
+| H1 | `grep -rnE "print\(\"here\|pdb\.set_trace\|breakpoint\(\)\|TODO: remove\|XXX:\|FIXME" src/` | **0 hits**. Clean. |
+| H2 | `grep -rnE "/home/\|C:\\\\\|/Users/\|127\.0\.0\.1\|\b\d{1,3}(\.\d{1,3}){3}\b" src/ --include='*.py'` | **0 hits**. Clean. |
+| H3 | `grep -rn "sys.exit" src/ --include='*.py'` | 1 real call: `src/pipeline.py:431 sys.exit(e.code)` — the CLI orchestrator entry, not library code. Clean. |
+| H9 | `git ls-files \| grep -E "\.(bak\|orig\|rej)$\|~$\|__pycache__"` | **empty**. Clean. |
+| 建议 14 | `grep -L '"""' src/passes/*.py` | **empty** — every pass file has a docstring. Clean. |
+| 建议 16 | `ls .github/workflows/*.yml`; `ls mypy.ini pyproject.toml` | `ci.yml` exists with unit-test, metadata, determinism, ruff and mypy jobs; `pyproject.toml` present. Clean. |
+| 建议 18 | `grep -rn "preserves" src/passes/*.py` | **0 hits** — the dead `preserves` metadata was removed from the `Pass` ABC. Resolved. |
+
+### Evidence 19-7 — the circular import, and why no gate catches it
+
+```
+$ python3 -c "import src.type_mapping"
+  File "/home/lurker/deepf2c/src/cpp_ir/expressions.py", line 20, in <module>
+    from src.type_mapping import as_logical_fn_name, range_type_name
+ImportError: cannot import name 'as_logical_fn_name' from partially initialized module
+'src.type_mapping' (most likely due to a circular import)
+
+$ python3 -c "import src.cpp_ir; import src.type_mapping; print('OK')"
+OK
+```
+
+Standalone-importability sweep over every non-vendored `src/**/*.py` (105 modules,
+`python3 -c "import <mod>"` each in a fresh interpreter):
+
+```
+FAIL: src.type_mapping
+standalone import failures: 1
+```
+
+The cycle is `type_mapping.py:19 → cpp_ir/__init__.py:43 → cpp_ir/expressions.py:20 →
+type_mapping`; it only bites when `type_mapping` is the **first** module of the pair to
+be imported. Every gate passes because every gate imports `src.cpp_ir` (directly or via
+`src.passes.*`) before `src.type_mapping`, and
+`tests/unit/test_native_module_session_widths.py:23` pins the workaround in a comment:
+`import src.cpp_ir  # noqa: F401  (break the type_mapping circular import)`.
+No test asserts that a module is importable on its own, which is why this survived.
+
+| # | severity | rule | location | what |
+|---|---|---|---|---|
+| 19-8 | 🟡 | 铁律8 (blind spot) | 40+ sites in `src/passes/*.py` | The SKILL lists `passes/ → cpp_ir/` direct import as a **forbidden direction** ("应通过 `lowering/` 间接走"), and `test_layer_imports.py` does not cover it. It is nevertheless pervasive: `pipeline_def.py:96-112` orders `TypeDeclPass`, `CommonLoweringPass`, `ExprTypeResolutionPass`, … and each imports `src.cpp_ir.cpp_types` / `src.cpp_ir.nodes` / `src.cpp_ir.emitter` directly (full list in the rule-8 row above). Earliest occurrence `ce45f4ba` ("first commit for new architect"), so this is **pre-existing by design**, not a regression — reported because a live, uncovered SKILL铁律 with 40+ violations is a rule that no longer binds, and because round 1 already recorded it as a known-unclosed item ("passes building CppIR (P1-1) … Round-2 (C3) confirmed"). |
+| 19-9 | 🟢 | H4 / H6 | `src/passes/ast_to_hir.py:1263-1272`; 157 functions >50 lines | `ast_to_hir.py` compares raw `node_type` **integers** (`if nt == 19: … 20: … 21:`) with only a comment naming them (`# Node type 19 = CONTINUE, 20 = CYCLE, 21 = EXIT`). It is the sole site of this kind. H6: 157 of 1809 functions exceed 50 lines; the largest are `stmt_hir._lower_array_slice_loops` (355), `expr_hir._lower_substring_ref` (250), `lower_to_cppir._strip_save_assignments` (197) — long but single-purpose lowering routines. |
+| 19-10 | 🟡 | 铁律7 (blind spot, unchecked) | `src/` (whole tree) | `ruff` and `mypy` — two of the five gates the task specifies — **could not be run** in this environment (`ruff`/`mypy` not installed; `.venv/bin` has only pytest). The CI workflow installs them, so the revision may still be clean, but this audit did **not** verify it. `python3 -m pytest` and `check_pass_metadata.py` were the only automatable gates actually executed. |
+
+### Additional findings
+
+| # | severity | rule | location | what |
+|---|---|---|---|---|
+| 19-11 | 🟡 | AGENTS.md §0 Rule #1 ("Each file under `src/passes/` contains exactly ONE Pass class. No exceptions.") + 铁律14 (duplicate registration) | `src/passes/hir_validation.py:18` and `:37` | **Two Pass classes in one file, both registered in the pipeline.** `HIRValidationPass` (`name = "hir-validate"`, registered `pipeline_def.py:95` as position 1) and its subclass `HIRPreLoweringValidationPass` (`name = "hir-pre-lowering-gate"`, registered `pipeline_def.py:151` as position 32). Both are instantiated and run (`check_pass_metadata.py` counts 43 pass files). The subclass is a legitimate design (gate reusing the structural checks), but it is filed in the same module, which the project's own architecture rule forbids "no exceptions". No test enforces the rule (grep for an enforcement test returns nothing), so this is the only site. |
+| 19-12 | 🟢 | 铁律7 blind spot (guard hole, no live instance) | `tests/unit/test_arch_guards.py:62-74` | `test_no_bare_except_pass` detects `except: pass` / `except Exception: pass` by **literal substring** match on the file text. It therefore misses the semantically identical `except Exception:\n    pass` (newline instead of a space), and any type-qualified variant (`except (ValueError, TypeError): pass`). An AST census for `ExceptHandler` with `type is None or type.id == 'Exception'` and body exactly `[Pass]` returns **zero live instances** today (`src/`, 105 files) — so there is no current violation, but the guard would not catch the first one written as a two-liner. This is the SKILL's own documented blind spot, and it is still open. |
+
+### Clean but worth stating (commands that returned nothing / not the rule's target)
+
+* `grep -rnE "print\(\"here|pdb\.set_trace|breakpoint\(\)|TODO: remove" src/` → **0** (H1). The only `TODO|FIXME|HACK|XXX` hit in the first-party runtime headers is `unit_manager.h:224`, inside a doc comment about a Fortran temp-file naming convention — not a debug trace.
+* `grep -rnE "/home/|C:\\\\|/Users/|127\.0\.0\.1" src/` → **0** in both `.py` and first-party `.h` (H2).
+* `grep -rn "sys.exit" src/` → one call, `pipeline.py:431`, the CLI orchestrator (H3).
+* `git ls-files | grep -E "\.(bak|orig|rej)$|~$|__pycache__"` → **empty** (H9).
+* `grep -L '"""' src/passes/*.py` → **empty** (建议14).
+* `grep -rn "preserves" src/passes/*.py` → **empty** (建议18 resolved — the dead metadata field was removed from the `Pass` ABC).
+* Runtime headers: **0** raw `malloc(`/`free(` in any first-party header, 0 hardcoded paths, 0 debug traces. The `catch (...) { return <default>; }` sites in `array_v2.h`, `io.h`, `write.h` are documented best-effort probes of unit state (`_is_stream`, `_init_pread_base`, `rd_fgets_mode`) that must not throw during a READ/WRITE; not reported as 铁律7 violations.
+* `python3 scripts_v2/util/check_width_threading.py` → `OK — no function reads an unbound width` / `unbound ctx` / `omits the widths` (repo-specific guard, run in addition to the SKILL's list).
+* Full `except` census: 71 `except` sites in `src/`. 48 have no diagnostic call in the handler. 46 of those are `(ValueError, TypeError)` / `ValueError` around `int()`/`float()`/`str()` conversions in functions typed `-> Optional[int]`, where returning `None` is the documented contract and the caller continues with the symbolic/default path. The 2 real defects are 19-5 and 19-6.
+
+### Findings summary
+
+**VERDICT NOT CLEAN: 3 🔴, 7 🟡, 2 🟢.**
+
+| severity | count | ids |
+|---|---|---|
+| 🔴 | 3 | **19-1** (the F14 fold reads `init_value` before `ParamCollectPass` mints it → every unit-local PARAMETER fails to fold), **19-2** (the unfolded symbolic bound is emitted verbatim into the header → header does not compile), **19-4** (rank≥2 C-array struct member emits a comma index → does not compile) |
+| 🟡 | 7 | 19-3 (dead `real_type_name`), 19-5 / 19-6 (silent swallow), 19-7 (order-dependent circular import; the SKILL's 铁律 12 command cannot run), 19-8 (`passes/ → cpp_ir/` uncovered), 19-10 (ruff+mypy unrunnable), 19-11 (two Pass classes in one file) |
+| 🟢 | 2 | 19-9, 19-12 |
+
+**19-1 and 19-2 are one defect seen at two layers**, both **new in `71586bff`** (the F14
+fix): because the fold never fires for a unit-local PARAMETER, the *new* `else` branch in
+`_fold_bound` appends the **symbolic** text to `array_extents`, and the emitter writes
+that text into the header. Before `71586bff` the same input produced a scalar member —
+wrong, but it compiled. The committed F14 test passes because its TYPE and its PARAMETER
+live in the **same module**, so `ModuleUsePass` had already populated `init_value`; the
+test never exercises the branch the fold was written for. 19-4 is pre-existing (literal
+bounds already took the C-array branch) but is the same "member shape vs member indexing"
+surface and has an equally small, compiling-Fortran repro.
+
+**Suggested direction (not applied):** the semantic authority for "what is this
+PARAMETER's value" is the value-collection pass. Either run the PARAMETER value
+collection before `TypeDeclPass` (so the symbol is complete when read), or make the
+struct-extent resolution consume `ctx.param_values_by_unit` — the table
+`lower_to_cppir._fold_param_extents_in_decl` already uses for the same question at the
+same stage. Adding another lookup on the same table (what 19-1 reports) cannot fix it.
+For 19-2, an unserializable bound must be a hard error (Compiler Invariant 8: "Never add
+a silent default for an unresolved reference") rather than raw text in an emitted header.
+For 19-4, the member path must route through the same flattener the plain-array path uses
+(`expr_hir._flatten_adj`).
+
+* `ruff check src/ scripts_v2/ tests/` — not installed.
+* `mypy src/` — not installed.
+* 铁律 12's documented command — fails on its own import order (19-7); the underlying
+  enumeration was re-run successfully after `import src.cpp_ir` and shows **no mapping gap**.
+
+### Gates that could not be run
+
+* `ruff check src/ scripts_v2/ tests/` — **not installed** in this environment (`.venv/bin` has only pytest; `python3 -m ruff` → `No module named ruff`). The CI workflow installs it, so the revision may still be clean, but this audit did not verify it.
+* `mypy src/` — **not installed** for the same reason. Unchecked.
+* 铁律 12's documented detection command — fails on its own import order (19-7); the underlying enumeration was re-run successfully after `import src.cpp_ir` and shows **no mapping gap** across all 100 base×kind×flags combinations.
+
+---
+
+## Round 19 addendum — status re-check against the author's in-progress work
+
+While this audit was running, the author session committed `abcd771d` ("test: red case
+for a unit-local PARAMETER member bound (audit 19-1/19-2)") and left **uncommitted
+working-tree edits** in `src/type_mapping.py`, `src/passes/type_decl_pass.py` and
+`src/passes/module_use_pass.py` that respond to 19-1/19-2. The findings above are
+recorded against the audit baseline `3733516d`; this addendum records what the edits
+change, measured by re-running every repro.
+
+**What the edits do.** `derived_type_member_to_cpp_member` gains a `diagnose` callback;
+a bound that does not fold is now **omitted from `array_extents`** and reported (W049)
+instead of being appended as raw symbolic text. `TypeDeclPass._bound_resolver` gains a
+second authority (`hu` → the unit's own PARAMETER declarations read from HIR) in
+addition to `ctx.global_symbols`.
+
+**Re-measured, all repros, `g++ -std=c++17 -fsyntax-only`:**
+
+| repro | before (baseline `3733516d`) | after (working tree) |
+|---|---|---|
+| `p.f90` PROGRAM-local PARAMETER | header `f2c_r4 a[n];` — **FAILS** | `f2c_r4 a[4];` — **COMPILES** |
+| `s1.f90` SUBROUTINE-local PARAMETER | **FAILS** | **COMPILES** |
+| `s3.f90` module PARAMETER via host assoc. | COMPILES | COMPILES |
+| `t.f90` committed F14 test | COMPILES | COMPILES |
+| `rank1.f90` rank-1 member | COMPILES | COMPILES |
+| `s2.f90` non-PARAMETER bound `a(lo:m)` | header `a[(m)-(lo)+1]`, **FAILS** (scope) | member omitted → use site `v.a(2)` — still **FAILS** (`expression cannot be used as a function`) |
+| `r2.f90` / `mod2.f90` rank-2 member | **FAILS** (comma index) | **FAILS** (unchanged — 19-4) |
+
+Unit suite on the working tree: **1065 passed** in 18.99s (unchanged).
+
+**Left open by the edits, still mine to report:**
+
+* **19-2 is narrowed, not closed.** The W049 path made the *diagnostic* honest, but the
+  emission is still wrong: for `s2.f90` the member is dropped from the struct while the
+  use site still indexes it, so the generated `.cpp` does not compile
+  (`v.a(2)` → `error: expression cannot be used as a function`). The warning does reach
+  `generate.json` (`{"code": "W049", "message": "cannot fold the dimension bound of
+  member 'a' ...; the member is omitted ..."}`) but it does **not** reach stdout, and the
+  pipeline still reports `Generated 1 file(s), 0 error(s)` — so a conversion that cannot
+  compile is still a clean success. Compiler Invariant 8 ("Never add a silent default for
+  an unresolved reference") wants this to be a hard error, not a warning.
+* **19-4 is untouched** (rank ≥ 2 member, comma index) — independent of the fold.
+* The new second authority in `_bound_resolver` duplicates HIR-declaration reading that
+  `ParamCollectPass._collect_simple_int_params` / `collect_unit_param_decls` already do;
+  AGENTS.md §0 Rule #8 prefers one shared traversal in `src/hir/` over a second walk in a
+  consumer. Worth checking whether it can import the existing authority instead.
+* `TypeDeclPass` now constructs a `DiagnosticCollector` in `__init__` **and** replaces it
+  in `run()`; the class-level `_dc: DiagnosticCollector = None` declaration is a third
+  holder of the same field. `check_pass_metadata.py` still passes (43 files).
+
+---
+
+## Round 19 — fixes (author response to the findings above)
+
+Each finding was verified against the artifact, not the report's prose; two
+were confirmed with a **reproducer before any `src/` change**, and one was
+*falsified as stated* (see 19-1).
+
+| # | disposition | commit | evidence |
+|---|---|---|---|
+| 19-1 | **partly falsified, partly real** | `d6ab1ab7` | The stated mechanism ("the branch is dead — `gs.get()` needs `_current_unit`") is false: `lookup()` returns `self._scopes[0]` when no unit is set (`symbol_table.py:209`), so the module-scope PARAMETER *does* fold — measured `f2c_r4 a[4]` in the emitted header. But the severity was right for the sibling reason: a **program-unit-local** PARAMETER was not in the symbol table at pass 14 (`param-collect` is 33), so the fold missed it. Red test first: `gap_derived_member_unit_param_bound.f90` failed in all four configs with `error: 'n' was not declared in this scope`. Fixed by adding the unit's own HIR declarations as a second authority (`collect_unit_param_decls`, the same one ExprTypeResolutionPass uses). |
+| 19-2 | **closed** | `d6ab1ab7` + `09332181` | First narrowed (omit + W049), then — on the auditor's addendum that a warning still let the pipeline print "0 error(s)" while emitting a use site that cannot compile — made a hard `E040` (Compiler Invariant 8) **with the unit's source file attached**, which is what makes `step6_transpile` fail the affected file and withhold its `.cpp`. Verified: `[FAIL] s2b.cpp — generator error, no .cpp produced` / `1 conversion error(s)`. |
+| 19-3 | closed | `634b1eeb` | `real_type_name` had zero call sites (only docstring prose named it). Removed; prose now names the live `abi/names.py::default_real_type_name`. |
+| 19-4 | **closed** | `49f68264` + `5fe309e6` | Confirmed pre-existing and reachable from *valid* Fortran (unlike 19-1/19-2): `v.a[(i-1), (j-1)]` is the comma operator. Red test `gap_derived_member_rank2_array.f90` failed with the auditor's exact error. Fixed by joining the adjusted indices with `][` → `v.a[(i - 1)][(j - 1)]`. Deliberately **not** `_flatten_adj`: a C multi-dim array is indexed dimension by dimension, whereas `_flatten_adj` suits `f2c::arr`'s flat storage — my first attempt flattened and was wrong, caught by the same test. |
+| 19-5 | closed | `345a12b8` | Now emits `W043`, matching the sibling `_scan_external_module`. |
+| 19-6 | closed | `345a12b8` | `except Exception: return decl` → `raise PipelineError(...)`. The fallback returned an unfolded declaration hoisted to file scope, where a unit-scoped PARAMETER does not exist. |
+| 19-7 | **closed** | `f358124a` | Both names are leaf constants; moved to `src/abi/names.py`, which is documented as the standalone name authority. `import src.type_mapping` now succeeds, and a sweep of all 105 modules (excluding vendored `eigen3`) finds **0** that fail standalone import (was 1). |
+| 19-8 | **not fixed — escalated, not dismissed** | — | `passes/ → cpp_ir/` direct import at 40+ sites. The SKILL calls this forbidden; the auditor dates it to the **first** commit of the new architecture and notes round 1 already recorded it as known-unclosed. Rewriting 40+ call sites' import structure is a refactor of the whole pass layer, not an audit fix, and it cannot be validated by the e2e suite alone. Recorded here as the one finding I am deliberately not closing this round. |
+| 19-9 | accepted as-is (🟢) | — | `ast_to_hir.py` raw `node_type` integers with a naming comment (single site); 157 long functions. |
+| 19-10 | **cannot fix from here** | — | `ruff`/`mypy` are not installed in this environment; recorded as *unchecked*, not clean — see the report's own gate table. |
+| 19-11 | accepted, design noted (🟡) | — | `hir_validation.py` holds a Pass and its subclass; the subclassing is a legitimate gate-reuse design, the AGENTS Rule #1 violation is the filing. Not a correctness defect. |
+| 19-12 | closed | `634b1eeb` | Rewritten as an AST walk. Proven against six synthetic cases: the four swallow forms (same-line, two-line, bare, tuple) are now caught; a handler that reports and a two-statement body are correctly not flagged. AST census finds zero live instances — matching the auditor's count. |
+
+### On the auditor's caveat about concurrent work
+
+The auditor's addendum is correct that it watched a moving tree, and its
+"narrowed, not closed" verdict on 19-2 was right at the time. Two points are
+worth recording because they change how the finding should be read:
+
+1. **19-1's mechanism is not what the finding says.** The finding's headline
+   claim — the fold reads a symbol that does not exist, because
+   `set_current_unit(None)` makes the global-scope branch unreachable — is
+   falsified by measurement: the module-scope case folds to `a[4]`. The real
+   gap was narrower (unit-local PARAMETERs only), and the finding's own
+   minimal repro happened to be a case that *does* work. A finding can be
+   right about severity and wrong about cause; both were checked separately.
+2. **The `_dc` triple-holder note is a false positive.** Creating the
+   collector in `__init__` is the pass layer's established pattern for
+   derivation entry points called outside `run()` — it is copied from
+   `ModuleUsePass`, which documents exactly that reason. The class-level
+   annotation is its own convention there too. Kept, deliberately.
+
+### Verification for this round's fixes
+
+- unit: `1065 passed`
+- guards (`test_arch_guards.py` + `test_type_name_judgment_guards.py` +
+  `test_layer_imports.py`): `32 passed`
+- e2e: recorded below on completion
+- three new tests, each proven red before its fix:
+  `gap_derived_member_unit_param_bound.f90`,
+  `gap_derived_member_rank2_array.f90`, and the task-#8 alias case
+  `gap_write_unit_module_alias` (commits `5b20c94f`/`c9b5deab`)
+
+### Task #8 — closed (was listed open, actually a real defect)
+
+`USE m, ONLY: unit_out => iount_out` on an **external** module, used both as a
+WRITE unit number and as an expression. Root cause: `external_module_use` is
+keyed by the **local** spelling (`external_module_var_info` documents it,
+`hir_validation.py:172` probes it that way), and `ExprTypeResolutionPass` was
+the lone consumer probing it with the alias already unwrapped. Fixed in
+`c9b5deab`; the sibling un-aliased case passes, which is what isolates the
+alias as the trigger. Generated C++ lands both use sites on
+`F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out)` — the alias has no link
+symbol anywhere.

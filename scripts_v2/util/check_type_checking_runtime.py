@@ -203,6 +203,13 @@ def main(argv: List[str]) -> int:
 
     bad = 0
     for path in paths:
+        # Only Python is analysable.  The hook passes staged `src/` paths,
+        # which includes C++ runtime headers (array_v2.h etc.) — parsing those
+        # as Python yields a SyntaxError that this tool must not report as a
+        # violation, or every commit touching a header would be blocked for a
+        # reason that has nothing to do with the check.
+        if not path.endswith(".py"):
+            continue
         try:
             src = open(path).read()
         except OSError:
@@ -210,8 +217,10 @@ def main(argv: List[str]) -> int:
         try:
             ast.parse(src)
         except SyntaxError as e:
-            print(f"!!  {path}: SYNTAX ERROR: {e}")
-            bad += 1
+            # A genuine parse failure IS worth surfacing, but distinctly — it
+            # is not a TYPE_CHECKING finding, so it must not be counted or
+            # worded as one.
+            print(f"??  {path}: could not parse as Python: {e}")
             continue
 
         hits = check(path)

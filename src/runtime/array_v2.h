@@ -1785,6 +1785,28 @@ inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
     _raw_section_walk(base, extents, lb, lo, hi, ones,
                       [&](T& v) { v = static_cast<T>(val); });
 }
+// Scalar RHS with an EXPLICIT stride (``tbl(9:1:-2) = 0.0d0`` on a bare
+// external-module array).  The 5-argument overload above hard-codes a stride
+// of 1, which walks the whole span; a stepped section must visit only the
+// stepped positions.  Same shape as the step-taking arr / initializer-list
+// overloads, so all three section sources agree on what a stride means.
+//
+// Routes to ``_raw_section_walk_desc``, NOT ``_raw_section_walk``: the plain
+// walker is deliberately ascending-only (see its own comment — the hot MITC
+// path must stay a single tight loop), so a descending stride there yields
+// ``l[0] > h[0]`` and writes NOTHING.  The _desc walker rolls each dimension's
+// odometer in that dimension's own stride direction, which is what the two
+// sibling step-taking overloads already use for this exact case.
+template<typename T, typename S>
+inline void raw_array_slice_write(T* base, std::initializer_list<int> extents,
+                                  std::initializer_list<int> lb,
+                                  std::initializer_list<int> lo,
+                                  std::initializer_list<int> hi,
+                                  std::initializer_list<int> step,
+                                  S val) {
+    _raw_section_walk_desc(base, extents, lb, lo, hi, step,
+                           [&](T& v) { v = static_cast<T>(val); });
+}
 // Initializer-list source: an array-constructor RHS distributed over the
 // section positionally (Fortran ``c(1, 1:5, 2) = (/1,2,3,4,5/)`` — a strided
 // line on a rank>=3 target).  Builds a temporary 1-D arr so the same

@@ -884,7 +884,24 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
     # raw-storage helpers — same authority as the read paths, so a section
     # write can never diverge from a section read on how the array is
     # referenced.
-    ext_assign = _lower_external_array_slice_assign(stmt, tgt, ctx, lo, hi)
+    # The stride rides along: the external-module raw-storage path is the
+    # only section-write path that used to drop it, which silently wrote the
+    # WHOLE span for a stepped section (`tbl(9:1:-2) = 0`) instead of only the
+    # stepped positions.  Structural unity test (铁律 6): only a literal 1 is
+    # the default stride, so a non-literal step is always threaded.
+    _step_expr = getattr(tgt, "step", None)
+    step_s: Optional[str] = None
+    if _step_expr is not None:
+        from src.hir.nodes import HirLiteral as _HL
+        _se = lower_expr(_step_expr, ctx)
+        if _se is not None:
+            _is_one = isinstance(_step_expr, _HL) \
+                and str(_step_expr.value) in ("1", "1.0")
+            if not _is_one:
+                _r = getattr(_se, "render", None)
+                step_s = _r() if _r else str(_se)
+    ext_assign = _lower_external_array_slice_assign(stmt, tgt, ctx, lo, hi,
+                                                    step_s)
     if ext_assign is not None:
         return ext_assign
 
@@ -1024,7 +1041,8 @@ def _lower_substring_assign(stmt: HirAssignment, tgt: HirExpr, ctx: LowerContext
 
 def _lower_external_array_slice_assign(
         stmt: HirAssignment, tgt: Union[HirArrayRef, HirSubstringRef],
-        ctx: LowerContext, lo: CppExpression, hi: CppExpression
+        ctx: LowerContext, lo: CppExpression, hi: CppExpression,
+        step_s: Optional[str] = None
         ) -> Optional[List[CppStatement]]:
     """Lower a section write on a USE-imported external-module array.
 
@@ -1110,7 +1128,8 @@ def _lower_external_array_slice_assign(
             los, his = ["0"], [hi_s]       # a(:hi)
         else:
             los, his = [lo_s], [hi_s]      # a(lo:hi)
-        slice_args = [CppSliceRange(lo=lv, hi=hv) for lv, hv in zip(los, his)]
+        slice_args = [CppSliceRange(lo=lv, hi=hv, step=step_s)
+                      for lv, hv in zip(los, his)]
         desc_slice = CppSliceRef(
             name=info["name"], module_name=info["module"],
             slices=slice_args)
@@ -1136,14 +1155,19 @@ def _lower_external_array_slice_assign(
         if t_end is None and extents:
             hi_s = extents[0]
         los, his = [lo_s], [hi_s]
+    # A non-unity stride selects the step-taking overload (same argument
+    # order, with a ``{step}`` initializer_list before the source) — the
+    # 5-argument form hard-codes a stride of 1 and would walk the whole span.
+    _hdr = [base,
+            CppLiteral(value="{" + ", ".join(extents) + "}"),
+            CppLiteral(value="{" + ", ".join(lbs) + "}"),
+            CppLiteral(value="{" + ", ".join(los) + "}"),
+            CppLiteral(value="{" + ", ".join(his) + "}")]
+    if step_s is not None:
+        _hdr.append(CppLiteral(value="{" + step_s + "}"))
     return [CppExprStmt(expr_obj=CppFunctionCall(
         name=_rn("raw_array_slice_write"),
-        args=[base,
-              CppLiteral(value="{" + ", ".join(extents) + "}"),
-              CppLiteral(value="{" + ", ".join(lbs) + "}"),
-              CppLiteral(value="{" + ", ".join(los) + "}"),
-              CppLiteral(value="{" + ", ".join(his) + "}"),
-              val]))]
+        args=_hdr + [val]))]
 
 
 

@@ -285,3 +285,22 @@ max/min/max0/min0/mod/modulo` 的 8 字节形式；`any/all/count` 的 `f2c_l8`�
 - 生成代码里的类型名恒为显式宽度（`-i4 → f2c_i4`、`-i8 → f2c_i8`，实测）。
 - 单测 1059 passed。
 - e2e：CPP_BUILD_FAIL **1248 → 0**，PASS **1163 → 1510**。
+
+### 8.6 收尾：一个"能编译但静默错"的例子
+
+`gap_read_int_array_format`（NASTRAN EXIO 惯用法：把格式字符 Hollerith 打包进
+INTEGER 数组，再 `READ(U,FRMT)`）。它长时间"能编译"，但运行给出 `READ-FAIL 0 0`
+—— 目标变量**没被写入**，而非报错。三个叠加的缺陷：
+
+1. **元素索引用了 1-based 的 `operator()` 却按 0 起算** → 跳过最后一个元素并越界读。
+   `f2c::arr` 同时有 `operator[]`（0-based 平坦访问）与 `operator()`（1-based
+   Fortran 语义），**两者不可混用**；WRITE 侧解码器用的是 `[]`，READ 侧必须一致。
+2. **元素宽度 ≠ Hollerith 字符数**：`4H(I4,` 打包进 8 字节元素，剩余是**空格**，
+   按整元素读会把填充空格混进格式串（`(I4,    1X,F    6.2,...`），格式就解析不出来了。
+   扫描应**停在首个填充/NUL**，全空元素不贡献。
+3. **解码缓冲是局部变量，而 `read_builder` 持有借来的 `const char* fmt`**
+   —— 解析发生在语句条目被读取时（wrapper 已返回），指针悬垂 → 静默零。
+   改为 `thread_local`（与旁边的 `fixed_arr` 重载一致）。
+
+**教训**：这三个缺陷都**不影响编译**。它们靠"把测试真正跑起来看输出"才发现，
+而不是看编译是否通过。这也解释了为什么本轮反复出现"转换/编译全绿但 e2e 有 DIFF"。

@@ -200,7 +200,19 @@ def _cpp_decl_name(fname: str, symtab: Optional[ScopedSymbolTable]) -> str:
 
 
 def _elem_byte_size(t: Optional[CppType]) -> int:
-    """Get element byte size from a CppType. Falls back to 4 if unknown."""
+    """Get element byte size from a CppType. Falls back to 4 if unknown.
+
+    A CHARACTER type whose length is not statically known resolves to the
+    RUNTIME's element width (``fstring_dyn`` always contributes one byte to
+    the stride; the character payload itself is heap-allocated), never to the
+    INTEGER-sized fallback.  ``CppStringType`` marks the unknown cases with a
+    non-positive length: ``-1`` is the assumed-length marker
+    (``CHARACTER(LEN=*)`` dummies, deferred-length results) and ``0`` is a
+    length resolved at run time.  Both used to miss the ``> 0`` guard and drop
+    through to ``4``, giving an alias stride four times the element width the
+    other view used (round-20 audit, group C finding 5 — ASan-confirmed
+    global-buffer-overflow).
+    """
     if t is None:
         return 4
     if isinstance(t, CppArrayType):
@@ -208,8 +220,8 @@ def _elem_byte_size(t: Optional[CppType]) -> int:
         return _elem_byte_size(et)
     if hasattr(t, 'size') and t.size and t.size > 0:
         return t.size
-    if hasattr(t, 'length') and t.length and t.length > 0:
-        return t.length
+    if isinstance(t, CppStringType):
+        return t.length if t.length > 0 else 1
     return 4
 
 

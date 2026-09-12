@@ -467,6 +467,7 @@ inline T pow_int(common_ref<T> x, f2c_i4 m) {
     return f2c::pow_int(static_cast<T>(x), m);
 }
 
+
 // common_ref<f2c_l4> overloads for logical operators.
 // Without these, `a || b` where both are common_ref<f2c_l4> is ambiguous
 // between built-in operator||(bool, bool) and f2c_l4::operator||(f2c_l4, f2c_l4).
@@ -950,17 +951,17 @@ inline U transfer(const T& src, const U& /*mold*/) {
 // common_ref<fstring<N>>) cannot match the fstring<N> overloads in
 // fortran_string.h.  Unwrap common_ref arguments and re-dispatch —
 // the same pattern as the pow_int forwarding at the top of this file.
-template<size_t N, typename Sub>
-inline f2c_i4 index(common_ref<fstring<N>> s, const Sub& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N, typename Sub>
+inline R index(common_ref<fstring<N>> s, const Sub& sub, bool back = false) {
     using U = typename detail::unwrap_common_ref<std::decay_t<const Sub&>>::type;
     const U unwrapped = static_cast<U>(sub);
-    return f2c::index(static_cast<const fstring<N>&>(s), unwrapped, back);
+    return f2c::index<R>(static_cast<const fstring<N>&>(s), unwrapped, back);
 }
 
 // Symmetric: INDEX(fstring<N>, common_ref<fstring<M>>).
-template<size_t N, size_t M>
-inline f2c_i4 index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = false) {
-    return f2c::index(s, static_cast<const fstring<M>&>(sub), back);
+template<typename R = f2c_i4, size_t N, size_t M>
+inline R index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = false) {
+    return f2c::index<R>(s, static_cast<const fstring<M>&>(sub), back);
 }
 
 } // namespace f2c
@@ -971,3 +972,43 @@ inline f2c_i4 index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back =
 #ifdef errno
 #undef errno
 #endif
+
+namespace f2c {
+// The bit intrinsics have the same deduction problem: a COMMON member is a
+// common_ref<T>, and `ishft(common_ref<int>&, int)` cannot deduce T for
+// `ishft(T, S)`.  Unwrap and re-dispatch, mirroring pow_int above.
+template<typename T, typename S>
+inline auto ishft(common_ref<T> i, S shift) {
+    return f2c::ishft(static_cast<T>(i), shift);
+}
+template<typename T> inline auto bit_not(common_ref<T> a) {
+    return f2c::bit_not(static_cast<T>(a));
+}
+template<typename T, typename U> inline auto bit_and(common_ref<T> a, U b) {
+    return f2c::bit_and(static_cast<T>(a), b);
+}
+template<typename T, typename U> inline auto bit_or(common_ref<T> a, U b) {
+    return f2c::bit_or(static_cast<T>(a), b);
+}
+template<typename T, typename U> inline auto bit_xor(common_ref<T> a, U b) {
+    return f2c::bit_xor(static_cast<T>(a), b);
+}
+template<typename T, typename S> inline auto ibclr(common_ref<T> i, S pos) {
+    return f2c::ibclr(static_cast<T>(i), pos);
+}
+template<typename T, typename S> inline auto ibset(common_ref<T> i, S pos) {
+    return f2c::ibset(static_cast<T>(i), pos);
+}
+template<typename T, typename S> inline auto btest(common_ref<T> i, S pos) {
+    return f2c::btest(static_cast<T>(i), pos);
+}
+template<typename T> inline auto bit_iand(common_ref<T> a, T b) {
+    return f2c::bit_iand(static_cast<T>(a), b);
+}
+template<typename T> inline auto bit_ior(common_ref<T> a, T b) {
+    return f2c::bit_ior(static_cast<T>(a), b);
+}
+template<typename T> inline auto bit_ieor(common_ref<T> a, T b) {
+    return f2c::bit_ieor(static_cast<T>(a), b);
+}
+} // namespace f2c

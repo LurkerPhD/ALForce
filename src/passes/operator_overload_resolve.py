@@ -102,18 +102,18 @@ class OperatorOverloadResolvePass(Pass):
 
         if isinstance(stmt, HirAssignment):
             if isinstance(stmt.value, HirBinaryOp):
-                resolved = self._resolve_binary_op(stmt.value, interface_map, contained_index, type_cache)
+                resolved = self._resolve_binary_op(stmt.value, interface_map, contained_index, type_cache, int_width, real_width)
                 if resolved is not None:
                     stmt.value = resolved
 
         if hasattr(stmt, 'io_list'):
             for i, item in enumerate(stmt.io_list or []):
                 if isinstance(item, HirBinaryOp):
-                    resolved = self._resolve_binary_op(item, interface_map, contained_index, type_cache)
+                    resolved = self._resolve_binary_op(item, interface_map, contained_index, type_cache, int_width, real_width)
                     if resolved is not None:
                         stmt.io_list[i] = resolved
                 elif isinstance(item, HirFunctionCall):
-                    self._resolve_func_call(item, interface_map, contained_index, type_cache)
+                    self._resolve_func_call(item, interface_map, contained_index, type_cache, int_width, real_width)
 
         return None
 
@@ -141,7 +141,7 @@ class OperatorOverloadResolvePass(Pass):
             ],
         )
 
-    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache) -> Optional[HirFunctionCall]:
+    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache, int_width, real_width) -> Optional[HirFunctionCall]:
         op_iface = _OP_TO_INTERFACE.get(expr.op)
         if not op_iface:
             return None
@@ -169,7 +169,7 @@ class OperatorOverloadResolvePass(Pass):
             is_intrinsic=False,
         )
 
-    def _resolve_func_call(self, call, interface_map, contained_index, type_cache) -> None:
+    def _resolve_func_call(self, call, interface_map, contained_index, type_cache, int_width, real_width) -> None:
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:

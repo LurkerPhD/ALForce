@@ -323,3 +323,27 @@ INTEGER 数组，再 `READ(U,FRMT)`）。它长时间"能编译"，但运行给�
 
 唯一仍开放的是 **F14**：派生类型数组成员用**符号上界**（`a(1:n)`）时端到端仍失败，
 需要"把 bound 折叠成字面量"的设计。它不属于宽度统一工作，也不阻塞本阶段。
+
+### 8.8 验收结果（`91e14e8f`，全量 e2e）
+
+```
+1551 tests: 1522 PASS, 0 DIFF, 0 FAIL, 29 skip
+```
+
+对照本会话起点：**1163 PASS / 1248 CPP_BUILD_FAIL / 31 DIFF** → **全绿**。
+
+本会话 42 个提交（宽度统一），`all_pass` 之上共 58 个。
+
+### 8.9 五道守卫（全部静态、全部证明过能红）
+
+| 守卫 | 抓什么 | 证明 |
+|---|---|---|
+| `check_width_threading.py` / 单测 | 函数读 `int_width`/`real_width` 未绑定 | 上线即抓出 `operator_overload_resolve` 两处 |
+| 同上（`ctx` 变体） | 函数读 `ctx` 未绑定 | 抓出 `_nest_slice_loops`（批量替换把参数改成了 `ctx.int_width`） |
+| 同上（arity 变体） | 调用带宽度 helper 少传 | 抓出 `_walk_body` / `_resolve_assignment` |
+| `test_runtime_width_paths_compile.py` | 8 字节宽度下重载缺失 | 还原 `bit_ior` 刚性形式即报与 e2e 相同的错误 |
+| `test_parameter_renderer_*` | PARAMETER 宽度替换两次／未解析就发射／嵌套未传递 | 三个变体各自证明能红 |
+
+**为什么需要它们**：本会话的失败分布显示，同一类错误反复出现在**不同文件、不同调用层**
+（4 次"少传/改写宽度"），而且只在 e2e（约 22 分钟一轮）才暴露。静态守卫把反馈周期
+从分钟降到秒，且不依赖记忆。

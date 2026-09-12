@@ -10,7 +10,7 @@ arguments.
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from src.cpp_ir.nodes import CppParam, CppReturn, CppStatement
 from src.cpp_ir.cpp_types import (
@@ -113,12 +113,30 @@ def build_unit_params(hu: HirUnit, ctx: LowerContext, has_alt_return: bool,
     return params
 
 
+class CallArgCounts(Protocol):
+    """The only thing ``finalize_params`` needs from a context.
+
+    That function is shared by two layers whose context classes are otherwise
+    unrelated — the lowering layer's ``LowerContext`` and the pass layer's
+    ``PassContext`` — and it reads exactly these three maps.  Declaring the
+    requirement structurally makes the real contract machine-checked instead
+    of implied by a docstring, and it fails loudly if a future edit starts
+    reading a fourth field that only one of the two contexts carries.
+    """
+    call_arg_counts: Dict[str, int]
+    call_arg_visible_counts: Dict[str, int]
+    call_arg_hidden_counts: Dict[str, int]
+
+
 def finalize_params(params: List[CppParam], name: str,
-                    ctx: LowerContext) -> List[CppParam]:
+                    ctx: CallArgCounts) -> List[CppParam]:
     """Apply char_len defaults and pad params to match max call args.
 
     Shared by ``_build_unit_signature`` and ``src.lowering.entry_hir.lower_entry``
-    (architecture audit N-2).
+    (architecture audit N-2).  ``ctx`` is typed by the ``CallArgCounts``
+    Protocol rather than ``LowerContext``: this call site's caller holds a
+    ``PassContext``, which carries the same three maps, and narrowing to
+    ``LowerContext`` was a claim about the caller that was never true.
     """
     # Pad to match max call args
     call_counts = ctx.call_arg_counts or {}

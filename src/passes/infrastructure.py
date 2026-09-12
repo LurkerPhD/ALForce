@@ -190,6 +190,11 @@ class PassContext:
     bind_c_interface_names: Dict[str, str] = field(default_factory=dict)  # proc → C symbol
     bind_c_interface_params: Dict[str, list] = field(default_factory=dict)  # proc → [(param, cpp_type_str, is_value)]
     entry_info: Dict[tuple, list] = field(default_factory=dict)
+    # file_id → {label: format string}.  The inner map is keyed by the
+    # integer statement label (see ``LowerContext.format_labels``), not by str
+    # — the old ``Dict[str, ...]`` annotation was wrong and made the
+    # ``LowerContext`` construction at lower_to_cppir._build_lower_ctx_uncached
+    # look like an error.
     format_labels: Dict[str, Dict[int, str]] = field(default_factory=dict)
     assumed_char_params: Dict[str, list] = field(default_factory=dict)
     assumed_char_returns: Set[str] = field(default_factory=set)
@@ -216,9 +221,19 @@ class PassContext:
     # must fold a constant in the scope of the unit that declared it (the
     # BLOCK DATA DATA fold) reads this table instead (audit round-18 F-3).
     param_values_by_unit: Dict[tuple, Dict[str, str]] = field(default_factory=dict)
-    blockdata_constructors: list = field(default_factory=list)
+    # file_id (os.path.normpath of the source) → list of CppFunction
+    # constructors.  BlockdataGenPass (the producer) assigns a ``Dict[str, ...
+    # list[CppFunction*]]``; the old ``list`` annotation was wrong and hid both
+    # the dict protocol and the key type from the consumer
+    # (lower_to_cppir._lower_one_file).
+    blockdata_constructors: Dict[str, list] = field(default_factory=dict)
     module_vars: Dict[str, Any] = field(default_factory=dict)
-    module_use_map: Dict[str, Any] = field(default_factory=dict)
+    # (file_id, unit_name) → imported local names.  Was ``Dict[str, Any]``,
+    # which is not even a *shape* the producers agree on: ModuleUsePass
+    # declares ``Dict[Tuple[str, str], List[str]]`` and every consumer
+    # (this file's own units, save_param_pass) keys it by the unit tuple.
+    # Annotating the real shape lets ``.get((fid, unit), [])`` type-check.
+    module_use_map: Dict[Tuple[str, str], List[str]] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
@@ -571,8 +586,10 @@ class PassPipeline:
         os.makedirs(self.debug_dir, exist_ok=True)
         fname = f"pass_{idx:02d}_{pass_name}.json"
         fpath = os.path.join(self.debug_dir, fname)
-        # Collect dumpable ctx attributes (summary counts, not full data)
-        ctx_summary = {}
+        # Collect dumpable ctx attributes (summary counts, not full data).
+        # Values are heterogeneous: a short rendered summary string for
+        # containers, the raw value for a numeric ctx flag.
+        ctx_summary: Dict[str, object] = {}
         for key in sorted(dir(ctx)):
             if key.startswith('__'):
                 continue
@@ -587,6 +604,8 @@ class PassPipeline:
                 ctx_summary[key] = val
             else:
                 ctx_summary[key] = f"<{type(val).__name__}>"
+        hir: List[Any]
+        cpp_ir: List[Any]
         if full_ir:
             hir = [_hir_unit_to_dict(u) for u in (ctx.hir_units or [])]
             from src.cpp_ir.nodes import _dataclass_to_dict as _cpp_to_dict

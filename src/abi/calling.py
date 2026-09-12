@@ -135,7 +135,7 @@ def expand_void_params(params: Iterable[CppParam]) -> Tuple[List[str], List[str]
         return [], decl_lines
 
     deref_lines = ["// Restore typed references from void*"]
-    used_void_names = set()
+    used_void_names: Set[str] = set()
     _emit_scalar_derefs(void_params, used_void_names, deref_lines)
     _emit_array_derefs(void_params, used_void_names, deref_lines)
     _emit_assumed_char_derefs(assumed_char_params, used_void_names, deref_lines)

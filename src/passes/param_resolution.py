@@ -137,6 +137,12 @@ class ParamTypeResolutionPass(Pass):
                                ctx: Optional[PassContext] = None) -> None:
         """Record a symbol that already carries a C++ type (array-merge + wrap)."""
         dt = sym.cpp_type
+        # ``_collect_declared_param_types`` only calls this for symbols whose
+        # type is not void (``is_void_cpp_type`` is True for both None and the
+        # ``void`` fundamental), so a None here means an untyped symbol that
+        # reached this helper directly — nothing to record.
+        if dt is None:
+            return
         # Merge array attribute from the scope symbol when the type
         # statement itself carries no dimensions (spec-statement merge).
         dims = getattr(sym, 'dimensions', [])

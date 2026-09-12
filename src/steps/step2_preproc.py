@@ -242,7 +242,7 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
         if truncate_at and len(line) > truncate_at:
             return line[:truncate_at]
         return line
-    out = []
+    out: List[str] = []
     col = 1
     i = 0
     n = len(line)
@@ -434,7 +434,7 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
     Blank and comment lines are skipped without breaking the chain.
     """
     processed = _normalize_fixed_lines(lines, fc)
-    result = []
+    result: List[str] = []
     prev_pad = 0  # padding added to the PREVIOUS physical line (72 - orig_len)
     prev_overflow = 0  # chars past col 72 kept from the PREVIOUS physical line
     for line in processed:
@@ -535,7 +535,8 @@ def _resolve_include_line(line: str, source_dir: str, include_dirs: List[str]) -
     return None
 
 
-def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple[str, List[dict]]:
+def _inline_includes(text: str, filepath: str,
+                     include_dirs: List[str]) -> Tuple[str, List[Dict[str, Any]], List[str]]:
     """Resolve and inline INCLUDE directives in preprocessed text.
 
     Nested includes are expanded recursively (a .inc may itself
@@ -565,8 +566,12 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     that could not be resolved.
     """
     source_dir = os.path.dirname(os.path.abspath(filepath))
-    resolved = []
-    unresolved = []
+    # One entry per INCLUDE that was expanded: ``resolved_path`` plus the
+    # included text on success, or ``error`` when the file could not be read
+    # (see the directive-kind rules below).  Its value type is therefore the
+    # union of those, not the ``Dict[str, str]`` a uniform reading suggests.
+    resolved: List[Dict[str, Any]] = []
+    unresolved: List[str] = []
 
     def _inline_lines(lines: List[str], chain: Set[str]) -> List[str]:
         out: List[str] = []
@@ -750,7 +755,7 @@ def main() -> None:
     manifest = read_json(args.work_dir, "manifest.json")
 
     # Process each file
-    preproc = {
+    preproc: Dict[str, Any] = {
         "step": "preproc",
         "files": [],
     }

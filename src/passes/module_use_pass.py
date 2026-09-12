@@ -57,7 +57,12 @@ class ModuleUsePass(Pass):
     # ``run`` so a derivation entry point called on its own (the native-module
     # index, and the unit tests that drive it directly) reports the same way
     # the pass does instead of raising AttributeError on its failure path.
-    _dc: DiagnosticCollector = None
+    # A usable pre-``run()`` fallback, not ``None``: a derivation entry point
+    # (``_build_native_module_index``, driven directly by unit tests) may emit
+    # diagnostics before ``run`` installs its own collector, and ``None`` would
+    # turn that into an AttributeError.  ``__init__`` shadows this per instance,
+    # so no two instances ever share the fallback.
+    _dc: DiagnosticCollector = DiagnosticCollector()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -173,8 +178,17 @@ class ModuleUsePass(Pass):
                         (fid, uname), {}).get(vn)
                     if ext is None:
                         continue
-                    mod_sym = gs.lookup_in_unit(
-                        ext.get("module"), ext.get("name"))
+                    # ``ext`` is a record whose shape is declared in the
+                    # lowering layer (``ExternalModuleVarInfo``); this layer
+                    # may not import it (layer guard), so the two keys the
+                    # lookup needs are narrowed explicitly.  ``lookup_in_unit``
+                    # calls ``.lower()`` on both, so a record missing either
+                    # key would crash rather than miss.
+                    ext_module = ext.get("module")
+                    ext_name = ext.get("name")
+                    if not ext_module or not ext_name:
+                        continue
+                    mod_sym = gs.lookup_in_unit(ext_module, ext_name)
                     if mod_sym is None:
                         continue
                     gsym = mod_sym
@@ -189,10 +203,15 @@ class ModuleUsePass(Pass):
                     ext = (external_module_use or {}).get(
                         (fid, uname), {}).get(vn)
                     if ext is not None:
-                        mod_sym = gs.lookup_in_unit(
-                            ext.get("module"), ext.get("name"))
-                        if mod_sym is not None:
-                            gsym = mod_sym
+                        # Same shape/narrowing as the COMMON branch above:
+                        # the record type lives in the lowering layer, so the
+                        # keys the lookup dereferences are checked here.
+                        ext_module = ext.get("module")
+                        ext_name = ext.get("name")
+                        if ext_module and ext_name:
+                            mod_sym = gs.lookup_in_unit(ext_module, ext_name)
+                            if mod_sym is not None:
+                                gsym = mod_sym
                 cur = gs.lookup_current(vn)
                 if cur is None or (cur.cpp_type is None
                                    and not cur.fortran_type
@@ -487,6 +506,11 @@ class ModuleUsePass(Pass):
                         # Converted declarations carry the HIR init
                         # expression; re-exports from external modules already
                         # carry the C++ literal string.
+                        # ``init_str`` is Optional: the HIR renderer returns
+                        # (None, "") for a non-literal initializer, which the
+                        # guard below turns into a fall-through to the legacy
+                        # path — the string branch can never yield None.
+                        init_str: Optional[str]
                         if isinstance(init_value, str):
                             init_str, lit_type = \
                                 init_value, info.get("lit_type", "")

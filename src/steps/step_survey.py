@@ -278,9 +278,17 @@ def _record_stmt_patterns(stripped: str, info: Dict[str, Any]) -> None:
         info["uses"].append(m.group(1).lower())
 
 
-def build_survey(files: list) -> dict:
-    """Scan multiple files and build cross-file survey."""
-    survey = {
+def build_survey(files: list) -> Dict[str, Any]:
+    """Scan multiple files and build cross-file survey.
+
+    The return type is stated because the body MUTATES the accumulator's
+    entries through this dict: without it mypy infers the literal's value
+    types from its first assignments and narrows ``survey["cross_file"]``
+    (whose initial values are ``[]``) to ``Collection[str]`` — an immutable
+    ABC, so ``.append`` and ``[...] = `` both fail against a literal that is
+    in fact a fresh mutable dict.
+    """
+    survey: Dict[str, Any] = {
         "step": "survey",
         "version": "0.1.0",
         "files": [],
@@ -326,8 +334,15 @@ def build_survey(files: list) -> dict:
     return survey
 
 
-def _new_survey_accumulator() -> dict:
-    """Fresh cross-file survey accumulator state."""
+def _new_survey_accumulator() -> Dict[str, Any]:
+    """Fresh cross-file survey accumulator state.
+
+    ``Any`` per value: the accumulator is a heterogeneous bag of dicts (by
+    block name), sets (by unit name), and lists (in scan order).  Annotating
+    the values is what makes ``acc["all_subs"].add(...)`` readable as a set
+    operation instead of an attribute error on ``Collection[str]`` — the
+    inference mypy makes for an un-annotated literal whose values disagree.
+    """
     return {
         "all_common": {},          # block_name -> [file_info]
         "all_subs": set(),

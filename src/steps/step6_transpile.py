@@ -207,6 +207,14 @@ def _init_run(work_dir: str, output_dir: str, inplace: bool) -> Dict[str, str]:
     return src_dir_map
 
 
+# Idempotence latch for run_transpile's logging setup.  A module-level flag,
+# not an attribute set on the function: ``run_transpile`` is a plain
+# ``def``, so the type of the function object never admits an arbitrary
+# attribute (mypy: no attribute "_log_setup").  The name is preserved for
+# anyone reaching for ``run_transpile._log_setup``.
+_RUN_TRANSPILE_LOG_SETUP = False
+
+
 def run_transpile(work_dir: str, output_dir: str,
                  parse_result: Optional[dict] = None,
                  int8: bool = False, real8: bool = False,
@@ -216,9 +224,10 @@ def run_transpile(work_dir: str, output_dir: str,
                  bisect_limit: Optional[int] = None,
                  debug_pipeline: bool = False,
                  source_map: bool = False, dump_ir: bool = False) -> dict:
-    if not hasattr(run_transpile, "_log_setup"):
+    global _RUN_TRANSPILE_LOG_SETUP
+    if not _RUN_TRANSPILE_LOG_SETUP:
         setup_logging(work_dir, "step6_transpile")
-        run_transpile._log_setup = True
+        _RUN_TRANSPILE_LOG_SETUP = True
 
     if parse_result is None:
         parse_result = read_json(work_dir, "parse.json")
@@ -255,8 +264,8 @@ def run_transpile(work_dir: str, output_dir: str,
     # E040 (type resolution) joins them for the same reason: a codegen-level
     # type failure means the emitted .cpp cannot be valid, so emitting it
     # would turn "cannot compile" into an apparent success (audit 19-2).
-    gate_by_file = {}
-    gate_prefix: dict = {}
+    gate_by_file: Dict[str, List[str]] = {}
+    gate_prefix: Dict[str, str] = {}
     for d in dc.errors():
         if d.code not in ("H007", "H008", E_CODEGEN_TYPE):
             continue

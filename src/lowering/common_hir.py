@@ -161,9 +161,9 @@ def _collect_unit_commons(common_blocks: List[CppCommonBlock],
             if hasattr(cb, 'cpp_name'):
                 cb_by_key[cb.name.lower() if cb.name else "_blank_"] = cb
         for key in unit_common_order:
-            cb = cb_by_key.get(key)
-            if cb is not None:
-                unit_commons.append(cb)
+            _cb = cb_by_key.get(key)
+            if _cb is not None:
+                unit_commons.append(_cb)
     else:
         for cb in common_blocks:
             if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
@@ -213,7 +213,10 @@ def _emit_common_block_bindings(cb: CppCommonBlock,
         m = cb_member_map.get(mname) if gs is not None else \
             next((mm for mm in cb.members if getattr(mm, 'name', '') and
                   mm.name.lower() == mname), None)
-        if m is None and gs is not None:
+        if m is None:
+            # No member to bind: either the symbol table supplied the map and
+            # has no entry for this name, or the fallback search found none.
+            # Either way there is nothing to emit for it.
             continue
         if mname in exclude:
             continue

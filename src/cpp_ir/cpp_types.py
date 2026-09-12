@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Type
 
 
 # ── Base ────────────────────────────────────────────────────────────
@@ -336,7 +336,7 @@ def collect_named_type_names(cpp_type: Optional[CppType], into: Set[str]) -> Non
 
 # ── Serialization ───────────────────────────────────────────────────
 
-_TYPE_KIND_MAP: Dict[str, type] = {
+_TYPE_KIND_MAP: Dict[str, 'Type[CppType]'] = {
     "CppFundamentalType": CppFundamentalType,
     "CppArrayType": CppArrayType,
     "CppStringType": CppStringType,
@@ -352,7 +352,9 @@ def cpp_type_to_dict(t: Any) -> Any:
     if not isinstance(t, CppType):
         return t  # pass-through for strings
     kind = type(t).__name__
-    d = {"__type__": kind}
+    # JSON-compatible dict: maps a dataclass field name to a serialized value
+    # that may be a str, a number, a nested dict, or a list of those.
+    d: Dict[str, Any] = {"__type__": kind}
     for f in t.__dataclass_fields__:
         v = getattr(t, f)
         if isinstance(v, CppType):

@@ -6,6 +6,7 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
 import os
 from pathlib import Path
+from typing import Any, Dict, Union
 
 import argparse
 from src.pipeline_utils import (
@@ -13,7 +14,7 @@ from src.pipeline_utils import (
     collect_fortran_files, is_free_format, file_sha256,
     ConfigError,
 )
-from src.compile_commands import compile_command_map
+from src.compile_commands import FileCompileFlags, compile_command_map
 
 
 def main() -> None:
@@ -59,9 +60,16 @@ def _resolve_input_paths(args: argparse.Namespace, config: dict) -> list:
     return paths
 
 
-def _build_manifest(paths: list, args: argparse.Namespace, files: list) -> dict:
-    """Build the discovery manifest dict with per-file metadata."""
-    manifest = {
+def _build_manifest(paths: list, args: argparse.Namespace,
+                    files: list) -> Dict[str, Any]:
+    """Build the discovery manifest dict with per-file metadata.
+
+    The value type is stated because the body appends to ``manifest["files"]``
+    and reads it back: without it mypy types that entry from its initializer
+    (``[]``) and reports ``object`` — the immutable-ABC inference an
+    un-annotated heterogeneous dict produces.
+    """
+    manifest: Dict[str, Any] = {
         "step": "discover",
         "version": "0.1.0",
         "config": {
@@ -73,11 +81,16 @@ def _build_manifest(paths: list, args: argparse.Namespace, files: list) -> dict:
         "skipped": [],
     }
     for i, fpath in enumerate(files):
-        flags = {}
+        # The map's values are FileCompileFlags objects, but an entry may be
+        # missing ({} from the .get default) — and `.as_dict()` is what turns
+        # either into the JSON-able mapping the manifest stores.  The empty
+        # dict default is the "no compile command for this file" case.
+        flags: Union[FileCompileFlags, Dict[str, Any]] = {}
         if args.compile_commands:
             flags = compile_command_map(Path(args.compile_commands)).get(
                 os.path.abspath(fpath), {})
-        flags_dict = flags.as_dict() if hasattr(flags, 'as_dict') else {}
+        flags_dict = flags.as_dict() if isinstance(flags, FileCompileFlags) \
+            else flags
         fixed = flags_dict.get('fixed_format')
         fmt = "fixed" if fixed is True else (
             "free" if fixed is False else

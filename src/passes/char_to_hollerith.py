@@ -21,7 +21,7 @@ must be fully resolved.  Runs before ``LowerToCppIRPass``.
 """
 
 from __future__ import annotations
-from typing import Any, List, Set
+from typing import Any, List, Optional, Set
 
 from src.symbol_table import ScopedSymbolTable
 
@@ -52,7 +52,7 @@ def _is_numeric_fundamental(cpp_type: Any) -> bool:
 # ── Assignment check ──────────────────────────────────────────────
 
 def _is_hollerith_assignment_candidate(assignment: HirAssignment,
-                                       global_symbols: dict) -> bool:
+                                       global_symbols: ScopedSymbolTable) -> bool:
     """Check if this assignment is a CHARACTER→numeric Hollerith candidate.
 
     Returns True when:
@@ -89,7 +89,7 @@ def _is_hollerith_assignment_candidate(assignment: HirAssignment,
 # ── Expression check (binary ops) ─────────────────────────────────
 
 def _is_hollerith_expr_candidate(binop: HirBinaryOp,
-                                 global_symbols: dict) -> bool:
+                                 global_symbols: ScopedSymbolTable) -> bool:
     """Check if a HirBinaryOp has a CHARACTER literal vs numeric variable.
 
     Returns True when one operand is a HirVariable with numeric type and
@@ -122,17 +122,24 @@ def _is_hollerith_expr_candidate(binop: HirBinaryOp,
 
 
 def _get_expr_target_type(binop: HirBinaryOp,
-                          global_symbols: dict) -> CppFundamentalType:
+                          global_symbols: ScopedSymbolTable) -> Optional[CppFundamentalType]:
     """Get the numeric target cpp_type from the variable side of a binary op.
 
-    Assumes _is_hollerith_expr_candidate returned True.
+    Returns ``None`` when neither operand is a numeric-typed variable — the
+    caller only reaches here after ``_is_hollerith_expr_candidate`` returned
+    True (which requires exactly that), so the None arm is the unreachable
+    guard for a direct call, not a normal outcome.
     """
     left, right = binop.left, binop.right
     for side in (left, right):
         if isinstance(side, HirVariable):
             raw_name = side.name.lower()
             sym = global_symbols.get(raw_name)
-            if sym is not None and _is_numeric_fundamental(sym.cpp_type):
+            if sym is not None and isinstance(sym.cpp_type, CppFundamentalType) \
+                    and _is_numeric_fundamental(sym.cpp_type):
+                # ``_is_numeric_fundamental`` tests the integer/float
+                # fundamental predicates, so the isinstance above is the
+                # shape that predicate already requires.
                 return sym.cpp_type
     return None
 
@@ -169,38 +176,57 @@ def _transform_literal(literal: HirLiteral, target_cpp_type: CppFundamentalType)
     literal.cpp_type = target_cpp_type
 
 
-def _transform_assignment(assignment: HirAssignment, global_symbols: dict) -> None:
+def _transform_assignment(assignment: HirAssignment,
+                          global_symbols: ScopedSymbolTable) -> None:
     """Transform a CHARACTER→numeric assignment in-place."""
     value = assignment.value
     if not isinstance(value, HirLiteral):
         return
 
+    # Only a HirVariable target can carry a symbol type; the candidate check
+    # that admits this call already rejected every other target form.
+    if not isinstance(assignment.target, HirVariable):
+        return
     raw_name = assignment.target.name.lower()
     sym = global_symbols.get(raw_name)
     if sym is None:
         return
+    if not _is_numeric_fundamental(sym.cpp_type):
+        return
 
-    _transform_literal(value, sym.cpp_type)
+    # ``_is_numeric_fundamental`` is true only for the integer/float
+    # fundamentals, so the attribute is the fundamental storage type the
+    # Hollerith template needs.
+    target_type = sym.cpp_type
+    if not isinstance(target_type, CppFundamentalType):
+        return
+    _transform_literal(value, target_type)
 
 
 # ── Expression walk ───────────────────────────────────────────────
 
-def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+def _walk_expr(expr: Optional[HirExpr],
+               global_symbols: ScopedSymbolTable) -> int:
     """Recursively walk an expression, converting CHARACTER literals in
     binary operations that have a numeric operand.
+
+    ``expr`` is Optional because the statement walker forwards every optional
+    expression slot (``condition``, ``start``/``end``, ...) and the binary
+    operator's own children; a None contributes nothing.
 
     Returns the number of conversions performed.
     """
     if isinstance(expr, HirBinaryOp):
         if _is_hollerith_expr_candidate(expr, global_symbols):
             target_type = _get_expr_target_type(expr, global_symbols)
-            # Find the CHARACTER literal side and convert it
-            left, right = expr.left, expr.right
-            for side in (left, right):
-                if isinstance(side, HirLiteral) and \
-                   (side.lit_type or "").upper() == "CHARACTER":
-                    _transform_literal(side, target_type)
-                    return 1
+            if target_type is not None:
+                # Find the CHARACTER literal side and convert it
+                left, right = expr.left, expr.right
+                for side in (left, right):
+                    if isinstance(side, HirLiteral) and \
+                       (side.lit_type or "").upper() == "CHARACTER":
+                        _transform_literal(side, target_type)
+                        return 1
         # Recurse into both sides
         result = 0
         result += _walk_expr(expr.left, global_symbols)

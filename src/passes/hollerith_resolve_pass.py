@@ -20,7 +20,7 @@ CHARACTER→INTEGER → HOLLERITH) and before ``LowerToCppIRPass``.
 
 from __future__ import annotations
 import re
-from typing import Any, Optional, Set
+from typing import Any, List, Optional, Set, TypeGuard
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.symbol_table import ScopedSymbolTable
@@ -49,8 +49,17 @@ def _is_numeric_fundamental(cpp_type: Any) -> bool:
     return is_integer_cpp_type(cpp_type) or is_float_cpp_type(cpp_type)
 
 
-def _is_hollerith_literal(expr: Any) -> bool:
-    """Check if an expression is a HOLLERITH literal."""
+def _is_hollerith_literal(expr: object) -> TypeGuard[HirLiteral]:
+    """Check if an expression is a HOLLERITH literal.
+
+    A ``TypeGuard``, not a plain ``bool``: every caller that asks this
+    question immediately goes on to read ``.value``/``.lit_type`` — the
+    fields the test just proved are there — or to pass the expression to a
+    converter that requires a ``HirLiteral``.  Declaring the narrowing makes
+    that precondition machine-checked instead of re-derived from a prose
+    comment, and the ``HirLiteral``-only converters below can state their
+    real parameter type.
+    """
     return isinstance(expr, HirLiteral) and (expr.lit_type or "").upper() == "HOLLERITH"
 
 
@@ -103,7 +112,7 @@ def _resolve_pair(pair: HirDataPair, global_symbols: ScopedSymbolTable) -> bool:
 
         # Convert array values
         if pair.array_values:
-            new_vals = []
+            new_vals: List[HirExpr] = []
             for av in pair.array_values:
                 if _is_hollerith_literal(av):
                     new_vals.append(_hollerith_to_character(av))
@@ -274,8 +283,12 @@ def _walk_expr(expr: HirExpr, global_symbols: ScopedSymbolTable) -> int:
                     _transform_hollerith_to_character_inplace(side)
                     return 1
         result = 0
-        result += _walk_expr(expr.left, global_symbols)
-        result += _walk_expr(expr.right, global_symbols)
+        # ``left``/``right`` are Optional (a malformed binary op can leave one
+        # unset); an absent side simply holds no literal to convert, so skip it
+        # rather than recursing with None.
+        for side in (expr.left, expr.right):
+            if side is not None:
+                result += _walk_expr(side, global_symbols)
         return result
     return 0
 
@@ -304,14 +317,18 @@ def _walk_stmt(stmt: HirStmt, global_symbols: ScopedSymbolTable) -> int:
     elif isinstance(stmt, (HirCall, HirFunctionCall)):
         converted += _walk_call_args(stmt)
     elif isinstance(stmt, HirAssignment):
-        if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
-            _transform_hollerith_to_character_inplace(stmt.value)
-            converted += 1
-        elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
-            elem_type = _assignment_element_type(stmt, global_symbols)
-            if elem_type is not None:
-                stmt.value.cpp_type = elem_type
+        # Both candidate predicates require the value to be a HirLiteral, so
+        # the literal itself — not the Optional field — is what is transformed.
+        value = stmt.value
+        if isinstance(value, HirLiteral):
+            if _is_hollerith_char_assignment_candidate(stmt, global_symbols):
+                _transform_hollerith_to_character_inplace(value)
                 converted += 1
+            elif _is_hollerith_numeric_assignment_candidate(stmt, global_symbols):
+                elem_type = _assignment_element_type(stmt, global_symbols)
+                if elem_type is not None:
+                    value.cpp_type = elem_type
+                    converted += 1
     # Walk expressions embedded in statements (e.g., IF conditions)
     for attr in ('condition', 'start', 'end', 'step',
                  'while_condition', 'computed_expr',
@@ -406,13 +423,14 @@ class HollerithResolvePass(Pass):
             for stmt in hu.body:
                 if isinstance(stmt, HirDeclaration):
                     for sym in stmt.variables:
-                        if _is_hollerith_literal(sym.init_value):
+                        init_value = sym.init_value
+                        if _is_hollerith_literal(init_value):
                             ct = getattr(sym, 'cpp_type', None)
                             if _is_character_type(ct):
-                                sym.init_value = _hollerith_to_character(sym.init_value)
+                                sym.init_value = _hollerith_to_character(init_value)
                                 total_converted += 1
                             elif _is_numeric_fundamental(ct):
-                                sym.init_value.cpp_type = ct
+                                init_value.cpp_type = ct
                                 total_converted += 1
         if total_converted:
             dc.note("N004", f"Converted {total_converted} HOLLERITH literal(s) to CHARACTER")

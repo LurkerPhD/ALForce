@@ -92,7 +92,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
     """
     from src.hir.nodes import (
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-        HirArrayRef,
+        HirArrayRef, HirCallArg,
     )
     from src.intrinsics import runtime_name
 
@@ -127,7 +127,11 @@ def dim_bound_to_str(expr: Optional[HirExpr],
             return None
         args = []
         for a in expr.args:
-            inner = getattr(a, "expr", a)
+            # ``HirCallArg`` wraps the actual expression; a bare ``HirExpr``
+            # may also appear (older/partial HIR), so fall back to the element
+            # itself.  Narrow explicitly — a ``getattr`` default would be
+            # checked against the wrong type.
+            inner = a.expr if isinstance(a, HirCallArg) else a
             s = dim_bound_to_str(inner, resolve_name, is_raw_array)
             if s is None:
                 return None
@@ -171,15 +175,18 @@ def _array_element_to_str(expr: HirArrayRef,
                 for i in expr.indices]
     if any(s is None for s in idx_strs):
         return None
+    # The guard above proves every element rendered; narrow it for the type
+    # checker (the comprehension cannot carry that proof in its element type).
+    parts: List[str] = [s for s in idx_strs if s is not None]
     if is_raw_array is not None and is_raw_array(name):
         # Bare C array: no subscript operator, and its Fortran lower bounds
         # are not carried on the object, so the element is a flat offset —
         # column-major, against the declaration's own bounds.
-        off = _flat_offset(name, idx_strs, resolve_name)
+        off = _flat_offset(name, parts, resolve_name)
         return f"{cpp}[{off}]" if off else None
     # Runtime array class: 1-based operator(); rank-1 is arr(i), rank>1 is
     # the variadic arr(i, j, ...).
-    return f"{cpp}({', '.join(idx_strs)})"
+    return f"{cpp}({', '.join(parts)})"
 
 
 def _flat_offset(name: str, idx_strs: List[str],

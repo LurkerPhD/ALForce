@@ -85,9 +85,18 @@ class SymbolCollectorPass(Pass):
     produces: Set[str] = {"global_symbols", "_cray_pointer_map"}
 
     def __init__(self) -> None:
-        self._symbols = None  # bound to ctx.global_symbols (ScopedSymbolTable) in run()
+        # The table every helper below reads.  Declared, not initialised: it
+        # is bound to ``ctx.global_symbols`` at the top of ``run()``, before
+        # any helper runs — the pass has no working state outside a run, so a
+        # ``None`` placeholder would only move the annotation away from the
+        # type the code actually uses it as.
+        self._symbols: ScopedSymbolTable
         self._dc = DiagnosticCollector()
         self._cray_pointer_map: Dict[tuple, str] = {}  # (unit, pointee) → pointer
+        # The IMPLICIT rules of the unit currently being collected; bound by
+        # _collect_implicit_rules() (called from _collect_from_hir_unit)
+        # before any declaration or usage below reads it.
+        self._implicit_rules: Dict[str, Tuple[str, int]]
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         # Program-unit scoped symbol table (scope 0 = global, one scope per
@@ -174,14 +183,14 @@ class SymbolCollectorPass(Pass):
 
     def _register_subroutine_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a SUBROUTINE unit name, its dummies and ENTRY points."""
-        if self._symbols.lookup_global(uname) is None:
+        _glob = self._symbols.lookup_global(uname)
+        if _glob is None:
             self._symbols.declare_global(uname, HirSymbol(
                 name=uname, cpp_name=emit_abi_func_name(uname),
                 is_procedure=True,
                 is_elemental=hu.is_elemental,
             ))
         else:
-            _glob = self._symbols.lookup_global(uname)
             _glob.is_procedure = True
             # A COMMON member name that is also a procedure (e.g. FUNCTION
             # ISFT in isft.f vs COMMON /XSRTCM/ ... ISFT(4) in ifpmdc.f):
@@ -214,7 +223,8 @@ class SymbolCollectorPass(Pass):
     def _register_function_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a FUNCTION unit name, its dummies and ENTRY points."""
         ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
-        if self._symbols.lookup_global(uname) is None:
+        _glob = self._symbols.lookup_global(uname)
+        if _glob is None:
             self._symbols.declare_global(uname, HirSymbol(
                 name=uname, cpp_name=emit_abi_func_name(uname),
                 fortran_type=ret_type_name,
@@ -223,7 +233,6 @@ class SymbolCollectorPass(Pass):
                 is_elemental=hu.is_elemental,
             ))
         else:
-            _glob = self._symbols.lookup_global(uname)
             _glob.is_procedure = True
             # Same COMMON-member + procedure merge rule as the SUBROUTINE
             # branch: the procedure identity wins over a COMMON array member
@@ -417,8 +426,10 @@ class SymbolCollectorPass(Pass):
         # otherwise H007 reports BLOCK locals as unresolved from any
         # nesting position (MYSTRAN LK1/L1A/LOADC.f03: HAS_STATIC_LOAD /
         # STATSUB_REQ / RESOLVED_IDX / K).
-        dummy_names = {hp.name.lower() for hp in hu.params
-                       if hp.name and not hp.is_alternate_return}
+        # The set of dummy-argument names, read (never written) by the
+        # declaration walk below and by _collect_external_decl.
+        dummy_names: Set[str] = {hp.name.lower() for hp in hu.params
+                                 if hp.name and not hp.is_alternate_return}
         self._collect_declarations(hu.body, flags, dummy_names)
 
         # ── EXTERNAL is a per-unit declaration ──
@@ -635,7 +646,14 @@ class SymbolCollectorPass(Pass):
 
     def _collect_hir_declaration(self, stmt: HirStmt, flags: TypeMappingFlags,
                                  dummy_names: AbstractSet[str] = frozenset()) -> None:
-        """Extract symbols from a HIR Declaration statement."""
+        """Extract symbols from a HIR Declaration statement.
+
+        *dummy_names* is read-only here — it is only ever tested for
+        membership (``vname in dummy_names``, see ``_collect_external_decl``)
+        — so it is an ``AbstractSet``, not a ``Set``: the read-only view the
+        body actually uses, and the type a frozen default fits.  The
+        ``frozenset`` default is safe precisely because nothing mutates it.
+        """
         if not isinstance(stmt, HirDeclaration):
             return
         var_type = stmt.var_type
@@ -744,6 +762,10 @@ class SymbolCollectorPass(Pass):
         # ast_to_hir resolved which declarations carry a real Fortran type:
         # meta declarations have fortran_type="" (flang R802 attr-spec).
         ft = sym.fortran_type
+        # None until one of the three sources below supplies a type: the
+        # derived-type branch, the symbol's own cpp_type, or the IMPLICIT
+        # fallback — which always ends in a concrete CppType.
+        cpp_type: Optional[CppType]
         if ft.startswith("TYPE(") and ft.endswith(")"):
             cpp_type = CppNamedType(name=ft[5:-1].strip().lower())
         else:

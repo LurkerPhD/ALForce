@@ -8,7 +8,7 @@ monolithic parser.py as part of P0-C2a (architecture audit).
 Mixed into ``FortranParser`` via multiple inheritance.
 """
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 from src.lexer.lexer import TokenKind
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -234,7 +234,12 @@ class _ExprMixin(_ExprHost):
                                first: Optional[ASTNode]) -> ASTNode:
         """Parse ``name(first:second[, dim...])`` multi-dim range array ref."""
         self.advance()  # consume ':'
-        indices = []
+        # Heterogeneous by construction and by the AST contract
+        # (``ArrayRef.indices: list``): each element is either a single
+        # subscript expression or a nested bound list ``[lo, hi(, step)]``
+        # whose entries are expressions or None for a bare ':'.  ``Any`` is
+        # the accurate element type for that union of shapes.
+        indices: List[Any] = []
         # A bare ':' lower bound stays None (not a fabricated literal 1): the
         # array's OWN declared lower bound must resolve it — a non-1-lb array
         # A(0:9,3), A(:,k) reads rows 0..9 (audit round 12 F5).  A fabricated
@@ -277,7 +282,7 @@ class _ExprMixin(_ExprHost):
             # lower bound is None (resolved to the array's own lbound at
             # lowering — audit round 12 F5); a bare scalar dim with no ':'
             # keeps the fabricated 1 (it is an invalid ``A(,j)`` anyway).
-            indices = [[None]]  # bare ':' lower bound → None
+            indices: List[Any] = [[None]]  # bare ':' lower bound → None
             second = self.parse_expression()
             indices[0].append(second if second is not None else None)
             if self.match(TokenKind.DELIMITER, ":"):

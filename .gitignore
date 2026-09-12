@@ -98,3 +98,13 @@ playground/
 *.mod
 .tdd*
 regression_test*
+
+# ── Node / npm: NOT part of this project ──
+# This is a pure Python + Fortran/C++ tree; nothing here is built or tested
+# with npm.  pyright (the only tool in the stack that uses node) defaults to
+# the environment's node and otherwise installs its own via nodeenv — it never
+# consults the project root.  A stray `npm install` here is always accidental,
+# so keep it from ever showing up in git status again.
+node_modules/
+package.json
+package-lock.json

@@ -210,7 +210,12 @@ class CppReturn(CppStatement):
 @dataclass
 class CppWhile(CppStatement):
     """``while (cond_obj) { body }``."""
-    cond_obj: CppExpression = None
+    # ``None`` is a REAL state, not a placeholder: a Fortran ``DO WHILE`` whose
+    # condition the lowering could not build emits the header without a
+    # condition, and the emitter renders that as an empty string (see
+    # emitter.py's ``if stmt.cond_obj else ""``).  Annotating these as bare
+    # ``CppExpression`` claimed a condition that the type cannot guarantee.
+    cond_obj: Optional[CppExpression] = None
     body: List[CppStatement] = field(default_factory=list)
 
 
@@ -220,10 +225,11 @@ class CppFor(CppStatement):
 
     ``init`` and ``incr`` are raw C++ syntax fragments (may include
     declarations like ``f2c_integer i = 1``).  ``cond_obj`` is a typed
-    CppExpression (architecture audit N-3).
+    CppExpression (architecture audit N-3), or ``None`` for a header whose
+    condition is absent — the same real state as ``CppWhile``.
     """
     init: str = ""
-    cond_obj: CppExpression = None
+    cond_obj: Optional[CppExpression] = None
     incr: str = ""
     body: List[CppStatement] = field(default_factory=list)
 
@@ -231,7 +237,7 @@ class CppFor(CppStatement):
 @dataclass
 class CppIf(CppStatement):
     """``if (cond_obj) { then_body } [else { else_body }]``."""
-    cond_obj: CppExpression = None
+    cond_obj: Optional[CppExpression] = None
     then_body: List[CppStatement] = field(default_factory=list)
     else_body: List[CppStatement] = field(default_factory=list)
 
@@ -263,7 +269,7 @@ class CppLabel(CppStatement):
 @dataclass
 class CppSwitch(CppStatement):
     """``switch (expr_obj) { case ... }``."""
-    expr_obj: CppExpression = None
+    expr_obj: Optional[CppExpression] = None
     cases: List[CppCase] = field(default_factory=list)
 
 

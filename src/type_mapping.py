@@ -164,7 +164,8 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     return name.replace("{w}", str(effective_width))
 
 
-def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags = None) -> int:
+def _fundamental_size(base: str, effective_width: int,
+                      flags: Optional[TypeMappingFlags] = None) -> int:
     """Return the byte size for a given Fortran base type + width."""
     if base in ("INTEGER",):
         return effective_width
@@ -184,7 +185,7 @@ def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags =
     return size
 
 
-def double_precision_size(flags: TypeMappingFlags = None) -> int:
+def double_precision_size(flags: Optional[TypeMappingFlags] = None) -> int:
     """Byte size of DOUBLE PRECISION / ``f2c_r8`` under the given flags.
 
     Mirrors ``src/runtime/common.h``: DOUBLE PRECISION is 8 bytes in every
@@ -198,7 +199,8 @@ def double_precision_size(flags: TypeMappingFlags = None) -> int:
     return 8
 
 
-def fortran_scalar_size(ftype: str, flags: TypeMappingFlags = None) -> int:
+def fortran_scalar_size(ftype: str,
+                        flags: Optional[TypeMappingFlags] = None) -> int:
     """Byte size of a scalar Fortran type string — single authority.
 
     The one place a consumer resolves a Fortran type string (``"DOUBLE
@@ -258,7 +260,8 @@ def fortran_scalar_size(ftype: str, flags: TypeMappingFlags = None) -> int:
     return _fundamental_size(base, _resolve_width(base, flags), flags)
 
 
-def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
+def fortran_scalar_cpp_name(ftype: str,
+                            flags: Optional[TypeMappingFlags] = None) -> str:
     """C++ scalar type name for a Fortran type string — single authority.
 
     The C++-name counterpart of ``fortran_scalar_size``: the one place a
@@ -620,7 +623,8 @@ def hollerith_chars(text: str) -> Optional[str]:
     return m.group(2)[:count]
 
 
-def fortran_to_cpp_type(ft: FortranType, flags: TypeMappingFlags = None) -> CppType:
+def fortran_to_cpp_type(ft: FortranType,
+                        flags: Optional[TypeMappingFlags] = None) -> CppType:
     """Convert a ``FortranType`` to the corresponding ``CppType``.
 
     Args:
@@ -856,6 +860,7 @@ def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFl
     from src.cpp_ir.nodes import CppStructMember
 
     var_type = (member.var_type or "").upper()
+    cpp_elem: CppType
     if var_type.startswith("TYPE(") and var_type.endswith(")"):
         # Nested derived-type member: normalize to the lowercase C++ struct
         # name so it matches the referenced struct definition.

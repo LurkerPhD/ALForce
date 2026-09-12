@@ -84,15 +84,15 @@ def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
         if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
             return ("pointee", CppVarDecl(name=safe_name, type=cpp_type))
         return ("pointee", CppVarDecl(
-            name=safe_name, type=cpp_type, init="{0}"))
+            name=safe_name, type=_declared_or_default(cpp_type, ctx),
+            init="{0}"))
     use_as_array = bool(gs_sym and gs_sym.is_array and gs_sym.dimensions)
     if use_as_array:
+        assert gs_sym is not None  # use_as_array was derived from gs_sym
         if isinstance(cpp_type, CppArrayType):
             arr_type = cpp_type
         else:
             extents = []
-            from src.hir import dim_expr as _de
-            _de._array_element_to_str._ctx = ctx
             for d in gs_sym.dimensions:
                 lb = d.lower if d.lower is not None else 1
                 if d.upper is not None and d.upper > 0:
@@ -109,13 +109,29 @@ def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
                 else:
                     extents.append("0")
             arr_type = CppArrayType(
-                element_type=cpp_type or CppFundamentalType(
-                    F2C_INTEGER_CTOR, ctx.int_width),
+                element_type=_declared_or_default(cpp_type, ctx),
                 extents=extents)
         return ("other", CppVarDecl(name=safe_name, type=arr_type))
     if isinstance(cpp_type, CppArrayType) and cpp_type.extents:
         return ("other", CppVarDecl(name=safe_name, type=cpp_type))
-    return ("other", CppVarDecl(name=safe_name, type=cpp_type, init="{0}"))
+    return ("other", CppVarDecl(
+        name=safe_name, type=_declared_or_default(cpp_type, ctx),
+        init="{0}"))
+
+
+def _declared_or_default(cpp_type: Optional[CppType],
+                         ctx: LowerContext) -> CppType:
+    """The declared type, or the file's INTEGER default when there is none.
+
+    The caller filters ``void`` through ``is_void_cpp_type`` before reaching
+    here (``is_void_cpp_type(None)`` is True), so an absent type means the
+    symbol carried no declared type at all — Fortran's implicit INTEGER.
+    A ``CppVarDecl`` cannot hold ``None``: the emitter renders the type with
+    ``type_to_string``, which refuses rather than inventing a fallback.
+    """
+    if cpp_type is None:
+        return CppFundamentalType(F2C_INTEGER_CTOR, ctx.int_width)
+    return cpp_type
 
 
 def _cray_extra_ptr_decls(cray_ptr_names: set, ctx: LowerContext,

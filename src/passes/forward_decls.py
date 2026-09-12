@@ -63,7 +63,7 @@ class ForwardDeclPass(Pass):
                               bind_c_interface_params: Optional[Dict[str, list]] = None) -> None:
         """Emit fallback forward declarations for one source file."""
         curr_norm = os.path.normpath(source_path)
-        decls: List[str] = []
+        decls: List[Tuple[str, str]] = []
         seen: Set[str] = set()
         local_targets = file_call_targets.get(source_path, set())
         sf_call_stmts = call_stmt_targets.get(source_path, set())
@@ -92,7 +92,7 @@ class ForwardDeclPass(Pass):
         (e.g. ``EXTERNAL WRITE`` + ``CALL WRITE(...)`` is a user subroutine
         call), so no INTRINSIC_NAMES exclusion applies here.
         """
-        decls: List[str] = []
+        decls: List[Tuple[str, str]] = []
         for name in external_names:
             if name not in local_targets:
                 continue
@@ -132,7 +132,9 @@ class ForwardDeclPass(Pass):
                                bind_c_interface_names: Optional[Dict[str, str]] = None,
                                bind_c_interface_params: Optional[Dict[str, list]] = None) -> List[Tuple[str, str]]:
         """Fallback decls for call targets undefined anywhere in the conversion."""
-        decls: List[str] = []
+        # Each entry is (rendered signature, declared Fortran name) — the
+        # caller consumes both halves (_merge_external_fwd_decls).
+        decls: List[Tuple[str, str]] = []
         for cname in sorted(local_targets):
             if cname in func_def_file:
                 continue  # defined elsewhere → cross-file include handles it
@@ -184,9 +186,11 @@ class ForwardDeclPass(Pass):
         semantic authority.
         """
         for _a in getattr(s, 'args', []):
+            # ``args`` entries are HirCallArg wrappers carrying ``expr``; a
+            # bare node is also accepted.  The isinstance below is what
+            # proves the ``name`` read is valid.
             _ae = getattr(_a, 'expr', _a)
-            if isinstance(_ae, HirVariable) \
-                    and getattr(_ae, 'name', ''):
+            if isinstance(_ae, HirVariable) and _ae.name:
                 _an = _ae.name.lower()
                 _asym = gs.lookup(_an)
                 if _asym and getattr(_asym, 'is_external', False):
@@ -266,7 +270,7 @@ class ForwardDeclPass(Pass):
         # 'process' is a local alias, not an external function name).
         # The rename resolution in lowering will translate it to the original name.
         rename_map = ctx.module_rename_map or {}
-        all_alias_names = set()
+        all_alias_names: Set[str] = set()
         for unit_renames in rename_map.values():
             all_alias_names.update(unit_renames.keys())
         intrin_lower = {n.lower() for n in INTRINSIC_NAMES}
@@ -289,14 +293,14 @@ class ForwardDeclPass(Pass):
 
         # ── Indexed lookups (replace O(h_units)/O(impl_types) linear scans) ──
         from src.cpp_ir.cpp_types import CppStringType
-        unit_by_name: Dict[str, object] = {}
+        unit_by_name: Dict[str, HirUnit] = {}
         for hu in h_units:
             if hu.name and hu.name.lower() not in unit_by_name:
                 unit_by_name[hu.name.lower()] = hu
         # ctx.entry_names (CalleeSignaturePass) is the authority for ENTRY
         # names — re-scanning hu.entries here duplicated it.
         entry_by_name: Set[str] = set(entry_names or ())
-        impl_type_by_name: Dict[str, object] = {}
+        impl_type_by_name: Dict[str, CppType] = {}
         for (_fid, _uname), types in impl_types.items():
             for nm, ct in types.items():
                 if nm not in impl_type_by_name:
@@ -358,7 +362,7 @@ class ForwardDeclPass(Pass):
         # ``INTEGER CFRUNC`` beside ``EXTERNAL CFRUNC``), while the
         # global-scope EXTERNAL symbol carries no type.
         sf_names_by_source: Dict[str, Set[str]] = {}
-        file_callee_types: Dict[str, Dict[str, object]] = {}
+        file_callee_types: Dict[str, Dict[str, CppType]] = {}
         for hu in h_units:
             sf = hu.source_file or "_unknown_"
             gs.set_current_unit(hu.name.lower() if hu.name else None)
@@ -377,8 +381,10 @@ class ForwardDeclPass(Pass):
                     getattr(_s, 'is_external', False)
                     or getattr(_s, 'is_stmt_func', False)
                     or getattr(_s, 'used_as_function', False))
-                if _is_callee_like and getattr(_s, 'cpp_type', None) is not None:
-                    file_callee_types.setdefault(sf, {}).setdefault(n, _s.cpp_type)
+                _callee_type = _s.cpp_type
+                if _is_callee_like and _callee_type is not None:
+                    file_callee_types.setdefault(sf, {}).setdefault(
+                        n, _callee_type)
         gs.set_current_unit(None)
         return sf_names_by_source, file_callee_types
 
@@ -413,7 +419,7 @@ class ForwardDeclPass(Pass):
                     caller_cpp_type=caller_cpp)
             return ret_memo[_key]
 
-        result: Dict[str, List[str]] = {}
+        result: Dict[str, List[Tuple[str, str]]] = {}
         # Group h_units by source_path
         sources = sorted({hu.source_file or "_unknown_" for hu in h_units})
         for source_path in sources:

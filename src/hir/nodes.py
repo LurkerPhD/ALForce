@@ -193,8 +193,8 @@ class HirAssignment(HirStmt):
     In that case, ``target`` is an ArrayRef whose indices are the dummy
     arguments, and ``value`` is the function body expression.
     """
-    target: HirExpr = None
-    value: HirExpr = None
+    target: Optional[HirExpr] = None
+    value: Optional[HirExpr] = None
     is_stmt_func: bool = False  # set by StatementFunctionPass
     is_assign_stmt: bool = False  # True for ASSIGN label TO var
 
@@ -212,7 +212,7 @@ class HirCallArg:
       - "literal"       → f2c_arg(x)
       - "subroutine_dummy" → through function pointer
     """
-    expr: HirExpr = None
+    expr: Optional[HirExpr] = None
     arg_abi: str = ""   # ABI classification (set by CallABIClassifierPass)
     char_len: int = 0   # hidden CHARACTER length (for CHARACTER*(*) args)
 
@@ -231,7 +231,7 @@ class HirIf(HirStmt):
 
     For arithmetic IF, use HirArithmeticIf.
     """
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     then_body: List[HirStmt] = field(default_factory=list)
     else_if_blocks: List[HirElseIf] = field(default_factory=list)
     else_body: List[HirStmt] = field(default_factory=list)
@@ -241,14 +241,14 @@ class HirIf(HirStmt):
 @dataclass
 class HirElseIf(HirStmt):
     """ELSE IF block."""
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     body: List[HirStmt] = field(default_factory=list)
 
 
 @dataclass
 class HirArithmeticIf(HirStmt):
     """Arithmetic IF: IF(expr) neg, zero, pos."""
-    condition: HirExpr = None
+    condition: Optional[HirExpr] = None
     neg_label: int = 0
     zero_label: int = 0
     pos_label: int = 0
@@ -417,7 +417,7 @@ class HirExit(HirStmt):
 @dataclass
 class HirSelectCase(HirStmt):
     """SELECT CASE construct."""
-    expression: HirExpr = None
+    expression: Optional[HirExpr] = None
     cases: List[HirCase] = field(default_factory=list)
     default_body: List[HirStmt] = field(default_factory=list)
 
@@ -459,7 +459,7 @@ class HirIoStmt(HirStmt):
     fmt_expr: Optional[HirExpr] = None   # FunctionCall as format (e.g. dynfmt(i))
     rec: Any = None                      # direct-access record number
     pos: Optional[int] = None            # stream position (POS=; None = not specified)
-    io_list: List[HirExpr] = field(default_factory=list)
+    io_list: List[Optional[HirExpr]] = field(default_factory=list)
     internal_file: Any = None            # CHARACTER variable for internal I/O
     # ── OPEN/CLOSE specifiers ──
     file: str = ""  # string literal filename (with Fortran quotes preserved)
@@ -528,9 +528,9 @@ class HirDataPair:
     """A single variable-initializer pair from DATA."""
     target: str = ""       # variable name
     target_offset: int = 0 # byte offset (for array elements)
-    target_substr_lo: HirExpr = None  # substring low bound (for s4(lo:hi))
-    target_substr_hi: HirExpr = None  # substring high bound
-    value: HirExpr = None
+    target_substr_lo: Optional[HirExpr] = None  # substring low bound (for s4(lo:hi))
+    target_substr_hi: Optional[HirExpr] = None  # substring high bound
+    value: Optional[HirExpr] = None
     array_values: List[HirExpr] = field(default_factory=list)  # for array init
 
 
@@ -586,9 +586,9 @@ class HirAllocation:
     the ``resize`` argument (the array-shape analogue for characters).
     """
     name: str = ""
-    shape: List[HirExpr] = field(default_factory=list)
-    target: HirExpr = None
-    char_len: HirExpr = None
+    shape: List[Optional[HirExpr]] = field(default_factory=list)
+    target: Optional[HirExpr] = None
+    char_len: Optional[HirExpr] = None
 
 
 @dataclass
@@ -603,14 +603,14 @@ class HirDeallocate(HirStmt):
     present, else the flat name.
     """
     names: List[str] = field(default_factory=list)
-    targets: List[HirExpr] = field(default_factory=list)
+    targets: List[Optional[HirExpr]] = field(default_factory=list)
     stat_var: str = ""
 
 
 @dataclass
 class HirWhere(HirStmt):
     """WHERE construct."""
-    mask: HirExpr = None
+    mask: Optional[HirExpr] = None
     body: List[HirStmt] = field(default_factory=list)
     elsewhere: List[HirElsewhere] = field(default_factory=list)
 
@@ -651,7 +651,7 @@ class HirForall(HirStmt):
 class HirPointerAssignment(HirStmt):
     """F90 pointer assignment: pointer => target"""
     pointer_name: str = ""
-    target: HirExpr = None
+    target: Optional[HirExpr] = None
     is_array: bool = False          # True if pointer is an array pointer
     array_bounds: List[Optional[HirExpr]] = field(default_factory=list)  # lo,hi for array sections; None = open end
 
@@ -700,9 +700,17 @@ class HirVariable(HirExpr):
 
 @dataclass
 class HirArrayRef(HirExpr):
-    """Array element reference: A(i, j)."""
+    """Array element reference: A(i, j).
+
+    ``indices`` holds one entry per subscript.  An entry is deliberately not
+    always a ``HirExpr``: a scalar subscript is one, while a range subscript
+    (``a(1:2, 3)``) is a ``[lo, hi]`` pair whose ends may be ``None`` for an
+    open bound (``a(scalar, :)``).  Lowering tells the two apart with
+    ``isinstance(i, (list, tuple))``, and an entry can also be ``None`` when
+    its subtree failed to convert.  Heterogeneous by design.
+    """
     name: str = ""
-    indices: List[HirExpr] = field(default_factory=list)
+    indices: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -720,15 +728,15 @@ class HirSubstringRef(HirExpr):
 class HirBinaryOp(HirExpr):
     """Binary operation: left OP right."""
     op: str = ""  # "+", "-", "*", "/", "**", "//", ".EQ.", etc.
-    left: HirExpr = None
-    right: HirExpr = None
+    left: Optional[HirExpr] = None
+    right: Optional[HirExpr] = None
 
 
 @dataclass
 class HirUnaryOp(HirExpr):
     """Unary operation: OP operand."""
     op: str = ""  # "-", ".NOT."
-    operand: HirExpr = None
+    operand: Optional[HirExpr] = None
 
 
 @dataclass
@@ -750,22 +758,23 @@ class HirMemberAccess(HirExpr):
     access chain resolves — ``arr(i)%member(j)`` lowers to
     ``arr(i).member(j)``.
     """
-    target: HirExpr = None
+    target: Optional[HirExpr] = None
     member: str = ""
-    indices: List[HirExpr] = field(default_factory=list)
+    # Same mixed scalar-or-range shape as HirArrayRef.indices (see there).
+    indices: List[Any] = field(default_factory=list)
 
 
 @dataclass
 class HirImpliedDo(HirExpr):
     """Implied-DO: (expr_list, var=start, end, step)."""
-    body: List[HirExpr] = field(default_factory=list)
+    body: List[Optional[HirExpr]] = field(default_factory=list)
     var: str = ""
-    start: HirExpr = None
-    end: HirExpr = None
+    start: Optional[HirExpr] = None
+    end: Optional[HirExpr] = None
     step: Optional[HirExpr] = None
 
 
 @dataclass
 class HirArrayConstructor(HirExpr):
     """Array constructor: (/ val1, val2, ... /) or [val1, val2, ...]."""
-    elements: List[HirExpr] = field(default_factory=list)
+    elements: List[Optional[HirExpr]] = field(default_factory=list)

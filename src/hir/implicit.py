@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Dict, Tuple, Union
 
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
+from src.pipeline_utils import PipelineError
 from src.ast_nodes import FortranType
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.hir.nodes import HirUnit
@@ -98,10 +99,22 @@ def default_implicit_cpp_type(name: str, int_width: int = 4,
     Widths come from the caller's compiler flags (``ctx.int_width`` /
     ``ctx.real_width``); the runtime type name is delegated to
     ``type_mapping`` so the name stays single-sourced.
+
+    The F77 default bases are scalar (INTEGER/REAL/COMPLEX), so
+    ``_map_type`` always takes the scalar path and the result is a
+    ``CppFundamentalType``.  ``_map_type`` is only annotated as ``CppType``
+    because its other callers reach CppArrayType/CppStringType — the
+    narrowing is asserted rather than cast so a future non-scalar base fails
+    loudly at its definition instead of silently mistyping here.
     """
     base = default_implicit_base(name)
     flags = TypeMappingFlags(int_width=int_width, real_width=real_width)
-    return fortran_to_cpp_type(FortranType(base=base), flags)
+    cpp_type = fortran_to_cpp_type(FortranType(base=base), flags)
+    if not isinstance(cpp_type, CppFundamentalType):
+        raise PipelineError(
+            f"default implicit type for {name!r} (base {base!r}) mapped to "
+            f"{type(cpp_type).__name__}, expected a CppFundamentalType")
+    return cpp_type
 
 
 def default_implicit_type_name(name: str) -> str:

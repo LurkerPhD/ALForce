@@ -207,7 +207,13 @@ class DeclResolutionPass(Pass):
                     and sym.fortran_type):
                 flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                          compiler=ctx.fortran_compiler)
-                ft = FortranType.from_decl(sym.fortran_type, "", 0)
+                # kind 0 = "default kind" (FortranType.kind's own documented
+                # sentinel).  This path only has the Fortran type STRING and
+                # so has no kind to carry — the string form never encodes one
+                # (``sym.kind`` holds it separately) — and passing the string
+                # "" here made ``ScalarType.kind`` a str, which serializes and
+                # compares as one but is declared ``int`` everywhere.
+                ft = FortranType.from_decl(sym.fortran_type, 0, 0)
                 elem_type = fortran_to_cpp_type(ft, flags)
                 if not is_void_cpp_type(elem_type):
                     extents, lower_bounds, is_assumed, is_assumed_shape_flag = \

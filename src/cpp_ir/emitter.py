@@ -8,7 +8,7 @@ No shared mutable state between calls.
 from __future__ import annotations
 import os
 import re
-from typing import Callable, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from src.cpp_ir.cpp_types import (
     CppType, CppArrayType,
@@ -123,7 +123,11 @@ def _emit_source_line_directive(stmt: CppStatement, lines: List[str]) -> None:
     else:
         lines.append(f'#line {line}')
     try:
-        lines.last_loc = cur
+        # setattr, not attribute assignment: the buffer may be a plain list
+        # (no per-emission state — see the class docstring), and only the
+        # _LineBuffer subclass can hold last_loc.  Same read/write idiom as
+        # the getattr() calls above, and the except stays the same.
+        setattr(lines, 'last_loc', cur)
     except AttributeError:
         pass  # plain list buffer (no mapping tracking) — directive still emitted
 
@@ -569,11 +573,19 @@ def _emit_read(stmt: CppReadStmt, lines: List[str], indent: int) -> None:
 
 def _emit_internal_read(stmt: CppReadStmt, fmt: str, lines: List[str],
                         ind: str) -> None:
-    """Emit an internal-file READ via ``f2c::sscanf``."""
+    """Emit an internal-file READ via ``f2c::sscanf``.
+
+    ``CppReadStmt.internal_file`` is ``Optional[str]``: an internal read with
+    no source CHARACTER variable is not emittable, so the caller never routes
+    one here.  ``or ""`` keeps that from becoming a C++ ``str + None``
+    TypeError if the invariant is ever broken — the generated ``_SSCANF()``
+    is then visibly malformed rather than silently reading a different file.
+    """
+    src = stmt.internal_file or ""
     if not fmt or fmt == "*":
-        chain = _RN("_SSCANF") + "(" + stmt.internal_file + ")"
+        chain = _RN("_SSCANF") + "(" + src + ")"
     else:
-        chain = f"{_RN('_SSCANF')}({stmt.internal_file}, {fmt})"
+        chain = f"{_RN('_SSCANF')}({src}, {fmt})"
     if stmt.iostat_var:
         chain += f".iostat({_render_iostat_arg(stmt.iostat_var)})"
     item_renders = [item.render(emit_type)
@@ -951,7 +963,7 @@ def _emit_lambda(stmt: CppLambda, lines: List[str], indent: int) -> None:
     lines.append("    " * indent + "};")
 
 
-_EMIT_STMT_DISPATCH = {
+_EMIT_STMT_DISPATCH: Dict[type, Callable[[Any, List[str], int], None]] = {
     CppCompound: _emit_compound,
     CppVarDecl: _emit_var_decl,
     CppExprStmt: _emit_expr_stmt,
@@ -1082,7 +1094,7 @@ def _emit_function_params(func: CppFunction) -> str:
         # "default argument given for parameter" once the .h declares it.
         return f"{emit_type(p.type)} {p.name}"
 
-    used_names = set()
+    used_names: Set[str] = set()
     return ", ".join(_param_str(p, used_names) for p in func.params)
 
 
@@ -1314,8 +1326,9 @@ def emit_common_blocks_header(common_blocks: list) -> str:
     return "\n".join(lines)
 
 
-def emit_common_blocks_source(common_blocks: list, bd_blocks: set = None,
-                              constructors: list = None) -> str:
+def emit_common_blocks_source(common_blocks: List[CppCommonBlock],
+                              bd_blocks: Optional[Set[str]] = None,
+                              constructors: Optional[List[CppFunction]] = None) -> str:
     """Emit common_blocks.cpp.
 
     common_blocks.cpp provides the primary (strong) definition for each COMMON
@@ -1597,7 +1610,7 @@ def _emit_fwd_decls_for_funcs(cblock_funcs: List[CppFunction],
     from src.abi.calling import param_void_ptr_name as _pvn
     lines: List[str] = []
     for func in cblock_funcs:
-        used = set()
+        used: Set[str] = set()
         params = [_fmt_fwd_param(p, used, _pvn, func.is_bind_c)
                   for p in func.params]
         fn = _abi_fwd_decl_name(func)
@@ -1623,7 +1636,7 @@ def emit_translation_unit(tu: CppTranslationUnit, compiler: str = "gfortran",
     F2C_MIXED_BUILD decision (see _emit_translation_header).  Defaults to
     False (single-unit emission) preserving the historical behavior.
     """
-    lines: List[str] = _LineBuffer()
+    lines: _LineBuffer = _LineBuffer()
     lines.source_map = source_map
     _emit_translation_header(tu, compiler, int_width, real_width, lines,
                              session_has_program)
@@ -1772,7 +1785,7 @@ def emit_fwd_decl(func: CppFunction,
     ret = "void"
     if not is_void_cpp_type(func.return_type):
         ret = emit_type(func.return_type)
-    used_names = set()
+    used_names: Set[str] = set()
     params = []
     for p in func.params:
         params.append(_fmt_fwd_param(p, used_names, param_void_ptr_name,

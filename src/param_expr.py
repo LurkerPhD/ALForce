@@ -34,11 +34,11 @@ constant table.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-    HirArrayConstructor, HirExpr,
+    HirArrayConstructor, HirExpr, HirCallArg,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import split_literal_kind_suffix
@@ -100,13 +100,11 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
             continue
         if isinstance(info.get("cpp_type"), CppArrayType):
             continue
-        init = info.get("init_value")
+        init: Optional[Union[str, HirExpr]] = info.get("init_value")
         if init is None:
             continue
-        if isinstance(init, str):
-            rendered = init
-        else:
-            rendered = resolve_hir_param_expr(init, param_values)
+        rendered: Optional[str] = init if isinstance(init, str) \
+            else resolve_hir_param_expr(init, param_values)
         if rendered:
             param_values.setdefault(local.lower(), rendered)
             orig = (info.get("name") or local).lower()
@@ -345,7 +343,7 @@ def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
         return None   # an unresolved width must not reach the C++ text
     raw_args = []
     for a in expr.args:
-        inner = getattr(a, 'expr', a)
+        inner = a.expr if isinstance(a, HirCallArg) else a
         # An argument may itself be a call to a default-kind helper
         # (``ISHFT(ISHFT(A,1),-1)``), which needs the same declaration type to
         # resolve its own placeholder — so it is threaded down, not dropped.
@@ -361,7 +359,8 @@ def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]]
     """Resolve the first integer argument of a kind-selection call."""
     if not expr.args:
         return None
-    first = getattr(expr.args[0], 'expr', expr.args[0])
+    first_arg = expr.args[0]
+    first = first_arg.expr if isinstance(first_arg, HirCallArg) else first_arg
     s = resolve_hir_param_expr(first, param_values)
     if s is None:
         return None

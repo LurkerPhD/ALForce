@@ -12,7 +12,7 @@ these dependencies.
 
 from __future__ import annotations
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from src.cpp_ir.nodes import (
@@ -345,6 +345,7 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
         is_ac = pname in assumed_char_entry_params
         gs = ctx.global_symbols
         gs_sym = gs.get(pname)
+        ptype: CppType
         if gs_sym and gs_sym.cpp_type:
             ptype = gs_sym.cpp_type
             if gs_sym.is_array and gs_sym.dimensions:
@@ -358,9 +359,9 @@ def _build_entry_params(entry: HirEntry, hu: HirUnit, ctx: PassContext,
             # default — never hardcode f2c_integer (audit finding 13; a
             # REAL/CHARACTER entry param would get the wrong type).
             unit_impl = ctx.implicit_types.get((hu.file_id, hu.name.lower()), {})
-            ptype = unit_impl.get(pname)
-            if ptype is None:
-                ptype = default_implicit_cpp_type(
+            _impl_ptype = unit_impl.get(pname)
+            ptype = _impl_ptype if _impl_ptype is not None \
+                else default_implicit_cpp_type(
                     pname, ctx.int_width, ctx.real_width)
         # Fixed-length CHARACTER scalar dummy (CHARACTER(n)) reserves the
         # same hidden string-length slot as CHARACTER*(*) — the Fortran ABI
@@ -422,23 +423,27 @@ class _EntryBuild:
     is_func: bool = False
     has_alt_return: bool = False
     ret_type: Optional[CppType] = None
-    entry_params: Optional[list] = None
+    entry_params: List[CppParam] = field(default_factory=list)
 
     # ── Produced by the body/decl/label phases ──
-    entry_declared: Optional[Dict[str, CppType]] = None
+    # Empty-collection defaults (not None): every phase below only ever
+    # *reads* a phase product that an earlier phase wrote, so a factory
+    # default can never silently reach a consumer, while the type stays
+    # exact (the None variant forced a None-guard at every use).
+    entry_declared: Dict[str, CppType] = field(default_factory=dict)
     end_idx: int = 0
     found_alt_return: bool = False
     saved_unit_name: str = ""
-    entry_body: Optional[List[CppStatement]] = None
-    existing_var_names: Optional[Set[str]] = None
-    static_names: Optional[Set[str]] = None
-    entry_param_names: Optional[Set[str]] = None
-    skip_names: Optional[Set[str]] = None
-    inherited_decls: Optional[list] = None
-    inherited_declared: Optional[Dict[str, CppType]] = None
-    entry_implicit_decls: Optional[list] = None
-    label_stmts: Optional[list] = None
-    early_decls: Optional[list] = None
+    entry_body: List[CppStatement] = field(default_factory=list)
+    existing_var_names: Set[str] = field(default_factory=set)
+    static_names: Set[str] = field(default_factory=set)
+    entry_param_names: Set[str] = field(default_factory=set)
+    skip_names: Set[str] = field(default_factory=set)
+    inherited_decls: List[CppStatement] = field(default_factory=list)
+    inherited_declared: Dict[str, CppType] = field(default_factory=dict)
+    entry_implicit_decls: List[CppStatement] = field(default_factory=list)
+    label_stmts: List[CppStatement] = field(default_factory=list)
+    early_decls: List[CppStatement] = field(default_factory=list)
 
 
 def _entry_body_start(hu: HirUnit, body_index: int) -> int:
@@ -450,7 +455,14 @@ def _entry_body_start(hu: HirUnit, body_index: int) -> int:
 
 def _finalize_entry_params(entry_params: List[CppParam], ename: str,
                            ctx: PassContext) -> List[CppParam]:
-    """Move hidden ``_f2c_len_`` params last, then pad to max call args."""
+    """Move hidden ``_f2c_len_`` params last, then pad to max call args.
+
+    ``ctx`` is the PassContext that every caller holds.  The shared
+    ``finalize_params`` (src/lowering/unit_hir.py) accepts it through the
+    ``CallArgCounts`` Protocol, which both contexts satisfy structurally — it
+    reads only the three call-arg count maps, so requiring a full
+    ``LowerContext`` would have been a claim about the caller that never held.
+    """
     entry_params = ([p for p in entry_params if not is_hidden_len_param(p)]
                     + [p for p in entry_params if is_hidden_len_param(p)])
     finalize_params(entry_params, ename, ctx)
@@ -534,8 +546,16 @@ def _build_entry_locals(b: _EntryBuild) -> None:
     b.inherited_decls, b.inherited_declared = _entry_inherited_decls(
         b.pass_inst, b.hu, b.ctx, b.body_index, b.existing_var_names,
         b.entry_param_names, b.static_names, b.skip_names)
+    # _build_entry_signature ran first and always resolves a concrete type
+    # (_entry_return_type never returns None), so the None branch is
+    # unreachable here; keep the fallback so a future signature change
+    # degrades to the implicit default instead of crashing.
     b.entry_implicit_decls = _entry_implicit_locals(
-        b.hu, b.ctx, b.is_func, b.ret_type, b.existing_var_names,
+        b.hu, b.ctx, b.is_func,
+        b.ret_type if b.ret_type is not None
+        else default_implicit_cpp_type(b.ename, b.ctx.int_width,
+                                       b.ctx.real_width),
+        b.existing_var_names,
         b.entry_param_names, b.static_names, unit_implicit, b.skip_names)
 
 
@@ -653,7 +673,12 @@ def _add_entry_return_var(b: _EntryBuild) -> None:
     has_ret_decl = any(isinstance(s, CppVarDecl) and s.name == ret_var_name
                        for s in b.entry_body)
     if not has_ret_decl:
-        b.entry_body.insert(0, CppVarDecl(name=ret_var_name, type=b.ret_type))
+        # b.ret_type is always resolved by _build_entry_signature (first
+        # phase); the fallback only keeps the declaration well-typed.
+        b.entry_body.insert(0, CppVarDecl(
+            name=ret_var_name,
+            type=b.ret_type if b.ret_type is not None
+            else CppFundamentalType("void", 0)))
 
 
 def _seed_entry_equiv_bases(b: _EntryBuild) -> None:
@@ -841,7 +866,10 @@ def _make_entry_cpp_function(b: _EntryBuild) -> CppFunction:
         b.ret_type = CppFundamentalType(F2C_INTEGER_CTOR, b.ctx.int_width)
     return CppFunction(
         name=func_name,
-        return_type=b.ret_type,
+        # _build_entry_signature always resolves a concrete type; the void
+        # fallback only keeps the node well-typed for a caller that skips it.
+        return_type=b.ret_type if b.ret_type is not None
+        else CppFundamentalType("void", 0),
         params=b.entry_params,
         early_decls=b.early_decls,
         body=b.entry_body,
@@ -902,6 +930,8 @@ def _entry_return_type(hu: HirUnit, entry: HirEntry,
         return CppFundamentalType("void", 0)
     ename = entry.name.lower()
     gs = ctx.global_symbols
+    # Every branch below assigns a CppType; `hu.return_type` is only used
+    # when it is truthy (an absent type is the empty/None HIR default).
     ret_type = hu.return_type if hu.return_type else None
     if ret_type is None:
         parent_gs = gs.get(hu.name.lower())
@@ -912,7 +942,9 @@ def _entry_return_type(hu: HirUnit, entry: HirEntry,
     gs_sym = gs.get(ename)
     if gs_sym and gs_sym.cpp_type:
         ret_type = gs_sym.cpp_type
-    return ret_type
+    result: CppType = ret_type if ret_type is not None \
+        else CppFundamentalType("void", 0)
+    return result
 
 
 def _entry_assumed_char_params(hu: HirUnit, entry: HirEntry) -> Set[str]:
@@ -946,8 +978,9 @@ def _entry_body_range(hu: HirUnit, body_index: int) -> Tuple[int, bool]:
     end_idx = len(hu.body)
     _found_alt_return = False
     for i in range(body_index, len(hu.body)):
-        if isinstance(hu.body[i], _HirReturn):
-            _hr = hu.body[i]
+        _stmt = hu.body[i]
+        if isinstance(_stmt, _HirReturn):
+            _hr = _stmt
             if _hr.alternate_index > 0 or _hr.alternate_var:
                 end_idx = i + 1  # include this alt return in the body
                 _found_alt_return = True
@@ -1096,7 +1129,10 @@ def _entry_implicit_unit_vars(hu: HirUnit, ctx: PassContext,
                 and vname_lower not in static_names
                 and safe_name.lower() not in static_names):
             cpp_type = gs_sym.cpp_type if gs_sym else None
-            if is_void_cpp_type(cpp_type):
+            # `is_void_cpp_type(None)` is True, so the explicit None check is
+            # the same decision — and it narrows the type for the branches
+            # below (is_void_cpp_type is a plain predicate, not a TypeGuard).
+            if cpp_type is None or is_void_cpp_type(cpp_type):
                 continue
             if gs_sym and gs_sym.is_array and gs_sym.dimensions:
                 if isinstance(cpp_type, CppArrayType):
@@ -1127,6 +1163,9 @@ def _entry_inherited_param_locals(hu: HirUnit, ctx: PassContext,
     not already declared locally are re-declared inside the entry function.
     ``existing_var_names`` is updated in place.
     """
+    # Every element built below is a CppVarDecl; the declared return type is
+    # the base CppStatement so the result concatenates with the other
+    # declaration groups (a list is invariant, so CppVarDecl would not do).
     decls: List[CppStatement] = []
     gs = ctx.global_symbols
 
@@ -1135,7 +1174,12 @@ def _entry_inherited_param_locals(hu: HirUnit, ctx: PassContext,
         pname = hp.name.lower()
         if not pname or pname in skip_names or pname in existing_var_names:
             continue
-        ptype = hp.cpp_type
+        _hp_type = hp.cpp_type
+        # hp.cpp_type is Optional: an undeclared param's implicit type is
+        # resolved below (is_void_cpp_type(None) is True, so the guard
+        # admits the untyped case — and narrows it here).
+        ptype: CppType = _hp_type if _hp_type is not None \
+            else CppFundamentalType("void", 0)
         if is_void_cpp_type(ptype):
             gs_sym = gs.get(pname)
             if gs_sym and gs_sym.cpp_type:
@@ -1144,9 +1188,9 @@ def _entry_inherited_param_locals(hu: HirUnit, ctx: PassContext,
                 # Undeclared inherited param: implicit typing (audit 13).
                 unit_impl = ctx.implicit_types.get(
                     (hu.file_id, hu.name.lower()), {})
-                ptype = unit_impl.get(pname)
-                if ptype is None:
-                    ptype = default_implicit_cpp_type(
+                _impl = unit_impl.get(pname)
+                ptype = _impl if _impl is not None else \
+                    default_implicit_cpp_type(
                         pname, ctx.int_width, ctx.real_width)
         # Use cpp_name from DeclResolutionPass when available, fall back to
         # safe_ident for C++ keyword safety.
@@ -1179,11 +1223,14 @@ def _order_entry_decls(entry_implicit_decls: List[CppStatement],
     that reference them regardless of which group each declaration belongs to.
     """
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrTypeCheck
-    _lead_decls = entry_implicit_decls + inherited_decls
-    _non_arr_decls = [d for d in _lead_decls
-                      if not (isinstance(d, CppVarDecl)
-                              and isinstance(d.type, _CppArrTypeCheck))]
-    _arr_decls = [d for d in _lead_decls
-                  if isinstance(d, CppVarDecl)
-                  and isinstance(d.type, _CppArrTypeCheck)]
+    _lead_decls: List[CppStatement] = list(entry_implicit_decls) \
+        + list(inherited_decls)
+    _non_arr_decls: List[CppStatement] = [
+        d for d in _lead_decls
+        if not (isinstance(d, CppVarDecl)
+                and isinstance(d.type, _CppArrTypeCheck))]
+    _arr_decls: List[CppStatement] = [
+        d for d in _lead_decls
+        if isinstance(d, CppVarDecl)
+        and isinstance(d.type, _CppArrTypeCheck)]
     return _non_arr_decls, _arr_decls

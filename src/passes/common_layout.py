@@ -214,8 +214,19 @@ class CommonLayoutPass(Pass):
             if isinstance(ct, CppStringType):
                 return f"CHARACTER*{ct.length}" if ct.length > 1 \
                     else "CHARACTER"
-            if hasattr(ct, 'name') and ct and ct.name:
-                base = cpp_name_to_fortran_base(ct.name)
+            # A NAME-carrying type is what the reverse authority takes —
+            # ``CppFundamentalType`` (f2c_r4, f2c_l1, char ...),
+            # ``CppNamedType`` (derived types) and ``CppTemplateType`` all
+            # declare a ``name`` field; ``CppArrayType``/``CppStringType``
+            # (already handled above) do not.  The attribute is tested rather
+            # than the classes enumerated: a name outside the authority's
+            # vocabulary must return "" here and fall through to the
+            # variable's implicit rule, which is exactly what the two calls
+            # below do.  ``ct`` is narrowed to ``CppType`` by the checker, so
+            # that is what the getattr is attributed to.
+            name = getattr(ct, 'name', '')
+            if name:
+                base = cpp_name_to_fortran_base(name)
                 if base:
                     return base
             return default_implicit_base(vname) if vname else 'REAL'
@@ -239,11 +250,17 @@ class CommonLayoutPass(Pass):
 
     @staticmethod
     def _common_member_dims(gs_sym: Optional[HirSymbol], sym: HirSymbol) -> List[Any]:
-        """Resolve a COMMON member's dimensions (unit declaration wins)."""
+        """Resolve a COMMON member's dimensions (unit declaration wins).
+
+        Each entry is the bound list of one dimension: ``[lower, upper]``,
+        ``[upper]``, ``[lower]`` or ``[dim_expr]``, with an empty list for a
+        fully unknown bound.  A dimension can therefore contribute zero, one
+        or two entries — never a uniformly-shaped pair.
+        """
         gs_dims = (gs_sym.dimensions if gs_sym and gs_sym.is_array
                    and gs_sym.dimensions else [])
         sym_dims = sym.dimensions if sym.is_array else []
-        mdims = []
+        mdims: List[List[Any]] = []
         for d in (gs_dims or sym_dims):
             if d.lower is not None and d.upper is not None:
                 mdims.append([d.lower, d.upper])

@@ -27,7 +27,7 @@ the pre-lowering gate's H008 check is the enforcement point.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
@@ -225,7 +225,7 @@ class ExprTypeResolutionPass(Pass):
         """
         gs = self._ctx.global_symbols
         low = (name or "").lower()
-        rkey = (getattr(self, '_current_key', (None, None))[0],
+        rkey = (getattr(self, '_current_key', ("", ""))[0],
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
@@ -248,7 +248,7 @@ class ExprTypeResolutionPass(Pass):
         # USE-rename alias (``use m, only: n => long_name``): resolve to the
         # original module name before lookup — the alias itself is never a
         # symbol (module_use_rename.f90).
-        rkey = (getattr(self, '_current_key', (None, None))[0],
+        rkey = (getattr(self, '_current_key', ("", ""))[0],
                 self._current_unit)
         alias = (self._ctx.module_rename_map or {}).get(rkey, {}).get(low)
         if alias:
@@ -272,9 +272,12 @@ class ExprTypeResolutionPass(Pass):
             # expression untyped (H008), which is how
             # gap_write_unit_module_alias failed.  ``local`` is the parameter
             # that record captured — ``unit_out``, spelling of the USE site.
-            ext = {}
+            # ``ext`` accumulates the local-name → info records of every unit
+            # in the host chain (the per-unit maps are merged, so the key is
+            # the local spelling, not the unit key).
+            ext: Dict[str, Any] = {}
             for key in ([getattr(self, '_current_key', None)]
-                        + [(getattr(self, '_current_key', (None, None))[0],
+                        + [(getattr(self, '_current_key', ("", ""))[0],
                             h) for h in gs.host_chain_names(
                                 self._current_unit)]):
                 ext = {**ext, **(self._ctx.external_module_use or {}).get(
@@ -563,9 +566,13 @@ class ExprTypeResolutionPass(Pass):
         return (self._struct_member_types.get(sname, {})
                 .get((expr.name or "").lower()))
 
-    def _resolve_struct_name(self, target: HirExpr) -> Optional[str]:
+    def _resolve_struct_name(self, target: Optional[HirExpr]) -> Optional[str]:
         """Lowercase struct name a target expression yields (mirrors
-        lowering._resolve_struct_name, using the semantic field only)."""
+        lowering._resolve_struct_name, using the semantic field only).
+
+        ``target`` is Optional: ``HirMemberAccess.target`` / ``HirSubstringRef
+        .target`` are optional slots, and a missing one yields no struct name.
+        """
         if isinstance(target, (HirVariable, HirArrayRef)):
             t = self._symbol_type(target.name)
             if isinstance(t, CppNamedType):
@@ -598,15 +605,21 @@ class ExprTypeResolutionPass(Pass):
                 return t.name
         return None
 
-    def _first_element_type(self, exprs: List[HirExpr]) -> Optional[CppType]:
+    def _first_element_type(self, exprs: List[Optional[HirExpr]]
+                            ) -> Optional[CppType]:
         for e in exprs or []:
             t = self._resolve(e)
             if t is not None:
                 return t
         return None
 
-    def _resolve(self, expr: HirExpr) -> Optional[CppType]:
-        """Resolve an already-walked expression's type (may already be set)."""
+    def _resolve(self, expr: Optional[HirExpr]) -> Optional[CppType]:
+        """Resolve an already-walked expression's type (may already be set).
+
+        ``expr`` is Optional because most callers pass an optional child slot
+        (``HirBinaryOp.left``/``right``, ``HirUnaryOp.operand``, a constructor
+        element); the None guard is the long-standing first statement.
+        """
         if expr is None:
             return None
         if expr.cpp_type is None:

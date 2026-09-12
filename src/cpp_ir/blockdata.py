@@ -88,8 +88,9 @@ def flat_element_offset(flat_idx: int, dims: Optional[Sequence[Sequence[float]]]
     """Byte offset of element ``flat_idx`` (0-based) in column-major order."""
     offset = 0
     stride = 1
-    for k in range(len(dims or [])):
-        lo, hi = dim_bounds(dims[k])
+    _dims = dims or []
+    for k in range(len(_dims)):
+        lo, hi = dim_bounds(_dims[k])
         extent = int(hi) - int(lo) + 1
         if extent < 1:
             extent = 1
@@ -100,7 +101,7 @@ def flat_element_offset(flat_idx: int, dims: Optional[Sequence[Sequence[float]]]
     return offset * elem_size
 
 
-def _complex_part_text(part: object, param_values: Optional[Dict[str, str]] = None
+def _complex_part_text(part: Any, param_values: Optional[Dict[str, str]] = None
                        ) -> Optional[str]:
     """C++ literal text for one COMPLEX real/imag DATA part.
 
@@ -404,7 +405,7 @@ def bd_emit_data_init(var_name: str, init_val: Any,
     # the Fortran type string (the semantic authority), never from a
     # rendered C++ type name.
     is_char = is_char_ftype(ft) if ft else is_char_ftype(vt)
-    stmts = []
+    stmts: List[CppStatement] = []
     for i, val in enumerate(values):
         if indices:
             # Explicitly subscripted target (e.g. A(2)): values fill the

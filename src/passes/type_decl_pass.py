@@ -48,7 +48,7 @@ class TypeDeclPass(Pass):
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
-        type_decls: Dict[tuple, Dict[str, CppType]] = {}
+        type_decls: Dict[tuple, Dict[str, Optional[CppType]]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
         bind_c_names: Dict[str, str] = {}
@@ -100,9 +100,18 @@ class TypeDeclPass(Pass):
         return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit_decls(self, hu: HirUnit,
-                             flags: TypeMappingFlags) -> Dict[str, CppType]:
-        """Scan a HIR unit body for Declaration statements and build type map."""
-        declared: Dict[str, CppType] = {}
+                             flags: TypeMappingFlags
+                             ) -> Dict[str, Optional[CppType]]:
+        """Scan a HIR unit body for Declaration statements and build type map.
+
+        A value may be ``None`` — a declaration with no Fortran type of its
+        own (a bare ``DIMENSION`` or a meta statement) has no C++ type to
+        contribute.  That entry is meaningful: it is what suppresses the
+        child-unit merge below, so it must be stored rather than dropped.
+        Both consumers already handle it (DeclResolutionPass keeps the
+        symbol's existing type; ``collect_named_type_names`` ignores it).
+        """
+        declared: Dict[str, Optional[CppType]] = {}
         self._scan_hir_body(hu.body, declared, flags)
         for child in getattr(hu, 'contains', []):
             child_decls = self._scan_hir_unit_decls(child, flags)
@@ -111,7 +120,8 @@ class TypeDeclPass(Pass):
                     declared[k] = v
         return declared
 
-    def _scan_hir_body(self, body: List[Any], declared: Dict[str, CppType],
+    def _scan_hir_body(self, body: List[Any],
+                       declared: Dict[str, Optional[CppType]],
                        flags: TypeMappingFlags) -> None:
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
@@ -190,8 +200,9 @@ class TypeDeclPass(Pass):
         return CppArrayType(element_type=new_type, extents=ext_strs,
                             lower_bounds=lb_strs, is_assumed_size=is_assumed)
 
-    def _merge_declared_type(self, declared: Dict[str, CppType], vname: str,
-                             new_type: Optional[CppType], dims: List[Any],
+    def _merge_declared_type(self, declared: Dict[str, Optional[CppType]],
+                             vname: str, new_type: Optional[CppType],
+                             dims: List[Any],
                              has_explicit_type: bool) -> None:
         """Merge a computed type into the declared map (array wraps/updates)."""
         existing = declared.get(vname)
@@ -278,10 +289,17 @@ class TypeDeclPass(Pass):
                     f"in scope",
                     SourceLocation(file=getattr(_hu, 'source_file', '') or ''))
 
+            # ``derived_type_member_to_cpp_member`` returns None for a
+            # member it reported and deliberately DROPPED (an extent bound
+            # that cannot be folded in a header scope) — a non-member must
+            # never reach CppStructDef.members.
             members = [
-                derived_type_member_to_cpp_member(
-                    m, sflags, resolve_bound, diagnose=_diagnose)
-                for m in stmt.members
+                cpp_member
+                for cpp_member in (
+                    derived_type_member_to_cpp_member(
+                        m, sflags, resolve_bound, diagnose=_diagnose)
+                    for m in stmt.members)
+                if cpp_member is not None
             ]
             result.append(CppStructDef(name=stmt.name, members=members))
 

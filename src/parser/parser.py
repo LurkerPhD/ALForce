@@ -5,7 +5,8 @@ Takes a token stream from the lexer and produces an AST
 using the node types defined in ast_nodes.py.
 """
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import (Any, Callable, Dict, List, Optional, Tuple, TypeVar,
+                    Union, TYPE_CHECKING)
 
 if TYPE_CHECKING:
     from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -19,7 +20,7 @@ from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
     SubstringRef, ImpliedDo, Allocate, Deallocate, NullifyStmt, UseStmt,
     MemberAccess, TypeDeclaration, TypeMember,
-    StructureDeclaration,
+    StructureDeclaration, InterfaceBlock,
     FortranType,
     ASTNode, NodeType
 )
@@ -38,6 +39,19 @@ from src.kind_defaults import (
 )
 
 
+# Bound to ASTNode at the parser class below: a parse method's node type.
+_T = TypeVar("_T", bound="ASTNode")
+
+# The node types that carry a program-unit's `is_elemental` / `is_pure`
+# prefix flags (SUBROUTINE and FUNCTION only — Program/Module/BlockData do
+# not declare them).
+_PrefixFlags = Union[Subroutine, Function]
+
+# The node types that can host a CONTAINS section (and therefore carry a
+# `contains` list): a PROGRAM and the two subprogram units.
+_HasContains = Union[Program, Subroutine, Function]
+
+
 class ParseError(Exception):
     def __init__(self, msg: str, token: Optional[Token] = None) -> None:
         if token:
@@ -53,7 +67,7 @@ class FortranParser(_ExprMixin):
     """
 
     def __init__(self, tokens: List[Token], source_file: str = "",
-                 diagnostics: 'DiagnosticCollector' = None) -> None:
+                 diagnostics: Optional['DiagnosticCollector'] = None) -> None:
         self.tokens = tokens
         self.pos = 0
         self.source_file = source_file
@@ -93,8 +107,13 @@ class FortranParser(_ExprMixin):
             return self._eval_param_call(expr)
         return None
 
-    def _eval_param_binary(self, expr: ASTNode) -> Optional[int]:
-        """Evaluate a PARAMETER BinaryOp to an integer."""
+    def _eval_param_binary(self, expr: BinaryOp) -> Optional[int]:
+        """Evaluate a PARAMETER BinaryOp to an integer.
+
+        Only ever called from the ``isinstance(expr, BinaryOp)`` branch
+        above, so the concrete node type is the accurate annotation
+        (``left``/``right``/``op`` live on BinaryOp, not on ASTNode).
+        """
         left = self._eval_param_expr(expr.left)
         right = self._eval_param_expr(expr.right)
         if left is None or right is None:
@@ -111,8 +130,12 @@ class FortranParser(_ExprMixin):
                 return left // right
         return None
 
-    def _eval_param_call(self, expr: ASTNode) -> Optional[int]:
-        """Evaluate a select intrinsic call in a PARAMETER expression."""
+    def _eval_param_call(self, expr: FunctionCall) -> Optional[int]:
+        """Evaluate a select intrinsic call in a PARAMETER expression.
+
+        Only ever called from the ``isinstance(expr, FunctionCall)`` branch
+        above (``name``/``args`` live on FunctionCall).
+        """
         name = expr.name.upper()
         args = expr.args
         if name == "KIND":
@@ -249,7 +272,7 @@ class FortranParser(_ExprMixin):
 
     # ── Top-level parsing ──────────────────────────────────────
 
-    def _append_implied_program(self, stmt: ASTNode,
+    def _append_implied_program(self, stmt: Optional[ASTNode],
                                 units: List[ASTNode]) -> None:
         """Wrap *stmt* in an implied program and parse the remaining statements.
 
@@ -257,7 +280,15 @@ class FortranParser(_ExprMixin):
         is not a named program unit (assignment, declaration, CALL, ...):
         the statement and everything that follows become one synthetic
         ``PROGRAM`` body.
+
+        ``stmt`` is Optional because the callers forward the result of
+        ``parse_statement()`` (a failed statement parse yields None).  No
+        caller yet passes None — a None statement would append a None body
+        element, so it is ignored rather than wrapped (behaviour-preserving:
+        the previous contract was merely an unenforced annotation).
         """
+        if stmt is None:
+            return
         prog = Program(name="implied_program", source_file=self.source_file)
         prog.body.append(stmt)
         self._parse_remaining_into_body(prog.body)
@@ -274,7 +305,7 @@ class FortranParser(_ExprMixin):
         self._param_values = {}
         self._namelist_groups = set()
         if hasattr(self, '_pending_decls'):
-            self._pending_decls = []
+            self._pending_decls: List[ASTNode] = []
 
     def _parse_top_level_label(self) -> int:
         """Parse a top-level statement label (fixed-format LABEL or free INTEGER_LIT)."""
@@ -363,6 +394,9 @@ class FortranParser(_ExprMixin):
     def _parse_simple_unit_keyword(self, keyword: str,
                                    units: List[ASTNode]) -> None:
         """Parse a simple program-unit header keyword (PROGRAM/SUBROUTINE/FUNCTION/MODULE)."""
+        # Each branch produces a DIFFERENT concrete unit type; the variable
+        # is the common base (only ``append`` and a truthiness test follow).
+        unit: Optional[ASTNode]
         if keyword == "PROGRAM":
             unit = self._try_parse_unit(self.parse_program)
         elif keyword == "SUBROUTINE":
@@ -477,7 +511,7 @@ class FortranParser(_ExprMixin):
 
     def parse(self) -> List[ASTNode]:
         """Parse the token stream into a list of top-level program units."""
-        units = []
+        units: List[ASTNode] = []
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -515,9 +549,15 @@ class FortranParser(_ExprMixin):
                 break
         return units
 
-    def _try_parse_unit(self, parse_method: Callable[[], ASTNode]
-                        ) -> Optional[ASTNode]:
-        """Try parsing a unit; on error, record and skip to EOL."""
+    def _try_parse_unit(self, parse_method: Callable[[], _T]
+                        ) -> Optional[_T]:
+        """Try parsing a unit; on error, record and skip to EOL.
+
+        Generic in the node type the parse method returns, so a caller
+        keeps the concrete type (``Optional[Program]``, ``Optional[
+        Subroutine]``, ...) instead of collapsing to the ASTNode base —
+        which is what forced an attribute check on every subclass field.
+        """
         try:
             return parse_method()
         except ParseError as e:
@@ -810,7 +850,10 @@ class FortranParser(_ExprMixin):
 
     def _parse_subroutine_params(self) -> tuple:
         """Parse a SUBROUTINE parameter list (with alternate returns)."""
-        params = []
+        # One dict per dummy: {"type": "variable", "name": ...} or
+        # {"type": "alt_return", "index": N} (the raw parse.json shape that
+        # later passes consume, NOT a VariableInfo).
+        params: List[Dict[str, Any]] = []
         alt_returns = 0
         if not self.match(TokenKind.DELIMITER, "("):
             return params, alt_returns
@@ -837,9 +880,9 @@ class FortranParser(_ExprMixin):
             self.advance()
         return params, alt_returns
 
-    def _extract_entries(self, unit: ASTNode) -> None:
+    def _extract_entries(self, unit: _PrefixFlags) -> None:
         """Post-process body to extract ENTRY nodes into the entries list.
-        
+
         ENTRY statements are parsed as Subroutine nodes in the body.
         This method moves them to unit.entries.
         
@@ -851,8 +894,9 @@ class FortranParser(_ExprMixin):
           will call the parent function.
         """
         body = unit.body
-        new_body = []
-        entries = []
+        new_body: List[ASTNode] = []
+        # ENTRY statements parse as is_entry Subroutine nodes.
+        entries: List[Subroutine] = []
         i = 0
         while i < len(body):
             stmt = body[i]
@@ -874,7 +918,7 @@ class FortranParser(_ExprMixin):
         unit.body = new_body
         unit.entries = entries
 
-    def _entry_has_params(self, stmt: ASTNode) -> bool:
+    def _entry_has_params(self, stmt: Subroutine) -> bool:
         """True if an ENTRY statement declares real (non-alt-return) params."""
         return bool(stmt.params and any(
             p.get("type") != "alt_return" for p in stmt.params))
@@ -1012,14 +1056,22 @@ class FortranParser(_ExprMixin):
                     self.advance()
         return name, params, result_name
 
-    def _apply_prefix_flags(self, child: ASTNode, is_elemental: bool,
+    def _apply_prefix_flags(self, child: _PrefixFlags, is_elemental: bool,
                             is_pure: bool) -> None:
-        """Apply ELEMENTAL/PURE prefix flags to a parsed unit."""
+        """Apply ELEMENTAL/PURE prefix flags to a parsed unit.
+
+        Only SUBROUTINE/FUNCTION declare these flags, so the parameter is
+        that union (every caller passes one of the two).
+        """
         child.is_elemental = is_elemental
         child.is_pure = child.is_pure or is_pure
 
-    def _parse_contains_section(self, func: ASTNode) -> bool:
-        """Parse an F90 CONTAINS section; returns True when one was present."""
+    def _parse_contains_section(self, func: _HasContains) -> bool:
+        """Parse an F90 CONTAINS section; returns True when one was present.
+
+        Called with a PROGRAM, SUBROUTINE or FUNCTION — the three units that
+        may host CONTAINS.
+        """
         if not (self.peek().kind == TokenKind.KEYWORD
                 and self.peek().value.upper() == "CONTAINS"):
             return False
@@ -1046,12 +1098,19 @@ class FortranParser(_ExprMixin):
                 self.advance()
         return True
 
-    def _parse_one_contained(self, func: ASTNode) -> None:
-        """Parse one CONTAINS subprogram (or skip its line) into *func*."""
+    def _parse_one_contained(self, func: _HasContains) -> None:
+        """Parse one CONTAINS subprogram (or skip its line) into *func*.
+
+        ``func`` is whatever hosts the CONTAINS section (a Program,
+        Subroutine or Function); only its ``contains`` list is written.
+        """
         is_elemental, is_pure = self._skip_func_prefixes()
         if self.peek().kind != TokenKind.KEYWORD:
             return  # stray token after prefixes — loop re-checks
         kw = self.peek().value.upper()
+        # Each branch parses a DIFFERENT unit type; ``child`` is the union of
+        # what _apply_prefix_flags accepts, not one branch's type.
+        child: _PrefixFlags
         if kw == "SUBROUTINE":
             child = self.parse_subroutine()
             self._apply_prefix_flags(child, is_elemental, is_pure)
@@ -1162,9 +1221,13 @@ class FortranParser(_ExprMixin):
                 self.skip_to_eol()
                 self.skip_eol()
 
-    def _append_contained(self, contains: List[ASTNode], unit: ASTNode,
+    def _append_contained(self, contains: List[ASTNode], unit: _PrefixFlags,
                           is_elemental: bool, is_pure: bool) -> None:
-        """Append a contained subprogram with its prefix flags."""
+        """Append a contained subprogram with its prefix flags.
+
+        ``unit`` is always a parsed SUBROUTINE/FUNCTION (the only units with
+        ELEMENTAL/PURE prefixes).
+        """
         unit.is_elemental = is_elemental
         unit.is_pure = unit.is_pure or is_pure
         contains.append(unit)
@@ -1231,7 +1294,7 @@ class FortranParser(_ExprMixin):
 
         # Parse module body, handling F90 CONTAINS section manually.
         body = mod.body
-        contains = []
+        contains: List[ASTNode] = []
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -1419,7 +1482,9 @@ class FortranParser(_ExprMixin):
                 continue
             if self.peek().kind == TokenKind.IDENTIFIER:
                 var_name = self.advance().value
-                dim = []
+                # A dimension bound is either an integer literal or a
+                # symbolic name string (the raw parse.json shape).
+                dim: List[Any] = []
                 # Check for array dimension: name(dim)
                 if self.match(TokenKind.DELIMITER, "("):
                     self.advance()
@@ -1562,7 +1627,7 @@ class FortranParser(_ExprMixin):
             self.advance()
         return name
 
-    def _skip_to_interface_proc_end(self, iface: ASTNode,
+    def _skip_to_interface_proc_end(self, iface: InterfaceBlock,
                                     proc_name: str) -> None:
         """Skip an abstract interface procedure body up to ``END FUNCTION`` /
         ``END SUBROUTINE`` (the enclosing INTERFACE loop handles END
@@ -1602,7 +1667,7 @@ class FortranParser(_ExprMixin):
             if self.peek().kind == TokenKind.KEYWORD \
                     and self.peek().value.upper() == "USE":
                 use = self.parse_use()
-                if use is not None and getattr(use, "module_name", ""):
+                if use is not None and use.module_name:
                     iface.uses.add(use.module_name.lower())
                 continue
             self.skip_to_eol()
@@ -1997,9 +2062,16 @@ class FortranParser(_ExprMixin):
             stmt = ASTNode(NodeType.EXIT)
         if label:
             stmt.label = label
-        # Optional construct name: "CYCLE outer" / "EXIT outer"
+        # Optional construct name: "CYCLE outer" / "EXIT outer".
+        # `loop_name` is a DYNAMIC attribute: no AST dataclass declares it
+        # (ast_to_hir reads it via node.get("loop_name") and step3_parse
+        # serializes it out of __dict__), so it cannot be assigned through
+        # the declared type.  setattr is the same idiom the I/O specifier
+        # path below uses for its dynamic attributes.  The accurate fix is a
+        # declared field on the CYCLE/EXIT node type — that is
+        # src/ast_nodes.py, outside this change's scope.
         if value != "CONTINUE" and self.peek().kind == TokenKind.IDENTIFIER:
-            stmt.loop_name = self.advance().value
+            setattr(stmt, "loop_name", self.advance().value)
         return stmt
 
     def _parse_statement_inner(self) -> Optional[ASTNode]:
@@ -2822,7 +2894,10 @@ class FortranParser(_ExprMixin):
 
     def _parse_var_dims(self) -> list:
         """Parse ``(dim1, dim2, ...)`` after a variable or ``*len`` suffix."""
-        dims = []
+        # Each entry is one bound: an int literal, the assumed-size "*", a
+        # symbolic name str, or a parsed expression node/dict (the shape
+        # _parse_dim_bound returns and lowering consumes).
+        dims: List[Any] = []
         if not self.match(TokenKind.DELIMITER, "("):
             return dims
         self.advance()
@@ -2984,9 +3059,12 @@ class FortranParser(_ExprMixin):
         # (e.g., TYPE(config) :: cfg2 = config(mode=2, ...))
         if self.match(TokenKind.OPERATOR, "="):
             self.advance()  # consume =
-            val_node = self.parse_expression()
-            if val_node is not None:
-                vi.initial_value = val_node
+            # A full expression, not just a literal — the earlier
+            # `val_node` (a Literal from the DATA path) must not fix the
+            # type of this rebinding.
+            init_expr: Optional[ASTNode] = self.parse_expression()
+            if init_expr is not None:
+                vi.initial_value = init_expr
         return False
 
     def _parse_common_variable_list(self, decl: Declaration) -> None:
@@ -3016,14 +3094,15 @@ class FortranParser(_ExprMixin):
                 self.advance()  # skip unexpected tokens
         return "".join(name_parts)
 
-    def parse_common(self) -> ASTNode:
+    def parse_common(self) -> Optional[Declaration]:
         """Parse COMMON statement (possibly multi-block).
 
         Handles multi-block COMMON:
           COMMON /BLANK/ a,b /SYSTEM/ c,d   → 2 Declaration nodes
 
-        Returns the first Declaration.  Additional blocks are stored
-        in self._pending_decls (list) for parse_statement to drain.
+        Returns the first Declaration, or None when the statement declared
+        no block at all.  Additional blocks are stored in
+        self._pending_decls (list) for parse_statement to drain.
         """
         self.advance()  # COMMON
         first_decl = None
@@ -3090,6 +3169,7 @@ class FortranParser(_ExprMixin):
                 self.advance()
                 continue
             name = self.advance().value
+            value: Optional[ASTNode]
             if self.match(TokenKind.OPERATOR, "="):
                 self.advance()
                 value = self.parse_expression()
@@ -3101,7 +3181,7 @@ class FortranParser(_ExprMixin):
                     self._param_values[name.lower()] = int(value.value)
                 except (ValueError, TypeError):
                     pass
-            else:
+            elif value is not None:
                 # Try to recursively resolve compound expressions (e.g., size=base-1)
                 resolved = self._eval_param_expr(value)
                 if resolved is not None:
@@ -3192,7 +3272,9 @@ class FortranParser(_ExprMixin):
             # SAVE without list means save all eligible variables
             return DeclNode(var_type="SAVE")
         # SAVE with list: save a, b, c
-        vars_list = []
+        # Serialized VariableInfo dicts (the parse.json shape Declaration
+        # carries: "name"/"dimension"/"initial_value"/... keys).
+        vars_list: List[Dict[str, Any]] = []
         while not self.match(TokenKind.EOL) and not self.match(TokenKind.EOF):
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
@@ -3280,7 +3362,11 @@ class FortranParser(_ExprMixin):
             return None
         self.advance()
         vname = tok.value
-        indices = []
+        # Heterogeneous entry: "indices" is a list (of tokens or of index
+        # dicts) while "substr_start"/"substr_end" are index-expression
+        # dicts, so the value type is Any, not a single Sequence.
+        entry: Dict[str, Any] = {"name": vname, "indices": []}
+        indices: List[Any] = entry["indices"]
         substr_start = None
         substr_end = None
         # Check for array indices: name(idx1, idx2, ...) or substring name(lo:hi)
@@ -3300,7 +3386,7 @@ class FortranParser(_ExprMixin):
                            for t in sub_tokens):
                         substr_start, substr_end = \
                             _resolve_substring_bounds(sub_tokens)
-        entry = {"name": vname, "indices": indices}
+        entry["indices"] = indices
         if substr_start is not None:
             entry["substr_start"] = substr_start
             entry["substr_end"] = substr_end
@@ -3369,7 +3455,11 @@ class FortranParser(_ExprMixin):
 
     def _parse_pointer_dims(self) -> list:
         """Parse a pointee's ``(dim1, dim2, ...)`` dimension list."""
-        dims = []
+        # One bound is an int literal or a symbolic name str (a bare ":"
+        # marks an unbounded one) — the raw parse.json dimension shape.
+        dims: List[List[Any]] = []
+        lower: Any
+        upper: Any
         self.advance()  # consume (
         while not self.match(TokenKind.DELIMITER, ")"):
             if self.match(TokenKind.DELIMITER, ","):
@@ -3413,7 +3503,9 @@ class FortranParser(_ExprMixin):
         """Parse ENTRY statement with optional parameters and alternate returns."""
         self.advance()  # consume ENTRY keyword
         name = ""
-        params = []
+        # Rebound from _parse_entry_params; the same {type, name} dict shape
+        # as the SUBROUTINE parameter list.
+        params: List[Dict[str, Any]] = []
         alt_returns = 0
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
             name = self._read_spaced_name()
@@ -3434,7 +3526,7 @@ class FortranParser(_ExprMixin):
     def _parse_entry_params(self, closing_delim: str) -> Tuple[list, int]:
         """Parse parameter list with alternate return * markers.
         Returns (params_list, alt_return_count)."""
-        params = []
+        params: List[Dict[str, Any]] = []
         alt_returns = 0
         while self.peek().kind != TokenKind.EOF and self.peek().value != closing_delim:
             if self.peek().value == "*" and self.peek().kind == TokenKind.OPERATOR:
@@ -3668,7 +3760,9 @@ class FortranParser(_ExprMixin):
 
     def _parse_data_targets(self) -> list:
         """Parse one DATA target list (identifiers, array refs, implied-DO)."""
-        targets = []
+        # A target is an ImpliedDo node, an Identifier/ArrayRef node, or a
+        # serialized index dict — heterogeneous by construction.
+        targets: List[Any] = []
         while True:
             if self.match(TokenKind.DELIMITER, "("):
                 # Try implied-DO: (numsi(i), i=1,2)
@@ -3700,7 +3794,9 @@ class FortranParser(_ExprMixin):
     def _parse_data_array_ref(self, name: str) -> dict:
         """Parse ``name(idx...)`` DATA target (with optional substring suffix)."""
         self.advance()  # consume (
-        indices = []
+        # An index is a Literal, an Identifier dict, or a [lo, hi] range of
+        # either (with None for an open bound) — heterogeneous.
+        indices: List[Any] = []
         while True:
             if self.peek().kind in (TokenKind.INTEGER_LIT, TokenKind.REAL_LIT,
                                     TokenKind.DOUBLE_LIT):
@@ -3847,8 +3943,16 @@ class FortranParser(_ExprMixin):
             "indices": indices,
         }
 
-    def _parse_indexed_target(self, name: str, target: ASTNode) -> ASTNode:
-        """Parse ``target(...)`` array/substring access and any ``=`` assignment."""
+    def _parse_indexed_target(self, name: str, target: Any) -> Any:
+        """Parse ``target(...)`` array/substring access and any ``=`` assignment.
+
+        ``target`` and the result are deliberately ``Any``: this path mixes
+        live AST node objects (Identifier/ArrayRef/MemberAccess/SubstringRef,
+        built and rewritten in place) with the serialized
+        ``{"__type__": "MemberArrayRef", ...}`` dict that
+        ``_make_member_array_ref`` returns — the same dual representation the
+        rest of parse.json carries, so neither side can be narrowed.
+        """
         self.advance()  # consume (
         indices = self._parse_expression_list()
         self.expect(TokenKind.DELIMITER, ")")
@@ -4077,7 +4181,11 @@ class FortranParser(_ExprMixin):
             return None
         alloc_name = self.advance().value.lower()
         alloc_shape = []
-        target_ast = None
+        # The allocate-target chain is walked through different node types
+        # (Identifier → MemberAccess → ArrayRef), so both hold the base
+        # ASTNode, not whichever branch ran first.
+        base: ASTNode
+        target_ast: Optional[ASTNode] = None
 
         # Distinguish ``arr(shape)`` from ``arr(i)%member(shape)``: when the
         # parentheses after the name are followed by ``%``/``.`` they are the
@@ -4222,7 +4330,14 @@ class FortranParser(_ExprMixin):
                self.peek().value.upper() == "STAT":
                 self.advance()
                 self.expect(TokenKind.OPERATOR, "=")
-                stat_var = self.parse_expression()
+                # Stat-variable NAME, like the ALLOCATE path above: the
+                # field is a str and the consumer (ast_to_hir
+                # _convert_deallocate) does str(node["stat_var"]).  Parsing
+                # a full expression stored the ASTNode itself, which that
+                # str() then rendered as the node's repr.
+                _stat_tok = self.advance()
+                stat_var = _stat_tok.value if _stat_tok.kind in (
+                    TokenKind.IDENTIFIER, TokenKind.KEYWORD) else ""
                 break
             item = self._parse_allocate_item()
             if item is not None:
@@ -4506,7 +4621,11 @@ class FortranParser(_ExprMixin):
                 self._parse_if_statement(if_block.then_body)
 
     def _parse_logical_or_arith_if(self, condition: ASTNode) -> ASTNode:
-        """Parse a logical IF or an arithmetic IF (label1, label2, label3)."""
+        """Parse a logical IF or an arithmetic IF (label1, label2, label3).
+
+        ``condition`` is the already-parsed ``IF (...)`` expression; the
+        caller checks the guard and only calls this when one was produced.
+        """
         # Logical IF: IF (cond) stmt
         # Check for arithmetic IF pattern: IF (expr) label1, label2, label3
         if self.peek().kind == TokenKind.INTEGER_LIT:
@@ -4536,8 +4655,14 @@ class FortranParser(_ExprMixin):
         if self.match(TokenKind.DELIMITER, "("):
             # IF (condition) THEN / IF (condition) stmt / Arithmetic IF
             self.advance()
-            condition = self.parse_expression()
+            condition: Optional[ASTNode] = self.parse_expression()
             self.expect(TokenKind.DELIMITER, ")")
+            if condition is None:
+                # A malformed condition: the statement cannot be lowered, so
+                # report it rather than constructing an IfBlock whose
+                # condition is None (same failure mode as the missing '('
+                # below).
+                raise ParseError("Expected expression after IF (", self.peek())
 
             if self.match(TokenKind.KEYWORD, "THEN"):
                 self.advance()
@@ -4666,7 +4791,8 @@ class FortranParser(_ExprMixin):
 
     def _parse_select_branches(self, select_node: SelectCase) -> None:
         """Parse SELECT CASE branches into *select_node*."""
-        current_body = []
+        # _flush_case/SelectCase.cases both type the body as List[ASTNode].
+        current_body: List[ASTNode] = []
         current_selectors = None
         is_default = False
         while self.peek().kind != TokenKind.EOF:
@@ -4820,7 +4946,7 @@ class FortranParser(_ExprMixin):
         IF/DO bodies (MYSTRAN LK1/L1A/LOADC.f03: EIG_PARAMS(:)%STATSUB_REF).
         """
         self.advance()  # consume BLOCK
-        stmts = []
+        stmts: List[ASTNode] = []
         while self.peek().kind != TokenKind.EOF:
             self.skip_eol()
             if self.peek().kind == TokenKind.EOF:
@@ -4988,12 +5114,15 @@ class FortranParser(_ExprMixin):
             # Consume the expression after )
             if self.match(TokenKind.DELIMITER, ","):
                 self.advance()
+            # The selector is a variable name or an integer literal — the
+            # two branches bind different node types to the same local.
+            selector: Union[Identifier, Literal]
             if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
-                expr = Identifier(name=self.advance().value)
-                return ComputedGoto(labels=labels, expression=expr)
+                selector = Identifier(name=self.advance().value)
+                return ComputedGoto(labels=labels, expression=selector)
             elif self.peek().kind == TokenKind.INTEGER_LIT:
-                expr = self.parse_literal()
-                return ComputedGoto(labels=labels, expression=expr)
+                selector = self.parse_literal()
+                return ComputedGoto(labels=labels, expression=selector)
 
         # Assigned GOTO: GOTO var [, (l1, l2, ...)]
         if self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD):
@@ -5024,7 +5153,7 @@ class FortranParser(_ExprMixin):
 
     def _parse_goto_label_list(self) -> list:
         """Parse a ``(l1, l2, ...)`` label list after GOTO/GO TO; returns ints."""
-        labels = []
+        labels: List[int] = []
         if not self.match(TokenKind.DELIMITER, "("):
             return labels
         self.advance()
@@ -5217,7 +5346,11 @@ class FortranParser(_ExprMixin):
             return None
         expr = self.parse_expression()
         internal_file = expr
-        if isinstance(expr, Identifier):
+        if expr is None:
+            # No expression could be parsed; leave the unit slot unset and
+            # let the specifier parser report/handle it.
+            pass
+        elif isinstance(expr, Identifier):
             io.unit = expr.name
         elif isinstance(expr, Literal):
             io.unit = expr.value
@@ -5380,6 +5513,11 @@ class FortranParser(_ExprMixin):
             "POS": "pos",
         }
         attr = spec_map.get(spec, spec.lower())
+        # The specifier value is genuinely heterogeneous — a stripped string
+        # literal, an int, a bare-name string, a "*" marker, or an
+        # Identifier dict — and is stored straight onto the io node via
+        # setattr, so Any is the accurate annotation.
+        val: Any
         if self.peek().kind == TokenKind.STRING_LIT:
             val = self.advance().value
             # For FILE/NAME, preserve Fortran quotes to distinguish string
@@ -5422,6 +5560,9 @@ class FortranParser(_ExprMixin):
     def _parse_inquire_spec_value(self, spec: str) -> tuple:
         """Parse one INQUIRE specifier value; returns (token_kind, value)."""
         token_kind = self.peek().kind
+        # Same heterogeneous value shape as _parse_io_specifier_value (str /
+        # int / Identifier dict), returned for _assign_inquire_spec to store.
+        val: Any
         if token_kind == TokenKind.STRING_LIT:
             val = self.advance().value
             # For FILE/NAME, preserve Fortran quotes to distinguish string
@@ -5493,7 +5634,8 @@ class FortranParser(_ExprMixin):
 
     def _parse_io_list(self) -> list:
         """Parse I/O list items, including function calls and implied-DO."""
-        items = []
+        # An item is an ImpliedDo node or any parsed expression node.
+        items: List[Any] = []
         while self.peek().kind not in (TokenKind.EOL, TokenKind.EOF):
             if self.match(TokenKind.KEYWORD, "CALL") or (
                 self.peek().kind == TokenKind.IDENTIFIER and self.peek().value.upper() == "CALL"
@@ -5695,7 +5837,9 @@ def _resolve_substring_bounds(tokens: List[Token]
 
 def _indices_from_tokens(tokens: List[Token]) -> list:
     """Convert balanced index tokens to a simple int/str index list."""
-    indices = []
+    # An index is an int when the token text is numeric, else the raw
+    # symbolic name string — heterogeneous by design.
+    indices: List[Any] = []
     current = ""
     for t in tokens:
         if t.kind == TokenKind.DELIMITER and t.value == ",":
@@ -5791,9 +5935,15 @@ _TYPE_ASSIGNMENT_KEYWORDS = frozenset((
 ))
 
 
-def _append_type_members(tdecl: TypeDeclaration, mem_decl: Declaration,
+def _append_type_members(tdecl: Union[TypeDeclaration, StructureDeclaration],
+                         mem_decl: Declaration,
                          is_pointer: bool = False) -> None:
-    """Append TypeMember entries from a member declaration to *tdecl*."""
+    """Append TypeMember entries from a member declaration to *tdecl*.
+
+    Both a TYPE block (``TypeDeclaration``) and a DEC STRUCTURE block
+    (``StructureDeclaration``) carry a ``members`` list, and this helper is
+    used for both — hence the union.
+    """
     is_allocatable = "ALLOCATABLE" in getattr(mem_decl, "attributes", [])
     for vi in getattr(mem_decl, "variables", []):
         tdecl.members.append(TypeMember(

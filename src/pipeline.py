@@ -45,8 +45,10 @@ _STEP_SCRIPTS = {
 }
 
 
-# In-memory step runners (avoid subprocess serialization)
-_IN_PROCESS_STEPS = {
+# In-memory step runners (avoid subprocess serialization).  A step that runs
+# in-process always names BOTH its module and its entry function; the
+# annotation states that, so the lookup below cannot yield a half-filled pair.
+_IN_PROCESS_STEPS: Dict[str, Tuple[str, str]] = {
     "parse":     ("src.steps.step3_parse", "run_parse"),
     "transpile": ("src.steps.step6_transpile", "run_transpile"),
 }
@@ -61,23 +63,27 @@ _IN_PROCESS_RESULTS: dict = {}
 
 def _import_step_function(step_name: str) -> Optional[Callable]:
     """Import and return the run_* function for an in-process step."""
-    module_path, func_name = _IN_PROCESS_STEPS.get(step_name, (None, None))
-    if module_path is None:
+    entry = _IN_PROCESS_STEPS.get(step_name)
+    if entry is None:
         return None
+    module_path, func_name = entry
     import importlib
     module = importlib.import_module(module_path)
     return getattr(module, func_name)
 
 
-def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
-             config_path: str = None, output_dir: str = ".f2c_output", force: bool = False,
+def run_step(step_name: str, script: str, work_dir: str,
+             paths: Optional[List[str]] = None,
+             config_path: Optional[str] = None, output_dir: str = ".f2c_output",
+             force: bool = False,
              int8: bool = False, real8: bool = False,
              fno_automatic: bool = False,
-             fc: str = "gfortran", include_dirs: list = None,
-             compile_commands: str = None,
+             fc: str = "gfortran", include_dirs: Optional[List[str]] = None,
+             compile_commands: Optional[str] = None,
              quiet: bool = False, inplace: bool = False,
-             stop_after: str = None, pass_filter: str = None,
-             bisect_limit: int = None,
+             stop_after: Optional[str] = None,
+             pass_filter: Optional[str] = None,
+             bisect_limit: Optional[int] = None,
              debug_pipeline: bool = False,
              source_map: bool = False,
              dump_ir: bool = False) -> Optional[dict]:
@@ -86,7 +92,7 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
     if step_fn is not None:
         if not quiet:
             print(f"[RUN ] {step_name} (in-process)")
-        kwargs = {"work_dir": work_dir}
+        kwargs: Dict[str, Any] = {"work_dir": work_dir}
         if step_name == "transpile":
             kwargs["output_dir"] = output_dir
             kwargs["int8"] = int8
@@ -129,16 +135,22 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         raise StepError(f"{step_name} failed with code {result.returncode}", step=step_name, code=result.returncode)
     if not quiet:
         print(f"[DONE] {step_name}")
+    return None  # subprocess path: no in-memory result to hand back
 
 
 def _build_step_cmd(step_name: str, script: str, work_dir: str,
-                    paths: List[str], config_path: Optional[str],
-                    output_dir: str, include_dirs: List[str], fc: str,
+                    paths: Optional[List[str]], config_path: Optional[str],
+                    output_dir: str, include_dirs: Optional[List[str]], fc: str,
                     int8: bool, real8: bool, fno_automatic: bool,
                     inplace: bool, force: bool,
                     compile_commands: Optional[str] = None,
                     source_map: bool = False) -> List[str]:
-    """Build the subprocess command for an external pipeline step."""
+    """Build the subprocess command for an external pipeline step.
+
+    *paths* and *include_dirs* are optional-only in callers that do not need
+    them (``--paths`` for discover, ``--include-dir`` for preproc); the body
+    treats both as "no flags to add" when they are empty.
+    """
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
     if paths and step_name == "discover":

@@ -323,12 +323,26 @@ class ScopedSymbolTable:
             for name, sym in sc.items():
                 yield unit, name, sym
 
-    def setdefault(self, name: str, default: Optional[HirSymbol] = None) -> Optional[HirSymbol]:
+    def setdefault(self, name: str,
+                   default: Optional[HirSymbol] = None
+                   ) -> Optional[HirSymbol]:
+        """Dict-style ``setdefault`` over the current scope.
+
+        Only a real symbol is stored: the scope is ``Dict[str, HirSymbol]``
+        and every consumer iterates it expecting symbols (``items()`` /
+        ``all_scopes()`` read attributes straight off each value), so a
+        ``None`` entry would be a present key that crashes on the next
+        iteration.  A caller that passes no default therefore records
+        nothing and gets ``None`` back — the same answer a lookup of an
+        unrecorded name gives.
+        """
         low = name.lower()
         sc = self._current_scope()
-        if low not in sc:
+        if low in sc:
+            return sc[low]
+        if default is not None:
             sc[low] = default
-        return sc[low]
+        return default
 
     def update(self, *args: Dict[str, HirSymbol],
                **kwargs: HirSymbol) -> None:

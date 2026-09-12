@@ -119,7 +119,7 @@ class CrayPointerResolverPass(Pass):
     def _check_pointee(self, sym: HirSymbol, pointee_name: str, uname: str) -> None:
         """A Cray pointee must not be DATA-initialized nor ALLOCATABLE/TARGET."""
         if getattr(sym, 'init_value', None) is not None or \
-                getattr(sym, 'init_value_str', ""):
+                sym.init_value_str:
             self._dc.warning(
                 "W032",
                 f"Cray pointee '{pointee_name}' must not be initialized "

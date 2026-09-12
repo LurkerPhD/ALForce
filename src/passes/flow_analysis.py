@@ -17,7 +17,15 @@ from src.hir.nodes import (
     HirUnit, HirStmt, HirDoLoop, HirGoto,
     HirArithmeticIf, HirReturn,
     HirAssignment, HirLiteral,
+    HirVariable, HirArrayRef, HirSubstringRef, HirFunctionCall,
 )
+
+
+# Every ``HirExpr`` that carries a bare ``name``.  A wider expression (a
+# binary op, a member access) has no single name, so an ASSIGN target that
+# is one of those records nothing — that is why the lookups below test the
+# type rather than probing for the attribute.
+_NAMED_EXPRS = (HirVariable, HirArrayRef, HirSubstringRef, HirFunctionCall)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -156,8 +164,16 @@ class FlowAnalysisPass(Pass):
             # statements may also be HirGoto etc.).
             self._collect_assign_flow(stmt, i, info)
 
-    def _collect_goto_stmt(self, stmt: HirStmt, i: int, info: FlowUnitInfo) -> None:
-        """Collect flow facts from one GOTO statement."""
+    def _collect_goto_stmt(self, stmt: HirGoto, i: int,
+                           info: FlowUnitInfo) -> None:
+        """Collect flow facts from one GOTO statement.
+
+        Typed ``HirGoto``, not ``HirStmt``: every field read below
+        (``target_label`` / ``is_assigned`` / ``label_variable`` /
+        ``is_computed`` / ``computed_expr`` / ``computed_labels``) is
+        declared on ``HirGoto`` alone, and the single caller reaches this
+        only under ``isinstance(stmt, HirGoto)``.
+        """
         target = stmt.target_label
         if target:
             enclosing_do = self._enclosing_do(info, i)
@@ -183,7 +199,7 @@ class FlowAnalysisPass(Pass):
         """Collect ASSIGN / ArithmeticIf / RETURN flow facts from a statement."""
         if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
             var_name = ""
-            if hasattr(stmt.target, 'name'):
+            if isinstance(stmt.target, _NAMED_EXPRS):
                 var_name = stmt.target.name.lower()
             if var_name and isinstance(stmt.value, HirLiteral):
                 label_val = stmt.value.value
@@ -216,7 +232,7 @@ class FlowAnalysisPass(Pass):
         for stmt in body:
             if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
                 var_name = ""
-                if hasattr(stmt.target, 'name'):
+                if isinstance(stmt.target, _NAMED_EXPRS):
                     var_name = stmt.target.name.lower()
                 if var_name and isinstance(stmt.value, HirLiteral):
                     label_val = stmt.value.value

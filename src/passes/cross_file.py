@@ -241,11 +241,10 @@ class CrossFileIncludePass(Pass):
             # CALL INVP3(NORM11, SUB1)) — the argument is a function
             # reference, so its defining header must be included
             # (mirrors forward_decls' arg-target collection).
-            if isinstance(_ae, HirVariable) \
-                    and getattr(_ae, 'name', ''):
+            if isinstance(_ae, HirVariable) and _ae.name:
                 _an = _ae.name.lower()
                 _asym = self._gs.lookup(_an) if self._gs else None
-                if _asym and getattr(_asym, 'is_external', False):
+                if _asym is not None and _asym.is_external:
                     self._check_call_target(_an, sc)
             self._scan_expr_for_calls(_ae, sc)
 

@@ -211,8 +211,15 @@ class FortranType:
 
     @staticmethod
     def from_decl(var_type: str, kind: int, length: int,
-                  dimension: list = None, deferred: bool = False) -> 'FortranType':
-        """Create from legacy Declaration fields, returning the best subtype."""
+                  dimension: Optional[list] = None,
+                  deferred: bool = False) -> 'FortranType':
+        """Create from legacy Declaration fields, returning the best subtype.
+
+        ``dimension`` is a list of dimension specs, so its absence is spelled
+        ``None`` — the body reaches the same state for either (``bool(None)``
+        and ``bool([])`` both mean "not an array"; ``list(None)`` is never
+        reached because the ``else []`` branch supplies the empty list).
+        """
         upper = var_type.upper()
         is_arr = bool(dimension)
         dims = list(dimension) if dimension else []

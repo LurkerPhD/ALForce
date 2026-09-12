@@ -249,6 +249,10 @@ def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
         wrapped = CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width)
     else:
         wrapped = CppDataRef(inner=arg_expr)
+    # The hidden CHARACTER length slot: a literal, a runtime .size() call, or
+    # None when the actual contributes no hidden length.  Declared as the
+    # CppExpression base so each branch below assigns what it actually builds.
+    second_arg: Optional[CppExpression]
     second_arg = None
     # The hidden length slot follows a CHARACTER actual regardless of the
     # callee dummy's declared type: an implicit-interface call passes by
@@ -323,6 +327,7 @@ def _wrap_char_star_substr(arg_expr: CppExpression,
     lo = arg_expr.lo if arg_expr.lo is not None else CppLiteral(value="1")
     lo_i = _const_int(arg_expr.lo)
     hi_i = _const_int(arg_expr.hi)
+    second_arg: CppExpression
     if lo_i is not None and hi_i is not None:
         # Constant bounds: emit the length as a literal (hi-lo+1).  For a
         # length-matching actual this equals the dummy's declared length;
@@ -374,8 +379,9 @@ def _wrap_char_star_temp(arg_expr: CppExpression, temp_counter: int,
         # length after every CHARACTER argument, fixed-length and
         # CHARACTER*(*) dummies, CHARACTER ARRAY dummies included (see
         # needs_hidden_char_len).
-        second_arg = CppLiteral(value=str(char_len)) \
-            if (callee_is_assumed_char or char_len > 0) else None
+        second_arg: Optional[CppExpression] = (
+            CppLiteral(value=str(char_len))
+            if (callee_is_assumed_char or char_len > 0) else None)
     else:
         # Unknown-length CHARACTER expression (TRIM, substring, ...): the temp
         # (std::string / fstring_view) is not a null-terminated C string, so
@@ -396,7 +402,10 @@ def _wrap_char_star_null(temp_counter: int,
     a zero hidden length.  The callee sees a zero-length string."""
     tc = temp_counter + 1
     temp_name = f"_f2c_cat_{tc}"
-    extra_stmts = [CppVarDecl(
+    # Declared as List[CppStatement] (the return slot's type): a bare
+    # inference would make it list[CppVarDecl], which does not satisfy the
+    # invariant list slot even though every element is a statement.
+    extra_stmts: List[CppStatement] = [CppVarDecl(
         name=temp_name,
         type=CppPointerType(pointee_type=CppFundamentalType("void", 0)),
         init_expr=CppLiteral(value="nullptr"))]

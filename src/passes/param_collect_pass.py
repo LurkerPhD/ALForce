@@ -7,7 +7,7 @@ raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Any, Set
+from typing import Dict, List, Optional, Any, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -33,12 +33,12 @@ class ParamCollectPass(Pass):
     produces: Set[str] = {"param_globals", "param_values_by_unit"}
 
     def __init__(self) -> None:
-        self._param_values = {}
+        self._param_values: Dict[str, str] = {}
         self._dc = DiagnosticCollector()
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
-        result = []
+        result: List[tuple] = []
         flags = TypeMappingFlags(int_width=ctx.int_width, real_width=ctx.real_width,
                                  compiler=ctx.fortran_compiler)
         self._param_values = {}
@@ -58,7 +58,10 @@ class ParamCollectPass(Pass):
         # the flat file-level table is first-wins, so a fold that read it
         # would take whichever unit happened to be scanned first (audit
         # round-18 F-3).
-        self._unit_param_values: Dict[str, Dict[str, str]] = {}
+        # Key is (file_id, declaring unit) — the shape of the context field it
+        # is published to (ctx.param_values_by_unit), not a unit name alone.
+        self._unit_param_values: Dict[Tuple[Optional[str], str],
+                                      Dict[str, str]] = {}
         for hu in ctx.hir_units:
             ctx.global_symbols.set_current_unit(hu.name.lower())
             # Seed the constant table with THIS unit's USE-imported module
@@ -168,8 +171,11 @@ class ParamCollectPass(Pass):
         # constant in its OWN program unit's scope (the BLOCK DATA fold)
         # reads this instead of the first-wins flat per-file table.
         if init_str:
-            self._unit_param_values.setdefault(
-                (getattr(hu, 'file_id', None), unit_low), {})[vname] = init_str
+            # Key mirrors ``ctx.param_values_by_unit`` (and the reader
+            # ``lower_to_cppir._param_values_for_unit``): (file_id, unit).
+            _unit_key: Tuple[Optional[str], str] = (
+                getattr(hu, 'file_id', None), unit_low)
+            self._unit_param_values.setdefault(_unit_key, {})[vname] = init_str
         # A module constant is one entity per file; a program-unit constant is
         # one per (unit, name).  Keying both by name alone would merge the
         # sibling units' constants.

@@ -12,7 +12,7 @@ subsequent passes that consume the typed HIR.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set, Any, Optional, Tuple
+from typing import Dict, List, Set, Any, Optional, Sequence, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -383,7 +383,7 @@ class FortranASTToHIRPass(Pass):
         from the statement body.
         """
         entry_list = []
-        body_stmts = []
+        body_stmts: List[Any] = []
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") in ("Subroutine", "Function"):
                 # This is an ENTRY point embedded in the function body
@@ -588,7 +588,7 @@ class FortranASTToHIRPass(Pass):
     # Body / statement conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_body(self, body: list) -> List[HirStmt]:
+    def _convert_body(self, body: Sequence[Any]) -> List[HirStmt]:
         stmts = []
         for node in body:
             if not isinstance(node, dict):
@@ -750,7 +750,7 @@ class FortranASTToHIRPass(Pass):
         targets = node.get("targets", [])
         values = node.get("values", [])
 
-        pairs = []
+        pairs: List[HirDataPair] = []
         vi = 0
         # Use target_groups/value_groups from parser to determine grouping
         target_groups = node.get("target_groups", [])
@@ -940,7 +940,7 @@ class FortranASTToHIRPass(Pass):
                         remaining.append(conv)
                 is_bare_ident = not (isinstance(t, dict) and t.get("__type__") in ("ArrayRef",))
                 if len(remaining) > 1 and is_bare_ident:
-                    ve = remaining[0]
+                    ve: Optional[HirExpr] = remaining[0]
                     pairs.append(HirDataPair(target=tname, value=ve,
                                              target_substr_lo=t_lo, target_substr_hi=t_hi,
                                              array_values=remaining))
@@ -1120,7 +1120,13 @@ class FortranASTToHIRPass(Pass):
             elif isinstance(eb, (list, tuple)) and len(eb) == 2:
                 # Parser produces [mask_expr_or_null, [stmts]] tuples
                 else_mask = self._convert_expr(eb[0]) if eb[0] is not None else None
-                else_body = self._convert_body(eb[1]) if isinstance(eb[1], (list, tuple)) else []
+                if isinstance(eb[1], (list, tuple)):
+                    # ``_convert_body`` declares ``list`` but only iterates,
+                    # so the parser's tuple form is equally valid at runtime.
+                    # Widen the parameter below rather than copying here.
+                    else_body = self._convert_body(eb[1])
+                else:
+                    else_body = []
             else:
                 else_mask = None
                 else_body = []
@@ -1182,6 +1188,7 @@ class FortranASTToHIRPass(Pass):
                 alt_return_labels=node.get("alternate_return_labels", []),
                 label=label,
             )
+        return None
 
     def _convert_if_block(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert a structured IF-block node into HIR."""
@@ -1200,6 +1207,7 @@ class FortranASTToHIRPass(Pass):
             hir_if.else_body = self._convert_body(node.get("else_body", []))
             hir_if.endif_label = node.get("endif_label", 0)
             return hir_if
+        return None
 
     def _convert_arithmetic_if(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert an arithmetic IF node into HIR."""
@@ -1212,6 +1220,7 @@ class FortranASTToHIRPass(Pass):
                 pos_label=node.get("pos_label", 0),
                 label=label,
             )
+        return None
 
     def _convert_do_loop(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert a DO-loop node into HIR."""
@@ -1229,6 +1238,7 @@ class FortranASTToHIRPass(Pass):
                 label=node.get("stmt_label", 0),   # statement label (restart target)
                 construct_name=node.get("construct_name", ""),
             )
+        return None
 
     def _convert_goto_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert a GOTO / computed-GOTO node into HIR."""
@@ -1246,6 +1256,7 @@ class FortranASTToHIRPass(Pass):
                 label_variable=node.get("label_variable", ""),
                 label=label,
             )
+        return None
 
     def _convert_return_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert a RETURN statement node into HIR."""
@@ -1256,6 +1267,7 @@ class FortranASTToHIRPass(Pass):
                 alternate_var=node.get("alternate_var", ""),
                 label=label,
             )
+        return None
 
     def _convert_stop_continue(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert STOP / CONTINUE / CYCLE / EXIT / ASTNode nodes into HIR."""
@@ -1285,6 +1297,7 @@ class FortranASTToHIRPass(Pass):
             if nt == 21:
                 return HirExit(
                     construct_name=node.get("construct_name", "") or node.get("loop_name", ""), label=label)
+        return None
 
     def _convert_io_format_data(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert I/O, FORMAT, DATA, and EQUIVALENCE statement nodes into HIR."""
@@ -1321,6 +1334,7 @@ class FortranASTToHIRPass(Pass):
             if groups:
                 return HirEquivStmt(groups=groups, label=label)
             return None
+        return None
 
     def _convert_alloc_dealloc(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert ALLOCATE / DEALLOCATE / pointer-assignment / NULLIFY / Cray-pointer nodes into HIR."""
@@ -1362,6 +1376,7 @@ class FortranASTToHIRPass(Pass):
 
         if tt == "PointerStmt":
             return self._convert_pointer_stmt(node, label)
+        return None
 
     def _convert_where_forall(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert WHERE / FORALL construct nodes into HIR."""
@@ -1371,6 +1386,7 @@ class FortranASTToHIRPass(Pass):
 
         if tt == "ForallConstruct":
             return self._convert_forall(node, label)
+        return None
 
     def _convert_decl_stmt(self, node: dict, label: int) -> Optional[HirStmt]:
         """Convert USE / declaration / structure / interface-block nodes into HIR."""
@@ -1428,6 +1444,7 @@ class FortranASTToHIRPass(Pass):
             return HirInterfaceBlock(name=name, procedures=procs,
                                      bind_c_names=bind_c,
                                      bind_c_params=bind_c_params, label=label)
+        return None
 
     def _convert_stmt(self, node: dict) -> Optional[HirStmt]:
         tt = node.get("__type__", "")
@@ -1685,8 +1702,16 @@ class FortranASTToHIRPass(Pass):
             # (upper)-(lower)+1 (F2018 8.5.8.3) then computes a wrong,
             # too-small array (e.g. A(0:meldts-1) → 15 elements instead of
             # 16, an out-of-bounds write).
-            resolved_dims = []
+            resolved_dims: List[Any] = []
             for d in dims:
+                # A dimension upper bound is one of three shapes, and the
+                # raw-list encoding below distinguishes them by Python type:
+                # an int (resolved constant), a str (symbolic expression,
+                # the "0"/":" placeholders), or a [lo, hi] list.  The
+                # variable is therefore genuinely mixed-type; declaring it
+                # ``int`` was simply wrong (it was inferred from the first
+                # branch and contradicted by the other two).
+                _upper: Any
                 if d.upper is not None:
                     _upper = int(d.upper)
                 elif d.dim_expr:
@@ -1789,7 +1814,11 @@ class FortranASTToHIRPass(Pass):
         value = node.get("value")
         kind = node.get("kind", 0) or 0
         if lit_type in ("COMPLEX", "DOUBLE_COMPLEX") and isinstance(value, list):
-            converted = []
+            # The result lands in ``HirLiteral.value`` (declared ``Any``: the
+            # complex form is a two-element component list, every other form
+            # is a scalar).  An element is a HirVariable when the parser gave
+            # a bare component name and an Optional[HirExpr] otherwise.
+            converted: List[Any] = []
             for v in value:
                 if isinstance(v, str):
                     converted.append(HirVariable(name=v.lower()))
@@ -1853,7 +1882,11 @@ class FortranASTToHIRPass(Pass):
 
     def _convert_mixed_indices(self, raw_indices: List[Any]) -> List[Any]:
         """Convert raw array indices (scalars and ranges) to HirExpr lists."""
-        conv = []
+        # Element type is ``Any`` because a range index contributes a nested
+        # ``List[Optional[HirExpr]]`` while a scalar contributes a bare
+        # ``Optional[HirExpr]`` — the mixed shape the callers' HirArrayRef
+        # indices are built to accept.
+        conv: List[Any] = []
         for idx in raw_indices:
             if isinstance(idx, list):
                 conv.append([self._convert_expr(i) for i in idx])

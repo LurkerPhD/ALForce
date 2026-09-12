@@ -36,7 +36,8 @@ resolved lengths never depend on unit processing order.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set, Tuple
+from typing import (AbstractSet, Any, Dict, List, Mapping, Optional, Set,
+                    Tuple)
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
@@ -46,7 +47,7 @@ from src.hir.nodes import (
     HirVariable, HirStructureDef, HirUnit, HirExpr, HirStructureMember,
     HirSymbol,
 )
-from src.cpp_ir.cpp_types import CppArrayType, CppStringType
+from src.cpp_ir.cpp_types import CppArrayType, CppStringType, CppType
 
 
 class CharLenResolutionPass(Pass):
@@ -74,7 +75,8 @@ class CharLenResolutionPass(Pass):
         # declarations whose LEN() target is not finalized yet keep their
         # marker and are retried on the next round.
         units, host_map = self._flatten_units(ctx.hir_units)
-        self._decl_index = self._build_decl_index(units)
+        self._decl_index: Optional[Dict[str, List[HirDeclaration]]] = \
+            self._build_decl_index(units)
         try:
             for _round in range(len(units) + 1):
                 progress = False
@@ -157,7 +159,8 @@ class CharLenResolutionPass(Pass):
         name with no converted-unit declaration is a native/external symbol
         whose cpp_type comes from the ModuleUsePass snapshot — authoritative.
         """
-        decls = self._decl_index.get((name or "").lower(), [])
+        decls = self._decl_index.get((name or "").lower(), []) \
+            if self._decl_index else []
         return any(d.length_name or d.length_expr is not None
                    for d in decls)
 
@@ -303,12 +306,17 @@ class CharLenResolutionPass(Pass):
         when any name is not a resolvable constant.
         """
         ext_imports = (ctx.external_module_use or {}).get(key, {})
-        expr = self._substitute_external_names(expr, ext_imports)
-        return _eval_kind_constant(expr, ctx.global_symbols)
+        substituted = self._substitute_external_names(expr, ext_imports)
+        return _eval_kind_constant(substituted, ctx.global_symbols)
 
-    def _substitute_external_names(self, expr: HirExpr,
-                                   ext_imports: Dict[str, dict]) -> HirExpr:
+    def _substitute_external_names(self, expr: Optional[HirExpr],
+                                   ext_imports: Mapping[str, Mapping[str, Any]]
+                                   ) -> Optional[HirExpr]:
         """Replace external-module named-constant leaves with their values.
+
+        Accepts and returns ``None`` — a declaration whose length
+        specification is absent has no names to substitute, and the caller
+        passes its (Optional) ``length_expr`` straight through.
 
         ``_eval_kind_constant`` resolves names through the global symbol table
         only; a length specification expression may reference a named constant
@@ -316,6 +324,8 @@ class CharLenResolutionPass(Pass):
         use map.  Substitute those leaves with their integer value so the
         shared evaluator sees only constants and global symbols.
         """
+        if expr is None:
+            return None
         if isinstance(expr, HirLiteral):
             return expr
         if isinstance(expr, HirUnaryOp):
@@ -332,11 +342,13 @@ class CharLenResolutionPass(Pass):
             name = expr.name.lower()
             info = ext_imports.get(name)
             if info is not None:
-                init = info.get("init_value")
-                try:
-                    value = int(init)
-                except (ValueError, TypeError):
-                    value = None
+                init: Optional[Any] = info.get("init_value")
+                value: Optional[int] = None
+                if init is not None:
+                    try:
+                        value = int(init)
+                    except (ValueError, TypeError):
+                        value = None
                 if value is not None:
                     return HirLiteral(value=value, lit_type="INTEGER")
             return expr
@@ -353,7 +365,7 @@ class CharLenResolutionPass(Pass):
         return names
 
     def _degrade_assumed(self, stmt: HirDeclaration, ctx: PassContext,
-                         dummy_names: set = frozenset()) -> None:
+                         dummy_names: AbstractSet[str] = frozenset()) -> None:
         """Drop an unresolvable length specifier back to assumed-length.
 
         ``CHARACTER*(N)`` / ``CHARACTER x*(N)`` where ``N`` is a dummy
@@ -406,6 +418,7 @@ class CharLenResolutionPass(Pass):
             scalar_type = sym.cpp_type
             if isinstance(scalar_type, CppArrayType):
                 scalar_type = scalar_type.element_type
+            new_type: CppType
             if (isinstance(scalar_type, CppStringType)
                     and not scalar_type.deferred):
                 new_scalar = CppStringType(length=0, deferred=True)
@@ -481,7 +494,8 @@ class CharLenResolutionPass(Pass):
             return None
         return _eval_kind_constant(getattr(sym, 'init_value', None), gs)
 
-    def _length_from_info(self, info: dict, inquiry: bool, ctx: PassContext
+    def _length_from_info(self, info: Mapping[str, Any], inquiry: bool,
+                          ctx: PassContext
                           ) -> Optional[int]:
         """Resolve a length from an external-module-use info dict."""
         cpp_type = info.get("cpp_type")
@@ -505,6 +519,7 @@ class CharLenResolutionPass(Pass):
                        module_name: str = "") -> None:
         """Rewrite one declared symbol's cpp_type for the resolved length."""
         new_scalar = CppStringType(length=length)
+        new_type: CppType
         existing = getattr(sym, 'cpp_type', None)
         if isinstance(existing, CppArrayType):
             new_type = CppArrayType(

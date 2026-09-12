@@ -67,8 +67,13 @@ class ImplicitResolverPass(Pass):
         # Per-unit EXTERNAL declarations — ``_resolve_hir_unit`` collects them
         # alongside the implicit types (see the write-back loop below).
         external_names_by_unit: Dict[tuple, Set[str]] = {}
-        use_imported = {key: set(names)
-                        for key, names in (ctx.module_use_map or {}).items()}
+        # ``module_use_map`` lives on the untyped PassContext as
+        # ``Dict[str, Any]``; its real shape is the ModuleUsePass authority's
+        # ``Dict[Tuple[str, str], List[str]]`` (file_id, unit_name) →
+        # imported local names.
+        use_imported: Dict[Tuple[str, str], Set[str]] = {
+            key: set(names)
+            for key, names in (ctx.module_use_map or {}).items()}
         for hu in h_units:
             file_flags = flags_for_file(ctx, hu.file_id)
             flags = TypeMappingFlags(

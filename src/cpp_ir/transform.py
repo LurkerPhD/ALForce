@@ -79,10 +79,15 @@ def bind_module_aliases(stmts: List[CppStatement],
             if local is not None:
                 val.module_name = ""
                 val.name = local
-                sn = getattr(val, 'safe_name', None)
-                if sn is not None:
+                # ``safe_name`` is a per-class cache, not a contract: the
+                # reference nodes that precompute one declare the field, the
+                # rest (CppArrayRef, CppFortranArrayRef) render from ``name``
+                # directly.  Keep the cache in sync only where it exists; the
+                # write goes through setattr because the guard is a runtime
+                # hasattr across a union of unrelated classes.
+                if hasattr(val, 'safe_name'):
                     from src.abi.mangle import safe_ident
-                    val.safe_name = safe_ident(local)
+                    setattr(val, 'safe_name', safe_ident(local))
         if is_dataclass(val):
             for f in fields(val):
                 _visit(getattr(val, f.name))
@@ -96,7 +101,7 @@ def bind_module_aliases(stmts: List[CppStatement],
 
 def constant_fold_string_concat(
     left: CppExpression, right: CppExpression, op: str
-) -> Optional[CppBinaryOp]:
+) -> Optional[CppExpression]:
     """Fold two consecutive string literals into one at compile time.
 
     ``"Open" // "AI"`` → ``CppStringLiteral("OpenAI")``.
@@ -107,7 +112,10 @@ def constant_fold_string_concat(
     (e.g. ``const char* + fstring<N>``) resolves via overloads.
 
     Returns ``None`` if the operation is not string concatenation,
-    allowing the caller to fall through to normal binary op lowering.
+    allowing the caller to fall through to normal binary op lowering.  The
+    successful results are a ``CppStringLiteral`` (the folded constant) or a
+    ``CppBinaryOp`` (the wrapped operands), so the return type is the
+    ``CppExpression`` base rather than the narrower ``CppBinaryOp``.
     """
     if op != "//":
         return None
@@ -223,10 +231,15 @@ def match_malloc_call(expr: CppExpression, ptr_name: str) -> bool:
             and rhs.name in _MALLOC_RUNTIME_NAMES)
 
 
-def match_any_assignment(expr: CppExpression, target_names: set) -> Optional[Tuple[str, CppExpression]]:
+def match_any_assignment(
+        expr: CppExpression, target_names: set
+) -> Optional[Tuple[str, Optional[CppExpression]]]:
     """Match ``name = <expr>`` where ``name`` is in ``target_names``.
 
-    Returns ``(matched_name, rhs_expr)`` or ``None``.
+    Returns ``(matched_name, rhs_expr)`` or ``None``.  ``rhs_expr`` is itself
+    Optional: ``CppBinaryOp.right`` is an optional field, and a matched
+    assignment whose right side was never filled in is reported as such
+    rather than papered over.
     """
     if not isinstance(expr, CppBinaryOp) or expr.op != _ASSIGN_OP:
         return None
@@ -245,22 +258,30 @@ def _iter_subexprs(expr: CppExpression) -> Iterator[CppExpression]:
 
 
 def _expr_children(expr: CppExpression) -> List[CppExpression]:
-    """Return the immediate child ``CppExpression`` nodes of *expr*."""
+    """Return the immediate child ``CppExpression`` nodes of *expr*.
+
+    Every child SLOT in this IR is an optional field (``CppBinaryOp.left``,
+    ``CppUnaryOp.operand``, ``CppDataRef.inner``, ``CppMemberAccess.target``,
+    ``CppPtrAdd.base``), but every consumer walks the result as
+    ``CppExpression``.  The unset slots are therefore dropped here — the one
+    boundary that decides what counts as a child, and the honest answer: an
+    unset slot is not a node.
+    """
     if isinstance(expr, CppBinaryOp):
-        return [expr.left, expr.right]
+        return [c for c in (expr.left, expr.right) if c is not None]
     if isinstance(expr, CppUnaryOp):
-        return [expr.operand]
+        return [expr.operand] if expr.operand is not None else []
     if isinstance(expr, (CppReinterpretCast, CppStaticCast, CppDataRef,
                          CppAddrOf, CppDeref)):
-        return [expr.inner]
+        return [expr.inner] if expr.inner is not None else []
     if isinstance(expr, CppFunctionCall):
         return list(expr.args)
     if isinstance(expr, (CppArrayRef, CppFortranArrayRef)):
         return list(expr.indices)
     if isinstance(expr, CppMemberAccess):
-        return [expr.target]
+        return [expr.target] if expr.target is not None else []
     if isinstance(expr, CppPtrAdd):
-        return [expr.base]
+        return [expr.base] if expr.base is not None else []
     if isinstance(expr, CppTemplateInstantiation):
         return list(expr.ctor_args)
     return []
@@ -863,10 +884,12 @@ def pointee_elem_type_name(sym: Any) -> str:
     """Resolve the array element type name for a pointee's set_ptr cast."""
     from src.abi.types import type_to_string as _type_to_str
     pointee_type = getattr(sym, 'cpp_type', None)
-    if isinstance(pointee_type, CppArrayType):
-        elem_type = pointee_type.element_type
-    else:
-        elem_type = pointee_type
+    # ``getattr`` with a None default, so the un-annotated local picks up the
+    # optional shape; state it as the CppType it is (or None when the symbol
+    # has no resolved type).
+    elem_type: Optional[CppType] = (
+        pointee_type.element_type if isinstance(pointee_type, CppArrayType)
+        else pointee_type)
     if elem_type is not None:
         return _type_to_str(elem_type)
     return F2C_INTEGER_NAME
@@ -898,24 +921,34 @@ def replace_pointee_refs_in_body(gs: ScopedSymbolTable, body: list,
         if isinstance(s, CppVarDecl) and s.name.lower() == pointee_lower:
             continue
         if isinstance(s, CppExprStmt) and hasattr(s.expr_obj, 'render'):
-            s.expr_obj = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
+            # The statement's expression is a real node (the hasattr guard
+            # skips an unset slot), so the rewrite cannot come back None.
+            _rewritten = replace_var_ref(s.expr_obj, pointee_lower, safe_ptr,
                                          pointee_type)
+            if _rewritten is not None:
+                s.expr_obj = _rewritten
         elif isinstance(s, CppWriteStmt):
-            new_items = []
-            for item in s.items:
-                new_items.append(
-                    replace_var_ref(item, pointee_lower, safe_ptr, pointee_type))
-            s.items = new_items
+            s.items = [
+                _w for _w in (replace_var_ref(item, pointee_lower, safe_ptr,
+                                              pointee_type)
+                              for item in s.items) if _w is not None]
         elif isinstance(s, CppVarDecl):
             if hasattr(s, 'init_expr') and s.init_expr:
                 s.init_expr = replace_var_ref(s.init_expr, pointee_lower,
                                               safe_ptr, pointee_type)
 
 
-def replace_var_ref(expr: CppExpression,
+def replace_var_ref(expr: Optional[CppExpression],
                     pointee_lower: str, safe_ptr: str,
-                    pointee_type: Optional[str] = None) -> CppExpression:
-    """Recursively replace CppVariableRef for pointee with dereference."""
+                    pointee_type: Optional[str] = None
+                    ) -> Optional[CppExpression]:
+    """Recursively replace CppVariableRef for pointee with dereference.
+
+    Both the parameter and the result are optional because every child slot
+    this walks is an optional field: an unset slot is passed through as
+    ``None`` (the rewrite of "nothing" is "nothing"), and the result is
+    assigned straight back into the slot it came from.
+    """
     if expr is None:
         return None
 
@@ -940,14 +973,20 @@ def replace_var_ref(expr: CppExpression,
     elif isinstance(expr, CppUnaryOp):
         expr.operand = replace_var_ref(expr.operand, pointee_lower, safe_ptr, pointee_type)
     elif isinstance(expr, CppFunctionCall):
+        # ``replace_var_ref`` returns Optional (its operand can be an unset
+        # slot); these fields are non-optional lists, so an unset operand
+        # simply drops out — the same convention ``_expr_children`` uses.
         expr.args = [
-            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.args]
+            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
+                          for a in expr.args) if _r is not None]
     elif isinstance(expr, CppArrayRef):
         expr.indices = [
-            replace_var_ref(i, pointee_lower, safe_ptr, pointee_type) for i in expr.indices]
+            _r for _r in (replace_var_ref(i, pointee_lower, safe_ptr, pointee_type)
+                          for i in expr.indices) if _r is not None]
     elif isinstance(expr, CppTemplateInstantiation):
         expr.ctor_args = [
-            replace_var_ref(a, pointee_lower, safe_ptr, pointee_type) for a in expr.ctor_args]
+            _r for _r in (replace_var_ref(a, pointee_lower, safe_ptr, pointee_type)
+                          for a in expr.ctor_args) if _r is not None]
     elif isinstance(expr, CppMemberAccess):
         expr.target = replace_var_ref(expr.target, pointee_lower, safe_ptr, pointee_type)
     elif isinstance(expr, CppLambdaExpr):
@@ -983,7 +1022,7 @@ def fixup_loc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
             body.insert(idx + 1, set_ptr_stmt)
 
 
-def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppStatement, safe_ptr: str,
+def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppExprStmt, safe_ptr: str,
                      loc_target: str) -> None:
     """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast.
 
@@ -993,9 +1032,18 @@ def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppStatement, safe_ptr: str,
     produce the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` symbol.
     A mangled target can never be rebuilt from the bare name: the module
     symbol, not the identifier, is the object the Cray pointer must alias.
+
+    ``s`` is a ``CppExprStmt``, not the ``CppStatement`` base: the rewrite
+    reads and replaces ``s.expr_obj``, which only the expression-statement
+    node declares — and the caller collects its indices from
+    ``isinstance(s, CppExprStmt)`` matches, so that is always what arrives.
     """
     loc_module = ""
-    rhs = s.expr_obj.right
+    # The statement being rewritten is an ASSIGNMENT (the caller matched it
+    # with ``match_loc_assignment``), so its expression is the CppBinaryOp
+    # whose right side is the ``f2c::loc(target)`` call.
+    _assign = s.expr_obj
+    rhs = _assign.right if isinstance(_assign, CppBinaryOp) else None
     if (isinstance(rhs, CppFunctionCall) and len(rhs.args) == 1
             and isinstance(rhs.args[0], CppVariableRef)):
         loc_module = rhs.args[0].module_name
@@ -1009,10 +1057,12 @@ def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppStatement, safe_ptr: str,
         # the lowering's descriptor path uses (``is_assumed_shape`` on the
         # symbol's cpp_type — never the rendered name); a bare local
         # f2c::arr carries no module and needs ``.data()``.
-        if loc_module and not _symbol_is_descriptor_view(gs, loc_target):
-            inner_expr = target_ref
-        else:
-            inner_expr = CppDataRef(inner=target_ref)
+        # Either the bare name (a module bare C array decays to its data
+        # pointer) or an explicit ``.data()`` call: both are CppExpression.
+        inner_expr: CppExpression = (
+            target_ref if loc_module
+            and not _symbol_is_descriptor_view(gs, loc_target)
+            else CppDataRef(inner=target_ref))
     else:
         inner_expr = CppAddrOf(inner=target_ref)
     s.expr_obj = CppBinaryOp(

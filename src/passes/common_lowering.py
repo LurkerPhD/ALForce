@@ -96,7 +96,11 @@ class CommonLoweringPass(Pass):
             # Prefer type from global_symbols for Cray pointer variables
             # (cpp_type=f2c_i8 instead of fortran_type=INTEGER → f2c_integer).
             gs_sym = global_symbols.get(mname.lower())
-            if gs_sym and is_i8_cpp_type(getattr(gs_sym, 'cpp_type', None)):
+            # The i8 shortcut stands in for an absent symbol only when its own
+            # cpp_type is set: ``is_i8_cpp_type(None)`` is False, so this
+            # states the same condition in a form the checker can narrow.
+            if gs_sym is not None and gs_sym.cpp_type is not None \
+                    and is_i8_cpp_type(gs_sym.cpp_type):
                 cpp_type = gs_sym.cpp_type
             else:
                 cpp_type = self._resolve_type(

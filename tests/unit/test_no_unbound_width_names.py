@@ -97,3 +97,41 @@ def test_internal_resolve_calls_pass_the_widths():
             bad.append(f"line {n.lineno}: {n.func.attr}() with {len(n.args)} args")
     assert not bad, ("threaded helpers must receive int_width, real_width: "
                      + "; ".join(bad))
+
+
+def test_no_function_reads_an_unbound_ctx():
+    """`ctx` must be bound where it is read — the mirror of the width check.
+
+    A blanket replace that moves a call site onto `ctx.int_width` can also
+    rewrite a function whose signature takes `int_width` as a PARAMETER, so
+    the body reads a `ctx` its scope does not have.  That was
+    `_nest_slice_loops` after its callers were fixed.
+    """
+    violations = []
+
+    def walk(fn, outer_ok, path):
+        args = {a.arg for a in list(fn.args.args) + list(fn.args.kwonlyargs)}
+        assigned = {n.id for n in ast.walk(fn)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        ok = outer_ok or "ctx" in (args | assigned)
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    and node is not fn:
+                walk(node, ok, path)
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) \
+                    and node.id == "ctx" and not ok:
+                violations.append(f"{path}:{node.lineno}: {fn.name}() reads "
+                                  f"'ctx' without binding it")
+
+    for pyfile in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(pyfile.read_text())
+        rel = pyfile.relative_to(SRC.parent)
+        tops = [n for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for fn in tops:
+            if not any(x is not fn and any(y is fn for y in ast.walk(x))
+                       for x in tops):
+                walk(fn, False, rel)
+    assert not violations, (
+        "`ctx` must be bound before use. Violations:\n" + "\n".join(violations))

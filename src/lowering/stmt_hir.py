@@ -1177,7 +1177,7 @@ def _nest_slice_loops(loop_vars, inner_body, int_width: int) -> List[CppStatemen
         # ascending and emitted a no-op <= loop for a negative runtime step.
         incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
         loop = CppFor(
-            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
+            init=f"{default_int_type_name(int_width)} {loop_var} = {lo_s}",
             cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=incr,
             body=inner_body if result_loop is None else result_loop)

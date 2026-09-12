@@ -1772,11 +1772,11 @@ inline void getenv(const char* name, f2c::fstring<N>& value) {
 // success, -1 when the value is truncated to fit VALUE, or 1 when the
 // variable is not set.  Trailing blanks in NAME are ignored (TRIM_NAME
 // defaults to .TRUE.).  Semantics verified against gfortran 13.
-template<size_t N>
+template<size_t N, typename L, typename S>
 inline void get_environment_variable(const char* name,
                                      f2c::fstring<N>& value,
-                                     f2c_i4& length,
-                                     f2c_i4& status) {
+                                     L& length,
+                                     S& status) {
     // Ignore trailing blanks in NAME (TRIM_NAME default .TRUE.).
     size_t nlen = std::strlen(name);
     while (nlen > 0 && name[nlen - 1] == ' ') --nlen;
@@ -1807,10 +1807,10 @@ inline void get_environment_variable(const f2c::fstring<NN>& name,
 }
 
 // 3-argument forms (NAME, VALUE, LENGTH) — no STATUS argument.
-template<size_t N>
+template<size_t N, typename L>
 inline void get_environment_variable(const char* name,
                                      f2c::fstring<N>& value,
-                                     f2c_i4& length) {
+                                     L& length) {
     f2c_i4 status = 0;
     get_environment_variable(name, value, length, status);
 }
@@ -1856,16 +1856,17 @@ inline void getarg(f2c_i4 idx, fstring<N>& buf) {
 // argument's string length (0 when the argument does not exist); STATUS is
 // 0 on success, -1 when VALUE is too short, or 42 (gfortran's
 // processor-defined failure code) when NUMBER is out of range.
-inline void get_command_argument(f2c_i4 number,
+template<typename I, typename L, typename S>
+inline void get_command_argument(I number,
                                  fstring_view value,
-                                 f2c_i4& length,
-                                 f2c_i4& status) {
+                                 L& length,
+                                 S& status) {
     ensure_command_args();
     f2c_i4 stat = 0;
     size_t arglen = 0;
-    const bool valid = number >= 0 && number < _f2c_argc && _f2c_argv != nullptr;
+    const bool valid = number >= 0 && static_cast<int>(number) < _f2c_argc && _f2c_argv != nullptr;
     if (valid) {
-        arglen = std::strlen(_f2c_argv[number]);
+        arglen = std::strlen(_f2c_argv[static_cast<int>(number)]);
     } else {
         stat = 42;
     }
@@ -1876,37 +1877,37 @@ inline void get_command_argument(f2c_i4 number,
     }
     if (valid && value.capacity() >= 1) {
         const size_t copy = arglen < value.capacity() ? arglen : value.capacity();
-        std::memcpy(value.data(), _f2c_argv[number], copy);
+        std::memcpy(value.data(), _f2c_argv[static_cast<int>(number)], copy);
         if (arglen > value.capacity()) {
             stat = -1;
         }
     }
-    length = static_cast<f2c_i4>(arglen);
-    status = stat;
+    length = static_cast<L>(arglen);
+    status = static_cast<S>(stat);
 }
 
 // fstring<N>& overloads (one per present optional argument, mirroring
 // get_environment_variable): the generated call passes fstring variables
 // directly, so the fixed length N is known at compile time.
-template<size_t N>
-inline void get_command_argument(f2c_i4 number,
+template<size_t N, typename I, typename L, typename S>
+inline void get_command_argument(I number,
                                  fstring<N>& value,
-                                 f2c_i4& length,
-                                 f2c_i4& status) {
+                                 L& length,
+                                 S& status) {
     get_command_argument(number, fstring_view(value.data(), value.capacity()),
                          length, status);
 }
 
-template<size_t N>
-inline void get_command_argument(f2c_i4 number,
+template<size_t N, typename I, typename L>
+inline void get_command_argument(I number,
                                  fstring<N>& value,
-                                 f2c_i4& length) {
+                                 L& length) {
     f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
 }
 
-template<size_t N>
-inline void get_command_argument(f2c_i4 number, fstring<N>& value) {
+template<size_t N, typename I>
+inline void get_command_argument(I number, fstring<N>& value) {
     f2c_i4 length = 0;
     f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
@@ -2065,8 +2066,9 @@ inline void time(fstring<N>& t) {
 // slot): each result is written through fstring_view assignment —
 // left-justified, blank-padded or truncated to the actual length — never a
 // NUL-terminated C-string write into the fixed-length buffer.
+template<typename V>
 inline void date_and_time(f2c::fstring_view& date, f2c::fstring_view& time,
-                          f2c::fstring_view& zone, f2c_i4* values) {
+                          f2c::fstring_view& zone, V* values) {
     auto now = std::chrono::system_clock::now();
     std::time_t t = std::chrono::system_clock::to_time_t(now);
     std::tm* tm = std::localtime(&t);
@@ -2082,21 +2084,21 @@ inline void date_and_time(f2c::fstring_view& date, f2c::fstring_view& time,
     int abs_min = std::abs(tz_min);
     std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
     zone = buf;
-    values[0] = static_cast<f2c_i4>(tm->tm_year + 1900);
-    values[1] = static_cast<f2c_i4>(tm->tm_mon + 1);
-    values[2] = static_cast<f2c_i4>(tm->tm_mday);
-    values[3] = static_cast<f2c_i4>(tz_min);
-    values[4] = static_cast<f2c_i4>(tm->tm_hour);
-    values[5] = static_cast<f2c_i4>(tm->tm_min);
-    values[6] = static_cast<f2c_i4>(tm->tm_sec);
-    values[7] = static_cast<f2c_i4>(ms);
+    values[0] = static_cast<V>(tm->tm_year + 1900);
+    values[1] = static_cast<V>(tm->tm_mon + 1);
+    values[2] = static_cast<V>(tm->tm_mday);
+    values[3] = static_cast<V>(tz_min);
+    values[4] = static_cast<V>(tm->tm_hour);
+    values[5] = static_cast<V>(tm->tm_min);
+    values[6] = static_cast<V>(tm->tm_sec);
+    values[7] = static_cast<V>(ms);
 }
 
 // Fixed-length CHARACTER actual arguments (the common case): view the fstring
 // buffers and delegate to the shared core above — same fixed-length semantics.
-template<std::size_t ND, std::size_t NT, std::size_t NZ>
+template<std::size_t ND, std::size_t NT, std::size_t NZ, typename V>
 inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
-                          f2c::fstring<NZ>& zone, f2c_i4* values) {
+                          f2c::fstring<NZ>& zone, V* values) {
     f2c::fstring_view dv(date.data(), ND);
     f2c::fstring_view tv(time.data(), NT);
     f2c::fstring_view zv(zone.data(), NZ);

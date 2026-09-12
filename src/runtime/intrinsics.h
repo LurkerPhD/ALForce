@@ -70,6 +70,16 @@ inline f2c_i8 mod_int(f2c_i8 a, f2c_i8 b) {
     if (b == 0) return a;
     return a % b;
 }
+// Mixed-width MOD: a default-kind divisor literal (int) with an 8-byte
+// dividend — the pair a -i8 file writes for `MOD(x, 2)`.
+inline f2c_i8 mod_int(f2c_i8 a, int b) {
+    if (b == 0) return a;
+    return a % static_cast<f2c_i8>(b);
+}
+inline f2c_i8 mod_int(int a, f2c_i8 b) {
+    if (b == 0) return a;
+    return static_cast<f2c_i8>(a) % b;
+}
 inline f2c_r4 mod_real(f2c_r4 a, f2c_r4 b) {
     if (b == 0.0f) return a;
     return std::fmod(a, b);

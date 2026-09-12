@@ -91,10 +91,14 @@ struct iostat_var {
         elem_size = sizeof(T);
     }
 
-    void assign(f2c_i4 val) {
+    // The value's type is whatever the CALLER computed in (f2c_i4, f2c_i8,
+    // or a plain int); the WIDTH to store through comes from the bound
+    // variable's own size, so an 8-byte IOSTAT target is written correctly.
+    template<typename V>
+    void assign(V val) {
         if (!ptr) return;
         if (elem_size == sizeof(f2c_i4)) {
-            *static_cast<f2c_i4*>(ptr) = val;
+            *static_cast<f2c_i4*>(ptr) = static_cast<f2c_i4>(val);
         } else if (elem_size == sizeof(int32_t)) {
             *static_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
         } else if (elem_size == sizeof(int16_t)) {
@@ -493,6 +497,40 @@ inline f2c_l4 operator||(f2c_l4 a, common_ref<f2c_l4> b) {
     return a || static_cast<f2c_l4>(b);
 }
 
+// The same set for the 8-byte LOGICAL (the file's default LOGICAL under
+// -i8, or an explicit LOGICAL*8) — a DISTINCT type from f2c_l4, so the
+// overloads above do not cover it and `a && b` is again ambiguous.
+inline f2c_l8 operator||(common_ref<f2c_l8> a, common_ref<f2c_l8> b) {
+    return static_cast<f2c_l8>(a) || static_cast<f2c_l8>(b);
+}
+inline f2c_l8 operator&&(common_ref<f2c_l8> a, common_ref<f2c_l8> b) {
+    return static_cast<f2c_l8>(a) && static_cast<f2c_l8>(b);
+}
+inline f2c_l8 operator||(bool a, common_ref<f2c_l8> b) {
+    return f2c_l8(a) || static_cast<f2c_l8>(b);
+}
+inline f2c_l8 operator&&(bool a, common_ref<f2c_l8> b) {
+    return f2c_l8(a) && static_cast<f2c_l8>(b);
+}
+inline f2c_l8 operator||(common_ref<f2c_l8> a, bool b) {
+    return static_cast<f2c_l8>(a) || f2c_l8(b);
+}
+inline f2c_l8 operator&&(common_ref<f2c_l8> a, bool b) {
+    return static_cast<f2c_l8>(a) && f2c_l8(b);
+}
+inline f2c_l8 operator&&(common_ref<f2c_l8> a, f2c_l8 b) {
+    return static_cast<f2c_l8>(a) && b;
+}
+inline f2c_l8 operator||(common_ref<f2c_l8> a, f2c_l8 b) {
+    return static_cast<f2c_l8>(a) || b;
+}
+inline f2c_l8 operator&&(f2c_l8 a, common_ref<f2c_l8> b) {
+    return a && static_cast<f2c_l8>(b);
+}
+inline f2c_l8 operator||(f2c_l8 a, common_ref<f2c_l8> b) {
+    return a || static_cast<f2c_l8>(b);
+}
+
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
 // IAND/IOR/IEOR just forward to AND/OR/XOR.
@@ -653,6 +691,7 @@ namespace detail {
 struct int_sink {
     void* _ptr = nullptr;
     void (*_put)(void*, long long) = nullptr;
+    long long _last = 0;   // what assign() last stored, for a read-back
 
     bool bound() const { return _ptr != nullptr; }
 
@@ -665,6 +704,28 @@ struct int_sink {
     }
 
     void assign(long long x) {
+        _last = x;
+        if (_put) _put(_ptr, x);
+    }
+    long long value() const { return _last; }
+};
+
+// A LOGICAL target of the declared width (f2c_l4 or f2c_l8).  Storing
+// through a fixed f2c_l4* would write 4 bytes into an 8-byte target under
+// -i8 — the width is now part of the declaration, so the sink records it.
+struct logical_sink {
+    void* _ptr = nullptr;
+    void (*_put)(void*, bool) = nullptr;
+
+    bool bound() const { return _ptr != nullptr; }
+
+    template<typename T>
+    void bind(T& v) {
+        _ptr = &v;
+        _put = [](void* p, bool x) { *static_cast<T*>(p) = T(x ? -1 : 0); };
+    }
+
+    void assign(bool x) {
         if (_put) _put(_ptr, x);
     }
 };

@@ -181,7 +181,9 @@ struct open_builder {
     // Start above the preconnected console units (0/5/6, see
     // UnitManager::is_preconnected) and any low units a program may have
     // opened explicitly, with headroom for hand-picked units.
-    open_builder& newunit(f2c_i4& v) {
+    // NEWUNIT's target is the file's default INTEGER (f2c_i4 or f2c_i8).
+    template<typename V>
+    open_builder& newunit(V& v) {
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;
@@ -2488,13 +2490,13 @@ inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
 // ═══════════════════════════════════════════════════════════════
 struct inquire_unit_builder {
     int unit;
-    f2c_l4* exist_   = nullptr;
-    f2c_l4* opened_  = nullptr;
+    f2c::detail::logical_sink exist_;
+    f2c::detail::logical_sink opened_;
     // INQUIRE targets are the declared variable's own type (f2c_i4 or
     // f2c_i8), never a build-time default kind, so bind a writer chosen
     // from the type at the call site instead of an int*.
     f2c::detail::int_sink number_;
-    f2c_l4* named_   = nullptr;
+    f2c::detail::logical_sink named_;
     char* name_    = nullptr;
     int   name_len = 0;
     char* access_      = nullptr;
@@ -2509,8 +2511,8 @@ struct inquire_unit_builder {
     int   formatted_len = 0;
     char* form_         = nullptr;
     int   form_len      = 0;
-    int*  recl_    = nullptr;
-    int*  nextrec_ = nullptr;
+    f2c::detail::int_sink recl_;
+    f2c::detail::int_sink nextrec_;
     iostat_var iostat_ptr_;
     bool _executed = false;
     bool _ok = true;
@@ -2519,10 +2521,12 @@ struct inquire_unit_builder {
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)     { exist_  = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_unit_builder& exist(f2c_l4& v) { exist_ = &v; return *this; }
-    inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_unit_builder& opened(f2c_l4& v) { opened_ = &v; return *this; }
+    inquire_unit_builder& exist(bool& v)     { exist_.bind(v); return *this; }
+    inquire_unit_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
+    inquire_unit_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
+    inquire_unit_builder& opened(bool& v)     { opened_.bind(v); return *this; }
+    inquire_unit_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
+    inquire_unit_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
     // f2c_i4 IS int, so a number(f2c_i4&) overload would redefine this one;
     // f2c_i8 is a distinct type and needs its own.
     inquire_unit_builder& number(int& v)     { number_.bind(v); return *this; }
@@ -2531,11 +2535,14 @@ struct inquire_unit_builder {
     // int one above.  The generated code's NUMBER= target is always the
     // session's default integer, which under -i8 is f2c_i8 — handled by a
     // widening path in the assignment, not by a separate overload.)
-    inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_unit_builder& named(f2c_l4& v) { named_ = &v; return *this; }
+    inquire_unit_builder& named(bool& v)     { named_.bind(v); return *this; }
+    inquire_unit_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
+    inquire_unit_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
     // f2c_i4 IS int, so these cover both spellings.
-    inquire_unit_builder& recl(int& v)       { recl_ = &v; return *this; }
-    inquire_unit_builder& nextrec(int& v)    { nextrec_ = &v; return *this; }
+    inquire_unit_builder& recl(int& v)      { recl_.bind(v); return *this; }
+    inquire_unit_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
+    inquire_unit_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
+    inquire_unit_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -2559,10 +2566,10 @@ struct inquire_unit_builder {
         _executed = true;
         auto& info = units().get_info(unit);
         _ok = true;
-        if (exist_)  *exist_  = f2c_l4(info.fp != nullptr ? -1 : 0);
-        if (opened_) *opened_ = f2c_l4(info.is_open ? -1 : 0);
+        exist_.assign(info.fp != nullptr);
+        opened_.assign(info.is_open);
         number_.assign(unit);
-        if (named_)  *named_  = f2c_l4(!info.filename.empty() ? -1 : 0);
+        named_.assign(!info.filename.empty());
         if (name_ && name_len > 0)
             _inq_copy(name_, name_len, info.filename);
         if (access_ && access_len > 0) {
@@ -2585,24 +2592,24 @@ struct inquire_unit_builder {
         }
         if (blank_ && blank_len > 0)
             _inq_copy(blank_, blank_len, "NULL");
-        if (recl_) {
+        if (recl_.bound()) {
             auto& info2 = units().get_info(unit);
             // info.recl is stored byte-normalized only for UNFORMATTED
             // connections (× RECL unit); FORMATTED RECL is in characters
             // (== bytes) and stored as-is.  INQUIRE(RECL=) must answer in
             // the user's original unit.
             bool _unf = (strcasecmp(info2.form.c_str(), "UNFORMATTED") == 0);
-            *recl_ = info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
-            if (*recl_ <= 0) *recl_ = 40;  // default from test case
+            recl_.assign(info2.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
+            if (recl_.value() <= 0) recl_.assign(40);  // default from test case
         }
-        if (nextrec_) {
+        if (nextrec_.bound()) {
             // For DIRECT access files, compute next record from file position
             int reclen = info.recl > 0 ? info.recl : 1;
             long pos = info.fp ? ftell(info.fp) : 0;
             if (pos > 0 && reclen > 0) {
-                *nextrec_ = (int)(pos / reclen) + 1;
+                nextrec_.assign((int)(pos / reclen) + 1);
             } else {
-                *nextrec_ = 1;
+                nextrec_.assign(1);
             }
         }
         if (formatted_ && formatted_len > 0) {
@@ -2641,12 +2648,12 @@ struct inquire_file_builder {
     // open_builder::file); the raw source may be a non-NUL-terminated
     // space-padded fstring<N>, so we must copy by length, not by c_str().
     std::string filename_;
-    f2c_l4* exist_     = nullptr;
-    f2c_l4* opened_    = nullptr;
-    f2c_l4* named_     = nullptr;
-    int*  number_    = nullptr;
-    int*  recl_      = nullptr;
-    int*  nextrec_   = nullptr;
+    f2c::detail::logical_sink exist_;
+    f2c::detail::logical_sink opened_;
+    f2c::detail::logical_sink named_;
+    f2c::detail::int_sink number_;
+    f2c::detail::int_sink recl_;
+    f2c::detail::int_sink nextrec_;
     char* name_buf   = nullptr;
     int   name_len   = 0;
     char* form_buf   = nullptr;
@@ -2673,16 +2680,22 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v)   { exist_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_file_builder& exist(f2c_l4& v) { exist_ = &v; return *this; }
-    inquire_file_builder& opened(bool& v)  { opened_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_file_builder& opened(f2c_l4& v) { opened_ = &v; return *this; }
-    inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
-    inquire_file_builder& named(f2c_l4& v) { named_ = &v; return *this; }
+    inquire_file_builder& exist(bool& v)     { exist_.bind(v); return *this; }
+    inquire_file_builder& exist(f2c_l4& v) { exist_.bind(v); return *this; }
+    inquire_file_builder& exist(f2c_l8& v) { exist_.bind(v); return *this; }
+    inquire_file_builder& opened(bool& v)     { opened_.bind(v); return *this; }
+    inquire_file_builder& opened(f2c_l4& v) { opened_.bind(v); return *this; }
+    inquire_file_builder& opened(f2c_l8& v) { opened_.bind(v); return *this; }
+    inquire_file_builder& named(bool& v)     { named_.bind(v); return *this; }
+    inquire_file_builder& named(f2c_l4& v) { named_.bind(v); return *this; }
+    inquire_file_builder& named(f2c_l8& v) { named_.bind(v); return *this; }
     // f2c_i4 IS int, so these cover both spellings.
-    inquire_file_builder& number(int& v)   { number_ = &v; return *this; }
-    inquire_file_builder& recl(int& v)     { recl_ = &v; return *this; }
-    inquire_file_builder& nextrec(int& v)  { nextrec_ = &v; return *this; }
+    inquire_file_builder& number(int& v)     { number_.bind(v); return *this; }
+    inquire_file_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
+    inquire_file_builder& recl(int& v)      { recl_.bind(v); return *this; }
+    inquire_file_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
+    inquire_file_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
+    inquire_file_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -2751,10 +2764,10 @@ struct inquire_file_builder {
             if (f) { found = true; fclose(f); }
         }
         _ok = found;
-        if (exist_)  *exist_  = f2c_l4(found ? -1 : 0);
-        if (opened_) *opened_ = f2c_l4(unit_num > 0 ? -1 : 0);
-        if (named_)  *named_  = f2c_l4(!filename_.empty() ? -1 : 0);
-        if (number_) *number_ = unit_num;
+        exist_.assign(found);
+        opened_.assign(unit_num > 0);
+        named_.assign(!filename_.empty());
+        number_.assign(unit_num);
         if (name_buf && name_len > 0) {
             std::string nm = filename_;
             size_t copy = std::min((size_t)name_len, nm.size());
@@ -2769,8 +2782,8 @@ struct inquire_file_builder {
             // stored as-is.  INQUIRE(RECL=) must answer in the user's
             // original unit.
             bool _unf = (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0);
-            if (recl_)   *recl_   = info.recl / (_unf ? f2c_unformatted_recl_unit() : 1);
-            if (nextrec_)*nextrec_ = 0;
+            recl_.assign(info.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
+            nextrec_.assign(0);
             // Derive access/sequential/direct from info.access
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
@@ -2785,8 +2798,8 @@ struct inquire_file_builder {
             _inq_copy(formatted_buf, formatted_len, is_unformatted ? "NO" : "YES");
             _inq_copy(blank_buf, blank_len, info.blank.empty() ? "NULL" : info.blank);
         } else {
-            if (recl_)   *recl_   = 0;
-            if (nextrec_)*nextrec_ = 0;
+            recl_.assign(0);
+            nextrec_.assign(0);
             _inq_copy(form_buf, form_len, "UNDEFINED");
             _inq_copy(access_buf, access_len, "UNDEFINED");
             _inq_copy(direct_buf, direct_len, "NO");

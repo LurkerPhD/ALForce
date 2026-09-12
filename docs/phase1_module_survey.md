@@ -376,3 +376,40 @@ F2018 8.5.8.2 对 specification expression 的限制一致。
 （`f2c::sum(v%a)`）是**另一个** lowering 缺口——普通数组路径会包
 `f2c::arr<T,1>(...)` 而成员路径不会；测试因此只用逐元素读写，确保钉住的是 F14
 本身而非那个无关缺口。
+
+### 8.11 任务 #8 闭合：USE 重命名别名经外部模块文本载体
+
+**现象（红测试 `5b20c94f`）**：`use m, only: unit_out => iount_out` 同时用于
+WRITE 单元号与普通表达式时，转换直接失败：
+
+```
+error[H008]: unit 'GAP_WRITE_ALIAS_MSG' contains an untyped expression
+(HirVariable): ExprTypeResolutionPass left cpp_type=None
+```
+
+无别名的兄弟用例 `gap_write_unit_module_var`（`only: err`）**通过**——所以触发条件
+是**别名**，不是"外部模块变量"本身。这条隔离是靠兄弟用例做的，不是靠阅读。
+
+**根因**：`external_module_use` 按**本地拼写**（USE 语句里写的那个名字）建键——
+`external_module_var_info` 的 docstring 明说了这一点，`hir_validation.py:172` 也正是
+按本地名探测的。`_symbol_type` 是**唯一**的例外：它把上文的别名解包结果 `low`
+（= 原始模块名）拿来探这张表，于是查不中 → 表达式无类型 → H008。
+
+**修法（`c9b5deab`）**：探 `external_module_use` 用**解包前**的拼写
+（`ext.get((name or "").lower())`）。符号表查找仍用解包后的原始名——两者服务不同
+权威，不能混用同一个变量。
+
+**产物验证**（生成树，非阅读）：别名只存在于使用单元作用域，Fortran 只为**原始名**
+发链接符号，所以两边都必须落到同一符号：
+
+```cpp
+extern f2c_i4 F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out);
+auto &unit_out = F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out);
+f2c::write(F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out)), "hello via alias";
+```
+
+**同类排查（防止只修一处的假闭合）**：枚举 `external_module_use` 的全部消费点。
+lowering 侧（`stmt_hir`/`expr_hir`/`unit_hir`/`call_hir`）一律经权威
+`external_module_var_info` 并传本地名；另两处直接探测
+（`expr_hir.py:3540` 的 `_capture_name`、`module_use_pass.py:171`）也都用本地名。
+**`_symbol_type` 是唯一按原始名探测的**，故此类已穷尽。

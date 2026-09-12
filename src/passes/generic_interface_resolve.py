@@ -16,8 +16,8 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
-from src.abi.names import (F2C_INTEGER_NAME, F2C_REAL_NAME,
-                           F2C_LOGICAL_NAME, complex_ctor_name)
+from src.abi.names import (default_int_type_name, default_real_type_name,
+                           default_logical_type_name, complex_ctor_name)
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
@@ -62,46 +62,56 @@ class GenericInterfaceResolvePass(Pass):
 
         # ── Process each HirUnit ──
         for hu in h_units:
-            self._walk_body(hu.body, interface_map, contained_index, type_cache)
+            self._walk_body(hu.body, interface_map, contained_index, type_cache,
+                            ctx.int_width, ctx.real_width)
             for child in getattr(hu, 'contains', []):
-                self._walk_body(child.body, interface_map, contained_index, type_cache)
+                self._walk_body(child.body, interface_map, contained_index, type_cache,
+                            ctx.int_width, ctx.real_width)
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache) -> None:
+    def _walk_body(self, body: list, interface_map, contained_index, type_cache,
+                   int_width: int = 4, real_width: int = 4) -> None:
         """Walk body statements, resolving generic calls in-place."""
         for stmt in body:
-            self._walk_stmt(stmt, interface_map, contained_index, type_cache)
+            self._walk_stmt(stmt, interface_map, contained_index, type_cache,
+                        int_width, real_width)
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache) -> None:
+    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache,
+                   int_width: int = 4, real_width: int = 4) -> None:
         """Recurse into HirCall, HirIf bodies, HirAssignment values, etc."""
         if isinstance(stmt, HirCall):
-            self._resolve_call(stmt, interface_map, contained_index, type_cache)
+            self._resolve_call(stmt, interface_map, contained_index, type_cache,
+                               int_width, real_width)
 
         # Recurse into nested statement lists
         for attr in ('body', 'then_body', 'else_body', 'else_if_blocks'):
             children = getattr(stmt, attr, None) or []
             if isinstance(children, list):
-                self._walk_body(children, interface_map, contained_index, type_cache)
+                self._walk_body(children, interface_map, contained_index, type_cache,
+                                int_width, real_width)
 
         # HirAssignment value may contain HirFunctionCall
         if hasattr(stmt, 'value') and isinstance(stmt.value, HirFunctionCall):
-            self._resolve_call(stmt.value, interface_map, contained_index, type_cache)
+            self._resolve_call(stmt.value, interface_map, contained_index, type_cache,
+                               int_width, real_width)
 
         # IoStatement io_list may contain HirFunctionCall
         if hasattr(stmt, 'io_list'):
             for item in stmt.io_list or []:
                 if isinstance(item, HirFunctionCall):
-                    self._resolve_call(item, interface_map, contained_index, type_cache)
+                    self._resolve_call(item, interface_map, contained_index, type_cache,
+                                       int_width, real_width)
 
-    def _resolve_call(self, call, interface_map, contained_index, type_cache) -> None:
+    def _resolve_call(self, call, interface_map, contained_index, type_cache,
+                      int_width: int = 4, real_width: int = 4) -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
             return
 
-        arg_types = self._get_arg_types(call, type_cache)
+        arg_types = self._get_arg_types(call, type_cache, int_width, real_width)
         if not arg_types:
             return
 
@@ -110,7 +120,8 @@ class GenericInterfaceResolvePass(Pass):
             call.name = matched
 
     @staticmethod
-    def _get_arg_types(call, type_cache: Dict[str, str]) -> Optional[List[str]]:
+    def _get_arg_types(call, type_cache: Dict[str, str],
+                       int_width: int = 4, real_width: int = 4) -> Optional[List[str]]:
         """Get C++ type names for each argument in the call."""
         arg_types: List[str] = []
         for a in call.args:
@@ -127,16 +138,19 @@ class GenericInterfaceResolvePass(Pass):
                     arg_types.append(default_implicit_type_name(vname))
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
+                # A literal's type is the file's DEFAULT kind, so the name
+                # must carry THAT width — a hardcoded f2c_i4 fails to match
+                # an f2c_i8 specific procedure under -i8.
                 if lit_type == 'INTEGER':
-                    arg_types.append(F2C_INTEGER_NAME)
+                    arg_types.append(default_int_type_name(int_width))
                 elif lit_type == 'REAL':
-                    arg_types.append(F2C_REAL_NAME)
+                    arg_types.append(default_real_type_name(real_width))
                 elif lit_type == 'COMPLEX':
                     arg_types.append(complex_ctor_name(True))
                 elif lit_type == 'LOGICAL':
-                    arg_types.append(F2C_LOGICAL_NAME)
+                    arg_types.append(default_logical_type_name(int_width))
                 else:
-                    arg_types.append(F2C_INTEGER_NAME)
+                    arg_types.append(default_int_type_name(int_width))
             else:
                 return None  # Complex expression — can't resolve
         return arg_types

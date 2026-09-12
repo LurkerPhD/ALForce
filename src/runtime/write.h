@@ -3911,14 +3911,16 @@ inline write_builder write(int unit, f2c_i4 fmt_val) {
 }
 
 // ── Hollerith format from integer array ──
-template<int N>
-inline write_builder write(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
+// Generic on the element type: a format array is the file's default INTEGER,
+// which is 8 bytes under -i8 — so the packed bytes are read at THAT width.
+template<typename E, int N>
+inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
+        uint64_t val = static_cast<uint64_t>(static_cast<long long>(fmt_arr[ai]));
+        for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);

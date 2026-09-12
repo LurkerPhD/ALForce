@@ -104,9 +104,15 @@ class TestSpotChecks:
         assert FORTRAN_INTRINSIC_TO_C["READ"] == "f2c::read"
 
     def test_bitwise(self):
-        assert FORTRAN_INTRINSIC_TO_C["IAND"] == "f2c::bit_iand"
-        assert FORTRAN_INTRINSIC_TO_C["IOR"] == "f2c::bit_ior"
-        assert FORTRAN_INTRINSIC_TO_C["IEOR"] == "f2c::bit_ieor"
+        # A bit operation runs at the KIND of its first argument — the
+        # DEFAULT integer, so the caller names the width.  Emitted bare, both
+        # operands were `int` and ISHFT(1, 31) shifted a 32-bit SIGNED value
+        # to -2147483648 where Fortran gives 2147483648.
+        assert runtime_name("IAND") == "f2c::bit_iand<f2c_i4>"
+        assert runtime_name("IAND", int_width=8) == "f2c::bit_iand<f2c_i8>"
+        assert runtime_name("IOR") == "f2c::bit_ior<f2c_i4>"
+        assert runtime_name("IEOR") == "f2c::bit_ieor<f2c_i4>"
+        assert runtime_name("ISHFT") == "f2c::ishft<f2c_i4>"
 
     def test_array_reduction(self):
         assert FORTRAN_INTRINSIC_TO_C["SUM"] == "f2c::sum"

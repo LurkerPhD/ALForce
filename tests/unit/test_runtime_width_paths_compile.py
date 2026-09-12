@@ -53,6 +53,18 @@ _BODY = r'''
     W a7 = f2c::floor<W>(2.7);
     W a8 = f2c::ceiling<W>(2.7);
 
+    // The bit family must be instantiable with the width named explicitly —
+    // that is what makes ISHFT(1,31) a 64-bit shift under -i8 rather than a
+    // signed 32-bit overflow.
+    W s1 = f2c::ishft<W>(W(1), 31);
+    W s2 = f2c::bit_iand<W>(W(7), W(3));
+    W s3 = f2c::bit_ior<W>(W(1), W(2));
+    W s4 = f2c::bit_ieor<W>(W(3), W(1));
+    W s5 = f2c::bit_and<W>(W(6), W(3));
+    W s6 = f2c::bit_or<W>(W(4), W(1));
+    W s7 = f2c::bit_xor<W>(W(5), W(1));
+    W s8 = f2c::bit_not<W>(W(0));
+
     W b1 = f2c::ishft(ci, 2);
     W b2 = f2c::bit_not(ci);
     W b3 = f2c::bit_and(ci, 3);
@@ -66,6 +78,7 @@ _BODY = r'''
     f2c_l4 b11 = f2c::btest(ci, 1);
 
     W total = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8
+            + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8
             + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + W(b11);
 '''
 

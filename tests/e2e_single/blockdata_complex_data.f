@@ -4,8 +4,8 @@ C
 C Regression for audit round-15 F-1: blockdata's init_value_expr rendered the
 C DATA complex literal (a two-element HIR value) as a Python repr into the
 C generated C++, so the C++ did not compile.  The member type must key the
-C runtime complex constructor: COMPLEX -> f2c_complex, DOUBLE COMPLEX ->
-C f2c_dcomplex, real/imag from the two value parts.
+C runtime complex constructor: COMPLEX -> f2c_c8, DOUBLE COMPLEX ->
+C f2c_c16, real/imag from the two value parts.
 C
 C Expected gfortran output:
 C   (  1.000000    ,  2.000000    )

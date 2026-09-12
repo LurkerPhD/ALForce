@@ -60,7 +60,7 @@ correctly excluded).
 
 ### Part B notes (no action)
 
-- B2: `common_layout.py startswith('f2c_complex')` — functionally complete,
+- B2: `common_layout.py startswith('f2c_c8')` — functionally complete,
   stylistic only.
 - B5: A7+B4 cover the complete remaining render-text-judgment surface in
   lowering.

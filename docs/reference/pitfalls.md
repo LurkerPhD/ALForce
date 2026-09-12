@@ -12,7 +12,7 @@
 | Symptom | Fix |
 |---------|-----|
 | `f2c_logical` size mismatch under `--int8` | Use `f2c_logical_t` for ABI-sensitive code |
-| `f2c_complex` narrowing warning under `REAL8` | Add `static_cast<f2c_r4>` in intrinsics |
+| `f2c_c8` narrowing warning under `REAL8` | Add `static_cast<f2c_r4>` in intrinsics |
 
 ## Code Generation
 

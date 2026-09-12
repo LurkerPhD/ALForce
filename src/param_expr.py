@@ -178,7 +178,7 @@ def _resolve_literal(expr, target_cpp_type, param_values) -> Optional[str]:
             re_str = resolve_hir_param_expr(value[0], param_values)
             im_str = resolve_hir_param_expr(value[1], param_values)
             if re_str is not None and im_str is not None:
-                return f"f2c_complex{{{re_str}, {im_str}}}"
+                return f"f2c_c8{{{re_str}, {im_str}}}"
     rendered = literal_to_cpp(lit_type, value)
     # Unknown literal kinds fall back to the raw value, matching the
     # historical HIR renderer; the scalar core itself returns None (no

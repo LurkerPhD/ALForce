@@ -1025,8 +1025,8 @@ inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
 // (REAL result) read the matching code.  complex structs are still
 // specialized for correctness.
 template <typename T> struct _gfc_bt_code { static const signed char value = 3; };
-template <> struct _gfc_bt_code<f2c_complex> { static const signed char value = 4; };
-template <> struct _gfc_bt_code<f2c_dcomplex> { static const signed char value = 4; };
+template <> struct _gfc_bt_code<f2c_c8> { static const signed char value = 4; };
+template <> struct _gfc_bt_code<f2c_c16> { static const signed char value = 4; };
 
 // ── Array-valued function result slot (compiler-specific ABI) ─────
 // A Fortran array-valued function (explicit-shape RESULT, e.g.

@@ -50,7 +50,7 @@ template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
 // ── Trait: types compatible with Eigen storage ────────────────
 template<typename T>
 constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
-    std::is_same_v<T, f2c_complex> || std::is_same_v<T, f2c_dcomplex> ||
+    std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
     std::is_same_v<T, f2c_logical>;
 
 // ── Helper: compute column-major flat index ───────────────────

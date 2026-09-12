@@ -131,9 +131,9 @@ class CppF2CArg(CppExpression):
         if self._is_logical_literal_expr(self.inner):
             return f"{F2C_ARG_WRAPPER}({F2C_LOGICAL_CTOR}({inner_str}))"
         # DOUBLE PRECISION literals lower to a bare C++ double literal;
-        # widen to f2c_double so the ABI temporary matches the Fortran
+        # widen to f2c_r8 so the ABI temporary matches the Fortran
         # DOUBLE PRECISION dummy's storage (16 bytes under gfortran -r8,
-        # where f2c_double is long double — a double temporary would make
+        # where f2c_r8 is long double — a double temporary would make
         # the callee read 8 uninitialized high bytes).
         if self._is_double_literal_expr(self.inner):
             return f"{F2C_ARG_WRAPPER}({F2C_DOUBLE_CTOR}({inner_str}))"
@@ -206,7 +206,7 @@ class CppF2CArg(CppExpression):
         or a negated one (-0.5D0 → CppUnaryOp("-", ...)).  Negated DOUBLE
         literals lower through CppUnaryOp, so without this the i8 ABI
         temporary would be 8 bytes while the callee reads a 16-byte
-        f2c_double (high bytes uninitialized — gap_char_substr_out_arg)."""
+        f2c_r8 (high bytes uninitialized — gap_char_substr_out_arg)."""
         if isinstance(e, CppUnaryOp):
             return e.op == "-" and CppF2CArg._is_double_literal_expr(e.operand)
         return isinstance(e, CppLiteral) and e.lit_type == "DOUBLE"

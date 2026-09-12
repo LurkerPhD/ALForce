@@ -286,7 +286,7 @@ def _lower_char_literal(value) -> CppStringLiteral:
 
 
 def _lower_complex_literal(value, lit_type: str, ctx) -> CppExpression:
-    """Lower a COMPLEX literal to ``f2c_complex(real, imag)``."""
+    """Lower a COMPLEX literal to ``f2c_c8(real, imag)``."""
     if isinstance(value, list) and len(value) >= 2:
         func_name = complex_ctor_name(lit_type == "DOUBLE_COMPLEX")
         re_expr = lower_expr(value[0], ctx)
@@ -341,7 +341,7 @@ def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
             if rw <= 4:
                 v += "f"
         # Keep the DOUBLE/DEFAULT distinction on the CppLiteral so the ABI
-        # argument wrapper (CppF2CArg) can size its temporary to f2c_double
+        # argument wrapper (CppF2CArg) can size its temporary to f2c_r8
         # (16 bytes under gfortran -r8) instead of a plain C++ double.
         return CppLiteral(value=v, lit_type="DOUBLE" if lit_type == "DOUBLE"
                           else "REAL")

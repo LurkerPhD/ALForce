@@ -700,7 +700,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
-                      std::is_same_v<std::decay_t<T>, f2c_double>) {
+                      std::is_same_v<std::decay_t<T>, f2c_r8>) {
             return fortran_g_format((double)val, w, d);
         } else {
             return std::string(w, ' ');
@@ -758,7 +758,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_real> ||
-                      std::is_same_v<std::decay_t<T>, f2c_double>) {
+                      std::is_same_v<std::decay_t<T>, f2c_r8>) {
             int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
             char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';
             return fortran_e_format((double)val, w, d, exp_char, eff_scale);
@@ -1350,11 +1350,11 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, "%s", s.c_str());
 #endif
     }
-    else if constexpr (std::is_same_v<T, f2c_double>) {
-        // DOUBLE PRECISION is 8 bytes in every configuration (f2c_double =
+    else if constexpr (std::is_same_v<T, f2c_r8>) {
+        // DOUBLE PRECISION is 8 bytes in every configuration (f2c_r8 =
         // double; gfortran -r8 pairs -fdefault-double-8), so the double
         // formatter below always applies — the historical gfortran -r8
-        // long-double branch was removed with the f2c_double alias.
+        // long-double branch was removed with the f2c_r8 alias.
         double dval = (double)val;
         if (std::isinf(dval) && dval > 0) {
             // long double value exceeds double range (e.g. HUGE(long double)).
@@ -1393,9 +1393,9 @@ inline void write_default_fp(FILE* fp, T val) {
         fprintf(fp, " %s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, " %c", val);
-    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c8>) {
         // Fortran format: leading space, then (re,im) with no inner spaces
-        // Format each component using fortran_list_real (f2c_complex always has float components)
+        // Format each component using fortran_list_real (f2c_c8 always has float components)
 #ifdef F2C_COMPILER_IFORT
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
@@ -1413,7 +1413,7 @@ inline void write_default_fp(FILE* fp, T val) {
         while (!rs.empty() && rs.back() == ' ') rs.pop_back();
         while (!is.empty() && is.back() == ' ') is.pop_back();
         fprintf(fp, " (%s,%s)", rs.c_str(), is.c_str());
-    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c16>) {
         {
             std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
             std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -1522,7 +1522,7 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         fprintf(fp, "%s", val);
     } else if constexpr (std::is_same_v<T, char>) {
         fprintf(fp, "%c", val);
-    } else if constexpr (std::is_same_v<T, f2c_complex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c8>) {
 #ifdef F2C_COMPILER_IFORT
         std::string rs = fortran_list_real_r4((double)val.r);
         std::string is = fortran_list_real_r4((double)val.i);
@@ -1538,7 +1538,7 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
         while (!rs.empty() && rs.back() == ' ') rs.pop_back();
         while (!is.empty() && is.back() == ' ') is.pop_back();
         fprintf(fp, "(%s,%s)", rs.c_str(), is.c_str());
-    } else if constexpr (std::is_same_v<T, f2c_dcomplex>) {
+    } else if constexpr (std::is_same_v<T, f2c_c16>) {
         {
             std::string rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
             std::string is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
@@ -2588,12 +2588,12 @@ struct write_builder {
                     _write_fortran_int(fp, fmt_spec.c_str(), val);
                 }
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
                 write_one_fmt(val.r);
                 write_one_fmt(val.i);
                 return;
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
                 write_one_fmt(val.r);
                 write_one_fmt(val.i);
                 return;
@@ -2604,7 +2604,7 @@ struct write_builder {
                 return;
             }
             else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
-                               std::is_same_v<std::decay_t<T>, f2c_double> ||
+                               std::is_same_v<std::decay_t<T>, f2c_r8> ||
                                std::is_same_v<std::decay_t<T>, f2c_r4>) {
                 // Check for %s format (Hollerith byte output with A format)
                 // REAL variables can contain character data via Hollerith
@@ -2766,11 +2766,11 @@ struct write_builder {
         if (!fp) return;
 
         // ── Complex types: compute actual formatted width for accurate wrapping ──
-        if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex> ||
-                      std::is_same_v<std::decay_t<T>, f2c_dcomplex> ||
+        if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8> ||
+                      std::is_same_v<std::decay_t<T>, f2c_c16> ||
                       std::is_same_v<std::decay_t<T>, f2c_c32>) {
             std::string rs, is;
-            if constexpr (std::is_same_v<std::decay_t<T>, f2c_complex>) {
+            if constexpr (std::is_same_v<std::decay_t<T>, f2c_c8>) {
 #ifdef F2C_COMPILER_IFORT
                 rs = fortran_list_real_r4((double)val.r);
                 is = fortran_list_real_r4((double)val.i);
@@ -2779,7 +2779,7 @@ struct write_builder {
                 rs = fortran_list_real<cp>((double)val.r);
                 is = fortran_list_real<cp>((double)val.i);
 #endif
-            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_dcomplex>) {
+            } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_c16>) {
                 rs = fortran_list_real<F2C_SIGD_R8>((double)val.r);
                 is = fortran_list_real<F2C_SIGD_R8>((double)val.i);
             } else {
@@ -2860,7 +2860,7 @@ struct write_builder {
 #else
                 est = 17;  // REAL*4: 17-char field
 #endif
-            else if constexpr (std::is_same<est_type, f2c_double>::value)
+            else if constexpr (std::is_same<est_type, f2c_r8>::value)
                 est = 24;
 #ifdef F2C_INTEGER_IS_I8
             else if constexpr (std::is_same<est_type, f2c_integer>::value) {
@@ -3027,7 +3027,7 @@ struct write_builder {
 #else
             col_pos += 17;  // REAL*4: 17-char field
 #endif
-        else if constexpr (std::is_same<col_type, f2c_double>::value)
+        else if constexpr (std::is_same<col_type, f2c_r8>::value)
             col_pos += 24;
         else {
             // Character values (const char*, char*, std::string, fstring<N>,

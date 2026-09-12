@@ -34,7 +34,6 @@ from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
 from src.type_mapping import (
     fortran_to_cpp_type, TypeMappingFlags, derived_type_member_to_cpp_member,
-    REAL8_CPP_TYPE, DOUBLE_CPP_TYPE,
 )
 from src.param_expr import resolve_hir_param_expr
 from src.pipeline_utils import is_fortran_file, is_free_format
@@ -493,15 +492,11 @@ class ModuleUsePass(Pass):
                             continue  # non-literal initializer: legacy path
                         # The inlined literal's kind is the DECLARATION's
                         # storage type (``cpp_type``), not the initializer
-                        # literal's own kind: ``REAL*8, PARAMETER :: ONE =
-                        # 1.0D0`` declares an 8-byte constant whose 1.0D0
-                        # literal is a DOUBLE PRECISION value (16 bytes under
-                        # gfortran -r8).  Inlining with lit_type "DOUBLE"
-                        # widens the ABI temporary to f2c_double (16B) while
-                        # the REAL*8 dummy reads f2c_r8 (8B) → garbage
-                        # (gap_module_const_scalar_arg i8 DIFF).
-                        lit_type = self._normalize_param_lit_type(
-                            cpp_type, lit_type)
+                        # literal's own kind.  The declaration is the semantic
+                        # authority for the constant's storage; the literal
+                        # kind only selects the C++ literal text, and REAL and
+                        # DOUBLE render identically (``literal_to_cpp``), so
+                        # no storage-kind correction is needed here.
                         ext_var_entries[vname] = {
                             "cpp_type": cpp_type,
                             "is_parameter": True,
@@ -1491,16 +1486,12 @@ class ModuleUsePass(Pass):
                 # symbol), so its value must reach the consumer as a RENDERED
                 # C++ LITERAL — never the HIR expression this derivation
                 # carries.  ``init_value`` is the same authority the converted
-                # path uses (``_hir_param_init_to_cpp``), and its kind is
-                # normalized to the DECLARED type for the same reason (see
-                # ``_normalize_param_lit_type``).
+                # path uses (``_hir_param_init_to_cpp``).
                 is_param = bool(info.get('is_parameter'))
                 init_str, lit_type = None, ""
                 if is_param:
                     init_str, lit_type = self._hir_param_init_to_cpp(
                         info.get('init_value'), param_values)
-                    lit_type = self._normalize_param_lit_type(
-                        cpp_type, lit_type)
                     # A SCALAR constant seeds the folding table for the
                     # module's later constants.  A PARAMETER ARRAY does not:
                     # its ``{...}`` initializer is not a scalar value, and
@@ -1744,12 +1735,11 @@ class ModuleUsePass(Pass):
 
     @staticmethod
     def _infer_hir_param_lit_type(expr) -> str:
-        """Infer the initializer's own Fortran kind for ABI normalization.
+        """Classify the initializer's own Fortran kind.
 
-        The DECLARATION's storage type (``cpp_type``) is the semantic
-        authority for a named constant's kind (see
-        ``_normalize_param_lit_type``); this helper only classifies the
-        initializer's own kind so the normalization has a starting point.
+        The declaration's storage type is the semantic authority for a named
+        constant; this only labels the initializer so ``literal_to_cpp`` can
+        render its value (a ``REAL`` and a ``DOUBLE`` literal render the same).
         """
         if isinstance(expr, HirLiteral):
             return (expr.lit_type or "").upper()
@@ -1772,27 +1762,6 @@ class ModuleUsePass(Pass):
         if rendered is None:
             return None, ""
         return rendered, (lit_type or "").upper()
-
-    @staticmethod
-    def _normalize_param_lit_type(cpp_type, lit_type: str) -> str:
-        """Map a PARAMETER's inlined-literal kind to its DECLARED storage type.
-
-        A named constant's storage is its declaration's ``cpp_type``, not the
-        initializer literal's own kind: ``REAL*8, PARAMETER :: ONE = 1.0D0``
-        declares an 8-byte constant, but the ``1.0D0`` literal is a DOUBLE
-        PRECISION value (16 bytes under gfortran -r8).  Inlining with the
-        literal kind (``lit_type="DOUBLE"``) widens the ABI temporary to
-        ``f2c_double`` (16B) while a REAL*8 dummy reads ``f2c_r8`` (8B) —
-        the high bytes are garbage (gap_module_const_scalar_arg i8 DIFF).
-        The declaration is the semantic authority for the constant's
-        storage; the literal kind only selects the C++ literal text.
-        """
-        if isinstance(cpp_type, CppFundamentalType):
-            if cpp_type.name == REAL8_CPP_TYPE:
-                return "REAL"
-            if cpp_type.name == DOUBLE_CPP_TYPE:
-                return "DOUBLE"
-        return lit_type
 
     def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
         """Compute imported names and rename updates for one USE statement."""

@@ -20,7 +20,7 @@ Also pins the COMMON-member ``TYPE*N`` mapping (``common_lowering``) against
 the ``fortran_scalar_cpp_name``/``fortran_scalar_size`` authorities: the
 hand-written table it replaced mislabelled INTEGER*1/INTEGER*16 as
 ``f2c_integer``, REAL*16 as ``f2c_r4``, LOGICAL*8 as ``f2c_logical`` and
-COMPLEX*32 as ``f2c_complex``.
+COMPLEX*32 as ``f2c_c8``.
 """
 
 import pytest
@@ -105,8 +105,8 @@ class TestAuthority:
         (("LOGICAL", 8), "f2c_l8", 8, False),
         (("LOGICAL", 16), "f2c_l16", 16, False),
         # COMPLEX rule kinds are the COMPONENT width (parser halves *N).
-        (("COMPLEX", 4), "f2c_complex", 8, False),
-        (("COMPLEX", 8), "f2c_dcomplex", 16, False),
+        (("COMPLEX", 4), "f2c_c8", 8, False),
+        (("COMPLEX", 8), "f2c_c16", 16, False),
     ])
     def test_kinded_rules_keep_their_width(self, rule, name, size,
                                            alias_default):
@@ -155,7 +155,7 @@ class TestAuthority:
         assert fortran_rule_to_cpp_type("REAL", f).name == "f2c_real"
         assert fortran_rule_to_cpp_type(["REAL", 8], f).name == "f2c_r8"
         assert fortran_rule_to_cpp_type(("DOUBLE PRECISION", 0), f).name \
-            == "f2c_double"
+            == "f2c_r8"
         assert fortran_rule_to_cpp_type(("CHARACTER", 0), f).name == "char"
 
     def test_unknown_base_raises(self):
@@ -204,8 +204,8 @@ class TestCommonMemberKindedType:
         ("LOGICAL*4", "f2c_logical", 4),
         ("LOGICAL*8", "f2c_l8", 8),
         ("LOGICAL*16", "f2c_l16", 16),
-        ("COMPLEX*8", "f2c_complex", 8),
-        ("COMPLEX*16", "f2c_dcomplex", 16),
+        ("COMPLEX*8", "f2c_c8", 8),
+        ("COMPLEX*16", "f2c_c16", 16),
         ("COMPLEX*32", "f2c_c32", 32),
     ])
     def test_kinded_spelling_matches_the_authorities(self, spelling, name, size):

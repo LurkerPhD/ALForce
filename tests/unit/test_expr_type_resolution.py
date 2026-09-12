@@ -26,24 +26,24 @@ class TestPromote:
 
     def test_real_double_promotes_to_wider(self):
         r4 = CppFundamentalType("f2c_real", 4)
-        d8 = CppFundamentalType("f2c_double", 8)
+        d8 = CppFundamentalType("f2c_r8", 8)
         assert _promote(r4, d8) == d8
 
     def test_complex_real_keeps_real_kind(self):
         # gfortran empirical: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex
         # result inherits the REAL operand's kind (F2018 10.1.5 boundary).
-        c = CppFundamentalType("f2c_complex", 8)
+        c = CppFundamentalType("f2c_c8", 8)
         r4 = CppFundamentalType("f2c_real", 4)
         r8 = CppFundamentalType("f2c_r8", 8)
-        c8 = CppFundamentalType("f2c_dcomplex", 16)
+        c8 = CppFundamentalType("f2c_c16", 16)
         assert _promote(r4, c) == r4      # complex4 + real4 → real4
         assert _promote(c, r8) == r8      # complex4 + real8 → real8
         assert _promote(r4, c8) == r4     # complex8 + real4 → real4
         assert _promote(c8, r8) == r8     # complex8 + real8 → real8
 
     def test_complex_complex_wider_kind(self):
-        c4 = CppFundamentalType("f2c_complex", 8)
-        c8 = CppFundamentalType("f2c_dcomplex", 16)
+        c4 = CppFundamentalType("f2c_c8", 8)
+        c8 = CppFundamentalType("f2c_c16", 16)
         assert _promote(c4, c8) == c8
 
     def test_unknown_kind_no_guess(self):

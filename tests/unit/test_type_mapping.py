@@ -90,7 +90,7 @@ class TestBareTypes:
         assert cpp.length == 1
 
     def test_double_precision(self):
-        assert _name(FortranType(base="DOUBLE PRECISION")) == "f2c_double"
+        assert _name(FortranType(base="DOUBLE PRECISION")) == "f2c_r8"
 
 
 # ── Fixed-width kinds ────────────────────────────────────────────
@@ -110,8 +110,8 @@ class TestKinds:
         ("LOGICAL", 4, "f2c_logical", 4),
         ("LOGICAL", 8, "f2c_l8", 8),
         ("LOGICAL", 16, "f2c_l16", 16),
-        ("COMPLEX", 4, "f2c_complex", 8),
-        ("COMPLEX", 8, "f2c_dcomplex", 16),
+        ("COMPLEX", 4, "f2c_c8", 8),
+        ("COMPLEX", 8, "f2c_c16", 16),
     ])
     def test_kind_mapping(self, base, kind, expected_name, expected_size):
         cpp = fortran_to_cpp_type(FortranType(base=base, kind=kind))
@@ -128,7 +128,7 @@ class TestDoublePrecision:
     def test_gfortran_r8_keeps_8(self):
         # gfortran -r8 builds with -fdefault-double-8 (GFORTRAN_DP8), so
         # DOUBLE PRECISION stays 8 bytes — same ABI as ifort -r8 and the
-        # f2c_double = double runtime type.
+        # f2c_r8 = double runtime type.
         cpp = fortran_to_cpp_type(FortranType(base="DOUBLE PRECISION"),
                                   TypeMappingFlags(real_width=8, compiler="gfortran"))
         assert cpp.size == 8
@@ -235,7 +235,7 @@ class TestBranchCoverage:
     def test_complex_r8_promotes_to_dcomplex(self):
         cpp = fortran_to_cpp_type(FortranType(base="COMPLEX"),
                                   TypeMappingFlags(real_width=8))
-        assert cpp.name == "f2c_dcomplex"
+        assert cpp.name == "f2c_c16"
 
     def test_logical_bare_size(self):
         assert fortran_to_cpp_type(FortranType(base="LOGICAL")).size == 4
@@ -281,10 +281,10 @@ class TestTableConsistency:
 
 class TestNoSilentFallback:
     def test_doubleprecision_single_token(self):
-        # F77 legal single-token spelling must map to f2c_double/8,
+        # F77 legal single-token spelling must map to f2c_r8/8,
         # not silently degrade to f2c_integer/4.
         cpp = fortran_to_cpp_type(FortranType(base="DOUBLEPRECISION"))
-        assert cpp.name == "f2c_double"
+        assert cpp.name == "f2c_r8"
         assert cpp.size == 8
 
     def test_double_size_entry(self):
@@ -294,7 +294,7 @@ class TestNoSilentFallback:
         # _SIZE_MAP must carry DOUBLE COMPLEX so EQUIVALENCE/COMMON byte
         # offsets are computed with the real 16-byte width.
         cpp = fortran_to_cpp_type(FortranType(base="DOUBLE COMPLEX"))
-        assert cpp.name == "f2c_dcomplex"
+        assert cpp.name == "f2c_c16"
         assert cpp.size == 16
         assert _SIZE_MAP["DOUBLE COMPLEX"] == 16
 

@@ -50,9 +50,9 @@ _VOCAB = [
     ("f2c_r4", 4, 4),
     ("f2c_r8", 8, 8),
     ("f2c_r16", 16, 16),
-    ("f2c_double", 8, 8),
-    ("f2c_complex", 8, 8),
-    ("f2c_dcomplex", 16, 16),
+    ("f2c_r8", 8, 8),
+    ("f2c_c8", 8, 8),
+    ("f2c_c16", 16, 16),
     ("f2c_c32", 32, 32),
     ("f2c_logical", 4, 8),
     ("f2c_l1", 1, 1),
@@ -103,9 +103,10 @@ class TestSymbolCollectorReverseType:
         assert _cpp_type_to_fort(CppFundamentalType("f2c_integer", 8)) \
             == "INTEGER"
         assert _cpp_type_to_fort(CppFundamentalType("f2c_r4", 4)) == "REAL*4"
-        assert _cpp_type_to_fort(CppFundamentalType("f2c_double", 8)) \
-            == "DOUBLE PRECISION"
-        assert _cpp_type_to_fort(CppFundamentalType("f2c_dcomplex", 16)) \
+        # REAL*8, not DOUBLE PRECISION: the two are ONE 8-byte type, so the
+        # map names the spelling that also matches COMPLEX*16's components.
+        assert _cpp_type_to_fort(CppFundamentalType("f2c_r8", 8)) == "REAL*8"
+        assert _cpp_type_to_fort(CppFundamentalType("f2c_c16", 16)) \
             == "COMPLEX*16"
         assert _cpp_type_to_fort(CppFundamentalType("f2c_l1", 1)) == "LOGICAL*1"
 
@@ -141,6 +142,11 @@ class TestCommonMemberVtype:
 
     @pytest.mark.parametrize("name,size,expected", [
         ("f2c_r4", 4, "REAL*4"),
+        # ``f2c_r8`` is reached from BOTH ``REAL*8`` and ``DOUBLE PRECISION``
+        # (8 bytes each, one type), so the reverse map can only name one of
+        # them.  It returns REAL*8, which is the component spelling of
+        # COMPLEX*16 — so a REAL*8 scalar and a COMPLEX*16 member's component
+        # agree instead of the same type having two Fortran names.
         ("f2c_r8", 8, "REAL*8"),
         ("f2c_r16", 16, "REAL*16"),
         ("f2c_l1", 1, "LOGICAL*1"),
@@ -194,8 +200,8 @@ class TestCommonLoweringElemSize:
     @pytest.mark.parametrize("name,size", [
         ("f2c_i1", 1), ("f2c_i2", 2), ("f2c_i4", 4), ("f2c_i8", 8),
         ("f2c_i16", 16), ("f2c_r4", 4), ("f2c_r8", 8), ("f2c_r16", 16),
-        ("f2c_double", 8), ("f2c_l1", 1), ("f2c_l16", 16),
-        ("f2c_dcomplex", 16), ("f2c_c32", 32),
+        ("f2c_r8", 8), ("f2c_l1", 1), ("f2c_l16", 16),
+        ("f2c_c16", 16), ("f2c_c32", 32),
     ])
     def test_uses_the_cpp_type_size(self, name, size):
         assert self._size(CppFundamentalType(name, size)) == size

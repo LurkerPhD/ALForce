@@ -367,10 +367,10 @@ inline arr<T, N> pow(const arr<T, N>& a, I m) {
 }
 
 template<typename T, int N>
-inline arr<T, N> pow(const arr<T, N>& a, f2c_double y) {
+inline arr<T, N> pow(const arr<T, N>& a, f2c_r8 y) {
     int n = a.capacity(); auto* d = a.data();
     arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
-    for (int i = 0; i < n; i++) r._data[i] = static_cast<T>(std::pow(static_cast<f2c_double>(d[i]), y));
+    for (int i = 0; i < n; i++) r._data[i] = static_cast<T>(std::pow(static_cast<f2c_r8>(d[i]), y));
     return r;
 }
 

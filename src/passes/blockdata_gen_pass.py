@@ -70,8 +70,8 @@ class BlockDataGenPass(Pass):
         constructor is a file-scope ``__attribute__((constructor))`` that
         runs before this translation unit's dynamic initialization, so a
         reference to a constant whose definition is not a compile-time
-        constant would read it as zero (``static f2c_complex z =
-        f2c_complex{...}`` — a non-constexpr constructor).
+        constant would read it as zero (``static f2c_c8 z =
+        f2c_c8{...}`` — a non-constexpr constructor).
 
         ``ctx.param_values_by_unit`` (ParamCollectPass) is the authority for
         what each of THIS unit's constants renders to — the same text its

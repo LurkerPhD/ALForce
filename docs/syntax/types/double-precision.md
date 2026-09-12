@@ -25,7 +25,7 @@ producing `Number` node with `DOUBLE` type.
 `DOUBLE PRECISION X` → equivalent to `REAL*8 X`.
 
 ### DOUBLE COMPLEX
-`DOUBLE COMPLEX` → `COMPLEX*16` → `f2c_dcomplex`. See [`complex.md`](complex.md).
+`DOUBLE COMPLEX` → `COMPLEX*16` → `f2c_c16`. See [`complex.md`](complex.md).
 
 ## 4. Code Generation
 

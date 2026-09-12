@@ -674,7 +674,7 @@ class HirExpr:
     array-ness), filled by ``ExprTypeResolutionPass`` before the pre-lowering
     gate and enforced non-None by H008 (audit 3.5 / H008 plan §3).  It holds
     the *semantic* type only — emission-form decisions (COMMON ``common_ref``
-    wrapping, Cray-pointee dereference, hidden length parameters, ``f2c_double``
+    wrapping, Cray-pointee dereference, hidden length parameters, ``f2c_r8``
     vs ``f2c_r8`` ABI width) are lowering/ABI concerns and are NOT encoded
     here.  Exception: a HOLLERITH literal's *target* type (REAL*8 etc.) is
     written by char_to_hollerith / hollerith_resolve_pass in Phase 4,

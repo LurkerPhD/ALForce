@@ -10,7 +10,7 @@ is standalone and must not import ``src.type_mapping`` or ``src.cpp_ir``.
 F2C_ARG_WRAPPER = "f2c_arg"
 F2C_INTEGER_CTOR = "f2c_integer"
 F2C_REAL_CTOR = "f2c_real"
-F2C_DOUBLE_CTOR = "f2c_double"
+F2C_DOUBLE_CTOR = "f2c_r8"
 F2C_LOGICAL_CTOR = "f2c_logical"
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
@@ -41,9 +41,9 @@ def real_cast_type_name(width: int) -> str:
 def complex_ctor_name(is_double: bool) -> str:
     """C++ runtime COMPLEX constructor name for a COMPLEX literal.
 
-    ``(1.0, 2.0)`` → ``f2c_complex(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
-    ``f2c_dcomplex(...)``.  The runtime complex type names are the ABI
+    ``(1.0, 2.0)`` → ``f2c_c8(1.0, 2.0)``; a DOUBLE_COMPLEX literal →
+    ``f2c_c16(...)``.  The runtime complex type names are the ABI
     authority here (type_mapping's COMPLEX/DOUBLE COMPLEX base map); this
     helper is the single place lowering asks for the literal ctor name.
     """
-    return "f2c_dcomplex" if is_double else "f2c_complex"
+    return "f2c_c16" if is_double else "f2c_c8"

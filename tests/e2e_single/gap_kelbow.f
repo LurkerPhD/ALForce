@@ -5,7 +5,7 @@ C deepf2c:   FAIL (BUILD_FAIL)
 C
 C EQUIVALENCE between 1D COMMON array KE(144) and 2D local array S(12,12):
 C codegen generates auto& s = ke; but s is used with 2-arg access s(i, j)
-C on a 1D arr<f2c_double> — static_assert(N==2, "2-arg call requires 2D").
+C on a 1D arr<f2c_r8> — static_assert(N==2, "2-arg call requires 2D").
       SUBROUTINE KELBOW_SUB
       DOUBLE PRECISION S(2,2)
       DOUBLE PRECISION KE(4)

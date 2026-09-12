@@ -42,7 +42,7 @@ CXX_KEYWORDS: FrozenSet[str] = frozenset({
 # coverage even though they are not currently pulled in.
 # Generated code hoists Fortran locals to file scope as ``static``
 # (-fno-automatic / SAVE), and e.g.
-# ``static f2c_double dsqrtl`` collides with ``double dsqrtl(long double)``
+# ``static f2c_r8 dsqrtl`` collides with ``double dsqrtl(long double)``
 # (a TS 18661 narrowing function from <bits/mathcalls-narrow.h>).
 # Escape with a trailing ``_`` exactly like C++ keywords.  Names that are
 # ALSO Fortran intrinsics (abs/log/sin/cos/...) are kept here as a second

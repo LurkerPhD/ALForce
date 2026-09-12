@@ -167,7 +167,7 @@ def _lower_hir_assign(stmt, ctx: LowerContext) -> Optional[List[CppStatement]]:
 
     # NOTE: complex→real assignment (REAL target = COMPLEX value) needs no
     # explicit .r extraction — the runtime types carry implicit conversions
-    # (f2c_complex::operator f2c_r4, f2c_dcomplex::operator f2c_r8) that
+    # (f2c_c8::operator f2c_r4, f2c_c16::operator f2c_r8) that
     # yield the real part.  An earlier branch tried str(CppType) ∈ {...},
     # which never matched (CppType has no __str__) and was dead code.
 

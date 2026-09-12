@@ -26,8 +26,8 @@ from src.type_mapping import fstring_type_name, ARR_TEMPLATE
 from src.abi.names import F2C_INTEGER_CTOR
 
 # EQUIVALENCE shared byte-buffer alignment: must satisfy every scalar type
-# that can be reinterpret_cast into it (f2c_real 4B, f2c_double 8B,
-# f2c_dcomplex 16B).  16 covers the widest fundamental type.
+# that can be reinterpret_cast into it (f2c_real 4B, f2c_r8 8B,
+# f2c_c16 16B).  16 covers the widest fundamental type.
 ALIGNAS_CHAR_BUF = 16
 
 

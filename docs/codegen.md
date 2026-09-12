@@ -31,7 +31,7 @@ extern "C" {
 | `INTEGER` | `f2c_integer` |
 | `REAL` | `f2c_real` |
 | `DOUBLE PRECISION` | `f2c_r8` |
-| `COMPLEX` | `f2c_complex` |
+| `COMPLEX` | `f2c_c8` |
 | `LOGICAL` | `f2c_logical` |
 | `CHARACTER*1` | `char` |
 | `CHARACTER*N` (N>1) | `f2c_string<N>` |

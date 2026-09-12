@@ -87,9 +87,9 @@ BLOCK DATA initialization runs before `main` via
 |---------|-----|
 | `INTEGER` | `f2c_integer` |
 | `REAL` | `f2c_real` |
-| `DOUBLE PRECISION` | `f2c_double` (or `f2c_r8` per flag) |
-| `COMPLEX` | `f2c_complex` |
-| `DOUBLE COMPLEX` | `f2c_dcomplex` |
+| `DOUBLE PRECISION` | `f2c_r8` (or `f2c_r8` per flag) |
+| `COMPLEX` | `f2c_c8` |
+| `DOUBLE COMPLEX` | `f2c_c16` |
 | `LOGICAL` | `f2c_logical` |
 | `CHARACTER*N` | `f2c_string<N>` / `char` (N=1) |
 

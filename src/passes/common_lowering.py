@@ -259,7 +259,7 @@ class CommonLoweringPass(Pass):
             return CppFundamentalType(F2C_DOUBLE_CTOR, double_precision_size(flags))
         if fort_type in ("COMPLEX",):
             # Bare COMPLEX follows the real width: promoted to COMPLEX*16
-            # (f2c_dcomplex) under -r8, COMPLEX*8 (f2c_complex) otherwise.
+            # (f2c_c16) under -r8, COMPLEX*8 (f2c_c8) otherwise.
             if flags.real_width >= 8:
                 return CppFundamentalType(complex_ctor_name(True), 16)
             return CppFundamentalType(complex_ctor_name(False), 8)
@@ -289,7 +289,7 @@ class CommonLoweringPass(Pass):
         does not have.  The hand-written table this replaced had drifted:
         ``INTEGER*1``/``INTEGER*16`` came out as ``f2c_integer`` (declared
         size 1/16 — no such type), ``REAL*16`` as ``f2c_r4``, ``LOGICAL*8``
-        as ``f2c_logical``, ``COMPLEX*32`` as ``f2c_complex`` (audit round-18
+        as ``f2c_logical``, ``COMPLEX*32`` as ``f2c_c8`` (audit round-18
         F-2; the same drift class round 17 F-5 removed from the other four
         consumers).
         """

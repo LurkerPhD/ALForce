@@ -379,7 +379,7 @@ def run_config(fc: str, int8: bool, selected: list[str],
     if int8:
         cfg_cmd.append('-DREAL8=ON')
         # gfortran -r8 pairs -fdefault-double-8 so DOUBLE PRECISION stays
-        # 8 bytes (f2c_double = double; gfortran's 16-byte binary128 has no
+        # 8 bytes (f2c_r8 = double; gfortran's 16-byte binary128 has no
         # C++ equivalent — see src/runtime/common.h).  Present for ifort
         # too (option is a no-op there); the flag change bumps the cmake
         # fingerprint below so existing build dirs reconfigure with the

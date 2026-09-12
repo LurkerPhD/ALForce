@@ -7,7 +7,7 @@ C
 C The DOUBLE COMPLEX member is initialized from a (re,im) DATA literal.
 C Audit round-15 F-1 regression: blockdata's init_value_expr rendered the
 C two-element HIR complex value as a Python repr, so the generated C++
-C did not compile — the value must emit f2c_dcomplex(1.0e0, 2.0e0).
+C did not compile — the value must emit f2c_c16(1.0e0, 2.0e0).
       BLOCK DATA
       DOUBLE COMPLEX C
       INTEGER*8 I8

@@ -71,14 +71,14 @@ Return 0 = normal, 1 = first label, 2 = second label, etc.
 | `INTEGER*8` | `f2c_i8` | |
 | `REAL` | `f2c_real` | 4 or 8 bytes (`-DF2C_REAL_IS_DOUBLE`) |
 | `REAL*8` / `DOUBLE PRECISION` | `f2c_r8` | |
-| `COMPLEX` | `f2c_complex` | `{f2c_r4 r,i}` (always float) |
-| `COMPLEX*16` | `f2c_dcomplex` | `{f2c_r8 r,i}` |
+| `COMPLEX` | `f2c_c8` | `{f2c_r4 r,i}` (always float) |
+| `COMPLEX*16` | `f2c_c16` | `{f2c_r8 r,i}` |
 | `LOGICAL` | `f2c_logical` | Affected by `F2C_INTEGER_IS_I8` |
 | `LOGICAL*1` | `f2c_logical1` | |
 | `CHARACTER*1` | `char` | |
 | `CHARACTER*N` | `f2c_string<N>` | Fixed-length string |
 
-> `f2c_complex` ALWAYS uses `f2c_r4` components even under `REAL8`.
+> `f2c_c8` ALWAYS uses `f2c_r4` components even under `REAL8`.
 > Use `static_cast<f2c_r4>` in intrinsics to suppress narrowing warnings.
 
 ## 5. Compiler Differences

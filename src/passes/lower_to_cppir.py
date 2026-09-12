@@ -39,7 +39,7 @@ from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_s
 # A C++ literal that is a valid constant expression: an optional sign, then
 # digits with an optional fraction and/or exponent, with an optional
 # f/F/l/L suffix.  Anything else — a function call (``f2c::kind(1.0)``), a
-# brace constructor (``f2c_complex{1.0, 2.0}``), an identifier — is not.
+# brace constructor (``f2c_c8{1.0, 2.0}``), an identifier — is not.
 _CONSTEXPR_LITERAL_RE = re.compile(
     r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[fFlL]?$')
 
@@ -215,7 +215,7 @@ def _is_literal_constant_text(text: str) -> bool:
     ``constexpr`` requires a constant expression and a literal type, so this
     gates PARAMETER-as-constexpr emission: a value that renders to a function
     call or a non-literal-type constructor (``f2c::kind(1.0)``,
-    ``f2c_complex{..}``) must keep the object form, which C++ accepts.
+    ``f2c_c8{..}``) must keep the object form, which C++ accepts.
     Testing the rendered text decides exactly what the compiler will see.
     """
     s = (text or "").strip()

@@ -32,7 +32,7 @@ class TypeMappingFlags:
     int_width: int = 4      # 4 or 8 (-i4 / -i8)
     real_width: int = 4     # 4 or 8 (-r8)
     name_suffix: str = "_"  # trailing underscore for COMMON block names
-    compiler: str = "gfortran"  # Fortran compiler (affects f2c_double width)
+    compiler: str = "gfortran"  # Fortran compiler (affects f2c_r8 width)
     # Whether this conversion session shares memory with native Fortran
     # (no converted PROGRAM unit → the executable still contains Fortran).
     # Derived-type layout is then the Fortran compiler's ABI, so ALLOCATABLE
@@ -67,14 +67,14 @@ _BASE_MAP: Dict[str, str] = {
     "REAL*4":           "f2c_r4",
     "REAL*8":           "f2c_r8",
     "REAL*16":          "f2c_r16",
-    "DOUBLE PRECISION": "f2c_double",
-    "DOUBLEPRECISION":  "f2c_double",
-    "DOUBLE":           "f2c_double",
-    "COMPLEX":          "f2c_complex",     # depends on -r8
-    "COMPLEX*8":        "f2c_complex",
-    "COMPLEX*16":       "f2c_dcomplex",
+    "DOUBLE PRECISION": "f2c_r8",
+    "DOUBLEPRECISION":  "f2c_r8",
+    "DOUBLE":           "f2c_r8",
+    "COMPLEX":          "f2c_c8",     # depends on -r8
+    "COMPLEX*8":        "f2c_c8",
+    "COMPLEX*16":       "f2c_c16",
     "COMPLEX*32":       "f2c_c32",
-    "DOUBLE COMPLEX":   "f2c_dcomplex",
+    "DOUBLE COMPLEX":   "f2c_c16",
     "LOGICAL":          "f2c_logical",
     "LOGICAL*1":        "f2c_l1",
     "LOGICAL*2":        "f2c_l2",
@@ -83,13 +83,6 @@ _BASE_MAP: Dict[str, str] = {
     "LOGICAL*16":       "f2c_l16",
     "CHARACTER":        "char",
 }
-
-# C++ runtime type names for REAL*8 / DOUBLE PRECISION — the single source
-# for consumers that must distinguish the two (their CppFundamentalType.size
-# is equal; the name is the identity).  Import these, never hardcode the
-# string elsewhere.
-REAL8_CPP_TYPE = _BASE_MAP["REAL*8"]
-DOUBLE_CPP_TYPE = _BASE_MAP["DOUBLE PRECISION"]
 
 # Fortran type string → byte size (independent of -i4/-i8 for fixed-kinded types)
 _SIZE_MAP: Dict[str, int] = {
@@ -146,12 +139,12 @@ def _fundamental_name(base: str, effective_width: int) -> str:
     if base == "COMPLEX":
         # With -r8 (F2C_REAL_IS_DOUBLE), bare COMPLEX is promoted to COMPLEX*16
         # effective_width is component width (real_width, 4 or 8).
-        # Promoting when >= 8 gives f2c_dcomplex for -r8, f2c_complex for default.
+        # Promoting when >= 8 gives f2c_c16 for -r8, f2c_c8 for default.
         if effective_width >= 8:
-            return "f2c_dcomplex"
-        return "f2c_complex"
+            return "f2c_c16"
+        return "f2c_c8"
     if base == "DOUBLE PRECISION":
-        return "f2c_double"
+        return "f2c_r8"
     if base == "LOGICAL":
         return "f2c_logical"
     if base == "CHARACTER":
@@ -180,14 +173,14 @@ def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags =
 
 
 def double_precision_size(flags: TypeMappingFlags = None) -> int:
-    """Byte size of DOUBLE PRECISION / ``f2c_double`` under the given flags.
+    """Byte size of DOUBLE PRECISION / ``f2c_r8`` under the given flags.
 
     Mirrors ``src/runtime/common.h``: DOUBLE PRECISION is 8 bytes in every
     configuration.  ifort -r8 promotes only REAL (not DOUBLE PRECISION), and
     gfortran -r8 builds pair -fdefault-real-8 with -fdefault-double-8
     (GFORTRAN_DP8) so DOUBLE PRECISION stays 8 bytes too.  The historical
     gfortran -r8 16-byte (binary128) model was removed with the common.h
-    f2c_double = long double branch — 16-byte storage never matched the
+    f2c_r8 = long double branch — 16-byte storage never matched the
     Fortran side of a mixed build.
     """
     return 8
@@ -269,13 +262,13 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
     corpus exercised; the drift cases (DOUBLE COMPLEX, kinded ``*N`` widths
     outside the old inline maps, bare CHARACTER) now follow the authority:
       - bare ``INTEGER``/``REAL``/``DOUBLE PRECISION``/``LOGICAL`` →
-        f2c_integer / f2c_real / f2c_double / f2c_logical
-      - bare ``COMPLEX`` → f2c_complex (f2c_dcomplex under -r8)
-      - ``DOUBLE COMPLEX`` → f2c_dcomplex
+        f2c_integer / f2c_real / f2c_r8 / f2c_logical
+      - bare ``COMPLEX`` → f2c_c8 (f2c_c16 under -r8)
+      - ``DOUBLE COMPLEX`` → f2c_c16
       - ``CHARACTER`` → char; ``CHARACTER*N`` → ``f2c::fstring<N>``
       - ``INTEGER*N``/``REAL*N``/``COMPLEX*N``/``LOGICAL*N``/``BYTE`` →
         the ``_BASE_MAP`` entry (``INTEGER*8``→f2c_i8, ``REAL*8``→f2c_r8,
-        ``COMPLEX*8``→f2c_complex, ``COMPLEX*16``→f2c_dcomplex,
+        ``COMPLEX*8``→f2c_c8, ``COMPLEX*16``→f2c_c16,
         ``LOGICAL*1``→f2c_l1, ...)
 
     An unrecognized type string raises ``PipelineError`` rather than
@@ -299,7 +292,7 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
             "refusing to guess a C++ type name")
 
     # Kinded non-character types: the *_N key is in _BASE_MAP verbatim
-    # (INTEGER*8 → f2c_i8, COMPLEX*16 → f2c_dcomplex, LOGICAL*1 → f2c_l1).
+    # (INTEGER*8 → f2c_i8, COMPLEX*16 → f2c_c16, LOGICAL*1 → f2c_l1).
     m = re.match(r"(INTEGER|REAL|COMPLEX|LOGICAL)\*(\d+)$", base)
     if m:
         name = _BASE_MAP.get(base)
@@ -392,7 +385,7 @@ def fortran_rule_to_cpp_type(rule, flags: TypeMappingFlags = None) -> CppType:
 # `_fundamental_name` turn back into the same C++ name and the same byte
 # size under every -i4/-i8/-r8 combination — a kinded spelling wherever
 # the bare one would be flag-dependent (COMPLEX*8, not COMPLEX, because
-# bare COMPLEX becomes f2c_dcomplex under -r8).
+# bare COMPLEX becomes f2c_c16 under -r8).
 #
 # This is the single authority for "I already hold a lowered CppType, what
 # Fortran type is it?" (audit round 17 F-5: symbol_collector,
@@ -407,11 +400,14 @@ _CPP_TO_FORTRAN_BASE: Dict[str, str] = {
     "f2c_i16":        "INTEGER*16",
     F2C_REAL_CTOR:    "REAL",
     "f2c_r4":         "REAL*4",
+    # One entry, because REAL*8 and DOUBLE PRECISION are ONE type (8 bytes
+    # each; the gfortran -r8 model that made DP 16-byte binary128 is gone —
+    # see common.h).  REAL*8 is the spelling that agrees with COMPLEX*16's
+    # components, so the same component type never has two Fortran names.
     "f2c_r8":         "REAL*8",
     "f2c_r16":        "REAL*16",
-    "f2c_double":     "DOUBLE PRECISION",
-    "f2c_complex":    "COMPLEX*8",
-    "f2c_dcomplex":   "COMPLEX*16",
+    "f2c_c8":         "COMPLEX*8",
+    "f2c_c16":        "COMPLEX*16",
     "f2c_c32":        "COMPLEX*32",
     "f2c_logical":    "LOGICAL",
     "f2c_l1":         "LOGICAL*1",

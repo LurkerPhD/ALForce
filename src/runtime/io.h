@@ -2013,7 +2013,7 @@ struct read_builder {
 #endif
             else if constexpr (std::is_same_v<T, float>)
                 n = fscanf(fp, "%f", &val);
-            else if constexpr (std::is_same_v<T, f2c_double> || std::is_same_v<T, double>)
+            else if constexpr (std::is_same_v<T, f2c_r8> || std::is_same_v<T, double>)
                 n = fscanf(fp, "%lf", &val);
             else
                 n = fscanf(fp, "%s", reinterpret_cast<char*>(&val));

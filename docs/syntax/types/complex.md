@@ -9,13 +9,13 @@
 
 | Fortran | C++ Struct | Components | Size |
 |---------|-----------|------------|------|
-| `COMPLEX` / `COMPLEX*8` | `f2c_complex` | `{f2c_r4 re, im}` | 8 bytes |
-| `COMPLEX*16` / `DOUBLE COMPLEX` | `f2c_dcomplex` | `{f2c_r8 re, im}` | 16 bytes |
+| `COMPLEX` / `COMPLEX*8` | `f2c_c8` | `{f2c_r4 re, im}` | 8 bytes |
+| `COMPLEX*16` / `DOUBLE COMPLEX` | `f2c_c16` | `{f2c_r8 re, im}` | 16 bytes |
 | `COMPLEX*32` | `f2c_c32` | `{long double re, im}` | 32 bytes |
 
 ### Critical ABI Note
 
-`f2c_complex` **always** uses `f2c_r4` (float) components, even under `-DF2C_REAL_IS_DOUBLE`.
+`f2c_c8` **always** uses `f2c_r4` (float) components, even under `-DF2C_REAL_IS_DOUBLE`.
 This matches ifort ABI where `COMPLEX` = 2×32-bit floats regardless of `/real_size:64`.
 
 ## 2. Lexer
@@ -85,38 +85,38 @@ ComplexLiteral {
 ### Variable Declaration
 
 ```cpp
-f2c_complex c;        // COMPLEX / COMPLEX*8
-f2c_dcomplex cd;      // COMPLEX*16
+f2c_c8 c;        // COMPLEX / COMPLEX*8
+f2c_c16 cd;      // COMPLEX*16
 f2c_c32 c32;          // COMPLEX*32
 ```
 
 ### Arithmetic Operators
 
-`f2c_complex` and `f2c_dcomplex` have overloaded `+`, `-`, `*`, `/` in `runtime/complex.h`.
+`f2c_c8` and `f2c_c16` have overloaded `+`, `-`, `*`, `/` in `runtime/complex.h`.
 
-**Bug fixed**: `f2c_dcomplex` arithmetic was initially missing — only `f2c_complex` had
-operator overloads. Added in `runtime/common.h` → all 4 arithmetic ops for `f2c_dcomplex`.
+**Bug fixed**: `f2c_c16` arithmetic was initially missing — only `f2c_c8` had
+operator overloads. Added in `runtime/common.h` → all 4 arithmetic ops for `f2c_c16`.
 
 ### CONJG / DCONJG Dispatch
 
 ```cpp
-f2c::conj(c)   // overloaded for f2c_complex → {re, -im}
-f2c::conj(cd)  // overloaded for f2c_dcomplex → {re, -im}
+f2c::conj(c)   // overloaded for f2c_c8 → {re, -im}
+f2c::conj(cd)  // overloaded for f2c_c16 → {re, -im}
 ```
 
-**Bug fixed**: `CONJG` was initially mapped only to `f2c_complex`. Extended to dispatch
+**Bug fixed**: `CONJG` was initially mapped only to `f2c_c8`. Extended to dispatch
 on argument type, handling both single and double precision.
 
 ### Comparison Operators
 
 ```cpp
 // COMPLEX == INTEGER (complex_compare_integer)
-bool operator==(const f2c_complex& c, f2c_real r) { return c.re == r && c.im == 0; }
-bool operator==(const f2c_dcomplex& c, f2c_r8 r)   { return c.re == r && c.im == 0; }
+bool operator==(const f2c_c8& c, f2c_real r) { return c.re == r && c.im == 0; }
+bool operator==(const f2c_c16& c, f2c_r8 r)   { return c.re == r && c.im == 0; }
 // Integer comparison: promote int → f2c_real, compare real part, imaginary = 0
 ```
 
-**Bug fixed**: Added 8 overloads for `==`/`!=` between `f2c_complex`/`f2c_dcomplex`
+**Bug fixed**: Added 8 overloads for `==`/`!=` between `f2c_c8`/`f2c_c16`
 and `f2c_real`/`f2c_r8`/`int`. Without these, `c .EQ. -1234567` failed to compile.
 
 ### COMPLEX to REAL Assignment
@@ -139,20 +139,20 @@ Now generates explicit `.re` access for COMPLEX→REAL assignment and COMPLEX→
 f2c::write(6), c;  // → " (1.000000,2.000000)"
 ```
 
-**Column Width Estimation Bug**: Crash/hang on `f2c_dcomplex` list-directed output.
-Estimate was 54 for both `f2c_complex` and `f2c_dcomplex`, causing unnecessary newlines.
-Fixed: `f2c_complex` est=36, `f2c_dcomplex` est=48.
+**Column Width Estimation Bug**: Crash/hang on `f2c_c16` list-directed output.
+Estimate was 54 for both `f2c_c8` and `f2c_c16`, causing unnecessary newlines.
+Fixed: `f2c_c8` est=36, `f2c_c16` est=48.
 
 ### Unformatted I/O
 
-`fwrite(&c, sizeof(f2c_complex), 1, unit)` — direct binary write.
+`fwrite(&c, sizeof(f2c_c8), 1, unit)` — direct binary write.
 
 ## 7. Intrinsics
 
 | Fortran | C++ | Notes |
 |---------|-----|-------|
-| `CMPLX(x, y)` | `f2c_complex{x, y}` | Single precision |
-| `DCMPLX(x, y)` | `f2c_dcomplex{x, y}` | Double precision |
+| `CMPLX(x, y)` | `f2c_c8{x, y}` | Single precision |
+| `DCMPLX(x, y)` | `f2c_c16{x, y}` | Double precision |
 | `REAL(c)` | `c.re` | Real part |
 | `AIMAG(c)` | `c.im` | Imaginary part |
 | `CONJG(c)` | `f2c::conj(c)` | Complex conjugate |
@@ -166,14 +166,14 @@ Fixed: `f2c_complex` est=36, `f2c_dcomplex` est=48.
 ### Complex Intrinsic Overloads
 
 **Bug fixed**: Double-precision complex intrinsics (`CDABS`, `CDSQRT`, `CDEXP`, etc.)
-were not recognized. Added overloads for `f2c_dcomplex` in `runtime/complex.h`.
+were not recognized. Added overloads for `f2c_c16` in `runtime/complex.h`.
 
 ## 8. Edge Cases & Bugs Fixed
 
 ### 8.1 COMPLEX in COMMON / EQUIVALENCE
 
 When COMPLEX variables appear in COMMON or EQUIVALENCE, offset calculation must account
-for the struct layout (2 components). `f2c_complex` = 8 bytes, `f2c_dcomplex` = 16 bytes.
+for the struct layout (2 components). `f2c_c8` = 8 bytes, `f2c_c16` = 16 bytes.
 
 **Bug**: COMPLEX in COMMON with blank common keyword parsing failed because `COMMON // ...`
 (the blank common notation) was incorrectly tokenized for COMPLEX declarations.
@@ -208,7 +208,7 @@ Fortran: COMPLEX X; X = (1.0, 2.0); WRITE(6,*) X
     │  Lexer                │  TokenType: COMPLEX, COMPLEX*N
     │  Parser               │  AST: Declaration(type=COMPLEX), ComplexLiteral
     │  Semantic Analyzer    │  Type table, kind resolution
-    │  Code Generator       │  f2c_complex x; x = {1.0f, 2.0f}; write(6), x;
+    │  Code Generator       │  f2c_c8 x; x = {1.0f, 2.0f}; write(6), x;
     │  Runtime (write.h)    │  Fortran_list_complex → formatted output
     └───────────────────────┘
 ```

@@ -11,13 +11,13 @@ place so a future refactor cannot silently change a type name.
 
 Semantics under test:
   - bare INTEGER/REAL/DOUBLE PRECISION/LOGICAL → f2c_integer/f2c_real/
-    f2c_double/f2c_logical (flag-aware width, name invariant)
-  - bare COMPLEX → f2c_complex (f2c_dcomplex under -r8)
-  - DOUBLE COMPLEX → f2c_dcomplex
+    f2c_r8/f2c_logical (flag-aware width, name invariant)
+  - bare COMPLEX → f2c_c8 (f2c_c16 under -r8)
+  - DOUBLE COMPLEX → f2c_c16
   - CHARACTER → char; CHARACTER*N → f2c::fstring<N>
   - INTEGER*N/REAL*N/COMPLEX*N/LOGICAL*N/BYTE → the _BASE_MAP entry
-    (INTEGER*8 → f2c_i8, REAL*8 → f2c_r8, COMPLEX*8 → f2c_complex,
-     COMPLEX*16 → f2c_dcomplex, LOGICAL*1 → f2c_l1, ...)
+    (INTEGER*8 → f2c_i8, REAL*8 → f2c_r8, COMPLEX*8 → f2c_c8,
+     COMPLEX*16 → f2c_c16, LOGICAL*1 → f2c_l1, ...)
   - unknown type strings raise, never silently fall back to f2c_integer
 
 The BLOCK DATA layout tests pin the delegation: a mixed DOUBLE COMPLEX /
@@ -37,16 +37,16 @@ from src.pipeline_utils import PipelineError
 # type_mapping fails loudly.
 _I4_R4 = {
     "INTEGER": "f2c_integer", "REAL": "f2c_real",
-    "DOUBLE PRECISION": "f2c_double", "DOUBLE": "f2c_double",
-    "DOUBLEPRECISION": "f2c_double", "COMPLEX": "f2c_complex",
+    "DOUBLE PRECISION": "f2c_r8", "DOUBLE": "f2c_r8",
+    "DOUBLEPRECISION": "f2c_r8", "COMPLEX": "f2c_c8",
     "LOGICAL": "f2c_logical", "BYTE": "f2c_i1",
     "CHARACTER": "char", "CHARACTER*1": "f2c::fstring<1>",
     "CHARACTER*10": "f2c::fstring<10>",
-    "DOUBLE COMPLEX": "f2c_dcomplex",
+    "DOUBLE COMPLEX": "f2c_c16",
     "INTEGER*1": "f2c_i1", "INTEGER*2": "f2c_i2", "INTEGER*4": "f2c_i4",
     "INTEGER*8": "f2c_i8", "INTEGER*16": "f2c_i16",
     "REAL*4": "f2c_r4", "REAL*8": "f2c_r8", "REAL*16": "f2c_r16",
-    "COMPLEX*8": "f2c_complex", "COMPLEX*16": "f2c_dcomplex",
+    "COMPLEX*8": "f2c_c8", "COMPLEX*16": "f2c_c16",
     "COMPLEX*32": "f2c_c32",
     "LOGICAL*1": "f2c_l1", "LOGICAL*2": "f2c_l2", "LOGICAL*4": "f2c_logical",
     "LOGICAL*8": "f2c_l8", "LOGICAL*16": "f2c_l16",
@@ -71,30 +71,30 @@ class TestFortranScalarCppName:
 
     def test_bare_complex_r8_promotes_name(self):
         # Under -r8 the bare COMPLEX member is 16 bytes and stores through
-        # f2c_dcomplex (the runtime's promoted complex).
+        # f2c_c16 (the runtime's promoted complex).
         assert fortran_scalar_cpp_name("COMPLEX",
                                        TypeMappingFlags(real_width=8)) \
-            == "f2c_dcomplex"
+            == "f2c_c16"
         assert fortran_scalar_cpp_name("COMPLEX",
                                        TypeMappingFlags(real_width=4)) \
-            == "f2c_complex"
+            == "f2c_c8"
 
     # ── DOUBLE COMPLEX regression (audit round 13 F2) ─────────────
 
     def test_double_complex_is_dcomplex(self):
         # The drift this refactor deletes: the old local table missed DOUBLE
         # COMPLEX and fell through to f2c_integer.
-        assert fortran_scalar_cpp_name("DOUBLE COMPLEX") == "f2c_dcomplex"
+        assert fortran_scalar_cpp_name("DOUBLE COMPLEX") == "f2c_c16"
         assert fortran_scalar_cpp_name("DOUBLE COMPLEX",
                                        TypeMappingFlags(int_width=8)) \
-            == "f2c_dcomplex"
-        assert fortran_scalar_cpp_name("double complex") == "f2c_dcomplex"
+            == "f2c_c16"
+        assert fortran_scalar_cpp_name("double complex") == "f2c_c16"
 
     def test_kinded_complex_width_names(self):
-        # COMPLEX*8 → f2c_complex, COMPLEX*16 → f2c_dcomplex (total byte size
+        # COMPLEX*8 → f2c_c8, COMPLEX*16 → f2c_c16 (total byte size
         # 8/16 respectively).
-        assert fortran_scalar_cpp_name("COMPLEX*8") == "f2c_complex"
-        assert fortran_scalar_cpp_name("COMPLEX*16") == "f2c_dcomplex"
+        assert fortran_scalar_cpp_name("COMPLEX*8") == "f2c_c8"
+        assert fortran_scalar_cpp_name("COMPLEX*16") == "f2c_c16"
 
     def test_character_lengths(self):
         assert fortran_scalar_cpp_name("CHARACTER*23") == "f2c::fstring<23>"
@@ -108,7 +108,7 @@ class TestFortranScalarCppName:
 
     def test_unknown_kinded_width_raises(self):
         # REAL*2 / COMPLEX*4 are rejected by BOTH gfortran and ifort — the
-        # mapping must keep failing loudly, never name them f2c_real/f2c_complex.
+        # mapping must keep failing loudly, never name them f2c_real/f2c_c8.
         for ftype in ("REAL*2", "COMPLEX*4", "INTEGER*3"):
             with pytest.raises(PipelineError):
                 fortran_scalar_cpp_name(ftype)
@@ -146,7 +146,7 @@ class TestBlockDataLayoutDelegation:
     def test_mixed_block_emit_cast_targets(self):
         # The DATA emit path names each member's store through
         # type_mapping.fortran_scalar_cpp_name — DOUBLE COMPLEX and COMPLEX*16
-        # both cast f2c_dcomplex*, INTEGER*8 → f2c_i8*, REAL*8 → f2c_r8*.
+        # both cast f2c_c16*, INTEGER*8 → f2c_i8*, REAL*8 → f2c_r8*.
         from src.cpp_ir.blockdata import build_blockdata_init_stmts
         bd = {
             "common_name": "BLK",
@@ -163,10 +163,10 @@ class TestBlockDataLayoutDelegation:
         stmts = build_blockdata_init_stmts(bd, layouts, TypeMappingFlags())
         assert len(stmts) == 4
         expected = [
-            ("dc", "f2c_dcomplex*", "0", "1"),
+            ("dc", "f2c_c16*", "0", "1"),
             ("i8", "f2c_i8*", "16", "2"),
             ("r8", "f2c_r8*", "24", "3"),
-            ("c16", "f2c_dcomplex*", "32", "4"),
+            ("c16", "f2c_c16*", "32", "4"),
         ]
         for stmt, (member, exp_type, exp_off, exp_payload) in zip(stmts, expected):
             binary = stmt.expr_obj

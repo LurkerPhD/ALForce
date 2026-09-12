@@ -3,7 +3,7 @@ C is a whole COMPLEX named constant, so the value reaches the blockdata
 C value path as a single identifier rather than as a (re,im) literal list —
 C it must be folded to the constant's value (audit round-17 F-1).  A symbol
 C reference would read zero: the BLOCK DATA constructor runs before this
-C translation unit's dynamic initialization and f2c_complex is not a
+C translation unit's dynamic initialization and f2c_c8 is not a
 C literal type.
 C
 C Expected gfortran output:

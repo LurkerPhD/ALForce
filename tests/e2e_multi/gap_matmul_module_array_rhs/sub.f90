@@ -1,7 +1,7 @@
 ! gap_matmul_module_array_rhs — MATMUL(TRANSPOSE(T1), ALPVEC) whose RHS is a
 ! USE-imported module array from an external (unconverted) module.  deepf2c
 ! emits the RHS as a bare C-array reference (sub.h declares
-! `extern f2c_double F2C_ABI_MODULE(gap_matmul_rhs_mod, alpvec)[]`, a native
+! `extern f2c_r8 F2C_ABI_MODULE(gap_matmul_rhs_mod, alpvec)[]`, a native
 ! array) inside a per-element wrapper loop:
 !   alpvec[_f2c_wi] = f2c::matmul(f2c::transpose(t1), alpvec);
 ! f2c::matmul only accepts f2c::arr / to_arr()-exposing operands, so the

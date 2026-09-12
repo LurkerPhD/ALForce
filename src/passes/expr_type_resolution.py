@@ -19,7 +19,7 @@ from the existing pass-layer authorities:
 
 The field holds the *semantic* type only — emission-form decisions (COMMON
 ``common_ref`` wrapping, Cray-pointee dereference, hidden length parameters,
-``f2c_double`` vs ``f2c_r8`` ABI width) remain lowering/ABI concerns and are
+``f2c_r8`` vs ``f2c_r8`` ABI width) remain lowering/ABI concerns and are
 NOT encoded here (H008 plan §3.3/§3.7).
 
 An expression whose type cannot be resolved is left ``None`` (never guessed);

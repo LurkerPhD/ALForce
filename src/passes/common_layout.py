@@ -93,7 +93,7 @@ class CommonLayoutPass(Pass):
         vname = sym.name.lower()
         vtype, mdims = self._resolve_common_member(vname, sym, gs_sym, flags)
         # The element size's SINGLE authority is the member's resolved C++
-        # type (produced by type_mapping — f2c_dcomplex is 16 bytes, an i8 is
+        # type (produced by type_mapping — f2c_c16 is 16 bytes, an i8 is
         # 8, etc.), NOT a hand-maintained Fortran-string→byte table.  A
         # COMMON member is always a scalar-or-array of a fundamental type, so
         # the fundamental's .size is authoritative; the character-length

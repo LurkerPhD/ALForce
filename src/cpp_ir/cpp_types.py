@@ -85,7 +85,7 @@ def is_integer_cpp_type(t) -> bool:
 
 
 _FLOAT_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_real", "f2c_r4", "f2c_r8", "f2c_r16", "f2c_double",
+    "f2c_real", "f2c_r4", "f2c_r8", "f2c_r16", "f2c_r8",
 })
 
 
@@ -93,7 +93,7 @@ def is_float_cpp_type(t) -> bool:
     """Check if a CppType is a Fortran real/floating-point fundamental type.
 
     Covers the default-kind ``f2c_real``, explicit real kinds ``f2c_r4/r8/r16``,
-    and ``f2c_double`` (DOUBLE PRECISION).  Structural predicate (sibling of
+    and ``f2c_r8`` (DOUBLE PRECISION).  Structural predicate (sibling of
     ``is_integer_cpp_type``) so lowering never compares rendered type-name
     text to decide float-ness.
     """
@@ -105,7 +105,7 @@ _LOGICAL_FUNDAMENTAL_NAMES = frozenset({
 })
 
 _COMPLEX_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_complex", "f2c_dcomplex", "f2c_c32",
+    "f2c_c8", "f2c_c16", "f2c_c32",
 })
 
 

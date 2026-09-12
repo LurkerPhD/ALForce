@@ -17,7 +17,7 @@ or C++ standard library calls.
 | **Double** | `DABS`, `DSQRT`, `DEXP`, `DSIN`, `DCOS`, `DTAN` | `std::abs`, `std::sqrt`, `std::exp`, `std::sin`, ... |
 | | `DMOD`, `DSIGN`, `DDIM` | `std::fmod`, `f2c::sign`, `f2c::dim` |
 | **Complex** | `CABS`, `CSQRT`, `CEXP`, `CCOS`, `CSIN`, `CONJG`, `CMPLX` | See [`types/complex.md`](../types/complex.md#intrinsics) |
-| **Type Conv** | `INT`, `REAL`, `DBLE`, `CMPLX`, `DCMPLX`, `ICHAR`, `CHAR`, `AINT`, `ANINT`, `NINT` | `static_cast<>`, `f2c_complex{..}`, etc. |
+| **Type Conv** | `INT`, `REAL`, `DBLE`, `CMPLX`, `DCMPLX`, `ICHAR`, `CHAR`, `AINT`, `ANINT`, `NINT` | `static_cast<>`, `f2c_c8{..}`, etc. |
 | **String** | `LEN`, `INDEX`, `LGE`, `LGT`, `LLE`, `LLT` | `f2c::len`, `f2c::index`, `std::string::compare` |
 | **Array** | `SIZE`, `SHAPE`, `LBOUND`, `UBOUND`, `MAXVAL`, `MINVAL`, `SUM`, `PRODUCT`, `MATMUL`, `DOT_PRODUCT`, `TRANSPOSE`, `PACK`, `UNPACK`, `RESHAPE`, `SPREAD`, `EOSHIFT`, `CSHIFT`, `MAXLOC`, `MINLOC`, `ANY`, `ALL`, `COUNT` | `f2c::size`, `f2c::shape`, etc. |
 | **System** | `ETIME`, `DTIME`, `DATE_AND_TIME`, `SYSTEM_CLOCK`, `CPU_TIME` | `f2c::etime`, `f2c::dtime`, etc. |

@@ -4,7 +4,7 @@
 ! Two patterns the fix must cover GENERICALLY (any array intrinsic, any
 ! array-valued whole-assignment RHS), not as matmul special cases:
 !   1. s = DOT_PRODUCT(W, W) — W is a USE-imported explicit-shape module
-!      array (bare C array `extern f2c_double ...[4]`, no to_arr()).  A
+!      array (bare C array `extern f2c_r8 ...[4]`, no to_arr()).  A
 !      matmul-only special case leaves this a BUILD_FAIL.
 !   2. ALPVEC = TRANSPOSE(T1) — whole-array assignment whose RHS is a
 !      non-matmul array-valued intrinsic (returns an f2c::arr).  A

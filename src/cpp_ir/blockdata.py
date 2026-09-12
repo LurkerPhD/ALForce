@@ -162,7 +162,7 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool,
     that ParamCollectPass / ModuleUsePass also use), with *param_values*
     carrying this file's PARAMETER table (name → rendered constant).
     COMPLEX / DOUBLE COMPLEX values emit the runtime complex constructor
-    (``f2c_complex(re, im)`` / ``f2c_dcomplex(re, im)``) keyed to the parsed
+    (``f2c_c8(re, im)`` / ``f2c_c16(re, im)``) keyed to the parsed
     member type — the HIR value is a two-element real/imag list, so a bare
     ``CppLiteral(value=str(raw))`` would render the Python repr into the
     generated C++ (audit F-1).
@@ -172,7 +172,7 @@ def init_value_expr(val, cpp_type_str: str, is_char: bool,
     file-scope ``__attribute__((constructor))``, which runs BEFORE this
     translation unit's dynamic initialization, so a reference to a
     constant whose own definition needs dynamic initialization (``static
-    f2c_complex z = f2c_complex{1.0, 2.0};`` — a non-constexpr constructor)
+    f2c_c8 z = f2c_c8{1.0, 2.0};`` — a non-constexpr constructor)
     would read it as zero.  The folded value is the same text the constant
     is defined with, so the two can never disagree.
 

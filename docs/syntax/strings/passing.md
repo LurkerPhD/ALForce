@@ -17,7 +17,7 @@ SUBROUTINE SUB(CH)
 CHARACTER*(*) CH       ! length from caller
 ```
 ```cpp
-void sub(char* ch, f2c_integer ch_len);
+void sub(char* ch, f2c_i4 ch_len);
 ```
 
 ## 3. CHARACTER*N Function Return
@@ -26,5 +26,5 @@ CHARACTER*8 FUNCTION F(X)
 ```
 Function returns string via hidden first argument:
 ```cpp
-void f(char* ret, f2c_integer ret_len, f2c_real* x);
+void f(char* ret, f2c_i4 ret_len, f2c_r4* x);
 ```

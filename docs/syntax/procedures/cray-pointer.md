@@ -19,15 +19,15 @@ V = 1.0               ! sets X to 1.0
 ## 3. Code Generation
 
 ```cpp
-f2c_real* p;           // Cray pointer
-f2c_real v;            // Pointee (overlay — same location as *p)
+f2c_r4* p;           // Cray pointer
+f2c_r4 v;            // Pointee (overlay — same location as *p)
 // But v is accessed as if it's at *p...
 ```
 
 **Implementation**: Cray pointees are implemented via reference aliasing:
 ```cpp
-f2c_real* p;
-f2c_real& v = *p;
+f2c_r4* p;
+f2c_r4& v = *p;
 ```
 
 Or via macro (for cross-file):

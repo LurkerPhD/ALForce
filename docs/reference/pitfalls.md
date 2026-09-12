@@ -11,7 +11,7 @@
 
 | Symptom | Fix |
 |---------|-----|
-| `f2c_logical` size mismatch under `--int8` | Use `f2c_logical_t` for ABI-sensitive code |
+| `f2c_l4`/`f2c_l8` size mismatch | The width is now in the name; a bare `LOGICAL` resolves to the file's kind, so this only arises from hand-written code naming the wrong width |
 | `f2c_c8` narrowing warning under `REAL8` | Add `static_cast<f2c_r4>` in intrinsics |
 
 ## Code Generation

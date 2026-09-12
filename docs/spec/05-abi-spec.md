@@ -11,9 +11,9 @@ parameters and dereferencing them to typed references:
 
 ```cpp
 extern "C" void my_sub_(void* a, void* b, void* result) {
-    auto& ra = *static_cast<f2c_real*>(a);
-    auto& rb = *static_cast<f2c_real*>(b);
-    *static_cast<f2c_real*>(result) = ra + rb;
+    auto& ra = *static_cast<f2c_r4*>(a);
+    auto& rb = *static_cast<f2c_r4*>(b);
+    *static_cast<f2c_r4*>(result) = ra + rb;
 }
 ```
 
@@ -85,12 +85,12 @@ BLOCK DATA initialization runs before `main` via
 
 | Fortran | C++ |
 |---------|-----|
-| `INTEGER` | `f2c_integer` |
-| `REAL` | `f2c_real` |
+| `INTEGER` | `f2c_i4` |
+| `REAL` | `f2c_r4` |
 | `DOUBLE PRECISION` | `f2c_r8` (or `f2c_r8` per flag) |
 | `COMPLEX` | `f2c_c8` |
 | `DOUBLE COMPLEX` | `f2c_c16` |
-| `LOGICAL` | `f2c_logical` |
+| `LOGICAL` | `f2c_l4` |
 | `CHARACTER*N` | `f2c_string<N>` / `char` (N=1) |
 
 Type selection follows `TypeMappingFlags(int_width, real_width, compiler,
@@ -99,7 +99,7 @@ map to the widened fundamental types; bare `COMPLEX` follows the real width.
 
 ## 8. Compiler Flag Contract
 
-- `-i8` / `-r8` widen `f2c_integer` / `f2c_real` and must match the flags the
+- `-i8` / `-r8` widen `f2c_i4` / `f2c_r4` and must match the flags the
   Fortran reference binary was built with.
 - `-fno-automatic` (gfortran) turns local variables into `static` (SAVE-like).
 - Flag changes require re-verification against the full benchmark suite; they

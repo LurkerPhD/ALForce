@@ -111,13 +111,13 @@ on argument type, handling both single and double precision.
 
 ```cpp
 // COMPLEX == INTEGER (complex_compare_integer)
-bool operator==(const f2c_c8& c, f2c_real r) { return c.re == r && c.im == 0; }
+bool operator==(const f2c_c8& c, f2c_r4 r) { return c.re == r && c.im == 0; }
 bool operator==(const f2c_c16& c, f2c_r8 r)   { return c.re == r && c.im == 0; }
-// Integer comparison: promote int → f2c_real, compare real part, imaginary = 0
+// Integer comparison: promote int → f2c_r4, compare real part, imaginary = 0
 ```
 
 **Bug fixed**: Added 8 overloads for `==`/`!=` between `f2c_c8`/`f2c_c16`
-and `f2c_real`/`f2c_r8`/`int`. Without these, `c .EQ. -1234567` failed to compile.
+and `f2c_r4`/`f2c_r8`/`int`. Without these, `c .EQ. -1234567` failed to compile.
 
 ### COMPLEX to REAL Assignment
 

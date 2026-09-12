@@ -22,7 +22,7 @@ CALL F(X)
 
 ### Simple Case
 ```cpp
-extern "C" void f_(f2c_real* x);
+extern "C" void f_(f2c_r4* x);
 f_(&x);
 ```
 

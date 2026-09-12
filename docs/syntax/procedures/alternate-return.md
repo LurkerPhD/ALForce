@@ -29,7 +29,7 @@ switch (sub_(x, &&label_100, &&label_200)) {
 }
 
 // Subroutine returns integer indicating which alternate return to take
-int sub_(f2c_real* x, void* alt1, void* alt2) {
+int sub_(f2c_r4* x, void* alt1, void* alt2) {
     return 1;  // RETURN 1 → go to alternate target 1
 }
 ```

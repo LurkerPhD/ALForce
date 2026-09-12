@@ -14,7 +14,7 @@ SAVE              ! save all locals
 ## 2. Code Generation
 
 ```cpp
-static f2c_real x;  // SAVE → static keyword
+static f2c_r4 x;  // SAVE → static keyword
 ```
 
 ## 3. Edge Cases

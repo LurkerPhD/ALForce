@@ -26,7 +26,7 @@ Nested loops parse recursively: inner loop is part of inner I/O list.
 
 ```cpp
 // (A(I), I=1,10)
-for (f2c_integer i = 1; i <= 10; ++i) {
+for (f2c_i4 i = 1; i <= 10; ++i) {
     f2c::write(6), a(i-1);
 }
 ```

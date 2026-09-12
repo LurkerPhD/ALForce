@@ -10,8 +10,8 @@ Every Fortran procedure becomes an `extern "C"` function:
 ```cpp
 extern "C" {
     void my_sub_(void* a, void* b) {
-        auto& a_ = *static_cast<f2c_real*>(a);
-        auto& b_ = *static_cast<f2c_integer*>(b);
+        auto& a_ = *static_cast<f2c_r4*>(a);
+        auto& b_ = *static_cast<f2c_i4*>(b);
         // procedure body
     }
 }
@@ -26,26 +26,36 @@ extern "C" {
 
 ### Type Mapping (Fortran → C++)
 
-| Fortran | C++ |
-|---------|-----|
-| `INTEGER` | `f2c_integer` |
-| `REAL` | `f2c_real` |
-| `DOUBLE PRECISION` | `f2c_r8` |
-| `COMPLEX` | `f2c_c8` |
-| `LOGICAL` | `f2c_logical` |
-| `CHARACTER*1` | `char` |
-| `CHARACTER*N` (N>1) | `f2c_string<N>` |
+Every emitted type name carries its **explicit width**.  A bare
+`INTEGER`/`REAL`/`LOGICAL`/`COMPLEX` is resolved against the source's flags at
+conversion time (`-i8` → `f2c_i8`), so a generated file compiles the same
+whatever configuration it is part of and the runtime needs no width macros.
+
+| Fortran | C++ (`-i4 -r4`) | C++ (`-i8 -r8`) |
+|---------|-----------------|-----------------|
+| `INTEGER` | `f2c_i4` | `f2c_i8` |
+| `REAL` | `f2c_r4` | `f2c_r8` |
+| `DOUBLE PRECISION` | `f2c_r8` | `f2c_r8` |
+| `COMPLEX` | `f2c_c8` | `f2c_c16` |
+| `LOGICAL` | `f2c_l4` | `f2c_l8` |
+| `INTEGER*8`, `REAL*4`, `LOGICAL*1`, ... | `f2c_i8`, `f2c_r4`, `f2c_l1`, ... (flag-independent) | same |
+| `CHARACTER*1` | `char` | `char` |
+| `CHARACTER*N` (N>1) | `f2c_string<N>` | `f2c_string<N>` |
+
+Hidden CHARACTER length parameters are `f2c_i4` — the value must agree
+between a declaration and its references within one generated file, and a
+4-byte length is sufficient for every case the corpus exercises.
 
 ### SAVE → static
 
 ```cpp
-static f2c_integer counter = 0;  // SAVE counter
+static f2c_i4 counter = 0;  // SAVE counter
 ```
 
 ### PARAMETER → const / constexpr
 
 ```cpp
-const f2c_integer N = 100;
+const f2c_i4 N = 100;
 ```
 
 ### IMPLICIT NONE
@@ -59,7 +69,7 @@ All variables explicitly declared. Implicit typing handled during semantic analy
 DIMENSION A(10, 20)
 ```
 ```cpp
-f2c::arr<f2c_real, 2> a(10, 20);
+f2c::arr<f2c_r4, 2> a(10, 20);
 ```
 
 ### Indexing
@@ -79,7 +89,7 @@ SUBROUTINE sub(A, N)
 ```
 ```cpp
 // Only when first dim is known:
-f2c::arr<f2c_real, 2> a(ptr, {n, 0});  // non-owning view
+f2c::arr<f2c_r4, 2> a(ptr, {n, 0});  // non-owning view
 // Otherwise: raw pointer with manual index calculation
 ```
 
@@ -90,7 +100,7 @@ SUBROUTINE sub(A)
   DIMENSION A(:,:)
 ```
 ```cpp
-f2c::arr_view<f2c_real, 2> a(ptr, {dim1, dim2});
+f2c::arr_view<f2c_r4, 2> a(ptr, {dim1, dim2});
 ```
 
 ### Array Expressions
@@ -112,8 +122,8 @@ extern char _f2c_common_foo_[16];
 
 // Generated per-file access:
 namespace {
-    auto& x = *reinterpret_cast<f2c_real*>(_f2c_common_foo_ + 0);
-    auto& y = *reinterpret_cast<f2c_integer*>(_f2c_common_foo_ + 4);
+    auto& x = *reinterpret_cast<f2c_r4*>(_f2c_common_foo_ + 0);
+    auto& y = *reinterpret_cast<f2c_i4*>(_f2c_common_foo_ + 4);
     auto& z = *reinterpret_cast<f2c::fstring<8>*>(_f2c_common_foo_ + 8);
 }
 ```
@@ -127,7 +137,7 @@ namespace {
 ## 5. EQUIVALENCE
 
 Aliased variables share storage. Two strategies:
-1. **Union-based**: `union { f2c_real r; f2c_integer i; }` for simple cases
+1. **Union-based**: `union { f2c_r4 r; f2c_i4 i; }` for simple cases
 2. **Offset-based**: `reinterpret_cast` for complex (COMMON + EQUIVALENCE)
 
 ## 6. Control Flow
@@ -140,7 +150,7 @@ DO 10 I = 1, N, 2
 10 CONTINUE
 ```
 ```cpp
-for (f2c_integer i = 1; i <= n; i += 2) {
+for (f2c_i4 i = 1; i <= n; i += 2) {
   ...
 label_10:;
 }
@@ -253,7 +263,7 @@ f2c::write(6), i, x;
 WRITE(6, *) (A(I), I=1,N)
 ```
 ```cpp
-f2c::write(6), f2c::implied_do([&](f2c_integer i){ f2c::write_next(), a(i); }, 1, n);
+f2c::write(6), f2c::implied_do([&](f2c_i4 i){ f2c::write_next(), a(i); }, 1, n);
 ```
 
 ### READ

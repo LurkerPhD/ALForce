@@ -12,7 +12,7 @@ INTEGER I
 
 ## 2. Implementation
 
-Generated as `union { f2c_real r; f2c_integer i; }` or via offset buffer.
+Generated as `union { f2c_r4 r; f2c_i4 i; }` or via offset buffer.
 
 ## 3. Cross-Type COMPLEX and DOUBLE
 ```fortran

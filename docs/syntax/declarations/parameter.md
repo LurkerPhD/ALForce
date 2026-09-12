@@ -29,8 +29,8 @@ PARAMETER (HALF = 1.0/2.0)
 ## 3. Code Generation
 
 ```cpp
-const f2c_real pi = 3.14159f;
-const f2c_integer n = 100;
+const f2c_r4 pi = 3.14159f;
+const f2c_i4 n = 100;
 ```
 
 ## 4. Edge Cases

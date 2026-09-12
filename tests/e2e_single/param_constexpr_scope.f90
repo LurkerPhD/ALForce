@@ -9,12 +9,12 @@
 !   - never `static` (no mutable storage, no linkage)
 !
 ! C CONVERT_ONLY
-! C CHECK: NOT static f2c_integer m
+! C CHECK: NOT static f2c_i4 m
 ! C CHECK: NOT static f2c_r8 alpha
-! C CHECK: NOT static f2c_integer kp
-! C CHECK: HAS     constexpr f2c_integer m = 3;
+! C CHECK: NOT static f2c_i4 kp
+! C CHECK: HAS     constexpr f2c_i4 m = 3;
 ! C CHECK: HAS     constexpr f2c_r8 alpha = 2.5;
-! C CHECK: HAS     constexpr f2c_integer kp[3] = {2, 3, 4};
+! C CHECK: HAS     constexpr f2c_i4 kp[3] = {2, 3, 4};
 MODULE PC_SCOPE_MOD
   USE ISO_C_BINDING
   IMPLICIT NONE

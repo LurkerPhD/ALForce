@@ -33,8 +33,8 @@ C     ...and passed by reference (its ADDRESS is taken here).
       V = V + K
       END
 
-C CHECK: HAS static f2c_integer one =
-C CHECK: HAS static f2c_integer two =
-C CHECK: NOT constexpr f2c_integer one
-C CHECK: NOT constexpr f2c_integer two
+C CHECK: HAS static f2c_i4 one =
+C CHECK: HAS static f2c_i4 two =
+C CHECK: NOT constexpr f2c_i4 one
+C CHECK: NOT constexpr f2c_i4 two
 C CHECK: NOT static constexpr

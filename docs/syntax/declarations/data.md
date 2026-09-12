@@ -43,13 +43,13 @@ DataStmt {
 DATA X /1.0/
 ```
 ```cpp
-f2c_real x = 1.0f;  // static initialization
+f2c_r4 x = 1.0f;  // static initialization
 ```
 
 ### Implied-DO Expansion
 Implied-DO generates equivalent explicit assignments:
 ```cpp
-for (f2c_integer i = 1; i <= 3; ++i) { arr(i-1) = ...; }
+for (f2c_i4 i = 1; i <= 3; ++i) { arr(i-1) = ...; }
 ```
 
 ## 5. Edge Cases

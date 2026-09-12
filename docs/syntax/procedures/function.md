@@ -31,8 +31,8 @@ FunctionDef {
 ## 4. Code Generation
 
 ```cpp
-f2c_real f(f2c_real* x, f2c_real* y) {
-    f2c_real f_ret;
+f2c_r4 f(f2c_r4* x, f2c_r4* y) {
+    f2c_r4 f_ret;
     f_ret = *x + *y;
     return f_ret;
 }
@@ -49,7 +49,7 @@ The function name `F` is treated as a local variable holding the return value.
 FUNCTION RAND()
 ```
 ```cpp
-f2c_real rand_() { ... }     // empty parens in C++
+f2c_r4 rand_() { ... }     // empty parens in C++
 ```
 
 ### RESULT Clause (F90)

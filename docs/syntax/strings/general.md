@@ -35,7 +35,7 @@ f2c::fstring<8> c;  // template with compile-time length
 
 ### Assumed-Length
 ```cpp
-void sub(char* c, f2c_integer c_len);  // hidden length argument
+void sub(char* c, f2c_i4 c_len);  // hidden length argument
 ```
 
 ### Character Assignment

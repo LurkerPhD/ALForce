@@ -13,7 +13,7 @@ DEALLOCATE(A)
 ## 2. Code Generation
 
 ```cpp
-f2c::farray<f2c_real, 1> a;
+f2c::farray<f2c_r4, 1> a;
 a.allocate(100);
 a.deallocate();
 ```
@@ -23,7 +23,7 @@ a.deallocate();
 REAL, POINTER :: P(:)
 ```
 ```cpp
-f2c::farray<f2c_real, 1> p;  // similar to allocatable
+f2c::farray<f2c_r4, 1> p;  // similar to allocatable
 p.associate(target);           // vs allocate()
 ```
 

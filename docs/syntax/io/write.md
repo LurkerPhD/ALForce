@@ -75,8 +75,8 @@ class write_ctx {
     bool newline;
 public:
     write_ctx(f2c::file* f) : fp(f), newline(true) {}
-    write_ctx& operator,(f2c_real x) { /* format & write */ return *this; }
-    write_ctx& operator,(f2c_integer i) { /* format & write */ return *this; }
+    write_ctx& operator,(f2c_r4 x) { /* format & write */ return *this; }
+    write_ctx& operator,(f2c_i4 i) { /* format & write */ return *this; }
     // ... overloads for all types
 };
 ```

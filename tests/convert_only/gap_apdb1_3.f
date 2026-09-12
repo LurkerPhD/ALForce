@@ -1,6 +1,6 @@
 C CONVERT_ONLY
 C NEEDS_FNO_AUTOMATIC
-C CHECK: NOT static auto z = f2c::arr_view<f2c_real, 1>(reinterpret_cast<f2c_real*>(reinterpret_cast<char*>(core.data())
+C CHECK: NOT static auto z = f2c::arr_view<f2c_r4, 1>(reinterpret_cast<f2c_r4*>(reinterpret_cast<char*>(core.data())
 C
 C gap_apdb1_3 — EQUIVALENCE view wrongly hoisted to file scope under
 C               --fno-automatic (deepf2c must NOT emit file-scope

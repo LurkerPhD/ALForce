@@ -18,7 +18,7 @@ END
 ## 3. Code Generation
 
 ```cpp
-void s(f2c_real* x, f2c_real* y) {
+void s(f2c_r4* x, f2c_r4* y) {
     *x = *x + *y;
 }
 ```
@@ -42,7 +42,7 @@ s(&a, &b);
 **Bug**: CALL with expression arguments: `CALL S(A+1, B)` — expression
 requires temporary variable for the pointer argument:
 ```cpp
-f2c_real tmp = a + 1;
+f2c_r4 tmp = a + 1;
 s(&tmp, &b);
 ```
 

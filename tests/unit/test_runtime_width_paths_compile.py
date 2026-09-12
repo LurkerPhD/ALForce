@@ -119,3 +119,31 @@ def test_eight_byte_width_paths_compile():
     set is complete.
     """
     _compile_body("", "f2c_i8")
+
+
+def test_parameter_renderer_resolves_the_placeholder_once():
+    """A PARAMETER's bit-op name carries ONE width, from the declaration.
+
+    The table entry carries ``{w}``; the PARAMETER renderer used to build its
+    own ``f2c::bit_not<f2c_i4>`` on top, producing
+    ``f2c::bit_not<f2c_i4><f2c_i4>`` (parameter_has_function).  The table is
+    the single authority, so the renderer substitutes the placeholder — and
+    returns None when it cannot, so an unresolved ``{w}`` never reaches the
+    generated C++.
+    """
+    import sys
+    if SRC_DIR not in sys.path:
+        sys.path.insert(0, SRC_DIR)
+    import src.cpp_ir  # noqa: F401  (type_mapping import order)
+    from src.hir.nodes import HirFunctionCall, HirLiteral
+    from src.param_expr import _resolve_call
+
+    call = HirFunctionCall(name="NOT",
+                           args=[HirLiteral(lit_type="INTEGER", value="0")])
+
+    class _T:
+        name = "f2c_i8"
+
+    assert _resolve_call(call, {}, _T()) == "f2c::bit_not<f2c_i8>(0)"
+    # No declaration type: refuse rather than emit an unresolved placeholder.
+    assert _resolve_call(call, {}, None) is None

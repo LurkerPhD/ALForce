@@ -861,6 +861,47 @@ class ModuleUsePass(Pass):
                 changed = True
 
     @staticmethod
+    def _wrap_ast_dims(element_type, dims) -> "CppArrayType":
+        """Wrap a scalar element type in a CppArrayType from raw AST dims.
+
+        The AST spells each dimension as a one-element list: ``[[3]]`` for
+        ``a(3)``, ``[[':']]`` for ``a(:)``, ``[[2], [3]]`` for ``a(2,3)``.
+        A symbolic or deferred extent is carried through as an expression
+        string, matching the shape ``CppArrayType`` already uses elsewhere —
+        this adapter only lifts the AST spelling into that form, it does not
+        invent layout rules.
+        """
+        from src.cpp_ir.cpp_types import CppArrayType
+
+        extents: List[str] = []
+        lower_bounds: List[str] = []
+        is_assumed_size = False
+        for d in dims:
+            inner = d[0] if isinstance(d, (list, tuple)) and len(d) == 1 else d
+            if isinstance(inner, (list, tuple)):
+                # Explicit bounds ``lo:hi`` (or ``lo:`` when hi is absent).
+                lo = str(inner[0]) if inner and inner[0] is not None else "1"
+                hi = str(inner[1]) if len(inner) > 1 and inner[1] is not None \
+                    else ""
+                lower_bounds.append(lo)
+                if not hi:
+                    is_assumed_size = True
+                    extents.append("0")
+                else:
+                    extents.append(hi)
+                continue
+            text = str(inner).strip()
+            lower_bounds.append("1")
+            if text in (":", "*"):
+                is_assumed_size = True
+                extents.append("0")
+            else:
+                extents.append(text)
+        return CppArrayType(element_type=element_type, extents=extents,
+                            lower_bounds=lower_bounds,
+                            is_assumed_size=is_assumed_size)
+
+    @staticmethod
     def _resolve_module_var_kinds(exports: Dict[str, Any], flags) -> None:
         """Rewrite ``cpp_type`` of MODULE-SCOPE variables whose kind selector
         is a symbol.
@@ -1150,9 +1191,13 @@ class ModuleUsePass(Pass):
             into = per_file.setdefault(file_id, {})
             visiting: Set[str] = set()
             for info in vars_map.values():
-                ct = info.get("cpp_type")
-                if isinstance(ct, CppNamedType):
-                    _collect(ct.name, into, visiting)
+                # Recurse through the SAME helper used for members: a variable
+                # whose type is an ARRAY of a derived type (e.g. an
+                # allocatable ``type(pt) :: arr(:)``) needs the struct body
+                # emitted just as a scalar one does.  Testing only for a bare
+                # CppNamedType here silently skipped arrays, because the
+                # element type is one level down.
+                _collect_member_structs(info.get("cpp_type"), into, visiting)
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
@@ -1316,6 +1361,18 @@ class ModuleUsePass(Pass):
                         (isinstance(d, str) and d.strip() == ':')
                         or (isinstance(d, (list, tuple)) and ':' in d)
                         for d in dims)
+                    # A DERIVED element type comes back from
+                    # ``fortran_to_cpp_type`` as a bare scalar (CppNamedType) —
+                    # it drops the dimensions entirely, unlike an intrinsic
+                    # element type which returns a CppArrayType.  The guard
+                    # below would therefore miss and the array shape would be
+                    # lost (declaration degrades to a scalar of the element
+                    # type; ``size(arr)`` then fails to compile).  Rebuild the
+                    # array wrapper first, from the same dimension rules the
+                    # scalar path uses, so both element kinds converge on one
+                    # representation before the deferred marker is applied.
+                    if dims and not isinstance(cpp_type, CppArrayType):
+                        cpp_type = ModuleUsePass._wrap_ast_dims(cpp_type, dims)
                     if (deferred and isinstance(cpp_type, CppArrayType)
                             and not cpp_type.is_assumed_shape):
                         cpp_type = CppArrayType(

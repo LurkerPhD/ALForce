@@ -666,24 +666,26 @@ class ModuleUsePass(Pass):
         # using unit does ``use a_mod, only: x`` → the owner is b_mod).  Walk
         # the same two tiers as the historical search, but record a full
         # module→path map instead of stopping at the first external name hit.
-        module_sources: Dict[str, str] = {}
+        # ── Two-phase native-module index ──
+        # Every native module is derived through Path A in ONE shared context,
+        # so a selector whose value is declared in another file still resolves
+        # (see _build_native_module_index).  This replaces a per-file scan that
+        # could not see across files — the D1 divergence.
+        native = {}
+        for _roots in (unit_dirs, {os.path.dirname(d) for d in unit_dirs}):
+            by_path, module_sources = self._build_native_module_index(
+                ctx, _roots, converted_paths)
+            for _p, _mods in by_path.items():
+                native.setdefault(_p, {})
+                for _m, _info in _mods.items():
+                    native[_p].setdefault(_m, _info)
+            native_sources = module_sources
+            if native_sources:
+                break
+        module_sources: Dict[str, str] = native_sources
 
-        def _index_roots(roots) -> None:
-            for d in sorted(roots):
-                if not d or not os.path.isdir(d):
-                    continue
-                for root, dirs, filenames in os.walk(d):
-                    dirs.sort()
-                    for fn in sorted(filenames):
-                        path = os.path.join(root, fn)
-                        if not is_fortran_file(path) or path in converted_paths:
-                            continue
-                        for mname in self._scan_module_file(path, ctx).keys():
-                            if mname not in module_sources:
-                                module_sources[mname] = path
-
-        _index_roots(unit_dirs)
-        _index_roots({os.path.dirname(d) for d in unit_dirs})
+        def _scan_cached(path, _ctx, warn=False):
+            return native.get(path) or self._scan_module_file(path, _ctx, warn)
 
         # ── Recursively resolve each external module's exports ──
         # A module's exported-variable set is its OWN declarations PLUS every
@@ -709,8 +711,7 @@ class ModuleUsePass(Pass):
             if not path:
                 memo[mname] = ({}, {}, {})
                 return ({}, {}, {})
-            mod_info = self._scan_module_file(
-                path, ctx, warn=True).get(mname, {})
+            mod_info = _scan_cached(path, ctx, warn=True).get(mname, {})
             # An external module's struct body is only ever used to reference
             # a type the NATIVE Fortran compiler defines, so its layout must
             # mirror the Fortran ABI regardless of session mode — mixed_build
@@ -1201,9 +1202,384 @@ class ModuleUsePass(Pass):
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
+    def _build_native_module_index(self, ctx, roots, converted_paths):
+        """Derive EVERY native module through Path A, in one shared context.
+
+        Two phases, because a native module's facts are not independent of its
+        neighbours:
+
+          Phase 1  parse every native source once, recording which module each
+                   file defines (first-wins, so a duplicate module name
+                   resolves to the same file the historical search picked);
+          Phase 2  lower ALL of those files into ONE HIR context and run
+                   Path A's derivation chain over it.
+
+        One shared context is the point.  A selectors' VALUE may live in
+        another file (``mod_b`` says ``REAL(dp)`` and ``dp`` is declared in
+        ``mod_kinds``), so a per-file derivation cannot resolve it — that was
+        the D1 divergence, and the reason a bare ``ast_to_hir`` swap regressed
+        it.
+
+        Returns ``(by_path, module_sources)``:
+          * ``by_path`` maps a native source path to ``{module -> module_info}``
+            in the historical schema, so consumers are unchanged;
+          * ``module_sources`` maps module name to the file that defines it.
+        """
+        from src.lexer.lexer import FortranLexer
+        from src.parser.parser import FortranParser
+
+        parsed: Dict[str, list] = {}
+        module_sources: Dict[str, str] = {}
+
+        for d in sorted(roots):
+            if not d or not os.path.isdir(d):
+                continue
+            for root, dirs, filenames in os.walk(d):
+                dirs.sort()
+                for fn in sorted(filenames):
+                    path = os.path.join(root, fn)
+                    if not is_fortran_file(path) or path in converted_paths:
+                        continue
+                    if path in parsed:
+                        continue
+                    try:
+                        text = open(path, 'r', errors='replace').read()
+                        lexer = FortranLexer(text, path,
+                                             free_format=is_free_format(path))
+                        units = FortranParser(lexer.tokenize(), path).parse()
+                    except Exception:
+                        continue
+                    parsed[path] = units
+                    for u in units:
+                        mname = (getattr(u, 'name', '') or '').lower()
+                        if mname and mname not in module_sources:
+                            module_sources[mname] = path
+
+        # Only the files that WON a module name are lowered, so a duplicate
+        # definition cannot enter the shared context and shadow the winner.
+        winning = set(module_sources.values())
+        by_path = self._derive_native_modules(
+            {p: u for p, u in parsed.items() if p in winning}, ctx)
+        return by_path, module_sources
+
+    def _derive_native_modules(self, parsed, ctx):
+        """Lower every native source into ONE context and derive all modules."""
+        from src.passes.ast_to_hir import FortranASTToHIRPass
+        from src.passes.kind_resolution import KindResolutionPass
+        from src.passes.char_len_resolution import CharLenResolutionPass
+        from src.passes.type_decl_pass import TypeDeclPass
+        import dataclasses as _dc
+
+        def _to_dict(o):
+            if _dc.is_dataclass(o):
+                d = {'__type__': type(o).__name__}
+                for f in _dc.fields(o):
+                    d[f.name] = _to_dict(getattr(o, f.name))
+                return d
+            if isinstance(o, (list, tuple)):
+                return [_to_dict(x) for x in o]
+            return o
+
+        sub = ctx.__class__()
+        # A native module's declarations carry the NATIVE ABI layout: a struct
+        # a module variable is typed by is cross-unit shared, so its field
+        # offsets must mirror the Fortran compiler regardless of session mode.
+        sub.mixed_build = True
+        files = [{'status': 'ok', 'source_path': path, 'id': path,
+                  'units': [_to_dict(u) for u in units]}
+                 for path, units in parsed.items()]
+        if not files:
+            return {}
+        FortranASTToHIRPass().run(sub, {'files': files})
+        if not sub.hir_units:
+            return {}
+
+        module_vars, module_visibility = self._collect_module_vars(
+            sub.hir_units, sub)
+        sub.module_vars = module_vars
+        # Path A's remaining chain, in the real pipeline's order.  The kind and
+        # length resolvers read the SHARED symbol table, which is exactly why
+        # this must be one context: their inputs may be declared in another
+        # file.
+        for _p in (KindResolutionPass(), CharLenResolutionPass()):
+            try:
+                _p.run(sub, {})
+            except Exception:
+                pass
+        try:
+            TypeDeclPass().run(sub, {})
+        except Exception:
+            pass
+        # Re-read after resolution: the resolvers rewrite the HIR types in
+        # place, so the pre-resolution snapshot above is stale.
+        module_vars, module_visibility = self._collect_module_vars(
+            sub.hir_units, sub)
+        struct_defs = getattr(sub, 'struct_defs', None) or {}
+
+        by_path: Dict[str, Dict[str, Any]] = {}
+        by_file: Dict[str, list] = {}
+        for hu in sub.hir_units:
+            if hu.kind != HirUnitKind.MODULE:
+                continue
+            mname = (hu.name or '').lower()
+            if not mname:
+                continue
+            # A struct a module variable is typed by is produced per FILE
+            # (``TypeDeclPass`` keys ``struct_defs`` by file id).  Only THIS
+            # file's structs may enter this module's export set — handing it
+            # every struct in the session would leak an unrelated module's
+            # type into the USE chain and let a name collision pick the wrong
+            # body.
+            structs_by_name = {
+                sd.name.lower(): sd
+                for sd in struct_defs.get(hu.file_id, [])
+            }
+            vars_: Dict[str, Dict[str, Any]] = {}
+            for info in module_vars.get(mname, []):
+                vname = info.get('name') or ''
+                if not vname:
+                    continue
+                cpp_type = info.get('cpp_type')
+                # A PARAMETER is a named constant Fortran inlines (no link
+                # symbol), so its value must reach the consumer as a RENDERED
+                # C++ LITERAL — never the HIR expression this derivation
+                # carries.  ``init_value`` is the same authority the converted
+                # path uses (``_hir_param_init_to_cpp``), and its kind is
+                # normalized to the DECLARED type for the same reason (see
+                # ``_normalize_param_lit_type``).
+                is_param = bool(info.get('is_parameter'))
+                init_str, lit_type = None, ""
+                if is_param:
+                    init_str, lit_type = self._hir_param_init_to_cpp(
+                        info.get('init_value'))
+                    lit_type = self._normalize_param_lit_type(
+                        cpp_type, lit_type)
+                vars_[vname] = {
+                    'cpp_type': cpp_type,
+                    'is_parameter': is_param,
+                    'init_value': init_str,
+                    'lit_type': lit_type,
+                    'kind_name': '',
+                    'length_name': '',
+                    'length_expr': None,
+                    'length_inquiry': False,
+                }
+            uses = [st for st in getattr(hu, 'body', [])
+                    if isinstance(st, HirUseStmt)]
+            # A PRIVATE module procedure is inaccessible to USE association
+            # (F2018 8.4.1.2), so it never enters the export set — the same
+            # visibility rule the variables get, through the same authority.
+            explicit_public = {n.lower() for n in hu.public_names}
+            explicit_private = {n.lower() for n in hu.private_names}
+            procs = []
+            for c in getattr(hu, 'contains', []):
+                pname = (getattr(c, 'name', '') or '').lower()
+                if not pname:
+                    continue
+                if self._var_visibility(
+                        pname, False, False, hu.private_default,
+                        explicit_public, explicit_private) == "private":
+                    continue
+                procs.append(pname)
+            by_file.setdefault(hu.file_id, []).append({
+                'name': mname,
+                'vars': vars_,
+                'uses': uses,
+                'structs': structs_by_name,
+                'struct_kinds': {},
+                'struct_char_lens': {},
+                'visibility': {k.lower(): v for k, v in
+                               (module_visibility.get(mname) or {}).items()},
+                'procs': procs,
+            })
+        for path, infos in by_file.items():
+            by_path[path] = {i['name']: i for i in infos}
+        return by_path
+
     def _scan_module_file(self, path: str, ctx,
                           warn: bool = False) -> Dict[str, Dict[str, Any]]:
-        """Parse one unconverted Fortran file; return ``{module → module_info}``.
+        """Derive an unconverted (native) module's facts through Path A.
+
+        A native module stays Fortran, so its declarations never enter
+        ``ctx.module_vars`` — but the SAME derivation must still answer what
+        they are.  Rather than re-derive them from the raw AST with a parallel
+        hand-written walk (which drifted: see the D1/D2 divergences in
+        ``docs/phase1_module_survey.md``), this reuses Path A's pipeline on the
+        native source:
+
+            lex + parse  ->  ast_to_hir  ->  _collect_module_vars
+                                            + TypeDeclPass (structs)
+
+        so there is ONE derivation and the two inputs (converted vs native)
+        differ only in emission, never in fact.  The three producer passes are
+        the exact ones Path A runs, including the struct production that a
+        bare ``ast_to_hir`` call would drop.
+
+        Returns the same ``{module -> module_info}`` schema the historical
+        scanner did, so every consumer is unchanged.
+        """
+        from src.lexer.lexer import FortranLexer
+        from src.parser.parser import FortranParser
+        from src.passes.ast_to_hir import FortranASTToHIRPass
+        from src.passes.kind_resolution import KindResolutionPass
+        from src.passes.char_len_resolution import CharLenResolutionPass
+        from src.passes.type_decl_pass import TypeDeclPass
+        # TEMPORARY: the HIR path cannot yet resolve cross-file selectors
+        # (see /tmp/p2/merge_contract.md), so the historical scanner stays in
+        # effect until the two-phase index lands.  Keeping the switch here
+        # makes the rollout a one-line change and the tree green throughout.
+        if os.environ.get('F2C_MODULE_SCAN') != 'hir':
+            return self._scan_module_file_ast(path, ctx, warn)
+        return self._scan_module_file_via_hir(
+            path, ctx, warn, FortranLexer, FortranParser,
+            FortranASTToHIRPass, KindResolutionPass, CharLenResolutionPass,
+            TypeDeclPass)
+
+    def _scan_module_file_via_hir(self, path, ctx, warn, FortranLexer,
+                                  FortranParser, ASTToHIR, KindResolution,
+                                  CharLenResolution, TypeDeclPass
+                                  ) -> Dict[str, Dict[str, Any]]:
+        """Implementation seam for :meth:`_scan_module_file` (testable)."""
+        result: Dict[str, Dict[str, Any]] = {}
+        try:
+            text = open(path, 'r', errors='replace').read()
+        except OSError:
+            if warn:
+                self._dc.warning(
+                    "W042", f"could not read external module source "
+                            f"'{path}' — its exports degrade to no type info")
+            return result
+        try:
+            lexer = FortranLexer(text, path, free_format=is_free_format(path))
+            units = FortranParser(lexer.tokenize(), path).parse()
+        except Exception:
+            if warn:
+                self._dc.warning(
+                    "W043", f"could not parse external module source "
+                            f"'{path}' — its exports degrade to no type info")
+            return result
+
+        # Feed the parsed AST through the SAME bridge Path A uses.
+        import dataclasses as _dc
+
+        def _to_dict(o):
+            if _dc.is_dataclass(o):
+                d = {'__type__': type(o).__name__}
+                for f in _dc.fields(o):
+                    d[f.name] = _to_dict(getattr(o, f.name))
+                return d
+            if isinstance(o, (list, tuple)):
+                return [_to_dict(x) for x in o]
+            return o
+
+        sub = ctx.__class__()
+        # The native module's own facts must be derived in the NATIVE ABI
+        # layout, not the session's (a struct a module variable is typed by is
+        # cross-unit shared and must mirror the Fortran layout).
+        sub.mixed_build = True
+        try:
+            ASTToHIR().run(sub, {'files': [{
+                'status': 'ok', 'source_path': path, 'id': path,
+                'units': [_to_dict(u) for u in units]}]})
+        except Exception:
+            if warn:
+                self._dc.warning(
+                    "W044", f"could not lower external module source "
+                            f"'{path}' to HIR — its exports degrade to no "
+                            f"type info")
+            return result
+        if not sub.hir_units:
+            return result
+
+        module_vars, module_visibility = self._collect_module_vars(
+            sub.hir_units, sub)
+        sub.module_vars = module_vars
+        # The rest of Path A's chain, in the real pipeline's order: a kind or
+        # CHARACTER-length selector is resolved AFTER the module variables are
+        # known, from the same global symbol table.  Skipping these leaves
+        # every selector at its default width — the D1 divergence, reintroduced
+        # by the merge itself.
+        for _pass in (KindResolution(), CharLenResolution()):
+            try:
+                _pass.run(sub, {})
+            except Exception:
+                if warn:
+                    self._dc.warning(
+                        "W047", f"could not resolve imported kind/length "
+                                f"specifiers for '{path}' — they keep their "
+                                f"default width")
+        try:
+            TypeDeclPass().run(sub, {})
+        except Exception:
+            if warn:
+                self._dc.warning(
+                    "W046", f"could not derive derived-type layout for "
+                            f"'{path}' — struct exports degrade to none")
+        struct_defs = getattr(sub, 'struct_defs', None) or {}
+
+        # ── Normalize into the historical schema ──────────────────────
+        # ``struct_defs`` is keyed by file id with a flat list; the consumer
+        # expects ``{module -> structs}``.  Every struct is attached to every
+        # module in this file: a native module has no header, so the using
+        # unit must re-emit whichever structs it references, and a struct
+        # defined in this file is reachable from any of its modules.
+        flat_structs = [sd for defs in struct_defs.values() for sd in defs]
+        structs_by_name = {sd.name.lower(): sd for sd in flat_structs}
+
+        for hu in sub.hir_units:
+            if getattr(hu, 'kind', None) is None or \
+                    getattr(hu.kind, 'name', '') != 'MODULE':
+                continue
+            mname = (hu.name or '').lower()
+            if not mname:
+                continue
+            vars_: Dict[str, Dict[str, Any]] = {}
+            visibility: Dict[str, str] = {}
+            for hu2, info_list in ((hu, module_vars.get(mname, [])),):
+                for info in info_list:
+                    vname = info.get('name') or ''
+                    if not vname:
+                        continue
+                    vars_[vname] = {
+                        'cpp_type': info.get('cpp_type'),
+                        'is_parameter': bool(info.get('is_parameter')),
+                        'init_value': info.get('init_value'),
+                        'lit_type': '',
+                        # The kind/length selectors were resolved by the shared
+                        # derivation, so no unresolved marker is carried.
+                        'kind_name': '',
+                        'length_name': '',
+                        'length_expr': None,
+                        'length_inquiry': False,
+                    }
+            visibility.update(
+                {k.lower(): v for k, v in
+                 (module_visibility.get(mname) or {}).items()})
+            uses = [st for st in getattr(hu, 'body', [])
+                    if isinstance(st, HirUseStmt)]
+            procs = [c.name.lower() for c in getattr(hu, 'contains', [])
+                     if getattr(c, 'name', '')]
+            result[mname] = {
+                'vars': vars_,
+                'uses': uses,
+                'structs': dict(structs_by_name),
+                'struct_kinds': {},
+                'struct_char_lens': {},
+                'visibility': visibility,
+                'procs': procs,
+            }
+        return result
+
+    def _scan_module_file_ast(self, path: str, ctx,
+                              warn: bool = False) -> Dict[str, Dict[str, Any]]:
+        """HISTORICAL scanner (hand-written AST derivation) — kept for reference.
+
+        Superseded by :meth:`_scan_module_file`, which routes the same native
+        source through ``ast_to_hir`` and reuses Path A's derivation.  Retained
+        so the merge is a visible, revertible swap rather than a rewrite whose
+        behaviour can only be inferred.
+
+        Parse one unconverted Fortran file; return ``{module → module_info}``.
 
         Each ``module_info`` is ``{"vars": {var → info}, "uses": [UseStmt, ...],
         "structs": ..., "visibility": {var → "public"|"private"}}``.

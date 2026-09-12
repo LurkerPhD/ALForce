@@ -1664,22 +1664,28 @@ inline f2c_i4 index_raw(const char* s, f2c_i4 slen,
 
 // ── LEN_TRIM for std::string (Fortran substring results) ───────
 
-inline size_t len_trim(const std::string& s) {
+// LEN_TRIM returns the DEFAULT integer kind — 8 bytes under -i8 — so the
+// result type is a template parameter the generator names
+// (`f2c::len_trim<f2c_i8>(s)`), like LEN/NINT/FLOOR/CEILING.
+template<typename R = f2c_i4>
+inline R len_trim(const std::string& s) {
     size_t i = s.size();
     while (i > 0 && s[i-1] == ' ') i--;
-    return i;
+    return static_cast<R>(i);
 }
 
 // ── LEN_TRIM for fstring<N> (free function, matches member) ───
-template<size_t N>
-inline size_t len_trim(const fstring<N>& s) {
-    return s.len_trim();
+template<typename R = f2c_i4, size_t N>
+inline R len_trim(const fstring<N>& s) {
+    return static_cast<R>(s.len_trim());
 }
-inline size_t len_trim(const fstring_dyn& s) {
-    return s.len_trim();
+template<typename R = f2c_i4>
+inline R len_trim(const fstring_dyn& s) {
+    return static_cast<R>(s.len_trim());
 }
-inline size_t len_trim(const fortran_char& s) {
-    return s.len_trim();
+template<typename R = f2c_i4>
+inline R len_trim(const fortran_char& s) {
+    return static_cast<R>(s.len_trim());
 }
 
 // ── ALLOCATED() — Fortran ALLOCATED intrinsic for a deferred-length

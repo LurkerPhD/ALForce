@@ -124,5 +124,8 @@ class TestSpotChecks:
         assert FORTRAN_INTRINSIC_TO_C["REAL"] == "f2c::real"
 
     def test_escape_is_uppercase_forward_consistent(self):
-        # 'LEN_TRIM' is both in the mapping and in INTRINSIC_NAMES
-        assert runtime_name("len_trim") == "f2c::len_trim"
+        # 'LEN_TRIM' is both in the mapping and in INTRINSIC_NAMES, and its
+        # result kind is the file's default INTEGER — the consumer resolves
+        # the {w} placeholder it carries.
+        assert runtime_name("len_trim") == "f2c::len_trim<f2c_i4>"
+        assert runtime_name("len_trim", int_width=8) == "f2c::len_trim<f2c_i8>"

@@ -42,7 +42,7 @@ from src.cpp_ir.cpp_types import (
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
                            F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
-                           complex_ctor_name)
+                           complex_ctor_name, default_real_type_name)
 from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
     is_complex_cpp_type
@@ -365,9 +365,14 @@ class ExprTypeResolutionPass(Pass):
             if lt == "INTEGER":
                 return CppFundamentalType(F2C_INTEGER_CTOR, iw)
             if lt in ("REAL", "DOUBLE"):
-                return CppFundamentalType(
-                    F2C_DOUBLE_CTOR if lt == "DOUBLE" else F2C_REAL_NAME,
-                    rw)
+                # The NAME must match the SIZE: a REAL literal takes the
+                # file's real width, so naming it f2c_r4 while sizing it 8
+                # (under -r8) produced an inconsistent type — the generator
+                # emits the name, so the value was typed 4 bytes where the
+                # file declared 8.
+                name = F2C_DOUBLE_CTOR if lt == "DOUBLE" \
+                    else default_real_type_name(rw)
+                return CppFundamentalType(name, rw)
         if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
             for child in (getattr(expr, 'left', None), getattr(expr, 'right', None),
                           getattr(expr, 'operand', None)):

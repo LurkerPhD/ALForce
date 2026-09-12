@@ -53,6 +53,16 @@ class ModuleUsePass(Pass):
                           "external_module_use", "external_struct_defs",
                           "mixed_build"}
 
+    # The diagnostic collector, created at construction rather than in
+    # ``run`` so a derivation entry point called on its own (the native-module
+    # index, and the unit tests that drive it directly) reports the same way
+    # the pass does instead of raising AttributeError on its failure path.
+    _dc: DiagnosticCollector = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._dc = DiagnosticCollector()
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
         self._dc = DiagnosticCollector()
         # ── Session mode ──

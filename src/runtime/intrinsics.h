@@ -66,6 +66,10 @@ inline f2c_i4 mod_int(f2c_i4 a, f2c_i4 b) {
     if (b == 0) return a;  // Fortran: MOD(a,0) = a (implementation-defined)
     return a % b;
 }
+inline f2c_i8 mod_int(f2c_i8 a, f2c_i8 b) {
+    if (b == 0) return a;
+    return a % b;
+}
 inline f2c_r4 mod_real(f2c_r4 a, f2c_r4 b) {
     if (b == 0.0f) return a;
     return std::fmod(a, b);
@@ -83,10 +87,18 @@ inline f2c_i4 modulo_int(f2c_i4 a, f2c_i4 b) {
     if (r != 0 && ((a < 0) != (b < 0))) r += b;
     return r;
 }
+inline f2c_i8 modulo_int(f2c_i8 a, f2c_i8 b) {
+    if (b == 0) return a;
+    f2c_i8 r = a % b;
+    if (r != 0 && ((a < 0) != (b < 0))) r += b;
+    return r;
+}
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 
 inline f2c_i4 nint(f2c_r4 a)    { return (f2c_i4)(a >= 0 ? a + 0.5f : a - 0.5f); }
+// NINT is the default INTEGER kind, which is 8 bytes under -i8.
+inline f2c_i8 nint64(f2c_r8 a)  { return static_cast<f2c_i8>(a >= 0 ? a + 0.5 : a - 0.5); }
 inline f2c_i4 nint_double(f2c_r8 a) { return (f2c_i4)(a >= 0 ? a + 0.5 : a - 0.5); }
 // NINT(x, KIND) — the KIND selector only chooses INTEGER(KIND); the runtime
 // integer type already matches the file's default INTEGER kind, so accept
@@ -123,6 +135,7 @@ inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
 
 // Generic abs overloads (called by generated code via "f2c::abs")
 inline f2c_i4 abs(f2c_i4 a)    { return abs_int(a); }
+inline f2c_i8 abs(f2c_i8 a)    { return a < 0 ? -a : a; }
 inline f2c_r4    abs(f2c_r4 a)       { return abs_real(a); }
 inline f2c_r8  abs(f2c_r8 a)     { return abs_double(a); }
 inline f2c_r4    abs(const f2c_c8& z)  { return abs_complex(z); }
@@ -149,9 +162,11 @@ inline T _min_variadic(T r, T v, Args... rest) {
 }
 
 inline f2c_i4 max_int(f2c_i4 a, f2c_i4 b)     { return a > b ? a : b; }
+inline f2c_i8 max_int(f2c_i8 a, f2c_i8 b)     { return a > b ? a : b; }
 inline f2c_r4    max_real(f2c_r4 a, f2c_r4 b)          { return a > b ? a : b; }
 inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b)    { return a > b ? a : b; }
 inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b)     { return a < b ? a : b; }
+inline f2c_i8 min_int(f2c_i8 a, f2c_i8 b)     { return a < b ? a : b; }
 inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b)          { return a < b ? a : b; }
 inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b)    { return a < b ? a : b; }
 
@@ -170,7 +185,9 @@ template<typename... Args> inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b, Args...
 // AMAX1(a,b,...) = MAX of reals, returns real (same as AMAX0)
 
 inline f2c_i4 max0(f2c_i4 a, f2c_i4 b)  { return a > b ? a : b; }
+inline f2c_i8 max0(f2c_i8 a, f2c_i8 b)  { return a > b ? a : b; }
 inline f2c_i4 min0(f2c_i4 a, f2c_i4 b)  { return a < b ? a : b; }
+inline f2c_i8 min0(f2c_i8 a, f2c_i8 b)  { return a < b ? a : b; }
 inline f2c_r4    amax0(f2c_r4 a, f2c_r4 b)       { return a > b ? a : b; }
 inline f2c_r4    amin0(f2c_r4 a, f2c_r4 b)       { return a < b ? a : b; }
 inline f2c_r4    amax1(f2c_r4 a, f2c_r4 b)       { return a > b ? a : b; }
@@ -197,6 +214,7 @@ template<typename... Args> inline f2c_r8  dmin1(f2c_r8 a, f2c_r8 b, Args... rest
 // Overloaded dispatcher covering all Fortran argument types
 inline f2c_r8 dble(f2c_r4 a)                { return static_cast<f2c_r8>(a); }
 inline f2c_r8 dble(f2c_i4 a)             { return static_cast<f2c_r8>(a); }
+inline f2c_r8 dble(f2c_i8 a)             { return static_cast<f2c_r8>(a); }
 inline f2c_r8 dble(const f2c_c8& z)      { return z.r; }
 inline f2c_r8 dble(const f2c_c16& z)     { return z.r; }
 // DBLE on an already-double value is a no-op (valid Fortran).
@@ -235,6 +253,10 @@ inline f2c_r8 dimag(const f2c_c16& z) { return z.i; }
 inline f2c_r4   real(f2c_r4 a)              { return a; }
 inline f2c_r8 real(f2c_r8 a)            { return a; }
 inline f2c_r4    real(f2c_i4 a)          { return static_cast<f2c_r4>(a); }
+// The default REAL conversion of the 8-byte INTEGER.  Without it, an
+// f2c_i8 argument is ambiguous: f2c_i4 and f2c_r4 are equally-ranked
+// conversions from a 64-bit integer.
+inline f2c_r8 real(f2c_i8 a)            { return static_cast<f2c_r8>(a); }
 inline f2c_r4   real(const f2c_c8& z)    { return z.r; }
 inline f2c_r8 real(const f2c_c16& z)   { return z.r; }
 
@@ -369,6 +391,7 @@ inline f2c_c16 tanh(const f2c_c16& z) { return ctanh(z); }
 // These are type conversion intrinsics with specific names.
 
 inline f2c_r4    float_int(f2c_i4 i)   { return static_cast<f2c_r4>(i); }
+inline f2c_r8    float_int(f2c_i8 i)   { return static_cast<f2c_r8>(i); }
 inline f2c_i4 ifix(f2c_r4 a)            { return static_cast<f2c_i4>(a); }
 inline f2c_i4 idint(f2c_r8 a)         { return static_cast<f2c_i4>(a); }
 inline f2c_r4    sngl(f2c_r8 a)          { return static_cast<f2c_r4>(a); }
@@ -654,6 +677,30 @@ inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
 inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
     return pow_int(x, m);
 }
+
+// ── Mixed-width exponent overloads ──────────────────────────────
+// A Fortran expression mixes kinds freely: the exponent may be an
+// explicitly-kinded integer (f2c_i8) while the base is the file's default
+// kind (f2c_i4, or f2c_r4 for a real base).  The pairs below were implicit
+// when -i8 made the default INTEGER and INTEGER*8 the same type; now the
+// widths are distinct, so each combination needs its own overload — all of
+// them reduce to the base's own integer-exponent form.
+inline f2c_r4 pow(f2c_r4 x, f2c_i8 m) {
+    return pow_int(x, static_cast<f2c_i4>(m));
+}
+inline f2c_r8 pow(f2c_r8 x, f2c_i8 m) {
+    return pow_int(x, m);
+}
+inline f2c_c8 pow(f2c_c8 x, f2c_i8 m) {
+    return pow_int(x, static_cast<f2c_i4>(m));
+}
+inline f2c_c16 pow(f2c_c16 x, f2c_i8 m) {
+    return pow_int(x, m);
+}
+inline f2c_i4 pow(f2c_i4 x, f2c_i8 m) {
+    return pow_int(x, static_cast<f2c_i4>(m));
+}
+
 
 // ── LOC(x) — address of variable (Cray pointer / LOC() intrinsic) ──
 // Returns f2c_ptr_int (intptr_t) — guaranteed pointer-sized on all platforms.

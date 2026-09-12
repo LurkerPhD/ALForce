@@ -558,6 +558,41 @@ constexpr T imul(T a, T b) {
     return static_cast<T>(static_cast<U>(a) * static_cast<U>(b));
 }
 
+// Mixed-width integer operands.  A Fortran expression may combine the file's
+// default INTEGER (f2c_i4, or f2c_i8 under -i8) with an explicitly-kinded one
+// (``INTEGER*4`` value in an -i8 file, a loop counter, a literal widened by
+// the emitter).  The single-type template above cannot deduce T for such a
+// pair.  Result type follows the WIDER operand — where a Fortran expression
+// mixes kinds, one operand is converted to the other's kind, and the wider
+// one wins for every pair a program can legally write.
+template <typename A, typename B,
+          typename std::enable_if<std::is_integral<A>::value &&
+                                  std::is_integral<B>::value &&
+                                  !std::is_same<A, B>::value, int>::type = 0>
+constexpr auto iadd(A a, B b)
+    -> typename std::common_type<A, B>::type {
+    using T = typename std::common_type<A, B>::type;
+    return iadd<T>(static_cast<T>(a), static_cast<T>(b));
+}
+template <typename A, typename B,
+          typename std::enable_if<std::is_integral<A>::value &&
+                                  std::is_integral<B>::value &&
+                                  !std::is_same<A, B>::value, int>::type = 0>
+constexpr auto isub(A a, B b)
+    -> typename std::common_type<A, B>::type {
+    using T = typename std::common_type<A, B>::type;
+    return isub<T>(static_cast<T>(a), static_cast<T>(b));
+}
+template <typename A, typename B,
+          typename std::enable_if<std::is_integral<A>::value &&
+                                  std::is_integral<B>::value &&
+                                  !std::is_same<A, B>::value, int>::type = 0>
+constexpr auto imul(A a, B b)
+    -> typename std::common_type<A, B>::type {
+    using T = typename std::common_type<A, B>::type;
+    return imul<T>(static_cast<T>(a), static_cast<T>(b));
+}
+
 // ── Hollerith constant helper ──────────────────────────────
 // Packs characters from a string literal into the target type,
 // preserving the bit pattern (as Fortran does).

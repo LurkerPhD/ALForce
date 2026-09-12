@@ -1451,6 +1451,16 @@ inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx)
     }
     return result;
 }
+// An 8-byte index array (the file's default INTEGER under -i8, or an
+// explicit INTEGER*8): same gather, reading the wider index type.
+template<typename T, int N>
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i8, 1>& idx) {
+    arr<T, 1> result(static_cast<int>(idx.size()));
+    for (int i = 1; i <= (int)idx.size(); ++i) {
+        result(i) = a(static_cast<int>(idx(i)));
+    }
+    return result;
+}
 
 // ── Convenience aliases ──
 template<typename T> using arr1d_v2 = arr<T, 1>;

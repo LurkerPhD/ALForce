@@ -24,7 +24,7 @@ from src.hir.nodes import HirSubstringRef
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
-from src.abi.names import default_int_type_name
+from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
 
 
 # ── Sentinel ──────────────────────────────────────────────────────

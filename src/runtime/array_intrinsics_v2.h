@@ -139,6 +139,18 @@ template<int N> inline bool all(const arr<f2c_l4, N>& a) {
 template<int N> inline f2c_i4 count(const arr<f2c_l4, N>& a) {
     f2c_i4 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
 }
+// 8-byte LOGICAL: the file's default LOGICAL under -i8, or an explicit
+// LOGICAL*8.  A separate overload because f2c_l8 is a distinct type from
+// f2c_l4 (and from f2c_l1/f2c_l2, which alias the integers).
+template<int N> inline bool any(const arr<f2c_l8, N>& a) {
+    for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) return true; return false;
+}
+template<int N> inline bool all(const arr<f2c_l8, N>& a) {
+    for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
+}
+template<int N> inline f2c_i8 count(const arr<f2c_l8, N>& a) {
+    f2c_i8 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
+}
 
 // ── CSHIFT (circular shift) ─────────────────────────────────────
 // No-DIM form (Fortran default DIM=1): legal for any rank.

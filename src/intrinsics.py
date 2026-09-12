@@ -117,11 +117,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "MODULO": "f2c::modulo_int",
     "AMOD":   "std::fmod",
     "DMOD":   "std::fmod",
-    "INT":    "static_cast<f2c_integer>",
-    "IFIX":   "static_cast<f2c_integer>",
-    "IDINT":  "static_cast<f2c_integer>",
+    # {w} = the file's INTEGER width, resolved by the consumer.
+    "INT":    "static_cast<f2c_i{w}>",
+    "IFIX":   "static_cast<f2c_i{w}>",
+    "IDINT":  "static_cast<f2c_i{w}>",
     "REAL":   "f2c::real",
-    "FLOAT":  "static_cast<f2c_real>",
+    "FLOAT":  "static_cast<f2c_r{w}>",
     "DBLE":   "f2c::dble",
     "DREAL":  "f2c::dreal",
     "DFLOAT": "static_cast<double>",
@@ -430,14 +431,26 @@ def intrinsic_module_entity(fortran_name: str) -> bool:
             or intrinsic_module_constant_ref(fortran_name) is not None)
 
 
-def runtime_name(fortran_name: str) -> str:
+def runtime_name(fortran_name: str, int_width: int = 4,
+                 real_width: int = 4) -> str:
     """Return the C++ runtime function name for a Fortran intrinsic.
 
     Args:
         fortran_name: The Fortran intrinsic name (case-insensitive).
+        int_width: The file's INTEGER width — a kind-less conversion
+            intrinsic (``INT(x)``, ``FLOAT(x)``) stores through the default
+            kind, whose name is the explicit width (``f2c_i4`` / ``f2c_i8``).
+        real_width: The file's REAL width, for the same reason.
 
     Returns:
         The C++ runtime function name (e.g. "f2c::abs", "std::sqrt"),
         or the original name if not found in the table.
     """
-    return FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)
+    name = FORTRAN_INTRINSIC_TO_C.get(fortran_name.upper(), fortran_name)
+    if "{w}" not in name:
+        return name
+    # A conversion intrinsic's target type is the DEFAULT kind, so it follows
+    # the flag that sets that kind — resolved here rather than left to a
+    # build-time macro the runtime would have to consult.
+    width = int_width if "f2c_i" in name else real_width
+    return name.replace("{w}", str(width))

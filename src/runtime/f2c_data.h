@@ -5,12 +5,12 @@
 // any executable statements. Variables retain values across calls.
 //
 // Usage in generated C++:
-//   static f2c::data_var<f2c_integer> num = 7;  // DATA num /7/
+//   static f2c::data_var<f2c_i4> num = 7;  // DATA num /7/
 //   write(6, *) num;   // uses implicit conversion
 //   num = num + 1;     // regular assignment
 //
 // Multi-value array initialization:
-//   static f2c::data_arr<f2c_integer, 3> arr = {1, 2, 3};
+//   static f2c::data_arr<f2c_i4, 3> arr = {1, 2, 3};
 // ═══════════════════════════════════════════════════════════════
 #pragma once
 #include <cstddef>
@@ -29,7 +29,7 @@ struct data_var {
     data_var() : val{} {}
     data_var(T v) : val(v) {}
     // Template constructor accepts any type convertible to T
-    // (needed when T is f2c_logical (struct) and value is int)
+    // (needed when T is f2c_l4 (struct) and value is int)
     template<typename U, typename = std::enable_if_t<!std::is_same_v<std::decay_t<U>, data_var> && std::is_constructible_v<T, U>>>
     data_var(U&& v) : val(std::forward<U>(v)) {}
     data_var& operator=(T v) { val = v; return *this; }
@@ -37,7 +37,7 @@ struct data_var {
     // Implicit conversion for read access
     operator T&() { return val; }
     operator const T&() const { return val; }
-    // bool conversion for use in if/while conditions (T = f2c_logical)
+    // bool conversion for use in if/while conditions (T = f2c_l4)
     explicit operator bool() const { return static_cast<bool>(val); }
 
     // Assignment through the wrapper
@@ -63,21 +63,21 @@ struct data_var {
     bool operator>=(const T& v) const { return val >= v; }
 };
 
-// ── Logical operators for data_var<f2c_logical> ──────────────────
-// f2c_logical's friend operators take f2c_logical by value. When
-// data_var<f2c_logical> is used with || or &&, the implicit conversion
+// ── Logical operators for data_var<f2c_l4> ──────────────────
+// f2c_l4's friend operators take f2c_l4 by value. When
+// data_var<f2c_l4> is used with || or &&, the implicit conversion
 // via operator T&() followed by explicit operator bool() creates
 // ambiguity with built-in operator||(bool, bool). These overloads
 // resolve by taking data_var directly and converting via const T&.
 
 template<typename T>
-inline f2c_logical operator||(const data_var<T>& a, const data_var<T>& b) {
+inline f2c_l4 operator||(const data_var<T>& a, const data_var<T>& b) {
     const T& av = a; const T& bv = b;
     return av || bv;
 }
 
 template<typename T>
-inline f2c_logical operator&&(const data_var<T>& a, const data_var<T>& b) {
+inline f2c_l4 operator&&(const data_var<T>& a, const data_var<T>& b) {
     const T& av = a; const T& bv = b;
     return av && bv;
 }

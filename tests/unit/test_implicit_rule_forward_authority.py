@@ -19,7 +19,7 @@ disagreement itself is the regression.
 Also pins the COMMON-member ``TYPE*N`` mapping (``common_lowering``) against
 the ``fortran_scalar_cpp_name``/``fortran_scalar_size`` authorities: the
 hand-written table it replaced mislabelled INTEGER*1/INTEGER*16 as
-``f2c_integer``, REAL*16 as ``f2c_r4``, LOGICAL*8 as ``f2c_logical`` and
+``f2c_i4``, REAL*16 as ``f2c_r4``, LOGICAL*8 as ``f2c_l4`` and
 COMPLEX*32 as ``f2c_c8``.
 """
 
@@ -122,8 +122,8 @@ class TestAuthority:
             assert t.name == name, (rule, flags)
 
     @pytest.mark.parametrize("flags,bare_int,bare_real", [
-        (TypeMappingFlags(int_width=4, real_width=4), "f2c_integer", "f2c_real"),
-        (TypeMappingFlags(int_width=8, real_width=8), "f2c_integer", "f2c_real"),
+        (TypeMappingFlags(int_width=4, real_width=4), "f2c_i4", "f2c_r4"),
+        (TypeMappingFlags(int_width=8, real_width=8), "f2c_i8", "f2c_r8"),
     ])
     def test_bare_rules_follow_the_flags(self, flags, bare_int, bare_real):
         assert fortran_rule_to_cpp_type(("INTEGER", 0), flags).name == bare_int
@@ -135,24 +135,29 @@ class TestAuthority:
         assert fortran_rule_to_cpp_type(("LOGICAL", 0), flags).size \
             == flags.int_width
 
-    def test_default_width_kind_keeps_the_plain_ctor_spelling(self):
-        """``INTEGER*4`` under -i4 / ``REAL*8`` under -r8 are the default kind.
+    def test_default_width_kind_names_its_own_width(self):
+        """An explicit kind that IS the default names that width explicitly.
 
-        Same underlying type as ``f2c_i4`` / ``f2c_r8``; the plain spelling
-        preserves the historical "default kind" identity of implicit types.
+        ``INTEGER*4`` under -i4 is the same C++ type as the bare ``INTEGER``
+        there, but its name is still the width it declares — the historical
+        "default kind keeps the plain spelling" identity is gone, because a
+        plain spelling is exactly what a build-time macro used to decide.
         """
         f_i4 = TypeMappingFlags(int_width=4, real_width=4)
-        assert fortran_rule_to_cpp_type(("INTEGER", 4), f_i4).name == "f2c_integer"
-        assert fortran_rule_to_cpp_type(("REAL", 4), f_i4).name == "f2c_real"
+        assert fortran_rule_to_cpp_type(("INTEGER", 4), f_i4).name == "f2c_i4"
+        assert fortran_rule_to_cpp_type(("REAL", 4), f_i4).name == "f2c_r4"
+        # REAL*8 is 8 bytes whatever the -r8 flag says, and now says so.
         f_r8 = TypeMappingFlags(int_width=4, real_width=8)
-        assert fortran_rule_to_cpp_type(("REAL", 8), f_r8).name == "f2c_real"
+        assert fortran_rule_to_cpp_type(("REAL", 8), f_r8).name == "f2c_r8"
         assert fortran_rule_to_cpp_type(("REAL", 8), f_r8).size == 8
+        f_r4 = TypeMappingFlags(int_width=4, real_width=4)
+        assert fortran_rule_to_cpp_type(("REAL", 8), f_r4).name == "f2c_r8"
 
     def test_bare_string_and_list_rule_shapes(self):
         """The historical bare-string and JSON list forms are accepted."""
         f = TypeMappingFlags(int_width=4, real_width=4)
-        assert fortran_rule_to_cpp_type("INTEGER", f).name == "f2c_integer"
-        assert fortran_rule_to_cpp_type("REAL", f).name == "f2c_real"
+        assert fortran_rule_to_cpp_type("INTEGER", f).name == "f2c_i4"
+        assert fortran_rule_to_cpp_type("REAL", f).name == "f2c_r4"
         assert fortran_rule_to_cpp_type(["REAL", 8], f).name == "f2c_r8"
         assert fortran_rule_to_cpp_type(("DOUBLE PRECISION", 0), f).name \
             == "f2c_r8"
@@ -201,7 +206,7 @@ class TestCommonMemberKindedType:
         ("REAL*16", "f2c_r16", 16),
         ("LOGICAL*1", "f2c_l1", 1),
         ("LOGICAL*2", "f2c_l2", 2),
-        ("LOGICAL*4", "f2c_logical", 4),
+        ("LOGICAL*4", "f2c_l4", 4),
         ("LOGICAL*8", "f2c_l8", 8),
         ("LOGICAL*16", "f2c_l16", 16),
         ("COMPLEX*8", "f2c_c8", 8),

@@ -23,16 +23,16 @@ namespace f2c {
 // Fortran: SIGN(-3.0, 2.0) = 3.0
 
 inline f2c_r8 sign_double(f2c_r8 a, f2c_r8 b) { return b >= 0 ? std::fabs(a) : -std::fabs(a); }
-inline f2c_integer sign_int  (f2c_integer a, f2c_integer b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
+inline f2c_i4 sign_int  (f2c_i4 a, f2c_i4 b) { return b >= 0 ? std::abs(a) : -std::abs(a); }
 
 // ── SIGN(a, b) — generic overload for Fortran's generic SIGN ───
 // Fortran SIGN is a GENERIC intrinsic: its result type follows the
-// operand type (REAL*4 → f2c_real, REAL*8 → f2c_r8, INTEGER →
-// f2c_integer).  The table maps SIGN to this name; this template is
+// operand type (REAL*4 → f2c_r4, REAL*8 → f2c_r8, INTEGER →
+// f2c_i4).  The table maps SIGN to this name; this template is
 // the only overload-set member named "sign", so a qualified call
 // ``f2c::sign(...)`` instantiates it with the operands' exact type
-// and keeps their precision (also under F2C_REAL_IS_DOUBLE, where
-// f2c_real == f2c_r8).  The concrete f2c::sign_double /
+// and keeps their precision (f2c_r4 and f2c_r8 are always distinct
+// types).  The concrete f2c::sign_double /
 // sign_int functions back the DSIGN/ISIGN-specific table entries;
 // they are NOT candidates for f2c::sign() because a name-qualified
 // call only considers the function named "sign".  The former
@@ -46,7 +46,7 @@ inline typename std::decay<A>::type sign(A a, B b) {
     // mixed-kind literal (SIGN(1.0, x) with x COMMON) binds: common_ref's
     // operator T& converts in the body.  The result type follows the FIRST
     // operand's scalar kind, matching Fortran's generic SIGN result rule.
-    // Same-kind calls (SIGN(a,a), both f2c_real) still deduce A==B and
+    // Same-kind calls (SIGN(a,a), both f2c_r4) still deduce A==B and
     // behave exactly as the old single-T template.
     using T = typename std::decay<A>::type;
     T av = static_cast<T>(a);
@@ -56,17 +56,17 @@ inline typename std::decay<A>::type sign(A a, B b) {
 
 // ── DIM(a, b) — positive difference max(a-b, 0) ───────────────
 
-inline f2c_real    dim_real  (f2c_real a, f2c_real b)     { return a > b ? a - b : 0.0f; }
+inline f2c_r4    dim_real  (f2c_r4 a, f2c_r4 b)     { return a > b ? a - b : 0.0f; }
 inline f2c_r8  dim_double(f2c_r8 a, f2c_r8 b) { return a > b ? a - b : 0.0; }
-inline f2c_integer dim_int   (f2c_integer a, f2c_integer b) { return a > b ? a - b : 0; }
+inline f2c_i4 dim_int   (f2c_i4 a, f2c_i4 b) { return a > b ? a - b : 0; }
 
 // ── MOD(a, b) — remainder (a - int(a/b)*b) ────────────────────
 
-inline f2c_integer mod_int(f2c_integer a, f2c_integer b) {
+inline f2c_i4 mod_int(f2c_i4 a, f2c_i4 b) {
     if (b == 0) return a;  // Fortran: MOD(a,0) = a (implementation-defined)
     return a % b;
 }
-inline f2c_real mod_real(f2c_real a, f2c_real b) {
+inline f2c_r4 mod_real(f2c_r4 a, f2c_r4 b) {
     if (b == 0.0f) return a;
     return std::fmod(a, b);
 }
@@ -77,48 +77,44 @@ inline f2c_r8 mod_double(f2c_r8 a, f2c_r8 b) {
 
 // ── MODULO(a, b) — mathematical modulo (always positive) ──────
 
-inline f2c_integer modulo_int(f2c_integer a, f2c_integer b) {
+inline f2c_i4 modulo_int(f2c_i4 a, f2c_i4 b) {
     if (b == 0) return a;
-    f2c_integer r = a % b;
+    f2c_i4 r = a % b;
     if (r != 0 && ((a < 0) != (b < 0))) r += b;
     return r;
 }
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 
-inline f2c_integer nint(f2c_real a)    { return (f2c_integer)(a >= 0 ? a + 0.5f : a - 0.5f); }
-inline f2c_integer nint_double(f2c_r8 a) { return (f2c_integer)(a >= 0 ? a + 0.5 : a - 0.5); }
+inline f2c_i4 nint(f2c_r4 a)    { return (f2c_i4)(a >= 0 ? a + 0.5f : a - 0.5f); }
+inline f2c_i4 nint_double(f2c_r8 a) { return (f2c_i4)(a >= 0 ? a + 0.5 : a - 0.5); }
 // NINT(x, KIND) — the KIND selector only chooses INTEGER(KIND); the runtime
 // integer type already matches the file's default INTEGER kind, so accept
 // (and ignore) the selector the way REAL(A, KIND) does.  This keeps the
 // generated call shape identical to the Fortran source.
-inline f2c_integer nint(f2c_real a, int)        { return nint(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
-inline f2c_integer nint(f2c_r8 a, int)      { return nint_double(a); }
-#endif
+inline f2c_i4 nint(f2c_r4 a, int)        { return nint(a); }
+inline f2c_i4 nint(f2c_r8 a, int)      { return nint_double(a); }
 
 // ── AINT(x [, kind]) — truncation toward zero (returns real) ──
 
-inline f2c_real   aint_real  (f2c_real a)   { return std::trunc(a); }
+inline f2c_r4   aint_real  (f2c_r4 a)   { return std::trunc(a); }
 inline f2c_r8 aint_double(f2c_r8 a) { return std::trunc(a); }
 
 // ── ANINT(x [, kind]) — nearest integer (returns real) ────────
 
-inline f2c_real   anint_real  (f2c_real a)   { return std::round(a); }
+inline f2c_r4   anint_real  (f2c_r4 a)   { return std::round(a); }
 inline f2c_r8 anint_double(f2c_r8 a) { return std::round(a); }
 
 // Generic anint overloads (called by generated code via "f2c::anint")
-inline f2c_real   anint(f2c_real a)         { return anint_real(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4   anint(f2c_r4 a)         { return anint_real(a); }
 inline f2c_r8 anint(f2c_r8 a)       { return anint_double(a); }
-#endif
 
 // ── ABS(x) — absolute value ────────────────────────────────────
 
-inline f2c_real    abs_real   (f2c_real a)    { return std::fabs(a); }
+inline f2c_r4    abs_real   (f2c_r4 a)    { return std::fabs(a); }
 inline f2c_r8  abs_double (f2c_r8 a)  { return std::fabs(a); }
-inline f2c_integer abs_int    (f2c_integer a)  { return std::abs(a); }
-inline f2c_real    abs_complex(const f2c_c8& z) {
+inline f2c_i4 abs_int    (f2c_i4 a)  { return std::abs(a); }
+inline f2c_r4    abs_complex(const f2c_c8& z) {
     return std::sqrt(z.r * z.r + z.i * z.i);
 }
 inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
@@ -126,12 +122,10 @@ inline f2c_r8  abs_dcomplex(const f2c_c16& z) {
 }
 
 // Generic abs overloads (called by generated code via "f2c::abs")
-inline f2c_integer abs(f2c_integer a)    { return abs_int(a); }
-inline f2c_real    abs(f2c_real a)       { return abs_real(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_i4 abs(f2c_i4 a)    { return abs_int(a); }
+inline f2c_r4    abs(f2c_r4 a)       { return abs_real(a); }
 inline f2c_r8  abs(f2c_r8 a)     { return abs_double(a); }
-#endif
-inline f2c_real    abs(const f2c_c8& z)  { return abs_complex(z); }
+inline f2c_r4    abs(const f2c_c8& z)  { return abs_complex(z); }
 inline f2c_r8  abs(const f2c_c16& z) { return abs_dcomplex(z); }
 
 // ── MAX / MIN (varargs-like via overloads) ─────────────────────
@@ -154,19 +148,19 @@ inline T _min_variadic(T r, T v, Args... rest) {
     return result;
 }
 
-inline f2c_integer max_int(f2c_integer a, f2c_integer b)     { return a > b ? a : b; }
-inline f2c_real    max_real(f2c_real a, f2c_real b)          { return a > b ? a : b; }
+inline f2c_i4 max_int(f2c_i4 a, f2c_i4 b)     { return a > b ? a : b; }
+inline f2c_r4    max_real(f2c_r4 a, f2c_r4 b)          { return a > b ? a : b; }
 inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b)    { return a > b ? a : b; }
-inline f2c_integer min_int(f2c_integer a, f2c_integer b)     { return a < b ? a : b; }
-inline f2c_real    min_real(f2c_real a, f2c_real b)          { return a < b ? a : b; }
+inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b)     { return a < b ? a : b; }
+inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b)          { return a < b ? a : b; }
 inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b)    { return a < b ? a : b; }
 
 // Variadic 3+ arg overloads
-template<typename... Args> inline f2c_integer max_int(f2c_integer a, f2c_integer b, Args... rest) { return _max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    max_real(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 max_int(f2c_i4 a, f2c_i4 b, Args... rest) { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    max_real(f2c_r4 a, f2c_r4 b, Args... rest)      { return _max_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b, Args... rest){ return _max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_integer min_int(f2c_integer a, f2c_integer b, Args... rest) { return _min_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    min_real(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b, Args... rest) { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b, Args... rest)      { return _min_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b, Args... rest){ return _min_variadic(a, b, rest...); }
 
 // ── MAX0, MIN0, MAX1, MIN1 etc. (F77 type-specific variants) ──
@@ -175,53 +169,51 @@ template<typename... Args> inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b, Args...
 // MAX1(a,b,...) = MAX of reals, returns integer (truncated)
 // AMAX1(a,b,...) = MAX of reals, returns real (same as AMAX0)
 
-inline f2c_integer max0(f2c_integer a, f2c_integer b)  { return a > b ? a : b; }
-inline f2c_integer min0(f2c_integer a, f2c_integer b)  { return a < b ? a : b; }
-inline f2c_real    amax0(f2c_real a, f2c_real b)       { return a > b ? a : b; }
-inline f2c_real    amin0(f2c_real a, f2c_real b)       { return a < b ? a : b; }
-inline f2c_real    amax1(f2c_real a, f2c_real b)       { return a > b ? a : b; }
-inline f2c_real    amin1(f2c_real a, f2c_real b)       { return a < b ? a : b; }
-inline f2c_integer max1(f2c_real a, f2c_real b)        { return (f2c_integer)(a > b ? a : b); }
-inline f2c_integer min1(f2c_real a, f2c_real b)        { return (f2c_integer)(a < b ? a : b); }
+inline f2c_i4 max0(f2c_i4 a, f2c_i4 b)  { return a > b ? a : b; }
+inline f2c_i4 min0(f2c_i4 a, f2c_i4 b)  { return a < b ? a : b; }
+inline f2c_r4    amax0(f2c_r4 a, f2c_r4 b)       { return a > b ? a : b; }
+inline f2c_r4    amin0(f2c_r4 a, f2c_r4 b)       { return a < b ? a : b; }
+inline f2c_r4    amax1(f2c_r4 a, f2c_r4 b)       { return a > b ? a : b; }
+inline f2c_r4    amin1(f2c_r4 a, f2c_r4 b)       { return a < b ? a : b; }
+inline f2c_i4 max1(f2c_r4 a, f2c_r4 b)        { return (f2c_i4)(a > b ? a : b); }
+inline f2c_i4 min1(f2c_r4 a, f2c_r4 b)        { return (f2c_i4)(a < b ? a : b); }
 inline f2c_r8  dmax1(f2c_r8 a, f2c_r8 b)   { return a > b ? a : b; }
 inline f2c_r8  dmin1(f2c_r8 a, f2c_r8 b)   { return a < b ? a : b; }
 
 // Variadic 3+ arg overloads for F77 variants
-template<typename... Args> inline f2c_integer max0(f2c_integer a, f2c_integer b, Args... rest) { return _max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_integer min0(f2c_integer a, f2c_integer b, Args... rest) { return _min_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    amax0(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    amin0(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    amax1(f2c_real a, f2c_real b, Args... rest)      { return _max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_real    amin1(f2c_real a, f2c_real b, Args... rest)      { return _min_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_integer max1(f2c_real a, f2c_real b, Args... rest)       { return (f2c_integer)_max_variadic(a, b, rest...); }
-template<typename... Args> inline f2c_integer min1(f2c_real a, f2c_real b, Args... rest)       { return (f2c_integer)_min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 max0(f2c_i4 a, f2c_i4 b, Args... rest) { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 min0(f2c_i4 a, f2c_i4 b, Args... rest) { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    amax0(f2c_r4 a, f2c_r4 b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    amin0(f2c_r4 a, f2c_r4 b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    amax1(f2c_r4 a, f2c_r4 b, Args... rest)      { return _max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_r4    amin1(f2c_r4 a, f2c_r4 b, Args... rest)      { return _min_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 max1(f2c_r4 a, f2c_r4 b, Args... rest)       { return (f2c_i4)_max_variadic(a, b, rest...); }
+template<typename... Args> inline f2c_i4 min1(f2c_r4 a, f2c_r4 b, Args... rest)       { return (f2c_i4)_min_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r8  dmax1(f2c_r8 a, f2c_r8 b, Args... rest)  { return _max_variadic(a, b, rest...); }
 template<typename... Args> inline f2c_r8  dmin1(f2c_r8 a, f2c_r8 b, Args... rest)  { return _min_variadic(a, b, rest...); }
 
 // ── DBLE(x) — convert to double precision ──────────────────────
 
 // Overloaded dispatcher covering all Fortran argument types
-inline f2c_r8 dble(f2c_real a)                { return static_cast<f2c_r8>(a); }
-inline f2c_r8 dble(f2c_integer a)             { return static_cast<f2c_r8>(a); }
+inline f2c_r8 dble(f2c_r4 a)                { return static_cast<f2c_r8>(a); }
+inline f2c_r8 dble(f2c_i4 a)             { return static_cast<f2c_r8>(a); }
 inline f2c_r8 dble(const f2c_c8& z)      { return z.r; }
 inline f2c_r8 dble(const f2c_c16& z)     { return z.r; }
 // DBLE on an already-double value is a no-op (valid Fortran).
-// Only provided when f2c_real is NOT double (default mode), otherwise
-// double → f2c_real (=double) and double → f2c_integer are equally
+// Only provided when f2c_r4 is NOT double (default mode), otherwise
+// double → f2c_r4 (=double) and double → f2c_i4 are equally
 // viable conversions causing ambiguous overload.
-#if !defined(F2C_REAL_IS_DOUBLE)
 inline f2c_r8 dble(f2c_r8 a)              { return a; }
-#endif
 
 // Separate non-overloaded variants (used by generated code when function name is known)
-inline f2c_r8 dble_real(f2c_real a)       { return static_cast<f2c_r8>(a); }
-inline f2c_r8 dble_int(f2c_integer a)      { return static_cast<f2c_r8>(a); }
+inline f2c_r8 dble_real(f2c_r4 a)       { return static_cast<f2c_r8>(a); }
+inline f2c_r8 dble_int(f2c_i4 a)      { return static_cast<f2c_r8>(a); }
 inline f2c_r8 dble_complex(const f2c_c8& z) { return static_cast<f2c_r8>(z.r); }
 
 // ── CMPLX / DCMPLX — construct complex ─────────────────────────
 
-inline f2c_c8  cmplx_real(f2c_real r, f2c_real i = 0)  { return {static_cast<f2c_r4>(r), static_cast<f2c_r4>(i)}; }
-inline f2c_c8  cmplx_float(f2c_real r, f2c_real i = 0) { return {static_cast<f2c_r4>(r), static_cast<f2c_r4>(i)}; }
+inline f2c_c8  cmplx_real(f2c_r4 r, f2c_r4 i = 0)  { return {static_cast<f2c_r4>(r), static_cast<f2c_r4>(i)}; }
+inline f2c_c8  cmplx_float(f2c_r4 r, f2c_r4 i = 0) { return {static_cast<f2c_r4>(r), static_cast<f2c_r4>(i)}; }
 inline f2c_c16 dcmplx(f2c_r8 r, f2c_r8 i = 0)  { return {r, i}; }
 inline f2c_c16 cmplx_double(f2c_r8 r, f2c_r8 i = 0) { return {r, i}; }
 
@@ -233,28 +225,26 @@ inline f2c_c16 dconjg(const f2c_c16& z) { return {z.r, -z.i}; }
 
 // ── AIMAG — imaginary part ─────────────────────────────────────
 
-inline f2c_real   aimag(const f2c_c8& z)  { return z.i; }
+inline f2c_r4   aimag(const f2c_c8& z)  { return z.i; }
 inline f2c_r8 aimag(const f2c_c16& z) { return z.i; }
 inline f2c_r8 dimag(const f2c_c16& z) { return z.i; }
 
 // ── REAL — extract real part (generic, for complex→real) ──────
 // Covers all Fortran REAL() use cases: scalar conversion and complex real-part extraction.
 
-inline f2c_real   real(f2c_real a)              { return a; }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4   real(f2c_r4 a)              { return a; }
 inline f2c_r8 real(f2c_r8 a)            { return a; }
-#endif
-inline f2c_real    real(f2c_integer a)          { return static_cast<f2c_real>(a); }
-inline f2c_real   real(const f2c_c8& z)    { return z.r; }
+inline f2c_r4    real(f2c_i4 a)          { return static_cast<f2c_r4>(a); }
+inline f2c_r4   real(const f2c_c8& z)    { return z.r; }
 inline f2c_r8 real(const f2c_c16& z)   { return z.r; }
 
-inline f2c_real   real_complex(const f2c_c8& z)  { return z.r; }
+inline f2c_r4   real_complex(const f2c_c8& z)  { return z.r; }
 inline f2c_r8 dreal(const f2c_c8& z)         { return z.r; }
 inline f2c_r8 dreal(const f2c_c16& z)        { return z.r; }
 
 // ── CEILING / FLOOR — integer-returning ───────────────────────
 
-inline f2c_integer ceiling(f2c_real x)   { return static_cast<f2c_integer>(std::ceil(x)); }
+inline f2c_i4 ceiling(f2c_r4 x)   { return static_cast<f2c_i4>(std::ceil(x)); }
 
 // gfortran's FLOOR emits truncation (cvttsd2si) followed by a decrement
 // when the comparison "x < (double)t" is taken; comisd reports unordered
@@ -265,14 +255,14 @@ inline f2c_integer ceiling(f2c_real x)   { return static_cast<f2c_integer>(std::
 // plain cast yields.  `!(x >= t)` is the C++ spelling of that unordered
 // comparison (`x < t` alone is false for NaN).  ifort leaves every
 // non-finite input at INT_MIN — exactly what the #else branch produces.
-inline f2c_integer floor(f2c_real x) {
+inline f2c_i4 floor(f2c_r4 x) {
 #ifdef F2C_COMPILER_GFORTRAN
-    f2c_integer t = static_cast<f2c_integer>(x);
-    if (!(x >= static_cast<f2c_real>(t)))
-        t = static_cast<f2c_integer>(static_cast<std::uint64_t>(t) - 1);
+    f2c_i4 t = static_cast<f2c_i4>(x);
+    if (!(x >= static_cast<f2c_r4>(t)))
+        t = static_cast<f2c_i4>(static_cast<std::uint64_t>(t) - 1);
     return t;
 #else
-    return static_cast<f2c_integer>(std::floor(x));
+    return static_cast<f2c_i4>(std::floor(x));
 #endif
 }
 
@@ -280,35 +270,35 @@ inline f2c_integer floor(f2c_real x) {
 // (Thin wrappers — C standard library already provides these,
 //  but explicit wrappers help with type deduction in generated code)
 
-inline f2c_real   exp_real  (f2c_real a)   { return std::exp(a); }
+inline f2c_r4   exp_real  (f2c_r4 a)   { return std::exp(a); }
 inline f2c_r8 exp_double(f2c_r8 a) { return std::exp(a); }
 
-inline f2c_real   log_real  (f2c_real a)   { return std::log(a); }
+inline f2c_r4   log_real  (f2c_r4 a)   { return std::log(a); }
 inline f2c_r8 log_double(f2c_r8 a) { return std::log(a); }
 
-inline f2c_real   log10_real  (f2c_real a)   { return std::log10(a); }
+inline f2c_r4   log10_real  (f2c_r4 a)   { return std::log10(a); }
 inline f2c_r8 log10_double(f2c_r8 a) { return std::log10(a); }
 
-inline f2c_real   sqrt_real  (f2c_real a)   { return std::sqrt(a); }
+inline f2c_r4   sqrt_real  (f2c_r4 a)   { return std::sqrt(a); }
 inline f2c_r8 sqrt_double(f2c_r8 a) { return std::sqrt(a); }
 
 // ── Trigonometry ───────────────────────────────────────────────
 
-inline f2c_real   sin_real  (f2c_real a)   { return std::sin(a); }
+inline f2c_r4   sin_real  (f2c_r4 a)   { return std::sin(a); }
 inline f2c_r8 sin_double(f2c_r8 a) { return std::sin(a); }
-inline f2c_real   cos_real  (f2c_real a)   { return std::cos(a); }
+inline f2c_r4   cos_real  (f2c_r4 a)   { return std::cos(a); }
 inline f2c_r8 cos_double(f2c_r8 a) { return std::cos(a); }
-inline f2c_real   tan_real  (f2c_real a)   { return std::tan(a); }
+inline f2c_r4   tan_real  (f2c_r4 a)   { return std::tan(a); }
 inline f2c_r8 tan_double(f2c_r8 a) { return std::tan(a); }
 
-inline f2c_real   asin_real  (f2c_real a)   { return std::asin(a); }
+inline f2c_r4   asin_real  (f2c_r4 a)   { return std::asin(a); }
 inline f2c_r8 asin_double(f2c_r8 a) { return std::asin(a); }
-inline f2c_real   acos_real  (f2c_real a)   { return std::acos(a); }
+inline f2c_r4   acos_real  (f2c_r4 a)   { return std::acos(a); }
 inline f2c_r8 acos_double(f2c_r8 a) { return std::acos(a); }
 
-inline f2c_real   atan_real  (f2c_real a)   { return std::atan(a); }
+inline f2c_r4   atan_real  (f2c_r4 a)   { return std::atan(a); }
 inline f2c_r8 atan_double(f2c_r8 a) { return std::atan(a); }
-inline f2c_real   atan2_real (f2c_real y, f2c_real x)   { return std::atan2(y, x); }
+inline f2c_r4   atan2_real (f2c_r4 y, f2c_r4 x)   { return std::atan2(y, x); }
 inline f2c_r8 atan2_double(f2c_r8 y, f2c_r8 x) { return std::atan2(y, x); }
 
 // Generic atan2 overloads (called by generated code via "f2c::atan2").
@@ -316,23 +306,21 @@ inline f2c_r8 atan2_double(f2c_r8 y, f2c_r8 x) { return std::atan2(y, x); }
 // follows the argument kind, so the overload set dispatches to the specific
 // version instead of truncating double arguments to float (gap_atan2_real8
 // _precision).  Same pattern as the f2c::abs / f2c::anint overload sets.
-inline f2c_real   atan2(f2c_real y, f2c_real x)   { return atan2_real(y, x); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4   atan2(f2c_r4 y, f2c_r4 x)   { return atan2_real(y, x); }
 inline f2c_r8 atan2(f2c_r8 y, f2c_r8 x) { return atan2_double(y, x); }
-#endif
 
-inline f2c_real   sinh_real  (f2c_real a)   { return std::sinh(a); }
+inline f2c_r4   sinh_real  (f2c_r4 a)   { return std::sinh(a); }
 inline f2c_r8 sinh_double(f2c_r8 a) { return std::sinh(a); }
-inline f2c_real   cosh_real  (f2c_real a)   { return std::cosh(a); }
+inline f2c_r4   cosh_real  (f2c_r4 a)   { return std::cosh(a); }
 inline f2c_r8 cosh_double(f2c_r8 a) { return std::cosh(a); }
-inline f2c_real   tanh_real  (f2c_real a)   { return std::tanh(a); }
+inline f2c_r4   tanh_real  (f2c_r4 a)   { return std::tanh(a); }
 inline f2c_r8 tanh_double(f2c_r8 a) { return std::tanh(a); }
 
 // ── Complex hyperbolic (COSH, SINH, TANH) ───────────────────────
 // Generic f2c::cosh, f2c::sinh, f2c::tanh dispatch for real/double/complex.
 
 inline f2c_c8 ccosh(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::cosh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -342,7 +330,7 @@ inline f2c_c16 ccosh(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 csinh(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::sinh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -352,7 +340,7 @@ inline f2c_c16 csinh(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 ctanh(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::tanh(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -362,43 +350,37 @@ inline f2c_c16 ctanh(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 
-inline f2c_real    cosh(f2c_real a)             { return std::cosh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4    cosh(f2c_r4 a)             { return std::cosh(a); }
 inline f2c_r8  cosh(f2c_r8 a)           { return std::cosh(a); }
-#endif
 inline f2c_c8 cosh(const f2c_c8& z)   { return ccosh(z); }
 inline f2c_c16 cosh(const f2c_c16& z) { return ccosh(z); }
 
-inline f2c_real    sinh(f2c_real a)             { return std::sinh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4    sinh(f2c_r4 a)             { return std::sinh(a); }
 inline f2c_r8  sinh(f2c_r8 a)           { return std::sinh(a); }
-#endif
 inline f2c_c8 sinh(const f2c_c8& z)   { return csinh(z); }
 inline f2c_c16 sinh(const f2c_c16& z) { return csinh(z); }
 
-inline f2c_real    tanh(f2c_real a)             { return std::tanh(a); }
-#if !defined(F2C_REAL_IS_DOUBLE)
+inline f2c_r4    tanh(f2c_r4 a)             { return std::tanh(a); }
 inline f2c_r8  tanh(f2c_r8 a)           { return std::tanh(a); }
-#endif
 inline f2c_c8 tanh(const f2c_c8& z)   { return ctanh(z); }
 inline f2c_c16 tanh(const f2c_c16& z) { return ctanh(z); }
 
 // ── FLOAT / IFIX / IDINT / SNGL / REAL / INT etc. (F77) ───────
 // These are type conversion intrinsics with specific names.
 
-inline f2c_real    float_int(f2c_integer i)   { return static_cast<f2c_real>(i); }
-inline f2c_integer ifix(f2c_real a)            { return static_cast<f2c_integer>(a); }
-inline f2c_integer idint(f2c_r8 a)         { return static_cast<f2c_integer>(a); }
-inline f2c_real    sngl(f2c_r8 a)          { return static_cast<f2c_real>(a); }
-inline f2c_integer int_real(f2c_real a)        { return static_cast<f2c_integer>(a); }
-inline f2c_integer int_double(f2c_r8 a)    { return static_cast<f2c_integer>(a); }
+inline f2c_r4    float_int(f2c_i4 i)   { return static_cast<f2c_r4>(i); }
+inline f2c_i4 ifix(f2c_r4 a)            { return static_cast<f2c_i4>(a); }
+inline f2c_i4 idint(f2c_r8 a)         { return static_cast<f2c_i4>(a); }
+inline f2c_r4    sngl(f2c_r8 a)          { return static_cast<f2c_r4>(a); }
+inline f2c_i4 int_real(f2c_r4 a)        { return static_cast<f2c_i4>(a); }
+inline f2c_i4 int_double(f2c_r8 a)    { return static_cast<f2c_i4>(a); }
 
 // ── Complex math (CEXP, CCOS, CSIN, CLOG, CSQRT) ────────────
 // These use std::complex<double> for the actual math, then convert back.
 // With -r8, f2c_c8 and f2c_c16 both use double components.
 
 inline f2c_c8 cexp(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::exp(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -416,7 +398,7 @@ inline f2c_c16 cexp(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 ccos(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::cos(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -426,7 +408,7 @@ inline f2c_c16 ccos(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 csin(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::sin(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -436,7 +418,7 @@ inline f2c_c16 csin(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 clog(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::log(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -446,7 +428,7 @@ inline f2c_c16 clog(f2c_c16 z) {
     return {r.real(), r.imag()};
 }
 inline f2c_c8 csqrt(f2c_c8 z) {
-    std::complex<f2c_real> cz(z.r, z.i);
+    std::complex<f2c_r4> cz(z.r, z.i);
     auto r = std::sqrt(cz);
     return {static_cast<f2c_r4>(r.real()), static_cast<f2c_r4>(r.imag())};
 }
@@ -459,54 +441,54 @@ inline f2c_c16 csqrt(f2c_c16 z) {
 // ── ASSOCIATED — Fortran pointer/allocatable association check ──
 // Returns .TRUE. if the vector (representing an allocated pointer) is non-empty.
 template<typename T>
-inline f2c_logical associated(const std::vector<T>& v) {
-    return f2c_logical(!v.empty() ? -1 : 0);
+inline f2c_l4 associated(const std::vector<T>& v) {
+    return f2c_l4(!v.empty() ? -1 : 0);
 }
 
 // Associated for ptr_array (F90 POINTER array)
 template<typename T>
-inline f2c_logical associated(const f2c::ptr_array<T>& p) {
-    return f2c_logical(p.data() != nullptr ? -1 : 0);
+inline f2c_l4 associated(const f2c::ptr_array<T>& p) {
+    return f2c_l4(p.data() != nullptr ? -1 : 0);
 }
 
-// Associated for scalar pointers (f2c_real*, f2c_integer*, etc.)
+// Associated for scalar pointers (f2c_r4*, f2c_i4*, etc.)
 template<typename T>
-inline f2c_logical associated(T* ptr) {
-    return f2c_logical(ptr != nullptr ? -1 : 0);
+inline f2c_l4 associated(T* ptr) {
+    return f2c_l4(ptr != nullptr ? -1 : 0);
 }
 // Associated with target comparison for scalar pointers
 template<typename T>
-inline f2c_logical associated(T* ptr, T& target) {
-    return f2c_logical(ptr == &target ? -1 : 0);
+inline f2c_l4 associated(T* ptr, T& target) {
+    return f2c_l4(ptr == &target ? -1 : 0);
 }
 
 // Associated for F90 scalar_ptr (scalar POINTER)
 template<typename T>
-inline f2c_logical associated(const f2c::scalar_ptr<T>& p) {
-    return f2c_logical(p.data() != nullptr ? -1 : 0);
+inline f2c_l4 associated(const f2c::scalar_ptr<T>& p) {
+    return f2c_l4(p.data() != nullptr ? -1 : 0);
 }
 // Associated with target comparison for scalar_ptr
 template<typename T>
-inline f2c_logical associated(const f2c::scalar_ptr<T>& p, T& target) {
-    return f2c_logical(p.data() == &target ? -1 : 0);
+inline f2c_l4 associated(const f2c::scalar_ptr<T>& p, T& target) {
+    return f2c_l4(p.data() == &target ? -1 : 0);
 }
 
 // ── Degree-based trig functions ──────────────────────────────
 // Fortran has ATAND (atan in degrees), COSD (cos in degrees), etc.
 
-inline f2c_real atand(f2c_real x) {
+inline f2c_r4 atand(f2c_r4 x) {
     return std::atan(x) * 180.0 / M_PI;
 }
 
-inline f2c_real cosd(f2c_real x) {
+inline f2c_r4 cosd(f2c_r4 x) {
     return std::cos(x * M_PI / 180.0);
 }
 
-inline f2c_real sind(f2c_real x) {
+inline f2c_r4 sind(f2c_r4 x) {
     return std::sin(x * M_PI / 180.0);
 }
 
-inline f2c_real tand(f2c_real x) {
+inline f2c_r4 tand(f2c_r4 x) {
     return std::tan(x * M_PI / 180.0);
 }
 
@@ -516,10 +498,10 @@ inline f2c_real tand(f2c_real x) {
 // Fortran starts with y = x if n odd, else y = 0 (not 1),
 // which affects rounding at intermediate steps.
 template<typename T>
-inline constexpr T pow_int(T x, f2c_integer m) {
+inline constexpr T pow_int(T x, f2c_i4 m) {
     if (m == 0) return static_cast<T>(1.0);
     bool neg = m < 0;
-    // |INT_MIN| is not representable in f2c_integer: negating it would
+    // |INT_MIN| is not representable in f2c_i4: negating it would
     // overflow (UB) and the resulting negative n never reaches 0 via
     // arithmetic shift, so the binary-exponentiation loop would spin
     // forever.  Widen to uint64_t so x**INT_MIN terminates with the same
@@ -538,10 +520,10 @@ inline constexpr T pow_int(T x, f2c_integer m) {
 
 // pow_int specializations for f2c_c8 (avoids T{1}, T{0} construction issues)
 template<>
-inline f2c_c8 pow_int(f2c_c8 x, f2c_integer m) {
+inline f2c_c8 pow_int(f2c_c8 x, f2c_i4 m) {
     if (m == 0) return f2c_c8{1.0f, 0.0f};
     bool neg = m < 0;
-    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_integer.
+    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
                           : static_cast<std::uint64_t>(m);
     f2c_c8 y = (n & 1) ? x : f2c_c8{0.0f, 0.0f};
@@ -558,10 +540,10 @@ inline f2c_c8 pow_int(f2c_c8 x, f2c_integer m) {
 }
 
 template<>
-inline f2c_c16 pow_int(f2c_c16 x, f2c_integer m) {
+inline f2c_c16 pow_int(f2c_c16 x, f2c_i4 m) {
     if (m == 0) return f2c_c16{1.0, 0.0};
     bool neg = m < 0;
-    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_integer.
+    // See pow_int<T> above: |INT_MIN| must not be negated in f2c_i4.
     std::uint64_t n = neg ? 0ull - static_cast<std::uint64_t>(m)
                           : static_cast<std::uint64_t>(m);
     f2c_c16 y = (n & 1) ? x : f2c_c16{0.0, 0.0};
@@ -580,123 +562,68 @@ inline f2c_c16 pow_int(f2c_c16 x, f2c_integer m) {
 // ── Fortran-style exponentiation: integer x**integer y ──
 // Integer power: delegates to pow_int for binary-exponentiation semantics.
 // These overloads handle cases where both operands are integer (literal or variable),
-// e.g. 2**IPROC where IPROC is f2c_integer. Without these, f2c::pow() would only
+// e.g. 2**IPROC where IPROC is f2c_i4. Without these, f2c::pow() would only
 // match complex-type overloads and fail to compile.
-inline f2c_integer pow(f2c_integer x, f2c_integer m) {
+inline f2c_i4 pow(f2c_i4 x, f2c_i4 m) {
     return pow_int(x, m);
 }
-// The int overload is a duplicate when f2c_integer == int (default 32-bit).
-// Only define it when f2c_integer is wider than int (F2C_INTEGER_IS_I8).
-#ifdef F2C_INTEGER_IS_I8
-inline f2c_integer pow(int x, f2c_integer m) {
-    return pow_int(static_cast<f2c_integer>(x), m);
-}
-// Disambiguates f2c::pow(num, 2) where num is f2c_integer and 2 is int.
-// Without this, pow(f2c_integer,f2c_integer), pow(int,f2c_integer), and
-// pow(int,int) all require at least one implicit conversion, making the
-// call ambiguous.
-inline f2c_integer pow(f2c_integer x, int m) {
-    return pow_int(x, static_cast<f2c_integer>(m));
-}
-// Disambiguates f2c::pow(2, 16) where both literal args are int.
-// Without this, overload resolution between pow(f2c_integer,f2c_integer)
-// and pow(int,f2c_integer) — plus pow(f2c_real,...) candidates — is ambiguous
-// because all require at least one implicit conversion.
-inline f2c_integer pow(int x, int m) {
-    return pow_int(static_cast<f2c_integer>(x), static_cast<f2c_integer>(m));
-}
-#endif
-
 // KIND-suffixed integer literals (``2_8**40``) carry an explicit 8-byte
-// kind, so the exponentiation must be performed at 64-bit even when the
-// default integer is 4 bytes (f2c_i8 ≠ f2c_integer under -i4; under -i8
-// they are the same type, so the overload is only defined when distinct).
-#ifndef F2C_INTEGER_IS_I8
+// kind, so the exponentiation is performed at 64-bit.  f2c_i8 is always a
+// distinct type from f2c_i4 (int64_t vs int32_t), so these always apply.
 inline f2c_i8 pow(f2c_i8 x, f2c_i8 m) {
     return pow_int(x, m);
 }
 inline f2c_i8 pow(f2c_i8 x, int m) {
     return pow_int(x, static_cast<f2c_i8>(m));
 }
-#endif
 
 // ── Fortran-style exponentiation: x**y with real base ──
 // For real (non-complex) operands, use std::pow for real exponents
 // and pow_int for integer exponents.
 
-inline f2c_real pow(f2c_real x, f2c_real y) {
-    return static_cast<f2c_real>(std::pow(x, y));
+inline f2c_r4 pow(f2c_r4 x, f2c_r4 y) {
+    return static_cast<f2c_r4>(std::pow(x, y));
 }
 
-inline f2c_real pow(f2c_real x, f2c_integer m) {
+inline f2c_r4 pow(f2c_r4 x, f2c_i4 m) {
     return pow_int(x, m);
 }
 
-// Disambiguates f2c::pow(f2c_real, int) when the second arg is a plain
-// int literal.  Without this, overload resolution between
-// pow(f2c_real, f2c_real) and pow(f2c_real, f2c_integer) is ambiguous
-// because int → f2c_real (floating-integral) and int → f2c_integer
-// (integral) conversions have equal rank.
-// Only needed when f2c_integer != int (i.e. F2C_INTEGER_IS_I8), otherwise
-// pow(f2c_real, f2c_integer) already matches pow(f2c_real, int).
-#ifdef F2C_INTEGER_IS_I8
-inline f2c_real pow(f2c_real x, int m) {
-    return pow_int(x, static_cast<f2c_integer>(m));
-}
-
-// Disambiguates f2c::pow(cn, 3) where cn is f2c_c8 and 3 is int.
-// Without this, overload resolution between pow(f2c_c8, f2c_real),
-// pow(f2c_c8, f2c_r8), and pow(f2c_c8, f2c_integer) is
-// ambiguous because int→float/double/long_long are equally-ranked conversions.
-inline f2c_c8 pow(f2c_c8 x, int m) {
-    return pow_int(x, static_cast<f2c_integer>(m));
-}
-
-// Disambiguates f2c::pow(cn, 3) where cn is f2c_c16 and 3 is int.
-inline f2c_c16 pow(f2c_c16 x, int m) {
-    return pow_int(x, static_cast<f2c_integer>(m));
-}
-#endif
-
-// f2c_r8 == f2c_real when F2C_REAL_IS_DOUBLE (-r8), so the f2c_real
-// overloads above cover f2c_r8 operands; these overloads exist only in
-// default mode where f2c_r8 (double) is a distinct type from f2c_real
-// (float).
-#if !defined(F2C_REAL_IS_DOUBLE)
+// f2c_r8 (double) is always a distinct type from f2c_r4 (float), so the
+// f2c_r4 overloads above never cover an f2c_r8 operand — these are always
+// needed.
 inline f2c_r8 pow(f2c_r8 x, f2c_r8 y) {
     return std::pow(x, y);
 }
 
-inline f2c_r8 pow(f2c_r8 x, f2c_integer m) {
+inline f2c_r8 pow(f2c_r8 x, f2c_i4 m) {
     return pow_int(x, m);
 }
 
 // Mixed precision: double ** float — disambiguates overload resolution
-// when arg1 is f2c_r8 (REAL*8) and arg2 is f2c_real (default REAL).
-inline f2c_r8 pow(f2c_r8 x, f2c_real y) {
+// when arg1 is f2c_r8 (REAL*8) and arg2 is f2c_r4 (default REAL).
+inline f2c_r8 pow(f2c_r8 x, f2c_r4 y) {
     return std::pow(x, static_cast<f2c_r8>(y));
 }
-#endif
 
-inline f2c_real pow(int x, f2c_real y) {
-    return static_cast<f2c_real>(std::pow(static_cast<f2c_real>(x), y));
+inline f2c_r4 pow(int x, f2c_r4 y) {
+    return static_cast<f2c_r4>(std::pow(static_cast<f2c_r4>(x), y));
 }
 
 // ── Fortran-style exponentiation: x**y with real/complex exponent ──
 // For non-integer exponents, use std::pow or polar-form computation.
 
-inline f2c_c8 pow(f2c_c8 x, f2c_real y) {
+inline f2c_c8 pow(f2c_c8 x, f2c_r4 y) {
     // x^y = exp(y * log(x)) using polar form
-    f2c_real r = std::sqrt(x.r * x.r + x.i * x.i);
-    f2c_real theta = std::atan2(x.i, x.r);
-    f2c_real r_y = std::pow(r, y);
-    f2c_real theta_y = theta * y;
+    f2c_r4 r = std::sqrt(x.r * x.r + x.i * x.i);
+    f2c_r4 theta = std::atan2(x.i, x.r);
+    f2c_r4 r_y = std::pow(r, y);
+    f2c_r4 theta_y = theta * y;
     return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
 }
 
-// Complex base with f2c_r8 exponent (needed when C++ double literal 1.E0/3.E0
-// doesn't match f2c_real=float; in i8 mode f2c_real=double already handles it).
-#ifndef F2C_REAL_IS_DOUBLE
+// Complex base with an f2c_r8 exponent: a C++ double literal (1.E0/3.E0)
+// never matches f2c_r4, so this overload is always needed.
 inline f2c_c8 pow(f2c_c8 x, f2c_r8 y) {
     f2c_r8 r = std::sqrt(static_cast<f2c_r8>(x.r) * static_cast<f2c_r8>(x.r) +
                              static_cast<f2c_r8>(x.i) * static_cast<f2c_r8>(x.i));
@@ -705,13 +632,12 @@ inline f2c_c8 pow(f2c_c8 x, f2c_r8 y) {
     f2c_r8 theta_y = theta * y;
     return {static_cast<f2c_r4>(r_y * std::cos(theta_y)), static_cast<f2c_r4>(r_y * std::sin(theta_y))};
 }
-#endif
 
 // Complex base with integer exponent — use binary exponentiation
 // (pow_int) to match Fortran COMPLEX**INTEGER semantics, which does
 // repeated multiplication, not polar-form exp(m * log(x)).
 // The polar form can give numerically different results.
-inline f2c_c8 pow(f2c_c8 x, f2c_integer m) {
+inline f2c_c8 pow(f2c_c8 x, f2c_i4 m) {
     return pow_int(x, m);
 }
 
@@ -725,7 +651,7 @@ inline f2c_c16 pow(f2c_c16 x, f2c_r8 y) {
 
 // Double-complex base with integer exponent — use binary exponentiation
 // to match Fortran COMPLEX**INTEGER semantics.
-inline f2c_c16 pow(f2c_c16 x, f2c_integer m) {
+inline f2c_c16 pow(f2c_c16 x, f2c_i4 m) {
     return pow_int(x, m);
 }
 
@@ -836,9 +762,9 @@ inline void ensure_command_args() {
 }
 
 // IARGC() — returns number of command-line arguments (excluding program name)
-inline f2c_integer iargc() {
+inline f2c_i4 iargc() {
     ensure_command_args();
-    return static_cast<f2c_integer>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
+    return static_cast<f2c_i4>(_f2c_argc > 0 ? _f2c_argc - 1 : 0);
 }
 
 // CPU_TIME — returns CPU time in seconds (Fortran 95 intrinsic subroutine).
@@ -863,25 +789,14 @@ inline void time(char* t, std::size_t len) {
 }
 
 // RANDOM_NUMBER — Fortran 95 intrinsic, returns uniform random in [0, 1)
-inline void random_number(f2c_real& r) {
+inline void random_number(f2c_r4& r) {
     static thread_local std::mt19937_64 _rng_64{std::random_device{}()};
-    static thread_local std::uniform_real_distribution<f2c_real> _dist{0.0, 1.0};
+    static thread_local std::uniform_real_distribution<f2c_r4> _dist{0.0, 1.0};
     r = _dist(_rng_64);
 }
 
 // ETIME — gfortran extension, returns user+system CPU time
 // CALL ETIME(ARRAY, TOTIM) — ARRAY(1) = user, ARRAY(2) = system, TOTIM = total
-inline void etime(f2c_real* array, f2c_real* totim) {
-    struct tms cpu;
-    times(&cpu);
-    array[0] = static_cast<f2c_real>(cpu.tms_utime) / static_cast<f2c_real>(sysconf(_SC_CLK_TCK));
-    array[1] = static_cast<f2c_real>(cpu.tms_stime) / static_cast<f2c_real>(sysconf(_SC_CLK_TCK));
-    *totim = array[0] + array[1];
-}
-
-// KIND=4 overload (needed for -i8/-r8 where f2c_real=double but etime still uses float)
-// Guarded: in non -r8 mode f2c_real==f2c_r4==float so this would be a redefinition.
-#if defined(F2C_REAL_IS_DOUBLE)
 inline void etime(f2c_r4* array, f2c_r4* totim) {
     struct tms cpu;
     times(&cpu);
@@ -889,32 +804,24 @@ inline void etime(f2c_r4* array, f2c_r4* totim) {
     array[1] = static_cast<f2c_r4>(cpu.tms_stime) / static_cast<f2c_r4>(sysconf(_SC_CLK_TCK));
     *totim = array[0] + array[1];
 }
-#endif
 
 // RAND — Sun/HP Fortran extension, returns uniform random in [0, 1)
 // Takes an integer seed argument; returns REAL.
-inline f2c_real rand(f2c_integer seed) {
-    return static_cast<f2c_real>((seed = seed * 1103515245 + 12345) & 0x7fffffff) / 2147483648.0f;
+inline f2c_r4 rand(f2c_i4 seed) {
+    return static_cast<f2c_r4>((seed = seed * 1103515245 + 12345) & 0x7fffffff) / 2147483648.0f;
 }
 
-// KIND=4 overload (needed for -i8 where f2c_integer=int64_t but rand still uses int32_t)
-// Guarded: in i4 mode f2c_integer==int32_t so this would be a redefinition.
-#if defined(F2C_INTEGER_IS_I8)
-inline f2c_real rand(int32_t seed) {
-    static thread_local std::mt19937_64 _rng_rand{static_cast<unsigned long long>(seed)};
-    static thread_local std::uniform_real_distribution<f2c_real> _dist_rand{0.0, 1.0};
-    return _dist_rand(_rng_rand);
-}
-#endif
+// (f2c_i4 IS int32_t, so a separate rand(int32_t) would be a redefinition
+// of the rand(f2c_i4) overload above.)
 
-inline f2c_integer kind(float) { return 4; }
-inline f2c_integer kind(double) { return 8; }
-inline f2c_integer kind(int) { return 4; }
-inline f2c_integer kind(long) { return 8; }
-inline f2c_integer kind(long long) { return 8; }
-inline f2c_integer kind(const char *) { return 1; }
+inline f2c_i4 kind(float) { return 4; }
+inline f2c_i4 kind(double) { return 8; }
+inline f2c_i4 kind(int) { return 4; }
+inline f2c_i4 kind(long) { return 8; }
+inline f2c_i4 kind(long long) { return 8; }
+inline f2c_i4 kind(const char *) { return 1; }
 
-inline f2c_integer selected_int_kind(f2c_integer n) {
+inline f2c_i4 selected_int_kind(f2c_i4 n) {
     return (n <= 4) ? 4 : (n <= 9) ? 4 : 8;
 }
 
@@ -948,8 +855,8 @@ inline T ieee_value(T, f2c_ieee_class cls) {
 }
 
 template<typename T>
-inline f2c_logical ieee_is_nan(T x) {
-    return f2c_logical(std::isnan(x) ? -1 : 0);
+inline f2c_l4 ieee_is_nan(T x) {
+    return f2c_l4(std::isnan(x) ? -1 : 0);
 }
 
 } // namespace f2c

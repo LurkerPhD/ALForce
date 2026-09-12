@@ -29,7 +29,7 @@ from src.cpp_ir.nodes import (
     CppWhereStmt, CppForallStmt,
 )
 from src.cpp_ir.expressions import CppLiteral, CppVariableRef
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import default_int_type_name
 from src.abi.mangle import compiler_header_macros
 from src.abi.target import DEFAULT_TARGET
 from src.abi.calling import param_void_ptr_name, expand_void_params
@@ -378,7 +378,8 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
     # ── External (file) WRITE ──
     chain = _write_chain_str(stmt, unit, fmt)
 
-    item_renders = [_render_write_item(item, emit_type, stmt.unformatted)
+    item_renders = [_render_write_item(item, emit_type, stmt.unformatted,
+                                       stmt.int_width)
                     for item in stmt.items if item is not None]
 
     # Literal-direct overload: WRITE(unit,'(literal only)') with no data
@@ -401,7 +402,7 @@ def _emit_write(stmt: CppWriteStmt, lines: List[str], indent: int) -> None:
         lines.append(I + f"{chain};")
 
 
-def _render_write_item(item, emit_type, unformatted) -> str:
+def _render_write_item(item, emit_type, unformatted, int_width=4) -> str:
     """Render one WRITE item, widening bare INTEGER literals for unformatted I/O.
 
     Fortran default-kind INTEGER is 8 bytes under -i8 but a C++ literal is
@@ -412,7 +413,8 @@ def _render_write_item(item, emit_type, unformatted) -> str:
     the same widening CppF2CArg applies to ABI call arguments.
     """
     if unformatted and isinstance(item, CppLiteral) and item.lit_type == "INTEGER":
-        return f"{F2C_INTEGER_CTOR}({item.value})"
+        ct = default_int_type_name(int_width)
+        return f"{ct}({item.value})"
     return item.render(emit_type)
 
 
@@ -800,8 +802,9 @@ def _emit_where(stmt: CppWhereStmt, lines: List[str], indent: int) -> None:
     if stmt.loop_bound:
         # ── Outer WHERE: wrap in for-loop ──
         lines.append(I + "{")
-        lines.append(I + f"    f2c_integer const _f2c_where_n = {stmt.loop_bound};")
-        lines.append(I + f"    for (f2c_integer {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
+        _it = default_int_type_name(stmt.int_width)
+        lines.append(I + f"    {_it} const _f2c_where_n = {stmt.loop_bound};")
+        lines.append(I + f"    for ({_it} {iv} = 1; {iv} <= _f2c_where_n; {iv}++) {{")
         _emit_where_chain(stmt, lines, I, indent + 3, indent + 2,
                           indent + 3, "        ")
         lines.append(I + "    }")
@@ -838,7 +841,8 @@ def _emit_forall(stmt: CppForallStmt, lines: List[str], indent: int) -> None:
     I = "    " * indent
     lines.append(I + "{")
     for idx in stmt.indices:
-        lines.append(I + f"    for (f2c_integer {idx.var} = {idx.start}; {idx.var} <= {idx.end}; {idx.var} += {idx.step}) {{")
+        _it = default_int_type_name(stmt.int_width)
+        lines.append(I + f"    for ({_it} {idx.var} = {idx.start}; {idx.var} <= {idx.end}; {idx.var} += {idx.step}) {{")
     if stmt.mask_var:
         lines.append(I + f"        if ({stmt.mask_var}) {{")
     for s in stmt.body:

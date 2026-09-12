@@ -57,27 +57,27 @@ def is_i8_cpp_type(t) -> bool:
     """Check if a CppType is the explicit INTEGER*8 fundamental (``f2c_i8``).
 
     Cray-pointer variables are stored as ``f2c_i8`` regardless of the -i8
-    flag (unlike bare INTEGER → ``f2c_integer``).  A plain ``size == 8``
+    flag.  A plain ``size == 8``
     check would also match REAL*8 / LOGICAL*8, so the identity is pinned
     here in the type layer.
     """
     return isinstance(t, CppFundamentalType) and t.name == "f2c_i8"
 
 
-# Fortran integer kinds: default ``f2c_integer`` plus every explicit
+# Fortran integer kinds: every explicit
 # INTEGER*N fundamental (N = 1/2/4/8/16).  The rendered names are the
 # authoritative mapping from src/type_mapping.py; pinning them here (same
 # layer as ``is_i8_cpp_type``) keeps integer-kind identity a structural
 # predicate instead of a rendered-name substring judgment.
 _INTEGER_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_integer", "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8", "f2c_i16",
+    "f2c_i1", "f2c_i2", "f2c_i4", "f2c_i8", "f2c_i16",
 })
 
 
 def is_integer_cpp_type(t) -> bool:
     """Check if a CppType is a Fortran integer fundamental type.
 
-    Covers the default-kind ``f2c_integer`` and every explicit integer kind.
+    Covers every explicit integer kind the generator emits.
     Structural predicate (sibling of ``is_char_cpp_type`` / ``is_i8_cpp_type``)
     so lowering never compares rendered type-name text to decide integer-ness.
     """
@@ -85,15 +85,14 @@ def is_integer_cpp_type(t) -> bool:
 
 
 _FLOAT_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_real", "f2c_r4", "f2c_r8", "f2c_r16", "f2c_r8",
+    "f2c_r4", "f2c_r8", "f2c_r16",
 })
 
 
 def is_float_cpp_type(t) -> bool:
     """Check if a CppType is a Fortran real/floating-point fundamental type.
 
-    Covers the default-kind ``f2c_real``, explicit real kinds ``f2c_r4/r8/r16``,
-    and ``f2c_r8`` (DOUBLE PRECISION).  Structural predicate (sibling of
+    Covers the real kinds ``f2c_r4/r8/r16``.  Structural predicate (sibling of
     ``is_integer_cpp_type``) so lowering never compares rendered type-name
     text to decide float-ness.
     """
@@ -101,7 +100,7 @@ def is_float_cpp_type(t) -> bool:
 
 
 _LOGICAL_FUNDAMENTAL_NAMES = frozenset({
-    "f2c_logical", "f2c_l1", "f2c_l2", "f2c_l8", "f2c_l16",
+    "f2c_l1", "f2c_l2", "f2c_l4", "f2c_l8", "f2c_l16",
 })
 
 _COMPLEX_FUNDAMENTAL_NAMES = frozenset({
@@ -119,7 +118,7 @@ def is_logical_cpp_type(t) -> bool:
 # ``f2c_l2 = int16_t = f2c_i2`` and ``f2c_l16 = __int128 = f2c_i16``.  A
 # value of one of these types carries no logical-ness the runtime could
 # recover, so list-directed output printed " 1"/" 0" instead of " T"/" F"
-# (LOGICAL*4 → f2c_logical and LOGICAL*8 → f2c_l8 are distinct runtime
+# (f2c_l4 and f2c_l8 are distinct runtime
 # types and were already correct).  The emitter tags exactly these kinds
 # with ``f2c::as_logical`` (src/runtime/write.h) for list-directed WRITE.
 _ALIASED_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
@@ -165,9 +164,21 @@ def is_numeric_fundamental_cpp_type(t) -> bool:
 
 @dataclass
 class CppFundamentalType(CppType):
-    """A primitive C++ type (e.g. ``f2c_integer``, ``f2c_real``)."""
+    """A primitive C++ type (e.g. ``f2c_i4``, ``f2c_r8``).
+
+    A ``name`` may carry a ``{w}`` placeholder — the default-kind ABI names
+    in ``src/abi/names`` are spelled that way — which ``__post_init__``
+    substitutes from ``size``.  Every construction site already passes the
+    effective width as ``size``, so this is the single point where a "default
+    kind" name becomes its explicit spelling: generated code never names a
+    type whose width a build-time macro would have to decide.
+    """
     name: str = ""
     size: int = 4  # bytes
+
+    def __post_init__(self) -> None:
+        if "{w}" in self.name:
+            self.name = self.name.replace("{w}", str(self.size))
 
 
 # NOTE: an earlier singleton registry (_FUNDAMENTAL_TYPE_MAP + _F2C_* globals)

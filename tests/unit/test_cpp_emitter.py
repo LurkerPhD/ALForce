@@ -30,7 +30,7 @@ from src.abi.calling import param_void_ptr_name
 
 
 def _int32():
-    return CppFundamentalType("f2c_integer", 4)
+    return CppFundamentalType("f2c_i4", 4)
 
 
 def _void():
@@ -67,13 +67,18 @@ class TestTranslationUnitHeader:
         assert "#define F2C_COMPILER_IFORT" in cpp
         assert "#define F2C_ABI_IFORT" in cpp
 
-    def test_int_width_macro(self):
-        cpp = emit_translation_unit(_tu(), int_width=8)
-        assert "#define F2C_INTEGER_IS_I8" in cpp
+    def test_no_default_width_macros(self):
+        """No width macro is emitted, in any configuration.
 
-    def test_real_width_macro(self):
-        cpp = emit_translation_unit(_tu(), real_width=8)
-        assert "#define F2C_REAL_IS_DOUBLE" in cpp
+        The generator resolves a bare type against these widths and writes
+        the explicit name (f2c_i8 under -i8), so a generated file does not
+        depend on which configuration compiles it.
+        """
+        for kw in ({"int_width": 8}, {"real_width": 8},
+                   {"int_width": 8, "real_width": 8}):
+            cpp = emit_translation_unit(_tu(), **kw)
+            assert "#define F2C_INTEGER_IS_I8" not in cpp
+            assert "#define F2C_REAL_IS_DOUBLE" not in cpp
 
     def test_runtime_include(self):
         cpp = emit_translation_unit(_tu())
@@ -123,24 +128,24 @@ class TestGlobalVars:
     def test_static_global(self):
         gv = CppGlobalVar(name="g", type=_int32(), is_static=True, init="42")
         cpp = emit_translation_unit(_tu(global_vars=[gv]))
-        assert "static f2c_integer g = 42;" in cpp
+        assert "static f2c_i4 g = 42;" in cpp
 
     def test_extern_no_init_omitted_from_cpp(self):
         gv = CppGlobalVar(name="g", type=_int32(), is_extern=True)
         cpp = emit_translation_unit(_tu(global_vars=[gv]))
-        assert "f2c_integer g" not in cpp
+        assert "f2c_i4 g" not in cpp
 
     def test_constexpr_omitted_from_cpp(self):
         gv = CppGlobalVar(name="g", type=_int32(), is_constexpr=True, init="7")
         cpp = emit_translation_unit(_tu(global_vars=[gv]))
-        assert "f2c_integer g" not in cpp
+        assert "f2c_i4 g" not in cpp
 
     def test_array_global_with_extent(self):
         arr = CppArrayType(element_type=_int32(), extents=["10"])
         gv = CppGlobalVar(name="g", type=arr, is_static=True, init="{0}")
         cpp = emit_translation_unit(_tu(global_vars=[gv]))
-        # single-extent arr emits the omit_rank form: f2c::arr<f2c_integer>
-        assert "f2c::arr<f2c_integer> g(10);" in cpp
+        # single-extent arr emits the omit_rank form: f2c::arr<f2c_i4>
+        assert "f2c::arr<f2c_i4> g(10);" in cpp
 
 
 # ── Function emission ────────────────────────────────────────────
@@ -207,11 +212,11 @@ class TestControlFlow:
         assert "} else if (y) {" in cpp
 
     def test_for_loop(self):
-        loop = CppFor(init="f2c_integer i = 1", cond_obj=CppVariableRef(name="i"),
+        loop = CppFor(init="f2c_i4 i = 1", cond_obj=CppVariableRef(name="i"),
                       incr="i++", body=[CppContinue()])
         func = _func("f", body=[loop])
         cpp = emit_translation_unit(_tu(extern_c_blocks=[CppExternBlock(functions=[func])]))
-        assert "for (f2c_integer i = 1; i; i++)" in cpp
+        assert "for (f2c_i4 i = 1; i; i++)" in cpp
         assert "continue;" in cpp
 
     def test_while_loop(self):
@@ -278,7 +283,7 @@ class TestAbiHelpers:
     def test_emit_fwd_decl_typed_param(self):
         func = _func("sub", params=[CppParam(name="n", type=_int32(), is_void_ptr=False)])
         fwd = emit_fwd_decl(func, param_void_ptr_name)
-        assert "f2c_integer n" in fwd
+        assert "f2c_i4 n" in fwd
 
     def test_emit_fwd_decl_module(self):
         func = _func("sub", params=[], module_name="mod")
@@ -288,14 +293,14 @@ class TestAbiHelpers:
     def test_emit_fwd_decl_returns_int(self):
         func = CppFunction(name="fun", return_type=_int32(), params=[], body=[])
         fwd = emit_fwd_decl(func, param_void_ptr_name)
-        assert fwd.startswith("f2c_integer")
+        assert fwd.startswith("f2c_i4")
 
 
 # ── emit_type ────────────────────────────────────────────────────
 
 class TestEmitType:
     def test_fundamental(self):
-        assert emit_type(_int32()) == "f2c_integer"
+        assert emit_type(_int32()) == "f2c_i4"
 
     def test_void(self):
         assert emit_type(_void()) == "void"
@@ -303,11 +308,11 @@ class TestEmitType:
     def test_array(self):
         arr = CppArrayType(element_type=_int32(), extents=["10"])
         # single-extent → omit_rank form
-        assert emit_type(arr) == "f2c::arr<f2c_integer>"
+        assert emit_type(arr) == "f2c::arr<f2c_i4>"
 
     def test_array_multi_extent(self):
         arr = CppArrayType(element_type=_int32(), extents=["4", "8"])
-        assert emit_type(arr) == "f2c::arr<f2c_integer, 2>"
+        assert emit_type(arr) == "f2c::arr<f2c_i4, 2>"
 
 
 # ── Header emission ──────────────────────────────────────────────
@@ -331,7 +336,7 @@ class TestCppEmitterClass:
         tu = _tu(source_path="t.f", header_name="t.h")
         cpp = em.emit_translation_unit(tu)
         assert "Generated by deepf2c" in cpp
-        assert em.emit_type(_int32()) == "f2c_integer"
+        assert em.emit_type(_int32()) == "f2c_i4"
         hdr = em.emit_header(tu)
         assert "#pragma once" in hdr or "T_H" in hdr
 

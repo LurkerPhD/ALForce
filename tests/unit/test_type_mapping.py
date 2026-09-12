@@ -56,10 +56,11 @@ class TestFlags:
 
 class TestBareTypes:
     def test_integer_default(self):
-        assert _name(FortranType(base="INTEGER")) == "f2c_integer"
+        # The name is now the explicit width, not a flag-dependent alias.
+        assert _name(FortranType(base="INTEGER")) == "f2c_i4"
 
     def test_integer_i8(self):
-        assert _name(FortranType(base="INTEGER"), TypeMappingFlags(int_width=8)) == "f2c_integer"
+        assert _name(FortranType(base="INTEGER"), TypeMappingFlags(int_width=8)) == "f2c_i8"
 
     def test_integer_size_i4(self):
         assert fortran_to_cpp_type(FortranType(base="INTEGER")).size == 4
@@ -69,10 +70,10 @@ class TestBareTypes:
         assert cpp.size == 8
 
     def test_real_default(self):
-        assert _name(FortranType(base="REAL")) == "f2c_real"
+        assert _name(FortranType(base="REAL")) == "f2c_r4"
 
     def test_real_r8(self):
-        assert _name(FortranType(base="REAL"), TypeMappingFlags(real_width=8)) == "f2c_real"
+        assert _name(FortranType(base="REAL"), TypeMappingFlags(real_width=8)) == "f2c_r8"
 
     def test_real_size_default(self):
         assert fortran_to_cpp_type(FortranType(base="REAL")).size == 4
@@ -82,7 +83,7 @@ class TestBareTypes:
         assert cpp.size == 8
 
     def test_logical_default(self):
-        assert _name(FortranType(base="LOGICAL")) == "f2c_logical"
+        assert _name(FortranType(base="LOGICAL")) == "f2c_l4"
 
     def test_character_bare(self):
         cpp = fortran_to_cpp_type(FortranType(base="CHARACTER"))
@@ -107,7 +108,7 @@ class TestKinds:
         ("REAL", 16, "f2c_r16", 16),
         ("LOGICAL", 1, "f2c_l1", 1),
         ("LOGICAL", 2, "f2c_l2", 2),
-        ("LOGICAL", 4, "f2c_logical", 4),
+        ("LOGICAL", 4, "f2c_l4", 4),
         ("LOGICAL", 8, "f2c_l8", 8),
         ("LOGICAL", 16, "f2c_l16", 16),
         ("COMPLEX", 4, "f2c_c8", 8),
@@ -192,7 +193,7 @@ class TestArrays:
     def test_fixed_dimensions(self):
         cpp = fortran_to_cpp_type(self._real_array([[1, 10]]))
         assert isinstance(cpp, CppArrayType)
-        assert cpp.element_type.name == "f2c_real"
+        assert cpp.element_type.name == "f2c_r4"
         assert cpp.extents == ["10"]
 
     def test_multi_dimensions(self):

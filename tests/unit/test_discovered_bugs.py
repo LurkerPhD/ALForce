@@ -12,7 +12,7 @@ Three issues, each with a failing test that documents the CORRECT behavior:
    producing valid C++ text.
 
 3. ``ArrayType(base='REAL', ...)`` without an explicit ``element_type``
-   falls back to ``f2c_integer`` instead of deriving the element type
+   falls back to ``f2c_i4`` instead of deriving the element type
    from ``base``.
 """
 
@@ -85,13 +85,13 @@ class TestSerializationRoundtrip:
         assert isinstance(n2.cond_obj, CppVariableRef)
 
     def test_var_decl_array_type_rebuilt(self):
-        arr = CppArrayType(element_type=CppFundamentalType("f2c_real", 4),
+        arr = CppArrayType(element_type=CppFundamentalType("f2c_r4", 4),
                            extents=["10"])
         n = CppVarDecl(name="a", type=arr)
         n2 = self._rt(n)
         assert isinstance(n2.type, CppArrayType)
         assert isinstance(n2.type.element_type, CppFundamentalType)
-        assert n2.type.element_type.name == "f2c_real"
+        assert n2.type.element_type.name == "f2c_r4"
         assert n2.type.extents == ["10"]
 
     def test_var_decl_string_type_rebuilt(self):
@@ -158,12 +158,12 @@ class TestArrayTypeBaseDerivation:
         ft = ArrayType(base="REAL", dimensions=[[1, 10]])
         cpp = fortran_to_cpp_type(ft)
         assert isinstance(cpp.element_type, CppFundamentalType)
-        assert cpp.element_type.name == "f2c_real"
+        assert cpp.element_type.name == "f2c_r4"
 
     def test_integer_array_derives_f2c_integer(self):
         ft = ArrayType(base="INTEGER", dimensions=[[1, 5]])
         cpp = fortran_to_cpp_type(ft)
-        assert cpp.element_type.name == "f2c_integer"
+        assert cpp.element_type.name == "f2c_i4"
 
     def test_character_array_derives_string(self):
         ft = ArrayType(base="CHARACTER", length=8, dimensions=[[1, 5]])
@@ -180,4 +180,4 @@ class TestArrayTypeBaseDerivation:
         ft = ArrayType(base="REAL", dimensions=[[1, 2]],
                        element_type=FortranType(base="INTEGER"))
         cpp = fortran_to_cpp_type(ft)
-        assert cpp.element_type.name == "f2c_integer"
+        assert cpp.element_type.name == "f2c_i4"

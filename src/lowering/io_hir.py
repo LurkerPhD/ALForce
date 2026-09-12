@@ -765,6 +765,8 @@ def _lower_write(stmt, ctx: LowerContext,
         nml_group=nml_group,
         namelist_vars=namelist_vars,
         unformatted=unformatted,
+        int_width=ctx.int_width,
+        real_width=ctx.real_width,
     )]
 
 
@@ -809,6 +811,8 @@ def _lower_read(stmt, ctx: LowerContext,
         nml_group=nml_group,
         namelist_vars=namelist_vars,
         unformatted=unformatted,
+        int_width=ctx.int_width,
+        real_width=ctx.real_width,
     )]
 
 

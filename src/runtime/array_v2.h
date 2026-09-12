@@ -51,7 +51,7 @@ template <typename T, int N> struct _is_arr_type<arr<T, N>> : std::true_type {};
 template<typename T>
 constexpr bool _is_eigen_type_v = std::is_arithmetic_v<T> ||
     std::is_same_v<T, f2c_c8> || std::is_same_v<T, f2c_c16> ||
-    std::is_same_v<T, f2c_logical>;
+    std::is_same_v<T, f2c_l4>;
 
 // ── Helper: compute column-major flat index ───────────────────
 namespace detail {
@@ -1322,129 +1322,129 @@ template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
 inline arr<T,N> operator*(S s, const arr<T,N>& a) { return a * static_cast<T>(s); }
 
-// Comparison operators return arr<f2c_logical, N> (arithmetic element types only)
+// Comparison operators return arr<f2c_l4, N> (arithmetic element types only)
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator>(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               > Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator<(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               < Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator>=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               >= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator<=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               <= Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator==(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator==(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               == Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, std::enable_if_t<_is_eigen_type_v<T>, int> = 0>
-inline arr<f2c_logical, N> operator!=(const arr<T,N>& a, const arr<T,N>& b) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, const arr<T,N>& b) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array()
               != Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(b.data(), b.capacity()).array())
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 
 // Scalar comparison (arithmetic element types only)
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() > static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() < static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
+inline arr<f2c_l4, N> operator>(S s, const arr<T,N>& a) { return a < static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
+inline arr<f2c_l4, N> operator<(S s, const arr<T,N>& a) { return a > static_cast<T>(s); }
 
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator>=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() >= static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator<=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() <= static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator==(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator==(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() == static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<_is_eigen_type_v<T> && std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator!=(const arr<T,N>& a, S s) {
-    arr<f2c_logical, N> r;
+inline arr<f2c_l4, N> operator!=(const arr<T,N>& a, S s) {
+    arr<f2c_l4, N> r;
     r._data = (Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(a.data(), a.capacity()).array() != static_cast<T>(s))
-              .template cast<f2c_logical>() * (-1);
+              .template cast<f2c_l4>() * (-1);
     r._dims = a.dims(); r._lb.fill(1); r._p = r._data.data(); return r;
 }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
+inline arr<f2c_l4, N> operator>=(S s, const arr<T,N>& a) { return a <= static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
+inline arr<f2c_l4, N> operator<=(S s, const arr<T,N>& a) { return a >= static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
+inline arr<f2c_l4, N> operator==(S s, const arr<T,N>& a) { return a == static_cast<T>(s); }
 template<typename T, int N, typename S,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<f2c_logical, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
+inline arr<f2c_l4, N> operator!=(S s, const arr<T,N>& a) { return a != static_cast<T>(s); }
 
 // ── Vector subscript: gather elements at positions from idx array ──
 // Fortran: a(idx) where idx = [2, 5, 8] → returns elements at 2, 5, 8
 template<typename T, int N>
-inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_integer, 1>& idx) {
+inline arr<T, 1> vector_subscript(const arr<T, N>& a, const arr<f2c_i4, 1>& idx) {
     arr<T, 1> result(static_cast<int>(idx.size()));
     for (int i = 1; i <= (int)idx.size(); ++i) {
         result(i) = a(idx(i));
@@ -1460,8 +1460,8 @@ template<typename T> using arr3d_v2 = arr<T, 3>;
 // ── ASSOCIATED intrinsic for f2c::arr ──
 // Returns true if arr has allocated storage (capacity > 0)
 template<typename T, int N>
-inline f2c_logical associated(const arr<T, N>& a) {
-    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+inline f2c_l4 associated(const arr<T, N>& a) {
+    return f2c_l4(a.capacity() > 0 ? -1 : 0);
 }
 
 // ── ALLOCATED intrinsic for f2c::arr ──
@@ -1469,8 +1469,8 @@ inline f2c_logical associated(const arr<T, N>& a) {
 // holds elements (capacity > 0).  Mirrors Fortran ALLOCATED on an ALLOCATABLE
 // array: false right after declaration, true after ALLOCATE (.resize).
 template<typename T, int N>
-inline f2c_logical allocated(const arr<T, N>& a) {
-    return f2c_logical(a.capacity() > 0 ? -1 : 0);
+inline f2c_l4 allocated(const arr<T, N>& a) {
+    return f2c_l4(a.capacity() > 0 ? -1 : 0);
 }
 
 // ── EQUIVALENCE: wire a non-owning view into an owning array ──

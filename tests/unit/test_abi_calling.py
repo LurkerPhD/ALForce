@@ -16,7 +16,7 @@ from src.cpp_ir.cpp_types import (
 
 
 def _vp(name, type=None, is_optional=False, is_assumed_char=False):
-    return CppParam(name=name, type=type or CppFundamentalType("f2c_real", 4),
+    return CppParam(name=name, type=type or CppFundamentalType("f2c_r4", 4),
                     is_void_ptr=True, is_optional=is_optional,
                     is_assumed_char=is_assumed_char)
 
@@ -59,22 +59,22 @@ class TestDeclarations:
         assert "void* _p_a" in decl
 
     def test_non_void_param_decl(self):
-        p = CppParam(name="n", type=CppFundamentalType("f2c_integer", 4),
+        p = CppParam(name="n", type=CppFundamentalType("f2c_i4", 4),
                      is_void_ptr=False)
         _, decl = expand_void_params([p])
-        assert "f2c_integer n" in decl
+        assert "f2c_i4 n" in decl
 
     def test_keyword_param_name_escaped(self):
-        p = CppParam(name="class", type=CppFundamentalType("f2c_integer", 4),
+        p = CppParam(name="class", type=CppFundamentalType("f2c_i4", 4),
                      is_void_ptr=False)
         _, decl = expand_void_params([p])
-        assert "f2c_integer class_" in decl
+        assert "f2c_i4 class_" in decl
 
     def test_cpp_name_used(self):
-        p = CppParam(name="foo", cpp_name="foo_", type=CppFundamentalType("f2c_integer", 4),
+        p = CppParam(name="foo", cpp_name="foo_", type=CppFundamentalType("f2c_i4", 4),
                      is_void_ptr=False)
         _, decl = expand_void_params([p])
-        assert "f2c_integer foo_" in decl
+        assert "f2c_i4 foo_" in decl
 
 
 # ── expand_void_params: scalar derefs ───────────────────────────
@@ -82,18 +82,18 @@ class TestDeclarations:
 class TestScalarDerefs:
     def test_scalar_deref(self):
         deref, _ = expand_void_params([_vp("x")])
-        assert "f2c_real& x = *static_cast<f2c_real*>(_p_x);" in deref
+        assert "f2c_r4& x = *static_cast<f2c_r4*>(_p_x);" in deref
 
     def test_optional_scalar_skipped(self):
         deref, _ = expand_void_params([_vp("x", is_optional=True)])
-        assert "f2c_real& x =" not in "\n".join(deref)
+        assert "f2c_r4& x =" not in "\n".join(deref)
 
     def test_void_type_param_skipped(self):
         deref, _ = expand_void_params([_vp("v", type=CppFundamentalType("void", 0))])
         assert "& v = " not in "\n".join(deref)
 
     def test_no_void_params_no_deref(self):
-        p = CppParam(name="n", type=CppFundamentalType("f2c_integer", 4),
+        p = CppParam(name="n", type=CppFundamentalType("f2c_i4", 4),
                      is_void_ptr=False)
         deref, _ = expand_void_params([p])
         assert deref == []
@@ -101,21 +101,21 @@ class TestScalarDerefs:
     def test_multiple_scalars(self):
         deref, _ = expand_void_params([_vp("a"), _vp("b")])
         joined = "\n".join(deref)
-        assert "a = *static_cast<f2c_real*>(_p_a);" in joined
-        assert "b = *static_cast<f2c_real*>(_p_b);" in joined
+        assert "a = *static_cast<f2c_r4*>(_p_a);" in joined
+        assert "b = *static_cast<f2c_r4*>(_p_b);" in joined
 
 
 # ── expand_void_params: array derefs ────────────────────────────
 
 class TestArrayDerefs:
     def test_fixed_extent_array(self):
-        p = _vp("arr", type=_arr(CppFundamentalType("f2c_real", 4), ["10"]))
+        p = _vp("arr", type=_arr(CppFundamentalType("f2c_r4", 4), ["10"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::arr<f2c_real, 1> arr(static_cast<f2c_real*>(_p_arr), std::array<int, 1>{10});" in joined
+        assert "f2c::arr<f2c_r4, 1> arr(static_cast<f2c_r4*>(_p_arr), std::array<int, 1>{10});" in joined
 
     def test_multi_dim_array(self):
-        p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), ["4", "8"]))
+        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["4", "8"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
         assert "std::array<int, 2>{4, 8}" in joined
@@ -123,10 +123,10 @@ class TestArrayDerefs:
     def test_assumed_size_raw_pointer(self):
         # assumed-size arrays must produce a raw pointer deref, NOT a
         # scalar deref of the f2c::arr wrapper.
-        p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), [],
+        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), [],
                                is_assumed_size=True))
         deref, _ = expand_void_params([p])
-        assert "f2c_real* a = static_cast<f2c_real*>(_p_a);" in deref
+        assert "f2c_r4* a = static_cast<f2c_r4*>(_p_a);" in deref
 
     def test_assumed_shape(self):
         # Assumed-shape arrays bind the native-Fortran descriptor view
@@ -135,15 +135,15 @@ class TestArrayDerefs:
         # gfortran/ifx descriptor — and the deref binds a reference to it.
         # No f2c::arr wrapper, no hidden dimension-int params (the
         # descriptor carries the shape).
-        p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), ["1", "1"],
+        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["1", "1"],
                                is_assumed_shape=True))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c::fortran_array<f2c_real, 2>& a = *static_cast<f2c::fortran_array<f2c_real, 2>*>(_p_a);" in joined
+        assert "f2c::fortran_array<f2c_r4, 2>& a = *static_cast<f2c::fortran_array<f2c_r4, 2>*>(_p_a);" in joined
         assert "_f2c_dim_a_0" not in joined
 
     def test_array_with_non_std_lower_bound(self):
-        p = _vp("a", type=_arr(CppFundamentalType("f2c_real", 4), ["10"],
+        p = _vp("a", type=_arr(CppFundamentalType("f2c_r4", 4), ["10"],
                                lower_bounds=["0"]))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
@@ -158,7 +158,7 @@ class TestAssumedChar:
                      type=CppFundamentalType("char", 1))
         deref, _ = expand_void_params([p])
         joined = "\n".join(deref)
-        assert "f2c_len _f2c_len_s_safe" in joined
+        assert "f2c_i4 _f2c_len_s_safe" in joined
         assert "f2c::fstring_view s(" in joined
 
 

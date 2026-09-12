@@ -47,17 +47,17 @@ template<typename T, int N> inline T minval(const arr<T, N>& a) {
 }
 
 // ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
-template<typename T, int N> inline f2c_integer maxloc(const arr<T, N>& a) {
+template<typename T, int N> inline f2c_i4 maxloc(const arr<T, N>& a) {
     int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] > a.data()[idx]) idx = i;
-    return static_cast<f2c_integer>(idx + 1);
+    return static_cast<f2c_i4>(idx + 1);
 }
-template<typename T, int N> inline f2c_integer minloc(const arr<T, N>& a) {
+template<typename T, int N> inline f2c_i4 minloc(const arr<T, N>& a) {
     int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
-    return static_cast<f2c_integer>(idx + 1);
+    return static_cast<f2c_i4>(idx + 1);
 }
 
 // ── SIZE ────────────────────────────────────────────────────────
-template<typename T, int N> inline f2c_integer size(const arr<T, N>& a, int dim = 0) {
+template<typename T, int N> inline f2c_i4 size(const arr<T, N>& a, int dim = 0) {
     return dim > 0 ? a.extent(dim - 1) : a.capacity();
 }
 
@@ -130,20 +130,20 @@ inline arr<T, 2> transpose(const arr<T, 2>& a) {
 }
 
 // ── ANY / ALL / COUNT ───────────────────────────────────────────
-template<int N> inline bool any(const arr<f2c_logical, N>& a) {
+template<int N> inline bool any(const arr<f2c_l4, N>& a) {
     for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) return true; return false;
 }
-template<int N> inline bool all(const arr<f2c_logical, N>& a) {
+template<int N> inline bool all(const arr<f2c_l4, N>& a) {
     for (int i = 0; i < a.capacity(); i++) if (!a.data()[i]) return false; return true;
 }
-template<int N> inline f2c_integer count(const arr<f2c_logical, N>& a) {
-    f2c_integer c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
+template<int N> inline f2c_i4 count(const arr<f2c_l4, N>& a) {
+    f2c_i4 c = 0; for (int i = 0; i < a.capacity(); i++) if (a.data()[i]) c++; return c;
 }
 
 // ── CSHIFT (circular shift) ─────────────────────────────────────
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
-inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift) {
+inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift) {
     return cshift(a, shift, 1);
 }
 
@@ -152,7 +152,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift) {
 // wrapping around the dimension's extent.  Implemented generically over N
 // via column-major linear decode — no per-rank overloads.
 template<typename T, int N>
-inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift, int dim) {
+inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
     r._data.resize(a.capacity()); r._p = r._data.data();
@@ -186,7 +186,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_integer shift, int dim) {
 // ``dim``); SHIFT(col) applies to the column at column-major column index
 // ``col`` (Fortran: SHIFT has the shape of ARRAY with dim removed).
 template<typename T, int N>
-inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, 1>& shift,
                         int dim) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
@@ -199,7 +199,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
     const T* src = a._is_view() ? a._view_ptr : a._data.data();
-    const f2c_integer* sh = shift.data();
+    const f2c_i4* sh = shift.data();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -211,7 +211,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
             col += (long long)coords[k] * cs;
             cs *= a._dims[k];
         }
-        f2c_integer s = sh[col];
+        f2c_i4 s = sh[col];
         int src_d = (int)(((coords[d] + s) % n + n) % n);
         long long src_off = 0;
         for (int k = 0; k < N; ++k) {
@@ -226,7 +226,7 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
 // ── EOSHIFT (end-off shift) ─────────────────────────────────────
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
-inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift) {
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift) {
     return eoshift(a, shift, 1, T(0));
 }
 
@@ -234,7 +234,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift) {
 // vacated tail filled by ``boundary`` (default 0).  Generic over N via
 // column-major linear decode.
 template<typename T, int N, typename B>
-inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim,
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
                          B boundary) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
@@ -268,14 +268,14 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim,
     return r;
 }
 template<typename T, int N>
-inline arr<T, N> eoshift(const arr<T, N>& a, f2c_integer shift, int dim) {
+inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
     return eoshift(a, shift, dim, T(0));
 }
 
 // EOSHIFT with a per-slice shift array (same column-index convention as
 // the CSHIFT array overload).
 template<typename T, int N, typename B>
-inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, 1>& shift,
                          int dim, B boundary) {
     arr<T, N> r;
     r._dims = a.dims(); r._lb = a._lb;
@@ -292,7 +292,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
     long long stride[N]; stride[0] = 1;
     for (int k = 1; k < N; ++k) stride[k] = stride[k-1] * a._dims[k-1];
     const T* src = a._is_view() ? a._view_ptr : a._data.data();
-    const f2c_integer* sh = shift.data();
+    const f2c_i4* sh = shift.data();
     long long total = a.capacity();
     for (long long lin = 0; lin < total; ++lin) {
         long long rem = lin;
@@ -316,7 +316,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
     return r;
 }
 template<typename T, int N>
-inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
+inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, 1>& shift,
                          int dim) {
     return eoshift(a, shift, dim, T(0));
 }
@@ -326,14 +326,14 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_integer, 1>& shift,
 // elements where the mask is true are collected in column-major order into
 // a 1-D result.  Generic over N via linear scan.
 template<typename T, int N>
-inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_logical, N>& mask) {
+inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_l4, N>& mask) {
     long long na = a.capacity();
-    f2c_integer cnt = 0;
+    f2c_i4 cnt = 0;
     const auto* md = mask.data();
     for (long long i = 0; i < na; i++) if (md[i]) cnt++;
     arr<T, 1> r; r._dims = {static_cast<int>(cnt)}; r._data.resize(static_cast<int>(cnt)); r._p = r._data.data();
     const T* ad = a._is_view() ? a._view_ptr : a._data.data();
-    f2c_integer j = 0;
+    f2c_i4 j = 0;
     for (long long i = 0; i < na; i++) if (md[i]) r._data[j++] = ad[i];
     return r;
 }
@@ -344,7 +344,7 @@ inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_logical, N>& mask) {
 // positions are filled with ``fill_val``.  Generic over N.
 template<typename T, typename S, int N,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_logical, N>& mask,
+inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_l4, N>& mask,
                         S fill_val) {
     T fill = static_cast<T>(fill_val);
     long long nm = mask.capacity();
@@ -354,7 +354,7 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_logical, N>& mask,
     else std::fill(r._data.begin(), r._data.end(), fill);
     const auto* md = mask.data();
     const T* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
-    f2c_integer j = 0;
+    f2c_i4 j = 0;
     for (long long i = 0; i < nm; i++) if (md[i]) r._data.data()[i] = vd[j++];
     return r;
 }
@@ -363,7 +363,7 @@ inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_logical, N>& mask,
 template<typename T, int N, typename I,
          std::enable_if_t<std::is_integral_v<I>, int> = 0>
 inline arr<T, N> pow(const arr<T, N>& a, I m) {
-    return pow_int(a, static_cast<f2c_integer>(m));
+    return pow_int(a, static_cast<f2c_i4>(m));
 }
 
 template<typename T, int N>
@@ -376,7 +376,7 @@ inline arr<T, N> pow(const arr<T, N>& a, f2c_r8 y) {
 
 // ── POW_INT (element-wise integer power for arrays) ───────────
 template<typename T, int N>
-inline arr<T, N> pow_int(const arr<T, N>& a, f2c_integer m) {
+inline arr<T, N> pow_int(const arr<T, N>& a, f2c_i4 m) {
     int n = a.capacity(); auto* d = a.data();
     arr<T, N> r; r._dims = a.dims(); r._data.resize(n); r._p = r._data.data();
     for (int i = 0; i < n; i++) r._data[i] = f2c::pow_int(d[i], m);
@@ -448,7 +448,7 @@ inline arr<T, R> reshape(const arr<T, 1>& source,
     return _reshape_r<R>(source, shape, pad, nullptr);
 }
 // 3-arg overload — same dispatch as the historical 2-D path: with an
-// f2c_integer source both PAD (init_list<T>) and ORDER (init_list<int>)
+// f2c_i4 source both PAD (init_list<T>) and ORDER (init_list<int>)
 // have the same type, so C++ overload resolution cannot tell them apart.
 // arg3.size() distinguishes them: <= 1 element → PAD (fill after SOURCE is
 // consumed), otherwise ORDER (dimension permutation, size == R).
@@ -528,7 +528,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     return reshape(source, arr<int, 1>{shape});
 }
 // 3-arg overload: dispatches on arg3.size() to distinguish PAD (1 elem) vs ORDER (2 elem).
-// This avoids C++ overload ambiguity when source element type is int (f2c_integer),
+// This avoids C++ overload ambiguity when source element type is int (f2c_i4),
 // where both PAD (init_list<T>) and ORDER (init_list<int>) have the same type.
 template<typename T>
 inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> shape,

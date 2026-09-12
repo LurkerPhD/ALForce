@@ -16,7 +16,6 @@ import re
 
 from src.ast_nodes import FortranType, ArrayType
 from src.pipeline_utils import PipelineError
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR
 from src.cpp_ir.cpp_types import (
     CppType,
     CppFundamentalType,
@@ -56,29 +55,33 @@ class TypeMappingFlags:
 # Fortran type string → C++ fundamental name (with width template marker)
 # {w} is replaced by the effective width (4 or 8).
 _BASE_MAP: Dict[str, str] = {
-    "INTEGER":          F2C_INTEGER_CTOR,  # depends on -i4/-i8
+    "INTEGER":          "f2c_i{w}",  # {w} = effective width (4 or 8)
     "INTEGER*1":        "f2c_i1",
     "INTEGER*2":        "f2c_i2",
     "INTEGER*4":        "f2c_i4",
     "INTEGER*8":        "f2c_i8",
     "INTEGER*16":       "f2c_i16",
     "BYTE":             "f2c_i1",
-    "REAL":             F2C_REAL_CTOR,     # depends on -r8
+    "REAL":             "f2c_r{w}",  # {w} = effective width (4 or 8)
     "REAL*4":           "f2c_r4",
     "REAL*8":           "f2c_r8",
     "REAL*16":          "f2c_r16",
     "DOUBLE PRECISION": "f2c_r8",
     "DOUBLEPRECISION":  "f2c_r8",
     "DOUBLE":           "f2c_r8",
-    "COMPLEX":          "f2c_c8",     # depends on -r8
+    # COMPLEX's {w} is its COMPONENT width, resolved by _fundamental_name
+    # into the total-size spelling (c8 at component 4, c16 at component 8) —
+    # a plain substitution would wrongly yield c4.  It is written this way
+    # only so the reverse-map totality check can enumerate the emitted names.
+    "COMPLEX":          "f2c_c{w}",
     "COMPLEX*8":        "f2c_c8",
     "COMPLEX*16":       "f2c_c16",
     "COMPLEX*32":       "f2c_c32",
     "DOUBLE COMPLEX":   "f2c_c16",
-    "LOGICAL":          "f2c_logical",
+    "LOGICAL":          "f2c_l{w}",  # {w} = effective width (4 or 8)
     "LOGICAL*1":        "f2c_l1",
     "LOGICAL*2":        "f2c_l2",
-    "LOGICAL*4":        "f2c_logical",
+    "LOGICAL*4":        "f2c_l4",
     "LOGICAL*8":        "f2c_l8",
     "LOGICAL*16":       "f2c_l16",
     "CHARACTER":        "char",
@@ -116,8 +119,14 @@ _SIZE_MAP: Dict[str, int] = {
 
 
 def _resolve_width(base: str, flags: TypeMappingFlags) -> int:
-    """Return the effective width for a bare (un-kinded) Fortran type."""
-    if base in ("INTEGER",):
+    """Return the effective width for a bare (un-kinded) Fortran type.
+
+    ``LOGICAL`` follows ``INTEGER``: gfortran/ifort promote LOGICAL with
+    ``-fdefault-integer-8`` (``common.h`` builds ``f2c_logical``'s storage on
+    ``f2c_logical_t``, which is int64_t under ``-i8``).  Returning the fixed
+    4 for it silently gave ``-i8`` builds a 4-byte logical.
+    """
+    if base in ("INTEGER", "LOGICAL"):
         return flags.int_width
     if base in ("REAL", "DOUBLE PRECISION", "COMPLEX"):
         return flags.real_width
@@ -133,23 +142,25 @@ def _fundamental_name(base: str, effective_width: int) -> str:
             "refusing to silently fall back to f2c_integer")
     # For bare types (no explicit kind), width-dependent:
     if base == "INTEGER":
-        return F2C_INTEGER_CTOR  # same name, just different size
+        return f"f2c_i{effective_width}"
     if base == "REAL":
-        return F2C_REAL_CTOR
+        return f"f2c_r{effective_width}"
     if base == "COMPLEX":
-        # With -r8 (F2C_REAL_IS_DOUBLE), bare COMPLEX is promoted to COMPLEX*16
-        # effective_width is component width (real_width, 4 or 8).
-        # Promoting when >= 8 gives f2c_c16 for -r8, f2c_c8 for default.
+        # With -r8 a bare COMPLEX is promoted to COMPLEX*16; effective_width
+        # is the COMPONENT width (real_width, 4 or 8).
         if effective_width >= 8:
             return "f2c_c16"
         return "f2c_c8"
     if base == "DOUBLE PRECISION":
         return "f2c_r8"
     if base == "LOGICAL":
-        return "f2c_logical"
+        return f"f2c_l{effective_width}"
     if base == "CHARACTER":
         return "char"
-    return name
+    # A table entry carrying a ``{w}`` placeholder (_BASE_MAP's bare
+    # INTEGER/REAL/COMPLEX/LOGICAL) is resolved with this width; every
+    # other entry is already explicit.
+    return name.replace("{w}", str(effective_width))
 
 
 def _fundamental_size(base: str, effective_width: int, flags: TypeMappingFlags = None) -> int:
@@ -303,9 +314,11 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
             "silently fall back to f2c_integer")
 
     # Remaining bare/named types (INTEGER, REAL, COMPLEX, LOGICAL, DOUBLE
-    # PRECISION, DOUBLE, DOUBLE COMPLEX, BYTE, ...): flag-aware through
-    # _fundamental_name (bare REAL/COMPLEX use the effective width, every
-    # other named type reads _BASE_MAP; an unmatched base raises).
+    # PRECISION, DOUBLE, DOUBLE COMPLEX, BYTE, ...): the width is resolved
+    # here and substituted into the name's ``{w}`` placeholder, so a bare
+    # type yields its EXPLICIT spelling (f2c_i4/f2c_i8, f2c_r4/f2c_r8,
+    # f2c_c8/f2c_c16, f2c_l4/f2c_l8) rather than a runtime alias whose width
+    # a per-file macro decides.
     return _fundamental_name(base, _resolve_width(base, flags))
 
 
@@ -358,9 +371,13 @@ def fortran_rule_to_cpp_type(rule, flags: TypeMappingFlags = None) -> CppType:
     if base in ("INTEGER", "REAL") and (not kind or kind == _resolve_width(
             base, flags)):
         # Default-width rule (bare, or an explicit kind that IS the default):
-        # the flag-aware ctor name — see the docstring.
-        ctor = F2C_INTEGER_CTOR if base == "INTEGER" else F2C_REAL_CTOR
-        return CppFundamentalType(ctor, _resolve_width(base, flags))
+        # the width is known HERE, so name it explicitly rather than emitting
+        # a runtime alias whose width a per-file macro decides.  ``-i8`` →
+        # f2c_i8, default → f2c_i4.  Nothing in generated code then depends
+        # on which configuration compiled it.
+        w = _resolve_width(base, flags)
+        return CppFundamentalType(f"f2c_{'i' if base == 'INTEGER' else 'r'}{w}",
+                                  w)
     # Kinded rules (and bare LOGICAL/COMPLEX): resolve through the single
     # name/size authorities.  COMPLEX's rule kind is the COMPONENT width
     # (the parser halves ``COMPLEX*N``), while the authorities key on the
@@ -392,13 +409,15 @@ def fortran_rule_to_cpp_type(rule, flags: TypeMappingFlags = None) -> CppType:
 # common_layout, common_lowering and cray_pointer_resolver each kept their
 # own table and drifted).
 _CPP_TO_FORTRAN_BASE: Dict[str, str] = {
-    F2C_INTEGER_CTOR: "INTEGER",
+    # No bare-INTEGER/REAL entry: the generator emits explicit widths, so a
+    # default-kind name is never produced and never needs reversing.  The
+    # kinded spellings below round-trip through ``_BASE_MAP`` and
+    # ``fortran_scalar_size`` unchanged.
     "f2c_i1":         "INTEGER*1",
     "f2c_i2":         "INTEGER*2",
     "f2c_i4":         "INTEGER*4",
     "f2c_i8":         "INTEGER*8",
     "f2c_i16":        "INTEGER*16",
-    F2C_REAL_CTOR:    "REAL",
     "f2c_r4":         "REAL*4",
     # One entry, because REAL*8 and DOUBLE PRECISION are ONE type (8 bytes
     # each; the gfortran -r8 model that made DP 16-byte binary128 is gone —
@@ -409,7 +428,7 @@ _CPP_TO_FORTRAN_BASE: Dict[str, str] = {
     "f2c_c8":         "COMPLEX*8",
     "f2c_c16":        "COMPLEX*16",
     "f2c_c32":        "COMPLEX*32",
-    "f2c_logical":    "LOGICAL",
+    "f2c_l4":         "LOGICAL*4",
     "f2c_l1":         "LOGICAL*1",
     "f2c_l2":         "LOGICAL*2",
     "f2c_l8":         "LOGICAL*8",
@@ -501,25 +520,25 @@ def fstring_view_type_name() -> str:
 
 def f2c_len_type_name() -> str:
     """C++ runtime type name for a Fortran CHARACTER length slot."""
-    return "f2c_len"
+    return "f2c_i4"  # a CHARACTER length parameter is a small integer
 
 
 def int_type_name(width: int) -> str:
     """C++ runtime integer type name for a byte width (``f2c_i8``, ...).
 
-    Delegates to ``_BASE_MAP`` (INTEGER*N → f2c_iN); falls back to the
-    default ``f2c_integer`` for widths without an explicit entry.
+    Delegates to ``_BASE_MAP`` (INTEGER*N → f2c_iN); a width without an
+    explicit entry names itself (f2c_i<width>).
     """
-    return _BASE_MAP.get(f"INTEGER*{width}", F2C_INTEGER_CTOR)
+    return _BASE_MAP.get(f"INTEGER*{width}", f"f2c_i{width}")
 
 
 def real_type_name(width: int) -> str:
     """C++ runtime real type name for a byte width (``f2c_r16``, ...).
 
-    Delegates to ``_BASE_MAP`` (REAL*N → f2c_rN); falls back to the
-    default ``f2c_real``.
+    Delegates to ``_BASE_MAP`` (REAL*N → f2c_rN); a width without an
+    explicit entry names itself (f2c_r<width>).
     """
-    return _BASE_MAP.get(f"REAL*{width}", F2C_REAL_CTOR)
+    return _BASE_MAP.get(f"REAL*{width}", f"f2c_r{width}")
 
 
 def resolve_len_name() -> str:

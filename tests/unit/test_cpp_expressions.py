@@ -57,8 +57,8 @@ class TestVoidPtrRef:
 
 class TestPtrDeref:
     def test_deref(self):
-        assert CppPtrDeref(ptr_name="_p_y", target_type="f2c_real").render() == \
-            "*static_cast<f2c_real*>(_p_y)"
+        assert CppPtrDeref(ptr_name="_p_y", target_type="f2c_r4").render() == \
+            "*static_cast<f2c_r4*>(_p_y)"
 
 
 # ── f2c_arg ABI wrapper ──────────────────────────────────────────
@@ -66,11 +66,11 @@ class TestPtrDeref:
 class TestF2CArg:
     def test_integer_literal_widened(self):
         expr = CppF2CArg(inner=CppLiteral(value="5"))
-        assert expr.render() == "f2c_arg(f2c_integer(5))"
+        assert expr.render() == "f2c_arg(f2c_i4(5))"
 
     def test_negative_integer_literal(self):
         expr = CppF2CArg(inner=CppUnaryOp(op="-", operand=CppLiteral(value="5")))
-        assert expr.render() == "f2c_arg(f2c_integer(-(5)))"
+        assert expr.render() == "f2c_arg(f2c_i4(-(5)))"
 
     def test_variable_not_widened(self):
         expr = CppF2CArg(inner=CppVariableRef(name="x"))
@@ -78,7 +78,7 @@ class TestF2CArg:
 
     def test_float_literal_widened(self):
         expr = CppF2CArg(inner=CppLiteral(value="5.0f"))
-        assert expr.render() == "f2c_arg(f2c_real(5.0f))"
+        assert expr.render() == "f2c_arg(f2c_r4(5.0f))"
 
     def test_float_no_f_suffix_not_widened(self):
         expr = CppF2CArg(inner=CppLiteral(value="5.0"))
@@ -87,7 +87,7 @@ class TestF2CArg:
     def test_arithmetic_of_integer_literals_widened(self):
         expr = CppF2CArg(inner=CppBinaryOp(
             left=CppLiteral(value="2"), op=" * ", right=CppLiteral(value="5")))
-        assert expr.render() == "f2c_arg(f2c_integer(2 * 5))"
+        assert expr.render() == "f2c_arg(f2c_i4(2 * 5))"
 
     def test_arithmetic_with_var_not_widened(self):
         expr = CppF2CArg(inner=CppBinaryOp(
@@ -289,15 +289,15 @@ class TestReinterpretCast:
         assert e.render() == "reinterpret_cast<void*>(x)"
 
     def test_explicit_target(self):
-        e = CppReinterpretCast(target_type="f2c_real*", inner=CppLiteral(value="p"))
-        assert e.render() == "reinterpret_cast<f2c_real*>(p)"
+        e = CppReinterpretCast(target_type="f2c_r4*", inner=CppLiteral(value="p"))
+        assert e.render() == "reinterpret_cast<f2c_r4*>(p)"
 
 
 
 class TestStaticCast:
     def test_render(self):
-        e = CppStaticCast(target_type="f2c_integer", inner=CppLiteral(value="1.5"))
-        assert e.render() == "static_cast<f2c_integer>(1.5)"
+        e = CppStaticCast(target_type="f2c_i4", inner=CppLiteral(value="1.5"))
+        assert e.render() == "static_cast<f2c_i4>(1.5)"
 
 
 class TestStringLen:
@@ -337,8 +337,8 @@ class TestPtrAdd:
 
 class TestLambdaExpr:
     def test_render(self):
-        e = CppLambdaExpr(params=["f2c_integer x"], body=CppLiteral(value="x"))
-        assert e.render() == "[&](f2c_integer x){ return x; }"
+        e = CppLambdaExpr(params=["f2c_i4 x"], body=CppLiteral(value="x"))
+        assert e.render() == "[&](f2c_i4 x){ return x; }"
 
     def test_with_return_type(self):
         e = CppLambdaExpr(params=["int x"], body=CppLiteral(value="x"), return_type="int")
@@ -353,9 +353,9 @@ class TestCommaExpr:
 
 class TestFunctionPtrCall:
     def test_render(self):
-        e = CppFunctionPtrCall(ptr_name="_p_fun", return_type="f2c_real", n_args=1,
+        e = CppFunctionPtrCall(ptr_name="_p_fun", return_type="f2c_r4", n_args=1,
                                call_args=[CppLiteral(value="1")])
-        assert e.render() == "(*reinterpret_cast<f2c_real(*)(void*)>(_p_fun))(1)"
+        assert e.render() == "(*reinterpret_cast<f2c_r4(*)(void*)>(_p_fun))(1)"
 
     def test_multi_arg(self):
         e = CppFunctionPtrCall(ptr_name="_p_fun", return_type="void", n_args=2,

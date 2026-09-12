@@ -6,19 +6,19 @@ delegation from the BLOCK DATA emit path.
 → C++ scalar type name.  It was promoted from ``src/cpp_ir/blockdata.cpp_type``
 (a hand-maintained DUPLICATE of ``_BASE_MAP``/``_fundamental_name`` that
 drifted — audit round 13 F2: it missed DOUBLE COMPLEX, naming a 16-byte
-member ``f2c_integer``).  These tests lock the type_mapping semantics in
+member ``f2c_i4``).  These tests lock the type_mapping semantics in
 place so a future refactor cannot silently change a type name.
 
 Semantics under test:
-  - bare INTEGER/REAL/DOUBLE PRECISION/LOGICAL → f2c_integer/f2c_real/
-    f2c_r8/f2c_logical (flag-aware width, name invariant)
+  - bare INTEGER/REAL/DOUBLE PRECISION/LOGICAL → f2c_i4/f2c_r4/
+    f2c_r8/f2c_l4 (flag-aware width, name invariant)
   - bare COMPLEX → f2c_c8 (f2c_c16 under -r8)
   - DOUBLE COMPLEX → f2c_c16
   - CHARACTER → char; CHARACTER*N → f2c::fstring<N>
   - INTEGER*N/REAL*N/COMPLEX*N/LOGICAL*N/BYTE → the _BASE_MAP entry
     (INTEGER*8 → f2c_i8, REAL*8 → f2c_r8, COMPLEX*8 → f2c_c8,
      COMPLEX*16 → f2c_c16, LOGICAL*1 → f2c_l1, ...)
-  - unknown type strings raise, never silently fall back to f2c_integer
+  - unknown type strings raise, never silently fall back to f2c_i4
 
 The BLOCK DATA layout tests pin the delegation: a mixed DOUBLE COMPLEX /
 INTEGER*8 / REAL*8 / COMPLEX*16 block must size 16/8/8/16 and stride the
@@ -36,10 +36,10 @@ from src.pipeline_utils import PipelineError
 # captured literally — not re-derived from shared logic, so drift in
 # type_mapping fails loudly.
 _I4_R4 = {
-    "INTEGER": "f2c_integer", "REAL": "f2c_real",
+    "INTEGER": "f2c_i4", "REAL": "f2c_r4",
     "DOUBLE PRECISION": "f2c_r8", "DOUBLE": "f2c_r8",
     "DOUBLEPRECISION": "f2c_r8", "COMPLEX": "f2c_c8",
-    "LOGICAL": "f2c_logical", "BYTE": "f2c_i1",
+    "LOGICAL": "f2c_l4", "BYTE": "f2c_i1",
     "CHARACTER": "char", "CHARACTER*1": "f2c::fstring<1>",
     "CHARACTER*10": "f2c::fstring<10>",
     "DOUBLE COMPLEX": "f2c_c16",
@@ -48,7 +48,7 @@ _I4_R4 = {
     "REAL*4": "f2c_r4", "REAL*8": "f2c_r8", "REAL*16": "f2c_r16",
     "COMPLEX*8": "f2c_c8", "COMPLEX*16": "f2c_c16",
     "COMPLEX*32": "f2c_c32",
-    "LOGICAL*1": "f2c_l1", "LOGICAL*2": "f2c_l2", "LOGICAL*4": "f2c_logical",
+    "LOGICAL*1": "f2c_l1", "LOGICAL*2": "f2c_l2", "LOGICAL*4": "f2c_l4",
     "LOGICAL*8": "f2c_l8", "LOGICAL*16": "f2c_l16",
 }
 
@@ -59,15 +59,20 @@ class TestFortranScalarCppName:
             assert fortran_scalar_cpp_name(ftype) == expected, \
                 f"{ftype}: got {fortran_scalar_cpp_name(ftype)}, want {expected}"
 
-    # ── flag awareness only moves widths, never the name of bare types ──
+    # ── flag awareness moves the NAME, because the name is the width ──
 
-    def test_bare_names_flag_invariant(self):
-        # The name of a bare INTEGER/REAL is the same under -i8/-r8; only the
-        # byte width changes (handled by fortran_scalar_size).
+    def test_bare_names_carry_the_flag_width(self):
+        # A bare INTEGER/REAL/LOGICAL resolves against the source's flags and
+        # is named for the width it got — there is no flag-dependent alias
+        # left for a build-time macro to re-point.
         flags = TypeMappingFlags(int_width=8, real_width=8)
-        assert fortran_scalar_cpp_name("INTEGER", flags) == "f2c_integer"
-        assert fortran_scalar_cpp_name("REAL", flags) == "f2c_real"
-        assert fortran_scalar_cpp_name("LOGICAL", flags) == "f2c_logical"
+        assert fortran_scalar_cpp_name("INTEGER", flags) == "f2c_i8"
+        assert fortran_scalar_cpp_name("REAL", flags) == "f2c_r8"
+        assert fortran_scalar_cpp_name("LOGICAL", flags) == "f2c_l8"
+        default = TypeMappingFlags(int_width=4, real_width=4)
+        assert fortran_scalar_cpp_name("INTEGER", default) == "f2c_i4"
+        assert fortran_scalar_cpp_name("REAL", default) == "f2c_r4"
+        assert fortran_scalar_cpp_name("LOGICAL", default) == "f2c_l4"
 
     def test_bare_complex_r8_promotes_name(self):
         # Under -r8 the bare COMPLEX member is 16 bytes and stores through
@@ -83,7 +88,7 @@ class TestFortranScalarCppName:
 
     def test_double_complex_is_dcomplex(self):
         # The drift this refactor deletes: the old local table missed DOUBLE
-        # COMPLEX and fell through to f2c_integer.
+        # COMPLEX and fell through to f2c_i4.
         assert fortran_scalar_cpp_name("DOUBLE COMPLEX") == "f2c_c16"
         assert fortran_scalar_cpp_name("DOUBLE COMPLEX",
                                        TypeMappingFlags(int_width=8)) \
@@ -108,7 +113,7 @@ class TestFortranScalarCppName:
 
     def test_unknown_kinded_width_raises(self):
         # REAL*2 / COMPLEX*4 are rejected by BOTH gfortran and ifort — the
-        # mapping must keep failing loudly, never name them f2c_real/f2c_c8.
+        # mapping must keep failing loudly, never name them f2c_r4/f2c_c8.
         for ftype in ("REAL*2", "COMPLEX*4", "INTEGER*3"):
             with pytest.raises(PipelineError):
                 fortran_scalar_cpp_name(ftype)

@@ -699,7 +699,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_real> ||
+                      std::is_same_v<std::decay_t<T>, f2c_r4> ||
                       std::is_same_v<std::decay_t<T>, f2c_r8>) {
             return fortran_g_format((double)val, w, d);
         } else {
@@ -712,7 +712,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd(fmt_spec.c_str() + 2, w, d);
         if (w == 0) w = 1;
         if constexpr (std::is_integral_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_integer> ||
+                      std::is_same_v<std::decay_t<T>, f2c_i4> ||
                       std::is_same_v<std::decay_t<T>, f2c_i4> ||
                       std::is_same_v<std::decay_t<T>, f2c_i8>) {
             // Fortran Z output is the value's stored bit pattern, whose width
@@ -757,7 +757,7 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         _decode_marker_wd_scale(fmt_spec.c_str() + 2, w, d, scale);
         if (w == 0) w = 12; if (d == 0) d = 6;
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
-                      std::is_same_v<std::decay_t<T>, f2c_real> ||
+                      std::is_same_v<std::decay_t<T>, f2c_r4> ||
                       std::is_same_v<std::decay_t<T>, f2c_r8>) {
             int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
             char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';
@@ -1226,7 +1226,7 @@ struct has_size_and_bracket<T, std::void_t<
 // INTEGER*2 and INTEGER*16 (int8_t / int16_t / __int128), so the runtime
 // cannot recover logical-ness from the value type alone: list-directed
 // output printed " 1"/" 0" for them where Fortran prints " T"/" F".
-// (LOGICAL*4 → f2c_logical and LOGICAL*8 → f2c_l8 have distinct runtime
+// (LOGICAL*4 → f2c_l4 and LOGICAL*8 → f2c_l8 have distinct runtime
 // types, so they were already correct.)  A runtime-only fix is impossible
 // — tagging INTEGER*1/*2/*16 as logical would break their own " 1"/" 0" —
 // so the emitter wraps each LOGICAL*1/*2/*16 item of a list-directed WRITE
@@ -1237,7 +1237,7 @@ struct has_size_and_bracket<T, std::void_t<
 // learn about logical kinds:
 //   * scalar / scalar-like wrapper → bool      (write_default_fp's bool
 //       branch: " T"/" F", 2-char field, est=2 and col_pos += 2)
-//   * array-shaped operand         → std::vector<f2c_logical> (the
+//   * array-shaped operand         → std::vector<f2c_l4> (the
 //       existing vector overload emits one field per element)
 // Fortran defines a logical as true iff its storage is non-zero, hence the
 // static_cast<bool> per element.  Conversion is per ITEM, so unformatted
@@ -1246,14 +1246,14 @@ struct has_size_and_bracket<T, std::void_t<
 // ═══════════════════════════════════════════════════════════════
 
 namespace detail {
-// Canonical logical element: f2c_logical's Fortran .TRUE. representation
+// Canonical logical element: f2c_l4's Fortran .TRUE. representation
 // (-1) / .FALSE. (0).  Only truthiness is carried across — the source kind
 // is irrelevant to list-directed output, which prints T/F for every kind.
-inline f2c_logical logical_elem(bool b) { return f2c_logical(b ? -1 : 0); }
+inline f2c_l4 logical_elem(bool b) { return f2c_l4(b ? -1 : 0); }
 
 template<typename Container>
-inline std::vector<f2c_logical> logical_vec(const Container& c, int n) {
-    std::vector<f2c_logical> r;
+inline std::vector<f2c_l4> logical_vec(const Container& c, int n) {
+    std::vector<f2c_l4> r;
     if (n > 0) r.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) r.push_back(logical_elem(static_cast<bool>(c[i])));
     return r;
@@ -1264,7 +1264,7 @@ inline std::vector<f2c_logical> logical_vec(const Container& c, int n) {
 // slice_proxy, C array): one tagged value per element in storage order.
 template<typename T>
 inline std::enable_if_t<has_size_and_bracket<T>::value || std::is_array_v<T>,
-                        std::vector<f2c_logical>>
+                        std::vector<f2c_l4>>
 as_logical(const T& c) {
     if constexpr (std::is_array_v<T>) {
         return detail::logical_vec(c, static_cast<int>(std::extent_v<T>));
@@ -1274,7 +1274,7 @@ as_logical(const T& c) {
 }
 
 // Scalar operand: a logical-kind variable, array element, expression result
-// (bool / f2c_logical / f2c_l8 / int8_t / int16_t / __int128) or a scalar
+// (bool / f2c_l4 / f2c_l8 / int8_t / int16_t / __int128) or a scalar
 // wrapper (common_ref<T>, data_var<T>) exposing a bool conversion.
 template<typename T>
 inline std::enable_if_t<!has_size_and_bracket<T>::value && !std::is_array_v<T>,
@@ -1285,8 +1285,8 @@ as_logical(const T& v) { return static_cast<bool>(v); }
 // descriptor's own 1-based operator() — it has size() but no operator[],
 // so the shape trait cannot classify it.
 template<typename T, int N>
-inline std::vector<f2c_logical> as_logical(const f2c::fortran_array<T, N>& a) {
-    std::vector<f2c_logical> r;
+inline std::vector<f2c_l4> as_logical(const f2c::fortran_array<T, N>& a) {
+    std::vector<f2c_l4> r;
     const ptrdiff_t n = a.size();
     if (n > 0) r.reserve(static_cast<size_t>(n));
     for (ptrdiff_t i = 1; i <= n; ++i)
@@ -1303,8 +1303,8 @@ inline bool as_logical(const f2c::scalar_ptr<T>& p) {
 // Implied-DO: for_each already flattens nested implied-DO / tuple terms
 // into leaf values, so collect them in write order.
 template<typename F>
-inline std::vector<f2c_logical> as_logical(const f2c::implied_do<F>& ido) {
-    std::vector<f2c_logical> r;
+inline std::vector<f2c_l4> as_logical(const f2c::implied_do<F>& ido) {
+    std::vector<f2c_l4> r;
     ido.for_each([&r](const auto& v) {
         r.push_back(detail::logical_elem(static_cast<bool>(v)));
     });
@@ -1312,8 +1312,8 @@ inline std::vector<f2c_logical> as_logical(const f2c::implied_do<F>& ido) {
 }
 
 template<typename T>
-inline std::vector<f2c_logical> as_logical(const f2c::implied_do_ref<T>& ido) {
-    std::vector<f2c_logical> r;
+inline std::vector<f2c_l4> as_logical(const f2c::implied_do_ref<T>& ido) {
+    std::vector<f2c_l4> r;
     ido.for_each([&r](const T& v) {
         r.push_back(detail::logical_elem(static_cast<bool>(v)));
     });
@@ -1334,13 +1334,12 @@ struct has_data_and_size<T, std::void_t<
 
 template<typename T>
 inline void write_default_fp(FILE* fp, T val) {
-    if constexpr (std::is_same_v<T, f2c_integer>) {
-        fprintf(fp, F2C_FMT_INTEGER, val);
-    } else if constexpr (std::is_same_v<T, f2c_real>) {
-#ifdef F2C_REAL_IS_DOUBLE
-        std::string s = fortran_list_real<F2C_SIGD_R8>((double)val);
-        fprintf(fp, "%s", s.c_str());
-#elif defined(F2C_COMPILER_IFORT)
+    if constexpr (std::is_same_v<T, f2c_i8>) {
+        fprintf(fp, F2C_FMT_I8, (long long)val);
+    } else if constexpr (std::is_same_v<T, f2c_i4>) {
+        fprintf(fp, F2C_FMT_I4, (int)val);
+    } else if constexpr (std::is_same_v<T, f2c_r4>) {
+#ifdef F2C_COMPILER_IFORT
         // ifort REAL*4 (float): use 7-digit ifort-compatible format
         std::string s = fortran_list_real_r4((double)val);
         fprintf(fp, "%s", s.c_str());
@@ -1385,7 +1384,7 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
         fprintf(fp, "%s", s.c_str());
     }
-    else if constexpr (std::is_same_v<T, f2c_logical>) {
+    else if constexpr (std::is_same_v<T, f2c_l4>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
     } else if constexpr (std::is_same_v<T, f2c_l8>) {
         fprintf(fp, " %c", val.val ? 'T' : 'F');    // Fortran: T/F
@@ -1440,10 +1439,9 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, f2c_i1>) {
         // BYTE / INTEGER*1: 5-char field (gfortran/ifort I4 + leading
         // separator space).  Must precede is_integral_v below: without a
-        // dedicated branch, int8_t would print through F2C_FMT_INTEGER,
-        // which widens to "%20ld" under F2C_INTEGER_IS_I8 — specifier
-        // vs (int) argument mismatch is UB (high register bits garbage →
-        // e.g. -1 printed as 4294967295).
+        // dedicated branch, int8_t would print through F2C_FMT_I8 and the
+        // "%20lld" specifier would mismatch the (int) argument — UB, with
+        // garbage from the high register bits (e.g. -1 as 4294967295).
         fprintf(fp, " %4d", (int)val);
     } else if constexpr (std::is_same_v<T, f2c_i2>) {
         // INTEGER*2: 6-char field (gfortran I6)
@@ -1451,7 +1449,7 @@ inline void write_default_fp(FILE* fp, T val) {
     } else if constexpr (std::is_same_v<T, bool>) {
         fprintf(fp, " %c", val ? 'T' : 'F');
     } else if constexpr (std::is_same_v<T, f2c_i4>) {
-        // INTEGER*4: 12-char field (gfortran I12 / standard F2C_FMT_INTEGER)
+        // INTEGER*4: 12-char field (gfortran I12 — F2C_FMT_I4)
         fprintf(fp, " %12d", (int32_t)val);
     } else if constexpr (std::is_same_v<T, f2c_i8>) {
         // INTEGER*8: 20-char field (%20ld, matching gfortran list-directed)
@@ -1469,9 +1467,8 @@ inline void write_default_fp(FILE* fp, T val) {
 #endif
         } else {
             // Sub-8-byte bare integrals: fixed %12d with an (int) argument.
-            // Never F2C_FMT_INTEGER here — under F2C_INTEGER_IS_I8 it widens
-            // to "%20ld", which mismatches the (int) argument (UB; the high
-            // register bits are undefined and garbage is printed).
+            // Never the 8-byte form here — its "%20lld" would mismatch the
+            // (int) argument (UB; the high register bits are garbage).
             fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
@@ -1586,9 +1583,9 @@ inline void write_default_nospace_fp(FILE* fp, T val) {
             fprintf(fp, " %20ld", (long)(int64_t)val);
 #endif
         } else {
-            // Same fixed-width %12d as write_default_fp: F2C_FMT_INTEGER
-            // widens to "%20ld" under F2C_INTEGER_IS_I8 and mismatches the
-            // (int) argument (UB — garbage output, e.g. -1 as 4294967295).
+            // Same fixed-width %12d as write_default_fp: the 8-byte form's
+            // "%20lld" would mismatch the (int) argument (UB — garbage
+            // output, e.g. -1 as 4294967295).
             fprintf(fp, " %12d", (int)val);
         }
     } else if constexpr (std::is_floating_point_v<T>) {
@@ -2554,7 +2551,7 @@ struct write_builder {
             // Logical format (%c): convert to 'T'/'F'
             // Check for %c, %1c, %8c etc (width between % and c)
             if (fmt_spec.size() >= 2 && fmt_spec.front() == '%' && fmt_spec.back() == 'c') {
-                if constexpr (std::is_same_v<T, f2c_logical>)
+                if constexpr (std::is_same_v<T, f2c_l4>)
                     fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
                 else if constexpr (std::is_same_v<T, f2c_l8>)
                     fprintf(fp, fmt_spec.c_str(), val.val ? 'T' : 'F');
@@ -2564,7 +2561,7 @@ struct write_builder {
                     fprintf(fp, fmt_spec.c_str(), val);
             }
             // Type-aware fprintf with Fortran-style overflow check
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer> ||
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_i4> ||
                                std::is_same_v<std::decay_t<T>, f2c_i4> ||
                                std::is_same_v<std::decay_t<T>, f2c_i8>) {
                 // Check for %s format (Hollerith byte output with A format)
@@ -2603,7 +2600,7 @@ struct write_builder {
                 write_one_fmt(val.i);
                 return;
             }
-            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_real> ||
+            else if constexpr (std::is_same_v<std::decay_t<T>, f2c_r4> ||
                                std::is_same_v<std::decay_t<T>, f2c_r8> ||
                                std::is_same_v<std::decay_t<T>, f2c_r4>) {
                 // Check for %s format (Hollerith byte output with A format)
@@ -2816,14 +2813,14 @@ struct write_builder {
             // Use partial specialization via a helper to avoid instantiation
             // errors on non-class types.
             using est_type = typename f2c::detail::unwrap_common_ref<std::decay_t<T>>::type;
-            int est = 21;  // default: f2c_integer with -i8
-            if constexpr (std::is_same<est_type, f2c_logical>::value) {
+            int est = 21;  // default: f2c_i4 with -i8
+            if constexpr (std::is_same<est_type, f2c_l4>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, f2c_l8>::value) {
                 est = 2;
             } else if constexpr (std::is_same<est_type, bool>::value) {
                 est = 2;  // bare bool (e.g. llt/lge results): " %c" = 2 chars,
-                          // same as f2c_logical — the est estimate must match
+                          // same as f2c_l4 — the est estimate must match
                           // write_default_fp's actual output width or the
                           // 80-column (ifort) wrap fires far too early
             } else if constexpr (std::is_same<est_type, f2c_i8>::value) {
@@ -2846,35 +2843,25 @@ struct write_builder {
             else if constexpr (is_fstring<est_type>::value ||
                                is_fstring_dyn<est_type>::value)
                 est = val.len();  // full width including trailing spaces
-            else if constexpr (std::is_same<est_type, f2c_real>::value)
-#ifdef F2C_REAL_IS_DOUBLE
-                est = 24;  // match ifort -r8 field width
-#elif defined(F2C_COMPILER_IFORT)
-                est = 15;  // ifort i4: 15-char field in list-directed
-#else
-                est = 17;  // right-justified in 17-char field
-#endif
             else if constexpr (std::is_same<est_type, f2c_r4>::value)
 #ifdef F2C_COMPILER_IFORT
-                est = 15;  // ifort i4: 15-char field
+                est = 15;  // ifort r4: 15-char field
 #else
-                est = 17;  // REAL*4: 17-char field
+                est = 17;  // gfortran REAL*4: right-justified in 17-char field
 #endif
             else if constexpr (std::is_same<est_type, f2c_r8>::value)
                 est = 24;
-#ifdef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<est_type, f2c_integer>::value) {
+            // Integer fields follow the type's OWN width, which is now static:
+            // f2c_i4 is 4-byte and f2c_i8 is 8-byte in every configuration.
+            else if constexpr (std::is_same<est_type, f2c_i8>::value) {
 #ifdef F2C_COMPILER_IFORT
                 est = 22;  // ifort i8: " %21lld" = 22 chars total
 #else
                 est = 21;  // " %20lld" = 21 chars total
 #endif
             }
-#endif
-#ifndef F2C_INTEGER_IS_I8
-            else if constexpr (std::is_same<est_type, f2c_integer>::value)
+            else if constexpr (std::is_same<est_type, f2c_i4>::value)
                 est = 12;  // "%12d"
-#endif
             if (col_pos + est > line_width) {
                 fputc('\n', fp);
                 col_pos = 0;
@@ -2961,23 +2948,12 @@ struct write_builder {
                 write_one_default(_elem);
             }
             prev_char = false;
-        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_integer>) {
-            // List-directed integer: match the target compiler's field width.
-            // ifort uses 12-char fields for i4 (1 separator + 11-digit value)
-            // and 22-char fields for i8 (1 separator + 21-digit value);
-            // gfortran uses 21-char i8 fields (1 separator + 20-digit value).
-#ifdef F2C_INTEGER_IS_I8
-            // int64_t is `long` on LP64 but `long long` on LLP64 — cast to the
-            // fixed-width `long long` and use %lld so the specifier matches on
-            // both (same portable pattern as _write_fortran_int above).
-#ifdef F2C_COMPILER_IFORT
-            fprintf(fp, " %21lld", (long long)(int64_t)val);
-#else
-            fprintf(fp, " %20lld", (long long)(int64_t)val);
-#endif
-#else
+        } else if constexpr (std::is_same_v<std::decay_t<T>, f2c_i4>) {
+            // List-directed integer: the field follows the type's OWN width,
+            // which is static — f2c_i4 is 4-byte in every configuration, so a
+            // "%11d" field, and f2c_i8 (handled above) gets the 8-byte field.
+            // ifort uses 12-char fields for i4 (1 separator + 11-digit value).
             fprintf(fp, " %11d", (int)val);
-#endif
             prev_char = false;
         } else {
             write_default_fp(fp, val);
@@ -2995,29 +2971,19 @@ struct write_builder {
 #else
             col_pos += 21;  // " %20ld" = 21 chars total
 #endif
-        } else if constexpr (std::is_same<col_type, f2c_integer>::value) {
-#ifdef F2C_INTEGER_IS_I8
-#ifdef F2C_COMPILER_IFORT
-            col_pos += 22;  // " %21lld" = 22 chars total (ifort i8 field)
-#else
-            col_pos += 21;  // " %20lld" = 21 chars total
-#endif
-#else
+        } else if constexpr (std::is_same<col_type, f2c_i4>::value) {
             col_pos += 12;  // " %11d" = 12 chars total
-#endif
-        } else if constexpr (std::is_same<col_type, f2c_logical>::value ||
+        } else if constexpr (std::is_same<col_type, f2c_l4>::value ||
                              std::is_same<col_type, f2c_l8>::value ||
                              std::is_same<col_type, bool>::value)
-            col_pos += 2;  // bool: " %c" = 2 chars, same as f2c_logical
+            col_pos += 2;  // bool: " %c" = 2 chars, same as f2c_l4
         else if constexpr (std::is_same<col_type, f2c_i1>::value)
             col_pos += 5;  // " %4d" = 5 chars total
         else if constexpr (std::is_same<col_type, f2c_i2>::value)
             col_pos += 7;
-        else if constexpr (std::is_same<col_type, f2c_real>::value)
-#ifdef F2C_REAL_IS_DOUBLE
-            col_pos += 24;  // match ifort -r8 field width
-#elif defined(F2C_COMPILER_IFORT)
-            col_pos += 15;  // ifort i4: 15-char field
+        else if constexpr (std::is_same<col_type, f2c_r4>::value)
+#ifdef F2C_COMPILER_IFORT
+            col_pos += 15;  // ifort r4: 15-char field
 #else
             col_pos += 17;
 #endif
@@ -3060,11 +3026,8 @@ struct write_builder {
                         col_pos += 21;  // " %20ld"
 #endif
                     } else {
-#ifdef F2C_INTEGER_IS_I8
-                        col_pos += 21;  // F2C_FMT_INTEGER " %20ld"
-#else
-                        col_pos += 13;  // F2C_FMT_INTEGER " %12d"
-#endif
+                        // Sub-8-byte integrals use F2C_FMT_I4 (" %12d").
+                        col_pos += 13;
                     }
                 } else {
                     // Other variable-width types: col_pos = current stream
@@ -3928,9 +3891,9 @@ inline void write(int unit, const char* fmt, literal_write_tag) {
 
 // ── Hollerith format (INTEGER variable containing packed chars) ──
 // Fortran:  INTEGER FMT;  DATA FMT/4H(a )/;  WRITE(6, FMT) val
-// C++:      f2c::write(6, f2c_integer{...}), val;
+// C++:      f2c::write(6, f2c_i4{...}), val;
 // Decodes the integer's bytes as characters and builds a format string.
-inline write_builder write(int unit, f2c_integer fmt_val) {
+inline write_builder write(int unit, f2c_i4 fmt_val) {
     static thread_local char _fmt_buf[9];  // max 8 chars + NUL for i8
     uint64_t val = static_cast<uint64_t>(fmt_val);
     int len = 0;
@@ -3949,13 +3912,13 @@ inline write_builder write(int unit, f2c_integer fmt_val) {
 
 // ── Hollerith format from integer array ──
 template<int N>
-inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -3967,18 +3930,18 @@ inline write_builder write(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from f2c::fixed_arr<f2c_integer> ──
+// ── Hollerith format from f2c::fixed_arr<f2c_i4> ──
 // SAVE-local format arrays (fixed_arr) can serve as the format spec the
 // same way f2c::arr does; decode the packed Hollerith bytes back into a
-// format string.  Mirrors the f2c::arr<f2c_integer, N> overload above.
+// format string.  Mirrors the f2c::arr<f2c_i4, N> overload above.
 template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -3993,17 +3956,17 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_a
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
-// <f2c_real>).  Decode the bytes back into a format string.
+// <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
-inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -4015,17 +3978,17 @@ inline write_builder write(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
 template<int N>
-inline write_builder write(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
+inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -4542,9 +4505,9 @@ struct sprintf_list_builder {
             // to bool directly, so bool is the logical vocabulary of this
             // path.  Must precede is_integral_v below, which bool satisfies.
             snprintf(tmp, sizeof(tmp), " %c", val ? 'T' : 'F');
-        } else if constexpr (std::is_same_v<T, f2c_integer> || std::is_integral_v<T>) {
+        } else if constexpr (std::is_same_v<T, f2c_i4> || std::is_integral_v<T>) {
             snprintf(tmp, sizeof(tmp), "%12d", (int)val);
-        } else if constexpr (std::is_same_v<T, f2c_real>) {
+        } else if constexpr (std::is_same_v<T, f2c_r4>) {
             std::string s = fortran_list_real<9>((double)val);
             snprintf(tmp, sizeof(tmp), "%s", s.c_str());
         } else {
@@ -4562,8 +4525,8 @@ struct sprintf_list_builder {
     // ── Tagged logical array ──
     // f2c::as_logical(<array-shaped logical item>) yields one canonical
     // element per element in storage order; emit one T/F field each.
-    sprintf_list_builder& operator,(const std::vector<f2c_logical>& vals) {
-        for (const f2c_logical& v : vals) (*this), static_cast<bool>(v);
+    sprintf_list_builder& operator,(const std::vector<f2c_l4>& vals) {
+        for (const f2c_l4& v : vals) (*this), static_cast<bool>(v);
         return *this;
     }
 

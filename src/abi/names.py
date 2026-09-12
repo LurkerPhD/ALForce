@@ -8,10 +8,15 @@ is standalone and must not import ``src.type_mapping`` or ``src.cpp_ir``.
 """
 
 F2C_ARG_WRAPPER = "f2c_arg"
-F2C_INTEGER_CTOR = "f2c_integer"
-F2C_REAL_CTOR = "f2c_real"
-F2C_DOUBLE_CTOR = "f2c_r8"
-F2C_LOGICAL_CTOR = "f2c_logical"
+# Default-kind ABI type names carry a ``{w}`` placeholder: every construction
+# site already passes the effective width as the type's ``size``, so
+# ``CppFundamentalType`` substitutes it and the emitted name is always
+# explicit — f2c_i4/f2c_i8, f2c_r4/f2c_r8, f2c_l4/f2c_l8.  Nothing in
+# generated code then depends on a build-time default-kind macro.
+F2C_INTEGER_CTOR = "f2c_i{w}"
+F2C_REAL_CTOR = "f2c_r{w}"
+F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
+F2C_LOGICAL_CTOR = "f2c_l{w}"
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
 
@@ -47,3 +52,26 @@ def complex_ctor_name(is_double: bool) -> str:
     helper is the single place lowering asks for the literal ctor name.
     """
     return "f2c_c16" if is_double else "f2c_c8"
+
+
+def default_int_type_name(int_width: int) -> str:
+    """Explicit C++ name for a bare Fortran INTEGER at *int_width*.
+
+    The width-free helpers below exist for sites that build a type name as
+    TEXT (a ``f2c_arg(...)`` widening, a loop-variable declaration) rather
+    than through ``CppFundamentalType``, whose ``size`` carries the width.
+    Such a site must pass the width it is compiling under — the writer
+    previously relied on the runtime's ``F2C_INTEGER_IS_I8`` macro to pick,
+    which is exactly the build-time coupling this naming removes.
+    """
+    return f"f2c_i{int_width}"
+
+
+def default_real_type_name(real_width: int) -> str:
+    """Explicit C++ name for a bare Fortran REAL at *real_width*."""
+    return f"f2c_r{real_width}"
+
+
+def default_logical_type_name(int_width: int) -> str:
+    """Explicit C++ name for a bare Fortran LOGICAL (follows INTEGER)."""
+    return f"f2c_l{int_width}"

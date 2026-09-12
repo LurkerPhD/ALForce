@@ -53,6 +53,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                   callee_is_assumed_char: bool = False,
                   is_const_lvalue: bool = False,
                   is_substr_lvalue: bool = False,
+                  int_width: int = 4,
+                  real_width: int = 4,
                   ) -> Tuple[CppExpression, List[CppStatement], int, Optional[CppExpression]]:
     """Wrap a lowered call argument with ABI-appropriate CppIR wrappers.
 
@@ -93,7 +95,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # that may modify it (flang Aliasing doc — INTENT(IN) is necessary
         # but not sufficient for non-modification).
         if is_const_lvalue:
-            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+            return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
         # A scalar actual lowered to a literal — a USE-imported module
         # PARAMETER inlined at its use site (module_use_pass) — has no
         # addressable storage: `&1.0E0` would not compile.  f2c_arg
@@ -101,7 +103,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # Fortran semantics: an actual argument that cannot be referenced
         # directly is copied to a temporary across the call (flang docs).
         if isinstance(arg_expr, CppLiteral):
-            return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+            return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
         return CppAddrOf(inner=arg_expr), extra_stmts, tc, None
     if abi == "array":
         # Raw T* pointer (assumed-size array param) passes through directly.
@@ -138,11 +140,11 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         # contiguous temporary before f2c_arg (Fortran copy-in of a
         # non-contiguous section — see pack_descriptor_slice).
         arg_expr = pack_descriptor_slice(arg_expr)
-        return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+        return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
     if abi == "subroutine_dummy":
         return arg_expr, extra_stmts, tc, None
     # Default: literal-style wrapping.
-    return CppF2CArg(inner=arg_expr), extra_stmts, tc, None
+    return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
 
 
 def _wrap_external_func(ea) -> CppExpression:
@@ -237,7 +239,7 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
         # const char* — the void* ABI needs the const-safe f2c_arg adapter
         # (same treatment as the scalar path in wrap_call_arg; f2c_arg
         # strips cv-qualifiers and, for fstring, forwards the data buffer).
-        wrapped = CppF2CArg(inner=arg_expr)
+        wrapped = CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width)
     else:
         wrapped = CppDataRef(inner=arg_expr)
     second_arg = None

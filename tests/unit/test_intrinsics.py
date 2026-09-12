@@ -114,7 +114,13 @@ class TestSpotChecks:
         assert FORTRAN_INTRINSIC_TO_C["MAXVAL"] == "f2c::maxval"
 
     def test_type_conversion(self):
-        assert FORTRAN_INTRINSIC_TO_C["INT"] == "static_cast<f2c_integer>"
+        # A kind-less conversion stores through the file's DEFAULT kind, so
+        # the table carries a {w} placeholder the consumer resolves against
+        # the file's flags (there is no flag-dependent alias to name).
+        assert runtime_name("INT") == "static_cast<f2c_i4>"
+        assert runtime_name("INT", int_width=8) == "static_cast<f2c_i8>"
+        assert runtime_name("FLOAT") == "static_cast<f2c_r4>"
+        assert runtime_name("FLOAT", real_width=8) == "static_cast<f2c_r8>"
         assert FORTRAN_INTRINSIC_TO_C["REAL"] == "f2c::real"
 
     def test_escape_is_uppercase_forward_consistent(self):

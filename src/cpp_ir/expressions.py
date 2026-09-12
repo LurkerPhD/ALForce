@@ -11,10 +11,9 @@ from typing import Optional, Callable, List, Any, TYPE_CHECKING
 
 from src.abi.names import (
     F2C_ARG_WRAPPER,
-    F2C_INTEGER_CTOR,
-    F2C_REAL_CTOR,
+    default_int_type_name, default_logical_type_name,
+    default_real_type_name,
     F2C_DOUBLE_CTOR,
-    F2C_LOGICAL_CTOR,
 )
 from src.abi.target import DEFAULT_TARGET
 from src.intrinsics import runtime_name as _runtime_name
@@ -113,32 +112,41 @@ class CppPtrDeref(CppExpression):
 
 @dataclass
 class CppF2CArg(CppExpression):
-    """f2c_arg(expr) — ABI argument wrapper for literals/expressions."""
+    """f2c_arg(expr) — ABI argument wrapper for literals/expressions.
+
+    ``int_width`` / ``real_width`` are the widths of the file being emitted.
+    The widening below names a type as TEXT, so it must be told the width —
+    the name is explicit (``f2c_i8``, not a runtime alias whose width a
+    build-time macro would pick).
+    """
     inner: CppExpression = None
+    int_width: int = 4
+    real_width: int = 4
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
         inner_str = self.inner.render(emit_type) if self.inner is not None else ""
-        # Widen pure integer-literal expressions to f2c_integer() so the ABI
-        # temporary has the correct width (prevents int → f2c_integer size
-        # mismatch when F2C_INTEGER_IS_I8).  Integer literals are the only
-        # C++ built-in-int operands in generated code — any variable or
-        # function operand is already f2c_*-typed and propagates the width.
+        # Widen a pure integer-literal expression to the file's INTEGER type
+        # so the ABI temporary has the right width — a bare C++ literal is
+        # int (4 bytes) even when the Fortran default INTEGER is 8.  Integer
+        # literals are the only C++ built-in-int operands in generated code;
+        # any variable or function operand is already f2c_*-typed.
         if self._is_integer_literal_expr(self.inner):
-            return f"{F2C_ARG_WRAPPER}({F2C_INTEGER_CTOR}({inner_str}))"
-        # LOGICAL literals lower to C++ bool (1 byte); widen to f2c_logical
-        # (4/8 bytes) so the ABI temporary matches the Fortran LOGICAL dummy's
+            ct = default_int_type_name(self.int_width)
+            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+        # LOGICAL literals lower to C++ bool (1 byte); widen to the file's
+        # LOGICAL type so the ABI temporary matches the Fortran dummy's
         # storage — otherwise the callee reads uninitialized high bytes.
         if self._is_logical_literal_expr(self.inner):
-            return f"{F2C_ARG_WRAPPER}({F2C_LOGICAL_CTOR}({inner_str}))"
-        # DOUBLE PRECISION literals lower to a bare C++ double literal;
-        # widen to f2c_r8 so the ABI temporary matches the Fortran
-        # DOUBLE PRECISION dummy's storage (16 bytes under gfortran -r8,
-        # where f2c_r8 is long double — a double temporary would make
-        # the callee read 8 uninitialized high bytes).
+            ct = default_logical_type_name(self.int_width)
+            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
+        # DOUBLE PRECISION literals lower to a bare C++ double literal; widen
+        # to f2c_r8 so the ABI temporary matches the Fortran DOUBLE PRECISION
+        # dummy's storage (f2c_r8 is always 8 bytes).
         if self._is_double_literal_expr(self.inner):
             return f"{F2C_ARG_WRAPPER}({F2C_DOUBLE_CTOR}({inner_str}))"
         if self._is_float_literal(inner_str):
-            return f"{F2C_ARG_WRAPPER}({F2C_REAL_CTOR}({inner_str}))"
+            ct = default_real_type_name(self.real_width)
+            return f"{F2C_ARG_WRAPPER}({ct}({inner_str}))"
         return f"{F2C_ARG_WRAPPER}({inner_str})"
 
     @classmethod

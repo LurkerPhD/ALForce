@@ -370,6 +370,12 @@ class CppWriteStmt(CppStatement):
     fmt: str = "*"
     fmt_expr: Optional['CppExpression'] = None
     items: List['CppExpression'] = field(default_factory=list)
+    # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
+    # integer literal to the Fortran default INTEGER type, whose name is now
+    # explicit (f2c_i4 / f2c_i8), so the emitter needs the width rather than
+    # a build-time macro.
+    int_width: int = 4
+    real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
@@ -404,6 +410,12 @@ class CppReadStmt(CppStatement):
     unit: str = ""
     fmt: str = "*"
     items: List['CppExpression'] = field(default_factory=list)
+    # The file's INTEGER/REAL widths.  An unformatted WRITE widens a bare C++
+    # integer literal to the Fortran default INTEGER type, whose name is now
+    # explicit (f2c_i4 / f2c_i8), so the emitter needs the width rather than
+    # a build-time macro.
+    int_width: int = 4
+    real_width: int = 4
     iostat_var: Optional[Union[str, 'CppExpression']] = None
     err_label: Optional[int] = None
     end_label: Optional[int] = None
@@ -544,6 +556,10 @@ class CppWhereStmt(CppStatement):
     loop_bound: str = ""              # _f2c_where_n = <this expression> (empty = nested WHERE)
     mask_var: str = ""                # element-wise mask expression (inside the loop)
     loop_var: str = "_f2c_wi"         # loop index variable name
+    # The file's INTEGER width: the loop index and trip count are default-kind
+    # INTEGERs, named explicitly (f2c_i4 / f2c_i8) since the emitter builds
+    # that declaration as text.
+    int_width: int = 4
     body: List[CppStatement] = field(default_factory=list)
     elsewhere: List['CppElsewhere'] = field(default_factory=list)
 
@@ -569,6 +585,9 @@ class CppForallStmt(CppStatement):
     indices: List['CppForallIndex'] = field(default_factory=list)
     mask_var: Optional[str] = None     # mask expression variable
     body: List[CppStatement] = field(default_factory=list)
+    # The file's INTEGER width — the loop indices are default-kind INTEGERs
+    # whose declaration the emitter builds as text.
+    int_width: int = 4
 
 
 @dataclass

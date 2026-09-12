@@ -36,9 +36,9 @@ namespace f2c {
 // output / input (6 / 5 — the gfortran/ifort values this runtime implements
 // in the write/read unit dispatch).  Referenced by generated code when a
 // program USEs, INTRINSIC :: ISO_FORTRAN_ENV and writes to error_unit.
-constexpr f2c_integer error_unit  = 0;
-constexpr f2c_integer output_unit = 6;
-constexpr f2c_integer input_unit  = 5;
+constexpr f2c_i4 error_unit  = 0;
+constexpr f2c_i4 output_unit = 6;
+constexpr f2c_i4 input_unit  = 5;
 
 // Forward declarations needed by this header
 template<typename Func> struct implied_do;
@@ -60,21 +60,17 @@ inline void _append_uint(std::string& s, unsigned v) {
     s.append(w, (size_t)(e - w));
 }
 inline std::string fortran_format_to_scanf(const char* fmt) {
-#ifdef F2C_INTEGER_IS_I8
-    if (!fmt || !*fmt) return "%ld";
-#else
+    // No format string means a default-kind INTEGER read.  The caller's own
+    // type decides the specifier — f2c_i4 is int32_t, f2c_i8 is int64_t.
     if (!fmt || !*fmt) return "%d";
-#endif
     std::string result;
     // Each edit descriptor expands to a %-spec ~2-4x its Fortran text, so
     // reserve ahead to avoid reallocation during the repeated appends below.
     if (fmt) result.reserve(std::strlen(fmt) * 3 + 8);
-    // Determine the correct integer scanf format for this platform
-#ifdef F2C_INTEGER_IS_I8
-    std::string int_fmt = "%ld";  // LP64: long = 64-bit
-#else
+    // Integer scanf specifier.  f2c_i4 (int32_t) and f2c_i8 (int64_t) are
+    // distinct types, so the 8-byte form is selected per type below rather
+    // than from a build-time default-kind macro.
     std::string int_fmt = "%d";
-#endif
     const char* p = fmt;
     if (*p == '(') p++;
     while (*p && *p != ')') {
@@ -185,7 +181,7 @@ struct open_builder {
     // Start above the preconnected console units (0/5/6, see
     // UnitManager::is_preconnected) and any low units a program may have
     // opened explicitly, with headroom for hand-picked units.
-    open_builder& newunit(f2c_integer& v) {
+    open_builder& newunit(f2c_i4& v) {
         for (int u = 10; u < 1000; u++) {
             if (!f2c::units().is_connected(u)) {
                 unit = u;
@@ -1272,7 +1268,7 @@ struct read_builder {
     }
 
     read_builder&& rec(int r) { rec_num = r; return std::move(*this); }
-    read_builder&& pos(f2c_integer p) { 
+    read_builder&& pos(f2c_i4 p) { 
         // Fortran stream POS= is 1-based byte position → C: seek to (p-1)
         if (fp && p > 0) { fseeko(fp, (off_t)(p - 1), SEEK_SET); clearerr(fp); }
         return std::move(*this); 
@@ -1997,20 +1993,14 @@ struct read_builder {
             if constexpr (is_fstring<T>::value) {
                 std::memset(val.data(), ' ', val.capacity());
                 n = fscanf(fp, "%s", val.data());
-            } else if constexpr (std::is_same_v<T, f2c_integer>)
-#ifdef F2C_INTEGER_IS_I8
-                n = fscanf(fp, "%ld", &val);
-#else
+            } else if constexpr (std::is_same_v<T, f2c_i4>)
                 n = fscanf(fp, "%d", &val);
-#endif
+            else if constexpr (std::is_same_v<T, f2c_i8>)
+                n = fscanf(fp, "%lld", (long long*)&val);
             else if constexpr (std::is_same_v<T, int>)
                 n = fscanf(fp, "%d", &val);
-            else if constexpr (std::is_same_v<T, f2c_real>)
-#ifdef F2C_REAL_IS_DOUBLE
-                n = fscanf(fp, "%lf", &val);
-#else
+            else if constexpr (std::is_same_v<T, f2c_r4>)
                 n = fscanf(fp, "%f", &val);
-#endif
             else if constexpr (std::is_same_v<T, float>)
                 n = fscanf(fp, "%f", &val);
             else if constexpr (std::is_same_v<T, f2c_r8> || std::is_same_v<T, double>)
@@ -2300,16 +2290,16 @@ inline read_builder read(int unit) {
 // Fortran:  INTEGER FRMT(10);  READ(U, FRMT, ERR=...) BUF
 // C++:      f2c::read(7, frmt), buf;
 // The format characters are packed into the integer array words by
-// f2c::hollerith<f2c_integer>; decode the bytes back into a format
+// f2c::hollerith<f2c_i4>; decode the bytes back into a format
 // string.  Mirrors the WRITE-side overloads in write.h.
 template<int N>
-inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2323,15 +2313,15 @@ inline read_builder read(int unit, const f2c::arr<f2c_integer, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_integer> (SAVE-local format arr) ──
+// ── Hollerith format from fixed_arr<f2c_i4> (SAVE-local format arr) ──
 template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
         uint64_t val = static_cast<uint64_t>(fmt_arr[ai]);
-        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_integer)); ++bi) {
+        for (int bi = 0; bi < static_cast<int>(sizeof(f2c_i4)); ++bi) {
             char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2348,17 +2338,17 @@ inline read_builder read(int unit, const f2c::fixed_arr<f2c_integer, N>& fmt_arr
 // ── Hollerith format from REAL array ──
 // NASTRAN stores format strings in REAL arrays (FF(1)=4H(I5): the
 // characters are packed into the REAL bit pattern by f2c::hollerith
-// <f2c_real>).  Decode the bytes back into a format string.
+// <f2c_r4>).  Decode the bytes back into a format string.
 template<int N>
-inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2372,17 +2362,17 @@ inline read_builder read(int unit, const f2c::arr<f2c_real, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
-// ── Hollerith format from fixed_arr<f2c_real> (SAVE-local REAL format arr) ──
+// ── Hollerith format from fixed_arr<f2c_r4> (SAVE-local REAL format arr) ──
 template<int N>
-inline read_builder read(int unit, const f2c::fixed_arr<f2c_real, N>& fmt_arr) {
+inline read_builder read(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        f2c_real fval = fmt_arr[ai];
-        char bytes[sizeof(f2c_real)];
-        std::memcpy(bytes, &fval, sizeof(f2c_real));
-        for (size_t bi = 0; bi < sizeof(f2c_real); ++bi) {
+        f2c_r4 fval = fmt_arr[ai];
+        char bytes[sizeof(f2c_r4)];
+        std::memcpy(bytes, &fval, sizeof(f2c_r4));
+        for (size_t bi = 0; bi < sizeof(f2c_r4); ++bi) {
             char c = bytes[bi];
             if (c == '\0') break;
             _fmt_buf.push_back(c);
@@ -2498,10 +2488,13 @@ inline read_builder sscanf(const fstring_dyn& buf, const char* fmt = nullptr) {
 // ═══════════════════════════════════════════════════════════════
 struct inquire_unit_builder {
     int unit;
-    f2c_logical* exist_   = nullptr;
-    f2c_logical* opened_  = nullptr;
-    int*  number_  = nullptr;
-    f2c_logical* named_   = nullptr;
+    f2c_l4* exist_   = nullptr;
+    f2c_l4* opened_  = nullptr;
+    // INQUIRE targets are the declared variable's own type (f2c_i4 or
+    // f2c_i8), never a build-time default kind, so bind a writer chosen
+    // from the type at the call site instead of an int*.
+    f2c::detail::int_sink number_;
+    f2c_l4* named_   = nullptr;
     char* name_    = nullptr;
     int   name_len = 0;
     char* access_      = nullptr;
@@ -2526,24 +2519,23 @@ struct inquire_unit_builder {
     inquire_unit_builder(const inquire_unit_builder&) = delete;
     inquire_unit_builder& operator=(const inquire_unit_builder&) = delete;
 
-    inquire_unit_builder& exist(bool& v)     { exist_  = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
-    inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
-    inquire_unit_builder& number(int& v)     { number_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
-    inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_unit_builder& named(f2c_logical& v) { named_ = &v; return *this; }
+    inquire_unit_builder& exist(bool& v)     { exist_  = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_unit_builder& exist(f2c_l4& v) { exist_ = &v; return *this; }
+    inquire_unit_builder& opened(bool& v)    { opened_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_unit_builder& opened(f2c_l4& v) { opened_ = &v; return *this; }
+    // f2c_i4 IS int, so a number(f2c_i4&) overload would redefine this one;
+    // f2c_i8 is a distinct type and needs its own.
+    inquire_unit_builder& number(int& v)     { number_.bind(v); return *this; }
+    inquire_unit_builder& number(f2c_i8& v)  { number_.bind(v); return *this; }
+    // (f2c_i4 IS int, so a number(f2c_i4&) overload would redefine the
+    // int one above.  The generated code's NUMBER= target is always the
+    // session's default integer, which under -i8 is f2c_i8 — handled by a
+    // widening path in the assignment, not by a separate overload.)
+    inquire_unit_builder& named(bool& v)     { named_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_unit_builder& named(f2c_l4& v) { named_ = &v; return *this; }
+    // f2c_i4 IS int, so these cover both spellings.
     inquire_unit_builder& recl(int& v)       { recl_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
     inquire_unit_builder& nextrec(int& v)    { nextrec_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_unit_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -2567,10 +2559,10 @@ struct inquire_unit_builder {
         _executed = true;
         auto& info = units().get_info(unit);
         _ok = true;
-        if (exist_)  *exist_  = f2c_logical(info.fp != nullptr ? -1 : 0);
-        if (opened_) *opened_ = f2c_logical(info.is_open ? -1 : 0);
-        if (number_) *number_ = unit;
-        if (named_)  *named_  = f2c_logical(!info.filename.empty() ? -1 : 0);
+        if (exist_)  *exist_  = f2c_l4(info.fp != nullptr ? -1 : 0);
+        if (opened_) *opened_ = f2c_l4(info.is_open ? -1 : 0);
+        number_.assign(unit);
+        if (named_)  *named_  = f2c_l4(!info.filename.empty() ? -1 : 0);
         if (name_ && name_len > 0)
             _inq_copy(name_, name_len, info.filename);
         if (access_ && access_len > 0) {
@@ -2649,9 +2641,9 @@ struct inquire_file_builder {
     // open_builder::file); the raw source may be a non-NUL-terminated
     // space-padded fstring<N>, so we must copy by length, not by c_str().
     std::string filename_;
-    f2c_logical* exist_     = nullptr;
-    f2c_logical* opened_    = nullptr;
-    f2c_logical* named_     = nullptr;
+    f2c_l4* exist_     = nullptr;
+    f2c_l4* opened_    = nullptr;
+    f2c_l4* named_     = nullptr;
     int*  number_    = nullptr;
     int*  recl_      = nullptr;
     int*  nextrec_   = nullptr;
@@ -2681,24 +2673,16 @@ struct inquire_file_builder {
     inquire_file_builder(const inquire_file_builder&) = delete;
     inquire_file_builder& operator=(const inquire_file_builder&) = delete;
 
-    inquire_file_builder& exist(bool& v)   { exist_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& exist(f2c_logical& v) { exist_ = &v; return *this; }
-    inquire_file_builder& opened(bool& v)  { opened_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& opened(f2c_logical& v) { opened_ = &v; return *this; }
-    inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_logical*>(&v); return *this; }
-    inquire_file_builder& named(f2c_logical& v) { named_ = &v; return *this; }
+    inquire_file_builder& exist(bool& v)   { exist_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_file_builder& exist(f2c_l4& v) { exist_ = &v; return *this; }
+    inquire_file_builder& opened(bool& v)  { opened_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_file_builder& opened(f2c_l4& v) { opened_ = &v; return *this; }
+    inquire_file_builder& named(bool& v)   { named_ = reinterpret_cast<f2c_l4*>(&v); return *this; }
+    inquire_file_builder& named(f2c_l4& v) { named_ = &v; return *this; }
+    // f2c_i4 IS int, so these cover both spellings.
     inquire_file_builder& number(int& v)   { number_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& number(f2c_integer& v) { number_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
     inquire_file_builder& recl(int& v)     { recl_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& recl(f2c_integer& v) { recl_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
     inquire_file_builder& nextrec(int& v)  { nextrec_ = &v; return *this; }
-#ifdef F2C_INTEGER_IS_I8
-    inquire_file_builder& nextrec(f2c_integer& v) { nextrec_ = reinterpret_cast<int*>(&v); return *this; }
-#endif
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -2767,9 +2751,9 @@ struct inquire_file_builder {
             if (f) { found = true; fclose(f); }
         }
         _ok = found;
-        if (exist_)  *exist_  = f2c_logical(found ? -1 : 0);
-        if (opened_) *opened_ = f2c_logical(unit_num > 0 ? -1 : 0);
-        if (named_)  *named_  = f2c_logical(!filename_.empty() ? -1 : 0);
+        if (exist_)  *exist_  = f2c_l4(found ? -1 : 0);
+        if (opened_) *opened_ = f2c_l4(unit_num > 0 ? -1 : 0);
+        if (named_)  *named_  = f2c_l4(!filename_.empty() ? -1 : 0);
         if (number_) *number_ = unit_num;
         if (name_buf && name_len > 0) {
             std::string nm = filename_;

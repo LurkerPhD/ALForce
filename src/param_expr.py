@@ -198,7 +198,7 @@ def _resolve_hollerith(expr, target_cpp_type) -> Optional[str]:
     chars = hollerith_chars(str(expr.value))
     if chars is None:
         return str(expr.value)
-    template_type = "f2c_integer"
+    template_type = "f2c_i4"   # the CHARACTER payload's storage slice
     if target_cpp_type is not None:
         ct = target_cpp_type
         if hasattr(ct, 'element_type'):

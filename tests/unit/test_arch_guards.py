@@ -417,8 +417,8 @@ def test_no_bare_f2c_type_name_strings():
     through the ABI constants (F2C_*_CTOR) and type_mapping helpers
     (int_type_name / real_type_name / complex_ctor_name / f2c_len_type_name).
     Exceptions — legitimately keyed on the ABI type vocabulary:
-      - membership tuples ``name in ("f2c_real", "f2c_r8", ...)``
-      - reverse maps ``"f2c_integer": "INTEGER"``
+      - membership tuples ``name in ("f2c_r4", "f2c_r8", ...)``
+      - reverse maps ``"f2c_i4": "INTEGER"``
       - prefix predicates ``name.startswith("f2c_i")``
     """
     violations = []
@@ -432,7 +432,7 @@ def test_no_bare_f2c_type_name_strings():
                 if stripped.startswith("#") or stripped.startswith('"""'):
                     continue
                 # type-identity predicate (t.name == "f2c_i8") — vocab check
-                if re.search(r'(\.name\s*==\s*"f2c_)|(==\s*"f2c_i8"|==\s*"f2c_integer")', line):
+                if re.search(r'(\.name\s*==\s*"f2c_)|(==\s*"f2c_i8"|==\s*"f2c_i4")', line):
                     continue
                 # allow vocab membership / reverse-map / prefix predicate
                 if re.search(r'\b(in\s*\(|":\s*")|startswith\("f2c_', line):

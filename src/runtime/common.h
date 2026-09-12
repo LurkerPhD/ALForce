@@ -43,34 +43,27 @@ inline void f2c_strcpy(char* dst, size_t dst_len, const char* src, size_t src_le
     for (size_t i = copy; i < dst_len; i++) dst[i] = ' ';
 }
 
-// ── Fortran type aliases (adjust to match compiler flags) ──
-// Default: matches gfortran/ifort defaults on x86_64 Linux
-// When -DF2C_REAL_IS_DOUBLE is defined (to match -fdefault-real-8),
-// f2c_real becomes double instead of float.
-// When -DF2C_INTEGER_IS_I8 is defined (to match -fdefault-integer-8),
-// f2c_integer becomes int64_t instead of int32_t.
-
-#ifdef F2C_INTEGER_IS_I8
-using f2c_integer = int64_t;     // INTEGER (default kind) → int64_t (-i8)
-#else
-using f2c_integer = int32_t;     // INTEGER (default kind)
-#endif
-using f2c_len     = f2c_integer; // Hidden CHARACTER length parameter (same size)
+// ── Fortran type aliases ──
+// ONE type per width, no configuration dependence: the generator resolves a
+// bare INTEGER/REAL/LOGICAL/COMPLEX against the source's effective flags and
+// emits the width it picked (f2c_i4/f2c_i8, f2c_r4/f2c_r8, f2c_l4/f2c_l8,
+// f2c_c8/f2c_c16).  A generated file therefore compiles the same regardless
+// of which configuration it is part of, and the runtime no longer needs the
+// F2C_INTEGER_IS_I8 / F2C_REAL_IS_DOUBLE macros that used to re-point a
+// "default width" name at build time.
+//
+// Hidden CHARACTER length parameters use a plain f2c_i4: the length is small
+// enough that the width only has to agree between a declaration and its
+// references in the same generated file.
 
 using f2c_i1      = int8_t;      // INTEGER*1 / BYTE (always 1 byte)
 using f2c_i2      = int16_t;     // INTEGER*2
-using f2c_i4      = int32_t;     // INTEGER*4 (always 4 bytes)
-using f2c_i8      = int64_t;     // INTEGER*8
+using f2c_i4      = int32_t;     // INTEGER*4 / INTEGER (default kind, -i4)
+using f2c_i8      = int64_t;     // INTEGER*8 / INTEGER (-i8)
 using f2c_i16     = __int128;    // INTEGER*16 (GNU extension; gfortran-only)
 
-#ifdef F2C_REAL_IS_DOUBLE
-using f2c_real    = double;      // REAL (default kind) → double (-r8)
-#else
-using f2c_real    = float;       // REAL (default kind)
-#endif
-
-using f2c_r4      = float;       // REAL*4 (always 4 bytes)
-using f2c_r8      = double;      // REAL*8 (always 8 bytes)
+using f2c_r4      = float;       // REAL*4 / REAL (default kind, -r4)
+using f2c_r8      = double;      // REAL*8 / REAL (-r8), DOUBLE PRECISION
 // DOUBLE PRECISION is 8 bytes in every configuration: ifort -r8 promotes
 // only REAL (not DOUBLE PRECISION), and gfortran -r8 builds pair
 // -fdefault-real-8 with -fdefault-double-8 (GFORTRAN_DP8 in the test
@@ -79,12 +72,11 @@ using f2c_r8      = double;      // REAL*8 (always 8 bytes)
 // long double) was removed because it had no C++ bit-identical type and
 // its 16-byte storage never matched the Fortran side of a mixed build.
 using f2c_r16     = long double; // REAL*16 (never affected by -r8)
-using f2c_r8  = double;      // REAL*8, DOUBLE PRECISION (8 bytes)
 
 using f2c_ptr_int = intptr_t;     // Pointer-sized integer (for Cray pointers, LOC())
 
 // ── Type-erased IOSTAT variable ──
-// Accepts both f2c_integer (default kind) and explicitly-kinded integers
+// Accepts both f2c_i4 (default kind) and explicitly-kinded integers
 // (e.g., f2c_i4) via template bind(). The IOSTAT value is always small
 // enough to truncate safely.
 struct iostat_var {
@@ -99,10 +91,10 @@ struct iostat_var {
         elem_size = sizeof(T);
     }
 
-    void assign(f2c_integer val) {
+    void assign(f2c_i4 val) {
         if (!ptr) return;
-        if (elem_size == sizeof(f2c_integer)) {
-            *static_cast<f2c_integer*>(ptr) = val;
+        if (elem_size == sizeof(f2c_i4)) {
+            *static_cast<f2c_i4*>(ptr) = val;
         } else if (elem_size == sizeof(int32_t)) {
             *static_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
         } else if (elem_size == sizeof(int16_t)) {
@@ -114,38 +106,36 @@ struct iostat_var {
 };
 
 // LOGICAL: distinct type for template dispatch (Fortran .TRUE. = -1, .FALSE. = 0)
-// With -fdefault-integer-8 (-i8), LOGICAL promotes to 8 bytes for both gfortran and ifort.
-#ifdef F2C_INTEGER_IS_I8
-using f2c_logical_t = int64_t;   // -i8: 8-byte logical
-#else
-using f2c_logical_t = int32_t;
-#endif
-struct f2c_logical {
-    f2c_logical_t val;
-    constexpr f2c_logical() : val(0) {}
-    constexpr f2c_logical(f2c_logical_t v) : val(v) {}
-    constexpr operator f2c_logical_t() const { return val; }
+// One type per width, named explicitly, so generated code never depends on
+// which configuration compiled it.  gfortran/ifort promote LOGICAL with
+// -fdefault-integer-8, so a bare LOGICAL declaration becomes f2c_l8 there and
+// f2c_l4 otherwise — the same promotion INTEGER gets.
+struct f2c_l4 {
+    int32_t val;
+    constexpr f2c_l4() : val(0) {}
+    constexpr f2c_l4(int32_t v) : val(v) {}
+    constexpr operator int32_t() const { return val; }
     explicit constexpr operator bool() const { return val != 0; }
-    f2c_logical& operator=(f2c_logical_t v) { val = v; return *this; }
-    f2c_logical operator!() const { return f2c_logical(val ? 0 : -1); }
-    friend f2c_logical operator&&(f2c_logical a, f2c_logical b) { return f2c_logical(a.val && b.val ? -1 : 0); }
-    friend f2c_logical operator||(f2c_logical a, f2c_logical b) { return f2c_logical(a.val || b.val ? -1 : 0); }
-    friend f2c_logical operator&&(bool a, f2c_logical b) { return f2c_logical(a && b.val ? -1 : 0); }
-    friend f2c_logical operator||(bool a, f2c_logical b) { return f2c_logical(a || b.val ? -1 : 0); }
-    friend f2c_logical operator&&(f2c_logical a, bool b) { return f2c_logical(a.val && b ? -1 : 0); }
-    friend f2c_logical operator||(f2c_logical a, bool b) { return f2c_logical(a.val || b ? -1 : 0); }
-    friend f2c_logical operator==(f2c_logical a, f2c_logical b) { return f2c_logical(a.val == b.val ? -1 : 0); }
-    friend f2c_logical operator!=(f2c_logical a, f2c_logical b) { return f2c_logical(a.val != b.val ? -1 : 0); }
-    friend f2c_logical operator==(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) == b ? -1 : 0); }
-    friend f2c_logical operator!=(f2c_logical a, bool b) { return f2c_logical(static_cast<bool>(a) != b ? -1 : 0); }
-    friend f2c_logical operator==(bool a, f2c_logical b) { return f2c_logical(a == static_cast<bool>(b) ? -1 : 0); }
-    friend f2c_logical operator!=(bool a, f2c_logical b) { return f2c_logical(a != static_cast<bool>(b) ? -1 : 0); }
+    f2c_l4& operator=(int32_t v) { val = v; return *this; }
+    f2c_l4 operator!() const { return f2c_l4(val ? 0 : -1); }
+    friend f2c_l4 operator&&(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val && b.val ? -1 : 0); }
+    friend f2c_l4 operator||(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val || b.val ? -1 : 0); }
+    friend f2c_l4 operator&&(bool a, f2c_l4 b) { return f2c_l4(a && b.val ? -1 : 0); }
+    friend f2c_l4 operator||(bool a, f2c_l4 b) { return f2c_l4(a || b.val ? -1 : 0); }
+    friend f2c_l4 operator&&(f2c_l4 a, bool b) { return f2c_l4(a.val && b ? -1 : 0); }
+    friend f2c_l4 operator||(f2c_l4 a, bool b) { return f2c_l4(a.val || b ? -1 : 0); }
+    friend f2c_l4 operator==(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val == b.val ? -1 : 0); }
+    friend f2c_l4 operator!=(f2c_l4 a, f2c_l4 b) { return f2c_l4(a.val != b.val ? -1 : 0); }
+    friend f2c_l4 operator==(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) == b ? -1 : 0); }
+    friend f2c_l4 operator!=(f2c_l4 a, bool b) { return f2c_l4(static_cast<bool>(a) != b ? -1 : 0); }
+    friend f2c_l4 operator==(bool a, f2c_l4 b) { return f2c_l4(a == static_cast<bool>(b) ? -1 : 0); }
+    friend f2c_l4 operator!=(bool a, f2c_l4 b) { return f2c_l4(a != static_cast<bool>(b) ? -1 : 0); }
 };
 
 using f2c_l1      = int8_t;      // LOGICAL*1
 using f2c_l2      = int16_t;     // LOGICAL*2
 
-// LOGICAL*8: distinct type (like f2c_logical) so list-directed output
+// LOGICAL*8: distinct type (like f2c_l4) so list-directed output
 // prints T/F.  gfortran and ifort both support LOGICAL*8 (8-byte logical).
 struct f2c_l8 {
     int64_t val;
@@ -238,14 +228,14 @@ inline f2c_c8 operator/(f2c_c8 a, f2c_c8 b) {
     return {static_cast<f2c_r4>((static_cast<double>(a.r)*b.r + static_cast<double>(a.i)*b.i) / d),
             static_cast<f2c_r4>((static_cast<double>(a.i)*b.r - static_cast<double>(a.r)*b.i) / d)};
 }
-inline f2c_c8 operator+(f2c_c8 a, f2c_real s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
-inline f2c_c8 operator-(f2c_c8 a, f2c_real s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
-inline f2c_c8 operator*(f2c_c8 a, f2c_real s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
-inline f2c_c8 operator/(f2c_c8 a, f2c_real s) { return {a.r / static_cast<f2c_r4>(s), a.i / static_cast<f2c_r4>(s)}; }
-inline f2c_c8 operator+(f2c_real s, f2c_c8 a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
-inline f2c_c8 operator-(f2c_real s, f2c_c8 a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
-inline f2c_c8 operator*(f2c_real s, f2c_c8 a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
-inline f2c_c8 operator/(f2c_real s, f2c_c8 a) {
+inline f2c_c8 operator+(f2c_c8 a, f2c_r4 s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
+inline f2c_c8 operator-(f2c_c8 a, f2c_r4 s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
+inline f2c_c8 operator*(f2c_c8 a, f2c_r4 s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
+inline f2c_c8 operator/(f2c_c8 a, f2c_r4 s) { return {a.r / static_cast<f2c_r4>(s), a.i / static_cast<f2c_r4>(s)}; }
+inline f2c_c8 operator+(f2c_r4 s, f2c_c8 a) { return {static_cast<f2c_r4>(s) + a.r, a.i}; }
+inline f2c_c8 operator-(f2c_r4 s, f2c_c8 a) { return {static_cast<f2c_r4>(s) - a.r, -a.i}; }
+inline f2c_c8 operator*(f2c_r4 s, f2c_c8 a) { return {static_cast<f2c_r4>(s) * a.r, static_cast<f2c_r4>(s) * a.i}; }
+inline f2c_c8 operator/(f2c_r4 s, f2c_c8 a) {
     // s / (zr,zi) = (s,0) / (zr,zi) = complex division, NOT element-wise
     double d = static_cast<double>(a.r)*a.r + static_cast<double>(a.i)*a.i;
     double sd = static_cast<double>(s);
@@ -275,34 +265,31 @@ inline f2c_c16 operator/(int s, f2c_c16 a) {
     return {(sd * a.r) / d, (-sd * a.i) / d};
 }
 // f2c_c8 comparison operators
-inline f2c_logical operator==(f2c_c8 a, f2c_c8 b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c8 a, f2c_c8 b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
-inline f2c_logical operator==(f2c_c16 a, f2c_c16 b) { return f2c_logical(a.r == b.r && a.i == b.i ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c16 a, f2c_c16 b) { return f2c_logical(a.r != b.r || a.i != b.i ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r == b.r && a.i == b.i ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_c8 b) { return f2c_l4(a.r != b.r || a.i != b.i ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r == b.r && a.i == b.i ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_c16 b) { return f2c_l4(a.r != b.r || a.i != b.i ? -1 : 0); }
 // f2c_c8 comparison with scalar (Fortran: imaginary part treated as zero)
-inline f2c_logical operator==(f2c_c8 a, f2c_real s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c8 a, f2c_real s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-#ifndef F2C_REAL_IS_DOUBLE
-// double → f2c_real (=float) and double → int are equally valid conversions,
+inline f2c_l4 operator==(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_r4 s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+// double → f2c_r4 (=float) and double → int are equally valid conversions,
 // making operator==(f2c_c8, double) ambiguous without this overload.
-inline f2c_logical operator==(f2c_c8 a, double s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c8 a, double s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-#endif
-inline f2c_logical operator==(f2c_c16 a, f2c_r8 s) { return f2c_logical(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c16 a, f2c_r8 s) { return f2c_logical(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
-inline f2c_logical operator==(f2c_c8 a, int s) { return f2c_logical(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c8 a, int s) { return f2c_logical(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
-inline f2c_logical operator==(f2c_c16 a, int s) { return f2c_logical(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c16 a, int s) { return f2c_logical(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, double s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, double s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r == s && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_r8 s) { return f2c_l4(a.r != s || a.i != f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, int s) { return f2c_l4(a.r == static_cast<f2c_r4>(s) && a.i == f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, int s) { return f2c_l4(a.r != static_cast<f2c_r4>(s) || a.i != f2c_r4{0} ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, int s) { return f2c_l4(a.r == static_cast<f2c_r8>(s) && a.i == f2c_r8{0} ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, int s) { return f2c_l4(a.r != static_cast<f2c_r8>(s) || a.i != f2c_r8{0} ? -1 : 0); }
 // Mixed f2c_c16 ↔ f2c_c8 comparisons
-inline f2c_logical operator==(f2c_c16 a, f2c_c8 b) { return f2c_logical(a.r == static_cast<f2c_r8>(b.r) && a.i == static_cast<f2c_r8>(b.i) ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c16 a, f2c_c8 b) { return f2c_logical(a.r != static_cast<f2c_r8>(b.r) || a.i != static_cast<f2c_r8>(b.i) ? -1 : 0); }
-inline f2c_logical operator==(f2c_c8 a, f2c_c16 b) { return f2c_logical(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? -1 : 0); }
-inline f2c_logical operator!=(f2c_c8 a, f2c_c16 b) { return f2c_logical(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r == static_cast<f2c_r8>(b.r) && a.i == static_cast<f2c_r8>(b.i) ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c16 a, f2c_c8 b) { return f2c_l4(a.r != static_cast<f2c_r8>(b.r) || a.i != static_cast<f2c_r8>(b.i) ? -1 : 0); }
+inline f2c_l4 operator==(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) == b.r && static_cast<f2c_r8>(a.i) == b.i ? -1 : 0); }
+inline f2c_l4 operator!=(f2c_c8 a, f2c_c16 b) { return f2c_l4(static_cast<f2c_r8>(a.r) != b.r || static_cast<f2c_r8>(a.i) != b.i ? -1 : 0); }
 
-#ifndef F2C_REAL_IS_DOUBLE
-// f2c_c8 with f2c_r8 — needed when f2c_real is float (default) and f2c_r8 is double.
-// When F2C_REAL_IS_DOUBLE, f2c_real == f2c_r8 == double, so the f2c_real overloads above suffice.
+// f2c_c8 with f2c_r8: f2c_r4 (float) and f2c_r8 (double) are always distinct
+// types, so the f2c_r4 overloads above never cover an f2c_r8 operand.
 inline f2c_c8 operator+(f2c_c8 a, f2c_r8 s) { return {a.r + static_cast<f2c_r4>(s), a.i}; }
 inline f2c_c8 operator-(f2c_c8 a, f2c_r8 s) { return {a.r - static_cast<f2c_r4>(s), a.i}; }
 inline f2c_c8 operator*(f2c_c8 a, f2c_r8 s) { return {a.r * static_cast<f2c_r4>(s), a.i * static_cast<f2c_r4>(s)}; }
@@ -314,7 +301,6 @@ inline f2c_c8 operator/(f2c_r8 s, f2c_c8 a) {
     double d = static_cast<double>(a.r)*a.r + static_cast<double>(a.i)*a.i;
     return {static_cast<f2c_r4>((s * a.r) / d), static_cast<f2c_r4>((-s * a.i) / d)};
 }
-#endif
 
 // f2c_c16 conversion from f2c_c8 (defined after f2c_c8 is complete)
 inline f2c_c16::f2c_c16(const f2c_c8& o) : r(static_cast<f2c_r8>(o.r)), i(static_cast<f2c_r8>(o.i)) {}
@@ -469,82 +455,82 @@ struct common_ref {
 // common_ref<T> overloads for intrinsics that use template argument deduction.
 // Without these, pow_int(common_ref<T>, int) would deduce T=common_ref<T> and fail.
 template<typename T>
-inline T pow_int(common_ref<T> x, f2c_integer m) {
+inline T pow_int(common_ref<T> x, f2c_i4 m) {
     return f2c::pow_int(static_cast<T>(x), m);
 }
 
-// common_ref<f2c_logical> overloads for logical operators.
-// Without these, `a || b` where both are common_ref<f2c_logical> is ambiguous
-// between built-in operator||(bool, bool) and f2c_logical::operator||(f2c_logical, f2c_logical).
-inline f2c_logical operator||(common_ref<f2c_logical> a, common_ref<f2c_logical> b) {
-    return static_cast<f2c_logical>(a) || static_cast<f2c_logical>(b);
+// common_ref<f2c_l4> overloads for logical operators.
+// Without these, `a || b` where both are common_ref<f2c_l4> is ambiguous
+// between built-in operator||(bool, bool) and f2c_l4::operator||(f2c_l4, f2c_l4).
+inline f2c_l4 operator||(common_ref<f2c_l4> a, common_ref<f2c_l4> b) {
+    return static_cast<f2c_l4>(a) || static_cast<f2c_l4>(b);
 }
-inline f2c_logical operator&&(common_ref<f2c_logical> a, common_ref<f2c_logical> b) {
-    return static_cast<f2c_logical>(a) && static_cast<f2c_logical>(b);
+inline f2c_l4 operator&&(common_ref<f2c_l4> a, common_ref<f2c_l4> b) {
+    return static_cast<f2c_l4>(a) && static_cast<f2c_l4>(b);
 }
-inline f2c_logical operator||(bool a, common_ref<f2c_logical> b) {
-    return f2c_logical(a) || static_cast<f2c_logical>(b);
+inline f2c_l4 operator||(bool a, common_ref<f2c_l4> b) {
+    return f2c_l4(a) || static_cast<f2c_l4>(b);
 }
-inline f2c_logical operator&&(bool a, common_ref<f2c_logical> b) {
-    return f2c_logical(a) && static_cast<f2c_logical>(b);
+inline f2c_l4 operator&&(bool a, common_ref<f2c_l4> b) {
+    return f2c_l4(a) && static_cast<f2c_l4>(b);
 }
-inline f2c_logical operator||(common_ref<f2c_logical> a, bool b) {
-    return static_cast<f2c_logical>(a) || f2c_logical(b);
+inline f2c_l4 operator||(common_ref<f2c_l4> a, bool b) {
+    return static_cast<f2c_l4>(a) || f2c_l4(b);
 }
-inline f2c_logical operator&&(common_ref<f2c_logical> a, bool b) {
-    return static_cast<f2c_logical>(a) && f2c_logical(b);
+inline f2c_l4 operator&&(common_ref<f2c_l4> a, bool b) {
+    return static_cast<f2c_l4>(a) && f2c_l4(b);
 }
-inline f2c_logical operator&&(common_ref<f2c_logical> a, f2c_logical b) {
-    return static_cast<f2c_logical>(a) && b;
+inline f2c_l4 operator&&(common_ref<f2c_l4> a, f2c_l4 b) {
+    return static_cast<f2c_l4>(a) && b;
 }
-inline f2c_logical operator||(common_ref<f2c_logical> a, f2c_logical b) {
-    return static_cast<f2c_logical>(a) || b;
+inline f2c_l4 operator||(common_ref<f2c_l4> a, f2c_l4 b) {
+    return static_cast<f2c_l4>(a) || b;
 }
-inline f2c_logical operator&&(f2c_logical a, common_ref<f2c_logical> b) {
-    return a && static_cast<f2c_logical>(b);
+inline f2c_l4 operator&&(f2c_l4 a, common_ref<f2c_l4> b) {
+    return a && static_cast<f2c_l4>(b);
 }
-inline f2c_logical operator||(f2c_logical a, common_ref<f2c_logical> b) {
-    return a || static_cast<f2c_logical>(b);
+inline f2c_l4 operator||(f2c_l4 a, common_ref<f2c_l4> b) {
+    return a || static_cast<f2c_l4>(b);
 }
 
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
 // IAND/IOR/IEOR just forward to AND/OR/XOR.
 // constexpr for use in PARAMETER initializers (Fortran named constants)
-constexpr f2c_integer bit_and(f2c_integer a, f2c_integer b) { return a & b; }
-constexpr f2c_integer bit_or(f2c_integer a, f2c_integer b) { return a | b; }
-constexpr f2c_integer bit_xor(f2c_integer a, f2c_integer b) { return a ^ b; }
-constexpr f2c_integer bit_not(f2c_integer a) { return ~a; }
-constexpr f2c_integer bit_iand(f2c_integer a, f2c_integer b) { return bit_and(a, b); }
-constexpr f2c_integer bit_ior(f2c_integer a, f2c_integer b) { return bit_or(a, b); }
-constexpr f2c_integer bit_ieor(f2c_integer a, f2c_integer b) { return bit_xor(a, b); }
+constexpr f2c_i4 bit_and(f2c_i4 a, f2c_i4 b) { return a & b; }
+constexpr f2c_i4 bit_or(f2c_i4 a, f2c_i4 b) { return a | b; }
+constexpr f2c_i4 bit_xor(f2c_i4 a, f2c_i4 b) { return a ^ b; }
+constexpr f2c_i4 bit_not(f2c_i4 a) { return ~a; }
+constexpr f2c_i4 bit_iand(f2c_i4 a, f2c_i4 b) { return bit_and(a, b); }
+constexpr f2c_i4 bit_ior(f2c_i4 a, f2c_i4 b) { return bit_or(a, b); }
+constexpr f2c_i4 bit_ieor(f2c_i4 a, f2c_i4 b) { return bit_xor(a, b); }
 
 // Fortran BTEST(i, pos): test bit at position pos
-constexpr f2c_logical btest(f2c_integer i, f2c_integer pos) {
-    return f2c_logical((i >> pos) & 1);
+constexpr f2c_l4 btest(f2c_i4 i, f2c_i4 pos) {
+    return f2c_l4((i >> pos) & 1);
 }
 
 // Fortran IBCLR(i, pos): clear (set to 0) bit at position pos
-constexpr f2c_integer ibclr(f2c_integer i, f2c_integer pos) {
-    return i & ~(static_cast<f2c_integer>(1) << pos);
+constexpr f2c_i4 ibclr(f2c_i4 i, f2c_i4 pos) {
+    return i & ~(static_cast<f2c_i4>(1) << pos);
 }
 
 // Fortran IBSET(i, pos): set (to 1) bit at position pos
-constexpr f2c_integer ibset(f2c_integer i, f2c_integer pos) {
-    return i | (static_cast<f2c_integer>(1) << pos);
+constexpr f2c_i4 ibset(f2c_i4 i, f2c_i4 pos) {
+    return i | (static_cast<f2c_i4>(1) << pos);
 }
 
 // Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
 // Fortran semantics: ISHFT(i, shift) returns 0 when |shift| >= bit_size(i).
-constexpr f2c_integer ishft(f2c_integer i, f2c_integer shift) {
-    using UT = std::make_unsigned<f2c_integer>::type;
-    constexpr int bits = static_cast<int>(sizeof(f2c_integer) * 8);
+constexpr f2c_i4 ishft(f2c_i4 i, f2c_i4 shift) {
+    using UT = std::make_unsigned<f2c_i4>::type;
+    constexpr int bits = static_cast<int>(sizeof(f2c_i4) * 8);
     if (shift > 0) {
         if (shift >= bits) return 0;
-        return static_cast<f2c_integer>(static_cast<UT>(i) << shift);
+        return static_cast<f2c_i4>(static_cast<UT>(i) << shift);
     } else if (shift < 0) {
         if (-shift >= bits) return 0;
-        return static_cast<f2c_integer>(static_cast<UT>(i) >> -shift);
+        return static_cast<f2c_i4>(static_cast<UT>(i) >> -shift);
     }
     return i;
 }
@@ -577,8 +563,8 @@ constexpr T imul(T a, T b) {
 // preserving the bit pattern (as Fortran does).
 //   - For integral types: little-endian byte packing via bit shifts (constexpr-capable)
 //   - For floating-point types: direct memcpy of the bytes into the value
-// Usage: f2c::hollerith<f2c_integer>("UNPA")
-//        f2c::hollerith<f2c_real>("EDGT")
+// Usage: f2c::hollerith<f2c_i4>("UNPA")
+//        f2c::hollerith<f2c_r4>("EDGT")
 template<typename T, int N, std::enable_if_t<std::is_integral_v<T>, int> = 0>
 constexpr T hollerith(const char (&s)[N]) {
     T val = 0;
@@ -620,6 +606,35 @@ struct common_binder {
         return *this;
     }
 };
+
+namespace detail {
+
+// ── Type-erased integer sink ─────────────────────────────────
+// An INQUIRE specifier (``INQUIRE(unit, NUMBER=n)``) writes into a variable
+// of the DECLARED type — f2c_i4 or f2c_i8 — which is now fixed per
+// declaration rather than by a build-time default-kind macro.  Binding a
+// writer chosen from that type stores through the correct width instead of
+// reinterpreting an f2c_i8 slot as int*.
+struct int_sink {
+    void* _ptr = nullptr;
+    void (*_put)(void*, long long) = nullptr;
+
+    bool bound() const { return _ptr != nullptr; }
+
+    template<typename T>
+    void bind(T& v) {
+        _ptr = &v;
+        _put = [](void* p, long long x) {
+            *static_cast<T*>(p) = static_cast<T>(x);
+        };
+    }
+
+    void assign(long long x) {
+        if (_put) _put(_ptr, x);
+    }
+};
+
+} // namespace detail
 
 } // namespace f2c
 
@@ -679,12 +694,15 @@ inline void* f2c_arg(T&& val) {
 // ── List-directed output format macros (override with -D at compile time) ──
 // Match gfortran defaults: INTEGER→I12, REAL→F13.8, DOUBLE→1PE24.15E2
 // Leading space matches Fortran list-directed spacing conventions.
-#ifndef F2C_FMT_INTEGER
-  #ifdef F2C_INTEGER_IS_I8
-    #define F2C_FMT_INTEGER " %20ld"    // 20-char right-aligned (gfortran I20, INTEGER*8)
-  #else
-    #define F2C_FMT_INTEGER " %12d"     // 12-char right-aligned (gfortran I12)
-  #endif
+// The integer field follows the INTEGER's OWN width, which is static since
+// the generator emits an explicit f2c_i4/f2c_i8: a 4-byte INTEGER gets I12,
+// an 8-byte one gets I20.  Write sites therefore branch on the TYPE rather
+// than on a build-time default-kind macro.
+#ifndef F2C_FMT_I4
+  #define F2C_FMT_I4      " %12d"       // I12 (gfortran/ifort INTEGER*4)
+#endif
+#ifndef F2C_FMT_I8
+  #define F2C_FMT_I8      " %20lld"     // I20 (gfortran INTEGER*8)
 #endif
 #ifndef F2C_FMT_REAL
   #define F2C_FMT_REAL    " %#.9g"      // list-directed: high precision
@@ -706,10 +724,10 @@ inline void* f2c_arg(T&& val) {
 
 namespace f2c {
 
-// ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_real ──
-inline f2c_real hollerith_to_real(const char* bytes, size_t count) {
-    f2c_real result = f2c_real{0};
-    size_t n = (count > sizeof(f2c_real)) ? sizeof(f2c_real) : count;
+// ── Hollerith constant: interpret N bytes as a bit pattern stored in f2c_r4 ──
+inline f2c_r4 hollerith_to_real(const char* bytes, size_t count) {
+    f2c_r4 result = f2c_r4{0};
+    size_t n = (count > sizeof(f2c_r4)) ? sizeof(f2c_r4) : count;
     std::memcpy(&result, bytes, n);
     return result;
 }
@@ -741,7 +759,7 @@ inline U transfer(const T& src, const U& /*mold*/) {
 // fortran_string.h.  Unwrap common_ref arguments and re-dispatch —
 // the same pattern as the pow_int forwarding at the top of this file.
 template<size_t N, typename Sub>
-inline f2c_integer index(common_ref<fstring<N>> s, const Sub& sub, bool back = false) {
+inline f2c_i4 index(common_ref<fstring<N>> s, const Sub& sub, bool back = false) {
     using U = typename detail::unwrap_common_ref<std::decay_t<const Sub&>>::type;
     const U unwrapped = static_cast<U>(sub);
     return f2c::index(static_cast<const fstring<N>&>(s), unwrapped, back);
@@ -749,7 +767,7 @@ inline f2c_integer index(common_ref<fstring<N>> s, const Sub& sub, bool back = f
 
 // Symmetric: INDEX(fstring<N>, common_ref<fstring<M>>).
 template<size_t N, size_t M>
-inline f2c_integer index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = false) {
+inline f2c_i4 index(const fstring<N>& s, common_ref<fstring<M>> sub, bool back = false) {
     return f2c::index(s, static_cast<const fstring<M>&>(sub), back);
 }
 

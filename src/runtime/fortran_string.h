@@ -38,8 +38,8 @@ inline int fortran_str_compare(const char* a, size_t alen,
 // ── Helper: resolve CHARACTER length (used by generated code) ──
 /// If ``hint`` is not -1, returns hint.  Otherwise computes the length
 /// of the null-terminated string at ``ptr`` via ``strlen``.
-inline f2c_len resolve_len(const char* ptr, f2c_len hint) noexcept {
-    return (hint != -1) ? hint : static_cast<f2c_len>(std::strlen(ptr));
+inline f2c_i4 resolve_len(const char* ptr, f2c_i4 hint) noexcept {
+    return (hint != -1) ? hint : static_cast<f2c_i4>(std::strlen(ptr));
 }
 
 // ── Forward declaration of fstring_view (defined after fstring<N>) ──
@@ -1323,7 +1323,7 @@ inline std::string adjstr(const std::string& s) {
 // Returns 0 if not found (Fortran convention)
 
 template<size_t N>
-f2c_integer index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
+f2c_i4 index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), N);
     std::string needle(sub.data(), sub.len_trim());
 
@@ -1337,11 +1337,11 @@ f2c_integer index(const fstring<N>& s, const fstring<N>& sub, bool back = false)
     }
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);  // 1-based
+    return static_cast<f2c_i4>(pos + 1);  // 1-based
 }
 // Overload: fstring + const char*
 template<size_t N>
-f2c_integer index(const fstring<N>& s, const char* sub, bool back = false) {
+f2c_i4 index(const fstring<N>& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     // Single-char needle: scan the fixed buffer directly (memchr) — no
     // std::string haystack/needle heap builds.  Converted per-character
@@ -1350,11 +1350,11 @@ f2c_integer index(const fstring<N>& s, const char* sub, bool back = false) {
     if (sub[1] == '\0') {
         if (back) {
             for (int i = (int)N - 1; i >= 0; --i)
-                if (s.data()[i] == sub[0]) return (f2c_integer)i + 1;
+                if (s.data()[i] == sub[0]) return (f2c_i4)i + 1;
         } else {
             const char* p = static_cast<const char*>(
                 std::memchr(s.data(), sub[0], N));
-            if (p) return (f2c_integer)(p - s.data()) + 1;
+            if (p) return (f2c_i4)(p - s.data()) + 1;
         }
         return 0;
     }
@@ -1367,11 +1367,11 @@ f2c_integer index(const fstring<N>& s, const char* sub, bool back = false) {
     else pos = haystack.find(needle);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);
+    return static_cast<f2c_i4>(pos + 1);
 }
 
 // Overload: std::string (substring result) + const char*
-inline f2c_integer index(const std::string& s, const char* sub, bool back = false) {
+inline f2c_i4 index(const std::string& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     size_t sublen = std::strlen(sub);
     std::string needle(sub, sublen);
@@ -1381,17 +1381,17 @@ inline f2c_integer index(const std::string& s, const char* sub, bool back = fals
     else pos = s.find(needle);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);
+    return static_cast<f2c_i4>(pos + 1);
 }
 
 // Overload: std::string + single char
-inline f2c_integer index(const std::string& s, char c, bool back = false) {
+inline f2c_i4 index(const std::string& s, char c, bool back = false) {
     size_t pos;
     if (back) pos = s.rfind(c);
     else pos = s.find(c);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);
+    return static_cast<f2c_i4>(pos + 1);
 }
 
 // Overload: fstring<N> + single char.  Non-allocating: scan the fixed
@@ -1400,20 +1400,20 @@ inline f2c_integer index(const std::string& s, char c, bool back = false) {
 // TO_UPPER's INDEX(LOW, char)) call this per character — the old
 // std::string build was a heap alloc per call.
 template<size_t N>
-inline f2c_integer index(const fstring<N>& s, char c, bool back = false) {
+inline f2c_i4 index(const fstring<N>& s, char c, bool back = false) {
     if (back) {
         for (int i = (int)N - 1; i >= 0; --i)
-            if (s.data()[i] == c) return (f2c_integer)i + 1;
+            if (s.data()[i] == c) return (f2c_i4)i + 1;
     } else {
         const char* p = static_cast<const char*>(
             std::memchr(s.data(), c, N));
-        if (p) return (f2c_integer)(p - s.data()) + 1;
+        if (p) return (f2c_i4)(p - s.data()) + 1;
     }
     return 0;
 }
 
 // Overload: fstring_view + const char*
-inline f2c_integer index(const fstring_view& s, const char* sub, bool back = false) {
+inline f2c_i4 index(const fstring_view& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     // Single-char needle (the overwhelmingly common case — per-character
     // INDEX in converted string loops): scan the view's buffer directly,
@@ -1423,10 +1423,10 @@ inline f2c_integer index(const fstring_view& s, const char* sub, bool back = fal
         const char* d = s.data();
         if (back) {
             for (int i = (int)n - 1; i >= 0; --i)
-                if (d[i] == sub[0]) return (f2c_integer)i + 1;
+                if (d[i] == sub[0]) return (f2c_i4)i + 1;
         } else {
             const char* p = static_cast<const char*>(std::memchr(d, sub[0], n));
-            if (p) return (f2c_integer)(p - d) + 1;
+            if (p) return (f2c_i4)(p - d) + 1;
         }
         return 0;
     }
@@ -1436,14 +1436,14 @@ inline f2c_integer index(const fstring_view& s, const char* sub, bool back = fal
 
 // Overload: fstring_view + single char (e.g. INDEX(s, ACHAR(9)) — ACHAR
 // lowers to a bare char, not a string).  Non-allocating memchr scan.
-inline f2c_integer index(const fstring_view& s, char c, bool back = false) {
+inline f2c_i4 index(const fstring_view& s, char c, bool back = false) {
     if (back) {
         for (int i = (int)s.capacity() - 1; i >= 0; --i)
-            if (s.data()[i] == c) return (f2c_integer)i + 1;
+            if (s.data()[i] == c) return (f2c_i4)i + 1;
     } else {
         const char* p = static_cast<const char*>(
             std::memchr(s.data(), c, s.capacity()));
-        if (p) return (f2c_integer)(p - s.data()) + 1;
+        if (p) return (f2c_i4)(p - s.data()) + 1;
     }
     return 0;
 }
@@ -1454,28 +1454,28 @@ inline f2c_integer index(const fstring_view& s, char c, bool back = false) {
 // the needle and returns 0 (gap_cshift: INDEX('SPC = 1', '=') → 0).  Use the
 // fixed string's explicit length instead.
 template<size_t N>
-inline f2c_integer index(const std::string& s, const fstring<N>& sub, bool back = false) {
+inline f2c_i4 index(const std::string& s, const fstring<N>& sub, bool back = false) {
     std::string needle(sub.data(), sub.len_trim());
     size_t pos = back ? s.rfind(needle) : s.find(needle);
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_integer>(pos + 1);
+    return static_cast<f2c_i4>(pos + 1);
 }
 
 // Overload: fstring_view + fixed string
 template<size_t N>
-inline f2c_integer index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
+inline f2c_i4 index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
-inline f2c_integer index(const fstring_view& s, const std::string& sub, bool back = false) {
+inline f2c_i4 index(const fstring_view& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
 // Overload: fstring<N> + std::string (substring result, e.g. s(i:j))
 template<size_t N>
-inline f2c_integer index(const fstring<N>& s, const std::string& sub, bool back = false) {
+inline f2c_i4 index(const fstring<N>& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
@@ -1486,33 +1486,33 @@ inline f2c_integer index(const fstring<N>& s, const std::string& sub, bool back 
 // spaces are searched like any other CHARACTER), then delegate.
 
 // fstring_dyn + const char* (e.g. INDEX(card2, ',') — gap_fstring_dyn_index)
-inline f2c_integer index(const fstring_dyn& s, const char* sub, bool back = false) {
+inline f2c_i4 index(const fstring_dyn& s, const char* sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // fstring_dyn + single char (e.g. INDEX(s, ACHAR(9)))
-inline f2c_integer index(const fstring_dyn& s, char c, bool back = false) {
+inline f2c_i4 index(const fstring_dyn& s, char c, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, c, back);
 }
 
 // fstring_dyn + fixed string (CHARACTER(N) needle)
 template<size_t N>
-inline f2c_integer index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
+inline f2c_i4 index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // fstring_dyn + std::string (substring result, e.g. s(i:j))
-inline f2c_integer index(const fstring_dyn& s, const std::string& sub, bool back = false) {
+inline f2c_i4 index(const fstring_dyn& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
 // ── SCAN(s, set, back) — find first/last char in set ──
 
 template<size_t N>
-f2c_integer scan(const fstring<N>& s, const fstring<N>& set, bool back = false) {
+f2c_i4 scan(const fstring<N>& s, const fstring<N>& set, bool back = false) {
     const char* src = s.data();
     const char* set_chars = set.data();
     size_t set_len = set.len_trim();
@@ -1522,13 +1522,13 @@ f2c_integer scan(const fstring<N>& s, const fstring<N>& set, bool back = false) 
     if (back) {
         for (size_t i = N; i > 0; i--) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i-1] == set_chars[j]) return static_cast<f2c_integer>(i);
+                if (src[i-1] == set_chars[j]) return static_cast<f2c_i4>(i);
             }
         }
     } else {
         for (size_t i = 0; i < N; i++) {
             for (size_t j = 0; j < set_len; j++) {
-                if (src[i] == set_chars[j]) return static_cast<f2c_integer>(i + 1);
+                if (src[i] == set_chars[j]) return static_cast<f2c_i4>(i + 1);
             }
         }
     }
@@ -1538,7 +1538,7 @@ f2c_integer scan(const fstring<N>& s, const fstring<N>& set, bool back = false) 
 // ── VERIFY(s, set, back) — find first char NOT in set ──
 
 template<size_t N>
-f2c_integer verify(const fstring<N>& s, const fstring<N>& set, bool back = false) {
+f2c_i4 verify(const fstring<N>& s, const fstring<N>& set, bool back = false) {
     const char* src = s.data();
     const char* set_chars = set.data();
     size_t set_len = set.len_trim();
@@ -1551,7 +1551,7 @@ f2c_integer verify(const fstring<N>& s, const fstring<N>& set, bool back = false
             for (size_t j = 0; j < set_len; j++) {
                 if (src[i-1] == set_chars[j]) { found = true; break; }
             }
-            if (!found) return static_cast<f2c_integer>(i);
+            if (!found) return static_cast<f2c_i4>(i);
         }
     } else {
         for (size_t i = 0; i < N; i++) {
@@ -1559,7 +1559,7 @@ f2c_integer verify(const fstring<N>& s, const fstring<N>& set, bool back = false
             for (size_t j = 0; j < set_len; j++) {
                 if (src[i] == set_chars[j]) { found = true; break; }
             }
-            if (!found) return static_cast<f2c_integer>(i + 1);
+            if (!found) return static_cast<f2c_i4>(i + 1);
         }
     }
     return 0;
@@ -1568,33 +1568,33 @@ f2c_integer verify(const fstring<N>& s, const fstring<N>& set, bool back = false
 // ── ICHAR / CHAR ──
 
 template<size_t N>
-f2c_integer ichar(const fstring<N>& s) {
-    return static_cast<f2c_integer>(static_cast<unsigned char>(s.data()[0]));
+f2c_i4 ichar(const fstring<N>& s) {
+    return static_cast<f2c_i4>(static_cast<unsigned char>(s.data()[0]));
 }
 
 // Overload for plain char (CHARACTER*1 in generated code)
-inline f2c_integer ichar(char c) {
-    return static_cast<f2c_integer>(static_cast<unsigned char>(c));
+inline f2c_i4 ichar(char c) {
+    return static_cast<f2c_i4>(static_cast<unsigned char>(c));
 }
 
 // Overload: std::string (substring result, e.g. s(i:i), TRIM, ...)
-inline f2c_integer ichar(const std::string& s) {
-    return static_cast<f2c_integer>(static_cast<unsigned char>(s[0]));
+inline f2c_i4 ichar(const std::string& s) {
+    return static_cast<f2c_i4>(static_cast<unsigned char>(s[0]));
 }
 
 // Overload: fstring_view (CHARACTER*(*) argument)
-inline f2c_integer ichar(const fstring_view& s) {
-    return static_cast<f2c_integer>(static_cast<unsigned char>(s.data()[0]));
+inline f2c_i4 ichar(const fstring_view& s) {
+    return static_cast<f2c_i4>(static_cast<unsigned char>(s.data()[0]));
 }
 
-inline fstring<1> fchar(f2c_integer i) {
+inline fstring<1> fchar(f2c_i4 i) {
     fstring<1> result;
     result(1) = static_cast<char>(i);
     return result;
 }
 
 // Overload returning plain char for CHARACTER*1
-inline char char_to_char(f2c_integer i) {
+inline char char_to_char(f2c_i4 i) {
     return static_cast<char>(i);
 }
 
@@ -1630,16 +1630,16 @@ bool llt(const fstring<N>& a, const fstring<M>& b) {
 // Works with both fstring<N> and raw char*
 
 template<size_t N>
-f2c_integer lnblnk(const fstring<N>& s) {
-    for (f2c_integer i = static_cast<f2c_integer>(N); i >= 1; i--) {
+f2c_i4 lnblnk(const fstring<N>& s) {
+    for (f2c_i4 i = static_cast<f2c_i4>(N); i >= 1; i--) {
         if (s.data()[i-1] != ' ') return i;
     }
     return 0;
 }
 
 // Overload for raw char* with explicit length (common in converted code)
-inline f2c_integer lnblnk(const char* s, f2c_integer len) {
-    for (f2c_integer i = len; i >= 1; i--) {
+inline f2c_i4 lnblnk(const char* s, f2c_i4 len) {
+    for (f2c_i4 i = len; i >= 1; i--) {
         if (s[i-1] != ' ') return i;
     }
     return 0;
@@ -1649,12 +1649,12 @@ inline f2c_integer lnblnk(const char* s, f2c_integer len) {
 // These work with raw C strings + explicit lengths,
 // matching the code generator's char[] output.
 
-inline f2c_integer index_raw(const char* s, f2c_integer slen,
-                                  const char* sub, f2c_integer sublen) {
+inline f2c_i4 index_raw(const char* s, f2c_i4 slen,
+                                  const char* sub, f2c_i4 sublen) {
     if (sublen == 0) return 1;
-    for (f2c_integer i = 0; i <= slen - sublen; i++) {
+    for (f2c_i4 i = 0; i <= slen - sublen; i++) {
         bool match = true;
-        for (f2c_integer j = 0; j < sublen; j++) {
+        for (f2c_i4 j = 0; j < sublen; j++) {
             if (s[i+j] != sub[j]) { match = false; break; }
         }
         if (match) return i + 1;
@@ -1687,8 +1687,8 @@ inline size_t len_trim(const fortran_char& s) {
 // A descriptor is allocated exactly when its data pointer is non-null — the
 // state native ALLOCATE writes and DEALLOCATE resets (the same rule as
 // f2c::allocated(fortran_array), fortran_descriptor.h).
-inline f2c_logical allocated(const fortran_char& s) {
-    return f2c_logical(s.data() != nullptr ? -1 : 0);
+inline f2c_l4 allocated(const fortran_char& s) {
+    return f2c_l4(s.data() != nullptr ? -1 : 0);
 }
 
 // ── LEN() — Fortran LEN intrinsic ──
@@ -1697,26 +1697,26 @@ inline f2c_logical allocated(const fortran_char& s) {
 // For fstring_dyn: runtime length set by ALLOCATE.
 // For fstring_view: runtime length from hidden parameter.
 // Fallback for const char*: strlen (for compatibility).
-inline f2c_len len(const fstring_view& s) {
-    return static_cast<f2c_len>(s.capacity());
+inline f2c_i4 len(const fstring_view& s) {
+    return static_cast<f2c_i4>(s.capacity());
 }
-inline f2c_len len(const fstring_dyn& s) {
-    return static_cast<f2c_len>(s.capacity());
+inline f2c_i4 len(const fstring_dyn& s) {
+    return static_cast<f2c_i4>(s.capacity());
 }
-inline f2c_len len(const fortran_char& s) {
-    return static_cast<f2c_len>(s.capacity());
+inline f2c_i4 len(const fortran_char& s) {
+    return static_cast<f2c_i4>(s.capacity());
 }
 template<size_t N>
-inline f2c_len len(const fstring<N>&) {
-    return static_cast<f2c_len>(N);
+inline f2c_i4 len(const fstring<N>&) {
+    return static_cast<f2c_i4>(N);
 }
 // Fortran LEN(CHAR_ARRAY) — declared element length of a character array
 // (CHARACTER(LEN=n) :: A(m) → LEN(A) = n).  The generated CHARACTER
 // array is f2c::arr<f2c::fstring<N>> (gap: BD_PARAM0/BD_PCOMP10
 // 'no matching function for call to len(...)').
 template<size_t N, int ND>
-inline f2c_len len(const arr<fstring<N>, ND>&) {
-    return static_cast<f2c_len>(N);
+inline f2c_i4 len(const arr<fstring<N>, ND>&) {
+    return static_cast<f2c_i4>(N);
 }
 // Bare C-array view of a module explicit-shape CHARACTER array — the
 // cross-file linker symbol is emitted as ``f2c::fstring<N> ...[M]`` (no
@@ -1724,11 +1724,11 @@ inline f2c_len len(const arr<fstring<N>, ND>&) {
 // object).  LEN() over that view returns the same declared element
 // length (gap_module_char_array_len_arg).
 template<size_t N, size_t M>
-inline f2c_len len(const fstring<N> (&)[M]) {
-    return static_cast<f2c_len>(N);
+inline f2c_i4 len(const fstring<N> (&)[M]) {
+    return static_cast<f2c_i4>(N);
 }
-inline f2c_len len(const char* s) {
-    return static_cast<f2c_len>(std::strlen(s));
+inline f2c_i4 len(const char* s) {
+    return static_cast<f2c_i4>(std::strlen(s));
 }
 
 // ── Out-of-line fstring<N>::operator=(const fstring_view&) ─────
@@ -1775,8 +1775,8 @@ inline void getenv(const char* name, f2c::fstring<N>& value) {
 template<size_t N>
 inline void get_environment_variable(const char* name,
                                      f2c::fstring<N>& value,
-                                     f2c_integer& length,
-                                     f2c_integer& status) {
+                                     f2c_i4& length,
+                                     f2c_i4& status) {
     // Ignore trailing blanks in NAME (TRIM_NAME default .TRUE.).
     size_t nlen = std::strlen(name);
     while (nlen > 0 && name[nlen - 1] == ' ') --nlen;
@@ -1785,7 +1785,7 @@ inline void get_environment_variable(const char* name,
     std::memset(value.data(), ' ', N);
     if (env_val) {
         const size_t l = std::strlen(env_val);
-        length = static_cast<f2c_integer>(l);
+        length = static_cast<f2c_i4>(l);
         const size_t copy = l < N ? l : N;
         std::memcpy(value.data(), env_val, copy);
         status = (copy < l) ? -1 : 0;
@@ -1800,8 +1800,8 @@ inline void get_environment_variable(const char* name,
 template<size_t NN, size_t N>
 inline void get_environment_variable(const f2c::fstring<NN>& name,
                                      f2c::fstring<N>& value,
-                                     f2c_integer& length,
-                                     f2c_integer& status) {
+                                     f2c_i4& length,
+                                     f2c_i4& status) {
     std::string n(name.data(), NN);
     get_environment_variable(n.c_str(), value, length, status);
 }
@@ -1810,23 +1810,23 @@ inline void get_environment_variable(const f2c::fstring<NN>& name,
 template<size_t N>
 inline void get_environment_variable(const char* name,
                                      f2c::fstring<N>& value,
-                                     f2c_integer& length) {
-    f2c_integer status = 0;
+                                     f2c_i4& length) {
+    f2c_i4 status = 0;
     get_environment_variable(name, value, length, status);
 }
 
 template<size_t NN, size_t N>
 inline void get_environment_variable(const f2c::fstring<NN>& name,
                                      f2c::fstring<N>& value,
-                                     f2c_integer& length) {
-    f2c_integer status = 0;
+                                     f2c_i4& length) {
+    f2c_i4 status = 0;
     get_environment_variable(name, value, length, status);
 }
 
 // ── GETARG — Fortran getarg intrinsic ──────────────────────────
 // Copies the i-th command-line argument into buf, space-padded.
 // i is 0-based (0 = program name, 1 = first arg, etc.)
-inline void getarg(f2c_integer idx, fstring_view buf) {
+inline void getarg(f2c_i4 idx, fstring_view buf) {
     ensure_command_args();
     if (idx >= 0 && idx < _f2c_argc && _f2c_argv != nullptr) {
         const char* arg = _f2c_argv[idx];
@@ -1845,7 +1845,7 @@ inline void getarg(f2c_integer idx, fstring_view buf) {
 
 // Template overload for fstring<N>& (compile-time known length)
 template<size_t N>
-inline void getarg(f2c_integer idx, fstring<N>& buf) {
+inline void getarg(f2c_i4 idx, fstring<N>& buf) {
     getarg(idx, fstring_view(buf.data(), buf.capacity()));
 }
 
@@ -1856,12 +1856,12 @@ inline void getarg(f2c_integer idx, fstring<N>& buf) {
 // argument's string length (0 when the argument does not exist); STATUS is
 // 0 on success, -1 when VALUE is too short, or 42 (gfortran's
 // processor-defined failure code) when NUMBER is out of range.
-inline void get_command_argument(f2c_integer number,
+inline void get_command_argument(f2c_i4 number,
                                  fstring_view value,
-                                 f2c_integer& length,
-                                 f2c_integer& status) {
+                                 f2c_i4& length,
+                                 f2c_i4& status) {
     ensure_command_args();
-    f2c_integer stat = 0;
+    f2c_i4 stat = 0;
     size_t arglen = 0;
     const bool valid = number >= 0 && number < _f2c_argc && _f2c_argv != nullptr;
     if (valid) {
@@ -1881,7 +1881,7 @@ inline void get_command_argument(f2c_integer number,
             stat = -1;
         }
     }
-    length = static_cast<f2c_integer>(arglen);
+    length = static_cast<f2c_i4>(arglen);
     status = stat;
 }
 
@@ -1889,26 +1889,26 @@ inline void get_command_argument(f2c_integer number,
 // get_environment_variable): the generated call passes fstring variables
 // directly, so the fixed length N is known at compile time.
 template<size_t N>
-inline void get_command_argument(f2c_integer number,
+inline void get_command_argument(f2c_i4 number,
                                  fstring<N>& value,
-                                 f2c_integer& length,
-                                 f2c_integer& status) {
+                                 f2c_i4& length,
+                                 f2c_i4& status) {
     get_command_argument(number, fstring_view(value.data(), value.capacity()),
                          length, status);
 }
 
 template<size_t N>
-inline void get_command_argument(f2c_integer number,
+inline void get_command_argument(f2c_i4 number,
                                  fstring<N>& value,
-                                 f2c_integer& length) {
-    f2c_integer status = 0;
+                                 f2c_i4& length) {
+    f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
 }
 
 template<size_t N>
-inline void get_command_argument(f2c_integer number, fstring<N>& value) {
-    f2c_integer length = 0;
-    f2c_integer status = 0;
+inline void get_command_argument(f2c_i4 number, fstring<N>& value) {
+    f2c_i4 length = 0;
+    f2c_i4 status = 0;
     get_command_argument(number, value, length, status);
 }
 
@@ -1916,9 +1916,9 @@ inline void get_command_argument(f2c_integer number, fstring<N>& value) {
 // Executes a shell command and returns the exit status.
 // Converts the fstring command to a null-terminated C string for std::system().
 template<size_t N>
-inline f2c_integer system(f2c::fstring<N>& cmd) {
+inline f2c_i4 system(f2c::fstring<N>& cmd) {
     std::string cmd_str = cmd.to_string();
-    return static_cast<f2c_integer>(std::system(cmd_str.c_str()));
+    return static_cast<f2c_i4>(std::system(cmd_str.c_str()));
 }
 
 // ── Free concatenation operators ────────────────────────────────
@@ -2066,7 +2066,7 @@ inline void time(fstring<N>& t) {
 // left-justified, blank-padded or truncated to the actual length — never a
 // NUL-terminated C-string write into the fixed-length buffer.
 inline void date_and_time(f2c::fstring_view& date, f2c::fstring_view& time,
-                          f2c::fstring_view& zone, f2c_integer* values) {
+                          f2c::fstring_view& zone, f2c_i4* values) {
     auto now = std::chrono::system_clock::now();
     std::time_t t = std::chrono::system_clock::to_time_t(now);
     std::tm* tm = std::localtime(&t);
@@ -2082,21 +2082,21 @@ inline void date_and_time(f2c::fstring_view& date, f2c::fstring_view& time,
     int abs_min = std::abs(tz_min);
     std::snprintf(buf, sizeof(buf), "%+03d%02d", tz_min / 60, abs_min % 60);
     zone = buf;
-    values[0] = static_cast<f2c_integer>(tm->tm_year + 1900);
-    values[1] = static_cast<f2c_integer>(tm->tm_mon + 1);
-    values[2] = static_cast<f2c_integer>(tm->tm_mday);
-    values[3] = static_cast<f2c_integer>(tz_min);
-    values[4] = static_cast<f2c_integer>(tm->tm_hour);
-    values[5] = static_cast<f2c_integer>(tm->tm_min);
-    values[6] = static_cast<f2c_integer>(tm->tm_sec);
-    values[7] = static_cast<f2c_integer>(ms);
+    values[0] = static_cast<f2c_i4>(tm->tm_year + 1900);
+    values[1] = static_cast<f2c_i4>(tm->tm_mon + 1);
+    values[2] = static_cast<f2c_i4>(tm->tm_mday);
+    values[3] = static_cast<f2c_i4>(tz_min);
+    values[4] = static_cast<f2c_i4>(tm->tm_hour);
+    values[5] = static_cast<f2c_i4>(tm->tm_min);
+    values[6] = static_cast<f2c_i4>(tm->tm_sec);
+    values[7] = static_cast<f2c_i4>(ms);
 }
 
 // Fixed-length CHARACTER actual arguments (the common case): view the fstring
 // buffers and delegate to the shared core above — same fixed-length semantics.
 template<std::size_t ND, std::size_t NT, std::size_t NZ>
 inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
-                          f2c::fstring<NZ>& zone, f2c_integer* values) {
+                          f2c::fstring<NZ>& zone, f2c_i4* values) {
     f2c::fstring_view dv(date.data(), ND);
     f2c::fstring_view tv(time.data(), NT);
     f2c::fstring_view zv(zone.data(), NZ);
@@ -2114,13 +2114,13 @@ inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
 inline void idate(void* m) {
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    auto* arr = static_cast<f2c_integer*>(m);
-    arr[0] = static_cast<f2c_integer>(tm->tm_mday);       // day (1-31)
-    arr[1] = static_cast<f2c_integer>(tm->tm_mon + 1);   // month (1-12)
+    auto* arr = static_cast<f2c_i4*>(m);
+    arr[0] = static_cast<f2c_i4>(tm->tm_mday);       // day (1-31)
+    arr[1] = static_cast<f2c_i4>(tm->tm_mon + 1);   // month (1-12)
 #ifdef F2C_COMPILER_GFORTRAN
-    arr[2] = static_cast<f2c_integer>(tm->tm_year + 1900); // year (full, 4 digits)
+    arr[2] = static_cast<f2c_i4>(tm->tm_year + 1900); // year (full, 4 digits)
 #else
-    arr[2] = static_cast<f2c_integer>((tm->tm_year + 1900) % 100); // year (2-digit)
+    arr[2] = static_cast<f2c_i4>((tm->tm_year + 1900) % 100); // year (2-digit)
 #endif
 }
 
@@ -2129,10 +2129,10 @@ inline void idate(void* m) {
 inline void itime(void* m) {
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    auto* arr = static_cast<f2c_integer*>(m);
-    arr[0] = static_cast<f2c_integer>(tm->tm_hour);
-    arr[1] = static_cast<f2c_integer>(tm->tm_min);
-    arr[2] = static_cast<f2c_integer>(tm->tm_sec);
+    auto* arr = static_cast<f2c_i4*>(m);
+    arr[0] = static_cast<f2c_i4>(tm->tm_hour);
+    arr[1] = static_cast<f2c_i4>(tm->tm_min);
+    arr[2] = static_cast<f2c_i4>(tm->tm_sec);
 }
 
 // ── TRIM() — free function for Fortran TRIM intrinsic ──

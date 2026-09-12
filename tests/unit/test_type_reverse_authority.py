@@ -40,21 +40,18 @@ _FLAGS_I8 = TypeMappingFlags(int_width=8, real_width=8)
 
 _VOCAB = [
     # (cpp name, size at i4/r4, size at i8/r8)
-    ("f2c_integer", 4, 8),
     ("f2c_i1", 1, 1),
     ("f2c_i2", 2, 2),
     ("f2c_i4", 4, 4),
     ("f2c_i8", 8, 8),
     ("f2c_i16", 16, 16),
-    ("f2c_real", 4, 8),
     ("f2c_r4", 4, 4),
     ("f2c_r8", 8, 8),
     ("f2c_r16", 16, 16),
-    ("f2c_r8", 8, 8),
     ("f2c_c8", 8, 8),
     ("f2c_c16", 16, 16),
     ("f2c_c32", 32, 32),
-    ("f2c_logical", 4, 8),
+    ("f2c_l4", 4, 4),
     ("f2c_l1", 1, 1),
     ("f2c_l2", 2, 2),
     ("f2c_l8", 8, 8),
@@ -66,8 +63,25 @@ _VOCAB = [
 class TestReverseAuthorityCoversTheVocabulary:
     """The authority must be total over the names type_mapping produces."""
 
-    def test_every_base_map_value_has_a_reverse_entry(self):
-        produced = set(_BASE_MAP.values())
+    def test_every_resolved_base_map_value_has_a_reverse_entry(self):
+        """Totality holds over the names the map RESOLVES to.
+
+        The bare-type entries carry a ``{w}`` placeholder that the name
+        authority substitutes from the effective width, so the map's raw
+        values are not themselves emitted names.  Substituting each width is
+        what the vocabulary actually contains.
+        """
+        # COMPLEX's placeholder is its COMPONENT width, and the resolved
+        # spelling is the total size (c8 / c16) — enumerate those explicitly
+        # rather than by substitution.
+        produced = {"f2c_c8", "f2c_c16"}
+        for raw in _BASE_MAP.values():
+            if raw == "f2c_c{w}":
+                continue
+            if "{w}" in raw:
+                produced.update(raw.replace("{w}", str(w)) for w in (4, 8))
+            else:
+                produced.add(raw)
         missing = sorted(n for n in produced
                          if not cpp_name_to_fortran_base(n))
         assert not missing, (
@@ -100,8 +114,9 @@ class TestSymbolCollectorReverseType:
 
         assert _cpp_type_to_fort(CppFundamentalType("f2c_i4", 4)) == "INTEGER*4"
         assert _cpp_type_to_fort(CppFundamentalType("f2c_i8", 8)) == "INTEGER*8"
-        assert _cpp_type_to_fort(CppFundamentalType("f2c_integer", 8)) \
-            == "INTEGER"
+        # A default-kind name never reaches here: the generator emits explicit
+        # widths, so the reverse map has no bare INTEGER/REAL/LOGICAL entry.
+        assert _cpp_type_to_fort(CppFundamentalType("f2c_l4", 4)) == "LOGICAL*4"
         assert _cpp_type_to_fort(CppFundamentalType("f2c_r4", 4)) == "REAL*4"
         # REAL*8, not DOUBLE PRECISION: the two are ONE 8-byte type, so the
         # map names the spelling that also matches COMPLEX*16's components.
@@ -220,7 +235,7 @@ class TestCrayPointerIntegerKinds:
     """A Cray pointer declared with any INTEGER kind is not flagged."""
 
     @pytest.mark.parametrize("name,size", [
-        ("f2c_integer", 4), ("f2c_i1", 1), ("f2c_i2", 2), ("f2c_i4", 4),
+        ("f2c_i1", 1), ("f2c_i2", 2), ("f2c_i4", 4),
         ("f2c_i8", 8), ("f2c_i16", 16),
     ])
     def test_integer_kinds_are_recognized(self, name, size):

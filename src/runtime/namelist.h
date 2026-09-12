@@ -47,7 +47,7 @@ struct namelist_write_builder {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
         fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_INTEGER, (f2c_integer)value);
+        fprintf(fp, F2C_FMT_I4, (int)value);
         fprintf(fp, ",\n");
         return *this;
     }
@@ -59,7 +59,7 @@ struct namelist_write_builder {
         std::string vn = varname;
         for (auto& c : vn) c = toupper((unsigned char)c);
         fprintf(fp, " %s= ", vn.c_str());
-        fprintf(fp, F2C_FMT_REAL, (f2c_real)value);
+        fprintf(fp, F2C_FMT_REAL, (f2c_r4)value);
         fprintf(fp, ",\n");
         return *this;
     }
@@ -98,7 +98,7 @@ struct namelist_write_builder {
 //
 struct namelist_read_builder {
     FILE* fp;
-    f2c_integer error_code = 0;
+    f2c_i4 error_code = 0;
     iostat_var iostat_ptr;
 
     namelist_read_builder(FILE* f, const char* gname)

@@ -41,14 +41,14 @@ end module m_w
 _EXPECTED = {
     # (int_width, real_width) -> {var: (cpp name, size in bytes)}
     (4, 4): {
-        'icount': ('f2c_integer', 4),
-        'rval': ('f2c_real', 4),
+        'icount': ('f2c_i4', 4),
+        'rval': ('f2c_r4', 4),
         'dval': ('f2c_r8', 8),
         'ival': ('f2c_i4', 4),
     },
     (8, 8): {
-        'icount': ('f2c_integer', 8),
-        'rval': ('f2c_real', 8),
+        'icount': ('f2c_i8', 8),
+        'rval': ('f2c_r8', 8),
         'dval': ('f2c_r8', 8),
         'ival': ('f2c_i4', 4),
     },
@@ -189,6 +189,6 @@ def test_an_unrelated_module_cannot_supply_a_derived_type(tmp_path):
     by_path = mup._build_indexed(ctx, parsed, sources, {'b_mod'})
     info = by_path[str(work / 'b_mod.f90')]['b_mod']
     cpp_type = info['vars']['x']['cpp_type']
-    assert (cpp_type.name, cpp_type.size) == ('f2c_integer', 4), (
+    assert (cpp_type.name, cpp_type.size) == ('f2c_i4', 4), (
         f"b_mod.x derived as {cpp_type!r} — an unrelated module's array `x` "
         f'supplied the type')

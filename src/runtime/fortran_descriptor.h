@@ -952,11 +952,11 @@ inline typename SV::value_type dot_product(const SV& a, const SV& b) {
 // A descriptor is allocated exactly when its data pointer is non-null — the
 // state native ALLOCATE writes and DEALLOCATE resets (see deallocate()).
 template<typename T, int Rank>
-inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
+inline f2c_l4 allocated(const fortran_array<T, Rank>& a) {
 #ifdef F2C_ABI_IFORT
-    return f2c_logical(a.base_addr != nullptr ? -1 : 0);
+    return f2c_l4(a.base_addr != nullptr ? -1 : 0);
 #else
-    return f2c_logical(a.data != nullptr ? -1 : 0);
+    return f2c_l4(a.data != nullptr ? -1 : 0);
 #endif
 }
 
@@ -968,9 +968,9 @@ inline f2c_logical allocated(const fortran_array<T, Rank>& a) {
 // of the k-th dimension (DIM is 1-based in Fortran, the extent lookup is
 // 0-based, matching the arr overload's dim-1 indexing).
 template<typename T, int Rank>
-inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
-    return dim > 0 ? static_cast<f2c_integer>(a._extent(dim - 1))
-                   : static_cast<f2c_integer>(a.size());
+inline f2c_i4 size(const fortran_array<T, Rank>& a, int dim = 0) {
+    return dim > 0 ? static_cast<f2c_i4>(a._extent(dim - 1))
+                   : static_cast<f2c_i4>(a.size());
 }
 
 // ── LEN intrinsic for a native-Fortran CHARACTER array descriptor ──
@@ -981,8 +981,8 @@ inline f2c_integer size(const fortran_array<T, Rank>& a, int dim = 0) {
 // 3.14/3.14a: mirror every operation on BOTH array types;
 // gap_module_alloc_char_array_len).
 template <size_t N, int Rank>
-inline f2c_len len(const fortran_array<fstring<N>, Rank>&) {
-    return static_cast<f2c_len>(N);
+inline f2c_i4 len(const fortran_array<fstring<N>, Rank>&) {
+    return static_cast<f2c_i4>(N);
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──
@@ -1018,7 +1018,7 @@ inline arr<T, Rank> abs(const fortran_array<T, Rank>& a) {
 // gfortran BT_* (basic type) codes from libgfortran's gfortran.h:
 // BT_UNKNOWN=0, BT_INTEGER=1, BT_LOGICAL=2, BT_REAL=3, BT_COMPLEX=4,
 // BT_CHARACTER=6.  Default to BT_REAL: the aliased integer widths
-// (f2c_integer/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
+// (f2c_i4/f2c_i4, f2c_logical_t, ...) share one underlying C++ type per
 // configuration so they cannot all be specialized; a deepf2c-generated
 // callee only addresses the result buffer through data + dim strides and
 // never inspects dtype, and native gfortran callees of the SAME kind

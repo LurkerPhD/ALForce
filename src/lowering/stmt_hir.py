@@ -53,7 +53,7 @@ from src.intrinsics import runtime_name as _rn, ARRAY_VALUED_INTRINSICS
 from src.abi.mangle import safe_ident as _safe_ident
 from src.cpp_ir.analysis import body_has_goto_to
 from src.pipeline_utils import PipelineError, try_int as _try_int
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import default_int_type_name, F2C_INTEGER_CTOR
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -304,7 +304,7 @@ def _lower_module_array_whole_assign(
         return [CppExprStmt(expr_obj=CppBinaryOp(left=view, op=" = ", right=val))]
     body = [CppExprStmt(expr_obj=CppBinaryOp(left=target, op=" = ", right=val))]
     return [CppFor(
-        init=f"{F2C_INTEGER_CTOR} {loop_var} = 0",
+        init=f"{default_int_type_name(ctx.int_width)} {loop_var} = 0",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name=loop_var),
             op=" < ",
@@ -750,7 +750,7 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
             op=" = ",
             right=val_expr))]
         return [CppFor(
-            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
+            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
             cond_obj=CppBinaryOp(
                 left=CppVariableRef(name=loop_var),
                 op=" <= ",
@@ -784,7 +784,7 @@ def _lower_nonstring_substring_assign(stmt, tgt, ctx: LowerContext, sym,
         body = [CppExprStmt(expr_obj=CppBinaryOp(
             left=lhs_ref, op=" = ", right=_sv))]
         return [CppFor(
-            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
+            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
             cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=f"{loop_var} += {step_s}",
             body=body)]
@@ -1177,7 +1177,7 @@ def _nest_slice_loops(loop_vars, inner_body) -> List[CppStatement]:
         # ascending and emitted a no-op <= loop for a negative runtime step.
         incr = f"++{loop_var}" if step_s is None else f"{loop_var} += {step_s}"
         loop = CppFor(
-            init=f"{F2C_INTEGER_CTOR} {loop_var} = {lo_s}",
+            init=f"{default_int_type_name(ctx.int_width)} {loop_var} = {lo_s}",
             cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=incr,
             body=inner_body if result_loop is None else result_loop)
@@ -2581,7 +2581,7 @@ def _lower_counted_do_tripcount(stmt, ctx, body, var, start_s, end_s, step_s,
     step_n = f"_do_step_{uniq}"
     trip_n = f"_do_trip_{uniq}"
     it_n = f"_do_it_{uniq}"
-    int_t = F2C_INTEGER_CTOR
+    int_t = default_int_type_name(ctx.int_width)
     int_w = ctx.int_width
 
     def _vdecl(nm):
@@ -3303,6 +3303,7 @@ def _lower_hir_where(stmt, hu, ctx: LowerContext, declared: dict,
         loop_var=index_var,
         body=body_stmts,
         elsewhere=elsewhere_list,
+        int_width=ctx.int_width,
     )]
 
 
@@ -3328,7 +3329,8 @@ def _lower_hir_forall(stmt, hu, ctx: LowerContext, declared: dict,
         step_s = expr_to_str(idx.step, ctx) if idx.step else "1"
         indices.append(CppForallIndex(var=idx.var, start=start_s, end=end_s, step=step_s))
     mask_s = expr_to_str(stmt.mask, ctx) if stmt.mask else None
-    return [CppForallStmt(indices=indices, mask_var=mask_s, body=body_stmts)]
+    return [CppForallStmt(indices=indices, mask_var=mask_s,
+                          body=body_stmts, int_width=ctx.int_width)]
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -2221,10 +2221,11 @@ def _elemental_call_args(raw_args, ctx, loop_var) -> list:
             sym = gs.get(a.name.lower())
             if sym and sym.is_array:
                 call_args.append(CppF2CArg(
-                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var])))
+                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var]),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
                 continue
         lowered = lower_expr(a, ctx) or CppLiteral(value="")
-        call_args.append(CppF2CArg(inner=lowered))
+        call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args
 
 
@@ -2534,7 +2535,10 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
         args_exprs.append(ae)
     from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
-    c_name = FORTRAN_INTRINSIC_TO_C.get(expr.name.upper())
+    # A kind-less conversion intrinsic (INT(x), FLOAT(x)) stores through the
+    # file's DEFAULT kind, so its target width comes from the file's flags —
+    # resolved by the table's own authority, never re-spelled here.
+    c_name = _rn(expr.name, ctx.int_width, ctx.real_width)
 
     # SIZE(ARR[, DIM]) — fold the compile-time-known-shape inquiry to a
     # literal (see _fold_const_size).  The fold is the root-cause fix for
@@ -2767,14 +2771,14 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                     # temporary first (Fortran copy-in; see
                     # pack_descriptor_slice).
                     args_with_len.append(CppF2CArg(
-                        inner=_pack_descriptor_slice(arg_expr)))
+                        inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
             elif a_gs and a_gs.is_assumed_char:
                 args_with_len.append(CppDataRef(inner=arg_expr))
             else:
                 args_with_len.append(CppF2CArg(
-                    inner=_pack_descriptor_slice(arg_expr)))
+                    inner=_pack_descriptor_slice(arg_expr), int_width=ctx.int_width, real_width=ctx.real_width))
         else:
-            args_with_len.append(CppF2CArg(inner=arg_expr))
+            args_with_len.append(CppF2CArg(inner=arg_expr, int_width=ctx.int_width, real_width=ctx.real_width))
 
         _collect_hidden_char_len(ea, abi, char_len, is_char_callee,
                                  callee_info, gs, ctx, hidden_len_args)

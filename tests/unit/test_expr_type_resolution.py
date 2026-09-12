@@ -16,16 +16,16 @@ from src.cpp_ir.cpp_types import (
 
 class TestPromote:
     def test_same_kind_keeps_type(self):
-        i4 = CppFundamentalType("f2c_integer", 4)
+        i4 = CppFundamentalType("f2c_i4", 4)
         assert _promote(i4, i4) == i4
 
     def test_integer_real_promotes_to_real(self):
-        i4 = CppFundamentalType("f2c_integer", 4)
-        r4 = CppFundamentalType("f2c_real", 4)
+        i4 = CppFundamentalType("f2c_i4", 4)
+        r4 = CppFundamentalType("f2c_r4", 4)
         assert _promote(i4, r4) == r4
 
     def test_real_double_promotes_to_wider(self):
-        r4 = CppFundamentalType("f2c_real", 4)
+        r4 = CppFundamentalType("f2c_r4", 4)
         d8 = CppFundamentalType("f2c_r8", 8)
         assert _promote(r4, d8) == d8
 
@@ -33,7 +33,7 @@ class TestPromote:
         # gfortran empirical: KIND(C4+R8)=8, KIND(C8+R4)=8 — the complex
         # result inherits the REAL operand's kind (F2018 10.1.5 boundary).
         c = CppFundamentalType("f2c_c8", 8)
-        r4 = CppFundamentalType("f2c_real", 4)
+        r4 = CppFundamentalType("f2c_r4", 4)
         r8 = CppFundamentalType("f2c_r8", 8)
         c8 = CppFundamentalType("f2c_c16", 16)
         assert _promote(r4, c) == r4      # complex4 + real4 → real4
@@ -47,9 +47,9 @@ class TestPromote:
         assert _promote(c4, c8) == c8
 
     def test_unknown_kind_no_guess(self):
-        assert _promote(None, CppFundamentalType("f2c_real", 4)) is None
+        assert _promote(None, CppFundamentalType("f2c_r4", 4)) is None
         s = CppStringType(length=3)
-        assert _promote(s, CppFundamentalType("f2c_real", 4)) is None
+        assert _promote(s, CppFundamentalType("f2c_r4", 4)) is None
 
 
 class TestEndToEndFill:
@@ -141,7 +141,7 @@ class TestEndToEndFill:
         assert res.ok, [d.message for d in res.diagnostics.errors()]
 
     def test_implicit_real8_kind_resolves_to_r8(self):
-        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_real.
+        """IMPLICIT REAL*8 (A-H,O-Z) must type X as f2c_r8, not f2c_r4.
 
         Audit round 9 F2: the parser discarded IMPLICIT *KIND, silently
         demoting implicitly-typed variables to the default real width.  The
@@ -191,7 +191,7 @@ class TestEndToEndFill:
         Audit round 10 F2-A: round-9 F2 threaded *KIND into per-unit rules for
         IMPLICIT VARIABLES, but ``_resolve_function_return_types`` still read
         only the F77 default table — a callee FUNCTION whose body declares
-        ``IMPLICIT REAL*8`` kept a demoted f2c_real return while the caller's
+        ``IMPLICIT REAL*8`` kept a demoted f2c_r4 return while the caller's
         variable became f2c_r8 (caller/callee inconsistency, real double
         result truncated to float).  The e2e stdout diff cannot catch it
         (f2c_diff's 5% float tolerance masks single-vs-double rounding), so
@@ -242,7 +242,7 @@ class TestEndToEndFill:
         RESULT name RES is implicitly REAL, and per F2008 12.6.2.2 the function
         type follows the RESULT variable.  gfortran (with the RESULT visible via
         an explicit interface) calls IG() as REAL and prints 2.5; deepf2c typed
-        the callee return by the name letter 'i' → f2c_integer, truncating to
+        the callee return by the name letter 'i' → f2c_i4, truncating to
         2.0.  Assert the FUNCTION unit's return type resolves to the RESULT
         variable's implicit type.
         """
@@ -278,6 +278,6 @@ class TestEndToEndFill:
         assert len(fns) == 1, f"expected one FUNCTION ig, found {len(fns)}"
         assert fns[0].result_name == "res", fns[0].result_name
         ret = getattr(fns[0], "return_type", None)
-        assert ret is not None and getattr(ret, "name", "") == "f2c_real", (
-            f"RESULT(r) must give FUNCTION ig a REAL (f2c_real) return from the "
+        assert ret is not None and getattr(ret, "name", "") == "f2c_r4", (
+            f"RESULT(r) must give FUNCTION ig a REAL (f2c_r4) return from the "
             f"RESULT variable, got {ret!r} (name-letter typing, audit round 12 F2)")

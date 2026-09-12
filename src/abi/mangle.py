@@ -55,15 +55,21 @@ def abi_fwd_decl_name(name: str, module_name: str = "",
 
 
 def compiler_header_macros(compiler: str, int_width: int = 4, real_width: int = 4) -> list:
-    """Return #define lines for compiler-specific macros and type-width flags."""
+    """Return #define lines for compiler-specific macros.
+
+    No type-width flags are emitted: the generator resolves every bare
+    INTEGER/REAL/LOGICAL/COMPLEX against these very widths and writes the
+    explicit type name (f2c_i4/f2c_i8, f2c_r4/f2c_r8, ...), so the generated
+    code never asks the runtime which configuration it is in.  ``int_width``
+    and ``real_width`` stay in the signature because the caller derives the
+    compiler identity and the widths together and this keeps the two
+    authorities adjacent.
+    """
+    del int_width, real_width
     lines = []
     if compiler == "ifort":
         lines.extend(['#define F2C_COMPILER_IFORT', '#define F2C_ABI_IFORT'])
     else:
         lines.extend(['#define F2C_COMPILER_GFORTRAN', '#define F2C_ABI_GFORTRAN',
                       '#define F2C_FC_GFORTRAN'])
-    if int_width == 8:
-        lines.append('#define F2C_INTEGER_IS_I8')
-    if real_width == 8:
-        lines.append('#define F2C_REAL_IS_DOUBLE')
     return lines

@@ -47,7 +47,7 @@ class TestF2CArgEdges:
     def test_paren_wrapping_integer_literal(self):
         # CppParenExpr around integer literal → widened
         expr = CppF2CArg(inner=CppParenExpr(inner=CppLiteral(value="5")))
-        assert expr.render() == "f2c_arg(f2c_integer((5)))"
+        assert expr.render() == "f2c_arg(f2c_i4((5)))"
 
     def test_unknown_expr_type_not_widened(self):
         # A node that is not Literal/UnaryOp/BinaryOp/Paren → False
@@ -175,8 +175,8 @@ class TestNilInnerEdges:
         assert e.render() == "arr.slice({1, 3})"
 
     def test_reinterpret_with_inner_non_void_target(self):
-        e = CppReinterpretCast(target_type="f2c_real*", inner=CppLiteral(value="p"))
-        assert e.render() == "reinterpret_cast<f2c_real*>(p)"
+        e = CppReinterpretCast(target_type="f2c_r4*", inner=CppLiteral(value="p"))
+        assert e.render() == "reinterpret_cast<f2c_r4*>(p)"
 
 
 # ── Explicit safe_name short-circuit branches ───────────────────

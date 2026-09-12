@@ -69,7 +69,7 @@ class TestCrayPointerChecks:
         assert "W031" in _codes(r)
 
     @pytest.mark.parametrize("name,size", [
-        ("f2c_integer", 4), ("f2c_i1", 1), ("f2c_i2", 2),
+        ("f2c_i1", 1), ("f2c_i2", 2),
         ("f2c_i4", 4), ("f2c_i8", 8), ("f2c_i16", 16),
     ])
     def test_pointer_declared_integer_kinds_no_warning(self, name, size):

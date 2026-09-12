@@ -82,22 +82,21 @@ class TestHeaderMacros:
         assert "#define F2C_ABI_GFORTRAN" in lines
         assert "#define F2C_FC_GFORTRAN" in lines
 
-    def test_i8_macro(self):
-        lines = compiler_header_macros("gfortran", int_width=8)
-        assert "#define F2C_INTEGER_IS_I8" in lines
+    def test_no_default_width_macros_are_emitted(self):
+        """The width macros are gone, in every configuration.
 
-    def test_no_i8_macro(self):
-        lines = compiler_header_macros("gfortran", int_width=4)
-        assert "#define F2C_INTEGER_IS_I8" not in lines
-
-    def test_r8_macro(self):
-        lines = compiler_header_macros("gfortran", real_width=8)
-        assert "#define F2C_REAL_IS_DOUBLE" in lines
-
-    def test_no_r8_macro(self):
-        lines = compiler_header_macros("gfortran", real_width=4)
-        assert "#define F2C_REAL_IS_DOUBLE" not in lines
+        They re-pointed a "default width" type name at build time
+        (f2c_integer → int64_t under -i8).  The generator now resolves each
+        bare type against the file's flags and emits the explicit name
+        (f2c_i4/f2c_i8), so a generated file compiles the same whatever
+        configuration it lands in and there is nothing for a macro to say.
+        """
+        for iw, rw in ((4, 4), (8, 8), (8, 4), (4, 8)):
+            lines = compiler_header_macros("gfortran", iw, rw)
+            assert "#define F2C_INTEGER_IS_I8" not in lines
+            assert "#define F2C_REAL_IS_DOUBLE" not in lines
 
     def test_macro_order_ifort(self):
         lines = compiler_header_macros("ifort", 8, 8)
-        assert lines.index("#define F2C_COMPILER_IFORT") < lines.index("#define F2C_INTEGER_IS_I8")
+        assert lines.index("#define F2C_COMPILER_IFORT") < \
+            lines.index("#define F2C_ABI_IFORT")

@@ -283,7 +283,8 @@ def _build_call_args(stmt, ctx: LowerContext, callee_params, temp_counter):
             is_bare_c_array=is_bare_c_array,
             callee_is_assumed_char=callee_is_assumed_char,
             is_const_lvalue=is_const_lvalue,
-            is_substr_lvalue=_is_variable_substring(ea, ctx))
+            is_substr_lvalue=_is_variable_substring(ea, ctx),
+            int_width=ctx.int_width, real_width=ctx.real_width)
         extra_stmts.extend(xtra)
         call_args.append(wrapped)
         n_present_visible += 1
@@ -587,7 +588,9 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
 
     if array_size <= 0:
         # No array argument / unknown extent: emit a plain ABI call.
-        call_args = [CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR)
+        call_args = [CppF2CArg(inner=lower_expr(a, ctx) or _NULLPTR,
+                               int_width=ctx.int_width,
+                               real_width=ctx.real_width)
                      for a in raw_args]
         return [CppExprStmt(expr_obj=CppF2CAbiCall(name=name, args=call_args))]
 
@@ -622,8 +625,9 @@ def _elemental_stmt_call_args(raw_args, ctx, loop_var) -> list:
             sym = gs.get(a.name.lower())
             if sym and sym.is_array:
                 call_args.append(CppF2CArg(
-                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var])))
+                    inner=CppFortranArrayRef(name=a.name, indices=[loop_var]),
+                    int_width=ctx.int_width, real_width=ctx.real_width))
                 continue
         lowered = lower_expr(a, ctx) or _NULLPTR
-        call_args.append(CppF2CArg(inner=lowered))
+        call_args.append(CppF2CArg(inner=lowered, int_width=ctx.int_width, real_width=ctx.real_width))
     return call_args

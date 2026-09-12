@@ -232,7 +232,7 @@ def run_transpile(work_dir, output_dir,
     # type failure means the emitted .cpp cannot be valid, so emitting it
     # would turn "cannot compile" into an apparent success (audit 19-2).
     gate_by_file = {}
-    gate_prefix = {}
+    gate_prefix: dict = {}
     for d in dc.errors():
         if d.code not in ("H007", "H008", E_CODEGEN_TYPE):
             continue

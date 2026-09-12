@@ -882,6 +882,11 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
                 hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                 extents.append(str(int(hi) - int(lo) + 1))
+            elif str(hi).strip() in (":", "*") or str(lo).strip() in (":", "*"):
+                # Deferred shape (``a(:)`` / ``a(0:*)``): the extent is carried
+                # by the runtime (f2c::arr / the ABI descriptor), so record the
+                # unknown-extent sentinel the ALLOCATABLE/POINTER branch reads.
+                extents.append("0")
             else:
                 lo_sym = _fold_bound(lo, resolve_bound)
                 hi_sym = _fold_bound(hi, resolve_bound)
@@ -902,10 +907,16 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
                                  f"member dimension [{lo_sym!r}:{hi_sym!r}]")
                     continue
         elif isinstance(d, list) and len(d) == 1:
+            if str(d[0]).strip() in (":", "*"):
+                # Deferred shape recorded as a one-element dimension.
+                extents.append("0")
+                continue
             folded = _fold_bound(d[0], resolve_bound)
             if not isinstance(folded, int):
-                # Same reasoning as above: a one-element dimension is an
-                # extent whose value may only be known at runtime.
+                # A genuinely unresolvable extent (not a deferred shape).  The
+                # member cannot name it in a header, and the ALLOCATABLE path
+                # below must not be entered by accident — it would silently
+                # turn an unresolved bound into an unknown-extent member.
                 if diagnose is not None:
                     diagnose(member.name, folded,
                              f"member dimension [{folded!r}]")

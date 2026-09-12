@@ -978,8 +978,8 @@ class ModuleUsePass(Pass):
                 info["kind_name"] = ""   # resolved — clear the marker
                 changed = True
 
-    @staticmethod
-    def _resolve_struct_kinds(structs, struct_kinds, exports, flags) -> None:
+    def _resolve_struct_kinds(self, structs, struct_kinds, exports,
+                              flags) -> None:
         """Resolve USE-imported kind selectors in derived-type members.
 
         A native module may declare ``REAL(DOUBLE) :: x`` inside a ``TYPE``
@@ -1028,8 +1028,7 @@ class ModuleUsePass(Pass):
                 member.array_extents = new_member.array_extents
                 member.init = new_member.init
 
-    @staticmethod
-    def _resolve_struct_char_lens(structs, struct_char_lens, exports,
+    def _resolve_struct_char_lens(self, structs, struct_char_lens, exports,
                                   flags) -> None:
         """Resolve USE-imported CHARACTER lengths in derived-type members.
 

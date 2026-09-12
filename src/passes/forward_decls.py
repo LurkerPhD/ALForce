@@ -368,7 +368,7 @@ class ForwardDeclPass(Pass):
                 if getattr(_s, 'is_stmt_func', False):
                     sf_names_by_source.setdefault(sf, set()).add(n)
                 # Only procedure-like symbols may contribute a callee return
-                # type: EXTERNAL declarations, statement functions, or names
+                # type — EXTERNAL declarations, statement functions, or names
                 # actually called as functions in this unit.  A plain local
                 # variable (e.g. `INTEGER X`) must not skew the fallback decl
                 # of a same-named EXTERNAL call in a sibling unit.

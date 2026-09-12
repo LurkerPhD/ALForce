@@ -108,3 +108,6 @@ regression_test*
 node_modules/
 package.json
 package-lock.json
+
+# Local scratch area for throwaway repro decks (never committed)
+.scratch/

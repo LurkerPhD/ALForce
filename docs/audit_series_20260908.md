@@ -1892,3 +1892,34 @@ C-4 在本次会话被完整复现并取到栈：deck 放在 `/tmp` 下时 tier-
 module_use_pass.py:1198 _index_native_sources   (lexing)
 module_use_pass.py:724  _collect_external_module_vars
 ```
+
+### E-1 的续集:同一个修复的两条路径,语料只覆盖了一条
+
+E-1 修完 (`2eebb019`) 后 e2e **0 DIFF / 0 FAIL**,我据此判它闭环。
+**但门禁的 TEST 4 报出真回归**:
+
+```
+Source/UTIL/ALLOCATE_SPARSE_ALG.cpp:118:25: error: 'struct
+f2c::fortran_array<f2c_l4, 1>' has no member named 'set_lbound';
+did you mean '_lbound'?
+```
+
+根因:E-1 让 lowering 对显式下界发射 `v.set_lbound(dim, lo)`,而
+**模块级**可分配数组跨单元走原生 Fortran 描述符 ABI,lowering 到
+`f2c::fortran_array`(不是 `f2c::arr`),两者把下界存在不同位置 ——
+**只有 `f2c::arr` 有 `set_lbound`**。所以这条调用对单元内局部数组能编过,
+对模块数组编不过。
+
+E-1 自己的复现用的是**局部**数组(`ALLOCATE(V(NROW1:NROW2))` 在子程序里),
+所以它的 e2e 全绿 —— 全量 e2e 里根本**没有**一个"模块级可分配数组 + 非单位
+下界"的用例。这是「e2e 绿 ≠ 闭环」的又一实例,与 `no-adhoc-*` /
+`performance-acceptance-line-is-all-pass` 同族:**覆盖面缺口只能由真实 corpus 暴露**。
+
+已补夹具 `gap_allocate_nonunity_lbound_descriptor`(红 `952bc5f2`,修 `94401078`):
+模块声明 `lvec(:)` / `rvec(:)`,consumer 用 `NROW1=3` 分配并从 3 开始索引,
+driver 检查首尾元素。修法是在 `fortran_array` 上补 `set_lbound`,按原生约定
+**同时写** dim 记录与 `offset`(`offset = -Σ lbound·stride`,gfortran 对
+`ALLOCATE(a(-1:2))` 写 `+1`,已核对),因为它可能被原生代码读。
+
+验证两条:新夹具 PASS,且**原先失败的那个 MYSTRAN 翻译单元**
+(`g++ -fsyntax-only` 跑生成 overlay)rc=0。

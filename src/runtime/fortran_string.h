@@ -1322,8 +1322,8 @@ inline std::string adjstr(const std::string& s) {
 // ── INDEX(s, substring, back) — find substring position ──
 // Returns 0 if not found (Fortran convention)
 
-template<size_t N>
-f2c_i4 index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+R index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), N);
     std::string needle(sub.data(), sub.len_trim());
 
@@ -1337,11 +1337,11 @@ f2c_i4 index(const fstring<N>& s, const fstring<N>& sub, bool back = false) {
     }
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_i4>(pos + 1);  // 1-based
+    return static_cast<R>(pos + 1);  // 1-based
 }
 // Overload: fstring + const char*
-template<size_t N>
-f2c_i4 index(const fstring<N>& s, const char* sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+R index(const fstring<N>& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     // Single-char needle: scan the fixed buffer directly (memchr) — no
     // std::string haystack/needle heap builds.  Converted per-character
@@ -1367,11 +1367,12 @@ f2c_i4 index(const fstring<N>& s, const char* sub, bool back = false) {
     else pos = haystack.find(needle);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_i4>(pos + 1);
+    return static_cast<R>(pos + 1);
 }
 
 // Overload: std::string (substring result) + const char*
-inline f2c_i4 index(const std::string& s, const char* sub, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const std::string& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     size_t sublen = std::strlen(sub);
     std::string needle(sub, sublen);
@@ -1381,17 +1382,18 @@ inline f2c_i4 index(const std::string& s, const char* sub, bool back = false) {
     else pos = s.find(needle);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_i4>(pos + 1);
+    return static_cast<R>(pos + 1);
 }
 
 // Overload: std::string + single char
-inline f2c_i4 index(const std::string& s, char c, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const std::string& s, char c, bool back = false) {
     size_t pos;
     if (back) pos = s.rfind(c);
     else pos = s.find(c);
 
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_i4>(pos + 1);
+    return static_cast<R>(pos + 1);
 }
 
 // Overload: fstring<N> + single char.  Non-allocating: scan the fixed
@@ -1399,8 +1401,8 @@ inline f2c_i4 index(const std::string& s, char c, bool back = false) {
 // just to call .find(char).  Converted per-char string routines (e.g.
 // TO_UPPER's INDEX(LOW, char)) call this per character — the old
 // std::string build was a heap alloc per call.
-template<size_t N>
-inline f2c_i4 index(const fstring<N>& s, char c, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+inline R index(const fstring<N>& s, char c, bool back = false) {
     if (back) {
         for (int i = (int)N - 1; i >= 0; --i)
             if (s.data()[i] == c) return (f2c_i4)i + 1;
@@ -1413,7 +1415,8 @@ inline f2c_i4 index(const fstring<N>& s, char c, bool back = false) {
 }
 
 // Overload: fstring_view + const char*
-inline f2c_i4 index(const fstring_view& s, const char* sub, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_view& s, const char* sub, bool back = false) {
     if (!sub || !*sub) return 1;
     // Single-char needle (the overwhelmingly common case — per-character
     // INDEX in converted string loops): scan the view's buffer directly,
@@ -1436,7 +1439,8 @@ inline f2c_i4 index(const fstring_view& s, const char* sub, bool back = false) {
 
 // Overload: fstring_view + single char (e.g. INDEX(s, ACHAR(9)) — ACHAR
 // lowers to a bare char, not a string).  Non-allocating memchr scan.
-inline f2c_i4 index(const fstring_view& s, char c, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_view& s, char c, bool back = false) {
     if (back) {
         for (int i = (int)s.capacity() - 1; i >= 0; --i)
             if (s.data()[i] == c) return (f2c_i4)i + 1;
@@ -1453,29 +1457,30 @@ inline f2c_i4 index(const fstring_view& s, char c, bool back = false) {
 // above would strlen() past the buffer and read garbage — INDEX then misses
 // the needle and returns 0 (gap_cshift: INDEX('SPC = 1', '=') → 0).  Use the
 // fixed string's explicit length instead.
-template<size_t N>
-inline f2c_i4 index(const std::string& s, const fstring<N>& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+inline R index(const std::string& s, const fstring<N>& sub, bool back = false) {
     std::string needle(sub.data(), sub.len_trim());
     size_t pos = back ? s.rfind(needle) : s.find(needle);
     if (pos == std::string::npos) return 0;
-    return static_cast<f2c_i4>(pos + 1);
+    return static_cast<R>(pos + 1);
 }
 
 // Overload: fstring_view + fixed string
-template<size_t N>
-inline f2c_i4 index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+inline R index(const fstring_view& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // Overload: fstring_view + std::string (e.g. from sub.substr(lo, hi))
-inline f2c_i4 index(const fstring_view& s, const std::string& sub, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_view& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
 // Overload: fstring<N> + std::string (substring result, e.g. s(i:j))
-template<size_t N>
-inline f2c_i4 index(const fstring<N>& s, const std::string& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+inline R index(const fstring<N>& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
@@ -1486,26 +1491,29 @@ inline f2c_i4 index(const fstring<N>& s, const std::string& sub, bool back = fal
 // spaces are searched like any other CHARACTER), then delegate.
 
 // fstring_dyn + const char* (e.g. INDEX(card2, ',') — gap_fstring_dyn_index)
-inline f2c_i4 index(const fstring_dyn& s, const char* sub, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_dyn& s, const char* sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // fstring_dyn + single char (e.g. INDEX(s, ACHAR(9)))
-inline f2c_i4 index(const fstring_dyn& s, char c, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_dyn& s, char c, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, c, back);
 }
 
 // fstring_dyn + fixed string (CHARACTER(N) needle)
-template<size_t N>
-inline f2c_i4 index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
+template<typename R = f2c_i4, size_t N>
+inline R index(const fstring_dyn& s, const fstring<N>& sub, bool back = false) {
     std::string haystack(s.data(), s.capacity());
     return index(haystack, sub, back);
 }
 
 // fstring_dyn + std::string (substring result, e.g. s(i:j))
-inline f2c_i4 index(const fstring_dyn& s, const std::string& sub, bool back = false) {
+template<typename R = f2c_i4>
+inline R index(const fstring_dyn& s, const std::string& sub, bool back = false) {
     return index(s, sub.c_str(), back);
 }
 
@@ -1567,24 +1575,27 @@ f2c_i4 verify(const fstring<N>& s, const fstring<N>& set, bool back = false) {
 
 // ── ICHAR / CHAR ──
 
-template<size_t N>
-f2c_i4 ichar(const fstring<N>& s) {
-    return static_cast<f2c_i4>(static_cast<unsigned char>(s.data()[0]));
+template<typename R = f2c_i4, size_t N>
+R ichar(const fstring<N>& s) {
+    return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
 }
 
 // Overload for plain char (CHARACTER*1 in generated code)
-inline f2c_i4 ichar(char c) {
-    return static_cast<f2c_i4>(static_cast<unsigned char>(c));
+template<typename R = f2c_i4>
+inline R ichar(char c) {
+    return static_cast<R>(static_cast<unsigned char>(c));
 }
 
 // Overload: std::string (substring result, e.g. s(i:i), TRIM, ...)
-inline f2c_i4 ichar(const std::string& s) {
-    return static_cast<f2c_i4>(static_cast<unsigned char>(s[0]));
+template<typename R = f2c_i4>
+inline R ichar(const std::string& s) {
+    return static_cast<R>(static_cast<unsigned char>(s[0]));
 }
 
 // Overload: fstring_view (CHARACTER*(*) argument)
-inline f2c_i4 ichar(const fstring_view& s) {
-    return static_cast<f2c_i4>(static_cast<unsigned char>(s.data()[0]));
+template<typename R = f2c_i4>
+inline R ichar(const fstring_view& s) {
+    return static_cast<R>(static_cast<unsigned char>(s.data()[0]));
 }
 
 inline fstring<1> fchar(f2c_i4 i) {
@@ -1629,16 +1640,17 @@ bool llt(const fstring<N>& a, const fstring<M>& b) {
 // ── LNBLNK(s) — last non-blank character position (1-based) ──
 // Works with both fstring<N> and raw char*
 
-template<size_t N>
-f2c_i4 lnblnk(const fstring<N>& s) {
-    for (f2c_i4 i = static_cast<f2c_i4>(N); i >= 1; i--) {
+template<typename R = f2c_i4, size_t N>
+R lnblnk(const fstring<N>& s) {
+    for (f2c_i4 i = static_cast<R>(N); i >= 1; i--) {
         if (s.data()[i-1] != ' ') return i;
     }
     return 0;
 }
 
 // Overload for raw char* with explicit length (common in converted code)
-inline f2c_i4 lnblnk(const char* s, f2c_i4 len) {
+template<typename R = f2c_i4>
+inline R lnblnk(const char* s, f2c_i4 len) {
     for (f2c_i4 i = len; i >= 1; i--) {
         if (s[i-1] != ' ') return i;
     }
@@ -1649,8 +1661,9 @@ inline f2c_i4 lnblnk(const char* s, f2c_i4 len) {
 // These work with raw C strings + explicit lengths,
 // matching the code generator's char[] output.
 
-inline f2c_i4 index_raw(const char* s, f2c_i4 slen,
-                                  const char* sub, f2c_i4 sublen) {
+template<typename R = f2c_i4>
+R index_raw(const char* s, f2c_i4 slen,
+            const char* sub, f2c_i4 sublen) {
     if (sublen == 0) return 1;
     for (f2c_i4 i = 0; i <= slen - sublen; i++) {
         bool match = true;

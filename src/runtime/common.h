@@ -859,9 +859,17 @@ inline void* f2c_arg(T&& val) {
     if constexpr (std::is_lvalue_reference_v<T&&>) {
         return const_cast<void*>(static_cast<const volatile void*>(&val));
     } else {
-        static thread_local D _f2c_arg_slot;
-        _f2c_arg_slot = val;
-        return static_cast<void*>(&_f2c_arg_slot);
+        // A prvalue needs storage that outlives the CALL, and a single slot
+        // is not enough: one statement can pass several prvalues
+        // (`write(6,fmt), a+1, b+2`), and each would overwrite the last.
+        // A rotating ring gives every prvalue in the statement its own slot;
+        // C++ guarantees the arguments of one call are all built before the
+        // call, and 32 covers any argument list the corpus produces.
+        static thread_local D _slots[32];
+        static thread_local unsigned _n = 0;
+        D& slot = _slots[_n++ & 31u];
+        slot = val;
+        return static_cast<void*>(&slot);
     }
 }
 

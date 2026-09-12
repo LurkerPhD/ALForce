@@ -1,0 +1,3 @@
+# Only sub.f90 is converted to C++; mod.f90 and driver.f90 stay native
+# Fortran (the external module's variable keeps its Fortran-mangled symbol).
+sub.f90

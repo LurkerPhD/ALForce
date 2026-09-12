@@ -1281,6 +1281,19 @@ class ModuleUsePass(Pass):
             return o
 
         sub = ctx.__class__()
+        # This context must see the SAME compilation configuration as the
+        # session, or every implied width comes out wrong: a bare
+        # ``PassContext()`` defaults to int_width 4 / real_width 8, so under
+        # -i8 a module's ``INTEGER`` would be derived as 4 bytes and under -r4
+        # its ``REAL`` as 8 — a silent ABI mismatch against the native Fortran
+        # that actually defines the storage.  The historical single-file
+        # scanner read these from the session ctx; the shared context is
+        # configured from it for the same reason.
+        sub.int_width = ctx.int_width
+        sub.real_width = ctx.real_width
+        sub.fortran_compiler = ctx.fortran_compiler
+        sub.name_suffix = ctx.name_suffix
+        sub.fno_automatic = ctx.fno_automatic
         # A native module's declarations carry the NATIVE ABI layout: a struct
         # a module variable is typed by is cross-unit shared, so its field
         # offsets must mirror the Fortran compiler regardless of session mode.

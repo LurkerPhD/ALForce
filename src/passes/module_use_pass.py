@@ -26,7 +26,7 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
 )
 from src.cpp_ir.nodes import CppStructDef
-from src.diagnostics import DiagnosticCollector
+from src.diagnostics import DiagnosticCollector, E_CODEGEN_TYPE
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
 )
@@ -1096,11 +1096,11 @@ class ModuleUsePass(Pass):
         diagnostic as ``TypeDeclPass`` for the converted-module path, so a
         user sees one code regardless of which side derives the struct.
         """
-        self._dc.warning(
-            "W049",
-            f"cannot fold the dimension bound of member '{member_name}' "
-            f"({detail}); the member is omitted — the struct is emitted into "
-            f"a header where the bound's name is not in scope")
+        self._dc.error(
+            E_CODEGEN_TYPE,
+            f"cannot resolve the dimension bound of member '{member_name}' "
+            f"({detail}); the struct is emitted into a header where that name "
+            f"is not in scope")
 
     @staticmethod
     def _char_len(cpp_type) -> Optional[int]:

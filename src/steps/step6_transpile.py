@@ -8,6 +8,7 @@ import sys, os, json, shutil
 import argparse
 from typing import List
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
+from src.diagnostics import E_CODEGEN_TYPE
 
 
 def _bundle_runtime(output_dir: str) -> None:
@@ -226,16 +227,26 @@ def run_transpile(work_dir, output_dir,
     # gate diagnostic carries its unit's source file, so only the AFFECTED
     # files fail — other files in the batch keep their per-file independence
     # (audit 3.5; review finding 3).
+    #
+    # E040 (type resolution) joins them for the same reason: a codegen-level
+    # type failure means the emitted .cpp cannot be valid, so emitting it
+    # would turn "cannot compile" into an apparent success (audit 19-2).
     gate_by_file = {}
+    gate_prefix = {}
     for d in dc.errors():
-        if d.code not in ("H007", "H008"):
+        if d.code not in ("H007", "H008", E_CODEGEN_TYPE):
             continue
         sp = d.location.file if d.location else ""
+        # Keep the historical prefix for the HIR gate codes so existing
+        # messages are unchanged; a type-resolution failure names itself by
+        # its code in the diagnostic report, so it needs no prefix.
+        prefix = "" if d.code == E_CODEGEN_TYPE else "HIR gate: "
         gate_by_file.setdefault(sp, []).append(d.message)
+        gate_prefix[sp] = prefix
     if gate_by_file:
         for sp, msgs in gate_by_file.items():
             if sp and sp in file_parse_ok:
-                errors.append((sp, "HIR gate: " + "; ".join(msgs[:2])))
+                errors.append((sp, gate_prefix[sp] + "; ".join(msgs[:2])))
 
     # ── Write output files ──
     failed_sources = {sp for sp, _ in errors}

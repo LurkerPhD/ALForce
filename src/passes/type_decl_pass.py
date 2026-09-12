@@ -22,7 +22,9 @@ from src.hir.nodes import (
     HirDeclaration, HirStructureDef,
     HirInterfaceBlock,
 )
-from src.diagnostics import DiagnosticCollector
+from src.diagnostics import (
+    DiagnosticCollector, E_CODEGEN_TYPE, SourceLocation,
+)
 
 
 class TypeDeclPass(Pass):
@@ -250,18 +252,27 @@ class TypeDeclPass(Pass):
             # table at this pass (see _bound_resolver).
             resolve_bound = self._bound_resolver(ctx, hu)
 
-            def _diagnose(mname, bound, detail, _s=stmt):
+            def _diagnose(mname, bound, detail, _s=stmt, _hu=hu):
                 # A bound that neither folded nor resolved means the member's
                 # extent is not known at translation time.  The struct is
                 # emitted into a header, so the symbolic form would reference
-                # a name that is not in scope there.  Report it instead of
-                # emitting a declaration that cannot compile.
-                self._dc.warning(
-                    "W049",
-                    f"cannot fold the dimension bound of member "
+                # a name that is not in scope there.  This is an ERROR, not a
+                # warning (Compiler Invariant 8 — never add a silent default
+                # for an unresolved reference): a warning would let the
+                # pipeline report "0 error(s)" for a translation that cannot
+                # compile, and omitting the member leaves the use site
+                # indexing a field that no longer exists.
+                #
+                # The location is what makes it actionable: the emit step
+                # fails the AFFECTED source file when a diagnostic carries
+                # one, instead of writing a .cpp that cannot build.
+                self._dc.error(
+                    E_CODEGEN_TYPE,
+                    f"cannot resolve the dimension bound of member "
                     f"'{mname}' in derived type '{_s.name}' ({detail}); the "
-                    f"member is omitted — the struct is emitted into a header "
-                    f"where the bound's name is not in scope")
+                    f"struct is emitted into a header where that name is not "
+                    f"in scope",
+                    SourceLocation(file=getattr(_hu, 'source_file', '') or ''))
 
             members = [
                 derived_type_member_to_cpp_member(

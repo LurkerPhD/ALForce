@@ -1,0 +1,5 @@
+# ONLY sub.f90 is converted.  fun.f90 stays native Fortran (compiled into the
+# C++ executable from source), exactly like the MYSTRAN mixed build — so the
+# fallback forward declaration for the native function is the ONLY thing that
+# can make the generated sub.cpp compile.
+sub.f90

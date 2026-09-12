@@ -33,6 +33,7 @@ constant table.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Optional
 
 from src.hir.nodes import (
@@ -322,9 +323,26 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]],
         if p is not None:
             return "8" if p > 9 else "4"
         return None
+    # A table entry may carry a ``{w}`` placeholder for a helper whose result
+    # or operand kind is the file's DEFAULT kind (the bit family, LEN, NINT,
+    # FLOOR, ...).  In a PARAMETER the width is the DECLARATION's, so it is
+    # resolved from `target_cpp_type` — the declaration is the authority for
+    # the constant's kind.  Resolving here rather than building a name keeps
+    # one authority: the table
+    # (`runtime_name` does the same substitution for statement expressions).
     c_name = FORTRAN_INTRINSIC_TO_C.get(name)
     if not c_name:
         return None
+    if '{w}' in c_name and target_cpp_type is not None:
+        tn = getattr(target_cpp_type, 'name', '') or ''
+        if tn:
+            # The name is `<prefix><width>` — f2c_i4, f2c_r8, f2c_i8 — so the
+            # width is its TRAILING digit run, not every digit in the name.
+            m = re.search(r'(\d+)$', tn)
+            if m:
+                c_name = c_name.replace('{w}', m.group(1))
+    if '{w}' in c_name:
+        return None   # an unresolved width must not reach the C++ text
     raw_args = []
     for a in expr.args:
         inner = getattr(a, 'expr', a)
@@ -332,13 +350,6 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]],
         if inner_str is None:
             return None
         raw_args.append(inner_str)
-    if name in _BITOP_TEMPLATED and target_cpp_type is not None:
-        tn = getattr(target_cpp_type, 'name', '') or ''
-        if tn:
-            # `f2c::ishft<f2c_i8>(...)` — pin the operand type so the fold
-            # is performed at the declared width, not the literal's.
-            base = c_name.rsplit('::', 1)[-1]
-            return (f"f2c::{base}<{tn}>({', '.join(raw_args)})")
     return f"{c_name}({', '.join(raw_args)})"
 
 

@@ -521,15 +521,6 @@ def int_type_name(width: int) -> str:
     return _BASE_MAP.get(f"INTEGER*{width}", f"f2c_i{width}")
 
 
-def real_type_name(width: int) -> str:
-    """C++ runtime real type name for a byte width (``f2c_r16``, ...).
-
-    Delegates to ``_BASE_MAP`` (REAL*N → f2c_rN); a width without an
-    explicit entry names itself (f2c_r<width>).
-    """
-    return _BASE_MAP.get(f"REAL*{width}", f"f2c_r{width}")
-
-
 def resolve_len_name() -> str:
     """C++ runtime helper that resolves a hidden CHARACTER length."""
     return "::f2c::resolve_len"

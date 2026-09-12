@@ -64,13 +64,38 @@ def test_no_bare_except_pass():
 
     This pattern masks bugs and violates the diagnostic contract
     (every pass must surface errors through DiagnosticCollector).
+
+    Detected via the AST, not by substring match: the literals
+    ``"except: pass"`` / ``"except Exception: pass"`` only match when the body
+    sits on the SAME line, so the equally silent
+
+        except Exception:
+            pass
+
+    and a type-qualified variant (``except (ValueError, TypeError): pass``)
+    both slipped through (audit round 19 finding 19-12).
     """
+    import ast
+
+    def _swallows_only_pass(handler: ast.ExceptHandler) -> bool:
+        if len(handler.body) != 1 or not isinstance(handler.body[0], ast.Pass):
+            return False
+        exc = handler.type
+        # A bare ``except:`` — except_type is None.
+        if exc is None:
+            return True
+        # ``except Exception:`` / ``except (ValueError, TypeError):`` etc. —
+        # any single-Name or tuple-of-Names handler whose body is just pass.
+        return isinstance(exc, (ast.Name, ast.Tuple))
+
     violations = []
     for layer in ("passes", "lowering"):
         for pyfile in _get_py_files(layer):
-            text = pyfile.read_text()
-            if "except: pass" in text or "except Exception: pass" in text:
-                violations.append(f"{layer}/{pyfile.name}")
+            tree = ast.parse(pyfile.read_text(), filename=str(pyfile))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler) \
+                        and _swallows_only_pass(node):
+                    violations.append(f"{layer}/{pyfile.name}:{node.lineno}")
     assert not violations, (
         f"Bare 'except: pass' silently swallows errors.  "
         f"Use DiagnosticCollector to report failures.  "
@@ -416,7 +441,8 @@ def test_no_bare_f2c_type_name_strings():
 
     Construction / return / fallback of runtime type names must route
     through the ABI constants (F2C_*_CTOR) and type_mapping helpers
-    (int_type_name / real_type_name / complex_ctor_name / f2c_len_type_name).
+    (int_type_name / complex_ctor_name / f2c_len_type_name), and the
+    resolved-default names in src/abi/names.py (default_real_type_name, ...).
     Exceptions — legitimately keyed on the ABI type vocabulary:
       - membership tuples ``name in ("f2c_r4", "f2c_r8", ...)``
       - reverse maps ``"f2c_i4": "INTEGER"``

@@ -68,3 +68,32 @@ def test_no_function_reads_an_unbound_width():
         "function whose scope has only `ctx` raises NameError during "
         "conversion. Use `ctx.int_width`, or take the width as a parameter "
         "and pass it. Violations:\n" + "\n".join(violations))
+
+
+def test_internal_resolve_calls_pass_the_widths():
+    """Every threaded helper call must pass both widths.
+
+    Threading the widths through a call chain is exactly where this session's
+    errors clustered: the signature gains the parameters but one of the call
+    sites does not (a differently-formatted line dodges a find-and-replace).
+    Asserting it statically is cheaper than reading a conversion traceback.
+    """
+    import re
+    src = (SRC / "passes" / "operator_overload_resolve.py").read_text()
+    tree = ast.parse(src)
+    # the helpers that take the widths
+    threaded = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        args = [a.arg for a in fn.args.args]
+        if args[-2:] == ["int_width", "real_width"]:
+            threaded.add(fn.name)
+    assert threaded, "expected the width-threaded helpers to exist"
+    bad = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and n.func.attr in threaded and len(n.args) < 2:
+            bad.append(f"line {n.lineno}: {n.func.attr}() with {len(n.args)} args")
+    assert not bad, ("threaded helpers must receive int_width, real_width: "
+                     + "; ".join(bad))

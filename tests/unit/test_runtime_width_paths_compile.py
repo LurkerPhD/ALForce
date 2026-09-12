@@ -147,3 +147,13 @@ def test_parameter_renderer_resolves_the_placeholder_once():
     assert _resolve_call(call, {}, _T()) == "f2c::bit_not<f2c_i8>(0)"
     # No declaration type: refuse rather than emit an unresolved placeholder.
     assert _resolve_call(call, {}, None) is None
+    # A NESTED helper needs the same declaration type threaded into the
+    # argument, or the inner placeholder goes unresolved and the whole
+    # constant is dropped (a67777 in parameter_has_function).
+    inner = HirFunctionCall(name="ISHFT", args=[
+        HirLiteral(lit_type="INTEGER", value="0"),
+        HirLiteral(lit_type="INTEGER", value="1")])
+    outer = HirFunctionCall(name="ISHFT", args=[
+        inner, HirLiteral(lit_type="INTEGER", value="-1")])
+    assert _resolve_call(outer, {}, _T()) == (
+        "f2c::ishft<f2c_i8>(f2c::ishft<f2c_i8>(0, 1), -1)")

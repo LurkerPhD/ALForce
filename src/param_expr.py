@@ -346,7 +346,11 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]],
     raw_args = []
     for a in expr.args:
         inner = getattr(a, 'expr', a)
-        inner_str = resolve_hir_param_expr(inner, param_values)
+        # An argument may itself be a call to a default-kind helper
+        # (``ISHFT(ISHFT(A,1),-1)``), which needs the same declaration type to
+        # resolve its own placeholder — so it is threaded down, not dropped.
+        inner_str = resolve_hir_param_expr(inner, param_values,
+                                           target_cpp_type)
         if inner_str is None:
             return None
         raw_args.append(inner_str)

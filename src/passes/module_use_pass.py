@@ -1340,15 +1340,26 @@ class ModuleUsePass(Pass):
         # length resolvers read the SHARED symbol table, which is exactly why
         # this must be one context: their inputs may be declared in another
         # file.
-        for _p in (KindResolutionPass(), CharLenResolutionPass()):
+        #
+        # A failure here is NOT swallowed: these passes are a degradation
+        # path, not an optional extra.  Skipping one leaves every selector it
+        # resolves at its DEFAULT — a silent wrong-width module that would
+        # then be consumed as fact.  It is reported and the derivation
+        # abandons the whole context, which is the same "degrade to no type
+        # info" contract the callers already handle (the module's exports
+        # become empty rather than wrong).
+        for _p in (KindResolutionPass(), CharLenResolutionPass(),
+                   TypeDeclPass()):
             try:
                 _p.run(sub, {})
-            except Exception:
-                pass
-        try:
-            TypeDeclPass().run(sub, {})
-        except Exception:
-            pass
+            except Exception as _e:
+                self._dc.warning(
+                    "W048",
+                    f"native-module derivation: {type(_p).__name__} failed "
+                    f"({_e}) — module type info is unavailable for "
+                    f"{len(sub.hir_units)} native unit(s) rather than "
+                    f"silently defaulted")
+                return {}
         # Re-read after resolution: the resolvers rewrite the HIR types in
         # place, so the pre-resolution snapshot above is stale.
         module_vars, module_visibility = self._collect_module_vars(

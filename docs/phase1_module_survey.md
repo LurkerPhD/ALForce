@@ -85,3 +85,82 @@
 **结构断言机制**：`.f90` 源内 `C CHECK: HAS|NOT <pattern>` 指令，由 `scripts_v2/util/f2c_check.py:30` 解析。这是验证合并的**结构性**工具（例：`gap_derived_type_use_imported_kind_variant.f90:17` 断言 `HAS f2c_r8 x`）。
 
 **未覆盖**：D1（原生 module 作用域 kind 符号）、D2（原生 module 派生类型延迟形状）。
+
+---
+
+## 7. 合并落地记录（2026-09-12，分支 `module_unify_v2`）
+
+§1–§6 是合并前的事实底稿。合并已落地，本节记录**实际解决了什么**、**什么没有解决**，
+以及**哪些结论需要修正** —— 后续阶段请以本节为准。
+
+### 7.1 做了什么
+
+Path B 的手写 AST 推导器（`_scan_module_file` 的旧实现，约 400 行）与
+`F2C_MODULE_SCAN` 开关一并删除。原生 module 现在走**唯一推导**：
+两阶段索引（先 parse 建 module→file 表，再把所有获胜文件 lower 进**一个共享
+HIR context**）→ `_collect_module_vars` + `KindResolutionPass` +
+`CharLenResolutionPass` + `TypeDeclPass`，最后归一成原来的 7-key schema。
+
+**关键认知（合并的真正障碍）**：障碍不是"Path B 推导不完整"，而是
+**Path B 同时承载了跨文件解析**（`module_sources` + `_resolve`）。
+一个 kind 选择符的值可能在**另一个文件**（`mod_b` 写 `REAL(dp)`，`dp` 在
+`mod_kinds`），所以逐文件推导折不出来 —— 这正是"直接换 producer"会让 D1 回退的原因。
+所以必须两阶段 + 单一共享 context。
+
+### 7.2 分歧点处置
+
+| 分歧 | 处置 | 依据 |
+|---|---|---|
+| **D1**（module 作用域 kind 选择符） | **已修**，共享 context 可跨文件解析 | 红测试 `gap_native_module_scope_kind` |
+| **D2**（派生类型延迟形状） | **已修**（前序提交） | 红测试 `gap_native_module_deferred_derived` |
+| **D4**（PARAMETER 链式折叠） | **已修**，声明序折叠表 | 红测试 `gap_native_module_chained_param` |
+| **D5**（两套长度/kind 求值器） | **已消除** —— 原生路径复用 `CharLenResolutionPass` / `KindResolutionPass` | — |
+| **D6**（per-file flags） | **有意选择 B 的方向，见 7.3** | — |
+| **D10**（`-> Tuple[Dict, Dict]` 实返 3 元组） | 已修（类型标注） | — |
+| **D11**（per-var schema 分歧 / `_record_external_module_imports`） | **已消除** —— 单一 producer | — |
+| ABI-1..ABI-6 | **保持不变**（有意分歧，未统一） | §5 |
+
+### 7.3 需要修正的结论：D6 不是"疏漏"，是**有意的方向选择**
+
+§4 把 D6 记为"疑为疏漏"。合并后原生 module 的宽度取 **session 全局**
+（`ctx.int_width/real_width`），与 Path B 原行为一致。
+
+理由：`module_sources` 目前是**一个全局 module→file 表**，一个原生 module 会被
+**多个**转换单元共享。若按"定义它的那个文件"的 per-file flags 派生，则同一 module
+从不同 using 单元看会得到**不同宽度** —— 那是自相矛盾的。
+
+**二者只能选一**：
+1. 宽度 = module 的**定义文件** flags，且 module→file 表按 (module, using-file) 区分
+   （需要重做索引结构，不是小改）；
+2. 宽度 = session 全局（现状）。
+
+**已知残余风险（真实但当前不可触发）**：若同一构建里两个文件的默认宽度不同，
+且原生 module 按 session 宽度派生，则它与**原生 Fortran 侧实际的存储宽度**不一致。
+现状之所以安全，是因为语料里带 per-file 宽度 flags 的文件（`gap_compile_commands_per_file`）
+**都不定义 module**（已实测）。legacy 路径有同样性质，**不是合并引入的回归**。
+
+若要收紧，应作为独立工作项：让原生 module 的宽度取**其定义文件**的有效 flags，
+并把 module→file 表按 using-file 区分。
+
+### 7.4 新发现并已修的缺陷（合并暴露）
+
+1. **共享 context 未继承 session 宽度**：裸 `PassContext()` 默认 int_width=4 /
+   real_width=8，于是 `-i8` 下 `INTEGER` 推成 4 字节、`-r4` 下 `REAL` 推成 8 字节。
+   这是**派生事实**层的错误（`common_layout` / `equiv_hir` 把 fundamental 的
+   `.size` 当权威）。端到端当前不可观测（发射按 `name` 拼写），所以在派生层断言：
+   `tests/unit/test_native_module_session_widths.py`。
+
+2. **module→file 表记录了过程名**：索引曾记录**每个** unit 的 `name`，而
+   SUBROUTINE/FUNCTION/PROGRAM 也有名字。若某文件先被遍历且含
+   `subroutine foo`，它会**抢注** `foo`，于是另一文件里真正的 `module foo`
+   永远找不到、导出被**静默丢弃**（已实测：去掉守卫后该 module 及其变量整体消失）。
+   现只记录 `NodeType.MODULE`。
+
+### 7.5 验收与语料核对
+
+- **全量 e2e**：_待最终 run 确认后填入_（合并前基线 1547 tests / 1518 PASS /
+  0 DIFF / 0 FAIL / 29 skip；新增 3 个单测 + 1 个 e2e）。
+- **语料核对**（`tests/e2e_multi` + `e2e_single`，779 文件 / 182 module）：
+  **0 个 module 丢失**。唯一在"单文件入口 vs 索引"间有差异的 18 处，**全部**是
+  **必须**跨文件解析才能得到的事实（D1 类 kind 选择符、对他 module CHARACTER 的
+  `LEN()` 查询、`INTEGER(LONG)`）—— 即索引**新增**的能力。

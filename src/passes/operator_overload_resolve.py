@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name
+from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR, complex_ctor_name, F2C_INTEGER_NAME, F2C_REAL_NAME, F2C_LOGICAL_NAME
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
@@ -190,14 +190,14 @@ class OperatorOverloadResolvePass(Pass):
         if isinstance(expr, HirLiteral):
             lit_type = expr.lit_type
             if lit_type == 'INTEGER':
-                return F2C_INTEGER_CTOR
+                return F2C_INTEGER_NAME
             elif lit_type == 'REAL':
-                return F2C_REAL_CTOR
+                return F2C_REAL_NAME
             elif lit_type == 'COMPLEX':
                 return complex_ctor_name(True)
             elif lit_type == 'LOGICAL':
-                return F2C_LOGICAL_CTOR
-            return F2C_INTEGER_CTOR
+                return F2C_LOGICAL_NAME
+            return F2C_INTEGER_NAME
         if isinstance(expr, HirFunctionCall):
             return None
         return None
@@ -219,15 +219,15 @@ class OperatorOverloadResolvePass(Pass):
             elif isinstance(expr, HirLiteral):
                 lit_type = expr.lit_type
                 if lit_type == 'INTEGER':
-                    arg_types.append(F2C_INTEGER_CTOR)
+                    arg_types.append(F2C_INTEGER_NAME)
                 elif lit_type == 'REAL':
-                    arg_types.append(F2C_REAL_CTOR)
+                    arg_types.append(F2C_REAL_NAME)
                 elif lit_type == 'COMPLEX':
                     arg_types.append(complex_ctor_name(True))
                 elif lit_type == 'LOGICAL':
-                    arg_types.append(F2C_LOGICAL_CTOR)
+                    arg_types.append(F2C_LOGICAL_NAME)
                 else:
-                    arg_types.append(F2C_INTEGER_CTOR)
+                    arg_types.append(F2C_INTEGER_NAME)
             else:
                 return None
         return arg_types

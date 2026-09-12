@@ -83,7 +83,8 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
         return _wrap_char_star(arg_expr, ea, temp_counter, char_len,
                                callee_is_assumed_char, is_const_lvalue,
                                is_bare_c_array, is_raw_ptr,
-                               is_descriptor_view, is_substr_lvalue)
+                               is_descriptor_view, is_substr_lvalue,
+                               int_width, real_width)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
     if abi == "scalar":
@@ -170,6 +171,7 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
                     is_raw_ptr: bool = False,
                     is_descriptor_view: bool = False,
                     is_substr_lvalue: bool = False,
+                    int_width: int = 4, real_width: int = 4,
                     ) -> Tuple[CppExpression, List[CppStatement], int,
                                Optional[CppExpression]]:
     """CHARACTER actual argument: pass a data pointer + optional hidden length."""
@@ -185,7 +187,8 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
     if _is_simple_var(ea) or _is_array_elem_var(ea):
         wrapped, second_arg = _wrap_char_star_lvalue(
             arg_expr, ea, char_len, callee_is_assumed_char, is_const_lvalue,
-            is_bare_c_array, is_raw_ptr, is_descriptor_view)
+            is_bare_c_array, is_raw_ptr, is_descriptor_view,
+            int_width, real_width)
         return wrapped, extra_stmts, tc, second_arg
     if is_substr_lvalue and not is_const_lvalue:
         # Addressable variable substring actual (s(lo:hi) / arr(i)(lo:hi)):
@@ -207,7 +210,8 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
 def _wrap_char_star_lvalue(arg_expr, ea, char_len,
                            callee_is_assumed_char, is_const_lvalue=False,
                            is_bare_c_array=False, is_raw_ptr=False,
-                           is_descriptor_view=False) -> tuple:
+                           is_descriptor_view=False,
+                           int_width=4, real_width=4) -> tuple:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
     if is_raw_ptr:
         # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the

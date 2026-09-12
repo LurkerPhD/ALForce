@@ -13,10 +13,13 @@ F2C_ARG_WRAPPER = "f2c_arg"
 # ``CppFundamentalType`` substitutes it and the emitted name is always
 # explicit — f2c_i4/f2c_i8, f2c_r4/f2c_r8, f2c_l4/f2c_l8.  Nothing in
 # generated code then depends on a build-time default-kind macro.
-F2C_INTEGER_CTOR = "f2c_i{w}"
-F2C_REAL_CTOR = "f2c_r{w}"
+F2C_INTEGER_CTOR = "f2c_i{w}"   # TEMPLATE: only CppFundamentalType may
+                                 # consume it — it substitutes {w} from the
+                                 # type's ``size``.  For a name built as
+                                 # TEXT, call default_int_type_name(width).
+F2C_REAL_CTOR = "f2c_r{w}"      # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_DOUBLE_CTOR = "f2c_r8"       # DOUBLE PRECISION is 8 bytes in every config
-F2C_LOGICAL_CTOR = "f2c_l{w}"
+F2C_LOGICAL_CTOR = "f2c_l{w}"   # TEMPLATE: see F2C_INTEGER_CTOR
 F2C_PTR_INT = "f2c_ptr_int"  # intptr_t (Cray ptr / LOC)
 
 
@@ -75,3 +78,17 @@ def default_real_type_name(real_width: int) -> str:
 def default_logical_type_name(int_width: int) -> str:
     """Explicit C++ name for a bare Fortran LOGICAL (follows INTEGER)."""
     return f"f2c_l{int_width}"
+
+
+# ── Resolved default-kind names ──────────────────────────────────────
+# The CTOR constants above are TEMPLATES whose ``{w}`` only
+# ``CppFundamentalType`` resolves (from the type's ``size``).  A site that
+# builds a type name as plain TEXT has no ``size`` to read, so it uses these
+# — the i4/r4 default the historical aliases resolved to when the width
+# macro was undefined.  A site that does know its width must pass it to
+# ``default_int_type_name(width)`` / ``default_real_type_name(width)``
+# instead; these are the documented fallback for the width-free helpers that
+# predate the explicit-width naming.
+F2C_INTEGER_NAME = "f2c_i4"
+F2C_REAL_NAME = "f2c_r4"
+F2C_LOGICAL_NAME = "f2c_l4"

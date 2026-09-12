@@ -40,7 +40,7 @@ from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               split_literal_kind_suffix)
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, F2C_REAL_CTOR,
-                           F2C_INTEGER_CTOR)
+                           F2C_INTEGER_CTOR, F2C_INTEGER_NAME)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.hir.const_expr import eval_kind_constant
 
@@ -260,7 +260,7 @@ def _get_hollerith_template_type(expr) -> str:
             name = cpp_type.name or ""
             if name:
                 return name
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
 def _strip_kind_suffix(v: str) -> str:
@@ -923,7 +923,7 @@ def _lower_optional_param_ref(name, ctx) -> CppExpression:
     if sym and sym.cpp_type:
         target_type = _emit_type_str(sym.cpp_type)
     else:
-        target_type = F2C_INTEGER_CTOR  # fallback; actual type unknown
+        target_type = F2C_INTEGER_NAME  # fallback; actual type unknown
     ptr_name = _pvn(_CppParam(name=_si(name), type=_CFT("void", 0),
                               is_void_ptr=True))
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
@@ -1903,7 +1903,7 @@ def _widen_int_literal(e: Optional[CppExpression]) -> Optional[CppExpression]:
     if e is None:
         return None
     if CppF2CArg._is_integer_literal_expr(e):
-        return CppFunctionCall(name=F2C_INTEGER_CTOR, args=[e])
+        return CppFunctionCall(name=F2C_INTEGER_NAME, args=[e])
     return e
 
 
@@ -2578,7 +2578,7 @@ def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) ->
     # SIZEOF(0) report the file's default INTEGER kind.
     if expr.name.upper() in ("HUGE", "KIND", "SIZEOF"):
         args_exprs = [
-            CppFunctionCall(name=F2C_INTEGER_CTOR, args=[a])
+            CppFunctionCall(name=F2C_INTEGER_NAME, args=[a])
             if isinstance(a, CppLiteral) and a.lit_type == "INTEGER" else a
             for a in args_exprs
         ]

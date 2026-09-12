@@ -297,7 +297,7 @@ def match_equiv_assignment(expr: CppExpression, equiv_name: str) -> bool:
 # ── DATA initialization rewrite ────────────────────────────────
 
 from typing import Dict
-from src.abi.names import F2C_INTEGER_CTOR, F2C_PTR_INT
+from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
 
 
 def dedup_cpp_var_decls(body: List[CppStatement],
@@ -365,7 +365,7 @@ def apply_data_inits(
     body: List[CppStatement],
     local_data_inits: Dict[str, str],
     is_commontype_fn=None,
-    static_data_inited: Optional[set] = None,
+    static_data_inited: Optional[set] = None
 ) -> List[CppStatement]:
     """Apply DATA initializer values to local variable declarations.
 
@@ -616,7 +616,7 @@ def common_member_decls(cb, common_data_names: set,
                            m.type,
                            (CppFundamentalType, CppTemplateType,
                             CppNamedType))
-                       else F2C_INTEGER_CTOR)
+                       else F2C_INTEGER_NAME)
             decls.append(CppVarDecl(
                 name=mn,
                 type=CppTemplateType(kind=KIND_COMMON_REF,
@@ -779,7 +779,7 @@ def is_target_array(gs, target_name: str) -> bool:
 def build_scalar_deref_expr(safe_ptr: str,
                             pointee_type: Optional[str] = None) -> CppExpression:
     """Build *reinterpret_cast<T*>(static_cast<f2c_ptr_int>(p))."""
-    elem_name = pointee_type or F2C_INTEGER_CTOR
+    elem_name = pointee_type or F2C_INTEGER_NAME
     return CppDeref(
         inner=CppReinterpretCast(
             target_type=f"{elem_name}*",
@@ -801,7 +801,7 @@ def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
         return "char"
     if hasattr(ct, 'name') and ct.name:
         return ct.name
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
 def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
@@ -861,7 +861,7 @@ def pointee_elem_type_name(sym) -> str:
         elem_type = pointee_type
     if elem_type is not None:
         return _type_to_str(elem_type)
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
 def pointee_extents(gs, sym, raw_extents) -> list:

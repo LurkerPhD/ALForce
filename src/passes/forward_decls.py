@@ -24,7 +24,8 @@ from src.hir.nodes import HirUnitKind, HirCall, HirVariable
 from src.hir.call_counts import max_call_arg_counts
 from src.passes.hir_utils import collect_func_calls
 from src.abi.calling import needs_hidden_char_len
-from src.abi.names import F2C_INTEGER_CTOR, F2C_REAL_CTOR
+from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
+                          F2C_INTEGER_NAME, F2C_REAL_NAME)
 
 # Names handled by lowering.call_hir._lower_builtin_runtime() — lowered to
 # direct C++ calls (fflush, std::exit, etc.), not to ABI-wrapped extern "C"
@@ -511,7 +512,7 @@ class ForwardDeclPass(Pass):
         hu = unit_by_name.get(name)
         if hu is not None and hu.kind == HirUnitKind.SUBROUTINE:
             if any(hp.is_alternate_return for hp in hu.params):
-                return F2C_INTEGER_CTOR
+                return F2C_INTEGER_NAME
             return "void"  # Regular subroutine → void
 
         # 3) SUBROUTINE ENTRY → void
@@ -520,7 +521,7 @@ class ForwardDeclPass(Pass):
 
         # 3b) Cross-file call target with alternate returns (detected from call sites)
         if alt_return_targets and name in alt_return_targets:
-            return F2C_INTEGER_CTOR
+            return F2C_INTEGER_NAME
 
         # 4) From implicit_types
         ct = impl_type_by_name.get(name)
@@ -528,7 +529,7 @@ class ForwardDeclPass(Pass):
             return ct.name
 
         # 5) Default IMPLICIT typing (per-unit rules already applied to gs).
-        return default_implicit_type_name(name) if name else F2C_REAL_CTOR
+        return default_implicit_type_name(name) if name else F2C_REAL_NAME
 
     @staticmethod
     def _cpp_type_ret_name(cpp_type) -> Optional[str]:

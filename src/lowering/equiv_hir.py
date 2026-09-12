@@ -23,7 +23,7 @@ from src.abi.mangle import safe_ident
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.transform import dedup_stmt_by_text
 from src.type_mapping import fstring_type_name, ARR_TEMPLATE
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME
 
 # EQUIVALENCE shared byte-buffer alignment: must satisfy every scalar type
 # that can be reinterpret_cast into it (f2c_real 4B, f2c_r8 8B,
@@ -207,7 +207,7 @@ def _elem_byte_size(t: Optional[CppType]) -> int:
 def _cpp_type_name(t: CppType) -> str:
     """Get C++ type name from a CppType."""
     if t is None:
-        return F2C_INTEGER_CTOR
+        return F2C_INTEGER_NAME
     if hasattr(t, 'name') and t.name:
         return t.name
     if isinstance(t, CppStringType):
@@ -218,7 +218,7 @@ def _cpp_type_name(t: CppType) -> str:
         return t.element_type.name
     if isinstance(t, CppArrayType):
         return "auto"
-    return F2C_INTEGER_CTOR
+    return F2C_INTEGER_NAME
 
 
 def _is_typed_equiv_type(cpp_name: str) -> bool:
@@ -1062,9 +1062,9 @@ def _transitive_alias_stmt(primary_low, base_name, member, declared,
     _mlow = member.get("name", "").lower()
     _mi = member.get("indices", [])
     _mtype = declared.get(_mlow)
-    _mtype_name = _cpp_type_name(_mtype) if _mtype else F2C_INTEGER_CTOR
+    _mtype_name = _cpp_type_name(_mtype) if _mtype else F2C_INTEGER_NAME
     _ptype = declared.get(primary_low)
-    _ptype_name = _cpp_type_name(_ptype) if _ptype else F2C_INTEGER_CTOR
+    _ptype_name = _cpp_type_name(_ptype) if _ptype else F2C_INTEGER_NAME
     _m0 = _expr_val(_mi[0])
     _m0i = _try_int(_m0)
     if _m0i is not None:
@@ -1474,7 +1474,7 @@ def _emit_root_view(em: _EquivEmit, root: str, buf_name: str) -> None:
             # the root is the layout sink, not necessarily the earliest
             # member).
             prim_elem_name = _cpp_type_name(em.declared.get(root)) \
-                or F2C_INTEGER_CTOR
+                or F2C_INTEGER_NAME
             root_off = em.equiv_var_offsets.get(root)
             root_base = buf_name
             if root_off:
@@ -1505,7 +1505,7 @@ def _emit_root_view(em: _EquivEmit, root: str, buf_name: str) -> None:
     if root_off:
         root_base = f"({buf_name}) + {root_off}"
     em.redirect_decls.append(_make_ref_decl(
-        _cpp_type_name(em.declared.get(root)) or F2C_INTEGER_CTOR,
+        _cpp_type_name(em.declared.get(root)) or F2C_INTEGER_NAME,
         _cpp_decl_name(root, em.symtab),
         CppVariableRef(name=root_base)))
 
@@ -1517,7 +1517,7 @@ def _emit_other_scalar_view(em: _EquivEmit, rp: str, buf_name: str,
     if rp_off:
         rp_base = f"({buf_name}) + {rp_off}"
     em.redirect_decls.append(_make_ref_decl(
-        _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_CTOR,
+        _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_NAME,
         _cpp_decl_name(rp, em.symtab),
         CppVariableRef(name=rp_base)))
 
@@ -1529,7 +1529,7 @@ def _emit_other_array_view(em: _EquivEmit, rp: str, buf_name: str,
     rprank = len(rpdims)
     if not rpdims:
         return
-    rpelem = _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_CTOR
+    rpelem = _cpp_type_name(em.declared.get(rp)) or F2C_INTEGER_NAME
     rp_base = buf_name
     if rp_off:
         rp_base = f"({buf_name}) + {rp_off}"
@@ -1947,7 +1947,7 @@ def _emit_bridge_primary(em: _EquivEmit, group: list, primary_low: str,
             em, bpi, bmi, mi, primary_idx, base_prim, bml, primary_low,
             runtime_fallback=True)
         ptype = em.declared.get(primary_low)
-        ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_CTOR
+        ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_NAME
         member_elem_name = (_cpp_type_name(em.declared.get(bml))
                             if em.declared.get(bml) else ptype_name)
         psym = em.symtab.lookup(primary_low) if em.symtab else None
@@ -1988,7 +1988,7 @@ def _emit_already_aliased_member(em: _EquivEmit, group: list, member: dict,
     byte_off = _bridge_byte_offset(em, bpi, bmi, mi, primary_idx, base_prim,
                                    mlow, primary_low)
     ptype = em.declared.get(primary_low)
-    ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_CTOR
+    ptype_name = _cpp_type_name(ptype) if ptype else F2C_INTEGER_NAME
     member_elem_name = (_cpp_type_name(em.declared.get(mlow))
                         if em.declared.get(mlow) else ptype_name)
     psym = em.symtab.lookup(primary_low) if em.symtab else None
@@ -2167,7 +2167,7 @@ def _emit_redirect_primary_view(em: _EquivEmit, primary_low: str,
                                 prim_sym2) -> None:
     """Redirect a buffer-redirect primary to a newly created buffer."""
     prim_ptype = em.declared.get(primary_low)
-    prim_tname = _cpp_type_name(prim_ptype) if prim_ptype else F2C_INTEGER_CTOR
+    prim_tname = _cpp_type_name(prim_ptype) if prim_ptype else F2C_INTEGER_NAME
     prim_dims = []
     if prim_sym2 and prim_sym2.dimensions:
         prim_dims = [_dim_to_str(d) for d in prim_sym2.dimensions]
@@ -2931,7 +2931,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
         if total <= 0:
             continue
         prim_elem_size = _elem_byte_size(ptype)
-        prim_elem_name = _cpp_type_name(ptype) or F2C_INTEGER_CTOR
+        prim_elem_name = _cpp_type_name(ptype) or F2C_INTEGER_NAME
         p0i = _try_int(_expr_val(primary_idx[0]))
         if p0i is None:
             continue
@@ -2948,7 +2948,7 @@ def _apply_array_primary_data_inits(em: _EquivEmit) -> None:
                 continue  # mixed element sizes — can't map to one element
             # Cross-type overlap (e.g. REAL member over an INTEGER primary)
             # must preserve the member's bit pattern, not its numeric value.
-            melem_name = _cpp_type_name(mtype) or F2C_INTEGER_CTOR
+            melem_name = _cpp_type_name(mtype) or F2C_INTEGER_NAME
             cross_type = melem_name != prim_elem_name
             if isinstance(val, list):
                 # Array member: the DATA value list fills the member array

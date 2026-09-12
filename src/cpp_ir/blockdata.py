@@ -21,7 +21,7 @@ from src.cpp_ir.expressions import (
 )
 from src.cpp_ir.cpp_types import CppFundamentalType
 from src.cpp_ir.emitter import emit_abi_func_name
-from src.abi.names import F2C_INTEGER_CTOR, complex_ctor_name
+from src.abi.names import F2C_INTEGER_CTOR, complex_ctor_name, F2C_INTEGER_NAME
 from src.pipeline_utils import PipelineError
 from src.param_expr import resolve_hir_param_expr
 from src.type_mapping import (
@@ -364,7 +364,7 @@ def bd_emit_data_init(var_name, init_val, vars_list, offsets,
     """Emit the write statements for one DATA variable's values."""
     base_name, indices = parse_var_name(var_name)
     var_offset = offsets.get(base_name, 0)
-    cpp_type_str = F2C_INTEGER_CTOR
+    cpp_type_str = F2C_INTEGER_NAME
     var_dims = None
     elem_size = flags.int_width
     for vn, vt, vd in vars_list:

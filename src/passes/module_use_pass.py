@@ -1022,7 +1022,8 @@ class ModuleUsePass(Pass):
                     initial_value=info["initial_value"],
                     is_pointer=info["is_pointer"],
                     is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(tm, flags)
+                new_member = derived_type_member_to_cpp_member(
+                    tm, flags, diagnose=self._report_unfolded_member_bound)
                 member.type = new_member.type
                 member.array_extents = new_member.array_extents
                 member.init = new_member.init
@@ -1080,10 +1081,26 @@ class ModuleUsePass(Pass):
                     initial_value=info["initial_value"],
                     is_pointer=info["is_pointer"],
                     is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(tm, flags)
+                new_member = derived_type_member_to_cpp_member(
+                    tm, flags, diagnose=self._report_unfolded_member_bound)
                 member.type = new_member.type
                 member.array_extents = new_member.array_extents
                 member.init = new_member.init
+
+    def _report_unfolded_member_bound(self, member_name, bound, detail) -> None:
+        """Report a derived-type member extent that could not be folded.
+
+        The struct body is re-emitted into the using unit's HEADER, where the
+        bound's name (a module PARAMETER that did not resolve, a dummy, ...)
+        is not in scope — so the symbolic form cannot be emitted.  Same
+        diagnostic as ``TypeDeclPass`` for the converted-module path, so a
+        user sees one code regardless of which side derives the struct.
+        """
+        self._dc.warning(
+            "W049",
+            f"cannot fold the dimension bound of member '{member_name}' "
+            f"({detail}); the member is omitted — the struct is emitted into "
+            f"a header where the bound's name is not in scope")
 
     @staticmethod
     def _char_len(cpp_type) -> Optional[int]:

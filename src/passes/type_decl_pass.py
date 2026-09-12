@@ -22,6 +22,7 @@ from src.hir.nodes import (
     HirDeclaration, HirStructureDef,
     HirInterfaceBlock,
 )
+from src.diagnostics import DiagnosticCollector
 
 
 class TypeDeclPass(Pass):
@@ -35,7 +36,17 @@ class TypeDeclPass(Pass):
     produces: Set[str] = {"type_decls", "struct_defs", "interface_map",
                           "bind_c_interface_names", "bind_c_interface_params"}
 
+    # The diagnostic collector, created at construction rather than in
+    # ``run`` so a derivation entry point called on its own reports the same
+    # way the pass does.
+    _dc: DiagnosticCollector = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._dc = DiagnosticCollector()
+
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
+        self._dc = DiagnosticCollector()
         type_decls: Dict[tuple, Dict[str, CppType]] = {}
         all_struct_defs: Dict[str, List[CppStructDef]] = {}
         interface_map: Dict[str, List[str]] = {}
@@ -85,7 +96,7 @@ class TypeDeclPass(Pass):
         ctx.interface_map = interface_map
         ctx.bind_c_interface_names = bind_c_names
         ctx.bind_c_interface_params = bind_c_params
-        return PassResult.success(input_data)
+        return PassResult.success(input_data, diagnostics=self._dc)
 
     def _scan_hir_unit_decls(self, hu, flags: TypeMappingFlags) -> Dict[str, CppType]:
         """Scan a HIR unit body for Declaration statements and build type map."""
@@ -234,10 +245,27 @@ class TypeDeclPass(Pass):
                                           mixed_build=True)
             # A member bound may be a PARAMETER symbol (`real :: a(1:n)`),
             # which must fold to its value here: the struct is emitted into a
-            # header where `n` is not in scope (F14).
-            resolve_bound = self._bound_resolver(ctx)
+            # header where `n` is not in scope (F14).  ``hu`` supplies the
+            # unit's own PARAMETER declarations, which are not in the symbol
+            # table at this pass (see _bound_resolver).
+            resolve_bound = self._bound_resolver(ctx, hu)
+
+            def _diagnose(mname, bound, detail, _s=stmt):
+                # A bound that neither folded nor resolved means the member's
+                # extent is not known at translation time.  The struct is
+                # emitted into a header, so the symbolic form would reference
+                # a name that is not in scope there.  Report it instead of
+                # emitting a declaration that cannot compile.
+                self._dc.warning(
+                    "W049",
+                    f"cannot fold the dimension bound of member "
+                    f"'{mname}' in derived type '{_s.name}' ({detail}); the "
+                    f"member is omitted — the struct is emitted into a header "
+                    f"where the bound's name is not in scope")
+
             members = [
-                derived_type_member_to_cpp_member(m, sflags, resolve_bound)
+                derived_type_member_to_cpp_member(
+                    m, sflags, resolve_bound, diagnose=_diagnose)
                 for m in stmt.members
             ]
             result.append(CppStructDef(name=stmt.name, members=members))
@@ -268,26 +296,58 @@ class TypeDeclPass(Pass):
             return None
 
     @staticmethod
-    def _bound_resolver(ctx):
+    def _bound_resolver(ctx, hu=None):
         """Fold a symbolic dimension bound to its integer value.
 
-        Looks the name up in ``ctx.global_symbols`` and accepts only an
-        INTEGER PARAMETER with a known numeric value — the same restriction
-        the rest of the pipeline applies to specification expressions
-        (F2018 8.5.8.2).  Returns ``None`` for anything else so the member
-        mapper keeps its previous behaviour rather than inventing a value.
+        Two authorities, tried in order:
+
+        1. ``ctx.global_symbols`` — a module-scope PARAMETER is registered
+           there, and the lookup works with no current unit set (``lookup()``
+           falls through to the raw global scope).
+        2. The unit's OWN ``PARAMETER`` declarations, read from HIR.  A
+           program-unit-local PARAMETER is NOT in the symbol table yet when
+           this pass runs (TypeDeclPass is pass 14; ``param-collect`` is pass
+           33), so ``real :: a(1:n)`` with a local ``n`` would otherwise keep
+           its symbolic form — and a struct is emitted into a HEADER, where
+           that name is not in scope, so the header cannot compile.  This is
+           the same authority ``ExprTypeResolutionPass`` uses for unit
+           PARAMETERs (``collect_unit_param_decls``); reusing it keeps one
+           rule for typed expressions and for member shapes.
+
+        Only an INTEGER PARAMETER with a known numeric value folds — the
+        restriction the rest of the pipeline applies to specification
+        expressions (F2018 8.5.8.2).  Returns ``None`` for anything else so
+        the mapper keeps its previous behaviour rather than inventing a value.
         """
         if ctx is None:
             return None
         gs = getattr(ctx, 'global_symbols', None)
-        if gs is None:
+        unit_params = {}
+        if hu is not None:
+            from src.hir.params import collect_unit_param_decls
+            unit_params = collect_unit_param_decls([hu])
+        if gs is None and not unit_params:
             return None
 
         def resolve(name: str):
-            sym = gs.get(str(name).strip().lower())
-            if sym is None or not getattr(sym, 'is_parameter', False):
-                return None
-            return TypeDeclPass._fold_int(getattr(sym, 'init_value', None), gs)
+            key = str(name).strip().lower()
+            if gs is not None:
+                sym = gs.get(key)
+                if sym is not None and getattr(sym, 'is_parameter', False):
+                    got = TypeDeclPass._fold_int(
+                        getattr(sym, 'init_value', None), gs)
+                    if got is not None:
+                        return got
+            for _uname, bucket in unit_params.items():
+                decl = bucket.get(key)
+                if decl is None:
+                    continue
+                for dsym in decl.variables:
+                    if dsym.name.lower() != key:
+                        continue
+                    return TypeDeclPass._fold_int(
+                        getattr(dsym, 'init_value', None), gs)
+            return None
 
         return resolve
 

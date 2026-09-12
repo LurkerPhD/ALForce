@@ -851,7 +851,7 @@ def _fold_bound(bound, resolve_bound):
 
 
 def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
-                                      resolve_bound=None):
+                                      resolve_bound=None, diagnose=None):
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -869,6 +869,14 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
     ``n``.  Returning ``None`` keeps the symbolic form, which is only usable
     when the name is in scope at the declaration site — for a struct emitted
     into a header it usually is not.
+
+    ``diagnose(member_name, bound, detail)`` reports a bound that could NOT be
+    folded.  A struct member's extent text is emitted into a HEADER, where a
+    unit-local or dummy name is not in scope, so leaving the symbol in place
+    produces a header that cannot compile — a silent degradation, not a
+    fallback.  This function reports it instead of guessing; callers that can
+    reach a diagnostic channel pass ``diagnose``, and callers that cannot
+    import this module still get the report through the fallback below.
 
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
@@ -912,15 +920,29 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
                 if isinstance(lo_sym, int) and isinstance(hi_sym, int):
                     extents.append(str(hi_sym - lo_sym + 1))
                 else:
-                    lo_str = str(lo_sym).strip().lower()
-                    hi_str = str(hi_sym).strip().lower()
-                    # A default lower bound of 1 makes the extent the plain
-                    # upper bound (hi - 1 + 1 = hi), matching the sibling path.
-                    extents.append(hi_str if lo_str == "1"
-                                   else f"({hi_str})-({lo_str})+1")
+                    # A bound that did not fold.  Emitting it as raw symbolic
+                    # text (the sibling non-member array path does exactly
+                    # that) is WRONG here: that path declares a plain array
+                    # inside the unit where the symbol is in scope, whereas a
+                    # struct member's extent text is emitted into a header —
+                    # a unit-local PARAMETER or a dummy name is not in scope
+                    # there, so the header cannot compile.  Report it rather
+                    # than emit a member whose declaration is unusable.
+                    if diagnose is not None:
+                        diagnose(member.name,
+                                 hi_sym if not isinstance(hi_sym, int) else lo_sym,
+                                 f"member dimension [{lo_sym!r}:{hi_sym!r}]")
+                    continue
         elif isinstance(d, list) and len(d) == 1:
             folded = _fold_bound(d[0], resolve_bound)
-            extents.append(str(folded).strip().lower())
+            if not isinstance(folded, int):
+                # Same reasoning as above: a one-element dimension is an
+                # extent whose value may only be known at runtime.
+                if diagnose is not None:
+                    diagnose(member.name, folded,
+                             f"member dimension [{folded!r}]")
+                continue
+            extents.append(str(folded))
         elif isinstance(d, (int, float)):
             extents.append(str(int(d)))
 

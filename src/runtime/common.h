@@ -843,34 +843,22 @@ template<typename T>
 struct f2c_has_data_ptr<T, std::void_t<decltype(std::declval<T&>().data())>>
     : std::is_pointer<decltype(std::declval<T&>().data())> {};
 
-// Plain scalar values → address of storage that outlives the call.
+// Plain scalar values → address of that value.
 //
-// A PRVALUE (a literal or a converted temporary, e.g. `f2c_i8(31)`) must not
-// be addressed directly: its lifetime ends at the end of the full expression,
-// so the callee reads freed stack — under -i8 the 8-byte slot was reliably
-// clobbered by the callee's own frame, and the native CHARACTER array dummy
-// looped off the end of its target (gap_module_char_array_len_arg SIGSEGV in
-// parse_char_string_'s memset).  Copy it into per-thread storage that lives
-// across the call.  An LVALUE (a real variable) is still addressed directly;
-// it already outlives the statement, and copying it would break write-back.
+// This is safe for BOTH an lvalue and a prvalue: a temporary bound to a
+// reference parameter lives until the end of the full-expression, and the
+// full-expression here is the CALL, so `&val` is valid for exactly as long
+// as the callee may read it.  (Destruction happens after the call returns.)
+//
+// It is NOT safe to "fix" a suspected lifetime bug by copying into a
+// runtime-side slot: a per-type slot is reused by the next prvalue in the
+// same statement AND by any recursive re-entry, which silently changed
+// FIB(15) from 610 to 26.  A test that appears to show a dangling prvalue
+// here is showing something else (verify with a direct micro-repro first).
 template<typename T, typename D = std::decay_t<T>,
          std::enable_if_t<!f2c_has_data_ptr<D>::value, int> = 0>
 inline void* f2c_arg(T&& val) {
-    if constexpr (std::is_lvalue_reference_v<T&&>) {
-        return const_cast<void*>(static_cast<const volatile void*>(&val));
-    } else {
-        // A prvalue needs storage that outlives the CALL, and a single slot
-        // is not enough: one statement can pass several prvalues
-        // (`write(6,fmt), a+1, b+2`), and each would overwrite the last.
-        // A rotating ring gives every prvalue in the statement its own slot;
-        // C++ guarantees the arguments of one call are all built before the
-        // call, and 32 covers any argument list the corpus produces.
-        static thread_local D _slots[32];
-        static thread_local unsigned _n = 0;
-        D& slot = _slots[_n++ & 31u];
-        slot = val;
-        return static_cast<void*>(&slot);
-    }
+    return const_cast<void*>(static_cast<const volatile void*>(&val));
 }
 
 // Array views/temporaries (arr, slice_proxy, ...) → address of their data().

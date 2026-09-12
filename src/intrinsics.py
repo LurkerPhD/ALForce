@@ -139,7 +139,11 @@ FORTRAN_INTRINSIC_TO_C = {
     "DNINT":  "f2c::anint",
     "NINT":   "f2c::nint",
     "IDNINT": "f2c::nint",
-    "LEN":    "f2c::len",
+    # LEN returns the DEFAULT integer kind — 8 bytes under -i8 — and the
+    # result appears nowhere in the argument list, so the caller (which knows
+    # the file's width) names it explicitly.  A 4-byte result handed to a
+    # `void*` ABI callee left its high half as stack garbage.
+    "LEN":    "f2c::len<f2c_i{w}>",
     "LEN_TRIM": "f2c::len_trim",
     "TRIM": "f2c::trim",
     "STR_EQ": "f2c::str_eq",

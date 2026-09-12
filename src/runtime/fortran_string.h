@@ -1697,38 +1697,47 @@ inline f2c_l4 allocated(const fortran_char& s) {
 // For fstring_dyn: runtime length set by ALLOCATE.
 // For fstring_view: runtime length from hidden parameter.
 // Fallback for const char*: strlen (for compatibility).
-inline f2c_i4 len(const fstring_view& s) {
-    return static_cast<f2c_i4>(s.capacity());
+template<typename R = f2c_i4>
+inline R len(const fstring_view& s) {
+    return static_cast<R>(s.capacity());
 }
-inline f2c_i4 len(const fstring_dyn& s) {
-    return static_cast<f2c_i4>(s.capacity());
+template<typename R = f2c_i4>
+inline R len(const fstring_dyn& s) {
+    return static_cast<R>(s.capacity());
 }
-inline f2c_i4 len(const fortran_char& s) {
-    return static_cast<f2c_i4>(s.capacity());
+template<typename R = f2c_i4>
+inline R len(const fortran_char& s) {
+    return static_cast<R>(s.capacity());
 }
-template<size_t N>
-inline f2c_i4 len(const fstring<N>&) {
-    return static_cast<f2c_i4>(N);
+// LEN returns the DEFAULT integer kind: under -i8 the result is 8 bytes,
+// and a `void*` ABI callee reads exactly that many.  Returning f2c_i4 there
+// left the high half of the callee's MWLEN as stack garbage, which became a
+// huge CHARACTER element length and overran the dummy's memset
+// (gap_module_char_array_len_arg SIGSEGV).
+template<typename R = f2c_i4, size_t N>
+inline R len(const fstring<N>&) {
+    return static_cast<R>(N);
 }
 // Fortran LEN(CHAR_ARRAY) — declared element length of a character array
 // (CHARACTER(LEN=n) :: A(m) → LEN(A) = n).  The generated CHARACTER
 // array is f2c::arr<f2c::fstring<N>> (gap: BD_PARAM0/BD_PCOMP10
 // 'no matching function for call to len(...)').
-template<size_t N, int ND>
-inline f2c_i4 len(const arr<fstring<N>, ND>&) {
-    return static_cast<f2c_i4>(N);
+template<typename R = f2c_i4, size_t N, int ND>
+inline R len(const arr<fstring<N>, ND>&) {
+    return static_cast<R>(N);
 }
 // Bare C-array view of a module explicit-shape CHARACTER array — the
 // cross-file linker symbol is emitted as ``f2c::fstring<N> ...[M]`` (no
 // f2c::arr wrapper, to stay byte-identical with the native-Fortran
 // object).  LEN() over that view returns the same declared element
 // length (gap_module_char_array_len_arg).
-template<size_t N, size_t M>
-inline f2c_i4 len(const fstring<N> (&)[M]) {
-    return static_cast<f2c_i4>(N);
+template<typename R = f2c_i4, size_t N, size_t M>
+inline R len(const fstring<N> (&)[M]) {
+    return static_cast<R>(N);
 }
-inline f2c_i4 len(const char* s) {
-    return static_cast<f2c_i4>(std::strlen(s));
+template<typename R = f2c_i4>
+inline R len(const char* s) {
+    return static_cast<R>(std::strlen(s));
 }
 
 // ── Out-of-line fstring<N>::operator=(const fstring_view&) ─────

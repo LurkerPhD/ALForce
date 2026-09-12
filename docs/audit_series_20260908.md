@@ -1474,3 +1474,46 @@ the lone consumer probing it with the alias already unwrapped. Fixed in
 alias as the trigger. Generated C++ lands both use sites on
 `F2C_ABI_MODULE(gap_write_unit_alias_mod, iount_out)` — the alias has no link
 symbol anywhere.
+
+---
+
+## Round 19 — the gates that were never run (finding 19-10, resolved the other way)
+
+The round-19 report recorded `ruff` and `mypy` as **unchecked, not clean**, because
+neither was installed here. `pyproject.toml` configures both and `.github/workflows/ci.yml`
+runs them, so "unchecked" was hiding real state. Installing them
+(`.venv/bin/python -m pip install ruff mypy`) surfaced three things the 1555-test
+e2e suite could not:
+
+| what | how it was invisible | disposition |
+|---|---|---|
+| **13 e2e FAILs** — `gap_allocatable_type_member`, `gap_derived_*`, `gap_member_arr_slice_scalar_idx` | *was* visible, but only in the e2e run that I had started **before** the commit that caused it (see below) | fixed: a deferred shape (`a(:)` / `a(0:*)`) is a *known* unknown carried by the runtime array, not a failed fold. My E040 commit had routed it into the unresolvable-bound path. |
+| **`self` in two `@staticmethod`s** (F821 ×2) | Ruff's F821 was the only detector. **No corpus test reaches** a native module whose member needs a USE-imported kind / CHARACTER-length resolution, so the `diagnose=` callback I added there would have raised `NameError` the first time a real deck hit that path. These were the only two F821 in the tree — and both were mine. | fixed: both methods are now instance methods. |
+| **mypy could not run at all** | `forward_decls.py:371` contains the prose comment `# type: EXTERNAL declarations, statement functions, or names`. mypy parses the literal text `# type:` as a **type comment** and reported `Invalid syntax` against a *comment*, aborting the whole check. One reworded comment was hiding the entire typecheck gate. | fixed; the gate now runs and reports its real state: **1760 pre-existing errors**, 1032 of them `no-untyped-def` against a `disallow_untyped_defs = true` setting — i.e. **this gate has never been green**, and cannot be made green without annotating ~1000 functions. That is a project-scale decision, not an audit fix, and is recorded here as such. |
+
+**ruff's real state** (the repo selects `E4,E7,E9,F`): **207 errors** — 89 `src/`,
+70 `scripts_v2/`, 48 `tests/`. Almost all are style (`F541` f-string without
+placeholders ×62, `E741` ambiguous name ×37, `E402`/`E701`/`E401`/`E702`).
+Restricting to the genuine bug classes (`F821` undefined-name, `F811`
+redefinition, `F841` unused-local) leaves **14**: 13 dead locals and 3 redundant
+re-imports, **zero undefined names**.
+
+### The process lesson (worth more than any single finding)
+
+A gate that is never run is worse than a gate that is absent: it produces the
+*appearance* of coverage. Two of the three items above were found only by
+installing and running the configured gates, and one of them (the `@staticmethod`
+`self`) is a **latent crash on a path no test covers** — exactly the class the
+audit loop exists to find, which the audit loop could not find because the tool
+was missing. Any future round must run `ruff check src/ scripts_v2/ tests/` and
+`mypy src/` and report their output, even when the answer is "the gate is red and
+has always been red".
+
+### A note on my own sequencing error
+
+The 13 FAILs appeared because I launched a full e2e **before** committing the
+change that caused them, then read a result that described the older tree. That
+is the same "commit before running regression" rule this project already recorded
+([[commit-before-running-regression]]) — violated in the other direction (run
+before commit). The 1555-test suite was correct to report 13 FAIL; the failure
+was mine for not re-running after the commit.

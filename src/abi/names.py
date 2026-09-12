@@ -92,3 +92,32 @@ def default_logical_type_name(int_width: int) -> str:
 F2C_INTEGER_NAME = "f2c_i4"
 F2C_REAL_NAME = "f2c_r4"
 F2C_LOGICAL_NAME = "f2c_l4"
+
+
+def range_type_name() -> str:
+    """C++ runtime slice-range type (f2c::range).
+
+    ``arr::slice()`` takes one ``range`` per sliced dimension; a scalar
+    subscript is passed bare.  Single authority for the ``f2c::range``
+    spelling — lowering builds structured CppSliceRange nodes, the emitter
+    spells them via this helper.
+
+    Lives here rather than in ``src.type_mapping`` because the CppIR
+    expression nodes render it: importing it from ``type_mapping`` made
+    ``cpp_ir`` ↔ ``type_mapping`` circular, and this module is the standalone
+    name authority both may share.
+    """
+    return "f2c::range"
+
+
+def as_logical_fn_name() -> str:
+    """C++ runtime helper tagging a list-directed LOGICAL item (write.h).
+
+    LOGICAL*1 / LOGICAL*2 / LOGICAL*16 alias their INTEGER storage types in
+    the runtime (int8_t / int16_t / __int128), so list-directed output
+    printed " 1"/" 0" for them.  Lowering marks exactly those items with
+    ``CppAsLogical``; this helper is the single authority for the runtime
+    name that implements the tag.  See ``range_type_name`` for why it lives
+    in this module.
+    """
+    return "f2c::as_logical"

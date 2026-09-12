@@ -225,11 +225,12 @@ def test_no_hardcoded_f2c_runtime_strings():
     """Ironclad 2 — no ``"f2c::..."`` string literals in lowering.
 
     Runtime name/type spelling must come from the authorities
-    (src/intrinsics.py function table, src/type_mapping.py type-name
-    helpers), never from hand-written ``f2c::`` strings.  A slice range is
+    (src/intrinsics.py function table, src/type_mapping.py /
+    src/abi/names.py type-name helpers), never from hand-written ``f2c::``
+    strings.  A slice range is
     a runtime ``f2c::range{lo, hi}`` *value* — lowering must build the
     structured CppSliceRange and let the emitter spell it via
-    type_mapping.range_type_name().
+    abi.names.range_type_name().
     """
     violations = []
     for layer in ("passes", "lowering", "cpp_ir"):
@@ -240,7 +241,7 @@ def test_no_hardcoded_f2c_runtime_strings():
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
         f"No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
-        f"(铁律 2) — route through intrinsics.py / type_mapping.py.  "
+        f"(铁律 2) — route through intrinsics.py / type_mapping.py / abi/names.py.  "
         f"Violations:\n" + "\n".join(violations)
     )
 

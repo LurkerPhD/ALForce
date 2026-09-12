@@ -17,7 +17,7 @@ from src.abi.names import (
 )
 from src.abi.target import DEFAULT_TARGET
 from src.intrinsics import runtime_name as _runtime_name
-from src.type_mapping import as_logical_fn_name, range_type_name
+from src.abi.names import as_logical_fn_name, range_type_name
 
 
 if TYPE_CHECKING:
@@ -634,7 +634,7 @@ class CppSliceRange:
         lo == hi == i on the all-range / raw paths.
 
     Lowering builds these; the emitter spells the C++ via
-    ``type_mapping.range_type_name()`` — no ``f2c::`` strings in lowering.
+    ``abi.names.range_type_name()`` — no ``f2c::`` strings in lowering.
     """
     kind: str = "range"                  # "range" | "index"
     lo: str = ""
@@ -979,7 +979,7 @@ class CppAsLogical(CppExpression):
     types is indistinguishable from its INTEGER counterpart and
     list-directed output printed " 1"/" 0".  The emitter wraps exactly
     those items of a list-directed WRITE; the runtime helper (spelled via
-    ``type_mapping.as_logical_fn_name``, implemented in
+    ``abi.names.as_logical_fn_name``, implemented in
     src/runtime/write.h) converts the operand to the bool / f2c_logical
     shape the existing output path already formats as " T"/" F".
     """

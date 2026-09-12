@@ -492,17 +492,6 @@ def split_literal_kind_suffix(text: str) -> "tuple[str, int]":
 ARR_TEMPLATE = "f2c::arr"
 
 
-def range_type_name() -> str:
-    """C++ runtime slice-range type (f2c::range).
-
-    ``arr::slice()`` takes one ``range`` per sliced dimension; a scalar
-    subscript is passed bare.  Single authority for the ``f2c::range``
-    spelling — lowering builds structured CppSliceRange nodes, the emitter
-    spells them via this helper.
-    """
-    return "f2c::range"
-
-
 def fstring_type_name(length: int) -> str:
     """C++ runtime type name for a fixed-length Fortran string."""
     return f"f2c::fstring<{length}>"
@@ -544,18 +533,6 @@ def real_type_name(width: int) -> str:
 def resolve_len_name() -> str:
     """C++ runtime helper that resolves a hidden CHARACTER length."""
     return "::f2c::resolve_len"
-
-
-def as_logical_fn_name() -> str:
-    """C++ runtime helper tagging a list-directed LOGICAL item (write.h).
-
-    LOGICAL*1 / LOGICAL*2 / LOGICAL*16 alias their INTEGER storage types in
-    the runtime (int8_t / int16_t / __int128), so list-directed output
-    printed " 1"/" 0" for them.  Lowering marks exactly those items with
-    ``CppAsLogical``; this helper is the single authority for the runtime
-    name that implements the tag.
-    """
-    return "f2c::as_logical"
 
 
 def arr_type_name(elem_name: str, ndim: int,

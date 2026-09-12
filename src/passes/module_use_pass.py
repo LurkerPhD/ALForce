@@ -1374,6 +1374,17 @@ class ModuleUsePass(Pass):
                 for sd in struct_defs.get(hu.file_id, [])
             }
             vars_: Dict[str, Dict[str, Any]] = {}
+            # A module's own PARAMETERs, already rendered, in DECLARATION
+            # ORDER — the folding table for a chained definition
+            # (``total = base * 21``).  Without it the constant has no value,
+            # the consumer treats it as an ordinary module variable, and the
+            # generated reference to ``F2C_ABI_MODULE(mod, name)`` does not
+            # link (no symbol exists for a named constant).  This is the
+            # native-module counterpart of the same table
+            # ``_build_converted_module_exports`` seeds for a converted
+            # module — the constants are rendered here rather than there only
+            # because a native module's facts are derived in this context.
+            param_values: Dict[str, str] = {}
             for info in module_vars.get(mname, []):
                 vname = info.get('name') or ''
                 if not vname:
@@ -1390,9 +1401,16 @@ class ModuleUsePass(Pass):
                 init_str, lit_type = None, ""
                 if is_param:
                     init_str, lit_type = self._hir_param_init_to_cpp(
-                        info.get('init_value'))
+                        info.get('init_value'), param_values)
                     lit_type = self._normalize_param_lit_type(
                         cpp_type, lit_type)
+                    # A SCALAR constant seeds the folding table for the
+                    # module's later constants.  A PARAMETER ARRAY does not:
+                    # its ``{...}`` initializer is not a scalar value, and
+                    # folding a reference to it would corrupt the expression.
+                    if init_str is not None \
+                            and not isinstance(cpp_type, CppArrayType):
+                        param_values[vname] = init_str
                 vars_[vname] = {
                     'cpp_type': cpp_type,
                     'is_parameter': is_param,

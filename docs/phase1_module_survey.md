@@ -316,13 +316,12 @@ INTEGER 数组，再 `READ(U,FRMT)`）。它长时间"能编译"，但运行给�
 | F11 ENTRY 单元 PARAMETER 双重发射 | 开放 | ENTRY + 参数化 PARAMETER 走不到发射（H008 未类型化表达式） | **不可达** |
 | F12 PCH 两处 | 开放 | 构建脚本内，非转换器 | **非转换器缺陷** |
 | F13 `f2c_check` 语法 vs cmake | 开放 | 同一 `scripts_v2/util/f2c_check.py` | **已闭合** |
-| F14 派生类型数组成员符号上界 | 开放，需设计 | 无测试覆盖 | **仍开放**（设计项，见下） |
+| F14 派生类型数组成员符号上界 | 开放，需设计 | 已有测试与修复 | **已闭合**（见 8.10） |
 | #55 NAMELIST 直接输出文本格式 | 开放（纯外观） | 未复核 | 纯外观，低优先 |
 | #56 跨单元 NAMELIST 组解析 | "已修？待复核" | 5 处解析代码在位 | **已实现** |
 | harness cache 指纹漏洞 | 开放 | 指纹 = 源码 md5 + 生成产物 md5 + **runtime 头内容** md5 + 编译器 id；`MISSING-ARTIFACTS` 永不匹配 | **已闭合** |
 
-唯一仍开放的是 **F14**：派生类型数组成员用**符号上界**（`a(1:n)`）时端到端仍失败，
-需要"把 bound 折叠成字面量"的设计。它不属于宽度统一工作，也不阻塞本阶段。
+**F14 已闭合**（见 8.10）；本表至此无开放项。
 
 ### 8.8 验收结果（`91e14e8f`，全量 e2e）
 
@@ -347,3 +346,33 @@ INTEGER 数组，再 `READ(U,FRMT)`）。它长时间"能编译"，但运行给�
 **为什么需要它们**：本会话的失败分布显示，同一类错误反复出现在**不同文件、不同调用层**
 （4 次"少传/改写宽度"），而且只在 e2e（约 22 分钟一轮）才暴露。静态守卫把反馈周期
 从分钟降到秒，且不依赖记忆。
+
+### 8.10 F14 闭合：派生类型成员的符号上界折叠
+
+`derived_type_member_to_cpp_member`（`src/type_mapping.py`）只在**两个** bound 都是
+数值字面量时才构造 extent：
+
+```python
+if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+    extents.append(str(int(hi) - int(lo) + 1))
+```
+
+于是 `a(1:4)` → `f2c_r4 a[4]`，而 `a(1:n)`（n 为 INTEGER PARAMETER）**不匹配任何
+分支**，`extents` 保持空，成员**静默降级为标量** `f2c_r4 a`，而使用点仍按数组
+下标访问。结构体被发射到 header 里，那里 `n` 不在作用域内，后续 pass 无法补救。
+
+**修法**：mapper 增加可选 `resolve_bound(name)` 回调，由 `TypeDeclPass` 用
+`ctx.global_symbols` 提供；折叠复用既有常量权威
+`src/hir/const_expr.eval_kind_constant`，**不手写** `init_value` 解析——PARAMETER 的
+`init_value` 是 HIR 表达式节点而非 Python 标量（首次尝试即栽在这里）。
+
+只折叠**有已知值的 INTEGER PARAMETER**，其余保留原符号行为而不臆造数值，与
+F2018 8.5.8.2 对 specification expression 的限制一致。
+
+**验证**：新增 `tests/e2e_single/gap_derived_member_symbolic_bound.f90`，
+四配置 4/4 PASS；**把 resolver 停掉即复现失败**（红测试性质成立）。单元 1065 passed。
+
+**范围说明**：本次只修**成员形状**。把整个结构体成员数组传给数组值 intrinsic
+（`f2c::sum(v%a)`）是**另一个** lowering 缺口——普通数组路径会包
+`f2c::arr<T,1>(...)` 而成员路径不会；测试因此只用逐元素读写，确保钉住的是 F14
+本身而非那个无关缺口。

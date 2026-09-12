@@ -722,6 +722,32 @@ struct fortran_array {
         return _resize_impl(dims, static_cast<int>(sizeof...(D)));
     }
 
+    // ── ALLOCATE(v(lo:hi)) — set one dimension's lower bound ────────
+    // ``resize`` sizes the storage and leaves every lower bound at 1;
+    // generated code lowers an explicit non-unity bound to
+    // ``v.set_lbound(dim, lo)`` (see stmt_hir._bound_stmts).  The bound
+    // lives in the descriptor's dim record, and for gfortran it is ALSO
+    // folded into ``offset``: native code addresses element (k1..kn) as
+    // data[offset + k1*stride0 + ...], so ``offset = -SUM(lbound(k)*stride(k))``
+    // (verified against gfortran 13: ALLOCATE(a(-1:2)) sets offset=+1).  A
+    // native callee reading this descriptor must see exactly that, so both
+    // are written.  ifx keeps the lower bound in dim[k].lower_bound alone.
+    //
+    // The caller passes the dimension's bound pair (0-based dim, new lbound);
+    // the old bound is subtracted out of ``offset`` and the new one added, so
+    // repeated or multi-dimensional calls accumulate correctly.
+    void set_lbound(int dim_idx, int val) {
+        if (dim_idx < 0 || dim_idx >= Rank) return;
+#ifdef F2C_ABI_IFORT
+        // ifx carries the bound in the dim record alone — there is no
+        // separate offset field to keep in step.
+        dim[dim_idx].lower_bound = val;
+#else
+        offset += (dim[dim_idx].lbound - val) * dim[dim_idx].stride;
+        dim[dim_idx].lbound = val;
+#endif
+    }
+
     // DEALLOCATE me → me.deallocate(): release storage and reset to the
     // unallocated state so native ``allocated()`` reports false.  Elements
     // that _resize_impl value-constructed are destroyed first (see

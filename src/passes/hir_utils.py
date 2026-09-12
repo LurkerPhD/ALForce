@@ -263,7 +263,25 @@ def collect_func_calls(node: Any, result: Set[str],
     if isinstance(node, HirDoLoop):
         collect_func_calls(node.start, result, include_names, call_stmt_result, gs)
         collect_func_calls(node.end, result, include_names, call_stmt_result, gs)
+        # A DO WHILE's condition is an ordinary expression position and can
+        # hold a call (``DO WHILE (f(i) < n)``); omitting it dropped the
+        # call's fallback forward declaration (round-20 audit, group C).
+        collect_func_calls(node.while_condition, result, include_names,
+                           call_stmt_result, gs)
         for s in node.body:
+            collect_func_calls(s, result, include_names, call_stmt_result, gs)
+    if isinstance(node, HirSelectCase):
+        # The selector expression AND every CASE branch body.  The selector is
+        # the case the audit reproduced: a call there produced no extern
+        # declaration and the generated .cpp did not compile.  ``HirCase`` has
+        # no ``body`` handling of its own beyond the generic ``hasattr`` walk
+        # below, so it is traversed explicitly here to keep selector handling
+        # and branch handling together.
+        collect_func_calls(node.expression, result, include_names,
+                           call_stmt_result, gs)
+        for _case in getattr(node, 'cases', []) or []:
+            collect_func_calls(_case, result, include_names, call_stmt_result, gs)
+        for s in getattr(node, 'default_body', []) or []:
             collect_func_calls(s, result, include_names, call_stmt_result, gs)
     if isinstance(node, HirIoStmt):
         for item in getattr(node, 'io_list', []):
@@ -287,10 +305,25 @@ def collect_func_calls(node: Any, result: Set[str],
     # expression recursion — an incomplete HIR expression walk silently
     # drops calls, leaving the generated header without the declaration the
     # call site needs).
-    for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base'):
+    # The full set of HIR fields that hold a sub-expression.  This list is the
+    # authority for expression traversal: it previously omitted `condition`,
+    # `target`, `expression`, `while_condition`, `computed_expr` and `mask`,
+    # so a call reached only through one of those produced no fallback forward
+    # declaration (round-20 audit, group C — SELECT CASE selector / IF
+    # condition / DO WHILE condition / computed GOTO).  Keep it in step with
+    # call_abi_classifier._classify_stmt and hir.call_counts._scan; the guard
+    # test tests/unit/test_hir_call_walk.py covers each field with a call.
+    for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base',
+                 'condition', 'expression', 'while_condition', 'computed_expr',
+                 'mask', 'selectors', 'low', 'high'):
         _child = getattr(node, attr, None)
-        if _child is not None:
-            collect_func_calls(_child, result, include_names, call_stmt_result, gs)
+        if isinstance(_child, list):
+            for _el in _child:
+                collect_func_calls(_el, result, include_names,
+                                   call_stmt_result, gs)
+        elif _child is not None:
+            collect_func_calls(_child, result, include_names,
+                               call_stmt_result, gs)
     for attr in ('indices', 'elements'):
         _items = getattr(node, attr, None)
         if _items:

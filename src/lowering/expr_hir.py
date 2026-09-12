@@ -3758,9 +3758,21 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
             if _member_c_array_extents(ctx, expr.target, expr.member):
                 # Plain C array member (``f2c_integer flags[3]``): 0-based
                 # ``[]`` subscript, matching the historical C-array path.
-                adj = [CppLiteral(value=f"({i.render()} - 1)") for i in idxs]
+                #
+                # The member is emitted as a genuine C array, so each index
+                # needs its OWN subscript: ``a[i - 1][j - 1]``.  A single
+                # ``CppArrayRef`` carrying every index renders them comma-
+                # separated (``a[(i-1), (j-1)]``) — the COMMA OPERATOR, whose
+                # value is the rank-1 sub-array rather than an element, so the
+                # access did not compile (audit round 19 finding 19-4).  Do NOT
+                # reach for ``_flatten_adj`` instead: that flattens to suit
+                # ``f2c::arr``, whose storage is flat, whereas this is a C
+                # multi-dimensional array indexed dimension by dimension.
                 base = f"{target.render()}.{expr.member}"
-                return CppArrayRef(name=base, indices=adj)
+                sub = [f"({i.render()} - 1)" for i in idxs]
+                return CppArrayRef(
+                    name=base,
+                    indices=[CppLiteral(value="][".join(sub))])
             return CppMemberAccess(target=target, member=expr.member,
                                    indices=idxs)
     return CppMemberAccess(target=target, member=expr.member)

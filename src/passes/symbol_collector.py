@@ -776,9 +776,18 @@ class SymbolCollectorPass(Pass):
             if _au.startswith("INTENT("):
                 existing.intent = _au[7:-1] if _au.endswith(")") else _au[7:]
                 break
-            # Sync explicit type/array-ness to the global COMMON layout symbol
-            # (the unit-scope declaration is authoritative for the member).
-            self._sync_common_layout(existing, vname)
+        # Sync explicit type/array-ness to the global COMMON layout symbol
+        # (the unit-scope declaration is authoritative for the member).
+        #
+        # OUTSIDE the loop: it used to sit inside, after the INTENT branch, so
+        # a declaration carrying NO attribute never reached it.  That is the
+        # common case for a COMMON member typed on the line after the COMMON
+        # statement (`COMMON /X/ A(100)` then `character*4 A`): the member was
+        # registered with the IMPLICIT type and never corrected, leaving the
+        # block's layout symbol INTEGER (hollerith_repeat: under -i8 its view
+        # became arr<f2c_i8> and the string initializer no longer converted,
+        # while under -i4 the same wrong view compiled by accident).
+        self._sync_common_layout(existing, vname)
 
     def _sync_common_layout(self, existing, vname) -> None:
         """Sync explicit type/array-ness to the global COMMON layout symbol."""

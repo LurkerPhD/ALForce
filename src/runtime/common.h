@@ -1002,13 +1002,13 @@ template<typename T, typename S> inline auto ibset(common_ref<T> i, S pos) {
 template<typename T, typename S> inline auto btest(common_ref<T> i, S pos) {
     return f2c::btest(static_cast<T>(i), pos);
 }
-template<typename T> inline auto bit_iand(common_ref<T> a, T b) {
+template<typename T, typename U> inline auto bit_iand(common_ref<T> a, U b) {
     return f2c::bit_iand(static_cast<T>(a), b);
 }
-template<typename T> inline auto bit_ior(common_ref<T> a, T b) {
+template<typename T, typename U> inline auto bit_ior(common_ref<T> a, U b) {
     return f2c::bit_ior(static_cast<T>(a), b);
 }
-template<typename T> inline auto bit_ieor(common_ref<T> a, T b) {
+template<typename T, typename U> inline auto bit_ieor(common_ref<T> a, U b) {
     return f2c::bit_ieor(static_cast<T>(a), b);
 }
 } // namespace f2c

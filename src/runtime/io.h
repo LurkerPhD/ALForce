@@ -2316,22 +2316,38 @@ inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
 }
 
 // A Hollerith format array whose element type is the file's DEFAULT INTEGER
-// (f2c_i8 under -i8): read the element's bytes and stop at the terminator,
-// exactly as the WRITE-side decoder does, then delegate.
+// (f2c_i8 under -i8).  The element WIDTH is not the character count: a 4H
+// constant packed into an 8-byte element leaves the remaining bytes as
+// SPACES, and emitting those pads the format with stray blanks —
+// `(I4,` + 4 pads + `1X,F` + 4 pads ... no longer decodes as the Fortran
+// source wrote it, and the READ fails (gap_read_int_array_format).  A
+// Hollerith constant's characters therefore run up to the first pad or NUL,
+// whichever comes first, and the array's trailing all-blank elements
+// contribute nothing.
 template<typename E, int N,
          typename std::enable_if<!std::is_same<E, f2c_i4>::value, int>::type = 0>
 inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
-    std::string buf;
+    // The buffer must OUTLIVE the returned builder: read_builder holds a
+    // `const char* fmt` borrowed pointer (see its constructor) and the parse
+    // happens when the statement's items are read, after this function has
+    // returned.  A local std::string left that pointer dangling and the READ
+    // silently produced zeros.  thread_local, like the fixed_arr overload
+    // below; a Fortran READ statement's format does not nest.
+    static thread_local std::string buf;
+    buf.clear();
+    // 1-based, like Fortran and like arr's own operator(): `frmt(1)` is the
+    // first element.  Iterating from 0 read past the end and skipped the
+    // first constant.
     int cap = fmt_arr.capacity();
-    for (int ai = 0; ai < cap; ++ai) {
+    for (int ai = 1; ai <= cap; ++ai) {
         unsigned char raw[sizeof(E)];
-        E e = fmt_arr[ai];
+        E e = fmt_arr(ai);
         std::memcpy(raw, &e, sizeof(E));
-        for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
-            char c = static_cast<char>(raw[bi]);
-            if (c == '\0') break;
-            buf.push_back(c);
-        }
+        int nc = 0;
+        while (nc < static_cast<int>(sizeof(E)) && raw[nc] != '\0' && raw[nc] != ' ')
+            ++nc;
+        if (nc == 0) continue;   // an all-blank element is padding, not format
+        for (int bi = 0; bi < nc; ++bi) buf.push_back(static_cast<char>(raw[bi]));
     }
     return read(unit, buf.c_str());
 }

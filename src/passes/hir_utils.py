@@ -26,6 +26,32 @@ CONSTRUCT_BODY_ATTRS = ('body', 'then_body', 'else_body', 'else_if_blocks',
                         'cases', 'default_body', 'elsewhere',
                         'elseif_bodies', 'elsewhere_body', 'where_body')
 
+# HIR statement/expression attributes that hold a SUB-EXPRESSION (as opposed
+# to a body).  Single source of truth, shared by call scanning here and by the
+# HIR rewriting walkers in generic_interface_resolve / operator_overload_
+# resolve — each of which used to carry its own partial list.
+#
+# The list previously omitted `condition`, `target`, `expression`,
+# `while_condition`, `computed_expr` and `mask`, so a call reached only through
+# one of those produced no fallback forward declaration (round-20 audit,
+# group C — SELECT CASE selector / IF condition / DO WHILE condition / computed
+# GOTO).  Completing only the copy here left the sibling walkers behind: a
+# generic-interface call in an ordinary ``k = gen(j) + 1`` landed in
+# `value` → `left`, which none of the rewriting walkers visited, so the call
+# was never resolved to its specific procedure and the generic name reached
+# the emitter verbatim (round-20 audit, group C, finding 6).
+#
+# The guard test tests/unit/test_hir_call_walk.py covers each field with a
+# call; keep call_abi_classifier._classify_stmt and hir.call_counts._scan in
+# step as well.
+HIR_EXPR_CHILD_ATTRS = ('left', 'right', 'operand', 'start', 'end', 'step',
+                        'base', 'condition', 'expression', 'while_condition',
+                        'computed_expr', 'mask', 'selectors', 'low', 'high')
+
+# Like HIR_EXPR_CHILD_ATTRS, but for attributes holding a LIST of expressions
+# (array subscripts, array-constructor elements, implied-DO bodies).
+HIR_EXPR_ITEM_ATTRS = ('indices', 'elements')
+
 class _HirVarCollector:
     """Collect variable names referenced in HIR statement bodies.
 
@@ -305,17 +331,14 @@ def collect_func_calls(node: Any, result: Set[str],
     # expression recursion — an incomplete HIR expression walk silently
     # drops calls, leaving the generated header without the declaration the
     # call site needs).
-    # The full set of HIR fields that hold a sub-expression.  This list is the
-    # authority for expression traversal: it previously omitted `condition`,
-    # `target`, `expression`, `while_condition`, `computed_expr` and `mask`,
-    # so a call reached only through one of those produced no fallback forward
-    # declaration (round-20 audit, group C — SELECT CASE selector / IF
-    # condition / DO WHILE condition / computed GOTO).  Keep it in step with
-    # call_abi_classifier._classify_stmt and hir.call_counts._scan; the guard
-    # test tests/unit/test_hir_call_walk.py covers each field with a call.
-    for attr in ('left', 'right', 'operand', 'start', 'end', 'step', 'base',
-                 'condition', 'expression', 'while_condition', 'computed_expr',
-                 'mask', 'selectors', 'low', 'high'):
+    # Expression children — see HIR_EXPR_CHILD_ATTRS / HIR_EXPR_ITEM_ATTRS.
+    # The list moved to module level (round-20 audit, group C) so that the two
+    # WALKERS here and the HIR consumer walkers in generic_interface_resolve /
+    # operator_overload_resolve share one spelling of "which field holds a
+    # sub-expression".  Duplicating it is exactly how a call reached only
+    # through one field got dropped: the round-20 fix completed this copy and
+    # left the sibling passes with the old, partial one.
+    for attr in HIR_EXPR_CHILD_ATTRS:
         _child = getattr(node, attr, None)
         if isinstance(_child, list):
             for _el in _child:
@@ -324,7 +347,7 @@ def collect_func_calls(node: Any, result: Set[str],
         elif _child is not None:
             collect_func_calls(_child, result, include_names,
                                call_stmt_result, gs)
-    for attr in ('indices', 'elements'):
+    for attr in HIR_EXPR_ITEM_ATTRS:
         _items = getattr(node, attr, None)
         if _items:
             for _it in _items:

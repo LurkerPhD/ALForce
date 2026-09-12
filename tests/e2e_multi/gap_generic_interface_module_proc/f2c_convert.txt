@@ -1,4 +1,7 @@
-# gap_generic_interface_module_proc — only consumer.f90 is converted to C++;
-# gm_m.f90 (the module that DEFINES the specific procedure) and driver.f90 stay
-# native Fortran, exactly the mixed build MYSTRAN uses.
+# gap_generic_interface_module_proc — the caller (consumer.f90) and the module
+# that declares the generic interface and its specific procedure (gm_m.f90) are
+# both converted; driver.f90 stays native Fortran.  gm_m.f90 must be converted:
+# the interface block and the specific procedure both live there, so the
+# generic call has to resolve to a C++-emitted symbol.
 consumer.f90
+gm_m.f90

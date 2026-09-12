@@ -536,11 +536,16 @@ class ExprTypeResolutionPass(Pass):
             return t
         if self._is_struct_name(expr.name.lower()):
             return CppNamedType(name=expr.name.lower())
-        # Unknown/external callee (not in the conversion set) or FUNCTION
-        # whose hu.return_type is None: fall back to the symbol table — the
-        # function-name symbol carries the return type, and EXTERNAL /
-        # implicit functions resolve through the default implicit rule.
-        return t
+        # GenericInterfaceResolvePass rewrote a generic call to its specific
+        # procedure.  That happens AFTER SymbolCollectorPass, so no symbol
+        # exists for the rewritten name and the lookup above returns None —
+        # yet the resolved name denotes exactly the procedure the caller
+        # would have named directly, so it must type identically to one.
+        # Leaving it None fails the H008 gate before lowering
+        # (gap_generic_interface_module_proc).
+        from src.hir.implicit import default_implicit_cpp_type
+        return default_implicit_cpp_type(
+            expr.name.lower(), self._ctx.int_width, self._ctx.real_width)
 
     def _is_struct_name(self, name: str) -> bool:
         """Whether *name* is a derived type defined in this conversion."""

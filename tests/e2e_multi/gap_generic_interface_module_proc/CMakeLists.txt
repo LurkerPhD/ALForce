@@ -1,14 +1,14 @@
-# gap_generic_interface_module_proc — a NAMED generic interface over a module
-# procedure.  consumer.f90 is converted to C++; gm_m.f90 (which DEFINES the
-# specific procedure) and driver.f90 stay native Fortran — the mixed build the
-# MYSTRAN decks use.
+# gap_generic_interface_module_proc — a call through a NAMED generic interface
+# to its specific MODULE PROCEDURE, in an expression that is not the whole
+# right-hand side (`k = gen(j) + 1`).
 #
-# Fortran:   PASS (driver prints PASS)
-# deepf2c:   FAIL (the generated C++ calls `gen(...)`, a symbol that does not
-#            exist — the generic name is emitted verbatim instead of being
-#            resolved to the specific procedure's module-mangled symbol)
+# consumer.f90 and gm_m.f90 are converted to C++; driver.f90 stays native
+# Fortran and calls the converted consumer.
 #
-# See the header comments in consumer.f90 / gm_m.f90.
+# Baseline: FAIL — the generic name is emitted verbatim at the call site:
+#   consumer.cpp:18:9: error: 'gen' was not declared in this scope
+#
+# See the header comments in gm_m.f90 / consumer.f90.
 
 include(../../cmake/deepf2c_test.cmake)
 
@@ -23,17 +23,17 @@ set_target_properties(f2c_gap_generic_interface_module_proc_${FC_COMPILER} PROPE
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref")
 add_dependencies(all_fortran f2c_gap_generic_interface_module_proc_${FC_COMPILER})
 
-# ── 2) Convert target (pipeline — only consumer.f90 → C++) ──────
+# ── 2) Convert target (pipeline — consumer.f90 + gm_m.f90 → C++) ─
 deepf2c_add_convert(gap_generic_interface_module_proc ${FORT_SRCS})
 
-# ── 3) C++ executable (driver.f90 + gm_m.f90 native, consumer.cpp C++) ─
+# ── 3) C++ executable (driver.f90 native, consumer.cpp + gm_m.cpp C++) ─
 # gm_m is compiled into both targets → each writes its own .mod, so the module
 # directories MUST differ or ninja reports "multiple rules generate".
-set(GENERATED_CPP "${GEN_DIR}/consumer.cpp")
+set(GENERATED_CPP "${GEN_DIR}/consumer.cpp" "${GEN_DIR}/gm_m.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_gap_generic_interface_module_proc_cpp
-    driver.f90 ${GENERATED_CPP} gm_m.f90)
+    driver.f90 ${GENERATED_CPP})
 set_target_properties(f2c_gap_generic_interface_module_proc_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"

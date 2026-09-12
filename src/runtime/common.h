@@ -568,6 +568,7 @@ template<typename T> constexpr T ibset(T i, T pos) {
     return static_cast<T>(i | (static_cast<T>(1) << pos));
 }
 
+
 // Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
 // Fortran semantics: ISHFT(i, shift) returns 0 when |shift| >= bit_size(i).
 template<typename T>
@@ -583,6 +584,79 @@ constexpr T ishft(T i, T shift) {
     }
     return i;
 }
+
+// Mixed-width shift/position forms: the shift COUNT is a plain integer
+// literal in the common case (`ISHFT(x, 1)`), which cannot deduce against
+// the value's kind.  The count is an integer either way and is narrowed to
+// the value's type — a shift count beyond the width returns 0 below.
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr f2c_l4 btest(T i, S pos) { return btest(i, static_cast<T>(pos)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr T ibclr(T i, S pos) { return ibclr(i, static_cast<T>(pos)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr T ibset(T i, S pos) { return ibset(i, static_cast<T>(pos)); }
+// The RESULT takes the wider of the two operands, not the value operand's
+// own type: `ISHFT(1, n)` with an 8-byte count is a 64-bit shift, and typing
+// the result as the literal's `int` made |shift| >= 32 return 0 — the value
+// the corpus's external LSHIFT differs from (gap_xgpibs_7, where the same
+// expression through the intrinsic produced 0 while the EXTERNAL call
+// produced 2**34).
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type ishft(T i, S shift) {
+    using R = typename std::common_type<T, S>::type;
+    return ishft<R>(static_cast<R>(i), static_cast<R>(shift));
+}
+
+// Mixed INTEGER widths: an 8-byte value with a 4-byte count (or the reverse)
+// — the two are distinct types now, so the same deduction gap applies.
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_iand(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_iand<R>(static_cast<R>(a), static_cast<R>(b)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_ior(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_ior<R>(static_cast<R>(a), static_cast<R>(b)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_ieor(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_ieor<R>(static_cast<R>(a), static_cast<R>(b)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_and(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_and<R>(static_cast<R>(a), static_cast<R>(b)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_or(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_or<R>(static_cast<R>(a), static_cast<R>(b)); }
+template<typename T, typename S,
+         typename std::enable_if<std::is_integral<T>::value &&
+                                 std::is_integral<S>::value &&
+                                 !std::is_same<T, S>::value, int>::type = 0>
+constexpr typename std::common_type<T, S>::type bit_xor(T a, S b)
+    { using R = typename std::common_type<T, S>::type; return bit_xor<R>(static_cast<R>(a), static_cast<R>(b)); }
 
 // ── Fortran integer arithmetic (wrap-around) ──────────────────────
 // Fortran integer + - * are two's-complement wrap-around, but C++ signed

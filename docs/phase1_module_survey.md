@@ -203,3 +203,85 @@ b_mod:                  integer :: x = 7
 
 **结论**：这三处的共同点是"错误的默认行为不报错"。凡是降级路径，都必须
 **显式报告 + 让结果为空**，而不是继续产出看起来正常的事实。
+
+---
+
+## 8. 宽度显式化（2026-09-12，接续 §7 的模块合并）
+
+### 8.1 背景：用户的问题
+
+> "对于转换的 cpp，转换时就可以确定类型宽度，但对于 runtime，是否依然需要一个
+> f2c_int/f2c_real/f2c_complex/f2c_bool 来自动根据预编译来切换宽度？"
+
+**结论：不需要，且不应有。** 三条理由：
+
+1. **它是类型别名** → `f(f2c_int)` 与 `f(f2c_i8)` 成为**重定义**；重载集照样翻倍，
+   只是把翻倍藏起来（本轮就撞上 `pow(f2c_i8,int)` vs `pow(f2c_i8,f2c_i4)`）。
+2. **ODR**：deepf2c 支持 per-file flags（D6），同一头文件在不同 TU 含义不同 →
+   ill-formed，链接期未定义行为。
+3. **把生成代码重新绑回配置**——正是本轮拆掉的东西。
+
+**正确做法**：
+- 宽度**可推导** → 模板（消除翻倍的唯一手段）；
+- Fortran **语义固定结果 kind**（`LEN`/`FLOOR`/`CEILING`/`NINT`/位运算/PARAMETER 折叠）
+  → **调用点显式写出宽度**，由**生成器**提供（它知道 `ctx.int_width/real_width`），
+  例如 `f2c::floor<f2c_i8>(x)`。
+
+### 8.2 为什么删掉别名会引发大范围失败
+
+旧架构下 `-i8` 时 `f2c_integer` **就是** `int64_t`，于是：
+- 所有按 `f2c_integer` 写的 runtime 重载**自动**成为 8 字节版本；
+- `INTEGER*8` 与默认 INTEGER 是**同一类型** → 混宽调用**不可能出现**。
+
+别名一直在**掩盖整个重载集缺口**。所以这不是零星 bug，是系统性工程。
+
+### 8.3 本轮修复清单（全部由显式宽度暴露）
+
+**A. 我自己引入的**（4 类）：漏 `import`（3 处）、`_nest_slice_loops` 用了没有的
+`ctx`、`{w}` 占位符泄漏进生成代码、`f2c_arg` 对 prvalue 的**错误归因**（见 8.4）。
+
+**B. runtime 重载集缺口**：`iadd/isub/imul/pow` 混宽；`real/abs/nint/dble/ifix/
+max/min/max0/min0/mod/modulo` 的 8 字节形式；`any/all/count` 的 `f2c_l8`；
+`cshift/pack/unpack` 的默认 kind 参数；`vector_subscript` 的 i8 索引；
+`common_ref<f2c_l8>` 逻辑运算；`bit_*`/`ishft` 模板化；`floor/ceiling`/`LEN`/
+`NINT`/`ICHAR`/`INDEX`/`LEN_TRIM`/`SIZE`/`COUNT`/`MAXLOC`/`MINLOC`/`IARGC`/
+`IDNINT` 的结果宽度。
+
+**C. 宽度静默截断**（最隐蔽）：
+- `iostat_var::assign` 缺 8 字节分支 → **IOSTAT 静默不写**，读回初始值 0
+  （11 个 i8 DIFF 的根因：`open_status` 报 0 而 Fortran 报 2/17）；
+- `idate` / `itime` 硬编码 `f2c_i4*` → i8 下每元素只写 4 字节，高半为 0；
+- `date_and_time` 的 VALUES 数组同类；
+- PARAMETER 里的位运算按**字面量**宽度折叠（`NOT(0)` 得 2^31-1 而非 2^63-1）；
+- 泛型接口与**定义赋值**的匹配器把 REAL 字面量硬编码成 `f2c_r4` →
+  `-i8` 下选不中特定过程，**定义赋值被静默丢弃**（`v = r` 不调用 `vec_assign_real`）。
+
+**D. 既有 bug（非本轮引入，但被显式宽度暴露）**：
+- `_sync_common_layout` 的调用**写在属性循环内、INTENT 分支之后** → 无属性的
+  声明永远到不了它。`COMMON /X/ A(100)` 后跟 `character*4 A` 时成员类型永远
+  停在隐含 INTEGER。i4 下 `arr<int>` 靠指针→int 转换**吞掉字符串初始化**，
+  错得无声；i8 下才编译失败（`hollerith_repeat`）。
+
+### 8.4 一次错误的归因（教训）
+
+`gap_module_char_array_len_arg` 的 SIGSEGV，我**先**归因于 `f2c_arg` 对 prvalue
+取址悬垂，并加了"轮转槽"——**两处都错**：
+
+- 绑定到引用参数的临时量**生存到完整表达式结束**，而完整表达式就是这次调用，
+  所以 `&val` 在调用期间**始终有效**；
+- 轮转槽把 `FIB(15)` 从 610 变成 **26**（按类型的槽被同语句的下一个 prvalue、
+  以及**递归重入**复用），**比原 bug 更糟**——1 个崩溃换成 38 个静默错值 DIFF。
+
+真因是 **`LEN` 返回 `f2c_i4`**：Fortran 的 `LEN` 返回默认 INTEGER（i8 下 8 字节），
+4 字节对象交给 `void*` 哑元后高半是栈垃圾 → 巨型元素长度 → memset 越界。
+
+**教训**：疑似生命周期问题必须先写**直接 micro-repro**；以及"runtime 侧的槽
+永远不是这类问题的答案"（已写进 `f2c_arg` 注释）。
+
+### 8.5 验收
+
+- **runtime 零配置宏**：不带任何 `-D` 可编译；带旧宏（`F2C_INTEGER_IS_I8` /
+  `F2C_REAL_IS_DOUBLE`）也无害（已实测 4 种配置）。
+- 生成代码里的类型名恒为显式宽度（`-i4 → f2c_i4`、`-i8 → f2c_i8`，实测）。
+- 单测 1059 passed。
+- e2e：CPP_BUILD_FAIL **1248 → 0**，PASS **1163 → 1510**。

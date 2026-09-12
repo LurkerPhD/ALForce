@@ -106,6 +106,12 @@ def _fold_param_extents_in_decl(decl, param_values):
     """A CppVarDecl whose array TYPE names unit-scoped PARAMETERs, folded.
 
     Returns *decl* unchanged when its type has no extents to fold.
+
+    A ``dataclasses.replace`` failure is not swallowed: the declaration is
+    being hoisted to FILE scope, where a unit-scoped PARAMETER name does not
+    exist, so returning the unfolded declaration would emit an object that
+    cannot compile.  Let the error surface with its own context instead
+    (audit round 19 finding 19-6).
     """
     _t = getattr(decl, 'type', None)
     if _t is None:
@@ -116,8 +122,10 @@ def _fold_param_extents_in_decl(decl, param_values):
     from dataclasses import replace as _replace
     try:
         return _replace(decl, type=_new)
-    except Exception:
-        return decl
+    except Exception as e:
+        raise PipelineError(
+            f"cannot fold PARAMETER extents into the type of '{decl.name}' "
+            f"while hoisting it to file scope: {e}") from e
 
 
 def _fold_param_type_extents(cpp_type, param_values):
@@ -226,7 +234,7 @@ def _is_literal_constant_text(text: str) -> bool:
     return bool(_CONSTEXPR_LITERAL_RE.match(s))
 from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
 from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
-from src.pipeline_utils import try_int as _try_int
+from src.pipeline_utils import try_int as _try_int, PipelineError
 
 # ── New lowering modules ──
 from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str

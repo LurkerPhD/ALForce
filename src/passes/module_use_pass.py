@@ -1271,7 +1271,16 @@ class ModuleUsePass(Pass):
                         lexer = FortranLexer(text, path,
                                              free_format=is_free_format(path))
                         units = FortranParser(lexer.tokenize(), path).parse()
-                    except Exception:
+                    except Exception as e:
+                        # The candidate never enters ``module_sources``, so
+                        # every USE of it degrades to "no type info".  Report
+                        # it, like the sibling ``_scan_external_module`` does
+                        # for the single-file path (W043) — a silent skip here
+                        # hides a module behind an unrelated parse failure.
+                        self._dc.warning(
+                            "W043", f"could not parse module source "
+                                    f"'{path}' — its exports degrade to no "
+                                    f"type info ({e})")
                         continue
                     parsed[path] = units
                     # MODULE units ONLY: a SUBROUTINE/FUNCTION/PROGRAM unit

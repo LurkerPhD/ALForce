@@ -260,6 +260,18 @@ class ExprTypeResolutionPass(Pass):
             # scoped symbol table.  Hosts see the same USE imports via host
             # association, so the whole host chain is probed (chain from the
             # symbol table's authoritative record).
+            #
+            # This map is keyed by the LOCAL spelling, i.e. the name that
+            # appears in the using unit's source — NOT the original module
+            # name (``external_module_var_info`` documents the same
+            # convention and ``hir_validation`` probes it the same way).  For
+            # an aliased import (``use m, only: n => long_name``) the alias
+            # above has already rewritten ``low`` to ``long_name`` for the
+            # SYMBOL lookup, so probe THIS map with the pre-alias spelling:
+            # keying by the original name misses the entry and leaves the
+            # expression untyped (H008), which is how
+            # gap_write_unit_module_alias failed.  ``local`` is the parameter
+            # that record captured — ``unit_out``, spelling of the USE site.
             ext = {}
             for key in ([getattr(self, '_current_key', None)]
                         + [(getattr(self, '_current_key', (None, None))[0],
@@ -267,7 +279,7 @@ class ExprTypeResolutionPass(Pass):
                                 self._current_unit)]):
                 ext = {**ext, **(self._ctx.external_module_use or {}).get(
                     key, {})}
-            info = ext.get(low)
+            info = ext.get((name or "").lower())
             if info is not None:
                 t = info.get("cpp_type")
                 if t is not None:

@@ -106,16 +106,17 @@ inline f2c_i8 modulo_int(f2c_i8 a, f2c_i8 b) {
 
 // ── NINT(x [, KIND]) — nearest integer (ties away from zero) ──
 
-inline f2c_i4 nint(f2c_r4 a)    { return (f2c_i4)(a >= 0 ? a + 0.5f : a - 0.5f); }
-// NINT is the default INTEGER kind, which is 8 bytes under -i8.
-inline f2c_i8 nint64(f2c_r8 a)  { return static_cast<f2c_i8>(a >= 0 ? a + 0.5 : a - 0.5); }
-inline f2c_i4 nint_double(f2c_r8 a) { return (f2c_i4)(a >= 0 ? a + 0.5 : a - 0.5); }
+// NINT returns the DEFAULT integer kind — 8 bytes under -i8 — so the result
+// type is a template parameter the generator names (`f2c::nint<f2c_i8>(x)`),
+// exactly as for FLOOR/CEILING/LEN.  A fixed f2c_i4 left the caller's high
+// half undefined wherever the value crosses an ABI `void*` boundary.
+template<typename R = f2c_i4, typename X>
+inline R nint(X a) { return static_cast<R>(a >= 0 ? a + 0.5 : a - 0.5); }
 // NINT(x, KIND) — the KIND selector only chooses INTEGER(KIND); the runtime
 // integer type already matches the file's default INTEGER kind, so accept
-// (and ignore) the selector the way REAL(A, KIND) does.  This keeps the
-// generated call shape identical to the Fortran source.
-inline f2c_i4 nint(f2c_r4 a, int)        { return nint(a); }
-inline f2c_i4 nint(f2c_r8 a, int)      { return nint_double(a); }
+// (and ignore) the selector the way REAL(A, KIND) does.
+template<typename R = f2c_i4, typename X>
+inline R nint(X a, int) { return nint<R>(a); }
 
 // ── AINT(x [, kind]) — truncation toward zero (returns real) ──
 
@@ -410,11 +411,15 @@ inline f2c_c16 tanh(const f2c_c16& z) { return ctanh(z); }
 
 inline f2c_r4    float_int(f2c_i4 i)   { return static_cast<f2c_r4>(i); }
 inline f2c_r8    float_int(f2c_i8 i)   { return static_cast<f2c_r8>(i); }
-inline f2c_i4 ifix(f2c_r4 a)            { return static_cast<f2c_i4>(a); }
-inline f2c_i4 idint(f2c_r8 a)         { return static_cast<f2c_i4>(a); }
+template<typename R = f2c_i4>
+inline R ifix(f2c_r4 a) { return static_cast<R>(a); }
+template<typename R = f2c_i4>
+inline R idint(f2c_r8 a) { return static_cast<R>(a); }
 inline f2c_r4    sngl(f2c_r8 a)          { return static_cast<f2c_r4>(a); }
-inline f2c_i4 int_real(f2c_r4 a)        { return static_cast<f2c_i4>(a); }
-inline f2c_i4 int_double(f2c_r8 a)    { return static_cast<f2c_i4>(a); }
+template<typename R = f2c_i4>
+inline R int_real(f2c_r4 a) { return static_cast<R>(a); }
+template<typename R = f2c_i4>
+inline R int_double(f2c_r8 a) { return static_cast<R>(a); }
 
 // ── Complex math (CEXP, CCOS, CSIN, CLOG, CSQRT) ────────────
 // These use std::complex<double> for the actual math, then convert back.

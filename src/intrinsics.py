@@ -137,7 +137,9 @@ FORTRAN_INTRINSIC_TO_C = {
     "DINT":   "std::trunc",
     "ANINT":  "f2c::anint",
     "DNINT":  "f2c::anint",
-    "NINT":   "f2c::nint",
+    # NINT returns the DEFAULT integer kind, like FLOOR/CEILING/LEN: the
+    # result appears nowhere in the arguments, so the caller names the width.
+    "NINT":   "f2c::nint<f2c_i{w}>",
     "IDNINT": "f2c::nint",
     # LEN returns the DEFAULT integer kind — 8 bytes under -i8 — and the
     # result appears nowhere in the argument list, so the caller (which knows

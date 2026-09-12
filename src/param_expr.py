@@ -64,7 +64,7 @@ def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
     if isinstance(expr, HirUnaryOp):
         return _resolve_unary(expr, param_values)
     if isinstance(expr, HirFunctionCall):
-        return _resolve_call(expr, param_values)
+        return _resolve_call(expr, param_values, target_cpp_type)
     if isinstance(expr, HirArrayConstructor):
         return _resolve_array_constructor(expr, param_values)
     return None
@@ -291,7 +291,20 @@ def _resolve_unary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str
     return None
 
 
-def _resolve_call(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+# Bit operations whose C++ runtime helper is TEMPLATED on the operand type
+# (see common.h).  In a constant expression the operand is often a bare
+# literal, so deduction picks `int` and the fold happens at 32 bits —
+# `NOT(0)` then `ISHFT(...,1)`/`ISHFT(...,-1)` yielded 2**31-1 where the
+# declared INTEGER(8) gives 2**63-1.  These are rendered with the DECLARED
+# type as an explicit template argument.
+_BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
+                    "XOR": "bit_xor", "IAND": "bit_iand", "IOR": "bit_ior",
+                    "IEOR": "bit_ieor", "ISHFT": "ishft", "BTEST": "btest",
+                    "IBCLR": "ibclr", "IBSET": "ibset"}
+
+
+def _resolve_call(expr, param_values: Optional[Dict[str, str]],
+                  target_cpp_type: Optional[Any] = None) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
     # SELECTED_REAL_KIND / SELECTED_INT_KIND: compile-time kind-selection
@@ -319,6 +332,13 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]
         if inner_str is None:
             return None
         raw_args.append(inner_str)
+    if name in _BITOP_TEMPLATED and target_cpp_type is not None:
+        tn = getattr(target_cpp_type, 'name', '') or ''
+        if tn:
+            # `f2c::ishft<f2c_i8>(...)` — pin the operand type so the fold
+            # is performed at the declared width, not the literal's.
+            base = c_name.rsplit('::', 1)[-1]
+            return (f"f2c::{base}<{tn}>({', '.join(raw_args)})")
     return f"{c_name}({', '.join(raw_args)})"
 
 

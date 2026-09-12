@@ -2113,16 +2113,20 @@ inline void date_and_time(f2c::fstring<ND>& date, f2c::fstring<NT>& time,
 // returns the 2-digit year.  Generated code defines F2C_COMPILER_*,
 // so branch on it exactly like io.h / stop.h do for other compiler
 // differences.
-inline void idate(void* m) {
+// IDATE(m) fills m(1:3) with day, month, year.  The element type is the
+// DECLARED integer kind — 8 bytes under -i8 — so the array is templated
+// rather than cast to f2c_i4 (which wrote 4 of every 8 bytes and left the
+// high halves zero, so DATE(3) read 26*2^32 >> ... instead of the year).
+template<typename T>
+inline void idate(T* arr) {
     std::time_t now = std::time(nullptr);
     std::tm* tm = std::localtime(&now);
-    auto* arr = static_cast<f2c_i4*>(m);
-    arr[0] = static_cast<f2c_i4>(tm->tm_mday);       // day (1-31)
-    arr[1] = static_cast<f2c_i4>(tm->tm_mon + 1);   // month (1-12)
+    arr[0] = static_cast<T>(tm->tm_mday);       // day (1-31)
+    arr[1] = static_cast<T>(tm->tm_mon + 1);    // month (1-12)
 #ifdef F2C_COMPILER_GFORTRAN
-    arr[2] = static_cast<f2c_i4>(tm->tm_year + 1900); // year (full, 4 digits)
+    arr[2] = static_cast<T>(tm->tm_year + 1900); // year (full, 4 digits)
 #else
-    arr[2] = static_cast<f2c_i4>((tm->tm_year + 1900) % 100); // year (2-digit)
+    arr[2] = static_cast<T>((tm->tm_year + 1900) % 100); // year (2-digit)
 #endif
 }
 

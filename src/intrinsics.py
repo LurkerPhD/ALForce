@@ -159,7 +159,12 @@ FORTRAN_INTRINSIC_TO_C = {
     "DATAN":  "std::atan",
     "DATAN2": "f2c::atan2_double",
     "CEILING": "f2c::ceiling",
-    "FLOOR":   "f2c::floor",
+    # FLOOR/CEILING return the DEFAULT integer kind, so the result width is
+    # the file's INTEGER width — resolved by the consumer (see
+    # runtime_name), which knows it; the return type appears nowhere in the
+    # arguments, so it cannot be deduced.
+    "FLOOR":   "f2c::floor<f2c_i{w}>",
+    "CEILING": "f2c::ceiling<f2c_i{w}>",
     "AND":         "f2c::bit_and",
     "OR":          "f2c::bit_or",
     "XOR":         "f2c::bit_xor",

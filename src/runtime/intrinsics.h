@@ -276,7 +276,9 @@ inline f2c_r8 dreal(const f2c_c16& z)        { return z.r; }
 
 // ── CEILING / FLOOR — integer-returning ───────────────────────
 
-inline f2c_i4 ceiling(f2c_r4 x)   { return static_cast<f2c_i4>(std::ceil(x)); }
+// CEILING returns the DEFAULT integer kind, like FLOOR — see its note.
+template<typename R, typename X>
+inline R ceiling(X x) { return static_cast<R>(std::ceil(static_cast<double>(x))); }
 
 // gfortran's FLOOR emits truncation (cvttsd2si) followed by a decrement
 // when the comparison "x < (double)t" is taken; comisd reports unordered
@@ -287,14 +289,20 @@ inline f2c_i4 ceiling(f2c_r4 x)   { return static_cast<f2c_i4>(std::ceil(x)); }
 // plain cast yields.  `!(x >= t)` is the C++ spelling of that unordered
 // comparison (`x < t` alone is false for NaN).  ifort leaves every
 // non-finite input at INT_MIN — exactly what the #else branch produces.
-inline f2c_i4 floor(f2c_r4 x) {
+// FLOOR returns the DEFAULT integer kind — 8 bytes under -i8 — so the
+// result width must follow the caller's INTEGER, not a fixed f2c_i4.  The
+// gfortran branch stays as written (a NaN's cast lands on the largest
+// integer, and `!(x >= t)` detects the overshoot); the template only moves
+// it to the right width, and `R` is that width.
+template<typename R, typename X>
+inline R floor(X x) {
 #ifdef F2C_COMPILER_GFORTRAN
-    f2c_i4 t = static_cast<f2c_i4>(x);
-    if (!(x >= static_cast<f2c_r4>(t)))
-        t = static_cast<f2c_i4>(static_cast<std::uint64_t>(t) - 1);
+    R t = static_cast<R>(x);
+    if (!(x >= static_cast<X>(t)))
+        t = static_cast<R>(static_cast<typename std::make_unsigned<R>::type>(t) - 1);
     return t;
 #else
-    return static_cast<f2c_i4>(std::floor(x));
+    return static_cast<R>(std::floor(static_cast<double>(x)));
 #endif
 }
 

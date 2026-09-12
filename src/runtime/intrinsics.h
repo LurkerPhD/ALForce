@@ -647,6 +647,12 @@ inline f2c_r8 pow(f2c_r8 x, f2c_r4 y) {
     return std::pow(x, static_cast<f2c_r8>(y));
 }
 
+// An INTEGER base with a REAL exponent: under -i8 a real literal is f2c_r8,
+// and int -> f2c_r4 / int -> f2c_r8 are equally ranked, so `pow(2, v)` was
+// ambiguous (power_2).
+inline f2c_r8 pow(int x, f2c_r8 y) {
+    return std::pow(static_cast<f2c_r8>(x), y);
+}
 inline f2c_r4 pow(int x, f2c_r4 y) {
     return static_cast<f2c_r4>(std::pow(static_cast<f2c_r4>(x), y));
 }
@@ -858,6 +864,16 @@ inline void random_number(f2c_r4& r) {
     static thread_local std::mt19937_64 _rng_64{std::random_device{}()};
     static thread_local std::uniform_real_distribution<f2c_r4> _dist{0.0, 1.0};
     r = _dist(_rng_64);
+}
+
+// RANDOM_NUMBER into any real kind: the argument is the file's default REAL,
+// 8 bytes under -r8, which the f2c_r4 form cannot bind.
+template<typename R,
+         typename std::enable_if<!std::is_same<R, f2c_r4>::value, int>::type = 0>
+inline void random_number(R& r) {
+    f2c_r4 t;
+    random_number(t);
+    r = static_cast<R>(t);
 }
 
 // ETIME — gfortran extension, returns user+system CPU time

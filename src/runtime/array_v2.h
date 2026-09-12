@@ -208,7 +208,7 @@ struct arr {
         _data.resize(s);
         _p = _data.data();
         _lb.fill(1);
-        _data.setConstant(fill_val);
+        std::fill(_data.begin(), _data.end(), fill_val);
     }
     template<typename U = T, std::enable_if_t<!_is_eigen_type_v<U> && N == 1, int> = 0>
     arr(int d1, const U& fill_val) : _dims{d1} {
@@ -403,7 +403,7 @@ struct arr {
     template<typename U = T, std::enable_if_t<_is_eigen_type_v<U>, int> = 0>
     void operator=(U val) {
         if (_is_view()) { for (int i = 0; i < capacity(); i++) _view_ptr[i] = val; }
-        else { _data.setConstant(val); }
+        else { std::fill(_data.begin(), _data.end(), val); }
     }
     // Non-arithmetic scalar assignment (e.g. f2c::fstring<N>).
     // Array-shaped operands (any type exposing to_arr(), e.g. a

@@ -159,6 +159,15 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift) {
     return cshift(a, shift, 1);
 }
 
+// A shift count carrying the file's default INTEGER width (f2c_i8 under -i8)
+// or a plain literal: the fixed i4 form accepts neither by deduction.
+template<typename T, int N, typename S,
+         typename std::enable_if<std::is_integral<S>::value &&
+                                 !std::is_same<S, f2c_i4>::value, int>::type = 0>
+inline arr<T, N> cshift(const arr<T, N>& a, S shift) {
+    return cshift(a, static_cast<f2c_i4>(shift));
+}
+
 // Multi-dimensional CSHIFT along ``dim`` (Fortran allows any rank): the
 // ``dim``-coordinate of every element is shifted by the scalar ``shift``,
 // wrapping around the dimension's extent.  Implemented generically over N
@@ -191,6 +200,14 @@ inline arr<T, N> cshift(const arr<T, N>& a, f2c_i4 shift, int dim) {
         r._data.data()[lin] = src[src_off];
     }
     return r;
+}
+
+// Same widening for the DIM form.
+template<typename T, int N, typename S,
+         typename std::enable_if<std::is_integral<S>::value &&
+                                 !std::is_same<S, f2c_i4>::value, int>::type = 0>
+inline arr<T, N> cshift(const arr<T, N>& a, S shift, int dim) {
+    return cshift(a, static_cast<f2c_i4>(shift), dim);
 }
 
 // CSHIFT with a per-slice shift array: SHIFT is a 1-D array whose length
@@ -235,6 +252,17 @@ inline arr<T, N> cshift(const arr<T, N>& a, const arr<f2c_i4, 1>& shift,
     return r;
 }
 
+template<typename T, int N, typename I,
+         typename std::enable_if<!std::is_same<I, f2c_i4>::value, int>::type = 0>
+inline arr<T, N> cshift(const arr<T, N>& a, const arr<I, 1>& shift, int dim) {
+    arr<f2c_i4, 1> s4;
+    s4._dims = shift.dims(); s4._lb = shift._lb;
+    s4._data.resize((int)shift.capacity()); s4._p = s4._data.data();
+    for (long long i = 0; i < (long long)shift.capacity(); ++i)
+        s4._data.data()[i] = static_cast<f2c_i4>(shift.data()[i]);
+    return cshift(a, s4, dim);
+}
+
 // ── EOSHIFT (end-off shift) ─────────────────────────────────────
 // No-DIM form (Fortran default DIM=1): legal for any rank.
 template<typename T, int N>
@@ -257,7 +285,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, f2c_i4 shift, int dim,
     int n = a._dims[d];
     if (n <= 0) return r;
     if constexpr (std::is_arithmetic_v<T>)
-        r._data.setConstant(static_cast<T>(boundary));
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
     else
         std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
     long long stride[N]; stride[0] = 1;
@@ -298,7 +326,7 @@ inline arr<T, N> eoshift(const arr<T, N>& a, const arr<f2c_i4, 1>& shift,
     int n = a._dims[d];
     if (n <= 0) return r;
     if constexpr (std::is_arithmetic_v<T>)
-        r._data.setConstant(static_cast<T>(boundary));
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
     else
         std::fill(r._data.begin(), r._data.end(), static_cast<T>(boundary));
     long long stride[N]; stride[0] = 1;
@@ -350,25 +378,51 @@ inline arr<T, 1> pack(const arr<T, N>& a, const arr<f2c_l4, N>& mask) {
     return r;
 }
 
+// The mask carries the file's default LOGICAL kind — f2c_l4, or f2c_l8 under
+// -i8 — so a f2c_l8 mask must reach the same implementation.
+template<typename T, int N, typename L,
+         typename std::enable_if<!std::is_same<L, f2c_l4>::value, int>::type = 0>
+inline arr<T, 1> pack(const arr<T, N>& a, const arr<L, N>& mask) {
+    arr<f2c_l4, N> m;
+    m._dims = mask.dims(); m._lb = mask._lb;
+    m._data.resize((int)mask.capacity()); m._p = m._data.data();
+    for (long long i = 0; i < (long long)mask.capacity(); ++i)
+        m._data.data()[i] = f2c_l4(mask.data()[i] ? -1 : 0);
+    return pack(a, m);
+}
+
 // ── UNPACK (scatter with fill) ─────────────────────────────────
 // Multi-dimensional UNPACK: result has the mask's shape; the 1-D ``vec``
 // elements land in the mask-true positions (column-major order), all other
 // positions are filled with ``fill_val``.  Generic over N.
-template<typename T, typename S, int N,
+template<typename T, typename S, int N, typename L,
          std::enable_if_t<std::is_arithmetic_v<S>, int> = 0>
-inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<f2c_l4, N>& mask,
+inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask,
                         S fill_val) {
     T fill = static_cast<T>(fill_val);
     long long nm = mask.capacity();
     arr<T, N> r; r._dims = mask.dims(); r._lb = mask._lb;
     r._data.resize((int)nm); r._p = r._data.data();
-    if constexpr (std::is_arithmetic_v<T>) r._data.setConstant(fill);
-    else std::fill(r._data.begin(), r._data.end(), fill);
+    std::fill(r._data.begin(), r._data.end(), fill);
     const auto* md = mask.data();
     const T* vd = vec._is_view() ? vec._view_ptr : vec._data.data();
     f2c_i4 j = 0;
     for (long long i = 0; i < nm; i++) if (md[i]) r._data.data()[i] = vd[j++];
     return r;
+}
+
+// The mask carries the file's default LOGICAL kind — f2c_l4, or f2c_l8 under
+// -i8 — so a f2c_l8 mask must reach the same implementation.
+template<typename T, int N, typename L,
+         typename std::enable_if<!std::is_same<L, f2c_l4>::value, int>::type = 0>
+inline arr<T, N> unpack(const arr<T, 1>& vec, const arr<L, N>& mask,
+                        const arr<T, 1>& field) {
+    arr<f2c_l4, N> m;
+    m._dims = mask.dims(); m._lb = mask._lb;
+    m._data.resize((int)mask.capacity()); m._p = m._data.data();
+    for (long long i = 0; i < (long long)mask.capacity(); ++i)
+        m._data.data()[i] = f2c_l4(mask.data()[i] ? -1 : 0);
+    return unpack(vec, m, field);
 }
 
 // ── POW (element-wise power for arrays) ──────────────────────
@@ -418,7 +472,7 @@ inline arr<T, R> _reshape_r(const arr<T, 1>& source,
     r._lb.fill(1);
     r._data.resize((int)total); r._p = r._data.data();
     if constexpr (std::is_arithmetic_v<T>)
-        r._data.setConstant(static_cast<T>(pad));
+        std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
     else
         std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad));
     const T* sd = source._is_view() ? source._view_ptr : source._data.data();
@@ -550,7 +604,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
         if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
         auto it = shape.begin();
         int nr = *it++, nc = *it++;
-        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(pad_val); r._p = r._data.data();
+        arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); std::fill(r._data.begin(), r._data.end(), pad_val); r._p = r._data.data();
         int m = source.capacity();
         for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : pad_val;
         return r;
@@ -582,7 +636,7 @@ inline arr<T, 2> reshape(const arr<T, 1>& source, std::initializer_list<int> sha
     if (shape.size() < 2) return arr<T, 2>(source.data(), {1, 1});
     auto it = shape.begin();
     int nr = *it++, nc = *it++;
-    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); r._data.setConstant(static_cast<T>(pad)); r._p = r._data.data();
+    arr<T, 2> r; r._dims = {nr, nc}; r._data.resize(nr * nc); std::fill(r._data.begin(), r._data.end(), static_cast<T>(pad)); r._p = r._data.data();
     int m = source.capacity();
     for (int i = 0; i < nr * nc; i++) r._data[i] = (i < m) ? source.data()[i] : static_cast<T>(pad);
     return r;

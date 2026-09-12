@@ -2315,6 +2315,27 @@ inline read_builder read(int unit, const f2c::arr<f2c_i4, N>& fmt_arr) {
     return read_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
 
+// A Hollerith format array whose element type is the file's DEFAULT INTEGER
+// (f2c_i8 under -i8): read the element's bytes and stop at the terminator,
+// exactly as the WRITE-side decoder does, then delegate.
+template<typename E, int N,
+         typename std::enable_if<!std::is_same<E, f2c_i4>::value, int>::type = 0>
+inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
+    std::string buf;
+    int cap = fmt_arr.capacity();
+    for (int ai = 0; ai < cap; ++ai) {
+        unsigned char raw[sizeof(E)];
+        E e = fmt_arr[ai];
+        std::memcpy(raw, &e, sizeof(E));
+        for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
+            char c = static_cast<char>(raw[bi]);
+            if (c == '\0') break;
+            buf.push_back(c);
+        }
+    }
+    return read(unit, buf.c_str());
+}
+
 // ── Hollerith format from fixed_arr<f2c_i4> (SAVE-local format arr) ──
 template<int N>
 inline read_builder read(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {

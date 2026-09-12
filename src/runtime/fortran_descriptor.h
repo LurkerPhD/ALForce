@@ -980,9 +980,9 @@ inline f2c_i4 size(const fortran_array<T, Rank>& a, int dim = 0) {
 // f2c::len(const arr<fstring<N>, ND>&) in fortran_string.h (audit
 // 3.14/3.14a: mirror every operation on BOTH array types;
 // gap_module_alloc_char_array_len).
-template <size_t N, int Rank>
-inline f2c_i4 len(const fortran_array<fstring<N>, Rank>&) {
-    return static_cast<f2c_i4>(N);
+template <typename R = f2c_i4, size_t N, int Rank>
+inline R len(const fortran_array<fstring<N>, Rank>&) {
+    return static_cast<R>(N);
 }
 
 // ── Unary minus over a native-Fortran array descriptor ──

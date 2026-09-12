@@ -140,7 +140,7 @@ FORTRAN_INTRINSIC_TO_C = {
     # NINT returns the DEFAULT integer kind, like FLOOR/CEILING/LEN: the
     # result appears nowhere in the arguments, so the caller names the width.
     "NINT":   "f2c::nint<f2c_i{w}>",
-    "IDNINT": "f2c::nint",
+    "IDNINT": "f2c::nint<f2c_i{w}>",
     # LEN returns the DEFAULT integer kind — 8 bytes under -i8 — and the
     # result appears nowhere in the argument list, so the caller (which knows
     # the file's width) names it explicitly.  A 4-byte result handed to a
@@ -164,7 +164,6 @@ FORTRAN_INTRINSIC_TO_C = {
     "DASIN":  "std::asin",
     "DATAN":  "std::atan",
     "DATAN2": "f2c::atan2_double",
-    "CEILING": "f2c::ceiling",
     # FLOOR/CEILING return the DEFAULT integer kind, so the result width is
     # the file's INTEGER width — resolved by the consumer (see
     # runtime_name), which knows it; the return type appears nowhere in the

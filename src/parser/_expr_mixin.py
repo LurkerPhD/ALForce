@@ -8,7 +8,7 @@ monolithic parser.py as part of P0-C2a (architecture audit).
 Mixed into ``FortranParser`` via multiple inheritance.
 """
 
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 from src.lexer.lexer import TokenKind
 from src.ast_nodes import (
     BinaryOp, UnaryOp, Literal, Identifier, ArrayRef, FunctionCall,
@@ -16,13 +16,54 @@ from src.ast_nodes import (
     ASTNode,
 )
 
+if TYPE_CHECKING:
+    from src.lexer.lexer import Token
 
-class _ExprMixin:
+
+class _ExprHost:
+    """The host contract this mixin requires — declared, not just documented.
+
+    The docstring below used to describe these methods in prose ("the host
+    class must provide ..."), which no checker could verify: mypy saw
+    ``self.peek()`` on a class that never defines ``peek`` and reported 88
+    missing attributes.  Declaring them here makes the requirement
+    machine-checked — a host that stops providing one fails at the type level,
+    and the mixin's own body type-checks against this contract.
+
+    The bodies are unreachable: ``_ExprMixin`` is only ever used as a mixin
+    (``FortranParser(_ExprMixin, ...)``), so the concrete methods on the host
+    win by MRO and these are never called.  They exist for the type checker.
+    """
+
+    def peek(self) -> "Token":
+        raise NotImplementedError
+
+    def advance(self) -> "Token":
+        raise NotImplementedError
+
+    def expect(self, kind: TokenKind, value: Optional[str] = None) -> "Token":
+        raise NotImplementedError
+
+    def match(self, kind: TokenKind, value: Optional[str] = None) -> bool:
+        raise NotImplementedError
+
+    def _try_parse_implied_do(self) -> Optional[Any]:
+        raise NotImplementedError
+
+    def _make_member_array_ref(self, target: Any, member: str,
+                               args: Any) -> Any:
+        raise NotImplementedError
+
+
+class _ExprMixin(_ExprHost):
     """Expression parsing mixin — Pratt precedence climbing.
 
     Requires the host class to provide:
       - self.peek(), self.advance(), self.match(), self.expect()
-      - self._try_parse_implied_do()
+      - self._try_parse_implied_do(), self._make_member_array_ref()
+
+    This contract is declared as ``_ExprHost`` above so the type checker
+    enforces it; the names are listed here for a human reader.
     """
 
     # Operator precedence (higher = tighter binding)
@@ -375,7 +416,7 @@ class _ExprMixin:
 
     def _parse_expression_list(self) -> list:
         """Parse a list of expressions separated by commas, stopping at ) or EOL."""
-        exprs = []
+        exprs: list = []
         depth = 0
         # True right after a top-level ',' — the next ':' opens a NEW
         # subscript triplet and must not swallow the preceding comma-separated

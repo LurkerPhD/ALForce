@@ -686,18 +686,29 @@ class ModuleUsePass(Pass):
         # (the historical search order, first-wins: the converted units' own
         # trees, then their parents for a module in a SIBLING directory).
         # Phase 2 runs ONCE over the union — deriving per tier would build the
-        # same shared context twice.
+        # same shared context twice.  It lowers only the closure of the
+        # referenced modules, never every indexed file: the index spans
+        # sibling directories, and lowering unrelated modules into one shared
+        # context lets their like-named variables collide in Path A's global
+        # scope (see _closure_sources).
         parsed: Dict[str, list] = {}
         module_sources: Dict[str, str] = {}
         for _roots in (unit_dirs, {os.path.dirname(d) for d in unit_dirs}):
             self._index_native_sources(_roots, converted_paths, parsed,
                                        module_sources)
-        native = self._derive_native_modules(
-            {p: u for p, u in parsed.items()
-             if p in set(module_sources.values())}, ctx)
+        native: Dict[str, Dict[str, Any]] = self._build_indexed(
+            ctx, parsed, module_sources, external_names)
 
         def _scan_cached(path, _ctx, warn=False):
-            return native.get(path) or self._scan_module_file(path, _ctx, warn)
+            # The closure is lowered up front; anything outside it is resolved
+            # on demand, one file at a time (a USE may name a module the
+            # closure walk did not reach).  That path cannot see another
+            # file's selectors, which is why the closure exists — but it is
+            # also the ONLY correct way to derive a file that shares no
+            # symbols with the converted units' closure.
+            if path not in native:
+                native[path] = self._scan_module_file(path, _ctx, warn)
+            return native[path]
 
         # ── Recursively resolve each external module's exports ──
         # A module's exported-variable set is its OWN declarations PLUS every
@@ -1263,7 +1274,64 @@ class ModuleUsePass(Pass):
                         if mname and mname not in module_sources:
                             module_sources[mname] = path
 
-    def _build_native_module_index(self, ctx, roots, converted_paths):
+    @staticmethod
+    def _closure_sources(parsed, module_sources, seeds):
+        """Files defining a module REACHABLE from *seeds* through USE.
+
+        Phase 2 lowers the closure rather than every indexed file, and that is
+        a CORRECTNESS requirement, not an optimization.  The index spans
+        sibling directories (a module may live beside the converted unit, not
+        under it), so "every indexed file" can be thousands of unrelated
+        modules; lowering them into one shared context makes them collide
+        through Path A's GLOBAL module-variable scope — first declaration wins,
+        so an unrelated module's like-named variable supplies the type for
+        this one's.  Observed: a scalar ``integer :: x`` derived as an
+        ``f2c_r8`` array of extent ``(0)-(0)+1`` because some other test tree
+        declares an array ``x``.
+
+        The closure is exactly the set whose symbols must be mutually visible
+        (a selector's value may live in a module the used module itself USEs),
+        and nothing else can influence the result.
+        """
+        from src.ast_nodes import NodeType as _NT
+
+        uses_of: Dict[str, list] = {}
+        for path, units in parsed.items():
+            for u in units:
+                if getattr(u, 'node_type', None) is not _NT.MODULE:
+                    continue
+                mname = (getattr(u, 'name', '') or '').lower()
+                if not mname:
+                    continue
+                targets = []
+                for st in getattr(u, 'body', []):
+                    if getattr(st, 'node_type', None) is not _NT.USE:
+                        continue
+                    t = (getattr(st, 'module_name', '') or '').lower()
+                    if t:
+                        targets.append(t)
+                uses_of.setdefault(mname, targets)
+
+        seen: Set[str] = set()
+        stack = [s for s in seeds if s in module_sources]
+        while stack:
+            m = stack.pop()
+            if m in seen:
+                continue
+            seen.add(m)
+            for t in uses_of.get(m, []):
+                if t in module_sources and t not in seen:
+                    stack.append(t)
+        return {module_sources[m] for m in seen}
+
+    def _build_indexed(self, ctx, parsed, module_sources, seeds):
+        """Derive the closure of *seeds* out of an already-indexed tree."""
+        wanted = self._closure_sources(parsed, module_sources, seeds)
+        return self._derive_native_modules(
+            {p: u for p, u in parsed.items() if p in wanted}, ctx)
+
+    def _build_native_module_index(self, ctx, roots, converted_paths,
+                                   seeds=None):
         """Both phases of the native-module index over one set of roots.
 
         A native module's facts are not independent of its neighbours, so the
@@ -1271,15 +1339,19 @@ class ModuleUsePass(Pass):
 
           Phase 1  parse every native source, recording which module each file
                    defines (``_index_native_sources``);
-          Phase 2  lower ALL of those files into ONE HIR context and run
-                   Path A's derivation chain over it
+          Phase 2  lower the sources REACHABLE from *seeds* into ONE HIR
+                   context and run Path A's derivation chain over it
                    (``_derive_native_modules``).
 
         One shared context is the point.  A selector's VALUE may live in
         another file (``mod_b`` says ``REAL(dp)`` and ``dp`` is declared in
         ``mod_kinds``), so a per-file derivation cannot resolve it — that was
         the D1 divergence, and the reason a bare ``ast_to_hir`` swap regressed
-        it.
+        it.  Restricting that context to the closure is equally essential; see
+        ``_closure_sources``.
+
+        ``seeds`` are the module names to derive; ``None`` derives every
+        indexed module (correct only when the roots are already narrow).
 
         Callers searching several tiers should call ``_index_native_sources``
         per tier and ``_derive_native_modules`` once on the union, rather than
@@ -1294,9 +1366,13 @@ class ModuleUsePass(Pass):
         module_sources: Dict[str, str] = {}
         self._index_native_sources(roots, converted_paths, parsed,
                                    module_sources)
+        if seeds is None:
+            wanted = set(module_sources.values())
+        else:
+            wanted = self._closure_sources(parsed, module_sources, seeds)
         return self._derive_native_modules(
-            {p: u for p, u in parsed.items()
-             if p in set(module_sources.values())}, ctx), module_sources
+            {p: u for p, u in parsed.items() if p in wanted},
+            ctx), module_sources
 
     def _derive_native_modules(self, parsed, ctx):
         """Lower every native source into ONE context and derive all modules."""

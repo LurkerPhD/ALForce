@@ -40,7 +40,8 @@ from src.type_mapping import (hollerith_type_name, hollerith_chars,
                               split_literal_kind_suffix)
 from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            complex_ctor_name, default_int_type_name,
-                           F2C_REAL_CTOR, F2C_INTEGER_CTOR)
+                           default_real_type_name, F2C_REAL_CTOR,
+                           F2C_INTEGER_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
 from src.hir.const_expr import eval_kind_constant
 
@@ -2967,7 +2968,7 @@ def _lower_func_ptr_call(name: str, args_with_len, ctx: LowerContext) -> CppExpr
     ptr_name = _pvn(_CppParam(name=name, type=CppFundamentalType("void", 0), is_void_ptr=True))
     # Determine return type from the function's declared type
     sym = ctx.global_symbols.get(name)
-    ret_type = F2C_REAL_NAME  # Fortran default real fallback
+    ret_type = default_real_type_name(ctx.real_width)  # F77 implicit REAL
     if sym and sym.cpp_type:
         ret_type = _emit_type_str(sym.cpp_type)
     return CppFunctionPtrCall(

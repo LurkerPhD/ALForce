@@ -22,16 +22,15 @@ from .log import Action, C, ts
 
 def _print_result(ctx, status: str, bench_elapsed: float, log_path: Path,
                   fail_details: str, bc: dict) -> None:
-    tag = status.lower()
     bench_tag = bc.format(status)
     if status == st.STATE_PASS:
-        log.action(f"build OK", action=Action.OK)
+        log.action("build OK", action=Action.OK)
         log.raw(f"    {ts(step_override=bench_elapsed)} benchmark {bench_tag}")
     elif status == st.STATE_BUILD:
         log.action(f"{st.color_status(status)}  log: {log_path}",
                    action=Action.INFO)
     else:
-        log.action(f"build OK", action=Action.OK)
+        log.action("build OK", action=Action.OK)
         log.raw(f"    {ts(step_override=bench_elapsed)} benchmark {bench_tag}  "
               f"diff: {ctx.build_curr / 'results'}/")
     log.action(f"验证结论: {st.color_status(status)} — {ctx.key}",
@@ -43,4 +42,4 @@ def _copy_curr_to_latest(ctx) -> None:
     if ctx.build_latest.exists():
         shutil.rmtree(ctx.build_latest)
     shutil.copytree(str(ctx.build_curr), str(ctx.build_latest), symlinks=True)
-    log.action(f"curr → latest 已同步", action=Action.BUILD)
+    log.action("curr → latest 已同步", action=Action.BUILD)

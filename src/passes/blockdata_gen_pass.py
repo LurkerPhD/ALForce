@@ -10,7 +10,7 @@ groups the BLOCK DATA entries and wraps the per-unit constructor functions
 from __future__ import annotations
 import os
 import re
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.blockdata import (
@@ -46,7 +46,9 @@ class BlockDataGenPass(Pass):
         return f"_f2c_blockdata_init_{index}"
 
     @staticmethod
-    def _group_units(inits) -> tuple:
+    def _group_units(inits: List[dict]) -> Tuple[Dict[Tuple[str, str],
+                                                      List[dict]],
+                                                List[Tuple[str, str]]]:
         """Group init entries by (unit, common) key preserving source order."""
         unit_entries: Dict[tuple, list] = {}
         entry_order: List[tuple] = []
@@ -60,7 +62,8 @@ class BlockDataGenPass(Pass):
         return unit_entries, entry_order
 
     @staticmethod
-    def _param_value_map(ctx: PassContext, source_file: str, file_id=None,
+    def _param_value_map(ctx: PassContext, source_file: str,
+                         file_id: Optional[str] = None,
                          unit_name: str = "") -> Dict[str, str]:
         """``name → rendered constant`` for the DECLARING unit's PARAMETERs.
 

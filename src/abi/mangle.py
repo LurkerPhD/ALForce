@@ -7,6 +7,7 @@ use ``AbiTarget`` directly (architecture audit M-5).
 """
 
 from functools import lru_cache
+from typing import List, Set
 
 from src.abi.target import DEFAULT_TARGET, CXX_KEYWORDS as _TK
 
@@ -24,7 +25,7 @@ def safe_ident(name: str) -> str:
     return DEFAULT_TARGET.safe_ident(name)
 
 
-def unique_suffix(base: str, used) -> str:
+def unique_suffix(base: str, used: Set[str]) -> str:
     """Disambiguate *base* against *used* by appending '_' until unique.
 
     The first candidate is ``base + "_"`` — the colliding name itself is
@@ -54,7 +55,8 @@ def abi_fwd_decl_name(name: str, module_name: str = "",
     return DEFAULT_TARGET.declared_symbol(name, module_name, is_bind_c)
 
 
-def compiler_header_macros(compiler: str, int_width: int = 4, real_width: int = 4) -> list:
+def compiler_header_macros(compiler: str, int_width: int = 4,
+                           real_width: int = 4) -> List[str]:
     """Return #define lines for compiler-specific macros.
 
     No type-width flags are emitted: the generator resolves every bare

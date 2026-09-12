@@ -7,7 +7,7 @@ raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Any, Set
+from typing import Dict, List, Optional, Any, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -16,7 +16,7 @@ from src.type_mapping import (
     TypeMappingFlags, fortran_rule_to_cpp_type, fortran_to_cpp_type,
 )
 from src.hir.nodes import (
-    HirDeclaration, HirLiteral,
+    HirDeclaration, HirLiteral, HirExpr, HirSymbol, HirStmt, HirUnit,
 )
 from src.hir.implicit import collect_implicit_rules
 from src.param_expr import resolve_hir_param_expr, seed_param_values_from_imports
@@ -77,10 +77,10 @@ class ParamCollectPass(Pass):
         ctx.param_values_by_unit = self._unit_param_values
         return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _scan_hir_unit(self, hu, result: list, flags: TypeMappingFlags,
-                        ctx: PassContext = None,
-                        seen_by_file: dict = None,
-                        host_name: str = None) -> None:
+    def _scan_hir_unit(self, hu: HirUnit, result: list, flags: TypeMappingFlags,
+                        ctx: Optional[PassContext] = None,
+                        seen_by_file: Optional[dict] = None,
+                        host_name: Optional[str] = None) -> None:
         # Resolve PARAMETER definition names in the unit that DECLARES them:
         # run() entered the top-level unit, but the recursion into CONTAINS
         # children must switch to the child's own scope (host association
@@ -121,7 +121,7 @@ class ParamCollectPass(Pass):
                 child, result, flags, ctx, seen_by_file,
                 host_name=hu.name.lower() if hu.name else None)
 
-    def _collect_simple_int_params(self, body) -> None:
+    def _collect_simple_int_params(self, body: List[HirStmt]) -> None:
         """First pass: collect simple integer PARAMETER values."""
         for stmt in body:
             if not isinstance(stmt, HirDeclaration):
@@ -138,8 +138,11 @@ class ParamCollectPass(Pass):
                         and init_expr.lit_type == "INTEGER":
                     self._param_values[vname] = init_expr.value
 
-    def _collect_param_symbol(self, sym, stmt, hu, vname, init_expr, flags,
-                              ctx, result, seen) -> None:
+    def _collect_param_symbol(self, sym: HirSymbol, stmt: HirDeclaration,
+                              hu: HirUnit, vname: str,
+                              init_expr: HirExpr, flags: TypeMappingFlags,
+                              ctx: Optional[PassContext], result: list,
+                              seen: set) -> None:
         """Second pass: collect one PARAMETER with full expression resolution.
 
         Recorded TWICE: in the declaring-unit table (``_unit_param_values``,
@@ -192,7 +195,9 @@ class ParamCollectPass(Pass):
         result.append((vname, cpp_type, init_str, src_file, _cpp_name,
                        unit_low, is_module))
 
-    def _param_target_type(self, sym, stmt, vname, ctx, flags, hu) -> CppType:
+    def _param_target_type(self, sym: HirSymbol, stmt: HirDeclaration,
+                           vname: str, ctx: Optional[PassContext],
+                           flags: TypeMappingFlags, hu: HirUnit) -> CppType:
         """Resolve a PARAMETER's target CppType (symbol or declaration).
 
         *hu* is the unit that DECLARES the PARAMETER; it is the scope the
@@ -248,7 +253,9 @@ class ParamCollectPass(Pass):
         ft_obj = FortranType.from_decl(ft, kind, 0)
         return fortran_to_cpp_type(ft_obj, flags)
 
-    def _resolve_hir_expr(self, expr, flags, target_cpp_type: Optional[Any] = None) -> str:
+    def _resolve_hir_expr(self, expr: Optional[HirExpr],
+                          flags: TypeMappingFlags,
+                          target_cpp_type: Optional[Any] = None) -> str:
         """Resolve a PARAMETER initializer expression to a C++ literal string.
 
         Operates on HIR expression nodes, not raw AST dicts.  Rendering

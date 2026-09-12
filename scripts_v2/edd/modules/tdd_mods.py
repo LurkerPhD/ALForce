@@ -259,8 +259,8 @@ def check_report_contract(ctx) -> str:
             # fix is already committed, and a guard that requires dirty src/
             # would misjudge the clean workspace as "no change".
             ctx.need_help_src_fixed = True
-            log.action(f"need_help but src/ has real edits — committing src/ "
-                       f"to preserve the fix", action=Action.OK)
+            log.action("need_help but src/ has real edits — committing src/ "
+                       "to preserve the fix", action=Action.OK)
             ctx.report = rep
             me = git_config_user_name(ctx.root)
             agent_name = agent_mod.agent_name(ctx.args.agent)
@@ -366,7 +366,7 @@ def check_git_guard(ctx) -> str:
         tests_weakened = (gs['by_type']['modified']['tests']['all']
                           + gs['by_type']['deleted']['tests']['all'])
         if tests_weakened:
-            log.action(f"restoring modified/deleted tests/ ...", action=Action.WARN)
+            log.action("restoring modified/deleted tests/ ...", action=Action.WARN)
             from git_utils import git_checkout
             git_checkout(ctx.root, list(tests_weakened))
         # Hard guard failures can never self-heal by retrying: the fixer
@@ -461,7 +461,7 @@ def commit_src(ctx) -> str:
         # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
         report_mod.remove_report(ctx.root, ctx.entry.id)
     else:
-        log.action(f"commit skipped/failed — src/ left uncommitted",
+        log.action("commit skipped/failed — src/ left uncommitted",
                    action=Action.WARN)
     return NEXT
 

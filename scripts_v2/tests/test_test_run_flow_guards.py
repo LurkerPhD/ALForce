@@ -174,7 +174,6 @@ def test_tdd_dispatchable_after_regression_reopen():
     results = [_result('regressed', 'DIFF', 'ifort', True)]  # i8_ifort DIFF
     out = todo_v2.apply_incremental_results(
         entries, results, {'regressed': 'e2e_single'}, set())
-    by_id = {e.id: e for e in out}
     # regressed now open with a failing config; discover it as a real test
     from edd.modules import tdd_mods
     tdd_mods.runner.discover_tests = lambda: ['regressed']

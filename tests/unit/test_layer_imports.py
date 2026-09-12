@@ -14,7 +14,9 @@ Layer rules (enforced by import grep):
   - steps/   should NOT import from passes/ (step6_transpile is the exception)
 """
 
-import ast, pathlib, sys
+import ast
+import pathlib
+import sys
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
@@ -243,8 +245,8 @@ def test_cppir_node_construction_in_transform_py():
                 stmt_violations.append(
                     f"{fpath.name}: {sorted(imported)}")
     assert not stmt_violations, (
-        f"Passes must not import CppIR statement construction.  Delegate "
-        f"to src/cpp_ir/transform.py.  Violations:\n"
+        "Passes must not import CppIR statement construction.  Delegate "
+        "to src/cpp_ir/transform.py.  Violations:\n"
         + "\n".join(stmt_violations)
     )
 

@@ -9,16 +9,16 @@ Writes hp.cpp_type directly onto each HirParam.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.cpp_ir.cpp_types import (CppFundamentalType, CppType,
     CppArrayType)
 from src.hir.implicit import default_implicit_cpp_type
-from src.hir.dim_expr import (
-    array_layout, raw_array_names_from_param_globals,
-)
+from src.hir.nodes import HirDeclaration, HirParam, HirUnit, HirSymbol
+from src.symbol_table import ScopedSymbolTable
+from src.hir.dim_expr import array_layout
 
 
 class ParamTypeResolutionPass(Pass):
@@ -50,7 +50,9 @@ class ParamTypeResolutionPass(Pass):
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
-    def _resolve_unit_tree(self, hu, file_id: str, gs: dict, impl_types: dict,
+    def _resolve_unit_tree(self, hu: HirUnit, file_id: str,
+                           gs: ScopedSymbolTable,
+                           impl_types: Dict[tuple, Dict[str, Any]],
                            ctx: PassContext, host_name: str = "") -> None:
         """Resolve params for *hu* and, recursively, every CONTAINS descendant.
 
@@ -69,7 +71,9 @@ class ParamTypeResolutionPass(Pass):
             self._resolve_unit_tree(child, file_id, gs, impl_types, ctx,
                                     host_name=hu.name.lower())
 
-    def _resolve_fortran_type_decl(self, sym, stmt, gs, ctx) -> Optional[CppType]:
+    def _resolve_fortran_type_decl(self, sym: HirSymbol, stmt: HirDeclaration,
+                                   gs: ScopedSymbolTable,
+                                   ctx: PassContext) -> Optional[CppType]:
         """Resolve a declaration whose symbol carries a Fortran type string.
 
         Meta declarations carry ``fortran_type=""`` (ast_to_hir — they have
@@ -97,7 +101,8 @@ class ParamTypeResolutionPass(Pass):
                 is_assumed_shape=is_assumed_shape_flag)
         return resolved
 
-    def _collect_declared_param_types(self, hu, gs, ctx) -> Dict[str, CppType]:
+    def _collect_declared_param_types(self, hu: HirUnit, gs: ScopedSymbolTable,
+                                      ctx: PassContext) -> Dict[str, CppType]:
         """Collect explicitly declared variable types from this unit's HirDeclarations.
 
         Returns ``{var_name: cpp_type}`` for declarations with a resolved C++
@@ -126,7 +131,10 @@ class ParamTypeResolutionPass(Pass):
                         declared_types[vname] = resolved
         return declared_types
 
-    def _collect_cpp_type_decl(self, sym, stmt, gs, declared_types, vname, ctx=None) -> None:
+    def _collect_cpp_type_decl(self, sym: HirSymbol, stmt: HirDeclaration,
+                               gs: ScopedSymbolTable,
+                               declared_types: Dict[str, CppType], vname: str,
+                               ctx: Optional[PassContext] = None) -> None:
         """Record a symbol that already carries a C++ type (array-merge + wrap)."""
         dt = sym.cpp_type
         # Merge array attribute from the scope symbol when the type
@@ -178,7 +186,8 @@ class ParamTypeResolutionPass(Pass):
                 )
         declared_types[vname] = dt
 
-    def _is_void_ptr_param(self, pname, gs_sym, gs) -> bool:
+    def _is_void_ptr_param(self, pname: str, gs_sym: Optional[HirSymbol],
+                           gs: ScopedSymbolTable) -> bool:
         """True when a param is a procedure (EXTERNAL or called-as-function).
 
         Both resolve to void* via the ABI: an EXTERNAL declaration is a
@@ -190,7 +199,9 @@ class ParamTypeResolutionPass(Pass):
         _cur = gs.lookup_current(pname) if gs else None
         return _cur is not None and _cur.used_as_function
 
-    def _resolve_array_param(self, pname, gs_sym, gs, ctx) -> CppArrayType:
+    def _resolve_array_param(self, pname: str, gs_sym: HirSymbol,
+                             gs: ScopedSymbolTable,
+                             ctx: PassContext) -> CppArrayType:
         """Resolve an array param declared with DIMENSION to its CppArrayType.
 
         ``gs_sym`` resolves against this unit's scope, so its dimensions are
@@ -210,7 +221,10 @@ class ParamTypeResolutionPass(Pass):
                             is_assumed_size=is_assumed,
                             is_assumed_shape=is_assumed_shape_flag)
 
-    def _resolve_one_param(self, hp, gs, declared_types, unit_implicit, ctx) -> None:
+    def _resolve_one_param(self, hp: HirParam, gs: ScopedSymbolTable,
+                           declared_types: Dict[str, CppType],
+                           unit_implicit: Dict[str, Any],
+                           ctx: PassContext) -> None:
         """Resolve one param via the declaration-priority chain."""
         pname = hp.name.lower()
         gs_sym = gs.get(pname)
@@ -251,8 +265,10 @@ class ParamTypeResolutionPass(Pass):
         hp.cpp_type = default_implicit_cpp_type(
             pname, ctx.int_width, ctx.real_width)
 
-    def _resolve_unit_params(self, hu, file_id: str, gs: dict,
-                             impl_types: dict, ctx: PassContext) -> None:
+    def _resolve_unit_params(self, hu: HirUnit, file_id: str,
+                             gs: ScopedSymbolTable,
+                             impl_types: Dict[tuple, Dict[str, Any]],
+                             ctx: PassContext) -> None:
         """Resolve cpp_type for all params of a single HirUnit."""
         declared_types = self._collect_declared_param_types(hu, gs, ctx)
 

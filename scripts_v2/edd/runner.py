@@ -345,17 +345,20 @@ def run_config(fc: str, int8: bool, selected: list[str],
     for t in missing:
         r = RunResult(t, fc, int8, NOT_FOUND, detail='test not found')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     for t in sorted(set(selected) & bl):
         r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     # unit tests never reach the CMake backend (run_all dispatches them to
     # pytest); defend direct run_config calls.
     for t in [t for t in active if classify_test(t) == KIND_UNIT]:
         r = RunResult(t, fc, int8, SKIP, detail='unit test (run via pytest)')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
     active = [t for t in active if classify_test(t) != KIND_UNIT]
 
     if not active:
@@ -444,7 +447,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
     for t in skip_extra:
         r = RunResult(t, fc, int8, SKIP, detail='blacklisted')
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
 
     # custom scenario tests (hand-written CMakeLists, own validation
     # method) skip the convert/cache pipeline entirely; standard tests go
@@ -482,7 +486,6 @@ def run_config(fc: str, int8: bool, selected: list[str],
     if _prog_phase:
         _prog_phase('convert', len(conv_targets))
     conv_log = build_dir / 'cmake_convert.log'
-    t1 = time.monotonic()
     if conv_targets:  # never run bare `ninja` — it would build ALL
         conv_cmd = ['ninja', '-k', '0']
         if jobs > 1:
@@ -531,7 +534,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
                       + _convert_error(t, conv_log,
                                        build_dir / 'cmake_convert_retry.log'))
         results.append(r)
-        if on_result: on_result(r)
+        if on_result:
+            on_result(r)
         # Stale-artifact guard: a failed conversion must not leave the
         # previous run's .cpp in gen/<test>, or ninja's incremental build
         # would report a false BUILD_FAIL on the NEXT run from that stale
@@ -564,7 +568,8 @@ def run_config(fc: str, int8: bool, selected: list[str],
         r = _load_cached(t, fc, int8)
         if r is not None:
             cached.append(r)
-            if on_result: on_result(r)
+            if on_result:
+                on_result(r)
         else:
             to_build.append(t)
     if not to_build and not fortran_ref and not custom:

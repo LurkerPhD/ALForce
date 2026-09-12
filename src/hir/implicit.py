@@ -14,14 +14,15 @@ The C++ runtime type names produced here are delegated to
 """
 
 from __future__ import annotations
-from typing import Dict
+from typing import Dict, Tuple, Union
 
 from src.type_mapping import fortran_to_cpp_type, TypeMappingFlags
 from src.ast_nodes import FortranType
 from src.cpp_ir.cpp_types import CppFundamentalType
+from src.hir.nodes import HirUnit
 
 
-def _rule(base: str, kind: int = 0):
+def _rule(base: Union[str, Tuple[str, int]], kind: int = 0) -> Tuple[str, int]:
     """Normalize an implicit-rule value to ``(type, kind)``.
 
     Rule values are ``(type, kind)`` tuples — kind 0 = the default width
@@ -49,7 +50,7 @@ def default_implicit_rules() -> Dict[str, tuple]:
     return dict(_DEFAULT_IMPLICIT)
 
 
-def collect_implicit_rules(hu) -> tuple:
+def collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
     """Walk a unit's IMPLICIT declarations once — shared authority.
 
     Returns ``(rules, is_implicit_none)``.  ``rules`` starts from the F77

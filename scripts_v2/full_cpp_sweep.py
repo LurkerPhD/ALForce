@@ -140,8 +140,8 @@ def _run_baseline_fix(ctx, build_output: str,
     # For a compile error the error lines are the triage summary
     # (file:line:col); for a benchmark failure the FAIL/CRASHED/TIMEOUT
     # lines are.
-    err_lines = [l.strip() for l in build_output.splitlines()
-                 if ': error:' in l or l.strip().startswith(
+    err_lines = [line.strip() for line in build_output.splitlines()
+                 if ': error:' in line or line.strip().startswith(
                      ('CRASHED', 'TIMEOUT', 'SLOW', 'FAIL '))]
     ctx.fail_details = '; '.join(err_lines[:10]) if err_lines \
         else fail_status
@@ -177,7 +177,7 @@ def main() -> int:
     ap.add_argument('--agent', default=agent_choices[0], choices=agent_choices,
                     help='Agent profile name (default: config.json first profile)')
     ap.add_argument('--jobs', '-j', type=int, default=16,
-                    help=f'Parallel jobs (default: 16)')
+                    help='Parallel jobs (default: 16)')
     ap.add_argument('--mode', '-m', choices=['debug', 'release'], default='debug',
                     help='Build mode')
     args = ap.parse_args()
@@ -213,7 +213,7 @@ def main() -> int:
         ok, output, fail_status = _build_and_maybe_benchmark(ctx,
                                                              ctx.stem_status)
         if ok:
-            log.action(f"pure-C++ build"
+            log.action("pure-C++ build"
                        + (" + benchmark" if args.benchmark else "")
                        + f" SUCCEEDED after {i} round(s)", action=Action.OK)
             return 0

@@ -150,7 +150,7 @@ class CppF2CArg(CppExpression):
         return f"{F2C_ARG_WRAPPER}({inner_str})"
 
     @classmethod
-    def _is_integer_literal_expr(cls, e) -> bool:
+    def _is_integer_literal_expr(cls, e: Any) -> bool:
         """True if e is a CppIR expression built solely from integer literals.
 
         Covers bare literals (5, -5) and arithmetic over them (2 * 5 - 4).
@@ -171,7 +171,7 @@ class CppF2CArg(CppExpression):
         return False
 
     @classmethod
-    def _is_logical_literal_expr(cls, e) -> bool:
+    def _is_logical_literal_expr(cls, e: Any) -> bool:
         """True if e is a CppIR expression built solely from LOGICAL literals.
 
         Covers bare literals (true, false) and logical expressions over them
@@ -208,7 +208,7 @@ class CppF2CArg(CppExpression):
         return bool(re.match(r'^-?\d+\.\d+([eE][+-]?\d+)?f$', s.strip()))
 
     @staticmethod
-    def _is_double_literal_expr(e) -> bool:
+    def _is_double_literal_expr(e: Any) -> bool:
         """True if e is a bare DOUBLE PRECISION literal (CppLiteral with
         lit_type "DOUBLE", e.g. 0.5D0 → CppLiteral("0.5", lit_type="DOUBLE"))
         or a negated one (-0.5D0 → CppUnaryOp("-", ...)).  Negated DOUBLE
@@ -238,9 +238,9 @@ class CppBinaryOp(CppExpression):
     right: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        l = self._render_child(self.left, emit_type, side="left")
-        r = self._render_child(self.right, emit_type, side="right")
-        return f"{l}{self.op}{r}"
+        lhs = self._render_child(self.left, emit_type, side="left")
+        rhs = self._render_child(self.right, emit_type, side="right")
+        return f"{lhs}{self.op}{rhs}"
 
     def _render_child(self, child: "CppExpression", emit_type: EmitTypeFn,
                       side: str) -> str:
@@ -778,7 +778,7 @@ class CppInitializerList(CppExpression):
         return "{" + ", ".join(vals) + "}"
 
 
-def is_zero_init(expr) -> bool:
+def is_zero_init(expr: Optional[CppExpression]) -> bool:
     """True for a trivial empty/zero initializer.
 
     Structured replacement for render-output text judgments (铁律 6): the
@@ -801,7 +801,7 @@ def is_zero_init(expr) -> bool:
     return False
 
 
-def is_one_literal(expr) -> bool:
+def is_one_literal(expr: Optional[CppExpression]) -> bool:
     """True when *expr* is structurally the literal ``1``.
 
     Structured replacement for render-output text judgments (铁律 6): the
@@ -997,9 +997,9 @@ class CppCommaExpr(CppExpression):
     right: CppExpression = None
 
     def render(self, emit_type: EmitTypeFn = None) -> str:
-        l = self.left.render(emit_type) if self.left else ""
-        r = self.right.render(emit_type) if self.right else ""
-        return f"({l}, {r})"
+        lhs = self.left.render(emit_type) if self.left else ""
+        rhs = self.right.render(emit_type) if self.right else ""
+        return f"({lhs}, {rhs})"
 
 
 @dataclass
@@ -1035,7 +1035,7 @@ class CppTemplateInstantiation(CppExpression):
         return f"{self.template_name}<{tpl}>({cargs})"
 
 
-def contains_call(expr) -> bool:
+def contains_call(expr: Any) -> bool:
     """True when ``expr`` performs an invocation anywhere in its tree.
 
     Structured predicate for the SAVE re-seed removal: a declaration

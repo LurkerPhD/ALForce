@@ -5,7 +5,8 @@ Entry point for the deepf2c command-line tool.
 Sets up PYTHONPATH so that ``src.*`` imports work without per-file
 ``sys.path.insert`` hacks (see architecture audit H-2).
 """
-import sys, os
+import sys
+import os
 
 # Add project root to sys.path ONCE — all src/ modules inherit this.
 # realpath resolves symlink invocations (e.g. tests/run_pipeline.py) so the
@@ -14,7 +15,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from src.pipeline import main
+from src.pipeline import main  # noqa: E402  (must follow the sys.path setup above)
 
 if __name__ == "__main__":
     main()

@@ -8,9 +8,10 @@ C++ types.  Reads from ``ctx.hir_units`` — no raw AST access.
 """
 
 from __future__ import annotations
-from typing import Dict, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
+from src.symbol_table import ScopedSymbolTable
 from src.diagnostics import Diagnostic, DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import (
     CppType, CppFundamentalType,
@@ -31,6 +32,7 @@ from src.hir.nodes import (
 from src.hir.implicit import (
     collect_implicit_rules,
 )
+from src.hir.nodes import HirUnit
 from src.intrinsics import intrinsic_module_entity
 
 
@@ -95,7 +97,7 @@ class ImplicitResolverPass(Pass):
         return PassResult.success(input_data, diagnostics=self._dc)
 
     @staticmethod
-    def _collect_cray_ptr_names(ctx) -> set:
+    def _collect_cray_ptr_names(ctx: PassContext) -> Set[str]:
         """Cray pointer variables always hold addresses → INTEGER (f2c_i8)."""
         cray_ptr_names = set()
         for ptr_name in (ctx._cray_pointer_map or {}).values():
@@ -109,8 +111,9 @@ class ImplicitResolverPass(Pass):
                 cray_ptr_names.add(_cpn.lower())
         return cray_ptr_names
 
-    def _write_implicit_types(self, gs, implicit_types,
-                              external_names_by_unit) -> None:
+    def _write_implicit_types(self, gs: ScopedSymbolTable,
+                              implicit_types: Dict[tuple, Dict[str, CppType]],
+                              external_names_by_unit: Dict[Tuple[str, str], Set[str]]) -> None:
         """Write per-unit implicit types into global_symbols (unit scope)."""
         for (file_id, uname), var_types in implicit_types.items():
             gs.set_current_unit(uname)
@@ -119,8 +122,9 @@ class ImplicitResolverPass(Pass):
                 self._write_unit_implicit_var(
                     gs, vname, cpp_type, unit_external)
 
-    def _write_unit_implicit_var(self, gs, vname, cpp_type,
-                                 unit_external) -> None:
+    def _write_unit_implicit_var(self, gs: ScopedSymbolTable, vname: str,
+                                 cpp_type: CppType,
+                                 unit_external: Set[str]) -> None:
         """Mint/type one unit-scope implicit variable symbol.
 
         Resolve against THIS unit's scope only: a bare ``lookup()`` would
@@ -152,7 +156,8 @@ class ImplicitResolverPass(Pass):
                         cpp_type=cpp_type, used_as_variable=True)
         gs[vname] = sym
 
-    def _write_func_call_types(self, gs, func_call_types) -> None:
+    def _write_func_call_types(self, gs: ScopedSymbolTable,
+                               func_call_types: Dict[tuple, Dict[str, CppType]]) -> None:
         """Write implicit function-call return types into global_symbols.
 
         Functions defined in the conversion already get their return type
@@ -174,7 +179,8 @@ class ImplicitResolverPass(Pass):
                     sym.cpp_type = cpp_type
 
     @staticmethod
-    def _resolve_function_return_types(h_units, ctx) -> None:
+    def _resolve_function_return_types(h_units: List[HirUnit],
+                                       ctx: PassContext) -> None:
         """Resolve FUNCTION return types using IMPLICIT rules (I-N etc.).
 
         A FUNCTION's return type is set by the unit's OWN implicit rules —
@@ -208,14 +214,14 @@ class ImplicitResolverPass(Pass):
             hu.return_type = ImplicitResolverPass._fort_str_to_cpp(fort_type,
                                                                    flags)
 
-    def _resolve_hir_unit(self, hu,
+    def _resolve_hir_unit(self, hu: HirUnit,
                            result: Dict[tuple, Dict[str, CppType]],
                            func_result: Dict[tuple, Dict[str, CppType]],
                            flags: TypeMappingFlags,
-                           cray_ptr_names: set = None,
-                           external_result: Dict[tuple, Set[str]] = None,
-                           use_imported: Dict[tuple, Set[str]] = None,
-                           host_declared: set = None) -> None:
+                           cray_ptr_names: Optional[Set[str]] = None,
+                           external_result: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+                           use_imported: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+                           host_declared: Optional[Set[str]] = None) -> None:
         """Resolve implicit types for a single HIR unit."""
         key = (hu.file_id, hu.name.lower())
         if cray_ptr_names is None:
@@ -279,12 +285,12 @@ class ImplicitResolverPass(Pass):
                                     use_imported, host_declared=declared)
 
     @staticmethod
-    def _collect_implicit_rules(hu) -> tuple:
+    def _collect_implicit_rules(hu: HirUnit) -> Tuple[Dict[str, Tuple[str, int]], bool]:
         """Collect IMPLICIT rules from HIR declarations (single shared walk)."""
         return collect_implicit_rules(hu)
 
     @staticmethod
-    def _collect_declared_names(hu) -> tuple:
+    def _collect_declared_names(hu: HirUnit) -> Tuple[Set[str], Set[str]]:
         """Collect this unit's declared variable names and EXTERNAL names."""
         declared: Set[str] = set()
         unit_external: Set[str] = set()
@@ -316,9 +322,13 @@ class ImplicitResolverPass(Pass):
                         declared.add(sym.name.lower())
         return declared, unit_external
 
-    def _type_undeclared_vars(self, all_refs, declared, func_call_names,
-                              unit_external, rules, flags, cray_ptr_names, hu,
-                              first_locs) -> Dict[str, CppType]:
+    def _type_undeclared_vars(self, all_refs: Set[str], declared: Set[str],
+                              func_call_names: Set[str],
+                              unit_external: Set[str],
+                              rules: Dict[str, Tuple[str, int]],
+                              flags: TypeMappingFlags,
+                              cray_ptr_names: Set[str], hu: HirUnit,
+                              first_locs: Dict[str, SourceLocation]) -> Dict[str, CppType]:
         """Compute implicit types for undeclared variables (Step 4)."""
         unit_types: Dict[str, CppType] = {}
         for vname in sorted(all_refs):
@@ -360,7 +370,10 @@ class ImplicitResolverPass(Pass):
                 f"(IMPLICIT/IMPLICIT NONE absent)"))
         return unit_types
 
-    def _type_implicit_params(self, hu, unit_types, rules, flags) -> None:
+    def _type_implicit_params(self, hu: HirUnit,
+                              unit_types: Dict[str, CppType],
+                              rules: Dict[str, Tuple[str, int]],
+                              flags: TypeMappingFlags) -> None:
         """Type undeclared params (ParamTypeResolutionPass reads them)."""
         for _p in hu.params:
             if _p.name and not _p.is_alternate_return:
@@ -370,7 +383,9 @@ class ImplicitResolverPass(Pass):
                     _ft = rules.get(_first, ("REAL", 0))
                     unit_types[_pname] = self._fort_str_to_cpp(_ft, flags)
 
-    def _type_func_call_names(self, func_call_names, rules, flags) -> dict:
+    def _type_func_call_names(self, func_call_names: Set[str],
+                              rules: Dict[str, Tuple[str, int]],
+                              flags: TypeMappingFlags) -> Dict[str, CppType]:
         """Implicit return types for function-call target names (Step 6)."""
         func_types: Dict[str, CppType] = {}
         for fname in sorted(func_call_names):
@@ -381,7 +396,7 @@ class ImplicitResolverPass(Pass):
 
     @staticmethod
     def _record_loc(first_locs: Dict[str, SourceLocation], name: str,
-                    stmt=None) -> None:
+                    stmt: Optional[HirStmt] = None) -> None:
         """Record the first reference location for *name* (if not already set)."""
         if not name or first_locs is None:
             return
@@ -394,8 +409,8 @@ class ImplicitResolverPass(Pass):
 
     @staticmethod
     def _collect_var_refs_from_body(body: list, result: Set[str],
-                                      func_names: Set[str] = None,
-                                      first_locs: Dict[str, SourceLocation] = None) -> None:
+                                      func_names: Optional[Set[str]] = None,
+                                      first_locs: Optional[Dict[str, SourceLocation]] = None) -> None:
         """Recursively collect variable name references from HIR body."""
         if func_names is None:
             func_names = set()
@@ -419,7 +434,9 @@ class ImplicitResolverPass(Pass):
                     stmt, result, func_names, first_locs)
 
     @staticmethod
-    def _collect_stmt_leaf_refs(stmt, result, func_names, first_locs) -> None:
+    def _collect_stmt_leaf_refs(stmt: HirStmt, result: Set[str],
+                                func_names: Set[str],
+                                first_locs: Dict[str, SourceLocation]) -> None:
         """Collect refs from simple leaf statements (assign/call/data/etc.)."""
         if isinstance(stmt, HirAssignment):
             ImplicitResolverPass._collect_from_expr(
@@ -458,7 +475,9 @@ class ImplicitResolverPass(Pass):
                     first_locs, stmt.pointer_name, stmt)
 
     @staticmethod
-    def _collect_compound_refs(stmt, result, func_names, first_locs) -> None:
+    def _collect_compound_refs(stmt: HirStmt, result: Set[str],
+                               func_names: Set[str],
+                               first_locs: Dict[str, SourceLocation]) -> None:
         """Collect refs from compound statements (DO/IF/SELECT/WHERE/FORALL)."""
         if isinstance(stmt, HirDoLoop):
             if stmt.var_name:
@@ -495,7 +514,8 @@ class ImplicitResolverPass(Pass):
                 stmt.body, result, func_names, first_locs)
 
     @staticmethod
-    def _collect_equiv_member_refs(stmt, result, first_locs) -> None:
+    def _collect_equiv_member_refs(stmt: HirEquivStmt, result: Set[str],
+                                   first_locs: Dict[str, SourceLocation]) -> None:
         """Collect EQUIVALENCE member names (subject to implicit typing).
 
         Per the Fortran standard, a member that is not explicitly declared is
@@ -513,7 +533,9 @@ class ImplicitResolverPass(Pass):
                     ImplicitResolverPass._record_loc(first_locs, _mn.lower(), stmt)
 
     @staticmethod
-    def _collect_io_specifier_refs(stmt, result, func_names, first_locs) -> None:
+    def _collect_io_specifier_refs(stmt: HirIoStmt, result: Set[str],
+                                   func_names: Set[str],
+                                   first_locs: Dict[str, SourceLocation]) -> None:
         """Collect I/O specifier variables (IOSTAT=, ERR=, INQUIRE targets)."""
         for item in stmt.io_list:
             ImplicitResolverPass._collect_from_expr(
@@ -531,9 +553,10 @@ class ImplicitResolverPass(Pass):
                     _sv, result, func_names, first_locs, stmt)
 
     @staticmethod
-    def _collect_from_expr(expr, result: Set[str], func_names: Set[str] = None,
-                           first_locs: Dict[str, SourceLocation] = None,
-                           stmt=None) -> None:
+    def _collect_from_expr(expr: Any, result: Set[str],
+                           func_names: Optional[Set[str]] = None,
+                           first_locs: Optional[Dict[str, SourceLocation]] = None,
+                           stmt: Optional[HirStmt] = None) -> None:
         """Recursively collect variable names from a HIR expression tree."""
         if func_names is None:
             func_names = set()
@@ -574,7 +597,8 @@ class ImplicitResolverPass(Pass):
                 ImplicitResolverPass._collect_from_expr(item, result, func_names, first_locs, stmt)
 
     @staticmethod
-    def _fort_str_to_cpp(fort_type, flags: TypeMappingFlags) -> CppType:
+    def _fort_str_to_cpp(fort_type: Any,
+                         flags: TypeMappingFlags) -> CppType:
         """Map an implicit rule value (``(type, kind)`` tuple — kind 0 is the
         default width) to its C++ type.
 

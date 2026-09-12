@@ -6,12 +6,13 @@ PYTHONPATH is set by the entry point (``run_pipeline.py``) so that
 ``src.*`` imports resolve without per-file ``sys.path.insert`` hacks.
 Subprocesses inherit ``PYTHONPATH`` from the parent environment.
 """
-import sys, os
+import sys
+import os
 
 import argparse
 import subprocess
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.pipeline_utils import (
     check_step_done, get_completed_steps, get_next_step,
     load_config, scan_project, load_manifest,
@@ -130,10 +131,13 @@ def run_step(step_name: str, script: str, work_dir: str, paths: list = None,
         print(f"[DONE] {step_name}")
 
 
-def _build_step_cmd(step_name, script, work_dir, paths, config_path,
-                    output_dir, include_dirs, fc, int8, real8,
-                    fno_automatic, inplace, force,
-                    compile_commands=None, source_map=False) -> list:
+def _build_step_cmd(step_name: str, script: str, work_dir: str,
+                    paths: List[str], config_path: Optional[str],
+                    output_dir: str, include_dirs: List[str], fc: str,
+                    int8: bool, real8: bool, fno_automatic: bool,
+                    inplace: bool, force: bool,
+                    compile_commands: Optional[str] = None,
+                    source_map: bool = False) -> List[str]:
     """Build the subprocess command for an external pipeline step."""
     script_path = _STEP_SCRIPTS.get(step_name, script)
     cmd = [sys.executable, script_path, "--work-dir", work_dir]
@@ -266,7 +270,8 @@ Examples:
     return parser
 
 
-def _load_json_config_paths(args, paths):
+def _load_json_config_paths(args: argparse.Namespace,
+                            paths: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     """Resolve paths and config from a JSON config/manifest path argument.
 
     Returns ``(paths, config)``.
@@ -283,7 +288,8 @@ def _load_json_config_paths(args, paths):
         paths = [config_path]
     return paths, config
 
-def _resolve_input_paths(args):
+def _resolve_input_paths(args: argparse.Namespace
+                         ) -> Tuple[List[str], Dict[str, Any]]:
     """Resolve input paths and config from CLI args (project/manifest/single/config).
 
     Returns ``(paths, config)``.
@@ -335,7 +341,8 @@ def _resolve_input_paths(args):
         paths, config = _load_json_config_paths(args, paths)
     return paths, config
 
-def _run_pipeline_steps(args, paths, start_idx, end_idx) -> None:
+def _run_pipeline_steps(args: argparse.Namespace, paths: List[str],
+                        start_idx: int, end_idx: int) -> None:
     """Run the pipeline steps from *start_idx* through *end_idx*."""
     # Run steps
     for i in range(start_idx, end_idx + 1):

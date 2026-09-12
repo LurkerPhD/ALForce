@@ -116,7 +116,7 @@ def git_diff_names(cwd: Path | str, paths: list[str] | None = None,
     if paths:
         args += ['--'] + paths
     r = git(cwd, *args)
-    return [l for l in r.stdout.splitlines() if l.strip()]
+    return [line for line in r.stdout.splitlines() if line.strip()]
 
 
 # ── Reset / restore ──────────────────────────────────────────

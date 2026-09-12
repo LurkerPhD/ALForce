@@ -5,12 +5,13 @@ Pure functions for traversing and collecting information
 from HIR trees.  No Pass state dependencies.
 """
 
-from typing import Set
+from typing import Any, List, Optional, Set
 
+from src.symbol_table import ScopedSymbolTable
 
 from src.hir.nodes import (HirDataStmt, HirVariable, HirArrayRef,
                             HirSubstringRef, HirAssignment, HirCall,
-                            HirCallArg, HirIoStmt,
+                            HirCallArg, HirIoStmt, HirStmt, HirExpr,
                             HirDoLoop, HirIf, HirElseIf, HirArithmeticIf,
                             HirGoto, HirSelectCase, HirWhere, HirElsewhere,
                             HirForall, HirPointerAssignment, HirAllocate,
@@ -38,13 +39,13 @@ class _HirVarCollector:
         self.names: Set[str] = set()
         self.include_call_args = include_call_args
 
-    def collect(self, body) -> Set[str]:
+    def collect(self, body: List[HirStmt]) -> Set[str]:
         """Walk the statement body and return the collected variable names."""
         for stmt in body:
             self._visit_stmt(stmt)
         return self.names
 
-    def _visit_stmt(self, stmt) -> None:
+    def _visit_stmt(self, stmt: HirStmt) -> None:
         """Dispatch one statement to its variable-name collectors."""
         if isinstance(stmt, HirDataStmt):
             self._visit_data_stmt(stmt)
@@ -71,14 +72,14 @@ class _HirVarCollector:
                 for s in block:
                     self._visit_stmt(s)
 
-    def _visit_data_stmt(self, stmt) -> None:
+    def _visit_data_stmt(self, stmt: HirStmt) -> None:
         """Collect DATA statement target names."""
         for pair in getattr(stmt, 'pairs', []):
             tgt = getattr(pair, 'target', None)
             if isinstance(tgt, str) and tgt:
                 self.names.add(tgt.lower())
 
-    def _visit_io_stmt(self, stmt) -> None:
+    def _visit_io_stmt(self, stmt: HirIoStmt) -> None:
         """Collect I/O list and specifier-expression variable names."""
         for item in getattr(stmt, 'io_list', []):
             if isinstance(item, str):
@@ -91,7 +92,7 @@ class _HirVarCollector:
         for attr in HIR_IO_CHAR_EXPR_ATTRS:
             self._visit_expr(getattr(stmt, attr, None))
 
-    def _visit_do_loop(self, stmt) -> None:
+    def _visit_do_loop(self, stmt: HirDoLoop) -> None:
         """Collect the DO loop variable and bound/step/condition expressions.
 
         The loop variable must be collected so it gets the same cpp_name
@@ -105,7 +106,7 @@ class _HirVarCollector:
             self._visit_expr(_e)
         self._visit_expr(stmt.while_condition)
 
-    def _visit_condition_exprs(self, stmt) -> None:
+    def _visit_condition_exprs(self, stmt: HirStmt) -> None:
         """Collect variable references inside condition/selector expressions.
 
         A variable referenced ONLY in a condition (IF / arithmetic IF /
@@ -140,7 +141,7 @@ class _HirVarCollector:
                 for _sh in getattr(_al, 'shape', []) or []:
                     self._visit_expr(_sh)
 
-    def _visit_expr(self, expr) -> None:
+    def _visit_expr(self, expr: Any) -> None:
         """Recursively collect variable names from an HIR expression."""
         if expr is None:
             return
@@ -182,7 +183,7 @@ class _HirVarCollector:
             for e in expr.body:
                 self._visit_expr(e)
 
-def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str]:
+def collect_hir_var_names(body: List[HirStmt], include_call_args: bool = True) -> Set[str]:
     """Collect all variable names referenced in an HIR statement body.
 
     Returns names of variables used as DATA targets, HirVariable refs,
@@ -198,8 +199,8 @@ def collect_hir_var_names(body: list, include_call_args: bool = True) -> Set[str
     """
     return _HirVarCollector(include_call_args).collect(body)
 
-def _record_call_name(node, result: Set[str], include_names: Set[str],
-                      call_stmt_result: Set[str], gs=None) -> None:
+def _record_call_name(node: Any, result: Set[str], include_names: Optional[Set[str]],
+                      call_stmt_result: Optional[Set[str]], gs: Optional[ScopedSymbolTable] = None) -> None:
     """Record one call name, subject to intrinsic-name filtering.
 
     *gs* (optional) enables array disambiguation: a ``name(expr)`` HIR node is
@@ -229,10 +230,10 @@ def _record_call_name(node, result: Set[str], include_names: Set[str],
             result.add(node.name.lower())
 
 
-def collect_func_calls(node, result: Set[str],
-                       include_names: Set[str] = None,
-                       call_stmt_result: Set[str] = None,
-                       gs=None) -> None:
+def collect_func_calls(node: Any, result: Set[str],
+                       include_names: Optional[Set[str]] = None,
+                       call_stmt_result: Optional[Set[str]] = None,
+                       gs: Optional[ScopedSymbolTable] = None) -> None:
     """Recursively collect HirFunctionCall/HirCall names from a HIR tree.
 
     Traverses assignment targets/values, IF/DO children, I/O lists, and

@@ -29,7 +29,9 @@ from __future__ import annotations
 from typing import Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirAssignment, HirArrayRef, HirVariable, HirSymbol
+from src.hir.nodes import (HirAssignment, HirArrayRef, HirVariable, HirSymbol,
+                            HirStmt)
+from src.symbol_table import ScopedSymbolTable
 
 
 class StatementFunctionPass(Pass):
@@ -75,7 +77,7 @@ class StatementFunctionPass(Pass):
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
-    def _is_stmt_func_assignment(self, s, gs) -> bool:
+    def _is_stmt_func_assignment(self, s: HirStmt, gs: ScopedSymbolTable) -> bool:
         """True when an assignment is a statement-function definition."""
         if not isinstance(s, HirAssignment) \
                 or not isinstance(s.target, HirArrayRef):
@@ -92,7 +94,7 @@ class StatementFunctionPass(Pass):
             return False
         return all(isinstance(idx, HirVariable) for idx in s.target.indices)
 
-    def _symbolize_stmt_func(self, s, name, gs) -> None:
+    def _symbolize_stmt_func(self, s: HirAssignment, name: str, gs: ScopedSymbolTable) -> None:
         """Mark a statement function's role + dummy args on its unit symbol.
 
         A statement function is LOCAL to its defining program unit: the role

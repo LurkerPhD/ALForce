@@ -3,7 +3,12 @@
 Validate that pipeline discovers all .f files from nested subdirectories
 when passed a directory path (tests multi_nastran_mock/).
 """
-import sys, os, json, subprocess, tempfile, shutil
+import sys
+import os
+import json
+import subprocess
+import tempfile
+import shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))
@@ -12,7 +17,6 @@ PIPE_ENV = {**os.environ, "PYTHONPATH": PROJ_ROOT}
 
 def main():
     work_dir = tempfile.mkdtemp(prefix="f2c_nastran_manifest_")
-    ok = True
     try:
         # Run pipeline --to-step discover on the TEST_DIR directory
         cmd = [sys.executable, "-m", "src.pipeline", "--work-dir", work_dir,

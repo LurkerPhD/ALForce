@@ -3,12 +3,16 @@ Step 6: TRANSPILE — Run the full 40-pass pipeline: parse.json → HIR → CppI
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os, json, shutil
+import sys
+import os
+import json
+import shutil
 
 import argparse
-from typing import List
+from typing import Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, StepError
-from src.diagnostics import E_CODEGEN_TYPE
+from src.diagnostics import DiagnosticCollector, E_CODEGEN_TYPE
+from src.passes.infrastructure import PassContext
 
 
 def _bundle_runtime(output_dir: str) -> None:
@@ -34,7 +38,7 @@ def _bundle_runtime(output_dir: str) -> None:
     try:
         os.symlink(runtime_src, runtime_dst)
     except OSError:
-        def _ignore_build_artifacts(_d, names) -> List[str]:
+        def _ignore_build_artifacts(_d: str, names: List[str]) -> List[str]:
             return [n for n in names
                     if n.endswith((".gch", ".d", ".o", ".a"))
                     or n == "__pycache__"]
@@ -43,8 +47,10 @@ def _bundle_runtime(output_dir: str) -> None:
                         ignore=_ignore_build_artifacts, symlinks=True)
 
 
-def _write_output_files(emitted, inplace, src_dir_map, output_dir,
-                        failed_sources):
+def _write_output_files(emitted: dict, inplace: bool, src_dir_map: dict,
+                        output_dir: str,
+                        failed_sources: Set[str]
+                        ) -> Tuple[List[dict], List[str]]:
     """Write emitted .cpp/.h files; returns (result_files, outputs)."""
     result_files = []
     outputs = []
@@ -62,8 +68,12 @@ def _write_output_files(emitted, inplace, src_dir_map, output_dir,
             p_cpp = os.path.join(src_dir_map.get(base, ""), f"{base}.cpp")
             p_h = os.path.join(src_dir_map.get(base, ""), f"{base}.h")
 
-        with open(p_cpp, "w") as f: f.write(cpp_src); outputs.append(p_cpp)
-        with open(p_h, "w") as f: f.write(hdr_src); outputs.append(p_h)
+        with open(p_cpp, "w") as f:
+            f.write(cpp_src)
+            outputs.append(p_cpp)
+        with open(p_h, "w") as f:
+            f.write(hdr_src)
+            outputs.append(p_h)
         line_map = src.get("map")
         if line_map:
             p_map = os.path.join(os.path.dirname(p_cpp), f"{base}.map.json")
@@ -77,7 +87,8 @@ def _write_output_files(emitted, inplace, src_dir_map, output_dir,
         })
     return result_files, outputs
 
-def _write_fallback_headers(errors, output_dir, outputs):
+def _write_fallback_headers(errors: list, output_dir: str,
+                            outputs: List[str]) -> None:
     """Write fallback headers for failed files (no .cpp produced)."""
     if not errors:
         return
@@ -95,18 +106,26 @@ def _write_fallback_headers(errors, output_dir, outputs):
               file=sys.stderr)
     print(f"  [F2C_ERROR] {len(errors)} conversion error(s)", file=sys.stderr)
 
-def _write_shared_headers(shared, output_dir, outputs):
+def _write_shared_headers(shared: dict, output_dir: str,
+                          outputs: List[str]) -> None:
     """Write shared runtime header files."""
     for fname, content in shared.items():
         p = os.path.join(output_dir, fname)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f: f.write(content); outputs.append(p)
+        with open(p, "w") as f:
+            f.write(content)
+            outputs.append(p)
 
-def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
-                             int8, real8, fc, fno_automatic,
-                             stop_after=None, pass_filter=None,
-                             bisect_limit=None, debug_pipeline=False,
-                             source_map=False, dump_ir=False):
+def _run_pipeline_and_report(work_dir: str, output_dir: str, parse_result: dict,
+                             source_paths: List[str],
+                             int8: bool, real8: bool, fc: str,
+                             fno_automatic: bool,
+                             stop_after: Optional[str] = None,
+                             pass_filter: Optional[str] = None,
+                             bisect_limit: Optional[int] = None,
+                             debug_pipeline: bool = False,
+                             source_map: bool = False, dump_ir: bool = False
+                             ) -> Tuple[PassContext, DiagnosticCollector]:
     """Run the full pass pipeline and report diagnostics; returns (ctx, dc)."""
     from src.passes.infrastructure import PassContext
     from src.passes.pipeline_def import create_full_pipeline
@@ -160,7 +179,9 @@ def _run_pipeline_and_report(work_dir, output_dir, parse_result, source_paths,
     return ctx, dc
 
 
-def _collect_emitted_and_errors(ctx, source_paths, file_parse_ok):
+def _collect_emitted_and_errors(ctx: PassContext, source_paths: List[str],
+                               file_parse_ok: Set[str]
+                               ) -> Tuple[dict, dict, list]:
     """Collect emitted sources, shared headers, and conversion errors."""
     emitted = ctx._emitted
     shared = ctx._shared_headers
@@ -173,7 +194,7 @@ def _collect_emitted_and_errors(ctx, source_paths, file_parse_ok):
     return emitted, shared, errors
 
 
-def _init_run(work_dir, output_dir, inplace):
+def _init_run(work_dir: str, output_dir: str, inplace: bool) -> Dict[str, str]:
     """Load manifest, build source-dir map, and prepare output directory."""
     manifest = read_json(work_dir, "manifest.json")
     src_dir_map = {}
@@ -186,18 +207,21 @@ def _init_run(work_dir, output_dir, inplace):
     return src_dir_map
 
 
-def run_transpile(work_dir, output_dir,
-                 parse_result=None,
-                 int8=False, real8=False,
-                 fno_automatic=False, fc="gfortran",
-                 inplace=False, stop_after=None, pass_filter=None,
-                 bisect_limit=None, debug_pipeline=False,
-                 source_map=False, dump_ir=False) -> dict:
+def run_transpile(work_dir: str, output_dir: str,
+                 parse_result: Optional[dict] = None,
+                 int8: bool = False, real8: bool = False,
+                 fno_automatic: bool = False, fc: str = "gfortran",
+                 inplace: bool = False, stop_after: Optional[str] = None,
+                 pass_filter: Optional[str] = None,
+                 bisect_limit: Optional[int] = None,
+                 debug_pipeline: bool = False,
+                 source_map: bool = False, dump_ir: bool = False) -> dict:
     if not hasattr(run_transpile, "_log_setup"):
         setup_logging(work_dir, "step6_transpile")
         run_transpile._log_setup = True
 
-    if parse_result is None: parse_result = read_json(work_dir, "parse.json")
+    if parse_result is None:
+        parse_result = read_json(work_dir, "parse.json")
     src_dir_map = _init_run(work_dir, output_dir, inplace)
 
     # Collect the parsed files' source paths (used by the pipeline and by

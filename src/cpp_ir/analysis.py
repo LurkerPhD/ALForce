@@ -8,11 +8,20 @@ and maintain clear layer separation.
 """
 
 from __future__ import annotations
-from typing import List, Set
+import re
+from dataclasses import fields, is_dataclass
+from typing import Any, List, Set
 
+from src.cpp_ir.expressions import (
+    CppExpression, CppVariableRef, CppFortranArrayRef, CppArrayRef,
+    CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef,
+    CppColRef, CppVoidPtrRef,
+)
 from src.cpp_ir.nodes import (
     CppStatement, CppCompound, CppFor, CppWhile, CppIf,
-    CppGoto, CppSwitch,
+    CppGoto, CppSwitch, CppWriteStmt, CppReadStmt, CppOpenStmt,
+    CppCloseStmt, CppInquireStmt, CppRewindStmt, CppBackspaceStmt,
+    CppEndfileStmt,
 )
 
 
@@ -62,7 +71,7 @@ def collect_cpp_var_names(stmts: List[CppStatement]) -> Set[str]:
     return names
 
 
-def _visit_cpp_value(val, names) -> None:
+def _visit_cpp_value(val: Any, names: Set[str]) -> None:
     """Recursively collect names from a dataclass field value."""
     if val is None:
         return
@@ -75,7 +84,7 @@ def _visit_cpp_value(val, names) -> None:
             _visit_cpp_value(item, names)
 
 
-def _visit_cpp_expr(expr, names) -> None:
+def _visit_cpp_expr(expr: Any, names: Set[str]) -> None:
     """Collect the name of one CppExpression (and its children)."""
     if isinstance(expr, _NAMED_EXPRS):
         if expr.name:
@@ -85,7 +94,7 @@ def _visit_cpp_expr(expr, names) -> None:
             _visit_cpp_value(getattr(expr, f.name), names)
 
 
-def _visit_cpp_stmt(stmt, names) -> None:
+def _visit_cpp_stmt(stmt: Any, names: Set[str]) -> None:
     """Collect variable names from one CppStatement (and its children)."""
     if isinstance(stmt, _IO_STMTS):
         # unit may be a numeric literal ("6") or a variable; internal_file
@@ -102,17 +111,6 @@ def _visit_cpp_stmt(stmt, names) -> None:
             _visit_cpp_value(getattr(stmt, f.name), names)
 
 
-from dataclasses import fields, is_dataclass
-from src.cpp_ir.expressions import (
-    CppExpression, CppVariableRef, CppFortranArrayRef, CppArrayRef,
-    CppSubstringRef, CppSubstringWrite, CppSliceRef, CppRowRef,
-    CppColRef, CppVoidPtrRef,
-)
-from src.cpp_ir.nodes import (
-    CppWriteStmt, CppReadStmt, CppOpenStmt, CppCloseStmt,
-    CppInquireStmt, CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
-)
-import re
 
 _NAMED_EXPRS = (CppVariableRef, CppFortranArrayRef, CppArrayRef,
                 CppSubstringRef, CppSubstringWrite, CppSliceRef,

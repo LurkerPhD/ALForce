@@ -148,7 +148,7 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
     return CppF2CArg(inner=arg_expr, int_width=int_width, real_width=real_width), extra_stmts, tc, None
 
 
-def _wrap_external_func(ea) -> CppExpression:
+def _wrap_external_func(ea: object) -> CppExpression:
     """Wrap an EXTERNAL function argument as a ``void*`` function pointer."""
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
     from src.cpp_ir.emitter import emit_abi_func_name
@@ -158,7 +158,7 @@ def _wrap_external_func(ea) -> CppExpression:
             name=emit_abi_func_name(ea_name))))
 
 
-def _wrap_external_dummy(ea) -> CppExpression:
+def _wrap_external_dummy(ea: object) -> CppExpression:
     """Wrap an EXTERNAL dummy (function pointer) as the ``void*`` param."""
     ea_name = ea.name.lower() if hasattr(ea, 'name') else ""
     return CppVariableRef(name=f"_p_{ea_name}")
@@ -207,11 +207,14 @@ def _wrap_char_star(arg_expr: CppExpression, ea: object, temp_counter: int,
         arg_expr, temp_counter, char_len, callee_is_assumed_char)
 
 
-def _wrap_char_star_lvalue(arg_expr, ea, char_len,
-                           callee_is_assumed_char, is_const_lvalue=False,
-                           is_bare_c_array=False, is_raw_ptr=False,
-                           is_descriptor_view=False,
-                           int_width=4, real_width=4) -> tuple:
+def _wrap_char_star_lvalue(arg_expr: CppExpression, ea: object,
+                           char_len: int, callee_is_assumed_char: bool,
+                           is_const_lvalue: bool = False,
+                           is_bare_c_array: bool = False,
+                           is_raw_ptr: bool = False,
+                           is_descriptor_view: bool = False,
+                           int_width: int = 4, real_width: int = 4,
+                           ) -> Tuple[CppExpression, Optional[CppExpression]]:
     """Wrap an addressable CHARACTER lvalue (no temporary copy)."""
     if is_raw_ptr:
         # Assumed-size CHARACTER array dummy (CHARACTER*1 IFMT(*)): the
@@ -279,7 +282,8 @@ def _wrap_char_star_lvalue(arg_expr, ea, char_len,
     return wrapped, second_arg
 
 
-def _wrap_char_star_substr(arg_expr):
+def _wrap_char_star_substr(arg_expr: CppExpression,
+                           ) -> Optional[Tuple[CppExpression, CppExpression]]:
     """Wrap an addressable CHARACTER substring actual (s(lo:hi) /
     arr(i)(lo:hi)) by reference: pass the address of its first character
     (``&s(lo)``), so the callee writes directly into the parent's storage.
@@ -335,7 +339,7 @@ def _wrap_char_star_substr(arg_expr):
     return wrapped, second_arg
 
 
-def _const_int(expr) -> Optional[int]:
+def _const_int(expr: Optional[CppExpression]) -> Optional[int]:
     """The int value of a CppLiteral integer expression, else None."""
     if isinstance(expr, CppLiteral):
         try:
@@ -345,8 +349,10 @@ def _const_int(expr) -> Optional[int]:
     return None
 
 
-def _wrap_char_star_temp(arg_expr, temp_counter, char_len,
-                         callee_is_assumed_char) -> tuple:
+def _wrap_char_star_temp(arg_expr: CppExpression, temp_counter: int,
+                         char_len: int, callee_is_assumed_char: bool
+                         ) -> Tuple[CppExpression, List[CppStatement], int,
+                                    Optional[CppExpression]]:
     """Wrap a non-addressable CHARACTER expression via a temporary copy."""
     tc = temp_counter + 1
     temp_name = f"_f2c_cat_{tc}"
@@ -397,7 +403,7 @@ def _wrap_char_star_null(temp_counter: int,
     return CppVariableRef(name=temp_name), extra_stmts, tc, CppLiteral(value="0")
 
 
-def _is_simple_var(expr) -> bool:
+def _is_simple_var(expr: object) -> bool:
     """True if *expr* is a HIR simple variable reference (addressable lvalue).
 
     Duck-typed instead of importing HIR classes: the ABI layer must not
@@ -415,7 +421,7 @@ def _is_simple_var(expr) -> bool:
             and not hasattr(expr, 'start'))
 
 
-def _is_array_elem_var(expr) -> bool:
+def _is_array_elem_var(expr: object) -> bool:
     """True if *expr* is a HIR array-element reference (addressable lvalue).
 
     Duck-typed: carries ``name`` and ``indices`` (HirArrayRef); ``start``

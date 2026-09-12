@@ -8,7 +8,7 @@ Covers: WRITE, PRINT, READ, OPEN, CLOSE, INQUIRE, REWIND, BACKSPACE, ENDFILE.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
 from src.cpp_ir.nodes import (
@@ -17,16 +17,18 @@ from src.cpp_ir.nodes import (
     CppRewindStmt, CppBackspaceStmt, CppEndfileStmt,
 )
 from src.cpp_ir.cpp_types import (
-    CppNamedType, CppArrayType, is_aliased_logical_cpp_type,
+    CppNamedType, CppArrayType, CppType, is_aliased_logical_cpp_type,
     is_logical_cpp_type,
 )
 from src.cpp_ir.expressions import (
     CppAsLogical, CppFunctionCall, CppLiteral, CppExpression, CppVariableRef,
 )
 from src.hir.nodes import (
-    HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall,
+    HirMemberAccess, HirVariable, HirArrayRef, HirFunctionCall, HirExpr,
+    HirIoStmt, HirStmt,
 )
 from src.lowering.expr_hir import lower_expr, LowerContext, external_module_var_ref
+from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
 
 # ── Fortran format string → C++ string literal conversion ─────────
@@ -77,7 +79,6 @@ def fortran_fmt_to_cpp(fmt: str) -> str:
         return '"' + escaped + '"'
     # Label number: return as-is (will be looked up later)
     return fmt
-from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -175,7 +176,8 @@ def _cpp_var_name(name: str, ctx: Optional[LowerContext]) -> str:
     return name.lower()
 
 
-def _lower_iostat_spec(value, ctx: Optional[LowerContext]) -> Union[str, CppExpression]:
+def _lower_iostat_spec(value: Any, ctx: Optional[LowerContext]
+                       ) -> Union[str, CppExpression]:
     """Lower an IOSTAT specifier to a C++ variable name or expression.
 
     The AST→HIR bridge converts ``IOSTAT=ios(1)`` into a typed
@@ -189,7 +191,7 @@ def _lower_iostat_spec(value, ctx: Optional[LowerContext]) -> Union[str, CppExpr
     return lower_expr(value, ctx) or ""
 
 
-def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
+def _unit_str(unit: Any, ctx: Optional[LowerContext] = None) -> str:
     """Resolve I/O unit to a C++ string."""
     if unit is None:
         return "6"
@@ -239,7 +241,8 @@ def _unit_str(unit, ctx: Optional[LowerContext] = None) -> str:
     return str(unit)
 
 
-def _resolve_fmt(fmt, fmt_label: int, format_labels: Dict[int, str]) -> str:
+def _resolve_fmt(fmt: str, fmt_label: int,
+                 format_labels: Dict[int, str]) -> str:
     """Resolve a format specifier.  If a label reference, look up the format string.
     Apply Hollerith conversion when possible."""
     if fmt_label and format_labels:
@@ -291,7 +294,9 @@ def _char_kind_of(name: str, ctx: LowerContext) -> str:
 # Main entry point
 # ═══════════════════════════════════════════════════════════════════
 
-def _resolve_io_fmt(stmt, fmt_raw_orig, format_labels, ctx):
+def _resolve_io_fmt(stmt: HirIoStmt, fmt_raw_orig: str,
+                    format_labels: Dict[int, str], ctx: LowerContext
+                    ) -> Tuple[str, Optional[CppExpression], str]:
     """Resolve the FORMAT raw string, optional format expression, and C++ fmt string."""
     # Keep the original case for Hollerith string preservation; the
     # assign-targets check needs lowercase (Fortran is case-insensitive).
@@ -327,7 +332,7 @@ def _resolve_io_fmt(stmt, fmt_raw_orig, format_labels, ctx):
         fmt = fortran_fmt_to_cpp(fmt)  # Fortran→C++ string literal conversion
     return fmt_raw, fmt_expr, fmt
 
-def _io_item_element_type(item):
+def _io_item_element_type(item: HirExpr) -> Optional[CppType]:
     """Element CppType of an I/O list item, unwrapping array items.
 
     An array (or array component) item carries its element type under
@@ -341,7 +346,7 @@ def _io_item_element_type(item):
     return t
 
 
-def _is_aliased_logical_item(item) -> bool:
+def _is_aliased_logical_item(item: HirExpr) -> bool:
     """True if an I/O list item's type is a LOGICAL kind aliasing an INTEGER.
 
     These are the kinds whose EXTERNAL list-directed output must be tagged
@@ -353,7 +358,7 @@ def _is_aliased_logical_item(item) -> bool:
     return is_aliased_logical_cpp_type(_io_item_element_type(item))
 
 
-def _is_logical_item(item) -> bool:
+def _is_logical_item(item: HirExpr) -> bool:
     """True if an I/O list item's type is any Fortran LOGICAL kind.
 
     The INTERNAL list-directed value path (``sprintf_list_builder``) has no
@@ -363,8 +368,10 @@ def _is_logical_item(item) -> bool:
     return is_logical_cpp_type(_io_item_element_type(item))
 
 
-def _lower_io_items(io_type, io_items, ctx, is_formatted=True,
-                    logical_tag=None):
+def _lower_io_items(io_type: str, io_items: List[HirExpr], ctx: LowerContext,
+                    is_formatted: bool = True,
+                    logical_tag: Optional[Callable[[HirExpr], bool]] = None
+                    ) -> List[CppExpression]:
     """Lower I/O list items; READ context captures implied-DO lambdas by reference.
 
     Formatted / list-directed items that are derived-type expressions are
@@ -408,7 +415,8 @@ _OBJECT_EXPR_TYPES = (HirVariable, HirArrayRef, HirMemberAccess,
                       HirFunctionCall)
 
 
-def _derived_type_components(expr, ctx):
+def _derived_type_components(expr: HirExpr, ctx: LowerContext
+                             ) -> Optional[List[Tuple[str, CppType, list]]]:
     """Return ``(member_name, CppType, extents)`` in declaration order if
     *expr* is a derived-type expression; ``None`` otherwise.
 
@@ -436,7 +444,8 @@ def _derived_type_components(expr, ctx):
     return comps or None
 
 
-def _expand_derived_type_item(item, ctx, is_formatted: bool):
+def _expand_derived_type_item(item: HirExpr, ctx: LowerContext,
+                              is_formatted: bool) -> List[HirExpr]:
     """Expand a derived-type I/O list item into its component sequence.
 
     Fortran semantics (F2018 12.6.4.8 "Derived-type input/output"): in
@@ -474,7 +483,9 @@ def _expand_derived_type_item(item, ctx, is_formatted: bool):
     return expanded
 
 
-def _resolve_internal_substring_bounds(internal_file, ctx):
+def _resolve_internal_substring_bounds(internal_file: HirExpr,
+                                       ctx: LowerContext
+                                       ) -> Tuple[Optional[CppExpression], Optional[CppExpression], bool]:
     """Extract substring bounds from an internal-file HirSubstringRef.
 
     Returns ``(substring_lo, substring_hi, has_substring)``.  Bounds are
@@ -496,8 +507,12 @@ def _resolve_internal_substring_bounds(internal_file, ctx):
                 substring_hi = hi_expr
     return substring_lo, substring_hi, has_substring
 
-def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
-                                    substring_hi, has_substring):
+def _resolve_internal_file_indexed(iname: str, internal_file: HirExpr,
+                                   ctx: LowerContext,
+                                   substring_lo: Optional[CppExpression],
+                                   substring_hi: Optional[CppExpression],
+                                   has_substring: bool
+                                   ) -> Tuple[str, Optional[Union[int, CppExpression]], Optional[Union[int, CppExpression]]]:
     """Resolve an internal file with array indices or substring ranges."""
     internal_file_str = ""
     internal_file_lo = None
@@ -551,7 +566,8 @@ def _resolve_internal_file_indexed(iname, internal_file, ctx, substring_lo,
         internal_file_str = _cpp_var_name(iname, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi
 
-def _resolve_internal_file(stmt, ctx):
+def _resolve_internal_file(stmt: HirIoStmt, ctx: LowerContext
+                           ) -> Tuple[str, Optional[Union[int, CppExpression]], Optional[Union[int, CppExpression]], str]:
     """Resolve an internal-file unit into ``(file_str, lo, hi, unit)`` bounds.
 
     Returns ``(internal_file_str, internal_file_lo, internal_file_hi,
@@ -599,7 +615,8 @@ def _resolve_internal_file(stmt, ctx):
                 internal_file_str = _cpp_var_name(internal_file, ctx)
     return internal_file_str, internal_file_lo, internal_file_hi, unit_override
 
-def _extract_io_specifiers(stmt, ctx):
+def _extract_io_specifiers(stmt: HirIoStmt, ctx: LowerContext
+                           ) -> Tuple[str, Union[str, CppExpression], int, int, str]:
     """Extract REC/IOSTAT/ERR/END/ADVANCE specifier values from the I/O statement."""
     # ── Extract specifier values ──
     rec_raw = stmt.rec
@@ -618,10 +635,16 @@ def _extract_io_specifiers(stmt, ctx):
     advance = getattr(stmt, 'advance', '') or ""
     return rec_str, iostat_var, err_label, end_label, advance
 
-def _dispatch_io_statement(io_type, stmt, ctx, unit, fmt, item_exprs,
-                            iostat_var, err_label, end_label, advance,
-                            rec_str, internal_file_str,
-                            internal_file_lo, internal_file_hi, fmt_expr):
+def _dispatch_io_statement(io_type: str, stmt: HirIoStmt, ctx: LowerContext,
+                            unit: str, fmt: str,
+                            item_exprs: List[CppExpression],
+                            iostat_var: Union[str, CppExpression],
+                            err_label: int, end_label: int, advance: str,
+                            rec_str: str, internal_file_str: str,
+                            internal_file_lo: Optional[Union[int, CppExpression]],
+                            internal_file_hi: Optional[Union[int, CppExpression]],
+                            fmt_expr: Optional[CppExpression]
+                            ) -> Optional[List[CppStatement]]:
     """Dispatch an I/O statement to its lowering handler."""
     # ── Dispatch ──
     if io_type in ("WRITE", "PRINT"):
@@ -656,9 +679,10 @@ def _dispatch_io_statement(io_type, stmt, ctx, unit, fmt, item_exprs,
         return [CppExprStmt(expr_obj=CppFunctionCall(name=fn_name, args=args))]
     return None
 
-def lower_io(stmt, ctx: LowerContext,
-             format_labels: dict = None,
-             hir_units: list = None) -> Optional[List[CppStatement]]:
+def lower_io(stmt: HirIoStmt, ctx: LowerContext,
+             format_labels: Optional[Dict[int, str]] = None,
+             hir_units: Optional[list] = None
+             ) -> Optional[List[CppStatement]]:
     """Lower a HirIoStmt to typed CppStatement(s).
 
     Routes to the appropriate handler based on ``io_type``.
@@ -722,10 +746,10 @@ def lower_io(stmt, ctx: LowerContext,
 # WRITE / PRINT lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_write(stmt, ctx: LowerContext,
+def _lower_write(stmt: HirIoStmt, ctx: LowerContext,
                  unit: str, fmt: str,
                  item_exprs: List[CppExpression],
-                 iostat_var: str, err_label: int,
+                 iostat_var: Union[str, CppExpression], err_label: int,
                  end_label: int, advance: str,
                  rec_str: str, internal_file_str: str,
                  internal_file_lo: Optional[Union[int, CppExpression]] = None,
@@ -774,10 +798,10 @@ def _lower_write(stmt, ctx: LowerContext,
 # READ lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_read(stmt, ctx: LowerContext,
+def _lower_read(stmt: HirIoStmt, ctx: LowerContext,
                 unit: str, fmt: str,
                 item_exprs: List[CppExpression],
-                iostat_var: str, err_label: int,
+                iostat_var: Union[str, CppExpression], err_label: int,
                 end_label: int, rec_str: str,
                 internal_file_str: str) -> List[CppStatement]:
     """Lower READ to CppReadStmt."""
@@ -820,7 +844,8 @@ def _lower_read(stmt, ctx: LowerContext,
 # OPEN lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
+def _lower_open(stmt: HirIoStmt, unit: str,
+                ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     """Lower OPEN to CppOpenStmt with all specifiers."""
     def _spec_expr(attr: str) -> Optional[CppExpression]:
         """Lower a char-expr specifier's expression slot (e.g. ``form_expr``).
@@ -866,7 +891,8 @@ def _lower_open(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]
 # CLOSE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_close(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
+def _lower_close(stmt: HirIoStmt, unit: str,
+                 ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     """Lower CLOSE to CppCloseStmt."""
     status_expr = None
     if getattr(stmt, 'status_expr', None) is not None and ctx is not None:
@@ -884,9 +910,10 @@ def _lower_close(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[Cp
 # INQUIRE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStatement]:
+def _lower_inquire(stmt: HirIoStmt, unit: str,
+                   ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     """Lower INQUIRE to CppInquireStmt with all specifiers."""
-    def _var_name(val) -> str:
+    def _var_name(val: Any) -> str:
         """Extract a variable name from a dict or HirExpr."""
         if val is None:
             return ""
@@ -927,7 +954,8 @@ def _lower_inquire(stmt, unit: str, ctx: LowerContext = None) -> List[CppStateme
 # REWIND / BACKSPACE / ENDFILE lowering
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_rewind(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
+def _lower_rewind(stmt: HirIoStmt, unit: str,
+                  ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppRewindStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
@@ -935,7 +963,8 @@ def _lower_rewind(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[C
     )]
 
 
-def _lower_backspace(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
+def _lower_backspace(stmt: HirIoStmt, unit: str,
+                     ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppBackspaceStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,
@@ -943,7 +972,8 @@ def _lower_backspace(stmt, unit: str, ctx: Optional[LowerContext] = None) -> Lis
     )]
 
 
-def _lower_endfile(stmt, unit: str, ctx: Optional[LowerContext] = None) -> List[CppStatement]:
+def _lower_endfile(stmt: HirIoStmt, unit: str,
+                   ctx: Optional[LowerContext] = None) -> List[CppStatement]:
     return [CppEndfileStmt(
         unit=unit,
         err_label=getattr(stmt, 'err_label', 0) or None,

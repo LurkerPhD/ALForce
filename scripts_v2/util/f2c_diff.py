@@ -8,7 +8,11 @@ Usage:
 Returns 0 on match, 1 on mismatch.
 Side-by-side diff is printed to stdout.
 """
-import argparse, subprocess, sys, re, os
+import argparse
+import subprocess
+import sys
+import re
+import os
 
 _DEFAULT_BUILD_DIR = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "build_test"))

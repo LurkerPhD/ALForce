@@ -172,17 +172,17 @@ def cmd_diff(rev_a: str, rev_b: str, proj: str = 'mystran',
         b = _extract_for_diff(b_dir, proj, tmp / 'B')
         p = subprocess.run(['diff', '-rq', str(a), str(b)],
                            capture_output=True, text=True)
-        lines = [l for l in p.stdout.splitlines() if l.strip()]
-        only_a = [l for l in lines if l.startswith('Only in ' + str(a))]
-        only_b = [l for l in lines if l.startswith('Only in ' + str(b))]
-        differ = [l for l in lines if l.startswith('Files ')]
+        lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
+        only_a = [ln for ln in lines if ln.startswith('Only in ' + str(a))]
+        only_b = [ln for ln in lines if ln.startswith('Only in ' + str(b))]
+        differ = [ln for ln in lines if ln.startswith('Files ')]
         print(f'{a_dir.name}  vs  {b_dir.name}   ({proj})')
         print(f'  files differing : {len(differ)}')
         print(f'  only in A       : {len(only_a)}')
         print(f'  only in B       : {len(only_b)}')
-        for l in differ[:40]:
-            print('   ~', Path(l.split()[1]).name)
-            print('     ', Path(l.split()[3]).name)
+        for ln in differ[:40]:
+            print('   ~', Path(ln.split()[1]).name)
+            print('     ', Path(ln.split()[3]).name)
         if len(differ) > 40:
             print(f'   … {len(differ) - 40} more')
         if full:

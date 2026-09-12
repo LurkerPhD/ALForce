@@ -17,7 +17,7 @@ return a transformed CppIR tree.  No mutable state, no pass context.
 from __future__ import annotations
 from dataclasses import fields, is_dataclass
 import itertools
-from typing import Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppBinaryOp, CppFunctionCall,
@@ -28,16 +28,19 @@ from src.cpp_ir.expressions import (
     CppF2CCommonBind, CppLambdaExpr, CppF2CAbiCall,
     CppSubstringRef, CppSubstringWrite, CppSliceRef,
 )
+from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
 from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppFor, CppWhile, CppIf, CppCompound,
                                CppFunction, CppWriteStmt, CppSwitch,
-                               CppForallStmt, CppGoto, CppLabel)
-from src.cpp_ir.cpp_types import (CppFundamentalType, CppArrayType,
+                               CppForallStmt, CppGoto, CppLabel,
+                               CppCommonBlock)
+from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppArrayType,
                                    CppReferenceType, CppTemplateType,
                                    CppNamedType, KIND_COMMON_REF)
 from src.intrinsics import runtime_name as _runtime_name
 from src.abi.mangle import safe_ident as _safe_ident
 from src.pipeline_utils import try_int as _try_int
+from src.symbol_table import ScopedSymbolTable
 from src.abi.types import type_to_string
 from src.type_mapping import (
     common_ref_type_name,
@@ -68,7 +71,7 @@ def bind_module_aliases(stmts: List[CppStatement],
     Pure function: walks the CppIR tree (statements + expressions) via
     dataclass reflection, exactly like ``analysis.collect_cpp_var_names``.
     """
-    def _visit(val) -> None:
+    def _visit(val: Any) -> None:
         if val is None:
             return
         if isinstance(val, _MODULE_NAMED_REFS) and val.module_name:
@@ -296,9 +299,6 @@ def match_equiv_assignment(expr: CppExpression, equiv_name: str) -> bool:
 
 # ── DATA initialization rewrite ────────────────────────────────
 
-from typing import Dict
-from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME, F2C_PTR_INT
-
 
 def dedup_cpp_var_decls(body: List[CppStatement],
                         _seen: Optional[Set[str]] = None) -> List[CppStatement]:
@@ -331,7 +331,8 @@ def dedup_cpp_var_decls(body: List[CppStatement],
     return result
 
 
-def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:
+def build_array_static_init_list(cpp_type: CppType,
+                                 pos_vals: dict) -> Optional[str]:
     """Full initializer-list string for a static array's compile-time init.
 
     ``pos_vals`` maps 0-based flat storage positions to rendered C++ values.
@@ -364,7 +365,7 @@ def build_array_static_init_list(cpp_type, pos_vals: dict) -> Optional[str]:
 def apply_data_inits(
     body: List[CppStatement],
     local_data_inits: Dict[str, str],
-    is_commontype_fn=None,
+    is_commontype_fn: Optional[Callable[[CppType], bool]] = None,
     static_data_inited: Optional[set] = None
 ) -> List[CppStatement]:
     """Apply DATA initializer values to local variable declarations.
@@ -391,7 +392,8 @@ def apply_data_inits(
     state on every call).
     """
     if is_commontype_fn is None:
-        is_commontype_fn = lambda _: False
+        def is_commontype_fn(_: Any) -> bool:
+            return False
     if not local_data_inits:
         return body
     if static_data_inited is None:
@@ -456,7 +458,8 @@ def apply_data_inits(
     return new_body
 
 
-def _apply_data_init_to_decl(s, dv, is_commontype_fn,
+def _apply_data_init_to_decl(s: CppVarDecl, dv: str,
+                             is_commontype_fn: Callable[[CppType], bool],
                              static_data_inited: Optional[set] = None) -> list:
     """Apply one DATA init value to a declaration (decl + optional assign)."""
     if is_commontype_fn(s.type) or isinstance(s.type, CppArrayType):
@@ -594,7 +597,7 @@ def emit_common_data_decls(common_blocks_ir: list,
     return data_common_body
 
 
-def common_member_decls(cb, common_data_names: set,
+def common_member_decls(cb: CppCommonBlock, common_data_names: set,
                         existing_names: set, int_width: int) -> list:
     """Declarations for COMMON members referenced by DATA (missing ones)."""
     decls = []
@@ -625,7 +628,8 @@ def common_member_decls(cb, common_data_names: set,
     return decls
 
 
-def common_binding_stmt(cb, common_data_names: set, all_stmts: list) -> list:
+def common_binding_stmt(cb: CppCommonBlock, common_data_names: set,
+                        all_stmts: list) -> list:
     """Emit a single F2C_COMMON binding when one does not already exist.
 
     Iterate cb.members list (NOT the set) to preserve declaration order
@@ -673,7 +677,8 @@ def inject_common_prelude(body: List[CppStatement],
 # ═══════════════════════════════════════════════════════════════════
 
 
-def fixup_cray_pointers(cpp_units: list, gs, cray_entries: list) -> None:
+def fixup_cray_pointers(cpp_units: list, gs: ScopedSymbolTable,
+                        cray_entries: list) -> None:
     """Apply Cray pointer fixups to every function body in the TUs."""
     for tu in cpp_units:
         for block in tu.extern_c_blocks:
@@ -681,7 +686,7 @@ def fixup_cray_pointers(cpp_units: list, gs, cray_entries: list) -> None:
                 fixup_function_body(gs, func.body, cray_entries)
 
 
-def fixup_function_body(gs, body: List[CppStatement],
+def fixup_function_body(gs: ScopedSymbolTable, body: List[CppStatement],
                         cray_entries: list) -> None:
     """Apply Cray pointer fixups to a single function body."""
     if not body:
@@ -720,7 +725,8 @@ def fixup_function_body(gs, body: List[CppStatement],
     add_set_ptr_after_assignments(gs, body, ptr_to_pointee)
 
 
-def add_set_ptr_after_assignments(gs, body, ptr_to_pointee) -> None:
+def add_set_ptr_after_assignments(gs: ScopedSymbolTable, body: list,
+                                  ptr_to_pointee: dict) -> None:
     """Add set_ptr after every Cray pointer assignment (reverse scan)."""
     for i in range(len(body) - 1, -1, -1):
         s = body[i]
@@ -747,7 +753,7 @@ def add_set_ptr_after_assignments(gs, body, ptr_to_pointee) -> None:
             body.insert(i + 1, set_ptr_stmt)
 
 
-def is_scalar_pointee(gs, pointee_name: str) -> bool:
+def is_scalar_pointee(gs: ScopedSymbolTable, pointee_name: str) -> bool:
     """Check if a Cray pointee is a scalar (no real array dimensions)."""
     sym = gs.lookup_flat(pointee_name.lower())
     if not sym:
@@ -762,7 +768,7 @@ def is_scalar_pointee(gs, pointee_name: str) -> bool:
     return True  # Only placeholder dimensions → scalar
 
 
-def is_target_array(gs, target_name: str) -> bool:
+def is_target_array(gs: ScopedSymbolTable, target_name: str) -> bool:
     """Check if a LOC target is an array type (has .data())."""
     sym = gs.lookup_flat(target_name.lower())
     if not sym:
@@ -788,7 +794,8 @@ def build_scalar_deref_expr(safe_ptr: str,
                 inner=CppVariableRef(name=safe_ptr))))
 
 
-def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
+def get_pointee_type_name(gs: ScopedSymbolTable,
+                          pointee_name: str) -> Optional[str]:
     """Get the C++ element type name for a pointee variable."""
     from src.cpp_ir.cpp_types import CppStringType
     sym = gs.lookup_flat(pointee_name.lower())
@@ -804,7 +811,8 @@ def get_pointee_type_name(gs, pointee_name: str) -> Optional[str]:
     return F2C_INTEGER_NAME
 
 
-def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
+def resolve_symbolic_dim(gs: ScopedSymbolTable,
+                         dim_expr: str) -> Optional[str]:
     """Resolve a symbolic dimension expression to its numeric value."""
     if not dim_expr:
         return None
@@ -816,7 +824,7 @@ def resolve_symbolic_dim(gs, dim_expr: str) -> Optional[str]:
     return None
 
 
-def build_pointee_set_ptr(gs, pointee_name: str,
+def build_pointee_set_ptr(gs: ScopedSymbolTable, pointee_name: str,
                           safe_ptr: str) -> Optional[CppExprStmt]:
     """Build a.set_ptr(reinterpret_cast<T*>(ptr1), {dims}) expression."""
     sym = gs.lookup_flat(pointee_name.lower())
@@ -851,7 +859,7 @@ def build_pointee_set_ptr(gs, pointee_name: str,
         args=[ptr_expr, dim_expr]))
 
 
-def pointee_elem_type_name(sym) -> str:
+def pointee_elem_type_name(sym: Any) -> str:
     """Resolve the array element type name for a pointee's set_ptr cast."""
     from src.abi.types import type_to_string as _type_to_str
     pointee_type = getattr(sym, 'cpp_type', None)
@@ -864,7 +872,8 @@ def pointee_elem_type_name(sym) -> str:
     return F2C_INTEGER_NAME
 
 
-def pointee_extents(gs, sym, raw_extents) -> list:
+def pointee_extents(gs: ScopedSymbolTable, sym: Any,
+                    raw_extents: list) -> list:
     """Resolve symbolic pointee extents using ``HirDim.dim_expr``."""
     hdims = getattr(sym, 'dimensions', None)
     extents = []
@@ -880,7 +889,7 @@ def pointee_extents(gs, sym, raw_extents) -> list:
     return extents
 
 
-def replace_pointee_refs_in_body(gs, body: list,
+def replace_pointee_refs_in_body(gs: ScopedSymbolTable, body: list,
                                  pointee_name: str, safe_ptr: str) -> None:
     """Replace all CppVariableRef for the pointee with a dereference expr."""
     pointee_lower = pointee_name.lower() if pointee_name else ""
@@ -949,8 +958,8 @@ def replace_var_ref(expr: CppExpression,
     return expr
 
 
-def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
-                      ptr_name: str) -> None:
+def fixup_loc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
+                      safe_pointee: str, ptr_name: str) -> None:
     """Fixup a Cray pointer assigned via f2c::loc()."""
     is_scalar = is_scalar_pointee(gs, safe_pointee)
 
@@ -974,7 +983,8 @@ def fixup_loc_pointer(gs, body: list, safe_ptr: str, safe_pointee: str,
             body.insert(idx + 1, set_ptr_stmt)
 
 
-def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
+def rewrite_loc_expr(gs: ScopedSymbolTable, s: CppStatement, safe_ptr: str,
+                     loc_target: str) -> None:
     """Rewrite one ``p = f2c::loc(target)`` into a reinterpret_cast.
 
     The loc target's module is read off the original expression being
@@ -1012,7 +1022,7 @@ def rewrite_loc_expr(gs, s, safe_ptr, loc_target) -> None:
                                  inner=inner_expr))
 
 
-def _symbol_is_descriptor_view(gs, name: str) -> bool:
+def _symbol_is_descriptor_view(gs: ScopedSymbolTable, name: str) -> bool:
     """True when *name*'s symbol is the native-Fortran descriptor view.
 
     The structural counterpart of lowering's ``is_descriptor_view`` (a
@@ -1026,7 +1036,7 @@ def _symbol_is_descriptor_view(gs, name: str) -> bool:
     return isinstance(cat, CppArrayType) and bool(cat.is_assumed_shape)
 
 
-def fixup_malloc_pointer(gs, body: list, safe_ptr: str,
+def fixup_malloc_pointer(gs: ScopedSymbolTable, body: list, safe_ptr: str,
                          safe_pointee: str) -> None:
     """Fixup a Cray pointer assigned via malloc/alloc."""
     pointee_decl = next((s for s in body
@@ -1051,7 +1061,8 @@ def fixup_malloc_pointer(gs, body: list, safe_ptr: str,
         body.insert(target_pos, set_ptr_stmt)
 
 
-def malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
+def malloc_insert_pos(body: list, safe_ptr: str,
+                      safe_pointee: str) -> tuple:
     """Find the malloc-call and pointee-decl positions in *body*."""
     insert_pos = None
     pointee_pos = None
@@ -1067,7 +1078,7 @@ def malloc_insert_pos(body, safe_ptr, safe_pointee) -> tuple:
     return insert_pos, pointee_pos
 
 
-def equiv_pointer_pos(body, safe_ptr) -> tuple:
+def equiv_pointer_pos(body: list, safe_ptr: str) -> tuple:
     """Equivalence-backed pointer info: (alias_idx, primary_name)."""
     ptr_lower = safe_ptr.lower()
     for j, s in enumerate(body):
@@ -1080,9 +1091,11 @@ def equiv_pointer_pos(body, safe_ptr) -> tuple:
     return None, None
 
 
-def set_ptr_target_pos(body, safe_pointee, insert_pos,
-                       pointee_pos, equiv_alias_idx,
-                       equiv_primary_name) -> Optional[int]:
+def set_ptr_target_pos(body: list, safe_pointee: str,
+                       insert_pos: Optional[int],
+                       pointee_pos: Optional[int],
+                       equiv_alias_idx: Optional[int],
+                       equiv_primary_name: Optional[str]) -> Optional[int]:
     """Compute where the set_ptr statement should be inserted."""
     if insert_pos is not None:
         return insert_pos  # right after the malloc/alloc statement
@@ -1138,7 +1151,8 @@ def _should_hoist(stmt: CppWriteStmt) -> bool:
     return _is_user_func_call(item)
 
 
-def _hoist_write(stmt: CppWriteStmt, tmp_counter) -> List[CppStatement]:
+def _hoist_write(stmt: CppWriteStmt,
+                 tmp_counter: Iterator[int]) -> List[CppStatement]:
     """Replace write with temp var decl + write using temp var."""
     tmp_name = f"_f2c_wtmp_{next(tmp_counter)}"
     temp_decl = CppVarDecl(
@@ -1180,7 +1194,7 @@ def _has_goto_or_label(stmts: List[CppStatement]) -> bool:
 
 
 def _process_write_hoist_body(body: List[CppStatement],
-                              tmp_counter) -> List[CppStatement]:
+                              tmp_counter: Iterator[int]) -> List[CppStatement]:
     """Recursively process statements, hoisting as needed."""
     guard_hoists = _has_goto_or_label(body)
     result: List[CppStatement] = []
@@ -1197,7 +1211,8 @@ def _process_write_hoist_body(body: List[CppStatement],
     return result
 
 
-def _walk_write_hoist_children(stmt: CppStatement, tmp_counter) -> None:
+def _walk_write_hoist_children(stmt: CppStatement,
+                               tmp_counter: Iterator[int]) -> None:
     """Recurse into compound statements and process their bodies."""
     if isinstance(stmt, CppCompound):
         stmt.stmts = _process_write_hoist_body(stmt.stmts, tmp_counter)

@@ -11,10 +11,11 @@ Usage::
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import re
 
 from src.ast_nodes import FortranType, ArrayType
+from src.cpp_ir.nodes import CppStructMember
 from src.pipeline_utils import PipelineError
 from src.cpp_ir.cpp_types import (
     CppType,
@@ -322,7 +323,7 @@ def fortran_scalar_cpp_name(ftype: str, flags: TypeMappingFlags = None) -> str:
     return _fundamental_name(base, _resolve_width(base, flags))
 
 
-def fortran_rule_to_cpp_type(rule, flags: TypeMappingFlags = None) -> CppType:
+def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None], flags: Optional[TypeMappingFlags] = None) -> CppType:
     """C++ type for a Fortran implicit-typing rule value — single authority.
 
     ``rule`` is an IMPLICIT-statement rule value exactly as the parser stores
@@ -699,7 +700,7 @@ def _map_character_type(ft: FortranType) -> CppStringType:
     return CppStringType(length=ft.length if ft.length > 0 else 1)
 
 
-def _map_scalar_type(clean_base, ft, flags) -> CppFundamentalType:
+def _map_scalar_type(clean_base: str, ft: FortranType, flags: TypeMappingFlags) -> CppFundamentalType:
     """Map a scalar Fortran type to CppFundamentalType (kind-aware)."""
     if ft.kind:
         # COMPLEX kind stores the component kind (e.g. kind=8 for COMPLEX*16),
@@ -799,7 +800,7 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                         lower_bounds=lower_bounds)
 
 
-def _fold_bound(bound, resolve_bound):
+def _fold_bound(bound: Any, resolve_bound: Optional[Callable[[str], Optional[int]]]) -> Any:
     """Fold one dimension bound through *resolve_bound* when it is a symbol.
 
     A numeric bound passes through untouched; a symbolic one (``"n"``) is
@@ -818,8 +819,9 @@ def _fold_bound(bound, resolve_bound):
     return value if value is not None else bound
 
 
-def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
-                                      resolve_bound=None, diagnose=None):
+def derived_type_member_to_cpp_member(member: Any, flags: Optional[TypeMappingFlags] = None,
+                                      resolve_bound: Optional[Callable[[str], Optional[int]]] = None,
+                                      diagnose: Optional[Callable[[str, Any, str], None]] = None) -> Optional[CppStructMember]:
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -974,7 +976,7 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
                            array_extents=extents, init=init_str)
 
 
-def _derived_member_init_to_str(minit) -> Optional[str]:
+def _derived_member_init_to_str(minit: Any) -> Optional[str]:
     """Render a derived-type member initializer to a C++ initializer string.
 
     Shared by ``derived_type_member_to_cpp_member``; the literal rendering is

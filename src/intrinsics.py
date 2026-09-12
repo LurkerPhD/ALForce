@@ -255,7 +255,7 @@ FORTRAN_INTRINSIC_TO_C = {
     "WRITE":      "f2c::write",
     "READ":       "f2c::read",
     # ── Additional intrinsics (lowered by call_hir / expr_hir) ──
-    "FREE":        "f2c::free",
+    # (FREE is already mapped above, next to MALLOC — its C-runtime partner.)
     "ETIME":       "f2c::etime",
     "DATE":        "f2c::date",
     "TIME":        "f2c::time",

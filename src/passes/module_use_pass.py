@@ -18,7 +18,7 @@ Populates:
 from __future__ import annotations
 import os
 import re
-from typing import Dict, List, Tuple, Any, Optional, Set
+from typing import Dict, List, Tuple, Any, Optional, Set, Iterable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import (
@@ -26,9 +26,10 @@ from src.cpp_ir.cpp_types import (
     is_void_cpp_type,
 )
 from src.cpp_ir.nodes import CppStructDef
-from src.diagnostics import DiagnosticCollector, E_CODEGEN_TYPE
+from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirUnitKind, HirDeclaration, HirUseStmt, HirLiteral, HirUnaryOp,
+    HirSymbol, HirUnit, HirExpr,
 )
 from src.ast_nodes import FortranType, NodeType
 from src.intrinsics import INTRINSIC_MODULE_NAMES
@@ -58,7 +59,7 @@ class ModuleUsePass(Pass):
     # the pass does instead of raising AttributeError on its failure path.
     _dc: DiagnosticCollector = None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._dc = DiagnosticCollector()
 
@@ -222,7 +223,9 @@ class ModuleUsePass(Pass):
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _collect_module_vars(self, h_units, ctx) -> tuple:
+    def _collect_module_vars(self, h_units: List[HirUnit],
+                             ctx: PassContext
+                             ) -> Tuple[Dict[str, List[Dict]], Dict[str, Dict[str, str]]]:
         """Phase 1: collect module-level variables and their visibility."""
         module_vars: Dict[str, List[Dict]] = {}
         module_visibility: Dict[str, Dict[str, str]] = {}
@@ -280,9 +283,11 @@ class ModuleUsePass(Pass):
             return "public"
         return "private" if default_private else "public"
 
-    def _record_module_var(self, sym, stmt, visibility, info_list, ctx,
-                           default_private, explicit_public,
-                           explicit_private) -> None:
+    def _record_module_var(self, sym: HirSymbol, stmt: HirDeclaration,
+                           visibility: Dict[str, str], info_list: List[Dict],
+                           ctx: PassContext, default_private: bool,
+                           explicit_public: Set[str],
+                           explicit_private: Set[str]) -> None:
         """Record one module variable's visibility/type/param/init."""
         vname = sym.name.lower()
         # PRIVATE attribute on the declaration (captured onto the symbol by
@@ -354,7 +359,7 @@ class ModuleUsePass(Pass):
             gs_sym.is_parameter = True
 
     @staticmethod
-    def _build_module_proc_map(h_units) -> dict:
+    def _build_module_proc_map(h_units: List[HirUnit]) -> Dict[str, str]:
         """Build the procedure → parent module map."""
         module_proc_map: Dict[str, str] = {}
         for hu in h_units:
@@ -366,16 +371,16 @@ class ModuleUsePass(Pass):
                     module_proc_map[child.name.lower()] = mname
         return module_proc_map
 
-    def _scan_hir_use(self, hu,
+    def _scan_hir_use(self, hu: HirUnit,
                        module_use_map: Dict[Tuple[str, str], List[str]],
                        module_rename_map: Dict[Tuple[str, str], Dict[str, str]],
                        module_vars: Dict[str, List[Dict]],
-                       module_visibility: Dict[str, Dict[str, str]] = None,
-                       external_module_vars: Dict[str, Dict[str, Any]] = None,
-                       external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = None,
-                       converted_modules: Set[str] = None,
-                       module_file_map: Dict[str, str] = None,
-                       converted_exports: Dict[str, Dict[str, Dict]] = None) -> None:
+                       module_visibility: Optional[Dict[str, Dict[str, str]]] = None,
+                       external_module_vars: Optional[Dict[str, Dict[str, Any]]] = None,
+                       external_module_use: Optional[Dict[Tuple[str, str], Dict[str, Dict]]] = None,
+                       converted_modules: Optional[Set[str]] = None,
+                       module_file_map: Optional[Dict[str, str]] = None,
+                       converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -560,8 +565,11 @@ class ModuleUsePass(Pass):
                                converted_modules, module_file_map,
                                converted_exports)
 
-    def _record_external_module_imports(self, key, stmt, module_name,
-                                        ext_vars, external_module_use) -> None:
+    def _record_external_module_imports(self, key: Tuple[str, str],
+                                        stmt: HirUseStmt, module_name: str,
+                                        ext_vars: Dict[str, Any],
+                                        external_module_use: Dict[Tuple[str, str], Dict[str, Dict]]
+                                        ) -> None:
         """Record USE-imported variables whose symbol lives in another TU.
 
         Applies to (a) external (unconverted) modules and (b) converted modules
@@ -619,8 +627,8 @@ class ModuleUsePass(Pass):
             }
 
     def _collect_external_module_vars(
-            self, ctx, converted_modules: Set[str]
-    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef]]:
+            self, ctx: PassContext, converted_modules: Set[str]
+    ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, CppStructDef], Dict[str, str]]:
         """Resolve variables + derived-type structs for modules referenced via
         USE but not converted.
 
@@ -648,7 +656,7 @@ class ModuleUsePass(Pass):
         converted_paths = {hu.source_file for hu in ctx.hir_units if hu.source_file}
         used_modules: Set[str] = set()
 
-        def _collect(unit) -> None:
+        def _collect(unit: HirUnit) -> None:
             for stmt in getattr(unit, 'body', []):
                 if isinstance(stmt, HirUseStmt) and stmt.module_name:
                     used_modules.add(stmt.module_name)
@@ -694,7 +702,8 @@ class ModuleUsePass(Pass):
         native: Dict[str, Dict[str, Any]] = self._build_indexed(
             ctx, parsed, module_sources, external_names)
 
-        def _scan_cached(path, _ctx, warn=False):
+        def _scan_cached(path: str, _ctx: PassContext,
+                         warn: bool = False) -> Dict[str, Dict[str, Any]]:
             # The closure is lowered up front; anything outside it is resolved
             # on demand, one file at a time (a USE may name a module the
             # closure walk did not reach).  That path cannot see another
@@ -780,19 +789,18 @@ class ModuleUsePass(Pass):
             # selector's own value must be resolvable first, and
             # ``_resolve_char_lengths`` above may have just supplied it.
             self._resolve_module_var_kinds(exports, flags)
-            # A derived-type member may use a USE-imported kind selector
-            # (REAL(DOUBLE)); the single-file scanner cannot fold it, but the
-            # assembled export set can — the native-module analogue of
-            # KindResolutionPass (mirrors ``_resolve_char_lengths`` above).
-            self._resolve_struct_kinds(
-                structs, mod_info.get("struct_kinds") or {}, exports, flags)
-            # A derived-type member may also use a USE-imported CHARACTER
-            # length specifier (CHARACTER(LEN=JCARD_LEN)); the assembled
-            # export set resolves it the same way — the native-module
-            # analogue of CharLenResolutionPass (mirrors
-            # ``_resolve_struct_kinds`` above).
-            self._resolve_struct_char_lens(
-                structs, mod_info.get("struct_char_lens") or {}, exports, flags)
+            # NOTE: a derived-type member whose kind selector or CHARACTER
+            # length is imported via USE is resolved by the SHARED-CONTEXT
+            # derivation now, not here.  `71a3d110` ("one derivation for
+            # native modules — drop the second scanner") removed the
+            # hand-written AST scanner that fed the
+            # ``struct_kinds``/``struct_char_lens`` tables, because the
+            # shared context resolves those facts itself (its commit message
+            # names exactly the three cross-file cases it adds: the D1 kind
+            # selector, a LEN() inquiry against another module's CHARACTER,
+            # and INTEGER(LONG)).  The two consumers were left behind and are
+            # removed here — their inputs had no producer, so their bodies
+            # never executed.
             # Only PUBLIC entities belong to the module's export set — a
             # PRIVATE variable is inaccessible to USE association (F2018
             # 8.4.1.2), so it must never be imported by a bare ``USE`` and
@@ -880,7 +888,7 @@ class ModuleUsePass(Pass):
                 changed = True
 
     @staticmethod
-    def _wrap_ast_dims(element_type, dims) -> "CppArrayType":
+    def _wrap_ast_dims(element_type: CppType, dims: List[Any]) -> "CppArrayType":
         """Wrap a scalar element type in a CppArrayType from raw AST dims.
 
         The AST spells each dimension as a one-element list: ``[[3]]`` for
@@ -920,8 +928,8 @@ class ModuleUsePass(Pass):
                             lower_bounds=lower_bounds,
                             is_assumed_size=is_assumed_size)
 
-    @staticmethod
-    def _resolve_module_var_kinds(exports: Dict[str, Any], flags) -> None:
+    def _resolve_module_var_kinds(self, exports: Dict[str, Any],
+                                  flags: TypeMappingFlags) -> None:
         """Rewrite ``cpp_type`` of MODULE-SCOPE variables whose kind selector
         is a symbol.
 
@@ -930,18 +938,19 @@ class ModuleUsePass(Pass):
         scanner (``_scan_module_file``) cannot see ``dp``, so it maps the
         declaration with the default width; here the full export set is
         assembled, so the selector resolves to the target PARAMETER's
-        ``init_value`` — the same authority ``_resolve_struct_kinds`` uses for
-        derived-type MEMBERS, and the same shape as ``_resolve_char_lengths``
-        for CHARACTER lengths (the native-module analogue of
+        ``init_value`` — the same shape as ``_resolve_char_lengths`` for
+        CHARACTER lengths (the native-module analogue of
         ``KindResolutionPass``).
+
+        A derived-type MEMBER with such a selector is NOT resolved here: the
+        shared-context derivation owns that (see the note at the call site in
+        ``_collect_external_module_vars``).
 
         Without this, a module-scope declaration kept the default width while
         a member was resolved correctly — the divergence
         ``gap_native_module_scope_kind`` pins, which is invisible in exactly
         the configurations where the default happens to match the selector.
         """
-        from src.type_mapping import fortran_to_cpp_type
-        from src.ast_nodes import FortranType
         # Iterate: a selector may itself be defined in terms of another.
         changed = True
         while changed:
@@ -970,7 +979,17 @@ class ModuleUsePass(Pass):
                             info.get("_dims") or [],
                             deferred=bool(info.get("_deferred", False))),
                         flags)
-                except Exception:
+                except Exception as e:
+                    # The declaration keeps its default width.  Report it: a
+                    # silently-skipped kind selector is the "wrong width, no
+                    # diagnostic" class this pass family has been fixing, and
+                    # the surrounding loop cannot tell "nothing to resolve"
+                    # from "resolution failed" (audit 19-6; bandit B112).
+                    self._dc.warning(
+                        "W050",
+                        f"could not resolve the kind selector of module "
+                        f"variable '{info.get('_var_type', '')}' — it keeps "
+                        f"the default width ({e})")
                     continue
                 if new_type is None:
                     continue
@@ -978,131 +997,8 @@ class ModuleUsePass(Pass):
                 info["kind_name"] = ""   # resolved — clear the marker
                 changed = True
 
-    def _resolve_struct_kinds(self, structs, struct_kinds, exports,
-                              flags) -> None:
-        """Resolve USE-imported kind selectors in derived-type members.
-
-        A native module may declare ``REAL(DOUBLE) :: x`` inside a ``TYPE``
-        block where ``DOUBLE`` is imported via USE.  The single-file scanner
-        (``_scan_module_file``) maps such a member to the default-width type
-        (``f2c_real``) because it cannot see ``DOUBLE``; here the full export
-        set is assembled, so the kind symbol resolves the same way
-        ``_resolve_char_lengths`` resolves a CHARACTER length symbol: the
-        value is the target PARAMETER's ``init_value`` (the same authority
-        ``KindResolutionPass`` reads for converted-module declarations).
-        The resolved member is re-mapped with ``derived_type_member_to_cpp_member``
-        so the struct body and the converted-module representation lower
-        byte-identically.
-        """
-        from src.ast_nodes import TypeMember as _ASTTypeMember
-        for sname, m_map in (struct_kinds or {}).items():
-            sdef = structs.get(sname)
-            if sdef is None:
-                continue
-            for member in sdef.members:
-                info = m_map.get(member.name)
-                if info is None:
-                    continue
-                kname = info.get("kind_name")
-                if not kname:
-                    continue
-                target = exports.get(kname)
-                if target is None:
-                    continue
-                init = target.get("init_value")
-                try:
-                    kind = int(init) if init is not None else None
-                except (ValueError, TypeError):
-                    kind = None
-                if not kind:
-                    continue
-                tm = _ASTTypeMember(
-                    name=member.name, var_type=info["var_type"], kind=kind,
-                    char_len=info["char_len"], dimension=info["dimension"],
-                    initial_value=info["initial_value"],
-                    is_pointer=info["is_pointer"],
-                    is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(
-                    tm, flags, diagnose=self._report_unfolded_member_bound)
-                member.type = new_member.type
-                member.array_extents = new_member.array_extents
-                member.init = new_member.init
-
-    def _resolve_struct_char_lens(self, structs, struct_char_lens, exports,
-                                  flags) -> None:
-        """Resolve USE-imported CHARACTER lengths in derived-type members.
-
-        A native module may declare ``CHARACTER(LEN=JCARD_LEN) :: method``
-        inside a ``TYPE`` block where ``JCARD_LEN`` is imported via USE.  The
-        single-file scanner (``_scan_module_file``) maps such a member to the
-        placeholder width (``fstring<1>``) because it cannot see
-        ``JCARD_LEN``; here the full export set is assembled, so the length
-        symbol resolves the same way ``_resolve_char_lengths`` resolves a
-        CHARACTER length symbol: a ``LEN(sym)`` inquiry yields *sym*'s
-        CHARACTER length, a bare *sym* yields *sym*'s value (an integer named
-        constant), and a specification expression is folded over those
-        values.  The resolved member is re-mapped with
-        ``derived_type_member_to_cpp_member`` so the struct body and the
-        converted-module representation lower byte-identically.
-        """
-        from src.ast_nodes import TypeMember as _ASTTypeMember
-        for sname, m_map in (struct_char_lens or {}).items():
-            sdef = structs.get(sname)
-            if sdef is None:
-                continue
-            for member in sdef.members:
-                info = m_map.get(member.name)
-                if info is None:
-                    continue
-                length = None
-                if info.get("length_expr") is not None:
-                    length = ModuleUsePass._eval_export_len_expr(
-                        info["length_expr"], exports)
-                else:
-                    ln = info.get("length_name") or ""
-                    target = exports.get(ln) if ln else None
-                    if info.get("length_inquiry"):
-                        length = ModuleUsePass._char_len(
-                            target.get("cpp_type")) \
-                            if target is not None else None
-                    else:
-                        init = target.get("init_value") \
-                            if target is not None else None
-                        try:
-                            length = int(init) if init is not None else None
-                        except (ValueError, TypeError):
-                            length = None
-                if not length or length < 1:
-                    continue
-                tm = _ASTTypeMember(
-                    name=member.name, var_type=info["var_type"],
-                    char_len=length, dimension=info["dimension"],
-                    initial_value=info["initial_value"],
-                    is_pointer=info["is_pointer"],
-                    is_allocatable=info["is_allocatable"])
-                new_member = derived_type_member_to_cpp_member(
-                    tm, flags, diagnose=self._report_unfolded_member_bound)
-                member.type = new_member.type
-                member.array_extents = new_member.array_extents
-                member.init = new_member.init
-
-    def _report_unfolded_member_bound(self, member_name, bound, detail) -> None:
-        """Report a derived-type member extent that could not be folded.
-
-        The struct body is re-emitted into the using unit's HEADER, where the
-        bound's name (a module PARAMETER that did not resolve, a dummy, ...)
-        is not in scope — so the symbolic form cannot be emitted.  Same
-        diagnostic as ``TypeDeclPass`` for the converted-module path, so a
-        user sees one code regardless of which side derives the struct.
-        """
-        self._dc.error(
-            E_CODEGEN_TYPE,
-            f"cannot resolve the dimension bound of member '{member_name}' "
-            f"({detail}); the struct is emitted into a header where that name "
-            f"is not in scope")
-
     @staticmethod
-    def _char_len(cpp_type) -> Optional[int]:
+    def _char_len(cpp_type: Optional[CppType]) -> Optional[int]:
         """CHARACTER length of a scalar or array Cpp type; None if not CHARACTER.
 
         An array of CHARACTER carries its element length on the element type —
@@ -1118,7 +1014,7 @@ class ModuleUsePass(Pass):
         return None
 
     @staticmethod
-    def _with_char_len(cpp_type, new_len: int) -> CppType:
+    def _with_char_len(cpp_type: Optional[CppType], new_len: int) -> CppType:
         """Rewrite a CHARACTER scalar/array type to the given element length.
 
         Preserves the array shape, replacing only the element type — mirrors
@@ -1139,7 +1035,7 @@ class ModuleUsePass(Pass):
         return new_scalar
 
     @staticmethod
-    def _eval_export_len_expr(expr, exports: Dict[str, Any]) -> Optional[int]:
+    def _eval_export_len_expr(expr: Any, exports: Dict[str, Any]) -> Optional[int]:
         """Evaluate a native-module length specification expression.
 
         Mirrors ``CharLenResolutionPass`` for the native-module export set:
@@ -1189,7 +1085,9 @@ class ModuleUsePass(Pass):
         return None
 
     @staticmethod
-    def _collect_external_struct_defs(external_module_use, all_structs) -> Dict[str, list]:
+    def _collect_external_struct_defs(
+            external_module_use: Dict[Tuple[str, str], Dict[str, Dict]],
+            all_structs: Dict[str, CppStructDef]) -> Dict[str, list]:
         """Collect the derived-type struct bodies each using unit must re-emit.
 
         ``external_module_use`` maps ``(file_id, unit) → {local → info}``; an
@@ -1201,13 +1099,16 @@ class ModuleUsePass(Pass):
         """
         per_file: Dict[str, Dict[str, CppStructDef]] = {}
 
-        def _collect_member_structs(member_type, into, visiting) -> None:
+        def _collect_member_structs(member_type: Optional[CppType],
+                                    into: Dict[str, CppStructDef],
+                                    visiting: Set[str]) -> None:
             if isinstance(member_type, CppNamedType):
                 _collect(member_type.name, into, visiting)
             elif isinstance(member_type, CppArrayType):
                 _collect_member_structs(member_type.element_type, into, visiting)
 
-        def _collect(struct_name: str, into, visiting) -> None:
+        def _collect(struct_name: str, into: Dict[str, CppStructDef],
+                     visiting: Set[str]) -> None:
             struct_name = struct_name.lower()
             if struct_name in into or struct_name in visiting:
                 return
@@ -1236,8 +1137,9 @@ class ModuleUsePass(Pass):
 
         return {fid: list(structs.values()) for fid, structs in per_file.items()}
 
-    def _index_native_sources(self, roots, converted_paths, parsed,
-                              module_sources) -> None:
+    def _index_native_sources(self, roots: Iterable[str], converted_paths: Set[str],
+                              parsed: Dict[str, list],
+                              module_sources: Dict[str, str]) -> None:
         """Phase 1 of the native-module index: parse, and record who owns what.
 
         Records into the two accumulators the caller owns, so several search
@@ -1295,7 +1197,8 @@ class ModuleUsePass(Pass):
                             module_sources[mname] = path
 
     @staticmethod
-    def _closure_sources(parsed, module_sources, seeds):
+    def _closure_sources(parsed: Dict[str, list], module_sources: Dict[str, str],
+                         seeds: Iterable[str]) -> Set[str]:
         """Files defining a module REACHABLE from *seeds* through USE.
 
         Phase 2 lowers the closure rather than every indexed file, and that is
@@ -1344,14 +1247,18 @@ class ModuleUsePass(Pass):
                     stack.append(t)
         return {module_sources[m] for m in seen}
 
-    def _build_indexed(self, ctx, parsed, module_sources, seeds):
+    def _build_indexed(self, ctx: PassContext, parsed: Dict[str, list],
+                       module_sources: Dict[str, str],
+                       seeds: Iterable[str]) -> Dict[str, Dict[str, Any]]:
         """Derive the closure of *seeds* out of an already-indexed tree."""
         wanted = self._closure_sources(parsed, module_sources, seeds)
         return self._derive_native_modules(
             {p: u for p, u in parsed.items() if p in wanted}, ctx)
 
-    def _build_native_module_index(self, ctx, roots, converted_paths,
-                                   seeds=None):
+    def _build_native_module_index(self, ctx: PassContext, roots: Iterable[str],
+                                   converted_paths: Set[str],
+                                   seeds: Optional[Iterable[str]] = None
+                                   ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
         """Both phases of the native-module index over one set of roots.
 
         A native module's facts are not independent of its neighbours, so the
@@ -1394,7 +1301,8 @@ class ModuleUsePass(Pass):
             {p: u for p, u in parsed.items() if p in wanted},
             ctx), module_sources
 
-    def _derive_native_modules(self, parsed, ctx):
+    def _derive_native_modules(self, parsed: Dict[str, list],
+                               ctx: PassContext) -> Dict[str, Dict[str, Any]]:
         """Lower every native source into ONE context and derive all modules."""
         from src.passes.ast_to_hir import FortranASTToHIRPass
         from src.passes.kind_resolution import KindResolutionPass
@@ -1402,7 +1310,7 @@ class ModuleUsePass(Pass):
         from src.passes.type_decl_pass import TypeDeclPass
         import dataclasses as _dc
 
-        def _to_dict(o):
+        def _to_dict(o: Any) -> Any:
             if _dc.is_dataclass(o):
                 d = {'__type__': type(o).__name__}
                 for f in _dc.fields(o):
@@ -1556,8 +1464,6 @@ class ModuleUsePass(Pass):
                 'vars': vars_,
                 'uses': uses,
                 'structs': structs_by_name,
-                'struct_kinds': {},
-                'struct_char_lens': {},
                 'visibility': {k.lower(): v for k, v in
                                (module_visibility.get(mname) or {}).items()},
                 'procs': procs,
@@ -1566,7 +1472,7 @@ class ModuleUsePass(Pass):
             by_path[path] = {i['name']: i for i in infos}
         return by_path
 
-    def _scan_module_file(self, path: str, ctx,
+    def _scan_module_file(self, path: str, ctx: PassContext,
                           warn: bool = False) -> Dict[str, Dict[str, Any]]:
         """Derive ONE native module file's facts through Path A.
 
@@ -1607,9 +1513,11 @@ class ModuleUsePass(Pass):
             return {}
         return self._derive_native_modules({path: units}, ctx).get(path, {})
 
-    def _build_converted_module_exports(self, h_units, module_vars,
-                                        external_module_vars,
-                                        module_visibility) -> dict:
+    def _build_converted_module_exports(self, h_units: List[HirUnit],
+                                        module_vars: Dict[str, List[Dict]],
+                                        external_module_vars: Dict[str, Dict[str, Any]],
+                                        module_visibility: Dict[str, Dict[str, str]]
+                                        ) -> Dict[str, Dict[str, dict]]:
         """Transitive public-entity set of each CONVERTED module.
 
         A module's public entities are its own declarations PLUS every
@@ -1716,7 +1624,7 @@ class ModuleUsePass(Pass):
         return exports
 
     @staticmethod
-    def _use_imports_name(use, var: str) -> bool:
+    def _use_imports_name(use: HirUseStmt, var: str) -> bool:
         """True when a USE statement makes ``var`` accessible in the using unit.
 
         For an ``ONLY:`` list only the listed/renamed original names are
@@ -1732,7 +1640,7 @@ class ModuleUsePass(Pass):
             return var in {orig.lower() for (_local, orig) in rename_pairs}
         return True
 
-    def _hir_param_init_to_cpp(self, init_expr,
+    def _hir_param_init_to_cpp(self, init_expr: Optional[HirExpr],
                                param_values: Optional[Dict[str, str]] = None
                                ) -> Tuple[Optional[str], str]:
         """Render a PARAMETER initializer (HIR) to ``(C++ literal, lit_type)``.
@@ -1759,7 +1667,7 @@ class ModuleUsePass(Pass):
         return init_str, self._infer_hir_param_lit_type(init_expr)
 
     @staticmethod
-    def _infer_hir_param_lit_type(expr) -> str:
+    def _infer_hir_param_lit_type(expr: Optional[HirExpr]) -> str:
         """Classify the initializer's own Fortran kind.
 
         The declaration's storage type is the semantic authority for a named
@@ -1788,7 +1696,9 @@ class ModuleUsePass(Pass):
             return None, ""
         return rendered, (lit_type or "").upper()
 
-    def _use_imported_names(self, stmt, mod_vars, visibility) -> tuple:
+    def _use_imported_names(self, stmt: HirUseStmt, mod_vars: List[Dict],
+                            visibility: Dict[str, str]
+                            ) -> Tuple[List[str], Dict[str, str]]:
         """Compute imported names and rename updates for one USE statement."""
         rename_pairs = stmt.rename_pairs
 
@@ -1830,7 +1740,7 @@ class ModuleUsePass(Pass):
                         if _is_public(mv["name"])]
         return imported, rename_updates
 
-    def _detect_use_cycles(self, h_units) -> List[List[str]]:
+    def _detect_use_cycles(self, h_units: List[HirUnit]) -> List[List[str]]:
         """Detect USE dependency cycles between MODULE units.
 
         Builds a directed graph module → {modules it USEs}, then runs DFS

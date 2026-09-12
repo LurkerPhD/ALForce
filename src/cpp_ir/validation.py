@@ -12,7 +12,7 @@ from typing import List
 
 from src.cpp_ir.nodes import (
     CppTranslationUnit, CppCompound, CppVarDecl,
-    CppFor, CppIf, CppGoto, CppLabel, CppSwitch,
+    CppFor, CppIf, CppGoto, CppLabel, CppSwitch, CppStatement,
 )
 from src.diagnostics import Diagnostic
 
@@ -42,7 +42,7 @@ def _validate_labels(tu: CppTranslationUnit) -> List[Diagnostic]:
     goto_targets = set()
     label_targets = set()
 
-    def _collect(stmts) -> None:
+    def _collect(stmts: List[CppStatement]) -> None:
         for s in stmts:
             if isinstance(s, CppGoto):
                 goto_targets.add(s.label)
@@ -85,7 +85,7 @@ def _validate_types(tu: CppTranslationUnit) -> List[Diagnostic]:
     return diags
 
 
-def _validate_stmt_types(stmts, func_name: str = "") -> List[Diagnostic]:
+def _validate_stmt_types(stmts: List[CppStatement], func_name: str = "") -> List[Diagnostic]:
     diags: List[Diagnostic] = []
     for s in stmts:
         if isinstance(s, CppVarDecl) and s.type is None:

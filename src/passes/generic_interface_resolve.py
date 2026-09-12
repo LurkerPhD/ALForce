@@ -12,14 +12,14 @@ This is pure analysis + simple string-name rewrite — no lowering.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Union
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.implicit import default_implicit_type_name
 from src.abi.names import (default_int_type_name, default_real_type_name,
                            default_logical_type_name, complex_ctor_name)
 from src.hir.nodes import (
-    HirUnit, HirCall, HirCallArg,
+    HirUnit, HirStmt, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
 )
 
@@ -70,14 +70,16 @@ class GenericInterfaceResolvePass(Pass):
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache,
+    def _walk_body(self, body: List[HirStmt], interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4) -> None:
         """Walk body statements, resolving generic calls in-place."""
         for stmt in body:
             self._walk_stmt(stmt, interface_map, contained_index, type_cache,
                         int_width, real_width)
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache,
+    def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit], type_cache: Dict[str, str],
                    int_width: int = 4, real_width: int = 4) -> None:
         """Recurse into HirCall, HirIf bodies, HirAssignment values, etc."""
         if isinstance(stmt, HirCall):
@@ -103,7 +105,10 @@ class GenericInterfaceResolvePass(Pass):
                     self._resolve_call(item, interface_map, contained_index, type_cache,
                                        int_width, real_width)
 
-    def _resolve_call(self, call, interface_map, contained_index, type_cache,
+    def _resolve_call(self, call: Union[HirCall, HirFunctionCall],
+                      interface_map: Dict[str, List[str]],
+                      contained_index: Dict[str, HirUnit],
+                      type_cache: Dict[str, str],
                       int_width: int = 4, real_width: int = 4) -> None:
         """If the call targets a generic interface, resolve to specific procedure."""
         cname = call.name.lower()
@@ -120,7 +125,8 @@ class GenericInterfaceResolvePass(Pass):
             call.name = matched
 
     @staticmethod
-    def _get_arg_types(call, type_cache: Dict[str, str],
+    def _get_arg_types(call: Union[HirCall, HirFunctionCall],
+                       type_cache: Dict[str, str],
                        int_width: int = 4, real_width: int = 4) -> Optional[List[str]]:
         """Get C++ type names for each argument in the call."""
         arg_types: List[str] = []

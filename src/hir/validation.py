@@ -12,9 +12,10 @@ input never trips them.
 """
 
 from __future__ import annotations
-from typing import List
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from src.diagnostics import Diagnostic, SourceLocation
+from src.symbol_table import ScopedSymbolTable
 from src.hir.nodes import (
     HirUnit, HirUnitKind, HirAssignment, HirArrayRef, HirCrayPointerStmt,
     HirIoStmt, HirVariable, HirSubstringRef, HirMemberAccess,
@@ -24,12 +25,14 @@ from src.hir.nodes import (
 
 
 def validate_hir_units(units: List[HirUnit],
-                       symbols=None,
-                       external_module_use=None,
-                       check_expr_types=False,
-                       unit_params=None,
-                       module_rename_map=None,
-                       hosts=None) -> List[Diagnostic]:
+                       symbols: Optional[ScopedSymbolTable] = None,
+                       external_module_use: Optional[Dict[Tuple[str, str],
+                                                            Dict[str, Any]]] = None,
+                       check_expr_types: bool = False,
+                       unit_params: Optional[Dict[str, Dict[str, Any]]] = None,
+                       module_rename_map: Optional[Dict[Tuple[str, str],
+                                                          Dict[str, str]]] = None,
+                       hosts: Optional[List[str]] = None) -> List[Diagnostic]:
     """Validate all invariants of a list of HIR units.
 
     Returns a list of :class:`Diagnostic` records.  Empty list means the
@@ -99,7 +102,7 @@ def _validate_expr_types(hu: HirUnit) -> List[Diagnostic]:
     return diags
 
 
-def _is_h008_exempt(node) -> bool:
+def _is_h008_exempt(node: Any) -> bool:
     """Documented H008 exemptions.
 
     - Intrinsic calls: their result type lives in the runtime/intrinsic
@@ -126,7 +129,7 @@ def _is_h008_exempt(node) -> bool:
     return False
 
 
-def _iter_hir_exprs(node):
+def _iter_hir_exprs(node: Any) -> Iterator[HirExpr]:
     """Yield every HirExpr node (and nested) in *node* (pre-order)."""
     from dataclasses import fields, is_dataclass
 
@@ -143,8 +146,13 @@ def _iter_hir_exprs(node):
                 yield from _iter_hir_exprs(val)
 
 
-def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
-                    unit_params, module_rename_map=None) -> List[Diagnostic]:
+def _validate_names(hu: HirUnit, symbols: ScopedSymbolTable,
+                    external_module_use: Dict[Tuple[str, str], Dict[str, Any]],
+                    hosts: List[str],
+                    unit_params: Dict[str, Dict[str, Any]],
+                    module_rename_map: Optional[Dict[Tuple[str, str],
+                                                       Dict[str, str]]] = None
+                    ) -> List[Diagnostic]:
     """H007: every variable reference in *hu* resolves in the symbol table.
 
     The scoped symbol table (unit scope first, then global excluding COMMON
@@ -202,7 +210,8 @@ def _validate_names(hu: HirUnit, symbols, external_module_use, hosts,
     return diags
 
 
-def _lookup_in_hosts(symbols, low, hosts, restore_to) -> bool:
+def _lookup_in_hosts(symbols: ScopedSymbolTable, low: str,
+                     hosts: List[str], restore_to: str) -> bool:
     """Whether *low* resolves in any host-association unit scope."""
     for host in hosts or []:
         symbols.set_current_unit(host)
@@ -225,7 +234,7 @@ def _is_intrinsic_module_constant(name: str) -> bool:
             or intrinsic_module_kind(name) is not None)
 
 
-def _iter_var_refs(node):
+def _iter_var_refs(node: Any) -> Iterator[HirExpr]:
     """Yield variable-reference nodes (and their nested references) in *node*."""
     from dataclasses import fields, is_dataclass
 

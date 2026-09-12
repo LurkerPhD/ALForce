@@ -16,7 +16,7 @@ from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
-from src.hir.nodes import HirUnitKind
+from src.hir.nodes import HirUnit, HirUnitKind
 
 
 class EntryExpanderPass(Pass):
@@ -56,7 +56,8 @@ class EntryExpanderPass(Pass):
 
         return PassResult.success(input_data, diagnostics=self._dc)
 
-    def _scan_hir_unit(self, hu, result: Dict[tuple, List[dict]]) -> None:
+    def _scan_hir_unit(self, hu: HirUnit,
+                       result: Dict[tuple, List[dict]]) -> None:
         """Scan a HIR unit for ENTRY points.
 
         Both SUBROUTINE and FUNCTION units can declare ENTRY points

@@ -133,7 +133,7 @@ def commit_entry(args) -> int:
     me = git_config_user_name(root)
     if not commit_src(root, entry, f"{me}/human-backfill",
                       files_changed=rep.get('files_changed')):
-        log.action(f"没有可提交的 src/ 改动", indent=0, action=Action.ERROR)
+        log.action("没有可提交的 src/ 改动", indent=0, action=Action.ERROR)
         return 1
     # 契约 JSON 已消费完毕,用后即删(durable record = 完整输出 log)
     report_mod.remove_report(root, entry_id)

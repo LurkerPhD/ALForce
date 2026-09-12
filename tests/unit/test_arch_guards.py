@@ -5,7 +5,9 @@ Each test is a grep/ast-based assertion that fails if a forbidden
 pattern appears in the codebase.
 """
 
-import ast, pathlib, re
+import ast
+import pathlib
+import re
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 
@@ -125,8 +127,8 @@ def test_no_print_in_passes():
                 if stripped.startswith("print("):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
     assert not violations, (
-        f"Passes must use DiagnosticCollector.note()/warning()/error() "
-        f"instead of print().  Violations:\n" + "\n".join(violations)
+        "Passes must use DiagnosticCollector.note()/warning()/error() "
+        "instead of print().  Violations:\n" + "\n".join(violations)
     )
 
 
@@ -192,8 +194,8 @@ def test_no_hardcoded_name_branches():
                 if re.search(r"if\s+.*\b(name|path|file|stem)\b\s*==\s*['\"]", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No hardcoded name/path/file/stem equality branches in "
-        f"passes/lowering/cpp_ir (铁律 1).  Violations:\n"
+        "No hardcoded name/path/file/stem equality branches in "
+        "passes/lowering/cpp_ir (铁律 1).  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -216,8 +218,8 @@ def test_no_manual_name_mangling():
                 if re.search(r"\bname\s*\+\s*[\"']_", line) or re.search(r"f\"\{name\}_", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No manual name mangling (name + \"_\") outside the ABI authority "
-        f"(铁律 3).  Violations:\n" + "\n".join(violations)
+        "No manual name mangling (name + \"_\") outside the ABI authority "
+        "(铁律 3).  Violations:\n" + "\n".join(violations)
     )
 
 
@@ -238,8 +240,8 @@ def test_no_regex_on_render():
                 if re.search(r"\.render\(\).*re\.(match|search|findall|sub)", line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No regex over .render() output (铁律 6).  "
-        f"Use isinstance / typed node fields.  Violations:\n"
+        "No regex over .render() output (铁律 6).  "
+        "Use isinstance / typed node fields.  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -265,9 +267,9 @@ def test_no_hardcoded_f2c_runtime_strings():
                 if '"f2c::' in line and not line.strip().startswith("#"):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
-        f"(铁律 2) — route through intrinsics.py / type_mapping.py / abi/names.py.  "
-        f"Violations:\n" + "\n".join(violations)
+        "No hardcoded \"f2c::\" runtime strings in passes/lowering/cpp_ir "
+        "(铁律 2) — route through intrinsics.py / type_mapping.py / abi/names.py.  "
+        "Violations:\n" + "\n".join(violations)
     )
 
 
@@ -289,8 +291,8 @@ def test_no_intrinsic_table_value_keying():
                 if re.search(r'c_name\s*==\s*"|c_name\.startswith\("', line):
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"Intrinsic special-cases must key on the Fortran name, not the "
-        f"resolved table value (铁律 6c).  Violations:\n"
+        "Intrinsic special-cases must key on the Fortran name, not the "
+        "resolved table value (铁律 6c).  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -328,8 +330,8 @@ def test_no_render_output_comparison():
                     _check_render_compare(node, render_locals,
                                           violations, pyfile, layer)
     assert not violations, (
-        f"No .render() output comparison (铁律 6) — use structured "
-        f"predicates.  Violations:\n" + "\n".join(violations)
+        "No .render() output comparison (铁律 6) — use structured "
+        "predicates.  Violations:\n" + "\n".join(violations)
     )
 
 
@@ -478,8 +480,8 @@ def test_no_bare_f2c_type_name_strings():
                     continue
                 violations.append(f"{layer}/{pyfile.name}:{lineno}: {stripped}")
     assert not violations, (
-        f"No bare \"f2c_\" runtime type-name strings (铁律 2) — use "
-        f"F2C_*_CTOR / type_mapping helpers.  Violations:\n"
+        "No bare \"f2c_\" runtime type-name strings (铁律 2) — use "
+        "F2C_*_CTOR / type_mapping helpers.  Violations:\n"
         + "\n".join(violations)
     )
 
@@ -509,6 +511,6 @@ def test_no_abi_convention_prefix_matching():
                 if '.startswith("_f2c_' in line and line.strip() not in ALLOWED_BODY:
                     violations.append(f"{layer}/{pyfile.name}:{lineno}: {line.strip()}")
     assert not violations, (
-        f"No ABI-convention prefix matching (铁律 6d) — use the naming "
-        f"owner's helper.  Violations:\n" + "\n".join(violations)
+        "No ABI-convention prefix matching (铁律 6d) — use the naming "
+        "owner's helper.  Violations:\n" + "\n".join(violations)
     )

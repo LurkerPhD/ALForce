@@ -12,7 +12,7 @@ subsequent passes that consume the typed HIR.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Set, Any, Optional
+from typing import Dict, List, Set, Any, Optional, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector, SourceLocation
@@ -32,8 +32,9 @@ from src.hir.nodes import (
     HirImpliedDo, HirArrayConstructor,
 )
 from src.cpp_ir.cpp_types import (
-    CppType, CppFundamentalType, CppStringType, CppNamedType,
+    CppType, CppFundamentalType, CppStringType, CppNamedType, CppPointerType,
 )
+from src.symbol_table import ScopedSymbolTable
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -158,7 +159,7 @@ class FortranASTToHIRPass(Pass):
         return []
 
     @staticmethod
-    def _implied_do_call_arg_str(arg, bound_vars: dict) -> str:
+    def _implied_do_call_arg_str(arg: Any, bound_vars: Dict[str, int]) -> str:
         """Render one ImpliedDo call argument, substituting bound vars."""
         if isinstance(arg, dict):
             arg_tt = arg.get("__type__", "")
@@ -202,7 +203,8 @@ class FortranASTToHIRPass(Pass):
     # Unit conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _resolve_function_return_type(self, unit, hir, kind):
+    def _resolve_function_return_type(self, unit: Dict[str, Any], hir: HirUnit,
+                                      kind: HirUnitKind) -> None:
         """Resolve a FUNCTION unit's return type from its header/declarations."""
         if kind != HirUnitKind.FUNCTION:
             return
@@ -251,7 +253,7 @@ class FortranASTToHIRPass(Pass):
         return fortran_to_cpp_type(
             FortranType.from_decl(var_type, kind, 0), flags)
 
-    def _return_type_from_body_decl(self, unit) -> Optional[CppType]:
+    def _return_type_from_body_decl(self, unit: Dict[str, Any]) -> Optional[CppType]:
         """Resolve a FUNCTION return type from its body declarations."""
         func_name = unit.get("name", "").lower()
         result_name = unit.get("result_name", "").lower()
@@ -281,7 +283,7 @@ class FortranASTToHIRPass(Pass):
                     return self._scalar_cpp_type(var_type, 0)
         return None
 
-    def _precollect_param_values(self, body_nodes) -> None:
+    def _precollect_param_values(self, body_nodes: List[Any]) -> None:
         """Pre-collect PARAMETER values for dimension/DATA resolution."""
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
@@ -301,7 +303,7 @@ class FortranASTToHIRPass(Pass):
                                     if isinstance(vv, (int, float)):
                                         self._param_values[vname] = vv
 
-    def _precollect_array_decls(self, body_nodes) -> None:
+    def _precollect_array_decls(self, body_nodes: List[Any]) -> None:
         """Record array declarations (with element counts) from the body."""
         for node in body_nodes:
             if isinstance(node, dict) and node.get("__type__") == "Declaration":
@@ -343,7 +345,7 @@ class FortranASTToHIRPass(Pass):
                             if elem_count is not None:
                                 self._known_array_sizes[vname] = elem_count
 
-    def _precollect_stmt_funcs(self, body_nodes) -> None:
+    def _precollect_stmt_funcs(self, body_nodes: List[Any]) -> None:
         """Record DIMENSION statements, Cray pointees, and statement functions."""
         for node in body_nodes:
             # Also handle DIMENSION-only statements
@@ -371,7 +373,8 @@ class FortranASTToHIRPass(Pass):
                     ):
                         self._unit_stmt_funcs.add(name)
 
-    def _scan_entry_points(self, body_nodes, optional_names, value_names):
+    def _scan_entry_points(self, body_nodes: List[Any], optional_names: Set[str],
+                           value_names: Set[str]) -> Tuple[List[HirEntry], List[Any]]:
         """Split body into statement list and embedded ENTRY points.
 
         Returns ``(entry_list, body_stmts)``: ENTRY Subroutine/Function
@@ -397,7 +400,8 @@ class FortranASTToHIRPass(Pass):
                 body_stmts.append(node)
         return entry_list, body_stmts
 
-    def _collect_parser_entries(self, unit, body_stmts, entry_list, optional_names) -> None:
+    def _collect_parser_entries(self, unit: Dict[str, Any], body_stmts: List[Any],
+                                entry_list: List[HirEntry], optional_names: Set[str]) -> None:
         """Read ENTRY points from the parser's ``entries`` field when present.
 
         Adjusts body positions: the parser sets body_pos on the ORIGINAL
@@ -423,8 +427,9 @@ class FortranASTToHIRPass(Pass):
                 body_index=corrected_pos,
             ))
 
-    def _build_hir_unit(self, unit, kind, source_file, file_id, body_stmts,
-                       optional_names, value_names, entry_list) -> HirUnit:
+    def _build_hir_unit(self, unit: Dict[str, Any], kind: HirUnitKind, source_file: str,
+                       file_id: str, body_stmts: List[Any], optional_names: Set[str],
+                       value_names: Set[str], entry_list: List[HirEntry]) -> HirUnit:
         """Construct the HirUnit and attach ENTRY points, return type, result_name."""
         hir = HirUnit(
             kind=kind,
@@ -452,7 +457,8 @@ class FortranASTToHIRPass(Pass):
             hir.result_name = result_name
         return hir
 
-    def _convert_contained_units(self, unit, source_file, file_id, hir) -> None:
+    def _convert_contained_units(self, unit: Dict[str, Any], source_file: str,
+                                 file_id: str, hir: HirUnit) -> None:
         """Convert CONTAINS children (host association) into ``hir.contains``.
 
         Children see the host's symbols via host association (arrays, sizes,
@@ -521,9 +527,9 @@ class FortranASTToHIRPass(Pass):
         self._convert_contained_units(unit, source_file, file_id, hir)
         return hir
 
-    def _convert_params(self, params: list,
-                        optional_names: Set[str] = None,
-                        value_names: Set[str] = None) -> List[HirParam]:
+    def _convert_params(self, params: List[Any],
+                        optional_names: Optional[Set[str]] = None,
+                        value_names: Optional[Set[str]] = None) -> List[HirParam]:
         result = []
         if optional_names is None:
             optional_names = set()
@@ -703,7 +709,8 @@ class FortranASTToHIRPass(Pass):
             label=label,
         )
 
-    def _resolve_io_internal_file(self, node, raw_unit, internal_file):
+    def _resolve_io_internal_file(self, node: Dict[str, Any], raw_unit: Any,
+                                  internal_file: Any) -> Optional[HirExpr]:
         """Convert an internal-file unit to typed HIR (never raw AST dict)."""
         if not internal_file and isinstance(raw_unit, dict) \
                 and raw_unit.get("__type__") in ("Identifier", "FunctionCall"):
@@ -722,7 +729,7 @@ class FortranASTToHIRPass(Pass):
                 "external unit")
         return converted
 
-    def _resolve_io_file_expr(self, raw_file) -> tuple:
+    def _resolve_io_file_expr(self, raw_file: Any) -> Tuple[str, Optional[HirExpr]]:
         """Convert a FILE= expression; returns (raw_file, file_expr)."""
         if isinstance(raw_file, dict):
             return "", self._convert_expr(raw_file)
@@ -786,8 +793,9 @@ class FortranASTToHIRPass(Pass):
             return HirDataStmt(pairs=pairs, label=label)
         return None
 
-    def _pair_data_grouped(self, targets, values, target_groups, value_groups,
-                           pairs, vi) -> int:
+    def _pair_data_grouped(self, targets: List[Any], values: List[Any],
+                           target_groups: List[int], value_groups: List[int],
+                           pairs: List[HirDataPair], vi: int) -> int:
         """Pair DATA targets/values using the parser's target_groups/value_groups."""
         group_target_start = 0
         for gi in range(len(target_groups)):
@@ -838,9 +846,10 @@ class FortranASTToHIRPass(Pass):
             group_target_start += nt
         return vi
 
-    def _pair_data_nameless_implied(self, t, ti_in_group, nt, nv,
-                                    group_values_consumed, values, vi,
-                                    pairs) -> Optional[tuple]:
+    def _pair_data_nameless_implied(self, t: Any, ti_in_group: int, nt: int, nv: int,
+                                    group_values_consumed: int, values: List[Any],
+                                    vi: int, pairs: List[HirDataPair]
+                                    ) -> Optional[Tuple[int, int]]:
         """Pair a nameless ImpliedDo DATA target; returns (vi, consumed)."""
         if not (isinstance(t, dict) and t.get("__type__") == "ImpliedDo"
                 and (isinstance(t.get("body"), list)
@@ -861,9 +870,10 @@ class FortranASTToHIRPass(Pass):
                     pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + n_consume, group_values_consumed + n_consume
 
-    def _pair_data_named_implied(self, t, ti_in_group, nt, nv, vcount,
-                                 group_values_consumed, values, vi,
-                                 pairs) -> Optional[tuple]:
+    def _pair_data_named_implied(self, t: Any, ti_in_group: int, nt: int, nv: int,
+                                 vcount: int, group_values_consumed: int,
+                                 values: List[Any], vi: int,
+                                 pairs: List[HirDataPair]) -> Optional[Tuple[int, int]]:
         """Pair a named ImpliedDo DATA target; returns (vi, consumed)."""
         if not (isinstance(t, dict) and t.get("__type__") == "ImpliedDo"):
             return None
@@ -888,7 +898,8 @@ class FortranASTToHIRPass(Pass):
                                              value=ve))
         return vi + n_consume, group_values_consumed + n_consume
 
-    def _convert_data_values(self, values, vi, n_consume) -> list:
+    def _convert_data_values(self, values: List[Any], vi: int,
+                             n_consume: int) -> List[HirExpr]:
         """Convert *n_consume* values starting at *vi*; drops None results."""
         converted = []
         for j in range(n_consume):
@@ -899,7 +910,8 @@ class FortranASTToHIRPass(Pass):
                 converted.append(ve)
         return converted
 
-    def _pair_data_sequential(self, targets, values, pairs, vi) -> int:
+    def _pair_data_sequential(self, targets: List[Any], values: List[Any],
+                              pairs: List[HirDataPair], vi: int) -> int:
         """Pair DATA targets/values sequentially (no group info)."""
         for ti, t in enumerate(targets):
             tname = self._data_target_name(t)
@@ -945,7 +957,8 @@ class FortranASTToHIRPass(Pass):
             vi += 1
         return vi
 
-    def _pair_implied_do_no_name(self, t, values, pairs, vi) -> Optional[int]:
+    def _pair_implied_do_no_name(self, t: Any, values: List[Any],
+                                 pairs: List[HirDataPair], vi: int) -> Optional[int]:
         """Expand a nameless ImpliedDo DATA target; returns new ``vi`` or None."""
         if not isinstance(t, dict) or t.get("__type__") != "ImpliedDo":
             return None
@@ -964,7 +977,9 @@ class FortranASTToHIRPass(Pass):
                     pairs.append(HirDataPair(target=expanded[j], value=ve))
         return vi + n_consume
 
-    def _pair_implied_do_array(self, t, values, pairs, vi, vcount) -> Optional[int]:
+    def _pair_implied_do_array(self, t: Any, values: List[Any],
+                               pairs: List[HirDataPair], vi: int,
+                               vcount: int) -> Optional[int]:
         """Expand a named ImpliedDo DATA target; returns new ``vi`` or None."""
         if not isinstance(t, dict) or t.get("__type__") != "ImpliedDo":
             return None
@@ -1504,8 +1519,9 @@ class FortranASTToHIRPass(Pass):
 
         return decl
 
-    def _make_decl_symbol(self, vname, vi, dims, init_val, cpp_type,
-                          is_meta, var_type) -> HirSymbol:
+    def _make_decl_symbol(self, vname: str, vi: Dict[str, Any], dims: List[HirDim],
+                          init_val: Optional[HirExpr], cpp_type: Optional[CppType],
+                          is_meta: bool, var_type: str) -> HirSymbol:
         """Build one HirSymbol from a declaration variable."""
         return HirSymbol(
             name=vname,
@@ -1603,7 +1619,8 @@ class FortranASTToHIRPass(Pass):
                       lower_expr=lo_expr, upper_expr=hi_expr)
 
     def _convert_decl_cpp_type(self, var_type: str, is_meta: bool,
-                               node: dict, vi: dict, dims=None):
+                               node: dict, vi: dict,
+                               dims: Optional[List[HirDim]] = None) -> Optional[CppType]:
         """Resolve the CppType for one declared variable."""
         vt_upper = var_type.upper()
         if vt_upper.startswith("TYPE(") and vt_upper.endswith(")"):
@@ -1706,7 +1723,7 @@ class FortranASTToHIRPass(Pass):
     # Expression conversion
     # ═══════════════════════════════════════════════════════════════
 
-    def _convert_expr(self, node) -> Optional[HirExpr]:
+    def _convert_expr(self, node: Any) -> Optional[HirExpr]:
         """Convert a dict-AST expression node to HIR, preserving its source
         position for diagnostics and the source-mapping table (audit A1)."""
         result = self._convert_expr_inner(node)
@@ -1718,7 +1735,7 @@ class FortranASTToHIRPass(Pass):
             )
         return result
 
-    def _convert_expr_inner(self, node) -> Optional[HirExpr]:
+    def _convert_expr_inner(self, node: Any) -> Optional[HirExpr]:
         if node is None:
             return None
         if not isinstance(node, dict):
@@ -1767,7 +1784,7 @@ class FortranASTToHIRPass(Pass):
             return self._convert_substring_ref_expr(node)
         return None
 
-    def _convert_literal_expr(self, node) -> HirLiteral:
+    def _convert_literal_expr(self, node: Dict[str, Any]) -> HirLiteral:
         lit_type = node.get("lit_type", "INTEGER")
         value = node.get("value")
         kind = node.get("kind", 0) or 0
@@ -1781,7 +1798,7 @@ class FortranASTToHIRPass(Pass):
             value = converted
         return HirLiteral(value=value, lit_type=lit_type, kind=kind)
 
-    def _convert_array_ref_expr(self, node) -> HirExpr:
+    def _convert_array_ref_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_indices = node.get("indices", [])
         # Detect range/slice: indices[i] is a list → a(1:2) style
         if raw_indices and isinstance(raw_indices[0], list):
@@ -1834,7 +1851,7 @@ class FortranASTToHIRPass(Pass):
             indices=[self._convert_expr(i) for i in raw_indices],
         )
 
-    def _convert_mixed_indices(self, raw_indices) -> list:
+    def _convert_mixed_indices(self, raw_indices: List[Any]) -> List[Any]:
         """Convert raw array indices (scalars and ranges) to HirExpr lists."""
         conv = []
         for idx in raw_indices:
@@ -1844,7 +1861,7 @@ class FortranASTToHIRPass(Pass):
                 conv.append(self._convert_expr(idx))
         return conv
 
-    def _convert_call_expr(self, node) -> HirExpr:
+    def _convert_call_expr(self, node: Dict[str, Any]) -> HirExpr:
         raw_name = node.get("name", "")
         # Check if this is actually an array reference (not a function call)
         if raw_name.lower() in self._known_arrays:
@@ -1865,7 +1882,7 @@ class FortranASTToHIRPass(Pass):
             is_intrinsic=is_intrin,
         )
 
-    def _convert_member_array_ref(self, node) -> HirExpr:
+    def _convert_member_array_ref(self, node: Dict[str, Any]) -> HirExpr:
         # Derived type member + array subscript: s%flags(1) → s.flags[0]
         target_node = node.get("target")
         member = node.get("member", "").lower()
@@ -1907,7 +1924,7 @@ class FortranASTToHIRPass(Pass):
             indices=[self._convert_expr(i) for i in raw_indices],
         )
 
-    def _convert_implied_do_expr(self, node) -> HirImpliedDo:
+    def _convert_implied_do_expr(self, node: Dict[str, Any]) -> HirImpliedDo:
         raw_body = node.get("body", [])
         if isinstance(raw_body, dict):
             raw_body = [raw_body]
@@ -1920,12 +1937,12 @@ class FortranASTToHIRPass(Pass):
             step=self._convert_expr(node.get("step")),
         )
 
-    def _convert_array_constructor(self, node) -> HirArrayConstructor:
+    def _convert_array_constructor(self, node: Dict[str, Any]) -> HirArrayConstructor:
         return HirArrayConstructor(
             elements=[self._convert_expr(e) for e in node.get("values", [])],
         )
 
-    def _convert_substring_ref_expr(self, node) -> HirSubstringRef:
+    def _convert_substring_ref_expr(self, node: Dict[str, Any]) -> HirSubstringRef:
         name = node.get("name", "").lower()
         indices = []
         target = node.get("target")

@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Dict, List, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirEquivStmt
+from src.hir.nodes import HirEquivStmt, HirUnit
 
 
 class EquivAnalyzerPass(Pass):
@@ -31,7 +31,7 @@ class EquivAnalyzerPass(Pass):
         ctx.equiv_groups = equiv_groups
         return PassResult.success(input_data)
 
-    def _scan_hir_unit(self, hu, result: Dict[tuple, List[list]]) -> None:
+    def _scan_hir_unit(self, hu: HirUnit, result: Dict[tuple, List[list]]) -> None:
         key = (hu.file_id, hu.name)
         groups: List[list] = []
 

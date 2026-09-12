@@ -82,8 +82,8 @@ def test_bisect_flow_writes_web_artifacts(tmp_path):
     assert any(graph['producers'].values())  # dummy project has producers
     assert any(graph['edges'])  # consumers USE the producers
 
-    events = [json.loads(l) for l in events_path.read_text().splitlines()
-              if l.strip()]
+    events = [json.loads(line) for line in events_path.read_text().splitlines()
+              if line.strip()]
     assert events[0]['type'] == 'init'
     types = {e['type'] for e in events}
     assert 'batch' in types and 'report' in types

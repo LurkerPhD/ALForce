@@ -8,7 +8,13 @@ Verifies:
 2. The deepf2c-generated C++ symbol matches the C caller's expectation.
 3. Fortran reference and generated-C++ both produce identical output.
 """
-import sys, os, subprocess, tempfile, shutil, argparse, re
+import sys
+import os
+import subprocess
+import tempfile
+import shutil
+import argparse
+import re
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -94,7 +100,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="bindc_c_interop")
     ap.add_argument("--build-dir", default=None)
-    args = ap.parse_args()
+    ap.parse_args()
 
     work = Path(tempfile.mkdtemp(prefix="bindc_test_"))
     try:

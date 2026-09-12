@@ -50,7 +50,7 @@ class CharLenPass(Pass):
         # ``CHARACTER(LEN=host_dummy) :: word``, would otherwise be collected
         # but never annotated, leaving its ``cpp_type`` cleared by
         # CharLenResolutionPass and the H008 gate failing on every reference).
-        def _mark_unit(hu, func_name, param_indexes) -> bool:
+        def _mark_unit(hu: HirUnit, func_name: str, param_indexes: List[int]) -> bool:
             if hu.name and hu.name.lower() == func_name:
                 for idx in param_indexes:
                     if idx < len(hu.params):

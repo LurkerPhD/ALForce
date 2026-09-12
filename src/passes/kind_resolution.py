@@ -26,11 +26,12 @@ never re-derives symbol information from the HIR.
 from __future__ import annotations
 from typing import Set
 
+from src.symbol_table import ScopedSymbolTable
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.cpp_types import is_void_cpp_type
 from src.hir.nodes import (
     HirDeclaration, HirVariable,
-    HirUnitKind, HirStructureDef,
+    HirUnit, HirUnitKind, HirStructureDef,
 )
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
 from src.passes.module_type_snapshots import apply_array_shape, \
@@ -68,7 +69,7 @@ class KindResolutionPass(Pass):
         gs.set_current_unit(None)
         return PassResult.success(input_data)
 
-    def _resolve_unit(self, hu, gs, flags: TypeMappingFlags, ctx: PassContext) -> None:
+    def _resolve_unit(self, hu: HirUnit, gs: ScopedSymbolTable, flags: TypeMappingFlags, ctx: PassContext) -> None:
         unit_name = hu.name.lower()
         for stmt in hu.body:
             if isinstance(stmt, HirStructureDef):
@@ -98,9 +99,9 @@ class KindResolutionPass(Pass):
             stmt.kind = kind
             self._retype_declaration(stmt, kind, gs, flags, ctx, unit_name, hu)
 
-    def _retype_declaration(self, stmt: HirDeclaration, kind: int, gs,
+    def _retype_declaration(self, stmt: HirDeclaration, kind: int, gs: ScopedSymbolTable,
                             flags: TypeMappingFlags, ctx: PassContext,
-                            unit_name: str, hu) -> None:
+                            unit_name: str, hu: HirUnit) -> None:
         """Rewrite each declared symbol's cpp_type for the resolved kind."""
         result_names: set = set()
         if hu.kind == HirUnitKind.FUNCTION:

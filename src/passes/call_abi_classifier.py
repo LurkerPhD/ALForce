@@ -11,7 +11,9 @@ ctx.assumed_char_params, etc.
 
 from __future__ import annotations
 import re
-from typing import Dict, Set, Optional
+from typing import AbstractSet, Any, Dict, Optional, Set
+
+from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.passes.hir_utils import collect_hir_var_names
@@ -92,7 +94,9 @@ class CallABIClassifierPass(Pass):
 
         return PassResult.success(input_data)
 
-    def _classify_unit(self, hu: HirUnit, gs, unit_names, all_params, ac_index, char_index) -> None:
+    def _classify_unit(self, hu: HirUnit, gs: ScopedSymbolTable, unit_names: Set[str],
+                       all_params: Dict[str, Set[str]], ac_index: Dict[str, Set[int]],
+                       char_index: Dict[str, Dict[int, int]]) -> None:
         # Resolve symbols against this unit's own scope (innermost-first) so a
         # same-named variable in an unrelated unit cannot skew the ABI class
         # (flat-table pollution, see scope_nested).
@@ -115,9 +119,12 @@ class CallABIClassifierPass(Pass):
             self._classify_unit(contained, gs, unit_names, all_params,
                                 ac_index, char_index)
 
-    def _classify_stmt(self, node, gs, unit_names, current_params, current_name,
-                          all_params, ac_index, char_index, entry_names: set = None,
-                          local_var_refs: set = frozenset()) -> None:
+    def _classify_stmt(self, node: Any, gs: ScopedSymbolTable, unit_names: Set[str],
+                          current_params: Set[str], current_name: str,
+                          all_params: Dict[str, Set[str]], ac_index: Dict[str, Set[int]],
+                          char_index: Dict[str, Dict[int, int]],
+                          entry_names: Optional[Set[str]] = None,
+                          local_var_refs: AbstractSet[str] = frozenset()) -> None:
         if isinstance(node, (HirCall, HirFunctionCall)):
             # Array-element reference modeled as HirFunctionCall (Fortran
             # ``name(expr)`` ambiguity): not a procedure call — do not
@@ -184,9 +191,13 @@ class CallABIClassifierPass(Pass):
                                 ac_index, char_index, entry_names,
                                 local_var_refs)
 
-    def _classify_call_args(self, node, gs, unit_names, current_params,
-                            current_name, all_params, ac_index, char_index,
-                            entry_names, local_var_refs) -> None:
+    def _classify_call_args(self, node: Any, gs: ScopedSymbolTable,
+                            unit_names: Set[str], current_params: Set[str],
+                            current_name: str, all_params: Dict[str, Set[str]],
+                            ac_index: Dict[str, Set[int]],
+                            char_index: Dict[str, Dict[int, int]],
+                            entry_names: Optional[Set[str]],
+                            local_var_refs: AbstractSet[str]) -> None:
         """Classify one call's argument ABIs (CALL and function calls)."""
         callee_name = node.name.lower()
         callee_char_dict = char_index.get(callee_name, {})
@@ -229,12 +240,13 @@ class CallABIClassifierPass(Pass):
                 # semantic length otherwise.
                 a.char_len = self._get_char_len(a.expr, declared_char_len)
 
-    def _classify_arg(self, expr, idx, ac_set, gs,
-                       unit_names, current_params, all_params,
+    def _classify_arg(self, expr: Any, idx: int, ac_set: Set[int],
+                       gs: ScopedSymbolTable, unit_names: Set[str],
+                       current_params: Set[str], all_params: Dict[str, Set[str]],
                        declared_char_len: int = 0,
                        current_name: str = "",
-                       entry_names: set = None,
-                       local_var_refs: set = frozenset()) -> str:
+                       entry_names: Optional[Set[str]] = None,
+                       local_var_refs: AbstractSet[str] = frozenset()) -> str:
         """Classify a single call argument's ABI."""
         if expr is None:
             return "scalar"
@@ -277,8 +289,9 @@ class CallABIClassifierPass(Pass):
         # Default: scalar (pass by pointer)
         return "scalar"
 
-    def _classify_char_arg(self, expr, idx, ac_set, gs,
-                           declared_char_len) -> Optional[str]:
+    def _classify_char_arg(self, expr: Any, idx: int, ac_set: Set[int],
+                           gs: ScopedSymbolTable,
+                           declared_char_len: int) -> Optional[str]:
         """Classify a CHARACTER call argument; None when not a char case."""
         # CHARACTER*(*) param → char_star (assumed-length: need hidden len).
         if idx in ac_set:
@@ -330,7 +343,7 @@ class CallABIClassifierPass(Pass):
         return None
 
     @staticmethod
-    def _is_char_array_arg(expr, gs) -> bool:
+    def _is_char_array_arg(expr: Any, gs: ScopedSymbolTable) -> bool:
         """True when *expr* is a CHARACTER ARRAY variable (not a scalar).
 
         A whole CHARACTER array actual (incl. assumed-size ``CHARACTER*1
@@ -354,7 +367,7 @@ class CallABIClassifierPass(Pass):
         return isinstance(_ct.element_type, _CppStringType)
 
     @staticmethod
-    def _is_character_expr(expr, gs) -> bool:
+    def _is_character_expr(expr: Any, gs: ScopedSymbolTable) -> bool:
         """True when *expr* is a CHARACTER-typed expression.
 
         Type authority by node kind: a CHARACTER literal is identified by
@@ -377,7 +390,7 @@ class CallABIClassifierPass(Pass):
         return _ct is not None and isinstance(_ct, _CppStringType)
 
     @staticmethod
-    def _is_non_character_arg(expr, gs) -> bool:
+    def _is_non_character_arg(expr: Any, gs: ScopedSymbolTable) -> bool:
         """Whether the actual argument is definitively NOT a CHARACTER expression.
 
         Fortran compilers accept a non-character scalar where a
@@ -406,7 +419,7 @@ class CallABIClassifierPass(Pass):
         return False
 
     @staticmethod
-    def _get_char_len(expr, declared_char_len: int = 0) -> int:
+    def _get_char_len(expr: Any, declared_char_len: int = 0) -> int:
         """Get CHARACTER length for a HirExpr.
 
         Prefers the callee's declared parameter length; falls back to the

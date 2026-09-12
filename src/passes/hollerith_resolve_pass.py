@@ -23,12 +23,13 @@ import re
 from typing import Any, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
+from src.symbol_table import ScopedSymbolTable
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirDataStmt, HirDataPair, HirLiteral,
     HirCall, HirFunctionCall, HirCallArg,
     HirBinaryOp, HirAssignment, HirVariable, HirExpr, HirArrayRef,
-    HirDeclaration,
+    HirDeclaration, HirStmt,
 )
 from src.cpp_ir.cpp_types import (
     CppArrayType, CppType,
@@ -74,7 +75,7 @@ def _hollerith_to_character(expr: HirLiteral) -> HirLiteral:
     )
 
 
-def _resolve_pair(pair: HirDataPair, global_symbols: dict) -> bool:
+def _resolve_pair(pair: HirDataPair, global_symbols: ScopedSymbolTable) -> bool:
     """Resolve HOLLERITH literals for a DATA pair.
 
     For CHARACTER targets: convert HOLLERITH→CHARACTER literal.
@@ -141,7 +142,7 @@ def _resolve_call_arg(arg: HirCallArg) -> bool:
 
 
 def _is_char_hollerith_binop_candidate(binop: HirBinaryOp,
-                                      global_symbols: dict) -> bool:
+                                      global_symbols: ScopedSymbolTable) -> bool:
     """Check if a HirBinaryOp has a HOLLERITH literal vs CHARACTER variable.
 
     When a HOLLERITH constant is compared with a CHARACTER variable, the
@@ -189,7 +190,7 @@ def _unwrap_array_element_type(cpp_type: Optional[CppType]) -> Optional[CppType]
 
 
 def _assignment_element_type(assignment: HirAssignment,
-                             global_symbols: dict) -> Optional[CppType]:
+                             global_symbols: ScopedSymbolTable) -> Optional[CppType]:
     """Resolve the element cpp_type of an assignment target.
 
     Supports scalar (HirVariable) and array-element (HirArrayRef) targets
@@ -212,7 +213,7 @@ def _assignment_element_type(assignment: HirAssignment,
 
 
 def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
-                                               global_symbols: dict) -> bool:
+                                               global_symbols: ScopedSymbolTable) -> bool:
     """Check if assignment target is numeric and value is HOLLERITH literal.
 
     In Fortran, ``REAL_VAR = 4HAAAA`` assigns the bit pattern of the
@@ -232,7 +233,7 @@ def _is_hollerith_numeric_assignment_candidate(assignment: HirAssignment,
 
 
 def _is_hollerith_char_assignment_candidate(assignment: HirAssignment,
-                                            global_symbols: dict) -> bool:
+                                            global_symbols: ScopedSymbolTable) -> bool:
     """Check if assignment target is CHARACTER and value is HOLLERITH literal.
 
     In Fortran, ``CHARACTER_VAR = 4HABCD`` assigns the string content
@@ -259,7 +260,7 @@ def _transform_hollerith_to_character_inplace(literal: HirLiteral) -> None:
     literal.cpp_type = None
 
 
-def _walk_expr(expr: HirExpr, global_symbols: dict) -> int:
+def _walk_expr(expr: HirExpr, global_symbols: ScopedSymbolTable) -> int:
     """Recursively walk an expression, converting HOLLERITH literals in
     binary operations that have a CHARACTER operand.
 
@@ -293,7 +294,7 @@ def _walk_call_args(node: Any) -> int:
     return converted
 
 
-def _walk_stmt(stmt, global_symbols: dict) -> int:
+def _walk_stmt(stmt: HirStmt, global_symbols: ScopedSymbolTable) -> int:
     """Resolve HOLLERITH in one statement's data, args, and expressions."""
     converted = 0
     if isinstance(stmt, HirDataStmt):
@@ -344,7 +345,7 @@ def _walk_stmt(stmt, global_symbols: dict) -> int:
     return converted
 
 
-def _walk_body(body: list, global_symbols: dict) -> int:
+def _walk_body(body: list, global_symbols: ScopedSymbolTable) -> int:
     """Recursively walk HIR body, resolving HOLLERITH in each statement."""
     converted = 0
     for stmt in body:

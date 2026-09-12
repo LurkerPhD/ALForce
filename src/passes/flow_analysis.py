@@ -116,7 +116,7 @@ class FlowAnalysisPass(Pass):
 
         return info
 
-    def _analyse_do_loops(self, hu, info) -> None:
+    def _analyse_do_loops(self, hu: HirUnit, info: FlowUnitInfo) -> None:
         """Pass 2: find all DO loops, build nesting info and terminal links."""
         do_stack: List[int] = []          # stack of DO loop indices
         do_by_label: Dict[int, int] = {}  # terminal_label → do_loop index
@@ -147,7 +147,7 @@ class FlowAnalysisPass(Pass):
             # Recurse into DO body to mark stmt_to_do.
             self._mark_do_body(info, stmt.body, do_idx, i + 1)
 
-    def _collect_goto_flow(self, hu, info) -> None:
+    def _collect_goto_flow(self, hu: HirUnit, info: FlowUnitInfo) -> None:
         """Pass 4: collect GOTO/ASSIGN/ArithmeticIf/RETURN flow facts."""
         for i, stmt in enumerate(hu.body):
             if isinstance(stmt, HirGoto):
@@ -156,7 +156,7 @@ class FlowAnalysisPass(Pass):
             # statements may also be HirGoto etc.).
             self._collect_assign_flow(stmt, i, info)
 
-    def _collect_goto_stmt(self, stmt, i, info) -> None:
+    def _collect_goto_stmt(self, stmt: HirStmt, i: int, info: FlowUnitInfo) -> None:
         """Collect flow facts from one GOTO statement."""
         target = stmt.target_label
         if target:
@@ -179,7 +179,7 @@ class FlowAnalysisPass(Pass):
                 "labels": list(stmt.computed_labels),
             })
 
-    def _collect_assign_flow(self, stmt, i, info) -> None:
+    def _collect_assign_flow(self, stmt: HirStmt, i: int, info: FlowUnitInfo) -> None:
         """Collect ASSIGN / ArithmeticIf / RETURN flow facts from a statement."""
         if isinstance(stmt, HirAssignment) and stmt.is_assign_stmt:
             var_name = ""

@@ -74,8 +74,8 @@ def stem_result_sig(ctx) -> str:
 def edd_git_critical(ctx) -> str:
     critical_dirty = check_critical_clean(PROJECT_ROOT)
     if critical_dirty:
-        log.action(f"Uncommitted changes in "
-                   f"critical paths:", action=Action.ERROR)
+        log.action("Uncommitted changes in "
+                   "critical paths:", action=Action.ERROR)
         for f in critical_dirty[:20]:
             log.raw(f"      {f}")
         if len(critical_dirty) > 20:
@@ -244,7 +244,7 @@ def bl_apply(ctx) -> str:
 
     # baseline PASS
     if ctx.advance == 0:
-        log.action(f"--advance=0 — baseline done, exiting",
+        log.action("--advance=0 — baseline done, exiting",
                    action=Action.INFO)
         return EXIT
     if not decision.advance_next(
@@ -252,7 +252,7 @@ def bl_apply(ctx) -> str:
         dep_order=getattr(ctx, 'dep_order', None),
         deps=getattr(ctx, 'deps', None),
     ):
-        log.action(f"All stems processed — exiting", action=Action.INFO)
+        log.action("All stems processed — exiting", action=Action.INFO)
         ctx.save()
         return EXIT
     ctx.save()

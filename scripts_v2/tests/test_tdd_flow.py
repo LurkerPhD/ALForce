@@ -159,7 +159,7 @@ def test_full_success_path_commits_and_marks_done(flow_env):
     assert 'fix: gap_demo' in out
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout
-    assert not any(l.strip().startswith('src/') for l in status.splitlines())
+    assert not any(line.strip().startswith('src/') for line in status.splitlines())
 
 
 def test_missing_report_retries_until_success(flow_env, monkeypatch):
@@ -335,8 +335,8 @@ def test_need_help_preserves_verified_src_fix_same_round(flow_env,
                             capture_output=True, text=True).stdout
     # workspace clean for src/ and tests/ (todo_v2.md is untracked in the
     # fixture tree and unrelated)
-    assert not any(l.strip().startswith(('src/', 'tests/'))
-                   for l in status.splitlines())
+    assert not any(line.strip().startswith(('src/', 'tests/'))
+                   for line in status.splitlines())
     assert todo_v2.parse(root / 'todo_v2.md')[0].status == 'done'
 
 
@@ -368,8 +368,8 @@ def test_need_help_does_not_smuggle_edits(flow_env, monkeypatch):
     assert cmk.read_text() == 'original wiring'          # test edit rolled back
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout
-    assert not any(l.strip().startswith(('src/', 'tests/'))
-                   for l in status.splitlines())
+    assert not any(line.strip().startswith(('src/', 'tests/'))
+                   for line in status.splitlines())
 
 
 def test_out_of_scope_files_retries_until_valid(flow_env, monkeypatch):
@@ -691,4 +691,4 @@ def test_missing_report_polluted_entry_still_commits(flow_env, monkeypatch):
     assert 'fix: gap_demo' in out
     status = subprocess.run(['git', '-C', str(root), 'status', '--porcelain'],
                             capture_output=True, text=True).stdout
-    assert not any(l.strip().startswith('src/') for l in status.splitlines())
+    assert not any(line.strip().startswith('src/') for line in status.splitlines())

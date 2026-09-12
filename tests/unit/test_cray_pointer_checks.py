@@ -122,7 +122,7 @@ class TestCrayPointerResolverEndToEnd:
         pointee = _sym("a", is_array=True,
                        cpp_type=CppFundamentalType("f2c_real", 8))
         ctx = _make_unit_ctx({("p", "a"): "ptr"}, pointer=ptr, pointee=pointee)
-        r = CrayPointerResolverPass().run(ctx, {})
+        CrayPointerResolverPass().run(ctx, {})
         sym = ctx.global_symbols["a"]
         assert sym.is_cray_pointee is True
         assert sym.cray_pointer_name == "ptr"

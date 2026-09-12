@@ -33,3 +33,103 @@ exclude = [
     "build_*",
     "build_test_v2_*",
 ]
+
+# ── Dead code ────────────────────────────────────────────────────────────
+# min_confidence 80 keeps only high-precision hits: at this setting the tree
+# reported a single finding (a genuinely unused import), which is the signal
+# density worth gating on.  A lower threshold (60) adds attribute/class
+# reports that are mostly dynamic-dispatch false positives.
+#
+# `ignore_names` are the deliberate dynamic-usage patterns this codebase has:
+#   - `whitelist`-style dataclass fields read via getattr()
+#   - HIR/CppIR visitor dispatch methods called by name
+#   - pytest fixtures / unittest hooks
+[tool.vulture]
+min_confidence = 80
+paths = ["src"]
+ignore_names = ["visit_*", "setUp", "tearDown", "test_*"]
+
+# ── Security lint ────────────────────────────────────────────────────────
+# This is a COMPILER: invoking the Fortran/C++ toolchain through subprocess is
+# its purpose, and `assert` in a generator is a documented precondition, not a
+# security control.  Those two rules are therefore skipped — every remaining
+# rule stays on.  B112 (try/except/continue) is deliberately KEPT: silently
+# swallowing an iteration is the exact defect class this project has been
+# fixing (see the audit series).
+[tool.bandit]
+exclude_dirs = ["tests", "benchmarks", "build_*"]
+skips = ["B404", "B603", "B607", "B101"]
+
+# ── Import architecture ──────────────────────────────────────────────────
+# These are the layer constraints tests/unit/test_layer_imports.py asserts per
+# file; expressing them here adds TRANSITIVE checking (a violation reached
+# through an intermediate module fails here but not there).
+#
+# NOT encoded: `passes/ → cpp_ir/` is forbidden by the review SKILL but is
+# pervasive by design (40+ sites, dating to the first commit of this
+# architecture — audit round 19 finding 19-8).  A contract forbidding it would
+# be a permanently-red gate, so it is recorded as a known deviation rather
+# than encoded as a rule that cannot hold.
+[tool.importlinter]
+root_package = "src"
+
+[[tool.importlinter.contracts]]
+name = "lowering must not import passes (use LowerContext)"
+type = "forbidden"
+source_modules = ["src.lowering"]
+forbidden_modules = ["src.passes"]
+ignore_imports = [
+    # Type-only import inside `if TYPE_CHECKING:` — an annotation, never
+    # executed at runtime.  tests/unit/test_layer_imports.py excludes
+    # TYPE_CHECKING imports for the same reason; import-linter makes no such
+    # distinction, so the single such edge is named here.
+    "src.lowering.entry_hir -> src.passes.infrastructure",
+]
+
+[[tool.importlinter.contracts]]
+name = "cpp_ir must not import hir (no Fortran knowledge in CppIR)"
+type = "forbidden"
+source_modules = ["src.cpp_ir"]
+forbidden_modules = ["src.hir"]
+ignore_imports = [
+    # TRANSITIVE edges, not direct imports — these are what a transitive
+    # checker adds over tests/unit/test_layer_imports.py (which asserts only
+    # the direct form, and therefore passes).  Both go through a shared
+    # utility module rather than a real dependency of CppIR on Fortran:
+    #   cpp_ir.blockdata -> param_expr  -> hir.nodes
+    #   cpp_ir.transform -> symbol_table -> hir.nodes
+    # Splitting those shared modules by layer is a refactor of the utility
+    # layer, not a lint fix, so the deviation is recorded here explicitly.
+    "src.cpp_ir.blockdata -> src.param_expr",
+    "src.cpp_ir.transform -> src.symbol_table",
+]
+
+[[tool.importlinter.contracts]]
+name = "cpp_ir must not import passes (emitter is stateless)"
+type = "forbidden"
+source_modules = ["src.cpp_ir"]
+forbidden_modules = ["src.passes"]
+
+# `src.passes.lower_to_cppir` is the ORCHESTRATOR: its whole job is to drive
+# the lowering layer, so it is the one pass allowed to import it (the same
+# exemption tests/unit/test_layer_imports.py:128 makes per file, and it is the
+# only file under passes/ that imports lowering/ at all).  `ignore_imports`
+# names that single legal edge; import-linter ERRORS when an ignore pattern
+# matches nothing, which is what keeps this exemption honest — if the
+# orchestrator ever stops importing lowering, this contract fails loudly
+# instead of silently permitting something that no longer exists.
+[[tool.importlinter.contracts]]
+name = "passes must not import lowering (except the orchestrator)"
+type = "forbidden"
+source_modules = ["src.passes"]
+forbidden_modules = ["src.lowering"]
+ignore_imports = [
+    "src.passes.lower_to_cppir -> src.lowering.call_hir",
+    "src.passes.lower_to_cppir -> src.lowering.common_hir",
+    "src.passes.lower_to_cppir -> src.lowering.decl_hir",
+    "src.passes.lower_to_cppir -> src.lowering.entry_hir",
+    "src.passes.lower_to_cppir -> src.lowering.equiv_hir",
+    "src.passes.lower_to_cppir -> src.lowering.expr_hir",
+    "src.passes.lower_to_cppir -> src.lowering.stmt_hir",
+    "src.passes.lower_to_cppir -> src.lowering.unit_hir",
+]

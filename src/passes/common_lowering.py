@@ -19,6 +19,7 @@ this reason.
 from __future__ import annotations
 from typing import Dict, List, Any, Set, Optional
 
+from src.symbol_table import ScopedSymbolTable, HirSymbol
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.cpp_ir.nodes import CppCommonBlock, CppCommonMember
 from src.cpp_ir.cpp_types import (
@@ -86,8 +87,8 @@ class CommonLoweringPass(Pass):
         ctx.file_common_blocks = file_common_blocks
         return PassResult.success(input_data)
 
-    def _build_common_members(self, layout, global_symbols, implicit_types,
-                              flags) -> list:
+    def _build_common_members(self, layout: Dict[str, Any], global_symbols: ScopedSymbolTable, implicit_types: Dict[tuple, Dict[str, CppType]],
+                              flags: TypeMappingFlags) -> List[CppCommonMember]:
         """Build the CppCommonMember list for one COMMON block layout."""
         members = []
         for m in layout.get("members", []):
@@ -112,8 +113,8 @@ class CommonLoweringPass(Pass):
             ))
         return members
 
-    def _equiv_adjusted_size(self, layout, equiv_groups_all, global_symbols,
-                             flags, block_key) -> int:
+    def _equiv_adjusted_size(self, layout: Dict[str, Any], equiv_groups_all: Dict[tuple, list], global_symbols: ScopedSymbolTable,
+                             flags: TypeMappingFlags, block_key: str) -> int:
         """COMMON block size adjusted for EQUIVALENCE aliases past the block.
 
         If any equivalence group references a member of this COMMON block,
@@ -164,7 +165,7 @@ class CommonLoweringPass(Pass):
                 global_symbols.set_current_unit(None)
         return max_extent
 
-    def _group_common_member(self, group, global_symbols, block_key) -> int:
+    def _group_common_member(self, group: list, global_symbols: ScopedSymbolTable, block_key: str) -> int:
         """Index of the group member declared in this unit's COMMON *block_key*."""
         for mi, member in enumerate(group):
             mname = member.get("name", "").lower() \
@@ -181,7 +182,7 @@ class CommonLoweringPass(Pass):
         return -1
 
     @staticmethod
-    def _get_elem_size(gs_sym, flags: TypeMappingFlags) -> int:
+    def _get_elem_size(gs_sym: Optional[HirSymbol], flags: TypeMappingFlags) -> int:
         """Get element byte size from a global symbol or default.
 
         The lowered C++ type's ``.size`` is the authority (``type_mapping``
@@ -200,7 +201,7 @@ class CommonLoweringPass(Pass):
         return flags.int_width
 
     @staticmethod
-    def _parse_int_index(indices, default, default2) -> int:
+    def _parse_int_index(indices: Any, default: int, default2: int) -> int:
         """Extract first integer index from indices list, with fallback."""
         if indices and len(indices) > 0:
             v = indices[0]
@@ -211,7 +212,7 @@ class CommonLoweringPass(Pass):
         return default2
 
     @staticmethod
-    def _alias_byte_extent(gs_sym, flags: TypeMappingFlags) -> int:
+    def _alias_byte_extent(gs_sym: Optional[HirSymbol], flags: TypeMappingFlags) -> int:
         """Compute total byte extent of an alias variable."""
         if not gs_sym:
             return 0
@@ -301,7 +302,7 @@ class CommonLoweringPass(Pass):
             fortran_scalar_size(fort_type))
 
     @staticmethod
-    def _dim_size(d) -> Any:
+    def _dim_size(d: Any) -> Any:
         """Compute array size from a dimension descriptor. Returns int for
         resolved sizes or str for symbolic dimension expressions."""
         if isinstance(d, list):
@@ -321,7 +322,7 @@ class CommonLoweringPass(Pass):
         return 1
 
     @staticmethod
-    def _dim_lower(d) -> int:
+    def _dim_lower(d: Any) -> int:
         """Extract lower bound from a dimension descriptor (default 1)."""
         if isinstance(d, list) and len(d) >= 2:
             lo = d[0]

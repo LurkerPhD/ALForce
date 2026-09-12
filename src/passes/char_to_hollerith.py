@@ -21,12 +21,14 @@ must be fully resolved.  Runs before ``LowerToCppIRPass``.
 """
 
 from __future__ import annotations
-from typing import Any, Set
+from typing import Any, List, Set
+
+from src.symbol_table import ScopedSymbolTable
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
-    HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp,
+    HirAssignment, HirLiteral, HirVariable, HirExpr, HirBinaryOp, HirStmt,
 )
 from src.cpp_ir.cpp_types import CppFundamentalType, \
     is_integer_cpp_type, is_float_cpp_type
@@ -262,7 +264,7 @@ class CharToHollerithPass(Pass):
 
         return PassResult.success(input_data, diagnostics=dc)
 
-    def _walk_body(self, body: list, global_symbols) -> int:
+    def _walk_body(self, body: List[HirStmt], global_symbols: ScopedSymbolTable) -> int:
         """Transform CHARACTER→Hollerith in one body list; returns count.
 
         Variable types resolve via the scoped ``global_symbols`` (current

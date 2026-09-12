@@ -36,14 +36,15 @@ resolved lengths never depend on unit processing order.
 """
 
 from __future__ import annotations
-from typing import Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.const_expr import eval_kind_constant as _eval_kind_constant
 from src.passes.module_type_snapshots import sync_module_type_snapshots
 from src.hir.nodes import (
     HirDeclaration, HirUnitKind, HirLiteral, HirUnaryOp, HirBinaryOp,
-    HirVariable, HirStructureDef,
+    HirVariable, HirStructureDef, HirUnit, HirExpr, HirStructureMember,
+    HirSymbol,
 )
 from src.cpp_ir.cpp_types import CppArrayType, CppStringType
 
@@ -110,7 +111,7 @@ class CharLenResolutionPass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _flatten_units(hir_units) -> tuple:
+    def _flatten_units(hir_units: List[HirUnit]) -> Tuple[List[HirUnit], Dict[str, str]]:
         """Flatten top-level units plus their CONTAINS children, in order.
 
         Returns ``(units, host_map)`` where *host_map* records each child's
@@ -127,7 +128,7 @@ class CharLenResolutionPass(Pass):
                 host_map[child.name.lower()] = hu.name.lower()
         return units, host_map
 
-    def _build_decl_index(self, units) -> dict:
+    def _build_decl_index(self, units: List[HirUnit]) -> Dict[str, List[HirDeclaration]]:
         """Index variable name → declaring CHARACTER HirDeclaration.
 
         The scoped symbol table carries each symbol's *current* cpp_type
@@ -160,8 +161,8 @@ class CharLenResolutionPass(Pass):
         return any(d.length_name or d.length_expr is not None
                    for d in decls)
 
-    def _finalize_deferred(self, units, ctx: PassContext,
-                           host_map: dict = None) -> None:
+    def _finalize_deferred(self, units: List[HirUnit], ctx: PassContext,
+                           host_map: Optional[Dict[str, str]] = None) -> None:
         """Degrade declarations still carrying an unresolved LEN() marker."""
         host_map = host_map or {}
         for hu in units:
@@ -169,8 +170,8 @@ class CharLenResolutionPass(Pass):
                 hu.name.lower(), host_name=host_map.get(hu.name.lower()))
             self._resolve_unit(hu, ctx, force_degrade=True)
 
-    def _resolve_unit(self, hu, ctx: PassContext,
-                      force_degrade: bool = False) -> tuple:
+    def _resolve_unit(self, hu: HirUnit, ctx: PassContext,
+                      force_degrade: bool = False) -> Tuple[bool, bool]:
         """Resolve one unit's CHARACTER length specifiers.
 
         Returns ``(progress, deferred)``:
@@ -250,7 +251,8 @@ class CharLenResolutionPass(Pass):
             progress = True
         return progress, deferred
 
-    def _resolve_member_length(self, member, key, ctx: PassContext) -> tuple:
+    def _resolve_member_length(self, member: HirStructureMember, key: Tuple[str, str],
+                               ctx: PassContext) -> Tuple[bool, bool]:
         """Resolve one derived-type member's CHARACTER length specifier.
 
         Mirrors the declaration path: ``length_expr`` (a specification
@@ -288,8 +290,8 @@ class CharLenResolutionPass(Pass):
         member.length_expr = None  # resolved — clear the marker
         return True, False
 
-    def _resolve_expr_length(self, expr, key, ctx: PassContext
-                             ) -> Optional[int]:
+    def _resolve_expr_length(self, expr: HirExpr, key: Tuple[str, str],
+                             ctx: PassContext) -> Optional[int]:
         """Evaluate a CHARACTER length specification expression.
 
         A length type parameter is a specification expression: an integer
@@ -304,7 +306,8 @@ class CharLenResolutionPass(Pass):
         expr = self._substitute_external_names(expr, ext_imports)
         return _eval_kind_constant(expr, ctx.global_symbols)
 
-    def _substitute_external_names(self, expr, ext_imports: dict):
+    def _substitute_external_names(self, expr: HirExpr,
+                                   ext_imports: Dict[str, dict]) -> HirExpr:
         """Replace external-module named-constant leaves with their values.
 
         ``_eval_kind_constant`` resolves names through the global symbol table
@@ -339,7 +342,7 @@ class CharLenResolutionPass(Pass):
             return expr
         return expr
 
-    def _result_var_names(self, hu) -> Set[str]:
+    def _result_var_names(self, hu: HirUnit) -> Set[str]:
         """Return variable names that are this FUNCTION's result variable."""
         if hu.kind != HirUnitKind.FUNCTION:
             return set()
@@ -424,8 +427,8 @@ class CharLenResolutionPass(Pass):
                 if gsym is not None:
                     gsym.cpp_type = new_type
 
-    def _resolve_length(self, name: str, inquiry: bool, key, ctx: PassContext
-                        ) -> Optional[int]:
+    def _resolve_length(self, name: str, inquiry: bool, key: Tuple[str, str],
+                        ctx: PassContext) -> Optional[int]:
         """Resolve one length-specifier symbol to an integer length.
 
         ``LEN(sym)`` (``inquiry``) yields *sym*'s CHARACTER length; a bare
@@ -498,7 +501,7 @@ class CharLenResolutionPass(Pass):
         except (ValueError, TypeError):
             return None
 
-    def _retype_symbol(self, sym, length: int, ctx: PassContext,
+    def _retype_symbol(self, sym: HirSymbol, length: int, ctx: PassContext,
                        module_name: str = "") -> None:
         """Rewrite one declared symbol's cpp_type for the resolved length."""
         new_scalar = CppStringType(length=length)

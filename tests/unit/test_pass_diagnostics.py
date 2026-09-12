@@ -1,5 +1,6 @@
 """Test: PassResult diagnostics wiring and PassPipeline aggregation."""
-import os, pathlib
+import os
+import pathlib
 from src.passes.infrastructure import PassContext, PassPipeline, Pass, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation, DiagnosticSeverity
 

@@ -603,7 +603,7 @@ class CppForallIndex:
 # Serialization helpers (architecture audit M-4)
 # ═══════════════════════════════════════════════════════════════════
 
-def _dataclass_to_dict(obj) -> dict:
+def _dataclass_to_dict(obj: Any) -> Any:
     """Recursively convert a dataclass instance to a plain dict.
 
     Each dict includes ``__type__`` set to the class name.

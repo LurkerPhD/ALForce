@@ -6,18 +6,29 @@ global symbol table.  No longer reads the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, Set
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult, flags_for_file
 from src.diagnostics import DiagnosticCollector
 from src.hir.nodes import (
     HirSymbol, HirDim, HirUseStmt,
-    HirUnitKind, HirDeclaration, HirCrayPointerStmt,
+    HirUnitKind, HirDeclaration, HirCrayPointerStmt, HirStmt, HirUnit,
 )
+from src.symbol_table import ScopedSymbolTable
 from src.ast_nodes import FortranType
 
+from src.cpp_ir.cpp_types import (
+    CppFundamentalType, CppArrayType, CppStringType, CppNamedType, CppType,
+)
+from src.type_mapping import (
+    fortran_to_cpp_type, TypeMappingFlags, int_type_name,
+    cpp_name_to_fortran_base,
+)
+from src.cpp_ir.emitter import emit_abi_func_name
+from src.hir.implicit import default_implicit_rules, collect_implicit_rules
 
-def _cpp_type_name(tp) -> str:
+
+def _cpp_type_name(tp: Optional[CppType]) -> str:
     """Get a string representation for any CppType."""
     if tp is None:
         return ""
@@ -33,7 +44,7 @@ def _cpp_type_name(tp) -> str:
     return str(tp)
 
 
-def _cpp_type_to_fort(tp) -> str:
+def _cpp_type_to_fort(tp: Optional[CppType]) -> str:
     """Best-effort Fortran type string from a CppType (for COMMON layout).
 
     The fundamental-name → Fortran base lookup is delegated to
@@ -49,17 +60,6 @@ def _cpp_type_to_fort(tp) -> str:
     if isinstance(ct, CppFundamentalType) and ct.name:
         return cpp_name_to_fortran_base(ct.name) or ""
     return ""
-
-
-from src.cpp_ir.cpp_types import (
-    CppFundamentalType, CppArrayType, CppStringType, CppNamedType,
-)
-from src.type_mapping import (
-    fortran_to_cpp_type, TypeMappingFlags, int_type_name,
-    cpp_name_to_fortran_base,
-)
-from src.cpp_ir.emitter import emit_abi_func_name
-from src.hir.implicit import default_implicit_rules, collect_implicit_rules
 
 
 class SymbolCollectorPass(Pass):
@@ -118,7 +118,8 @@ class SymbolCollectorPass(Pass):
         # registered, so the flat-lookup guard in _annotate_unit_usage sees
         # cross-unit symbols (a later file's SUBROUTINE, a host variable, ...)
         # and never mints a bogus is_external scope symbol for them.
-        def _use_imported_local_names(hu, inherited=None) -> Set[str]:
+        def _use_imported_local_names(hu: HirUnit,
+                                      inherited: Optional[Set[str]] = None) -> Set[str]:
             """Local names this unit imports via USE (host association included).
 
             A USE statement's ``rename_pairs`` are the authoritative list of
@@ -147,7 +148,8 @@ class SymbolCollectorPass(Pass):
                             names.add(local.lower())
             return names
 
-        def _annotate(hu, inherited=None, host_name=None) -> None:
+        def _annotate(hu: HirUnit, inherited: Optional[Set[str]] = None,
+                      host_name: Optional[str] = None) -> None:
             self._symbols.set_current_unit(
                 self._scope_name_for(hu), host_name=host_name)
             imported = _use_imported_local_names(hu, inherited)
@@ -170,7 +172,7 @@ class SymbolCollectorPass(Pass):
 
     # ── HIR-based unit collection ───────────────────────────
 
-    def _register_subroutine_symbols(self, hu, uname) -> None:
+    def _register_subroutine_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a SUBROUTINE unit name, its dummies and ENTRY points."""
         if self._symbols.lookup_global(uname) is None:
             self._symbols.declare_global(uname, HirSymbol(
@@ -209,7 +211,7 @@ class SymbolCollectorPass(Pass):
                         self._symbols.declare_current(
                             eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
 
-    def _register_function_symbols(self, hu, uname) -> None:
+    def _register_function_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register a FUNCTION unit name, its dummies and ENTRY points."""
         ret_type_name = _cpp_type_name(hu.return_type) if hu.return_type else ""
         if self._symbols.lookup_global(uname) is None:
@@ -253,14 +255,14 @@ class SymbolCollectorPass(Pass):
                         self._symbols.declare_current(
                             eplow, HirSymbol(name=eplow, cpp_name=eplow, is_dummy=True))
 
-    def _register_unit_symbols(self, hu, uname) -> None:
+    def _register_unit_symbols(self, hu: HirUnit, uname: str) -> None:
         """Register the unit name, dummy params and ENTRY points as symbols."""
         if hu.kind == HirUnitKind.SUBROUTINE:
             self._register_subroutine_symbols(hu, uname)
         elif hu.kind == HirUnitKind.FUNCTION:
             self._register_function_symbols(hu, uname)
 
-    def _collect_implicit_rules(self, hu) -> None:
+    def _collect_implicit_rules(self, hu: HirUnit) -> None:
         """Collect this unit's IMPLICIT declaration rules (shared walk)."""
         # Shared single traversal in src/hir/implicit.py.  This consumer
         # keeps the DEFAULT rules even under IMPLICIT NONE: the rules here
@@ -268,7 +270,7 @@ class SymbolCollectorPass(Pass):
         rules, _is_none = collect_implicit_rules(hu)
         self._implicit_rules = rules or default_implicit_rules()
 
-    def _pre_register_external_symbols(self, hu) -> None:
+    def _pre_register_external_symbols(self, hu: HirUnit) -> None:
         """Pre-register EXTERNAL-declared names in the global scope."""
         # ── Pre-register EXTERNAL symbols (global scope — cross-unit) ──
         for stmt in hu.body:
@@ -278,7 +280,7 @@ class SymbolCollectorPass(Pass):
                     if vname and self._symbols.lookup_global(vname) is None:
                         self._symbols.declare_global(vname, HirSymbol(name=vname, cpp_name=vname))
 
-    def _collect_external_flags(self, hu) -> None:
+    def _collect_external_flags(self, hu: HirUnit) -> None:
         """Propagate EXTERNAL onto the unit-scope symbols (per-unit declaration)."""
         # ── EXTERNAL is a per-unit declaration ──
         # An EXTERNAL dummy argument is a procedure (function pointer), not a
@@ -297,7 +299,7 @@ class SymbolCollectorPass(Pass):
                     if _local is not None:
                         _local.is_external = True
 
-    def _collect_cray_pointers(self, hu, uname) -> None:
+    def _collect_cray_pointers(self, hu: HirUnit, uname: str) -> None:
         """Register Cray pointer/pointee symbols from this unit's statements."""
         # ── Cray pointer statements ──
         for stmt in hu.body:
@@ -348,7 +350,7 @@ class SymbolCollectorPass(Pass):
                         extents = [str(d.upper) if d.upper else "0" for d in hdims]
                         sym.cpp_type = CppArrayType(element_type=elem_type, extents=extents)
 
-    def _scope_name_for(self, hu) -> str:
+    def _scope_name_for(self, hu: HirUnit) -> str:
         """The symbol-scope key for one HIR program unit.
 
         Named units scope under their lowercased name.  An unnamed unit — in
@@ -375,7 +377,7 @@ class SymbolCollectorPass(Pass):
             self._scope_keys[id(hu)] = key
         return key
 
-    def _collect_from_hir_unit(self, hu, flags: TypeMappingFlags) -> None:
+    def _collect_from_hir_unit(self, hu: HirUnit, flags: TypeMappingFlags) -> None:
         """Collect symbols from a single HIR unit."""
         uname = hu.name.lower() if hu.name else ""
 
@@ -439,7 +441,8 @@ class SymbolCollectorPass(Pass):
             if uname and _cname:
                 self._symbols.set_host(_cname, uname)
             self._collect_from_hir_unit(child, flags)
-    def _annotate_unit_usage(self, hu, use_imported: Set[str] = None) -> None:
+    def _annotate_unit_usage(self, hu: HirUnit,
+                             use_imported: Optional[Set[str]] = None) -> None:
         """Mark scope symbols with how this unit uses each name.
 
         ``used_as_function``: the name is called as a function/subroutine in
@@ -498,7 +501,9 @@ class SymbolCollectorPass(Pass):
             if sym is not None:
                 sym.used_as_variable = True
 
-    def _collect_common_members(self, stmt, stored_common_name, flags):
+    def _collect_common_members(self, stmt: HirDeclaration,
+                                stored_common_name: str,
+                                flags: TypeMappingFlags) -> None:
         """Register COMMON block members in global + unit scopes."""
         for sym in stmt.variables:
             vname = sym.name.lower()
@@ -507,8 +512,9 @@ class SymbolCollectorPass(Pass):
             self._collect_common_member(
                 sym, vname, stored_common_name, stmt, flags)
 
-    def _collect_common_member(self, sym, vname, stored_common_name, stmt,
-                               flags) -> None:
+    def _collect_common_member(self, sym: HirSymbol, vname: str,
+                               stored_common_name: str, stmt: HirDeclaration,
+                               flags: TypeMappingFlags) -> None:
         """Register one COMMON member in global + unit scopes."""
         hdims = sym.dimensions if sym.is_array else []
         # Resolve type from the explicit declaration or implicit rules.
@@ -532,7 +538,8 @@ class SymbolCollectorPass(Pass):
         self._register_common_current(
             vname, hdims, _eff_cpp, _eff_ft, stored_common_name)
 
-    def _common_member_type(self, vname, ft_sym, stmt, flags) -> tuple:
+    def _common_member_type(self, vname: str, ft_sym: str, stmt: HirDeclaration,
+                            flags: TypeMappingFlags) -> Tuple[Optional[CppType], str]:
         """Resolve a COMMON member's (cpp_type, imp_type) from decl/implicit."""
         cpp_type = None
         imp_type = ""
@@ -553,8 +560,9 @@ class SymbolCollectorPass(Pass):
                 FortranType.from_decl(imp_type, imp_kind or 0, 0), flags)
         return cpp_type, imp_type
 
-    def _register_common_global(self, vname, hdims, eff_cpp, eff_ft,
-                                stored_common_name) -> None:
+    def _register_common_global(self, vname: str, hdims: List[HirDim],
+                                eff_cpp: Optional[CppType], eff_ft: str,
+                                stored_common_name: str) -> None:
         """Register the merged-layout (global-scope) COMMON symbol.
 
         When the name is ALSO a global procedure (e.g. ``FUNCTION AI`` in one
@@ -585,8 +593,9 @@ class SymbolCollectorPass(Pass):
                 gexist.is_array = True
                 gexist.dimensions = hdims
 
-    def _register_common_current(self, vname, hdims, eff_cpp, eff_ft,
-                                 stored_common_name) -> None:
+    def _register_common_current(self, vname: str, hdims: List[HirDim],
+                                 eff_cpp: Optional[CppType], eff_ft: str,
+                                 stored_common_name: str) -> None:
         """Register the unit-scope COMMON symbol (per-unit dims/types)."""
         cur = self._symbols.lookup_current(vname)
         if cur is None:
@@ -607,7 +616,7 @@ class SymbolCollectorPass(Pass):
 
     # ── Recursive declaration collection ────────────────────────
 
-    def _collect_declarations(self, body, flags: TypeMappingFlags,
+    def _collect_declarations(self, body: List[HirStmt], flags: TypeMappingFlags,
                               dummy_names: Set[str]) -> None:
         """Collect HirDeclarations from *body* and every nested construct body.
 
@@ -624,8 +633,8 @@ class SymbolCollectorPass(Pass):
                 if isinstance(block, list):
                     self._collect_declarations(block, flags, dummy_names)
 
-    def _collect_hir_declaration(self, stmt, flags: TypeMappingFlags,
-                                 dummy_names: Set[str] = frozenset()) -> None:
+    def _collect_hir_declaration(self, stmt: HirStmt, flags: TypeMappingFlags,
+                                 dummy_names: AbstractSet[str] = frozenset()) -> None:
         """Extract symbols from a HIR Declaration statement."""
         if not isinstance(stmt, HirDeclaration):
             return
@@ -659,7 +668,8 @@ class SymbolCollectorPass(Pass):
             self._collect_regular_decl(
                 sym, flags, stmt.kind, stmt.length, stmt.attributes)
 
-    def _collect_external_decl(self, stmt, dummy_names) -> None:
+    def _collect_external_decl(self, stmt: HirDeclaration,
+                               dummy_names: AbstractSet[str]) -> None:
         """Register EXTERNAL procedure names (global, except dummy args)."""
         for sym in stmt.variables:
             vname = sym.name.lower()
@@ -682,7 +692,7 @@ class SymbolCollectorPass(Pass):
             else:
                 _ex.is_external = True
 
-    def _collect_save_decl(self, stmt) -> None:
+    def _collect_save_decl(self, stmt: HirDeclaration) -> None:
         """Mark SAVE-declared variables."""
         for sym in stmt.variables:
             vname = sym.name.lower()
@@ -695,7 +705,8 @@ class SymbolCollectorPass(Pass):
                 self._symbols[vname] = HirSymbol(
                     name=vname, cpp_name=vname, is_save=True)
 
-    def _apply_decl_attributes(self, existing, attributes) -> None:
+    def _apply_decl_attributes(self, existing: HirSymbol,
+                               attributes: List[str]) -> None:
         """Apply declaration attributes (SAVE/POINTER/TARGET/...) to a symbol.
 
         PARAMETER is recorded here, with the other declaration attributes,
@@ -723,7 +734,9 @@ class SymbolCollectorPass(Pass):
             elif _au == "PUBLIC":
                 existing.is_public = True
 
-    def _collect_regular_decl(self, sym, flags, kind, length, attributes) -> None:
+    def _collect_regular_decl(self, sym: HirSymbol, flags: TypeMappingFlags,
+                              kind: int, length: int,
+                              attributes: List[str]) -> None:
         """Register one typed variable from a regular type declaration."""
         vname = sym.name.lower()
         if not vname:
@@ -789,7 +802,7 @@ class SymbolCollectorPass(Pass):
         # while under -i4 the same wrong view compiled by accident).
         self._sync_common_layout(existing, vname)
 
-    def _sync_common_layout(self, existing, vname) -> None:
+    def _sync_common_layout(self, existing: HirSymbol, vname: str) -> None:
         """Sync explicit type/array-ness to the global COMMON layout symbol."""
         if not existing.is_common:
             return
@@ -809,7 +822,7 @@ class SymbolCollectorPass(Pass):
         if existing.fortran_type:
             _gsym.fortran_type = existing.fortran_type
 
-    def _add_or_update_symbol(self, name: str, **kwargs) -> None:
+    def _add_or_update_symbol(self, name: str, **kwargs: Any) -> None:
         if name in self._symbols:
             for k, v in kwargs.items():
                 setattr(self._symbols[name], k, v)

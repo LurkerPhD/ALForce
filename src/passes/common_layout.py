@@ -9,7 +9,7 @@ Reads from ``ctx.hir_units`` (HIR) instead of the raw AST dict.
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple, Set
+from typing import Any, Dict, List, Optional, Tuple, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector
@@ -17,7 +17,8 @@ from src.type_mapping import (
     TypeMappingFlags, fortran_scalar_size, cpp_name_to_fortran_base,
 )
 from src.hir.implicit import default_implicit_base
-from src.hir.nodes import HirDeclaration, HirSymbol
+from src.hir.nodes import HirDeclaration, HirSymbol, HirUnit
+from src.symbol_table import ScopedSymbolTable
 
 
 class CommonLayoutPass(Pass):
@@ -45,9 +46,9 @@ class CommonLayoutPass(Pass):
         ctx.common_layouts = layouts
         return PassResult.success(input_data, diagnostics=dc)
 
-    def _scan_hir_unit(self, hu, layouts: Dict[str, dict],
-                        flags: TypeMappingFlags, symbols: dict = None,
-                        dc: DiagnosticCollector = None) -> None:
+    def _scan_hir_unit(self, hu: HirUnit, layouts: Dict[str, dict],
+                        flags: TypeMappingFlags, symbols: Optional[ScopedSymbolTable] = None,
+                        dc: Optional[DiagnosticCollector] = None) -> None:
         """Scan a HIR unit body for COMMON declarations."""
         # Resolve members against this unit's own scope so per-unit
         # DIMENSION/type declarations (kept in the scoped table) are
@@ -88,7 +89,8 @@ class CommonLayoutPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._scan_hir_unit(child, layouts, flags, symbols, dc)
 
-    def _common_member_entry(self, sym, gs_sym, flags) -> tuple:
+    def _common_member_entry(self, sym: HirSymbol, gs_sym: Optional[HirSymbol],
+                             flags: TypeMappingFlags) -> Tuple[str, List[Any], int, int]:
         """Compute a COMMON member's (type, dims, elem_size, total_size)."""
         vname = sym.name.lower()
         vtype, mdims = self._resolve_common_member(vname, sym, gs_sym, flags)
@@ -131,8 +133,9 @@ class CommonLayoutPass(Pass):
                 total_size *= int(d)
         return vtype, mdims, elem_size, total_size
 
-    def _merge_common_layout(self, layouts, key, cpp_name, offset, members,
-                             hu, dc) -> None:
+    def _merge_common_layout(self, layouts: Dict[str, dict], key: str,
+                             cpp_name: str, offset: int, members: List[dict],
+                             hu: HirUnit, dc: Optional[DiagnosticCollector]) -> None:
         """Merge one COMMON statement's members into the per-block layout."""
         if key not in layouts:
             layouts[key] = {"cpp_name": cpp_name, "size": 0, "members": [],
@@ -168,7 +171,8 @@ class CommonLayoutPass(Pass):
                         f"— keeping the first declaration")
 
     def _resolve_common_member(self, vname: str, sym: HirSymbol,
-                                gs_sym, flags: TypeMappingFlags) -> Tuple[str, list]:
+                                gs_sym: Optional[HirSymbol],
+                                flags: TypeMappingFlags) -> Tuple[str, List[Any]]:
         """Resolve Fortran type string and dimension list for a COMMON member.
 
         Returns (vtype, mdims) following the same priority chain as
@@ -180,7 +184,7 @@ class CommonLayoutPass(Pass):
         return vtype, mdims
 
     @staticmethod
-    def _common_member_vtype(gs_sym, vname) -> str:
+    def _common_member_vtype(gs_sym: Optional[HirSymbol], vname: str) -> str:
         """Resolve a COMMON member's Fortran type string from the symbol.
 
         With no explicit ``fortran_type`` on the symbol, the member's
@@ -218,7 +222,8 @@ class CommonLayoutPass(Pass):
         return default_implicit_base(vname) if vname else 'REAL'
 
     @staticmethod
-    def _common_member_kind_encoded(gs_sym, vtype, flags) -> str:
+    def _common_member_kind_encoded(gs_sym: Optional[HirSymbol], vtype: str,
+                                    flags: TypeMappingFlags) -> str:
         """Encode kind info from cpp_type into the Fortran type string."""
         if not (gs_sym and hasattr(gs_sym, 'cpp_type') and gs_sym.cpp_type):
             return vtype
@@ -233,7 +238,7 @@ class CommonLayoutPass(Pass):
         return vtype
 
     @staticmethod
-    def _common_member_dims(gs_sym, sym) -> list:
+    def _common_member_dims(gs_sym: Optional[HirSymbol], sym: HirSymbol) -> List[Any]:
         """Resolve a COMMON member's dimensions (unit declaration wins)."""
         gs_dims = (gs_sym.dimensions if gs_sym and gs_sym.is_array
                    and gs_sym.dimensions else [])

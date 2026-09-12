@@ -16,8 +16,8 @@ This pass ONLY handles:
 
 from __future__ import annotations
 import re
-from typing import Dict, List, Optional, Any, Set
-import os, re
+from typing import Any, Dict, List, Optional, Set, Tuple
+import os
 
 from src.passes.infrastructure import (
     Pass, PassContext, PassResult, flags_for_file,
@@ -35,6 +35,32 @@ from src.cpp_ir.expressions import CppBinaryOp, CppVariableRef, CppLiteral, CppF
 from src.cpp_ir.emitter import emit_abi_func_name, emit_fwd_decl
 from src.abi.mangle import safe_ident as _safe_ident, unique_suffix as _unique_suffix
 
+from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
+from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
+from src.pipeline_utils import try_int as _try_int, PipelineError
+
+# ── New lowering modules ──
+from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
+from src.lowering.stmt_hir import lower_stmt as _lower_stmt
+from src.lowering.stmt_hir import _is_deferred_char_object
+from src.lowering.call_hir import lower_call as _lower_call
+from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
+from src.lowering.common_hir import build_common_bindings as _build_common_bindings
+from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
+from src.lowering.unit_hir import (
+    is_assumed_char_return as _is_assumed_char_return,
+    build_unit_params as _build_unit_params,
+    hidden_ret_params as _hidden_ret_params,
+    unit_signature as _unit_signature,
+    unit_trailing_return as _unit_trailing_return,
+    finalize_params as _finalize_params,
+)
+from src.hir.entries import entry_names_of
+from src.abi.names import F2C_INTEGER_CTOR
+from src.param_expr import (
+    resolve_hir_param_expr, seed_param_values_from_imports,
+)
+
 
 # A C++ literal that is a valid constant expression: an optional sign, then
 # digits with an optional fraction and/or exponent, with an optional
@@ -47,7 +73,8 @@ _CONSTEXPR_LITERAL_RE = re.compile(
 _CONSTEXPR_OTHER_LITERALS = ("true", "false", "nullptr")
 
 
-def _param_values_for_unit(ctx, hu, file_id=None) -> dict:
+def _param_values_for_unit(ctx: PassContext, hu: Any,
+                           file_id: Optional[str] = None) -> Dict[str, str]:
     """The PARAMETER name → value map of one program unit.
 
     *hu* is either a HIR unit (which carries its own ``file_id``) or the
@@ -64,7 +91,7 @@ def _param_values_for_unit(ctx, hu, file_id=None) -> dict:
     return dict((ctx.param_values_by_unit or {}).get((fid, unit_low), {}) or {})
 
 
-def _all_param_values(ctx) -> dict:
+def _all_param_values(ctx: PassContext) -> Dict[str, str]:
     """Every PARAMETER name → value known to this conversion.
 
     The file-scope fold cannot ask "which unit declared this name" — the
@@ -84,7 +111,8 @@ def _all_param_values(ctx) -> dict:
     return out
 
 
-def _module_param_values(ctx, module) -> dict:
+def _module_param_values(ctx: PassContext,
+                         module: Optional[str]) -> Dict[str, str]:
     """PARAMETER name → value for every constant of *module*.
 
     Used to fold one module constant's initializer when it names another of
@@ -102,7 +130,8 @@ def _module_param_values(ctx, module) -> dict:
     return out
 
 
-def _fold_param_extents_in_decl(decl, param_values):
+def _fold_param_extents_in_decl(decl: CppVarDecl,
+                                param_values: Dict[str, str]) -> CppVarDecl:
     """A CppVarDecl whose array TYPE names unit-scoped PARAMETERs, folded.
 
     Returns *decl* unchanged when its type has no extents to fold.
@@ -128,7 +157,8 @@ def _fold_param_extents_in_decl(decl, param_values):
             f"while hoisting it to file scope: {e}") from e
 
 
-def _fold_param_type_extents(cpp_type, param_values):
+def _fold_param_type_extents(cpp_type: CppType,
+                             param_values: Dict[str, str]) -> CppType:
     """Rewrite PARAMETER names inside an array type's extents to their values.
 
     The companion of :func:`_fold_param_refs` for the SHAPE half of a
@@ -153,7 +183,7 @@ def _fold_param_type_extents(cpp_type, param_values):
         view_base=cpp_type.view_base)
 
 
-def _fold_param_refs(text: str, param_values) -> str:
+def _fold_param_refs(text: str, param_values: Dict[str, str]) -> str:
     """Replace PARAMETER references in rendered C++ *text* with their values.
 
     A file-scope initializer cannot reference a unit-scoped constant, and
@@ -232,31 +262,6 @@ def _is_literal_constant_text(text: str) -> bool:
     if _CONSTEXPR_OTHER_LITERALS.count(s) or s.startswith('"') or s.startswith("'"):
         return True
     return bool(_CONSTEXPR_LITERAL_RE.match(s))
-from src.abi.calling import needs_hidden_char_len, hidden_len_param_name
-from src.type_mapping import arr_type_name, ARR_TEMPLATE, f2c_len_type_name
-from src.pipeline_utils import try_int as _try_int, PipelineError
-
-# ── New lowering modules ──
-from src.lowering.expr_hir import lower_expr, LowerContext, expr_to_str
-from src.lowering.stmt_hir import lower_stmt as _lower_stmt
-from src.lowering.stmt_hir import _is_deferred_char_object
-from src.lowering.call_hir import lower_call as _lower_call
-from src.lowering.decl_hir import build_implicit_decls as _build_implicit_decls
-from src.lowering.common_hir import build_common_bindings as _build_common_bindings
-from src.lowering.common_hir import collect_unit_common_order as _collect_unit_common_order
-from src.lowering.unit_hir import (
-    is_assumed_char_return as _is_assumed_char_return,
-    build_unit_params as _build_unit_params,
-    hidden_ret_params as _hidden_ret_params,
-    unit_signature as _unit_signature,
-    unit_trailing_return as _unit_trailing_return,
-    finalize_params as _finalize_params,
-)
-from src.hir.entries import entry_names_of
-from src.abi.names import F2C_INTEGER_CTOR
-from src.param_expr import (
-    resolve_hir_param_expr, seed_param_values_from_imports,
-)
 
 
 _IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z_]\w*")
@@ -276,7 +281,7 @@ def _is_cpp_side_impl(unit_name: str) -> bool:
     return unit_name.startswith('cpp_')
 
 
-def _extent_is_constant(extents, ctx) -> bool:
+def _extent_is_constant(extents: List[str], ctx: PassContext) -> bool:
     """True when every extent expression is a compile-time constant.
 
     A constant extent is an integer literal or an expression over PARAMETER
@@ -303,7 +308,7 @@ def _extent_is_constant(extents, ctx) -> bool:
     return True
 
 
-def _collect_stmt_var_names(stmts) -> Set[str]:
+def _collect_stmt_var_names(stmts: List[Any]) -> Set[str]:
     """Collect variable names referenced by CppIR statements (recursive).
 
     Structured analogue of the old render-then-substring scan: only exact
@@ -315,7 +320,7 @@ def _collect_stmt_var_names(stmts) -> Set[str]:
 
     names: Set[str] = set()
 
-    def _walk(node) -> None:
+    def _walk(node: Any) -> None:
         if not is_dataclass(node):
             return
         cls_name = type(node).__name__
@@ -395,7 +400,8 @@ def _fortran_to_cpp_string(s: str) -> str:
     return s
 
 
-def _broadcast_scalar_array_init(cpp_type, scalar_value: str) -> str:
+def _broadcast_scalar_array_init(cpp_type: CppType,
+                                 scalar_value: str) -> str:
     """Broadcast a scalar module-global init over a whole array.
 
     ``CHARACTER(LEN=31) :: ERR_SUB_NAM(1000) = ' '`` applies the scalar
@@ -425,7 +431,7 @@ def _broadcast_scalar_array_init(cpp_type, scalar_value: str) -> str:
         cpp_type, {pos: scalar_value for pos in range(total)})
 
 
-def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
+def _build_struct_type_map(ctx_pass: PassContext) -> Dict[str, List[str]]:
     """Build ``{struct_name: [member_name, ...]}`` from ``ctx_pass.struct_defs``."""
     result: Dict[str, List[str]] = {}
     sd_dict = ctx_pass.struct_defs or {}
@@ -435,8 +441,8 @@ def _build_struct_type_map(ctx_pass) -> Dict[str, List[str]]:
     return result
 
 
-def _build_struct_members(ctx_pass
-                         ) -> Dict[str, Dict[str, tuple]]:
+def _build_struct_members(ctx_pass: PassContext
+                         ) -> Dict[str, Dict[str, Tuple[CppType, List[str]]]]:
     """Build ``{struct_name: {member_name: (CppType, array_extents)}}``.
 
     Derived-type array members split into two C++ forms: fixed-size members
@@ -458,7 +464,7 @@ def _build_struct_members(ctx_pass
     return result
 
 
-def _is_equiv_view_alias(s) -> bool:
+def _is_equiv_view_alias(s: Any) -> bool:
     """True for an EQUIVALENCE view alias declaration.
 
     View aliases are emitted as ``auto x = f2c::arr<T, N>(ptr, dims)`` — a
@@ -575,7 +581,8 @@ class LowerToCppIRPass(Pass):
             assign_label_codes = getattr(unit_flow, 'assign_label_codes', {}) or {}
         return assigned_targets, assign_label_codes
 
-    def _current_format_labels(self, ctx_pass, cur_unit: str) -> dict:
+    def _current_format_labels(self, ctx_pass: PassContext,
+                               cur_unit: str) -> Dict[str, Any]:
         """FORMAT labels for the current unit, falling back to its parent."""
         fmt_labels = (ctx_pass.format_labels or {}).get(cur_unit, {})
         if not fmt_labels:
@@ -648,7 +655,7 @@ class LowerToCppIRPass(Pass):
             char_ret_temp_counter=self._temp_char_ret_counter,
         )
 
-    def _current_unit_equiv_groups(self, ctx_pass) -> list:
+    def _current_unit_equiv_groups(self, ctx_pass: PassContext) -> List[list]:
         """EQUIVALENCE groups of the unit currently being lowered.
 
         ``ctx.equiv_groups`` is keyed by ``(file_id, unit_name)`` with the
@@ -798,7 +805,7 @@ class LowerToCppIRPass(Pass):
                     ctx.global_symbols.set_current_unit(None)
 
     @classmethod
-    def _iter_contained_units(cls, hu) -> list:
+    def _iter_contained_units(cls, hu: Any) -> List[Any]:
         """Flatten a unit's CONTAINS tree (internal subprograms)."""
         _out = []
         for c in getattr(hu, 'contains', []):
@@ -911,7 +918,7 @@ class LowerToCppIRPass(Pass):
                     info["cpp_type"] = folded
 
     @staticmethod
-    def _fix_common_symbolic_sizes(ctx) -> None:
+    def _fix_common_symbolic_sizes(ctx: PassContext) -> None:
         """Fix COMMON block sizes for symbolic (PARAMETER-referenced) dims."""
         _cb_param_map = {}
         for _entry in (ctx.param_globals or []):
@@ -953,7 +960,8 @@ class LowerToCppIRPass(Pass):
             if _fixed and _new_total > _cb.size:
                 _cb.size = _new_total
 
-    def _emit_shared_headers(self, cpp_units, ctx) -> dict:
+    def _emit_shared_headers(self, cpp_units: List[CppTranslationUnit],
+                             ctx: PassContext) -> Dict[str, str]:
         """Build shared COMMON headers/source (common_blocks.h/.cpp)."""
         from src.cpp_ir.emitter import CppEmitter
         all_cbs = []
@@ -981,7 +989,8 @@ class LowerToCppIRPass(Pass):
 
     # ── Path 1: Direct HIR lowering ──────────────────────────────────
 
-    def _group_units_by_file(self, h_units) -> Dict[str, List]:
+    def _group_units_by_file(self, h_units: List[Any]
+                             ) -> Dict[str, List[Any]]:
         """Group HIR units by their source file (normalized key)."""
         file_units: Dict[str, List] = {}
         for hu in h_units:
@@ -989,14 +998,15 @@ class LowerToCppIRPass(Pass):
             file_units.setdefault(sf, []).append(hu)
         return file_units
 
-    def _file_id_for_source(self, ctx, source_path) -> str:
+    def _file_id_for_source(self, ctx: PassContext, source_path: str) -> str:
         """Map ``source_path`` to its ``file_id`` from ``ctx.hir_units``."""
         for hu in ctx.hir_units:
             if hu.source_file == source_path:
                 return hu.file_id
         return ""
 
-    def _init_file_lowering_state(self, ctx, file_id):
+    def _init_file_lowering_state(self, ctx: PassContext,
+                                  file_id: str) -> Tuple[List[str], List[str], List[CppCommonBlock], List[CppCommonBlock], List[Any]]:
         """Initialize per-file lowering state (includes, COMMON, structs)."""
         cpp_includes = list(ctx.file_includes.get(file_id, {}).get('includes', []))
         forward_decls = list(ctx.file_includes.get(file_id, {}).get('forward_decls', []))
@@ -1017,7 +1027,8 @@ class LowerToCppIRPass(Pass):
         return (cpp_includes, forward_decls, file_common_blocks,
                 local_commons_all, struct_defs)
 
-    def _header_struct_includes(self, ctx, file_id, global_vars) -> List[str]:
+    def _header_struct_includes(self, ctx: PassContext, file_id: str,
+                                global_vars: List[CppGlobalVar]) -> List[str]:
         """Header ``#include`` directives for derived-type structs defined in
         another CONVERTED file.
 
@@ -1058,8 +1069,11 @@ class LowerToCppIRPass(Pass):
                     includes.append(inc)
         return includes
 
-    def _lower_file_unit(self, ctx, hu, file_id, source_path, file_common_blocks,
-                         file_level_static_vars):
+    def _lower_file_unit(self, ctx: PassContext, hu: Any, file_id: str,
+                         source_path: str,
+                         file_common_blocks: List[CppCommonBlock],
+                         file_level_static_vars: List[CppGlobalVar]
+                         ) -> Optional[List[CppExternBlock]]:
         """Lower one HIR unit into extern blocks; None when the unit is skipped."""
         from src.hir.nodes import HirUnitKind as _HirUnitKind
         # Get EQUIVALENCE groups for this unit
@@ -1083,8 +1097,12 @@ class LowerToCppIRPass(Pass):
             return None
         return [CppExternBlock(functions=[func]) for func in funcs]
 
-    def _lower_file_units(self, ctx, units, file_id, source_path, file_common_blocks,
-                          file_level_static_vars, errors):
+    def _lower_file_units(self, ctx: PassContext, units: List[Any],
+                          file_id: str, source_path: str,
+                          file_common_blocks: List[CppCommonBlock],
+                          file_level_static_vars: List[CppGlobalVar],
+                          errors: List[Tuple[str, str]]
+                          ) -> List[CppExternBlock]:
         """Lower all HIR units of one file, collecting per-unit errors."""
         extern_blocks = []
         for hu in units:
@@ -1098,7 +1116,9 @@ class LowerToCppIRPass(Pass):
                 continue
         return extern_blocks
 
-    def _collect_generated_fwd_decls(self, extern_blocks, forward_decls):
+    def _collect_generated_fwd_decls(self, extern_blocks: List[CppExternBlock],
+                                     forward_decls: List[str]
+                                     ) -> Tuple[Set[str], Set[str]]:
         """Append emit_fwd_decl signatures for all generated functions.
 
         Returns ``(seen_fwd, seen_fwd_names)`` for dedup with external decls.
@@ -1121,8 +1141,11 @@ class LowerToCppIRPass(Pass):
                         seen_fwd_names.add(func.name)
         return seen_fwd, seen_fwd_names
 
-    def _merge_external_fwd_decls(self, ctx, source_path, forward_decls,
-                                  seen_fwd, seen_fwd_names, includes) -> None:
+    def _merge_external_fwd_decls(self, ctx: PassContext, source_path: str,
+                                  forward_decls: List[str],
+                                  seen_fwd: Set[str],
+                                  seen_fwd_names: Set[str],
+                                  includes: List[str]) -> None:
         """Merge precomputed external/cross-file forward decls (ForwardDeclPass)."""
         curr_source_normalized = os.path.normpath(source_path)
         ext_decls = ctx._external_fwd_decls.get(curr_source_normalized, [])
@@ -1147,7 +1170,8 @@ class LowerToCppIRPass(Pass):
                 forward_decls.append(decl)
                 seen_fwd.add(decl)
 
-    def _build_param_globals(self, ctx, source_path) -> List[CppGlobalVar]:
+    def _build_param_globals(self, ctx: PassContext,
+                             source_path: str) -> List[CppGlobalVar]:
         """Build THIS file's own file-scope PARAMETER constant definitions.
 
         A PARAMETER is a program-unit-scoped compile-time constant: Fortran
@@ -1225,7 +1249,7 @@ class LowerToCppIRPass(Pass):
         return global_vars
 
     @staticmethod
-    def _param_constexpr_ok(cpp_type, init_str: str) -> bool:
+    def _param_constexpr_ok(cpp_type: CppType, init_str: str) -> bool:
         """True when this PARAMETER can be a C++ ``constexpr``.
 
         constexpr needs a literal type AND a constant expression.  The runtime
@@ -1239,7 +1263,8 @@ class LowerToCppIRPass(Pass):
             return False
         return _is_literal_constant_text(init_str)
 
-    def _build_unit_param_decls(self, ctx, hu) -> List[CppVarDecl]:
+    def _build_unit_param_decls(self, ctx: PassContext,
+                                hu: Any) -> List[CppVarDecl]:
         """This unit's OWN PARAMETER constants, as unit-scope declarations.
 
         A PARAMETER declared in a program unit is scoped to that unit (F2018
@@ -1318,7 +1343,9 @@ class LowerToCppIRPass(Pass):
             ))
         return decls
 
-    def _build_external_module_var_globals(self, ctx, units, source_path
+    def _build_external_module_var_globals(self, ctx: PassContext,
+                                           units: List[Any],
+                                           source_path: str
                                            ) -> List[CppGlobalVar]:
         """Extern declarations for USE-imported variables of external modules.
 
@@ -1352,7 +1379,7 @@ class LowerToCppIRPass(Pass):
                        for hu in units
                        if getattr(hu, 'kind', None) == _HirUnitKind.MODULE}
 
-        def _collect_unit(hu) -> None:
+        def _collect_unit(hu: Any) -> None:
             key = (hu.file_id, hu.name.lower() if hu.name else "")
             for local, info in ((ctx.external_module_use or {}).get(key, {})).items():
                 name = info["name"]
@@ -1410,8 +1437,12 @@ class LowerToCppIRPass(Pass):
             _collect_unit(hu)
         return global_vars
 
-    def _build_file_storage(self, ctx, units, source_path, file_level_static_vars,
-                            local_commons_all, common_refs) -> List[CppGlobalVar]:
+    def _build_file_storage(self, ctx: PassContext, units: List[Any],
+                            source_path: str,
+                            file_level_static_vars: List[CppGlobalVar],
+                            local_commons_all: List[CppCommonBlock],
+                            common_refs: List[CppCommonBlock]
+                            ) -> List[CppGlobalVar]:
         """Build the file-scope storage declarations for one source file.
 
         Single authority for a file's non-function storage: PARAMETER
@@ -1450,10 +1481,16 @@ class LowerToCppIRPass(Pass):
                     _gv.init = _fold_param_refs(_gv.init, _pv_all)
         return global_vars
 
-    def _build_translation_unit(self, source_path, base, includes, cpp_includes,
-                                extern_blocks, global_vars, common_refs,
-                                forward_decls, struct_defs, file_constructors,
-                                errors):
+    def _build_translation_unit(self, source_path: str, base: str,
+                                includes: List[str], cpp_includes: List[str],
+                                extern_blocks: List[CppExternBlock],
+                                global_vars: List[CppGlobalVar],
+                                common_refs: List[CppCommonBlock],
+                                forward_decls: List[str],
+                                struct_defs: List[Any],
+                                file_constructors: List[CppFunction],
+                                errors: List[Tuple[str, str]]
+                                ) -> CppTranslationUnit:
         """Build and validate the CppTranslationUnit for one source file."""
         from src.cpp_ir.validation import validate_translation_unit
         # BLOCK DATA units are not callable — their DATA initialization is
@@ -1474,7 +1511,9 @@ class LowerToCppIRPass(Pass):
                 errors.append((source_path, f"IR validation {d.code}: {d.message}"))
         return tu
 
-    def _lower_one_file(self, ctx, source_path, units, errors):
+    def _lower_one_file(self, ctx: PassContext, source_path: str,
+                        units: List[Any],
+                        errors: List[Tuple[str, str]]) -> CppTranslationUnit:
         """Lower all units of one source file into a validated CppTranslationUnit."""
         base = os.path.splitext(os.path.basename(source_path))[0]
         file_id = self._file_id_for_source(ctx, source_path)
@@ -1553,7 +1592,7 @@ class LowerToCppIRPass(Pass):
 
         return cpp_units, errors
 
-    def _lower_module_body(self, hu, ctx: PassContext,
+    def _lower_module_body(self, hu: Any, ctx: PassContext,
                            file_static_vars: List[CppGlobalVar],
                            common_blocks: List[CppCommonBlock]
                            ) -> List[CppFunction]:
@@ -1730,7 +1769,9 @@ class LowerToCppIRPass(Pass):
             mod_funcs[-1].comment = f"end namespace {name}"
         return mod_funcs
 
-    def _collect_module_data_inits(self, hu, mv_list) -> dict:
+    def _collect_module_data_inits(self, hu: Any,
+                                   mv_list: List[Dict[str, Any]]
+                                   ) -> Dict[str, Any]:
         """Collect DATA initial values from a module body.
 
         Scalar pairs keep their original Fortran value string.  Whole-array
@@ -1768,7 +1809,7 @@ class LowerToCppIRPass(Pass):
                         data_inits[target_base] = str(pair.value.value)
         return data_inits
 
-    def _build_module_init_param_values(self, hu) -> Dict[str, str]:
+    def _build_module_init_param_values(self, hu: Any) -> Dict[str, str]:
         """Named constants visible to a module's variable initializers.
 
         Returns ``{name_lower: rendered C++ literal}`` for every constant a
@@ -1812,8 +1853,9 @@ class LowerToCppIRPass(Pass):
             getattr(hu, 'file_id', ''), hu.name.lower())
         return values
 
-    def _module_global_init_str(self, init_val, data_inits, vname,
-                                cpp_type=None,
+    def _module_global_init_str(self, init_val: Any,
+                                data_inits: Dict[str, Any], vname: str,
+                                cpp_type: Optional[CppType] = None,
                                 param_values: Optional[Dict[str, str]] = None
                                 ) -> Optional[str]:
         """Resolve a module global's init string (DATA or declaration value).
@@ -1897,7 +1939,9 @@ class LowerToCppIRPass(Pass):
                 return folded
         return None
 
-    def _expand_const_implied_do(self, ido, lctx, param_values=None) -> Optional[List[str]]:
+    def _expand_const_implied_do(self, ido: Any, lctx: LowerContext,
+                                 param_values: Optional[Dict[str, str]] = None
+                                 ) -> Optional[List[str]]:
         """Expand a compile-time-constant implied-DO into rendered values.
 
         Module-global initializers must be static in C++ (a module variable
@@ -1936,7 +1980,7 @@ class LowerToCppIRPass(Pass):
         from src.hir.nodes import HirLiteral
         from src.param_expr import resolve_hir_param_expr
 
-        def _const_int(expr):
+        def _const_int(expr: Any) -> Optional[int]:
             v = getattr(expr, 'value', None)
             if isinstance(v, int):
                 return v
@@ -1973,7 +2017,7 @@ class LowerToCppIRPass(Pass):
         return out
 
     @staticmethod
-    def _subst_do_var(expr, var: str, value: int):
+    def _subst_do_var(expr: Any, var: str, value: int) -> Any:
         """Replace data-implied-DO loop-variable references with the value.
 
         In a data context (module-global initialization expression) the
@@ -2017,7 +2061,7 @@ class LowerToCppIRPass(Pass):
         return expr
 
     @staticmethod
-    def _scan_goto_targets(stmts, targets: set) -> None:
+    def _scan_goto_targets(stmts: List[Any], targets: Set[int]) -> None:
         """Collect GOTO/ArithmeticIf/alt-return label targets from a statement list."""
         from src.hir.nodes import (HirGoto, HirArithmeticIf, HirCall)
         for _s in stmts:
@@ -2046,7 +2090,7 @@ class LowerToCppIRPass(Pass):
                         LowerToCppIRPass._scan_goto_targets(_c.body, targets)
 
     @staticmethod
-    def _prepare_main_body(hu) -> list:
+    def _prepare_main_body(hu: Any) -> List[Any]:
         """Trim the main body when ENTRY points exist.
 
         Entry-specific functions are created separately by lower_entry().
@@ -2087,9 +2131,14 @@ class LowerToCppIRPass(Pass):
         _extra = [hu.body[_i] for _i in sorted(_extra_indices)]
         return main_body + _extra
 
-    def _hoist_equiv_save_storage(self, body, equiv_groups, equiv_var_names,
-                                  hu, file_static_vars, shared_var_names,
-                                  declared, ctx):
+    def _hoist_equiv_save_storage(self, body: List[CppStatement],
+                                  equiv_groups: List[list],
+                                  equiv_var_names: Set[str], hu: Any,
+                                  file_static_vars: List[CppGlobalVar],
+                                  shared_var_names: Set[str],
+                                  declared: Dict[str, CppType],
+                                  ctx: PassContext
+                                  ) -> Tuple[List[CppStatement], Set[str]]:
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope."""
         if not equiv_groups:
             return body, set()
@@ -2123,7 +2172,8 @@ class LowerToCppIRPass(Pass):
             static_data_inited
 
     @staticmethod
-    def _save_equiv_primaries(equiv_groups, gs, common_anchored) -> set:
+    def _save_equiv_primaries(equiv_groups: List[list], gs: Any,
+                              common_anchored: Set[str]) -> Set[str]:
         """Collect EQUIVALENCE primaries that must persist (SAVE'd members).
 
         When ANY member of a group is SAVE'd, the whole shared storage
@@ -2160,8 +2210,12 @@ class LowerToCppIRPass(Pass):
         return _save_primaries
 
     @staticmethod
-    def _hoist_equiv_decls(body, file_static_vars, save_primaries,
-                           shared_var_names, param_values=None) -> list:
+    def _hoist_equiv_decls(body: List[CppStatement],
+                           file_static_vars: List[CppGlobalVar],
+                           save_primaries: Set[str],
+                           shared_var_names: Set[str],
+                           param_values: Optional[Dict[str, str]] = None
+                           ) -> List[CppStatement]:
         """Hoist EQUIVALENCE buffers / SAVE'd primaries to file scope.
 
         Two kinds of storage move to file scope:
@@ -2244,7 +2298,8 @@ class LowerToCppIRPass(Pass):
             _new_body.append(_s)
         return _new_body
 
-    def _lower_one_contained(self, child_hu, ctx):
+    def _lower_one_contained(self, child_hu: Any,
+                             ctx: PassContext) -> Tuple[str, CppLambda]:
         """Lower a single CONTAINS subprogram into a lambda."""
         c_name = child_hu.name.lower()
         from src.hir.nodes import HirUnitKind as _HirUnitKind
@@ -2325,7 +2380,7 @@ class LowerToCppIRPass(Pass):
         )
         return c_name, lambda_node
 
-    def _enter_child_context(self, child_hu, ctx) -> None:
+    def _enter_child_context(self, child_hu: Any, ctx: PassContext) -> None:
         """Switch the lowering context to a CONTAINS child subprogram."""
         c_name = child_hu.name.lower()
         self._current_unit_name = c_name
@@ -2356,7 +2411,8 @@ class LowerToCppIRPass(Pass):
         # (Nested CONTAINS is unsupported, so there are no own children to add.)
         self._invalidate_lctx()  # context switched to child
 
-    def _child_lambda_params(self, child_hu, ctx) -> list:
+    def _child_lambda_params(self, child_hu: Any,
+                             ctx: PassContext) -> List[CppParam]:
         """Build the void*-ABI lambda parameter list for a CONTAINS child."""
         from src.abi.mangle import safe_ident as _si
         from src.lowering.expr_hir import (
@@ -2418,7 +2474,10 @@ class LowerToCppIRPass(Pass):
         child_params.extend(hidden_len_params)
         return child_params
 
-    def _lower_contains_lambdas(self, hu, ctx, body, ret_type):
+    def _lower_contains_lambdas(self, hu: Any, ctx: PassContext,
+                                body: List[CppStatement],
+                                ret_type: CppType
+                                ) -> Tuple[List[CppStatement], CppType]:
         """Lower CONTAINS subprograms into lambdas; returns (body, ret_type)."""
         if hu.contains:
             contains_lambdas: List[CppStatement] = []
@@ -2510,8 +2569,10 @@ class LowerToCppIRPass(Pass):
 
         return body, ret_type
 
-    def _enter_unit_context(self, hu, ctx, declared, file_id, name,
-                            is_func, is_prog, is_mod):
+    def _enter_unit_context(self, hu: Any, ctx: PassContext,
+                            declared: Dict[str, CppType], file_id: str,
+                            name: str, is_func: bool, is_prog: bool,
+                            is_mod: bool) -> Tuple[bool, Dict[str, Any]]:
         """Set up per-unit lowering context and pre-populate ``declared``.
 
         Returns (has_alt_return, unit_implicit) for the later phases.
@@ -2521,7 +2582,8 @@ class LowerToCppIRPass(Pass):
         return self._prep_unit_declared(
             hu, ctx, declared, file_id, name, is_func, is_prog, is_mod)
 
-    def _init_unit_context(self, hu, ctx, file_id) -> None:
+    def _init_unit_context(self, hu: Any, ctx: PassContext,
+                           file_id: str) -> None:
         """Make global symbols available and set the per-unit lowering state."""
         self._global_symbols = ctx.global_symbols
         # (The old per-unit _stmt_func_names sidecar + its ctx field were dead —
@@ -2557,7 +2619,7 @@ class LowerToCppIRPass(Pass):
         self._current_hu = hu
         self._invalidate_lctx()
 
-    def _load_unit_flow(self, ctx, name) -> None:
+    def _load_unit_flow(self, ctx: PassContext, name: str) -> None:
         """Pre-load FlowAnalysisPass results and DO-loop lookup tables."""
         flow_info_all = ctx.flow_info or {}
         self._unit_flow = flow_info_all.get(name)
@@ -2573,8 +2635,10 @@ class LowerToCppIRPass(Pass):
             # Stash shared labels into the flow_info dict for lowering access
             self._do_flow_by_key['_shared'] = self._shared_terminal_labels
 
-    def _prep_unit_declared(self, hu, ctx, declared, file_id, name,
-                            is_func, is_prog, is_mod):
+    def _prep_unit_declared(self, hu: Any, ctx: PassContext,
+                            declared: Dict[str, CppType], file_id: str,
+                            name: str, is_func: bool, is_prog: bool,
+                            is_mod: bool) -> Tuple[bool, Dict[str, Any]]:
         """Pre-populate ``declared`` and detect alternate returns.
 
         Returns (has_alt_return, unit_implicit) for the later phases.
@@ -2613,8 +2677,12 @@ class LowerToCppIRPass(Pass):
         self._current_has_alt_return = has_alt_return
         return has_alt_return, unit_implicit
 
-    def _build_unit_main_body(self, hu, ctx, declared, name, is_func, is_mod,
-                              common_blocks, unit_implicit):
+    def _build_unit_main_body(self, hu: Any, ctx: PassContext,
+                              declared: Dict[str, CppType], name: str,
+                              is_func: bool, is_mod: bool,
+                              common_blocks: List[CppCommonBlock],
+                              unit_implicit: Dict[str, Any]
+                              ) -> Tuple[List[CppStatement], Set[str], bool]:
         """Lower the unit's main body and its declaration fixups.
 
         Returns (body, f2c_assign_vars, is_array_ret) for later phases.
@@ -2626,7 +2694,9 @@ class LowerToCppIRPass(Pass):
             hu, ctx, declared, body, unit_implicit, name, is_mod, common_blocks)
         return body, f2c_assign_vars, is_array_ret
 
-    def _lower_unit_main_body(self, hu, ctx, declared):
+    def _lower_unit_main_body(self, hu: Any, ctx: PassContext,
+                              declared: Dict[str, CppType]
+                              ) -> Tuple[List[CppStatement], Set[str]]:
         """Lower the unit's main body and pre-scan ASSIGN variables."""
         main_body = self._prepare_main_body(hu)
         body = self._lower_hir_body(main_body, hu, ctx, declared)
@@ -2646,7 +2716,8 @@ class LowerToCppIRPass(Pass):
                     f2c_assign_vars.add(s.label_variable.lower())
         return body, f2c_assign_vars
 
-    def _dedup_unit_body(self, hu, body) -> list:
+    def _dedup_unit_body(self, hu: Any,
+                         body: List[CppStatement]) -> List[CppStatement]:
         """Deduplicate CppVarDecls and drop param / stmt-func declarations.
 
         Array type wins over scalar, otherwise first wins.
@@ -2680,7 +2751,9 @@ class LowerToCppIRPass(Pass):
                 if not (isinstance(s, CppVarDecl) and s.name.lower() in param_names)]
         return body
 
-    def _add_unit_return_var(self, hu, ctx, body, name, is_func) -> bool:
+    def _add_unit_return_var(self, hu: Any, ctx: PassContext,
+                             body: List[CppStatement], name: str,
+                             is_func: bool) -> bool:
         """Insert the function return variable declaration (and ENTRY ones).
 
         Returns whether this is an array-valued function (handled later).
@@ -2723,8 +2796,13 @@ class LowerToCppIRPass(Pass):
                                                   type=ret_type))
         return is_array_ret
 
-    def _add_unit_implicit_decls(self, hu, ctx, declared, body, unit_implicit,
-                                 name, is_mod, common_blocks) -> list:
+    def _add_unit_implicit_decls(self, hu: Any, ctx: PassContext,
+                                 declared: Dict[str, CppType],
+                                 body: List[CppStatement],
+                                 unit_implicit: Dict[str, Any], name: str,
+                                 is_mod: bool,
+                                 common_blocks: List[CppCommonBlock]
+                                 ) -> List[CppStatement]:
         """Inject implicit-typing and safe-name declarations for the body.
 
         Also registers implicit var names in ``declared`` so SAVE hoisting can
@@ -2752,8 +2830,11 @@ class LowerToCppIRPass(Pass):
         return self._add_unit_safe_name_decls(hu, ctx, declared, body,
                                               common_blocks)
 
-    def _add_unit_safe_name_decls(self, hu, ctx, declared, body,
-                                  common_blocks) -> list:
+    def _add_unit_safe_name_decls(self, hu: Any, ctx: PassContext,
+                                  declared: Dict[str, CppType],
+                                  body: List[CppStatement],
+                                  common_blocks: List[CppCommonBlock]
+                                  ) -> List[CppStatement]:
         """Add declarations for vars whose safe_ident differs from declared
         name (e.g., C++ keyword 'int' → 'int_') — skipped by _lower_hir_decl.
         """
@@ -2812,9 +2893,15 @@ class LowerToCppIRPass(Pass):
                     name=decl_name, type=gs_sym.cpp_type, init="{0}"))
         return body
 
-    def _finalize_unit_body(self, hu, ctx, declared, body, f2c_assign_vars,
-                            is_array_ret, equiv_groups, common_blocks,
-                            file_static_vars, is_prog, is_mod):
+    def _finalize_unit_body(self, hu: Any, ctx: PassContext,
+                            declared: Dict[str, CppType],
+                            body: List[CppStatement],
+                            f2c_assign_vars: Set[str], is_array_ret: bool,
+                            equiv_groups: List[list],
+                            common_blocks: List[CppCommonBlock],
+                            file_static_vars: List[CppGlobalVar],
+                            is_prog: bool, is_mod: bool
+                            ) -> Tuple[List[CppStatement], List[CppStatement]]:
         """Hoist SAVE/COMMON storage and finish the main body.
 
         Returns (body, early_decls) ready for signature construction.
@@ -2843,7 +2930,7 @@ class LowerToCppIRPass(Pass):
         return body, early_decls
 
     @staticmethod
-    def _unit_entry_param_names(hu) -> set:
+    def _unit_entry_param_names(hu: Any) -> Set[str]:
         """ENTRY param names — excluded from file-scope SAVE hoisting."""
         entry_param_names: set = set()
         if hu.entries:
@@ -2853,7 +2940,9 @@ class LowerToCppIRPass(Pass):
         return entry_param_names
 
     @staticmethod
-    def _save_body_inits(body, equiv_groups, param_values=None):
+    def _save_body_inits(body: List[CppStatement], equiv_groups: List[list],
+                         param_values: Optional[Dict[str, str]] = None
+                         ) -> Tuple[Dict[str, str], Set[str]]:
         """Collect body declaration init values and EQUIVALENCE member names."""
         # Collect init values from body declarations before removal.
         # CppVarDecl.__post_init__ converts raw str init → init_expr, then
@@ -2876,9 +2965,14 @@ class LowerToCppIRPass(Pass):
                     equiv_var_names.add(mname.lower())
         return body_init_values, equiv_var_names
 
-    def _hoist_unit_saves(self, hu, ctx, declared, body_init_values,
-                          equiv_var_names, file_static_vars, param_names,
-                          entry_param_names) -> tuple:
+    def _hoist_unit_saves(self, hu: Any, ctx: PassContext,
+                          declared: Dict[str, CppType],
+                          body_init_values: Dict[str, str],
+                          equiv_var_names: Set[str],
+                          file_static_vars: List[CppGlobalVar],
+                          param_names: Set[str],
+                          entry_param_names: Set[str]
+                          ) -> Tuple[Set[str], Set[str]]:
         """Hoist SAVE'd variables to file scope with static storage.
 
         Returns ``(shared_var_names, body_static_vars)`` — the names hoisted
@@ -2992,8 +3086,11 @@ class LowerToCppIRPass(Pass):
             ))
         return shared_var_names, body_static_vars
 
-    def _strip_save_assignments(self, ctx, body, shared_var_names,
-                                body_static_vars=None) -> list:
+    def _strip_save_assignments(self, ctx: PassContext,
+                                body: List[CppStatement],
+                                shared_var_names: Set[str],
+                                body_static_vars: Optional[Set[str]] = None
+                                ) -> List[CppStatement]:
         """Remove SAVE-variable decls and redundant init assignments.
 
         ``shared_var_names`` were hoisted to file-scope statics — their body
@@ -3192,7 +3289,8 @@ class LowerToCppIRPass(Pass):
         return body
 
     @staticmethod
-    def _is_decl_lowering_companion(stmt, decl_names) -> bool:
+    def _is_decl_lowering_companion(stmt: Any,
+                                    decl_names: Set[str]) -> bool:
         """True for a statement that belongs to a declaration's prologue.
 
         A declaration is not always a single statement: lowering emits
@@ -3224,7 +3322,9 @@ class LowerToCppIRPass(Pass):
             return False
         return target.name.lower() in decl_names
 
-    def _unit_common_exclusions(self, hu, ctx, is_prog, is_mod):
+    def _unit_common_exclusions(self, hu: Any, ctx: PassContext,
+                                is_prog: bool, is_mod: bool
+                                ) -> Tuple[Set[str], Set[str]]:
         """COMMON member/block names + BLOCK DATA vars excluded from binding."""
         from src.hir.nodes import HirDeclaration as _HirD
         # COMMON member names THIS unit declares (for binding/skip decisions).
@@ -3261,8 +3361,13 @@ class LowerToCppIRPass(Pass):
                         _exclude_vars.add(_last)
         return unit_common_member_names, _exclude_vars
 
-    def _apply_unit_common(self, hu, ctx, body, common_blocks, param_names,
-                           unit_common_member_names, exclude_vars):
+    def _apply_unit_common(self, hu: Any, ctx: PassContext,
+                           body: List[CppStatement],
+                           common_blocks: List[CppCommonBlock],
+                           param_names: Set[str],
+                           unit_common_member_names: Set[str],
+                           exclude_vars: Set[str]
+                           ) -> Tuple[List[CppStatement], List[CppStatement]]:
         """Build COMMON bindings (early_decls) and defer array decls."""
         common_body, unit_commons, safe_comm_names = _build_common_bindings(
             common_blocks, unit_common_member_names, param_names,
@@ -3301,9 +3406,14 @@ class LowerToCppIRPass(Pass):
                 _remaining.append(_s)
         return _remaining, early_decls
 
-    def _finish_unit_body(self, ctx, body, shared_var_names, f2c_assign_vars,
-                          file_static_vars, equiv_static_inited=None,
-                          body_static_vars=None) -> list:
+    def _finish_unit_body(self, ctx: PassContext,
+                          body: List[CppStatement],
+                          shared_var_names: Set[str],
+                          f2c_assign_vars: Set[str],
+                          file_static_vars: List[CppGlobalVar],
+                          equiv_static_inited: Optional[Set[str]] = None,
+                          body_static_vars: Optional[Set[str]] = None
+                          ) -> List[CppStatement]:
         """Deduplicate, add ASSIGN tracking vars, and apply DATA inits."""
         from src.cpp_ir.transform import (dedup_cpp_var_decls, apply_data_inits,
                                           insert_assign_tracking_var)
@@ -3358,7 +3468,7 @@ class LowerToCppIRPass(Pass):
                     body = insert_assign_tracking_var(body, var_name)
         local_data_inits = ctx._local_data_inits or {}
         if local_data_inits:
-            def _is_commontype(t) -> bool:
+            def _is_commontype(t: Any) -> bool:
                 return isinstance(t, CppTemplateType) and t.kind == KIND_COMMON_REF
             body = apply_data_inits(body, local_data_inits, _is_commontype,
                                     static_data_inited=equiv_static_inited)
@@ -3399,8 +3509,10 @@ class LowerToCppIRPass(Pass):
                     fsv.init = dinit
         return body
 
-    def _strip_equiv_array_data_assignments(self, ctx, body,
-                                            equiv_static_inited) -> list:
+    def _strip_equiv_array_data_assignments(self, ctx: PassContext,
+                                            body: List[CppStatement],
+                                            equiv_static_inited: Any
+                                            ) -> List[CppStatement]:
         """Drop EQUIV array-member DATA assignments already static-inited.
 
         ``_apply_array_primary_data_inits`` bakes an array member's DATA
@@ -3450,7 +3562,7 @@ class LowerToCppIRPass(Pass):
                 new_body.append(s)
         return new_body
 
-    def _array_result_view_init(self, atype) -> str:
+    def _array_result_view_init(self, atype: CppArrayType) -> str:
         """View-init for an array-valued function's result variable.
 
         The result buffer is recovered from the hidden FIRST ABI argument
@@ -3480,7 +3592,8 @@ class LowerToCppIRPass(Pass):
             f"std::array<int, {_rank}>{{{_lb_str}}})"
         )
 
-    def _apply_array_result_view(self, body, is_array_ret) -> list:
+    def _apply_array_result_view(self, body: List[CppStatement],
+                                 is_array_ret: bool) -> List[CppStatement]:
         """Array-valued function: replace result var with a hidden-param view."""
         if not (is_array_ret and self._array_result_name):
             return body
@@ -3513,8 +3626,11 @@ class LowerToCppIRPass(Pass):
                         value=self._array_result_view_init(_shape))))
         return _new_body
 
-    def _build_unit_signature(self, hu, ctx, body, name, is_func, is_prog,
-                              has_alt_return, is_array_ret):
+    def _build_unit_signature(self, hu: Any, ctx: PassContext,
+                              body: List[CppStatement], name: str,
+                              is_func: bool, is_prog: bool,
+                              has_alt_return: bool, is_array_ret: bool
+                              ) -> Tuple[List[CppParam], CppType, str, List[CppStatement]]:
         """Build params, return type, and finish the body's tail.
 
         Returns (params, ret_type, func_name, body).
@@ -3534,10 +3650,15 @@ class LowerToCppIRPass(Pass):
             has_alt_return)
         return params, ret_type, func_name, body
 
-    def _unit_functions(self, hu, ctx, func_name, ret_type, params,
-                        early_decls, body, is_prog, declared, common_blocks,
-                        equiv_groups, file_static_vars,
-                        file_id) -> List[CppFunction]:
+    def _unit_functions(self, hu: Any, ctx: PassContext, func_name: str,
+                        ret_type: CppType, params: List[CppParam],
+                        early_decls: List[CppStatement],
+                        body: List[CppStatement], is_prog: bool,
+                        declared: Dict[str, CppType],
+                        common_blocks: List[CppCommonBlock],
+                        equiv_groups: List[list],
+                        file_static_vars: List[CppGlobalVar],
+                        file_id: str) -> List[CppFunction]:
         """Wrap the lowered unit in CppFunction(s), appending ENTRY points."""
         functions = [CppFunction(
             name=func_name,
@@ -3559,7 +3680,7 @@ class LowerToCppIRPass(Pass):
                     functions.append(entry_func)
         return functions
 
-    def _bind_module_aliases(self, hu, ctx: PassContext,
+    def _bind_module_aliases(self, hu: Any, ctx: PassContext,
                              body: List[CppStatement],
                              host_unit_name: str = "") -> List[CppStatement]:
         """Bind USE-imported cross-file module variables to local aliases.
@@ -3653,7 +3774,7 @@ class LowerToCppIRPass(Pass):
         _bind_refs(body, bindings)
         return alias_decls + list(body)
 
-    def _lower_hir_unit_full(self, hu, ctx: PassContext,
+    def _lower_hir_unit_full(self, hu: Any, ctx: PassContext,
                              equiv_groups: List[list],
                              common_blocks: List[CppCommonBlock],
                              file_static_vars: List[CppGlobalVar],
@@ -3702,7 +3823,8 @@ class LowerToCppIRPass(Pass):
             hu, ctx, func_name, ret_type, params, early_decls, body, is_prog,
             declared, common_blocks, equiv_groups, file_static_vars, file_id)
 
-    def _lower_hir_body(self, body_stmts: list, hu, ctx: PassContext,
+    def _lower_hir_body(self, body_stmts: List[Any], hu: Any,
+                        ctx: PassContext,
                         declared: Dict[str, CppType]) -> List[CppStatement]:
         """Lower a list of HirStmt to CppStatement list."""
         from src.hir.nodes import HirDataStmt
@@ -3744,7 +3866,7 @@ class LowerToCppIRPass(Pass):
 
         return result
 
-    def _lower_hir_stmt(self, stmt, hu, ctx: PassContext,
+    def _lower_hir_stmt(self, stmt: Any, hu: Any, ctx: PassContext,
                         declared: Dict[str, CppType]) -> Optional[Any]:
         """Lower a single HirStmt — delegates to stmt_hir.lower_stmt."""
         from src.hir.nodes import (HirContinue, HirFormat, HirDataStmt)
@@ -3777,7 +3899,8 @@ class LowerToCppIRPass(Pass):
         return _lower_stmt(stmt, hu, self._build_lower_ctx(), declared,
                           call_lowerer=_lower_call, flow_info=do_flow_by_key)
 
-    def _collect_data_stmt(self, stmt, hu, ctx: PassContext) -> None:
+    def _collect_data_stmt(self, stmt: Any, hu: Any,
+                           ctx: PassContext) -> None:
         """Classify DATA pairs and collect COMMON/local DATA per the Pass."""
         from src.hir.nodes import HirUnitKind
         from src.lowering.equiv_hir import is_equiv_group_member
@@ -3850,8 +3973,9 @@ class LowerToCppIRPass(Pass):
                                 collected[i] for i in sorted(collected)
                             ]
 
-    def _collect_array_data_pair(self, pair, target_base,
-                                 cpp_type) -> Optional[dict]:
+    def _collect_array_data_pair(self, pair: Any, target_base: str,
+                                 cpp_type: CppArrayType
+                                 ) -> Optional[Dict[int, str]]:
         """Collect one array-DATA pair as {0-based flat position: value}.
 
         Works for any rank: the ``f2c::arr`` dims+initializer-list
@@ -3902,7 +4026,8 @@ class LowerToCppIRPass(Pass):
         return out
 
     @staticmethod
-    def _data_flat_pos(idx_strs, cpp_type) -> Optional[int]:
+    def _data_flat_pos(idx_strs: List[str],
+                       cpp_type: CppArrayType) -> Optional[int]:
         """0-based storage position of a DATA element target.
 
         Two forms are accepted:
@@ -3947,7 +4072,9 @@ class LowerToCppIRPass(Pass):
         return flat
 
     @classmethod
-    def _data_flat_pos_from_call(cls, fcall, cpp_type) -> Optional[int]:
+    def _data_flat_pos_from_call(cls, fcall: Any,
+                                 cpp_type: CppArrayType
+                                 ) -> Optional[int]:
         """0-based flat storage position of a lowered ``arr(k)`` call target."""
         args = list(fcall.args or [])
         idx_strs = []
@@ -3959,8 +4086,9 @@ class LowerToCppIRPass(Pass):
         return cls._data_flat_pos(idx_strs, cpp_type)
 
     @staticmethod
-    def _build_array_static_init(name, cpp_type, array_data_inits) \
-            -> Optional[str]:
+    def _build_array_static_init(name: str, cpp_type: CppArrayType,
+                                 array_data_inits: Dict[str, Any]
+                                 ) -> Optional[str]:
         """Full initializer-list string for a SAVE array's static init.
 
         ``array_data_inits`` is the per-unit map (array name →
@@ -3973,7 +4101,8 @@ class LowerToCppIRPass(Pass):
         return build_array_static_init_list(
             cpp_type, array_data_inits.get(name, {}))
 
-    def _collect_common_data(self, ctx: PassContext, pair, target_base: str,
+    def _collect_common_data(self, ctx: PassContext, pair: Any,
+                             target_base: str,
                              mixed: bool = False) -> None:
         """Collect COMMON DATA init for emission in main().
 

@@ -4,7 +4,11 @@ Compare Fortran and C++ executable output for a single test.
 Called by CMake's f2c_<name>_diff target.
 Returns exit code 0 on match, 1 on mismatch.
 """
-import argparse, subprocess, sys, re, os
+import argparse
+import subprocess
+import sys
+import re
+import os
 
 def run_exe(path: str, timeout: int = 60) -> tuple[bool, str]:
     try:
@@ -42,8 +46,8 @@ def normalize_line(line: str) -> str:
     return ' '.join(normalized)
 
 def compare(fort: str, cpp: str) -> bool:
-    fl = [normalize_line(l) for l in fort.splitlines() if l.strip()]
-    cl = [normalize_line(l) for l in cpp.splitlines() if l.strip()]
+    fl = [normalize_line(ln) for ln in fort.splitlines() if ln.strip()]
+    cl = [normalize_line(ln) for ln in cpp.splitlines() if ln.strip()]
     return fl == cl
 
 def main():

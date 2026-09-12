@@ -14,13 +14,14 @@ Writes ctx._external_fwd_decls: Dict[str, List[Tuple[str, str]]]
 
 from __future__ import annotations
 import os
-from typing import Dict, List, Set, Optional
+from typing import Any, Callable, Dict, List, Set, Optional, Tuple
 
+from src.symbol_table import ScopedSymbolTable, HirSymbol
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.cpp_ir.cpp_types import is_void_cpp_type
+from src.cpp_ir.cpp_types import CppType, is_void_cpp_type
 from src.cpp_ir.emitter import emit_abi_fwd_decl
 from src.hir.implicit import default_implicit_type_name
-from src.hir.nodes import HirUnitKind, HirCall, HirVariable
+from src.hir.nodes import HirUnitKind, HirCall, HirVariable, HirUnit, HirStmt
 from src.hir.call_counts import max_call_arg_counts
 from src.passes.hir_utils import collect_func_calls
 from src.abi.calling import needs_hidden_char_len
@@ -52,14 +53,14 @@ class ForwardDeclPass(Pass):
                           "entry_names", "module_proc_map"}
     produces: Set[str] = {"_external_fwd_decls"}
 
-    def _emit_file_fwd_decls(self, source_path, file_id_map, file_call_targets,
-                              call_stmt_targets, external_names, func_def_file,
-                              all_param_names, h_unit_names, sf_names_by_source,
-                              struct_names, _resolve_ret, call_arg_counts,
-                              param_count_by_name, result, gs, all_units_lower,
-                              module_proc_map,
-                              bind_c_interface_names=None,
-                              bind_c_interface_params=None):
+    def _emit_file_fwd_decls(self, source_path: str, file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
+                              call_stmt_targets: Dict[str, Set[str]], external_names: List[str], func_def_file: Dict[str, str],
+                              all_param_names: Set[str], h_unit_names: Set[str], sf_names_by_source: Dict[str, Set[str]],
+                              struct_names: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], call_arg_counts: Dict[str, int],
+                              param_count_by_name: Dict[str, int], result: Dict[str, List[Tuple[str, str]]], gs: ScopedSymbolTable, all_units_lower: Set[str],
+                              module_proc_map: Dict[str, str],
+                              bind_c_interface_names: Optional[Dict[str, str]] = None,
+                              bind_c_interface_params: Optional[Dict[str, list]] = None) -> None:
         """Emit fallback forward declarations for one source file."""
         curr_norm = os.path.normpath(source_path)
         decls: List[str] = []
@@ -80,11 +81,11 @@ class ForwardDeclPass(Pass):
 
         result[curr_norm] = decls
 
-    def _extern_fwd_decls(self, local_targets, sf_call_stmts, external_names,
-                          func_def_file, all_param_names, h_unit_names,
-                          _resolve_ret, call_arg_counts, gs, seen,
-                          module_proc_map,
-                          bind_c_interface_names=None) -> List[str]:
+    def _extern_fwd_decls(self, local_targets: Set[str], sf_call_stmts: Set[str], external_names: List[str],
+                          func_def_file: Dict[str, str], all_param_names: Set[str], h_unit_names: Set[str],
+                          _resolve_ret: Callable[[str, Optional[HirSymbol]], str], call_arg_counts: Dict[str, int], gs: ScopedSymbolTable, seen: Set[str],
+                          module_proc_map: Dict[str, str],
+                          bind_c_interface_names: Optional[Dict[str, str]] = None) -> List[Tuple[str, str]]:
         """Fallback decls for EXTERNAL-declared functions THIS FILE calls.
 
         An EXTERNAL declaration shadows the intrinsic of the same name
@@ -123,13 +124,13 @@ class ForwardDeclPass(Pass):
                 seen.add(sig)
         return decls
 
-    def _call_target_fwd_decls(self, local_targets, func_def_file,
-                               all_units_lower, all_param_names,
-                               sf_names_by_source, source_path, struct_names,
-                               seen, _resolve_ret, param_count_by_name,
-                               call_arg_counts, gs, module_proc_map,
-                               bind_c_interface_names=None,
-                               bind_c_interface_params=None) -> List[str]:
+    def _call_target_fwd_decls(self, local_targets: Set[str], func_def_file: Dict[str, str],
+                               all_units_lower: Set[str], all_param_names: Set[str],
+                               sf_names_by_source: Dict[str, Set[str]], source_path: str, struct_names: Set[str],
+                               seen: Set[str], _resolve_ret: Callable[[str, Optional[HirSymbol]], str], param_count_by_name: Dict[str, int],
+                               call_arg_counts: Dict[str, int], gs: ScopedSymbolTable, module_proc_map: Dict[str, str],
+                               bind_c_interface_names: Optional[Dict[str, str]] = None,
+                               bind_c_interface_params: Optional[Dict[str, list]] = None) -> List[Tuple[str, str]]:
         """Fallback decls for call targets undefined anywhere in the conversion."""
         decls: List[str] = []
         for cname in sorted(local_targets):
@@ -174,7 +175,7 @@ class ForwardDeclPass(Pass):
         return decls
 
     @staticmethod
-    def _collect_external_arg_targets(s, tset, cst, gs) -> None:
+    def _collect_external_arg_targets(s: HirStmt, tset: Set[str], cst: Set[str], gs: ScopedSymbolTable) -> None:
         """Record EXTERNAL procedures passed as call arguments.
 
         E.g. ``CALL INVP3(NORM11, SUB1, ...)`` — the argument is a function
@@ -193,7 +194,7 @@ class ForwardDeclPass(Pass):
                     cst.add(_an)
 
     @staticmethod
-    def _collect_unit_and_external_names(callee_signatures, gs, all_param_names):
+    def _collect_unit_and_external_names(callee_signatures: Dict[str, Any], gs: ScopedSymbolTable, all_param_names: Set[str]) -> Tuple[Set[str], Set[str], Set[str]]:
         """Build lowercased unit/contained/ENTRY/EXTERNAL name sets.
 
         ``callee_signatures`` (CalleeSignaturePass) is the single authority for
@@ -216,7 +217,7 @@ class ForwardDeclPass(Pass):
         return all_units_lower, h_unit_names, external_lower
 
     @staticmethod
-    def _unit_bodies(hu) -> List[list]:
+    def _unit_bodies(hu: HirUnit) -> List[List[HirStmt]]:
         """Statement bodies of a unit, including CONTAINS internal subprograms.
 
         A CONTAINS internal subroutine is lowered to a C++ lambda, so a CALL
@@ -231,7 +232,7 @@ class ForwardDeclPass(Pass):
         return bodies
 
     @staticmethod
-    def _collect_file_call_targets(h_units, gs, ctx, external_lower):
+    def _collect_file_call_targets(h_units: List[HirUnit], gs: ScopedSymbolTable, ctx: PassContext, external_lower: Set[str]) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
         """Collect per-source-file CALL/function targets for fallback decls."""
         from src.intrinsics import INTRINSIC_NAMES
         # Only functions a file actually calls may get a fallback decl;
@@ -280,8 +281,8 @@ class ForwardDeclPass(Pass):
         return file_call_targets, call_stmt_targets
 
     @staticmethod
-    def _build_indexed_lookups(h_units, impl_types, array_result_funcs,
-                               entry_names):
+    def _build_indexed_lookups(h_units: List[HirUnit], impl_types: Dict[tuple, Dict[str, Any]], array_result_funcs: Set[str],
+                               entry_names: Set[str]) -> Tuple[Dict[str, str], Dict[str, HirUnit], Set[str], Dict[str, CppType], Dict[str, int]]:
         """Prebuild O(1) lookup indexes used by return-type resolution."""
         # ── file_id is available directly on each HirUnit ──
         file_id_map = {hu.source_file: hu.file_id for hu in h_units if hu.source_file}
@@ -335,7 +336,7 @@ class ForwardDeclPass(Pass):
                 impl_type_by_name, param_count_by_name)
 
     @staticmethod
-    def _collect_stmt_func_callee_types(h_units, gs):
+    def _collect_stmt_func_callee_types(h_units: List[HirUnit], gs: ScopedSymbolTable) -> Tuple[Dict[str, Set[str]], Dict[str, Dict[str, CppType]]]:
         """Per-source statement-function names and callee return types."""
         # A statement function is local to its defining program unit, so the
         # role lives on the unit-scope symbol (see StatementFunctionPass).
@@ -381,16 +382,16 @@ class ForwardDeclPass(Pass):
         gs.set_current_unit(None)
         return sf_names_by_source, file_callee_types
 
-    def _emit_all_file_fwd_decls(self, h_units, file_id_map, file_call_targets,
-                                 call_stmt_targets, func_def_file,
-                                 all_param_names, h_unit_names, sf_names_by_source,
-                                 struct_names, impl_type_by_name, unit_by_name,
-                                 entry_by_name, alt_return_targets, array_result_funcs,
-                                 file_callee_types, call_arg_counts,
-                                 param_count_by_name, gs, all_units_lower,
-                                 module_proc_map,
-                                 bind_c_interface_names=None,
-                                 bind_c_interface_params=None) -> Dict[str, List[str]]:
+    def _emit_all_file_fwd_decls(self, h_units: List[HirUnit], file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
+                                 call_stmt_targets: Dict[str, Set[str]], func_def_file: Dict[str, str],
+                                 all_param_names: Set[str], h_unit_names: Set[str], sf_names_by_source: Dict[str, Set[str]],
+                                 struct_names: Set[str], impl_type_by_name: Dict[str, CppType], unit_by_name: Dict[str, HirUnit],
+                                 entry_by_name: Set[str], alt_return_targets: Set[str], array_result_funcs: Set[str],
+                                 file_callee_types: Dict[str, Dict[str, CppType]], call_arg_counts: Dict[str, int],
+                                 param_count_by_name: Dict[str, int], gs: ScopedSymbolTable, all_units_lower: Set[str],
+                                 module_proc_map: Dict[str, str],
+                                 bind_c_interface_names: Optional[Dict[str, str]] = None,
+                                 bind_c_interface_params: Optional[Dict[str, list]] = None) -> Dict[str, List[Tuple[str, str]]]:
         """Emit per-source forward declarations with memoized return types."""
         # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
         external_names = [name for name, sym in gs.items()
@@ -402,7 +403,7 @@ class ForwardDeclPass(Pass):
         # for a same-named call in another file.
         ret_memo: Dict[tuple, str] = {}
 
-        def _resolve_ret(name, sym) -> str:
+        def _resolve_ret(name: str, sym: Optional[HirSymbol]) -> str:
             _key = (source_path, name)
             if _key not in ret_memo:
                 caller_cpp = file_callee_types.get(source_path, {}).get(name)
@@ -480,11 +481,11 @@ class ForwardDeclPass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _resolve_ret_type(name: str, sym, impl_type_by_name: dict,
-                          unit_by_name: dict, entry_by_name: set,
-                          alt_return_targets: Set[str] = None,
-                          array_result_funcs: Set[str] = None,
-                          caller_cpp_type=None) -> str:
+    def _resolve_ret_type(name: str, sym: Optional[HirSymbol], impl_type_by_name: Dict[str, CppType],
+                          unit_by_name: Dict[str, HirUnit], entry_by_name: Set[str],
+                          alt_return_targets: Optional[Set[str]] = None,
+                          array_result_funcs: Optional[Set[str]] = None,
+                          caller_cpp_type: Optional[CppType] = None) -> str:
         """Determine the C++ return type for a function name.
 
         All lookups are O(1) dict/set probes against prebuilt indexes
@@ -532,7 +533,7 @@ class ForwardDeclPass(Pass):
         return default_implicit_type_name(name) if name else F2C_REAL_NAME
 
     @staticmethod
-    def _cpp_type_ret_name(cpp_type) -> Optional[str]:
+    def _cpp_type_ret_name(cpp_type: Optional[CppType]) -> Optional[str]:
         """C++ return-type name for a cpp_type; "void" for CHARACTER/void."""
         from src.cpp_ir.cpp_types import CppStringType
         if cpp_type is None or is_void_cpp_type(cpp_type):
@@ -545,39 +546,54 @@ class ForwardDeclPass(Pass):
         return None
 
     @staticmethod
-    def _collect_alt_return_targets(hu, result: Set[str]) -> None:
+    def _collect_alt_return_targets(hu: HirUnit, result: Set[str]) -> None:
         """Collect names of call targets that have alternate return labels."""
         from src.hir.nodes import HirCall
-        def _scan(n) -> None:
+        def _scan(n: Any) -> None:
             if isinstance(n, HirCall) and n.alt_return_labels:
                 result.add(n.name.lower())
             if hasattr(n, 'args'):
                 for a in n.args:
                     _scan(a.expr if hasattr(a, 'expr') else a)
             if hasattr(n, 'body') and isinstance(n.body, list):
-                for s in n.body: _scan(s)
+                for s in n.body:
+                    _scan(s)
             if hasattr(n, 'then_body') and isinstance(n.then_body, list):
-                for s in n.then_body: _scan(s)
+                for s in n.then_body:
+                    _scan(s)
             if hasattr(n, 'else_body') and isinstance(n.else_body, list):
-                for s in n.else_body: _scan(s)
+                for s in n.else_body:
+                    _scan(s)
             if hasattr(n, 'else_if_blocks') and isinstance(n.else_if_blocks, list):
-                for s in n.else_if_blocks: _scan(s)
-            if hasattr(n, 'target'): _scan(n.target)
-            if hasattr(n, 'value'): _scan(n.value)
-            if hasattr(n, 'start'): _scan(n.start)
-            if hasattr(n, 'end'): _scan(n.end)
+                for s in n.else_if_blocks:
+                    _scan(s)
+            if hasattr(n, 'target'):
+                _scan(n.target)
+            if hasattr(n, 'value'):
+                _scan(n.value)
+            if hasattr(n, 'start'):
+                _scan(n.start)
+            if hasattr(n, 'end'):
+                _scan(n.end)
             # Expression children (HirBinaryOp.left/right, HirUnaryOp.operand,
             # subscripts, substring bounds, member target) — a call nested
             # inside an expression must be visited too.
-            if hasattr(n, 'left'): _scan(n.left)
-            if hasattr(n, 'right'): _scan(n.right)
-            if hasattr(n, 'operand'): _scan(n.operand)
-            if hasattr(n, 'step'): _scan(n.step)
-            if hasattr(n, 'base'): _scan(n.base)
+            if hasattr(n, 'left'):
+                _scan(n.left)
+            if hasattr(n, 'right'):
+                _scan(n.right)
+            if hasattr(n, 'operand'):
+                _scan(n.operand)
+            if hasattr(n, 'step'):
+                _scan(n.step)
+            if hasattr(n, 'base'):
+                _scan(n.base)
             if hasattr(n, 'indices') and isinstance(n.indices, list):
-                for s in n.indices: _scan(s)
+                for s in n.indices:
+                    _scan(s)
             if hasattr(n, 'elements') and isinstance(n.elements, list):
-                for s in n.elements: _scan(s)
+                for s in n.elements:
+                    _scan(s)
         for body in ForwardDeclPass._unit_bodies(hu):
             for s in body:
                 _scan(s)

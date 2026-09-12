@@ -27,7 +27,7 @@ the pre-lowering gate's H008 check is the enforcement point.
 """
 
 from __future__ import annotations
-from typing import Dict, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.hir.nodes import (
@@ -76,7 +76,7 @@ def _promote(lt: Optional[CppType], rt: Optional[CppType]) -> Optional[CppType]:
     if lt == rt:
         return lt
 
-    def _kind_of(t):
+    def _kind_of(t: CppType) -> int:
         """Numeric kind: 1=integer, 2=real, 3=complex, 0=other."""
         if is_integer_cpp_type(t):
             return 1
@@ -132,7 +132,7 @@ class ExprTypeResolutionPass(Pass):
     # ── Struct member type index ─────────────────────────────────
 
     @staticmethod
-    def _build_struct_member_types(ctx) -> Dict[str, Dict[str, CppType]]:
+    def _build_struct_member_types(ctx: PassContext) -> Dict[str, Dict[str, CppType]]:
         """``{struct_name: {member_name: CppType}}`` from ctx.struct_defs
         (converted modules) and ctx.external_struct_defs (native modules)."""
         result: Dict[str, Dict[str, CppType]] = {}
@@ -165,7 +165,7 @@ class ExprTypeResolutionPass(Pass):
         for child in getattr(hu, 'contains', []):
             self._resolve_unit(child, host_name=hu.name.lower())
 
-    def _walk(self, node) -> None:
+    def _walk(self, node: object) -> None:
         """Recursively resolve every HirExpr in a statement tree."""
         from dataclasses import fields, is_dataclass
 
@@ -340,7 +340,7 @@ class ExprTypeResolutionPass(Pass):
             return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
         return None
 
-    def _lookup_in_hosts(self, low: str):
+    def _lookup_in_hosts(self, low: str) -> Optional[HirSymbol]:
         """Look *low* up in the host-association chain's unit scopes.
 
         The host chain is the symbol table's authoritative fact
@@ -368,7 +368,7 @@ class ExprTypeResolutionPass(Pass):
                 return t
         return CppFundamentalType(F2C_INTEGER_CTOR, self._ctx.int_width)
 
-    def _literal_kind(self, expr) -> Optional[CppType]:
+    def _literal_kind(self, expr: Optional[HirExpr]) -> Optional[CppType]:
         """Integer/real kind of a PARAMETER initializer expression."""
         from src.hir.nodes import HirLiteral, HirBinaryOp, HirUnaryOp
         if isinstance(expr, HirLiteral):
@@ -563,7 +563,7 @@ class ExprTypeResolutionPass(Pass):
         return (self._struct_member_types.get(sname, {})
                 .get((expr.name or "").lower()))
 
-    def _resolve_struct_name(self, target) -> Optional[str]:
+    def _resolve_struct_name(self, target: HirExpr) -> Optional[str]:
         """Lowercase struct name a target expression yields (mirrors
         lowering._resolve_struct_name, using the semantic field only)."""
         if isinstance(target, (HirVariable, HirArrayRef)):
@@ -598,7 +598,7 @@ class ExprTypeResolutionPass(Pass):
                 return t.name
         return None
 
-    def _first_element_type(self, exprs) -> Optional[CppType]:
+    def _first_element_type(self, exprs: List[HirExpr]) -> Optional[CppType]:
         for e in exprs or []:
             t = self._resolve(e)
             if t is not None:

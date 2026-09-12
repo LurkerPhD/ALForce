@@ -15,10 +15,13 @@ per-consumer string re-writing.
 """
 
 from __future__ import annotations
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Set, Tuple
+
+from src.hir.nodes import HirArrayRef, HirDim, HirExpr, HirLiteral
+from src.symbol_table import ScopedSymbolTable
 
 
-def cpp_name_of(gs, name: str) -> str:
+def cpp_name_of(gs: Optional[ScopedSymbolTable], name: str) -> str:
     """Resolve a Fortran variable name to its C++ ``cpp_name``.
 
     ``gs`` is the scoped symbol table (``ctx.global_symbols``); the lookup
@@ -29,13 +32,14 @@ def cpp_name_of(gs, name: str) -> str:
     return sym.cpp_name if (sym and sym.cpp_name) else name
 
 
-def is_param_array(gs, name: str) -> bool:
+def is_param_array(gs: Optional[ScopedSymbolTable], name: str) -> bool:
     """True when *name* is a PARAMETER array (emitted as a bare C array).
 
     Uses the scoped symbol table; the caller must have set the current unit
     (both extent-rendering sites do).
     """
-    import os as _os, sys as _sys
+    import os as _os
+    import sys as _sys
     sym = gs.get(name.lower()) if gs is not None else None
     if _os.environ.get('F2C_TRACE_PARAM'):
         print(f"PARAM {name!r} scope={getattr(gs,'_current_unit',None)!r} "
@@ -47,7 +51,7 @@ def is_param_array(gs, name: str) -> bool:
     return isinstance(getattr(sym, 'cpp_type', None), CppArrayType)
 
 
-def raw_array_names_from_param_globals(param_globals) -> set:
+def raw_array_names_from_param_globals(param_globals: List[tuple]) -> Set[str]:
     """Names emitted as a bare C array because they are PARAMETER arrays.
 
     The accessor form differs by CONTAINER, not by name: a bare C array has
@@ -71,8 +75,10 @@ def raw_array_names_from_param_globals(param_globals) -> set:
     }
 
 
-def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]],
-                     is_raw_array: Callable[[str], bool] = None) -> Optional[str]:
+def dim_bound_to_str(expr: Optional[HirExpr],
+                     resolve_name: Callable[[str], Optional[str]],
+                     is_raw_array: Optional[Callable[[str], bool]] = None
+                     ) -> Optional[str]:
     """Convert a parsed dimension-bound ``HirExpr`` to a C++ expression string.
 
     ``resolve_name(name)`` maps a Fortran variable name to its C++ identifier
@@ -130,7 +136,10 @@ def dim_bound_to_str(expr, resolve_name: Callable[[str], Optional[str]],
     return None
 
 
-def _array_element_to_str(expr, resolve_name, is_raw_array) -> Optional[str]:
+def _array_element_to_str(expr: HirArrayRef,
+                          resolve_name: Callable[[str], Optional[str]],
+                          is_raw_array: Optional[Callable[[str], bool]]
+                          ) -> Optional[str]:
     """Render an array ELEMENT used as an array bound.
 
     An array element is a legal specification expression (F2018 8.5.8.2) —
@@ -173,7 +182,8 @@ def _array_element_to_str(expr, resolve_name, is_raw_array) -> Optional[str]:
     return f"{cpp}({', '.join(idx_strs)})"
 
 
-def _flat_offset(name: str, idx_strs, resolve_name) -> Optional[str]:
+def _flat_offset(name: str, idx_strs: List[str],
+                 resolve_name: Callable[[str], Optional[str]]) -> Optional[str]:
     """Column-major flat offset of an element of a bare C array.
 
     Rank 1 with the default lower bound is the overwhelmingly common case and
@@ -210,13 +220,15 @@ def _offset_expr(idx: str, lb: str) -> str:
         return f"{idx} - {lb}"
 
 
-def _raw_array_shape(name: str, resolve_name):
+def _raw_array_shape(name: str,
+                     resolve_name: Callable[[str], Optional[str]]) -> Optional[List]:
     """Declared ``(lower bound, extent)`` per dimension of a bare C array."""
     fn = getattr(resolve_name, "shape_of", None)
     return fn(name) if fn is not None else None
 
 
-def _raw_array_lower_bound(name: str, resolve_name) -> str:
+def _raw_array_lower_bound(name: str,
+                           resolve_name: Callable[[str], Optional[str]]) -> str:
     """The declared Fortran lower bound of a raw C array.
 
     ``resolve_name`` is the only symbol access this module has, so the bound
@@ -229,7 +241,7 @@ def _raw_array_lower_bound(name: str, resolve_name) -> str:
     return str(lb) if lb is not None else "1"
 
 
-def _lit_to_str(expr) -> Optional[str]:
+def _lit_to_str(expr: HirLiteral) -> Optional[str]:
     """Render an integer/real literal; kind suffixes are stripped (the bound
     is a count/limit, not a typed value — same narrowing the DO-loop path
     applies to plain integer bounds)."""
@@ -244,7 +256,8 @@ def _lit_to_str(expr) -> Optional[str]:
     return None
 
 
-def array_layout(dimensions, gs):
+def array_layout(dimensions: List[HirDim], gs: Optional[ScopedSymbolTable]
+                 ) -> Tuple[List[str], List[str], bool, bool]:
     """Compute a CppArrayType layout from a ``HirDim`` list.
 
     Returns ``(extents, lower_bounds, is_assumed, is_assumed_shape)`` — the
@@ -264,7 +277,7 @@ def array_layout(dimensions, gs):
     is_assumed = False
     is_assumed_shape = False
 
-    def _bound_to_str(expr) -> str:
+    def _bound_to_str(expr: HirExpr) -> str:
         return dim_bound_to_str(expr, lambda n: cpp_name_of(gs, n),
                                 lambda n: is_param_array(gs, n)) or "0"
 

@@ -16,7 +16,7 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR, F2C_LOGICAL_CTOR,
 from src.hir.nodes import (
     HirUnit, HirCall, HirCallArg,
     HirFunctionCall, HirVariable, HirLiteral,
-    HirBinaryOp, HirAssignment,
+    HirBinaryOp, HirAssignment, HirExpr, HirStmt,
 )
 
 _OP_TO_INTERFACE = {
@@ -80,7 +80,10 @@ class OperatorOverloadResolvePass(Pass):
 
         return PassResult.success(input_data)
 
-    def _walk_body(self, body: list, interface_map, contained_index, type_cache, int_width, real_width) -> None:
+    def _walk_body(self, body: list, interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit],
+                   type_cache: Dict[str, str], int_width: int,
+                   real_width: int) -> None:
         i = 0
         while i < len(body):
             stmt = body[i]
@@ -89,7 +92,10 @@ class OperatorOverloadResolvePass(Pass):
                 body[i] = replaced
             i += 1
 
-    def _walk_stmt(self, stmt, interface_map, contained_index, type_cache, int_width, real_width) -> Optional[HirCall]:
+    def _walk_stmt(self, stmt: HirStmt, interface_map: Dict[str, List[str]],
+                   contained_index: Dict[str, HirUnit],
+                   type_cache: Dict[str, str], int_width: int,
+                   real_width: int) -> Optional[HirCall]:
         if isinstance(stmt, HirAssignment):
             result = self._resolve_assignment(stmt, interface_map, contained_index,
                                               type_cache, int_width, real_width)
@@ -119,7 +125,11 @@ class OperatorOverloadResolvePass(Pass):
 
         return None
 
-    def _resolve_assignment(self, stmt, interface_map, contained_index, type_cache, int_width, real_width) -> Optional[HirCall]:
+    def _resolve_assignment(self, stmt: HirAssignment,
+                            interface_map: Dict[str, List[str]],
+                            contained_index: Dict[str, HirUnit],
+                            type_cache: Dict[str, str], int_width: int,
+                            real_width: int) -> Optional[HirCall]:
         key = "assignment(=)"
         specific_procs = interface_map.get(key)
         if not specific_procs:
@@ -143,7 +153,11 @@ class OperatorOverloadResolvePass(Pass):
             ],
         )
 
-    def _resolve_binary_op(self, expr, interface_map, contained_index, type_cache, int_width, real_width) -> Optional[HirFunctionCall]:
+    def _resolve_binary_op(self, expr: HirBinaryOp,
+                           interface_map: Dict[str, List[str]],
+                           contained_index: Dict[str, HirUnit],
+                           type_cache: Dict[str, str], int_width: int,
+                           real_width: int) -> Optional[HirFunctionCall]:
         op_iface = _OP_TO_INTERFACE.get(expr.op)
         if not op_iface:
             return None
@@ -171,7 +185,11 @@ class OperatorOverloadResolvePass(Pass):
             is_intrinsic=False,
         )
 
-    def _resolve_func_call(self, call, interface_map, contained_index, type_cache, int_width, real_width) -> None:
+    def _resolve_func_call(self, call: HirFunctionCall,
+                           interface_map: Dict[str, List[str]],
+                           contained_index: Dict[str, HirUnit],
+                           type_cache: Dict[str, str], int_width: int,
+                           real_width: int) -> None:
         cname = call.name.lower()
         specific_procs = interface_map.get(cname)
         if not specific_procs:
@@ -184,7 +202,7 @@ class OperatorOverloadResolvePass(Pass):
             call.name = matched
 
     @staticmethod
-    def _get_expr_type(expr, type_cache: Dict[str, str],
+    def _get_expr_type(expr: Optional[HirExpr], type_cache: Dict[str, str],
                        int_width: int = 4, real_width: int = 4) -> Optional[str]:
         if expr is None:
             return None
@@ -214,7 +232,8 @@ class OperatorOverloadResolvePass(Pass):
         return None
 
     @staticmethod
-    def _get_arg_types(call, type_cache: Dict[str, str],
+    def _get_arg_types(call: HirFunctionCall,
+                       type_cache: Dict[str, str],
                        int_width: int = 4, real_width: int = 4) -> Optional[List[str]]:
         arg_types: List[str] = []
         for a in call.args:

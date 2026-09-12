@@ -8,7 +8,12 @@ Verifies:
 2. bad.h is generated with extern "C" declarations for write_msg
 3. A C++ compilation unit including bad.h compiles successfully
 """
-import sys, os, json, subprocess, tempfile, shutil
+import sys
+import os
+import json
+import subprocess
+import tempfile
+import shutil
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJ_ROOT = os.path.normpath(os.path.join(TEST_DIR, "..", "..", ".."))

@@ -19,8 +19,9 @@ from __future__ import annotations
 from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirUnitKind
+from src.hir.nodes import HirUnit, HirUnitKind
 from src.cpp_ir.cpp_types import CppArrayType
+from src.symbol_table import ScopedSymbolTable
 
 
 class ArrayResultPass(Pass):
@@ -55,8 +56,8 @@ class ArrayResultPass(Pass):
         return PassResult.success(input_data)
 
     @staticmethod
-    def _scan(hu, result: Set[str], shapes: Dict[str, CppArrayType],
-              gs: dict) -> None:
+    def _scan(hu: HirUnit, result: Set[str], shapes: Dict[str, CppArrayType],
+              gs: ScopedSymbolTable) -> None:
         if hu.kind != HirUnitKind.FUNCTION:
             return
         if not hu.name:

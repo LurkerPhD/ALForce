@@ -34,17 +34,17 @@ constant table.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.hir.nodes import (
     HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
-    HirArrayConstructor,
+    HirArrayConstructor, HirExpr,
 )
 from src.intrinsics import FORTRAN_INTRINSIC_TO_C
 from src.type_mapping import split_literal_kind_suffix
 
 
-def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
+def resolve_hir_param_expr(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]] = None,
                            target_cpp_type: Optional[Any] = None) -> Optional[str]:
     """Resolve a HIR constant expression to a C++ literal string.
 
@@ -72,7 +72,7 @@ def resolve_hir_param_expr(expr, param_values: Optional[Dict[str, str]] = None,
 
 
 def seed_param_values_from_imports(param_values: Dict[str, str],
-                                   external_module_use,
+                                   external_module_use: Optional[Dict[Tuple[str, str], Dict[str, Dict]]],
                                    file_id: str,
                                    unit_name: str) -> None:
     """Fold USE-imported module PARAMETERs into *param_values* (in place).
@@ -113,7 +113,7 @@ def seed_param_values_from_imports(param_values: Dict[str, str],
             param_values.setdefault(orig, rendered)
 
 
-def _resolve_array_constructor(expr, param_values: Optional[Dict[str, str]]
+def _resolve_array_constructor(expr: HirArrayConstructor, param_values: Optional[Dict[str, str]]
                                ) -> Optional[str]:
     """Resolve a PARAMETER array constructor to a C++ initializer list.
 
@@ -168,7 +168,7 @@ def literal_to_cpp(lit_type: str, value: Any) -> Optional[str]:
     return None
 
 
-def _resolve_literal(expr, target_cpp_type, param_values) -> Optional[str]:
+def _resolve_literal(expr: HirLiteral, target_cpp_type: Optional[Any], param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a HirLiteral to its C++ literal text."""
     lit_type = (expr.lit_type or "").upper()
     value = expr.value
@@ -187,7 +187,7 @@ def _resolve_literal(expr, target_cpp_type, param_values) -> Optional[str]:
     return rendered if rendered is not None else str(value)
 
 
-def _resolve_hollerith(expr, target_cpp_type) -> Optional[str]:
+def _resolve_hollerith(expr: HirLiteral, target_cpp_type: Optional[Any]) -> Optional[str]:
     """Resolve a HOLLERITH literal via ``f2c::hollerith<T>``.
 
     Payload extraction and the wrapper type name come from the type-mapping
@@ -210,7 +210,7 @@ def _resolve_hollerith(expr, target_cpp_type) -> Optional[str]:
     return f'{hollerith_type_name(template_type)}("{chars}")'
 
 
-def _has_non_constexpr_dep(expr, param_values: Optional[Dict[str, str]]) -> bool:
+def _has_non_constexpr_dep(expr: Optional[HirExpr], param_values: Optional[Dict[str, str]]) -> bool:
     """True when *expr* references a named constant not yet resolved."""
     if expr is None:
         return False
@@ -225,7 +225,7 @@ def _has_non_constexpr_dep(expr, param_values: Optional[Dict[str, str]]) -> bool
     return False
 
 
-def _resolve_binary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+def _resolve_binary(expr: HirBinaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a constant HirBinaryOp to its folded C++ literal."""
     if _has_non_constexpr_dep(expr, param_values):
         return None
@@ -267,7 +267,7 @@ def _resolve_binary(expr, param_values: Optional[Dict[str, str]]) -> Optional[st
     return None
 
 
-def _resolve_unary(expr, param_values: Optional[Dict[str, str]]) -> Optional[str]:
+def _resolve_unary(expr: HirUnaryOp, param_values: Optional[Dict[str, str]]) -> Optional[str]:
     """Resolve a constant HirUnaryOp to its folded C++ literal."""
     op = expr.op.strip()
     ov = resolve_hir_param_expr(expr.operand, param_values)
@@ -304,7 +304,7 @@ _BITOP_TEMPLATED = {"NOT": "bit_not", "AND": "bit_and", "OR": "bit_or",
                     "IBCLR": "ibclr", "IBSET": "ibset"}
 
 
-def _resolve_call(expr, param_values: Optional[Dict[str, str]],
+def _resolve_call(expr: HirFunctionCall, param_values: Optional[Dict[str, str]],
                   target_cpp_type: Optional[Any] = None) -> Optional[str]:
     """Resolve an intrinsic function call in a constant expression."""
     name = (expr.name or "").upper()
@@ -357,7 +357,7 @@ def _resolve_call(expr, param_values: Optional[Dict[str, str]],
     return f"{c_name}({', '.join(raw_args)})"
 
 
-def _first_int_arg(expr, param_values) -> Optional[int]:
+def _first_int_arg(expr: HirFunctionCall, param_values: Optional[Dict[str, str]]) -> Optional[int]:
     """Resolve the first integer argument of a kind-selection call."""
     if not expr.args:
         return None

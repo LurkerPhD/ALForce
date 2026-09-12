@@ -12,7 +12,7 @@ Tokens produced:
 
 from enum import Enum, auto
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 class TokenKind(Enum):
@@ -177,7 +177,7 @@ class FortranLexer:
             self.line += 1
 
     @staticmethod
-    def _next_is_fixed_continuation(lines, idx, n) -> bool:
+    def _next_is_fixed_continuation(lines: List[str], idx: int, n: int) -> bool:
         """True when the next non-comment line is a fixed-format continuation."""
         scan_idx = idx + 1
         while scan_idx < n:
@@ -338,7 +338,7 @@ class FortranLexer:
 
     # ── Line-level tokenizer ───────────────────────────────────
 
-    def _lex_string_literal(self, text, i, line, col) -> int:
+    def _lex_string_literal(self, text: str, i: int, line: int, col: int) -> int:
         """Lex a '...' / "..." string literal; returns next index."""
         quote = text[i]
         j = i + 1
@@ -361,7 +361,7 @@ class FortranLexer:
         self.tokens.append(Token(TokenKind.STRING_LIT, str_val, line, col, self.source_file))
         return j + 1
 
-    def _lex_hollerith(self, text, i, line, col) -> Optional[int]:
+    def _lex_hollerith(self, text: str, i: int, line: int, col: int) -> Optional[int]:
         """Lex an nH... Hollerith constant; returns next index or None."""
         if not text[i].isdigit():
             return None
@@ -399,7 +399,7 @@ class FortranLexer:
             return h_end
         return None
 
-    def _lex_identifier(self, text, i, line, col) -> int:
+    def _lex_identifier(self, text: str, i: int, line: int, col: int) -> int:
         """Lex an identifier/keyword token; returns next index."""
         j = i
         while j < len(text) and (text[j].isalnum() or text[j] == "_"):
@@ -426,7 +426,7 @@ class FortranLexer:
         self.tokens.append(Token(TokenKind.IDENTIFIER, word, line, col, self.source_file))
         return j
 
-    def _extend_identifier_merge(self, text, i, j) -> tuple:
+    def _extend_identifier_merge(self, text: str, i: int, j: int) -> Tuple[int, int]:
         """Extend *j* across internal spaces when the next segment is a
         keyword or digit suffix (e.g. "GOTO 10" → GOTO10, "END IF" → ENDIF).
 
@@ -478,7 +478,7 @@ class FortranLexer:
                 break
         return j, _initial_j
 
-    def _full_run_keyword(self, text, i, j) -> tuple:
+    def _full_run_keyword(self, text: str, i: int, j: int) -> Tuple[int, str]:
         """Whole-run keyword join for fixed-form blank-insensitive tokens.
 
         Returns ``(end, keyword)`` when the blank-stripped join of the
@@ -513,7 +513,7 @@ class FortranLexer:
             return last_alpha_end, joined
         return j, ''
 
-    def _finalize_identifier_word(self, text, i, j, _initial_j) -> tuple:
+    def _finalize_identifier_word(self, text: str, i: int, j: int, _initial_j: int) -> Tuple[str, str, int]:
         """Strip internal spaces and roll back invalid soft-keyword merges."""
         word = text[i:j].replace(' ', '')
         upper = word.upper()
@@ -525,7 +525,7 @@ class FortranLexer:
                 upper = word.upper()
         return word, upper, j
 
-    def _emit_keyword_split(self, upper, word, line, col, i, j) -> int:
+    def _emit_keyword_split(self, upper: str, word: str, line: int, col: int, i: int, j: int) -> int:
         """Split a fixed-form DO label from an identifier.
 
         The only lexical split in Fortran is a DO statement written
@@ -558,7 +558,7 @@ class FortranLexer:
             self.source_file))
         return j
 
-    def _lex_radix_literal(self, text, i, line, col, prefix_chars, kind) -> Optional[int]:
+    def _lex_radix_literal(self, text: str, i: int, line: int, col: int, prefix_chars: Tuple[str, ...], kind: TokenKind) -> Optional[int]:
         """Lex a radix literal like ``Z'FF'`` / ``O'77'`` / ``B'101'``.
 
         Returns the new index after the literal, or None when *text[i]* is not
@@ -579,7 +579,7 @@ class FortranLexer:
         self.tokens.append(Token(kind, val, line, col, self.source_file))
         return j + 1
 
-    def _lex_dotted_operator(self, text, i, line, col) -> Optional[int]:
+    def _lex_dotted_operator(self, text: str, i: int, line: int, col: int) -> Optional[int]:
         """Lex a dotted operator (.EQ. .AND. .TRUE.); None when not a dot."""
         c = text[i]
         if c != ".":
@@ -629,7 +629,7 @@ class FortranLexer:
         self.tokens.append(Token(TokenKind.DELIMITER, ".", line, col, self.source_file))
         return i + 1
 
-    def _lex_operator(self, text, i, line, col) -> Optional[int]:
+    def _lex_operator(self, text: str, i: int, line: int, col: int) -> Optional[int]:
         """Lex operators (** // == /= <= >=) and (/ /) array-constructor delimiters."""
         c = text[i]
         # Array constructor start: (/
@@ -663,7 +663,7 @@ class FortranLexer:
         self.tokens.append(Token(TokenKind.OPERATOR, c, line, col, self.source_file))
         return i + 1
 
-    def _lex_delimiter(self, text, i, line, col) -> int:
+    def _lex_delimiter(self, text: str, i: int, line: int, col: int) -> int:
         """Lex a delimiter or unknown character; returns the new index."""
         c = text[i]
         self.tokens.append(Token(TokenKind.DELIMITER, c, line, col, self.source_file))
@@ -765,7 +765,7 @@ class FortranLexer:
         else:
             return Token(TokenKind.INTEGER_LIT, val, line, col, self.source_file), end_pos
 
-    def _scan_number_prefix(self, text, start) -> tuple:
+    def _scan_number_prefix(self, text: str, start: int) -> Tuple[int, bool]:
         """Scan the leading digits/dot of a numeric literal; returns (i, has_dot)."""
         i = start
         has_dot = False
@@ -804,13 +804,13 @@ class FortranLexer:
         return i, has_dot
 
     @staticmethod
-    def _skip_ws(text, pos) -> int:
+    def _skip_ws(text: str, pos: int) -> int:
         """Skip whitespace in *text* from *pos*."""
         while pos < len(text) and text[pos] in ' \t':
             pos += 1
         return pos
 
-    def _lex_number_exponent(self, text, i, has_d, allow_ws=False) -> tuple:
+    def _lex_number_exponent(self, text: str, i: int, has_d: bool, allow_ws: bool = False) -> Tuple[int, int, bool, bool]:
         """Consume an E/D exponent suffix; returns (i, end, has_d, has_exp).
 
         For real constants that already contain a decimal point, blanks
@@ -836,7 +836,7 @@ class FortranLexer:
                 end_pos = i
         return i, end_pos, has_d, has_exp
 
-    def _lex_number_kind(self, text, i, end_pos) -> int:
+    def _lex_number_kind(self, text: str, i: int, end_pos: int) -> int:
         """Consume a ``_kind`` suffix; returns the new end_pos."""
         kind_pos = end_pos
         while kind_pos < len(text) and text[kind_pos] in ' \t':

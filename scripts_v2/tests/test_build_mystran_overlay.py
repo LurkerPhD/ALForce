@@ -196,9 +196,9 @@ def test_build_mixed_no_restore_keeps_output_clean(tmp_path, monkeypatch):
     """When no stem left the converted set, no restore detail is emitted and
     the output is just the cmake build output."""
     build_dir = tmp_path / 'build'
-    src = _make_overlay_with_cpp(build_dir / 'src_overlay',
-                                 tmp_path / 'origin',
-                                 cpp_stems=('X', 'Y'))
+    _make_overlay_with_cpp(build_dir / 'src_overlay',
+                           tmp_path / 'origin',
+                           cpp_stems=('X', 'Y'))
     monkeypatch.setattr(bm, 'MYSTRAN_ROOT', tmp_path / 'origin')
     state = {'stem_status': {'X.f90': 'PASS', 'Y.f90': 'PASS'}}
     prev_converted = {'X.f90', 'Y.f90'}           # unchanged

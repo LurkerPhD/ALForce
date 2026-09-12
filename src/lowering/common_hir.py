@@ -5,10 +5,10 @@ Extracted from ``LowerToCppIRPass._build_common_bindings``.
 """
 
 from __future__ import annotations
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Tuple, Set
 
 from src.cpp_ir.nodes import (
-    CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock,
+    CppStatement, CppVarDecl, CppExprStmt, CppCommonBlock, CppCommonMember,
 )
 from src.cpp_ir.cpp_types import (
     CppArrayType, CppFundamentalType, CppType, CppTemplateType,
@@ -18,9 +18,11 @@ from src.cpp_ir.expressions import CppF2CCommonBind
 from src.abi.mangle import safe_ident as _safe_ident
 from src.abi.types import type_to_string
 from src.abi.names import F2C_INTEGER_CTOR, F2C_INTEGER_NAME
+from src.symbol_table import ScopedSymbolTable
+from src.hir.nodes import HirStmt
 
 
-def _block_lead_comment(first_decl: bool, cb) -> str:
+def _block_lead_comment(first_decl: bool, cb: CppCommonBlock) -> str:
     """Comment line for the first member decl of a COMMON block group.
 
     ``// COMMON /<name>/ (<size> bytes)`` is emitted before the block's member
@@ -34,7 +36,7 @@ def _block_lead_comment(first_decl: bool, cb) -> str:
     return f"COMMON /{name}/ ({size} bytes)"
 
 
-def collect_unit_common_order(hu_body) -> Dict[str, List[str]]:
+def collect_unit_common_order(hu_body: List[HirStmt]) -> Dict[str, List[str]]:
     """Ordered per-unit COMMON view from the unit's HIR statements.
 
     Returns ``{block_key: [member names in COMMON statement source order]}``.
@@ -59,7 +61,8 @@ def collect_unit_common_order(hu_body) -> Dict[str, List[str]]:
     return order
 
 
-def _common_member_elem_type(m, per_unit_type, default_int_width) -> CppType:
+def _common_member_elem_type(m: CppCommonMember, per_unit_type: Optional[CppType],
+                             default_int_width: int) -> CppType:
     """Resolve a COMMON member's array element CppType (per-unit view wins)."""
     from src.cpp_ir.cpp_types import CppStringType, CppArrayType as _CAT
     if per_unit_type is not None:
@@ -73,7 +76,8 @@ def _common_member_elem_type(m, per_unit_type, default_int_width) -> CppType:
     return CppFundamentalType(F2C_INTEGER_CTOR, default_int_width)
 
 
-def _common_member_ref_type_name(m, per_unit_type) -> str:
+def _common_member_ref_type_name(m: CppCommonMember,
+                                 per_unit_type: Optional[CppType]) -> str:
     """Resolve the ``common_ref<T>`` template type name for a scalar member."""
     from src.cpp_ir.cpp_types import CppStringType as _CppStringType
     from src.type_mapping import fstring_type_name
@@ -91,8 +95,11 @@ def _common_member_ref_type_name(m, per_unit_type) -> str:
     return F2C_INTEGER_NAME
 
 
-def _emit_common_member_decl(m, safe_mname, extents, per_unit_type,
-                                first_decl, cb, default_int_width) -> CppVarDecl:
+def _emit_common_member_decl(m: CppCommonMember, safe_mname: str,
+                                extents: List[str],
+                                per_unit_type: Optional[CppType],
+                                first_decl: bool, cb: CppCommonBlock,
+                                default_int_width: int) -> CppVarDecl:
     """Emit one COMMON member's declaration (array view or common_ref)."""
     lead_comment = _block_lead_comment(first_decl, cb)
     if extents:
@@ -124,7 +131,10 @@ def _emit_common_member_decl(m, safe_mname, extents, per_unit_type,
         init="{}", lead_comment=lead_comment)
 
 
-def _collect_unit_commons(common_blocks, gs, declared_names, unit_common_order):
+def _collect_unit_commons(common_blocks: List[CppCommonBlock],
+                          gs: Optional[ScopedSymbolTable], declared_names: Set[str],
+                          unit_common_order: Optional[Dict[str, List[str]]]
+                          ) -> List[CppCommonBlock]:
     """Select this unit's COMMON blocks (per-unit view).
 
     ``unit_common_order`` (the unit's HIR COMMON statements in source order)
@@ -172,9 +182,12 @@ def _collect_unit_commons(common_blocks, gs, declared_names, unit_common_order):
             unit_commons.append(cb)
     return unit_commons
 
-def _emit_common_block_bindings(cb, unit_common_order, gs, declared_names,
-                                param_names, exclude, var_decls, safe_names,
-                                default_int_width) -> None:
+def _emit_common_block_bindings(cb: CppCommonBlock,
+                                unit_common_order: Optional[Dict[str, List[str]]],
+                                gs: Optional[ScopedSymbolTable], declared_names: Set[str],
+                                param_names: Set[str], exclude: Set[str],
+                                var_decls: List[CppStatement], safe_names: Set[str],
+                                default_int_width: int) -> None:
     """Emit member declarations and F2C_COMMON bindings for one block."""
     if not (hasattr(cb, 'members') and hasattr(cb, 'cpp_name')):
         return
@@ -221,8 +234,11 @@ def _emit_common_block_bindings(cb, unit_common_order, gs, declared_names,
                     comment_name=cb.name,
                     members=list(filtered))))
 
-def _emit_common_member_binding(m, mname, gs, cb, first_decl, default_int_width,
-                                var_decls, cb_bindings, safe_names) -> None:
+def _emit_common_member_binding(m: CppCommonMember, mname: str,
+                                gs: Optional[ScopedSymbolTable], cb: CppCommonBlock,
+                                first_decl: bool, default_int_width: int,
+                                var_decls: List[CppStatement], cb_bindings: List[str],
+                                safe_names: Set[str]) -> None:
     """Emit one COMMON member's declaration and binding."""
     # Per-unit dims/types: the current unit's scope symbol is authoritative
     # (this unit may declare the COMMON member with different dims/types
@@ -264,10 +280,11 @@ def _emit_common_member_binding(m, mname, gs, cb, first_decl, default_int_width,
 def build_common_bindings(common_blocks: List[CppCommonBlock],
                           declared_names: Set[str],
                           param_names: Set[str],
-                          gs=None,
+                          gs: Optional[ScopedSymbolTable] = None,
                           exclude_vars: Optional[Set[str]] = None,
                           default_int_width: int = 4,
-                          unit_common_order: Optional[Dict[str, List[str]]] = None) -> tuple:
+                          unit_common_order: Optional[Dict[str, List[str]]] = None
+                          ) -> Tuple[List[CppStatement], List[CppCommonBlock], Set[str]]:
     """Emit COMMON block member declarations and F2C_COMMON bindings.
 
     The per-unit COMMON view (which blocks/members THIS unit declares, and

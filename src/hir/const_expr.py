@@ -13,11 +13,14 @@ from __future__ import annotations
 from typing import Optional
 
 from src.hir.nodes import (
-    HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp,
+    HirLiteral, HirVariable, HirUnaryOp, HirBinaryOp, HirExpr,
 )
+from src.symbol_table import ScopedSymbolTable
 
 
-def eval_kind_constant(expr, gs, seen: Optional[set] = None) -> Optional[int]:
+def eval_kind_constant(expr: Optional[HirExpr],
+                       gs: ScopedSymbolTable,
+                       seen: Optional[set] = None) -> Optional[int]:
     """Evaluate a constant integer expression to a kind value.
 
     Resolves the named-constant forms a kind type parameter can take: a

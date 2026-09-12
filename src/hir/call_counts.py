@@ -25,13 +25,15 @@ emit ABI args for the host unit's callees and must be counted.
 """
 
 from __future__ import annotations
-from typing import Dict, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from src.hir.nodes import HirCall, HirFunctionCall
+from src.hir.nodes import HirCall, HirFunctionCall, HirStmt, HirUnit
+from src.symbol_table import ScopedSymbolTable
 
 
-def _scan(n, totals: Dict[str, int], visibles: Dict[str, int],
-          hiddens: Dict[str, int], gs=None) -> None:
+def _scan(n: Any, totals: Dict[str, int], visibles: Dict[str, int],  # Any: HIR node
+          hiddens: Dict[str, int],
+          gs: Optional[ScopedSymbolTable] = None) -> None:
     if isinstance(n, (HirCall, HirFunctionCall)):
         nm = n.name.lower()
         if isinstance(n, HirFunctionCall) and gs is not None:
@@ -83,7 +85,7 @@ def _scan(n, totals: Dict[str, int], visibles: Dict[str, int],
                 _scan(s, totals, visibles, hiddens, gs)
 
 
-def _unit_bodies(hu):
+def _unit_bodies(hu: HirUnit) -> List[List[HirStmt]]:
     """Statement bodies of a unit, including CONTAINS internal subprograms."""
     bodies = [hu.body]
     for child in getattr(hu, 'contains', []) or []:
@@ -91,9 +93,11 @@ def _unit_bodies(hu):
     return bodies
 
 
-def collect_call_arg_counts(h_units, gs=None) -> Tuple[Dict[str, int],
-                                                       Dict[str, int],
-                                                       Dict[str, int]]:
+def collect_call_arg_counts(
+        h_units: Iterable[HirUnit],
+        gs: Optional[ScopedSymbolTable] = None) -> Tuple[Dict[str, int],
+                                                        Dict[str, int],
+                                                        Dict[str, int]]:
     """Per callee name (lowercased), across every call site in *h_units*:
     ``(max_total_slots, max_visible_slots, max_hidden_char_slots)`` —
     one shared traversal, split so callee-signature padding can type the
@@ -112,7 +116,9 @@ def collect_call_arg_counts(h_units, gs=None) -> Tuple[Dict[str, int],
     return totals, visibles, hiddens
 
 
-def max_call_arg_counts(h_units, gs=None) -> Dict[str, int]:
+def max_call_arg_counts(
+        h_units: Iterable[HirUnit],
+        gs: Optional[ScopedSymbolTable] = None) -> Dict[str, int]:
     """Max total ABI arg slots (visible actuals + hidden CHARACTER lengths)
     per callee name (lowercased), across every call site in *h_units*.
 

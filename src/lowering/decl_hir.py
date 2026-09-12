@@ -6,11 +6,13 @@ Extracted from ``LowerToCppIRPass._lower_hir_decl`` and
 """
 
 from __future__ import annotations
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from src.cpp_ir.nodes import CppStatement, CppVarDecl
 from src.cpp_ir.cpp_types import CppFundamentalType, CppArrayType
 from src.lowering.expr_hir import LowerContext
+from src.hir.nodes import HirSymbol
+from src.cpp_ir.cpp_types import CppType
 from src.hir.dim_expr import (
     dim_bound_to_str, cpp_name_of, is_param_array,
 )
@@ -53,7 +55,8 @@ def _should_skip_implicit_decl(vname: str, ctx: LowerContext) -> bool:
     return False
 
 
-def _implicit_var_cpp_type(vname: str, gs_sym, cray_pointee_names: set):
+def _implicit_var_cpp_type(vname: str, gs_sym: Optional[HirSymbol],
+                           cray_pointee_names: set) -> Optional[CppType]:
     """Resolve an implicit variable's CppType from the scoped table.
 
     Cray pointee view types are computed per-unit by DeclResolutionPass from
@@ -67,9 +70,10 @@ def _implicit_var_cpp_type(vname: str, gs_sym, cray_pointee_names: set):
     return gs_sym.cpp_type if gs_sym else None
 
 
-def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
+def _implicit_decl_for(vname: str, gs_sym: Optional[HirSymbol],
+                       cpp_type: Optional[CppType], cray_ptr_names: set,
                        cray_pointee_names: set,
-                       ctx: LowerContext) -> tuple:
+                       ctx: LowerContext) -> Tuple[str, CppVarDecl]:
     """Build one implicit var's CppVarDecl; returns ``(bucket, decl)``."""
     safe_name = gs_sym.cpp_name if gs_sym and gs_sym.cpp_name \
         else _safe_ident(vname.lower())
@@ -87,7 +91,8 @@ def _implicit_decl_for(vname: str, gs_sym, cpp_type, cray_ptr_names: set,
             arr_type = cpp_type
         else:
             extents = []
-            from src.hir import dim_expr as _de; _de._array_element_to_str._ctx = ctx
+            from src.hir import dim_expr as _de
+            _de._array_element_to_str._ctx = ctx
             for d in gs_sym.dimensions:
                 lb = d.lower if d.lower is not None else 1
                 if d.upper is not None and d.upper > 0:

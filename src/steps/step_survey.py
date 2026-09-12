@@ -4,9 +4,11 @@ Step: SURVEY — Structural survey of Fortran source files (runs after discover)
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import os, re
+import os
+import re
 
 import argparse
+from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging, is_free_format, PipelineError
 
 
@@ -178,13 +180,14 @@ def scan_file(filepath: str) -> dict:
     return info
 
 
-def _preprocess_lines(raw_lines, is_free) -> list:
+def _preprocess_lines(raw_lines: List[str], is_free: bool) -> List[str]:
     """Clean and drop empty lines for structural scanning."""
     lines = [_clean_line(L, is_free) for L in raw_lines]
     return [L for L in lines if L]
 
 
-def _new_file_scan_info(filepath, raw_lines, is_free) -> dict:
+def _new_file_scan_info(filepath: str, raw_lines: List[str],
+                        is_free: bool) -> Dict[str, Any]:
     """Build the per-file scan result dict."""
     return {
         "filepath": filepath,
@@ -198,7 +201,9 @@ def _new_file_scan_info(filepath, raw_lines, is_free) -> dict:
     }
 
 
-def _scan_unit_header(stripped, in_unit, in_module_with_contains, info):
+def _scan_unit_header(stripped: str, in_unit: bool,
+                      in_module_with_contains: bool, info: Dict[str, Any]
+                      ) -> Optional[Tuple[bool, bool, str]]:
     """Detect MODULE / program-unit headers.
 
     Returns ``(in_unit, in_contains, unit_type)`` or None.  Only MODULE sets
@@ -222,7 +227,9 @@ def _scan_unit_header(stripped, in_unit, in_module_with_contains, info):
     return None
 
 
-def _scan_end_line(stripped, in_unit, in_module_with_contains, unit_type):
+def _scan_end_line(stripped: str, in_unit: bool,
+                   in_module_with_contains: bool, unit_type: str
+                   ) -> Tuple[bool, bool]:
     """Apply END-statement state transitions; returns (in_unit, in_contains)."""
     if in_module_with_contains:
         if _RE_END_MODULE.match(stripped):
@@ -237,7 +244,8 @@ def _scan_end_line(stripped, in_unit, in_module_with_contains, unit_type):
     return in_unit, in_module_with_contains
 
 
-def _match_unit_header(stripped, allow_program: bool = True):
+def _match_unit_header(stripped: str,
+                       allow_program: bool = True) -> Optional[str]:
     """Return the unit-type string if *stripped* starts a unit header."""
     if _RE_SUBROUTINE.match(stripped):
         return "subroutine"
@@ -253,7 +261,7 @@ def _match_unit_header(stripped, allow_program: bool = True):
     return None
 
 
-def _record_stmt_patterns(stripped, info) -> None:
+def _record_stmt_patterns(stripped: str, info: Dict[str, Any]) -> None:
     """Record COMMON / CALL / USE patterns from a line."""
     m = _RE_COMMON.match(stripped)
     if m:
@@ -334,7 +342,8 @@ def _new_survey_accumulator() -> dict:
     }
 
 
-def _accumulate_file_survey(info, filename, acc) -> None:
+def _accumulate_file_survey(info: Dict[str, Any], filename: str,
+                            acc: Dict[str, Any]) -> None:
     """Accumulate one file's scan results into the cross-file survey state."""
     for pu in info["program_units"]:
         t = pu["type"]
@@ -374,7 +383,7 @@ def _accumulate_file_survey(info, filename, acc) -> None:
         })
 
 
-def _build_common_topology(all_common) -> dict:
+def _build_common_topology(all_common: Dict[str, Any]) -> Dict[str, Any]:
     """Build COMMON block → {files, count} topology."""
     common_topology = {}
     for bn, file_infos in all_common.items():
@@ -386,7 +395,9 @@ def _build_common_topology(all_common) -> dict:
     return common_topology
 
 
-def _build_module_relations(all_mods, module_definers, mod_uses) -> dict:
+def _build_module_relations(all_mods: Set[str], module_definers: Dict[str, str],
+                            mod_uses: List[Dict[str, str]]
+                            ) -> Dict[str, Any]:
     """Build module → {definer, users} relations."""
     module_users: dict = {}
     for mu in mod_uses:

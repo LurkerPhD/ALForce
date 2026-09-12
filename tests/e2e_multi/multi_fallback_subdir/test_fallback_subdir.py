@@ -9,7 +9,13 @@ Verifies:
 4. Generated .cpp files can compile against the fallback header
 5. Pipeline does NOT abort on parse errors
 """
-import sys, os, json, subprocess, tempfile, shutil, argparse
+import sys
+import os
+import json
+import subprocess
+import tempfile
+import shutil
+import argparse
 from pathlib import Path
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -148,10 +154,10 @@ def main():
 
         print()
         print("multi_fallback_subdir: ALL PASSED")
-        print(f"  - Pipeline discovered files across src/ and lib/ subdirs")
-        print(f"  - broken.h generated with ABI-compatible extern 'C' declaration")
-        print(f"  - Cross-subdir call discovery works (main → calc)")
-        print(f"  - Converted C++ compiles against fallback header")
+        print("  - Pipeline discovered files across src/ and lib/ subdirs")
+        print("  - broken.h generated with ABI-compatible extern 'C' declaration")
+        print("  - Cross-subdir call discovery works (main → calc)")
+        print("  - Converted C++ compiles against fallback header")
 
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

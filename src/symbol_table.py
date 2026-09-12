@@ -254,7 +254,7 @@ class ScopedSymbolTable:
 
     # ── dict protocol (drop-in for the old flat dict) ─────────────
 
-    def get(self, name, default=None) -> Optional[HirSymbol]:
+    def get(self, name: str, default: Optional[HirSymbol] = None) -> Optional[HirSymbol]:
         """Dict-protocol get — per-unit resolution.
 
         Same semantics as ``lookup()`` (unit scope, then non-COMMON global).
@@ -269,16 +269,16 @@ class ScopedSymbolTable:
             return sym
         return default
 
-    def __getitem__(self, name) -> HirSymbol:
+    def __getitem__(self, name: str) -> HirSymbol:
         sym = self.get(name)
         if sym is None:
             raise KeyError(name)
         return sym
 
-    def __contains__(self, name) -> bool:
+    def __contains__(self, name: str) -> bool:
         return self.get(name) is not None
 
-    def __setitem__(self, name, sym) -> None:
+    def __setitem__(self, name: str, sym: HirSymbol) -> None:
         self.declare_current(name, sym)
 
     def __iter__(self) -> Iterator[str]:
@@ -323,14 +323,15 @@ class ScopedSymbolTable:
             for name, sym in sc.items():
                 yield unit, name, sym
 
-    def setdefault(self, name, default=None) -> Optional[HirSymbol]:
+    def setdefault(self, name: str, default: Optional[HirSymbol] = None) -> Optional[HirSymbol]:
         low = name.lower()
         sc = self._current_scope()
         if low not in sc:
             sc[low] = default
         return sc[low]
 
-    def update(self, *args, **kwargs) -> None:
+    def update(self, *args: Dict[str, HirSymbol],
+               **kwargs: HirSymbol) -> None:
         sc = self._current_scope()
         for d in args:
             for k, v in d.items():
@@ -338,7 +339,7 @@ class ScopedSymbolTable:
         for k, v in kwargs.items():
             sc[k.lower()] = v
 
-    def pop(self, name, default=None) -> Optional[HirSymbol]:
+    def pop(self, name: str, default: Optional[HirSymbol] = None) -> Optional[HirSymbol]:
         low = name.lower()
         for sc in reversed(self._scopes):
             if low in sc:
@@ -353,12 +354,12 @@ class ScopedSymbolTable:
 
     # ── Semantic queries (scoped attribute lookups) ─────────────
 
-    def is_function(self, name) -> bool:
+    def is_function(self, name: str) -> bool:
         """Whether *name* is a program unit or ENTRY point (global scope)."""
         glob = self._scopes[0].get(name.lower())
         return glob is not None and glob.is_procedure
 
-    def is_procedure(self, name) -> bool:
+    def is_procedure(self, name: str) -> bool:
         """Whether *name* is a procedure anywhere in the project.
 
         Covers program units and ENTRY points (global-scope ``is_procedure``
@@ -375,7 +376,7 @@ class ScopedSymbolTable:
         """All registered procedure names (program units + ENTRY points)."""
         return {n for n, s in self._scopes[0].items() if s.is_procedure}
 
-    def is_dummy_param(self, name) -> bool:
+    def is_dummy_param(self, name: str) -> bool:
         """Whether *name* is a dummy parameter of the current unit's scope.
 
         Parameter role is a symbol attribute (``is_dummy``) recorded during
@@ -389,9 +390,9 @@ class ScopedSymbolTable:
         """Names declared in the current unit's scope (or global if none)."""
         return list(self._current_scope().keys())
 
-    def is_intrinsic(self, name) -> bool:
+    def is_intrinsic(self, name: str) -> bool:
         return name.lower() in self._intrinsics
 
-    def is_save(self, name) -> bool:
+    def is_save(self, name: str) -> bool:
         sym = self.lookup(name)
         return sym is not None and sym.is_save

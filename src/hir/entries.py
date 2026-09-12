@@ -9,8 +9,11 @@ imports it).
 """
 
 from __future__ import annotations
+from typing import Set
+
+from src.hir.nodes import HirUnit
 
 
-def entry_names_of(hu) -> set:
+def entry_names_of(hu: HirUnit) -> Set[str]:
     """Lowercased ENTRY point names of *hu* (empty set when none)."""
     return {e.name.lower() for e in getattr(hu, "entries", [])}

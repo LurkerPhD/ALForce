@@ -1488,7 +1488,7 @@ e2e suite could not:
 | what | how it was invisible | disposition |
 |---|---|---|
 | **13 e2e FAILs** — `gap_allocatable_type_member`, `gap_derived_*`, `gap_member_arr_slice_scalar_idx` | *was* visible, but only in the e2e run that I had started **before** the commit that caused it (see below) | fixed: a deferred shape (`a(:)` / `a(0:*)`) is a *known* unknown carried by the runtime array, not a failed fold. My E040 commit had routed it into the unresolvable-bound path. |
-| **`self` in two `@staticmethod`s** (F821 ×2) | Ruff's F821 was the only detector. **No corpus test reaches** a native module whose member needs a USE-imported kind / CHARACTER-length resolution, so the `diagnose=` callback I added there would have raised `NameError` the first time a real deck hit that path. These were the only two F821 in the tree — and both were mine. | fixed: both methods are now instance methods. |
+| **`self` in two `@staticmethod`s** (F821 ×2) | Ruff's F821 was the only detector. These were the only two F821 in the tree — and both were mine. | **corrected below — I first described this wrongly.** |
 | **mypy could not run at all** | `forward_decls.py:371` contains the prose comment `# type: EXTERNAL declarations, statement functions, or names`. mypy parses the literal text `# type:` as a **type comment** and reported `Invalid syntax` against a *comment*, aborting the whole check. One reworded comment was hiding the entire typecheck gate. | fixed; the gate now runs and reports its real state: **1760 pre-existing errors**, 1032 of them `no-untyped-def` against a `disallow_untyped_defs = true` setting — i.e. **this gate has never been green**, and cannot be made green without annotating ~1000 functions. That is a project-scale decision, not an audit fix, and is recorded here as such. |
 
 **ruff's real state** (the repo selects `E4,E7,E9,F`): **207 errors** — 89 `src/`,
@@ -1503,9 +1503,11 @@ re-imports, **zero undefined names**.
 A gate that is never run is worse than a gate that is absent: it produces the
 *appearance* of coverage. Two of the three items above were found only by
 installing and running the configured gates, and one of them (the `@staticmethod`
-`self`) is a **latent crash on a path no test covers** — exactly the class the
-audit loop exists to find, which the audit loop could not find because the tool
-was missing. Any future round must run `ruff check src/ scripts_v2/ tests/` and
+`self`) was **not** a latent crash: the two methods it sits in are MIGRATION
+RESIDUE whose inputs have no producer (see the correction below), so the body
+never executed and it could never have crashed.  It is worth keeping as a
+reminder that ruff found a defect the corpus could not — but the reason is
+"the code is dead", not "the path is untested". Any future round must run `ruff check src/ scripts_v2/ tests/` and
 `mypy src/` and report their output, even when the answer is "the gate is red and
 has always been red".
 
@@ -1517,3 +1519,192 @@ is the same "commit before running regression" rule this project already recorde
 ([[commit-before-running-regression]]) — violated in the other direction (run
 before commit). The 1555-test suite was correct to report 13 FAIL; the failure
 was mine for not re-running after the commit.
+
+### Correction — the "dead code" I reported as a gap, and how I got it wrong
+
+While cleaning up ruff's findings I found that two methods in
+`src/passes/module_use_pass.py` — `_resolve_struct_kinds` and
+`_resolve_struct_char_lens` — take inputs (`struct_kinds` /
+`struct_char_lens`) that **no code ever populates**: both are initialised to
+`{}` and never written.  Their bodies therefore never execute.  The
+`diagnose=` callback I had added inside them (and the resulting F821) sat in
+that dead body.
+
+**I then described this wrongly, twice, and the user caught both:**
+
+1. I called it a **gap**: "a native module's TYPE member with a USE-imported
+   kind selector has never worked".  That is **false**.  It is covered and
+   passing — `tests/e2e_multi/gap_derived_type_use_imported_kind` uses
+   exactly that shape (`MODULE GAP_DERIVED_MOD` stays native, member
+   `REAL(DOUBLE) :: X` with `DOUBLE` imported via `USE`) and passes.
+   My "evidence" was a probe that failed — but a control run (same probe with
+   a **literal** `real(8)` member) failed identically, so the probe's failure
+   had nothing to do with kind selectors.  I had assembled a bad experiment
+   and drawn a conclusion from it.
+
+2. I then found the commit that removed the producer, `71a3d110`, by
+   `git log -S` — and **stopped there instead of reading what the commit
+   says**.  Its message is explicit: it is a deliberate
+   *implementation replacement* ("one derivation for native modules — drop
+   the second scanner"), the replacement was already in place, and it was
+   validated against the corpus ("779 files / 182 modules … no module
+   dropped", naming the exact facts the new path adds: the D1 kind selector,
+   a cross-module `LEN()` inquiry, `INTEGER(LONG)`).  So the correct reading
+   was never "never implemented" — it was **"the old implementation was
+   removed, and these two consumers were left behind"**.
+
+**The correct conclusion**: migration residue, not a gap.  Removed in the
+commit that adds this note — the two methods, their call sites, their two
+`dict` fields, and the comment that described the removed scanner as an
+active participant.  The shared-context derivation owns these facts now.
+
+**The process lesson, which is the point of recording this**: I had *a*
+measurement, so I felt entitled to a conclusion — but the measurement was
+confounded, and I never checked whether an existing test already covered the
+claim.  Two cheap checks would have caught it: run a **control** alongside
+the experiment, and **read the commit message** of the change you are about
+to characterise.  "测出来才能下结论" is satisfied by a *valid* experiment,
+not by any experiment.
+
+---
+
+## Static-analysis toolchain — what was adopted, and what was measured out
+
+Goal: make static verification a real gate rather than a configured-but-unrun
+one.  Nine candidate tools were **installed and measured on this tree** before
+any was adopted; the numbers decided, not the reputation.
+
+| tool | measured on this tree | verdict |
+|---|---|---|
+| **ruff** | 207 findings (62 `F541`, 37 `E741`, 31 `E402`, …) — mostly style, **14 in genuine bug classes** | ✅ adopted (config already existed) |
+| **mypy** | 1760 → **995** after annotating the 104 unannotated defs | ✅ adopted (config already existed) |
+| **vulture** | **1** finding at min-confidence 80 — a genuinely unused import (`param_resolution.py`) | ✅ adopted — highest signal density of the nine |
+| **bandit** | **4** findings; 2 were false positives (`assert`, `subprocess` — this IS a compiler), and **B112 `try/except/continue` was a real silent-swallow defect**, the same class as findings 19-5/19-6 | ✅ adopted, with B404/B603/B607/B101 skipped |
+| **import-linter** | 4 contracts written; **it caught what the existing test cannot**: `cpp_ir.blockdata → param_expr → hir.nodes` and `cpp_ir.transform → symbol_table → hir.nodes` are TRANSITIVE hir dependencies — `tests/unit/test_layer_imports.py` asserts only direct imports, so it passes | ✅ adopted |
+| **pyright** | **1013 errors**, heavily overlapping mypy (the same `None` passed to `TypeMappingFlags` is reported by both) | ❌ not adopted — it is mypy's REPLACEMENT, not an addition; running both doubles the annotation work for the same coverage |
+| **radon** | **84** functions at grade D or worse.  FIRST judged as pure noise — **that judgement was wrong, see below**: F-grade functions carry a fix rate of **86%** (`_lower_substring_ref`, `_strip_save_assignments`) against a **45%** whole-history baseline | ⚠️ adopted as an **audit input**, NOT as a hook gate — see below |
+| **codespell** | 3 findings, **all false positives** (`INOUT` is a Fortran keyword; `mis` is an identifier) | ❌ not adopted — would need a large ignore list to be quiet |
+| **pip-audit** | reports only **pip itself**; the project has **zero runtime dependencies** | ❌ not adopted — meaningless for this project |
+
+**What the adopted three actually bought** (not just "configured"): vulture
+found dead code in the same family as the `struct_kinds` residue; bandit found
+a silent-swallow on a path no test covers; import-linter found two transitive
+layer violations the per-file test structurally cannot see.  Each is a defect
+class this project has been fixing by hand.
+
+### Hook
+
+`.githooks/pre-commit` now runs ruff, vulture, bandit, import-linter (on any
+staged `.py`) and mypy (on staged `src/`), plus the existing scripts_v2 suite.
+**Every tool is best-effort by explicit requirement: it runs only when
+installed locally, and prints "not installed — skipping (CI still enforces
+it)" otherwise** — absence of a tool must never be mistaken for a pass.  Tool
+resolution is repo venv first, then PATH.
+
+Verified: the hook exits 1 on a staged violation (probed with a deliberately
+bad file, not with real source) and passes in ~0s on an empty staging area.
+Combined cost when all five run: ~1s (ruff 0.02s, mypy 0.93s).
+
+### Two mistakes of mine, both caught by the tooling in this round
+
+1. **I wrote `self` inside a `@staticmethod` twice.**  The first occurrence
+   (round 19) is recorded above; the second was `_resolve_module_var_kinds`
+   while fixing a bandit finding — the identical mistake, in a method that
+   (unlike the first pair) really is called.  Ruff's F821 caught it
+   immediately, which is the concrete argument for the gate existing: I made
+   the same error twice, and the checker is what stopped it the second time.
+2. **I wrote an import-linter contract that was red for a legitimate reason**
+   (`passes/ → lowering/` — the orchestrator `lower_to_cppir` is supposed to
+   import lowering; `tests/unit/test_layer_imports.py:128` exempts it).  The
+   fix was to express the exemption, not to delete the rule.  Worth noting
+   that import-linter ERRORS on an `ignore_imports` pattern that matches
+   nothing — a design that keeps exemptions from silently rotting, and that
+   forced the exemption to name the 8 real edges.
+
+### Correction — radon is not noise; I judged it from a number instead of from data
+
+I first rejected radon with the line "84 functions at grade D or worse — the
+parser is legitimately complex", i.e. I read the *count* and concluded there
+was nothing actionable.  That is the same mistake I had just been corrected
+for elsewhere in this round (drawing a conclusion from a number rather than
+from a measurement).  The user asked "radon 没有有用信息吗?" and the answer,
+once measured, is that it does.
+
+**What was measured:**
+
+| function | complexity | commits touching it | of which `fix` | 
+|---|---|---|---|
+| `stmt_hir._lower_array_slice_loops` | **F (109)** | 2 | 1 |
+| `expr_hir._lower_substring_ref` | **F (77)** | 7 | **6 (86%)** |
+| `lower_to_cppir._strip_save_assignments` | **F (64)** | 7 | **6 (86%)** |
+| `equiv_hir._apply_array_primary_data_inits` | **F (51)** | 2 | 2 (100%, tiny sample) |
+| — lower-complexity controls — | | | |
+| `type_decl_pass._char_len` | A | 32 | 22 (69%) |
+| `expr_hir._flatten_adj` | A | 6 | 5 (83%) |
+| **whole history (3843 commits)** | — | — | **1733 (45%)** |
+
+So the F-grade functions sit well above the 45% baseline fix rate.  The
+weak part of the evidence, stated plainly: **Pearson r(complexity, file
+churn) is only 0.165** across 2016 functions, and the per-bucket medians are
+close (A: 54, D+: 68).  Complexity explains very little of *how often* a file
+is touched.  What is well-supported is the narrower claim: **the functions
+radon ranks worst are disproportionately ones that needed repeated fixes.**
+
+**Therefore the correct use is not a threshold gate.**  A hook rule at grade
+D would be permanently red across 84 functions — including
+`_lower_array_slice_loops` (F109), whose restructuring would be riskier than
+the complexity it removes.  Radon is adopted instead as an **audit input**: a
+priority queue that orders each round's manual review by measured fix
+density.  That is a better use than a lint rule, because it directs scarce
+review attention instead of producing a list nobody can clear.
+
+**A check that made this more useful, not less:** none of radon's top 8
+functions was touched by this round's work (`git log -S` over `3733516d..HEAD`
+= 0 for all eight).  So the list does not describe problems already found and
+fixed — it points at heavily-fixed code that **no round has audited yet**.
+
+**Process note.**  This is the third time in this session that the same error
+appeared in a different costume: reading a summary number (a count, a lint
+total, a passing test suite) and treating it as a conclusion.  The fix each
+time was the same — go to the underlying data.
+
+### The queue is now executable: `scripts_v2/util/audit_hotspots.py`
+
+The radon correction above would have been just a paragraph nobody acts on.
+It is now a tool: it scores every function at grade D or worse by **measured
+fix density** and prints a review queue, so a round starts where defects have
+actually concentrated instead of wherever a reader happens to begin.
+
+    score = fixes * 2 + touches        (complexity only breaks ties)
+
+Current top of the queue:
+
+| score | fixes/touches | cx | function |
+|---|---|---|---|
+| 75 | 22/31 | 39 | `cpp_ir/expressions.py::render` |
+| 20 | 6/8 | 26 | `passes/module_use_pass.py::run` |
+| 17 | 5/7 | **64** | `passes/lower_to_cppir.py::_strip_save_assignments` |
+| 13 | 4/5 | 26 | `passes/lower_to_cppir.py::_hoist_unit_saves` |
+| 13 | 4/5 | 22 | `passes/hir_utils.py::_visit_expr` |
+| 7 | 2/3 | **77** | `lowering/expr_hir.py::_lower_substring_ref` |
+
+**Two bugs in the tool itself, both found by running it rather than by
+reasoning about it** — worth recording because they are the same class of
+error this whole section is about:
+
+1. It printed **line numbers** instead of function names: radon's JSON has
+   both `lineno` and `name`, and I read the wrong key.  The history half then
+   searched git for the string `"21"` — so every score was garbage.
+2. It then scored `run` / `render` / `_scan` at a **tree-wide** 895, because
+   `git log -S<name>` matched every same-named method in the repository.
+   Scoping the search to the function's own file fixed it (75 max).  A
+   function cannot change without its file changing, so file-scoped history is
+   a sound proxy for the function's own churn.
+
+The first was invisible in the output shape (it looked like a plausible
+queue); only comparing a row against the source revealed it.
+
+**Not a gate.**  The tool exits 0 on a missing `radon` and is documented as
+advisory in both the docstring and its own output — it exists to order human
+review, and a threshold rule here would be permanently red across 84
+functions.

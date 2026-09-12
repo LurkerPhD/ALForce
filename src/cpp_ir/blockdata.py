@@ -9,10 +9,10 @@ The pass keeps grouping / naming / orchestration.
 
 from __future__ import annotations
 import re
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from src.cpp_ir.nodes import (
-    CppVarDecl, CppExprStmt, CppIf, CppFunction,
+    CppVarDecl, CppExprStmt, CppIf, CppFunction, CppStatement,
 )
 from src.cpp_ir.expressions import (
     CppExpression, CppStringLiteral, CppFunctionCall,
@@ -47,7 +47,7 @@ def parse_var_name(var_name: str) -> tuple:
     return base, indices
 
 
-def dim_bounds(d) -> tuple:
+def dim_bounds(d: Sequence[float]) -> Tuple[Union[int, float], Union[int, float]]:
     """Normalize a dimension entry to (lo, hi).
 
     Handles both ``[lo, hi]`` and bare-upper-bound ``[hi]`` forms
@@ -65,7 +65,9 @@ def dim_bounds(d) -> tuple:
     return lo, hi
 
 
-def element_offset(indices, dims, elem_size: int) -> int:
+def element_offset(indices: Sequence[int],
+                   dims: Optional[Sequence[Sequence[float]]],
+                   elem_size: int) -> int:
     """Compute byte offset in column-major order for a subscripted array element."""
     if not indices or not dims:
         return 0
@@ -81,7 +83,8 @@ def element_offset(indices, dims, elem_size: int) -> int:
     return flat * elem_size
 
 
-def flat_element_offset(flat_idx: int, dims, elem_size: int) -> int:
+def flat_element_offset(flat_idx: int, dims: Optional[Sequence[Sequence[float]]],
+                        elem_size: int) -> int:
     """Byte offset of element ``flat_idx`` (0-based) in column-major order."""
     offset = 0
     stride = 1
@@ -97,7 +100,7 @@ def flat_element_offset(flat_idx: int, dims, elem_size: int) -> int:
     return offset * elem_size
 
 
-def _complex_part_text(part, param_values: Optional[Dict[str, str]] = None
+def _complex_part_text(part: object, param_values: Optional[Dict[str, str]] = None
                        ) -> Optional[str]:
     """C++ literal text for one COMPLEX real/imag DATA part.
 
@@ -149,7 +152,7 @@ def _is_numeric_text(s: str) -> bool:
     return all(c.isdigit() or c in ".eE+-" for c in t)
 
 
-def init_value_expr(val, cpp_type_str: str, is_char: bool,
+def init_value_expr(val: Any, cpp_type_str: str, is_char: bool,
                     param_values: Optional[Dict[str, str]] = None) -> CppExpression:
     """Build the RHS CppExpression for one DATA initializer value.
 
@@ -317,7 +320,8 @@ def build_blockdata_constructor(name: str, init_stmts: list) -> CppFunction:
     )
 
 
-def bd_layout_view(layout) -> tuple:
+def bd_layout_view(layout: Dict[str, Any]
+                   ) -> Tuple[Dict[str, int], Dict[str, List]]:
     """Member offsets/dims from the authoritative COMMON layout."""
     member_offsets = {}
     member_dims = {}
@@ -327,7 +331,9 @@ def bd_layout_view(layout) -> tuple:
     return member_offsets, member_dims
 
 
-def bd_var_offsets(vars_list, member_offsets, flags) -> tuple:
+def bd_var_offsets(vars_list: List[Tuple[str, str, List]],
+                   member_offsets: Dict[str, int],
+                   flags: TypeMappingFlags) -> Tuple[Dict[str, int], Dict[str, int]]:
     """Per-variable byte offsets (layout or sequential fallback) + sizes."""
     offsets = {}
     elem_sizes = {}
@@ -357,10 +363,13 @@ def bd_var_offsets(vars_list, member_offsets, flags) -> tuple:
     return offsets, elem_sizes
 
 
-def bd_emit_data_init(var_name, init_val, vars_list, offsets,
-                      elem_sizes, member_dims, cb_sym, flags,
-                      target_types: Dict[str, str] = None,
-                      param_values: Optional[Dict[str, str]] = None) -> list:
+def bd_emit_data_init(var_name: str, init_val: Any,
+                      vars_list: List[Tuple[str, str, List]],
+                      offsets: Dict[str, int], elem_sizes: Dict[str, int],
+                      member_dims: Dict[str, List], cb_sym: str,
+                      flags: TypeMappingFlags,
+                      target_types: Optional[Dict[str, str]] = None,
+                      param_values: Optional[Dict[str, str]] = None) -> List[CppStatement]:
     """Emit the write statements for one DATA variable's values."""
     base_name, indices = parse_var_name(var_name)
     var_offset = offsets.get(base_name, 0)

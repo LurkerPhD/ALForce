@@ -16,6 +16,7 @@ from typing import Dict, Set
 from src.passes.infrastructure import Pass, PassContext, PassResult
 from src.diagnostics import DiagnosticCollector, SourceLocation
 from src.cpp_ir.cpp_types import is_integer_cpp_type
+from src.hir.nodes import HirSymbol
 
 
 class CrayPointerResolverPass(Pass):
@@ -97,7 +98,7 @@ class CrayPointerResolverPass(Pass):
 
     # ── Semantic checks (audit finding #9) ─────────────────────────
 
-    def _check_pointer(self, ptr_sym, ptr_name: str, uname: str) -> None:
+    def _check_pointer(self, ptr_sym: HirSymbol, ptr_name: str, uname: str) -> None:
         """A Cray pointer must be a scalar integer variable."""
         if getattr(ptr_sym, 'is_array', False):
             self._dc.warning(
@@ -115,7 +116,7 @@ class CrayPointerResolverPass(Pass):
                 SourceLocation(file=uname or ""),
             )
 
-    def _check_pointee(self, sym, pointee_name: str, uname: str) -> None:
+    def _check_pointee(self, sym: HirSymbol, pointee_name: str, uname: str) -> None:
         """A Cray pointee must not be DATA-initialized nor ALLOCATABLE/TARGET."""
         if getattr(sym, 'init_value', None) is not None or \
                 getattr(sym, 'init_value_str', ""):

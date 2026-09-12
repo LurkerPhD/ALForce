@@ -85,7 +85,8 @@ class _ExprMixin:
 
         return left
 
-    def _parse_expression_primary(self, stop_at_logical, min_prec):
+    def _parse_expression_primary(self, stop_at_logical: bool,
+                                  min_prec: int) -> Optional[ASTNode]:
         """Parse the leading primary (or parenthesized/unary expression)."""
         tok = self.peek()
         if tok.kind == TokenKind.DELIMITER and tok.value == "(":
@@ -115,7 +116,7 @@ class _ExprMixin:
             return UnaryOp(op=".NOT.", operand=operand)
         return self.parse_primary()
 
-    def _parse_member_suffix(self, left):
+    def _parse_member_suffix(self, left: ASTNode) -> ASTNode:
         """Parse a ``%``/``.`` member-access chain with optional array suffix."""
         self.advance()  # consume % or .
         member_name = ""
@@ -175,7 +176,7 @@ class _ExprMixin:
             name += _part
         return name
 
-    def _maybe_substring_suffix(self, result) -> ASTNode:
+    def _maybe_substring_suffix(self, result: ASTNode) -> ASTNode:
         """Wrap *result* in a SubstringRef when a ``(lo:hi)`` suffix follows."""
         if not self.match(TokenKind.DELIMITER, "("):
             return result
@@ -188,7 +189,8 @@ class _ExprMixin:
         self.expect(TokenKind.DELIMITER, ")")
         return SubstringRef(target=result, start=start, end=end)
 
-    def _parse_multi_dim_range(self, name, first) -> ASTNode:
+    def _parse_multi_dim_range(self, name: str,
+                               first: Optional[ASTNode]) -> ASTNode:
         """Parse ``name(first:second[, dim...])`` multi-dim range array ref."""
         self.advance()  # consume ':'
         indices = []
@@ -225,7 +227,7 @@ class _ExprMixin:
         self.expect(TokenKind.DELIMITER, ")")
         return ArrayRef(name=name, indices=indices)
 
-    def _parse_paren_call_or_ref(self, name) -> ASTNode:
+    def _parse_paren_call_or_ref(self, name: str) -> ASTNode:
         """Parse a parenthesized primary: call, array ref, or section range."""
         if self.match(TokenKind.DELIMITER, ":"):
             self.advance()  # consume ':'

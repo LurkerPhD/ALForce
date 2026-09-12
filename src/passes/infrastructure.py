@@ -39,7 +39,7 @@ from src.symbol_table import ScopedSymbolTable
 from src.compile_commands import FileCompileFlags
 
 
-def _hir_unit_to_dict(hu) -> dict:
+def _hir_unit_to_dict(hu: HirUnit) -> Dict[str, Any]:
     """Serialize one HirUnit (and nested nodes) to a JSON-compatible dict.
 
     Generic dataclass walk — the HIR layer has no ``to_dict`` of its own, so
@@ -48,7 +48,7 @@ def _hir_unit_to_dict(hu) -> dict:
     """
     from dataclasses import fields, is_dataclass
 
-    def _conv(node):
+    def _conv(node: Any) -> Any:
         if is_dataclass(node):
             result = {"__type__": type(node).__name__}
             for f in fields(node):
@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     # CppTranslationUnit/FlowUnitInfo entries were referenced only in
     # comments/docstrings (audit round 9 F3).
     from src.cpp_ir.cpp_types import CppArrayType
+    from src.hir.nodes import HirUnit
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -507,7 +508,7 @@ class PassPipeline:
             f"{p.name} requires ctx fields not produced by any earlier pass: "
             f"{', '.join(sorted(unmet))}")
 
-    def _maybe_purge_ast(self, i: int, ctx: PassContext, data):
+    def _maybe_purge_ast(self, i: int, ctx: PassContext, data: Any) -> Any:
         """Destroy the raw AST after the HIR bridge pass (Phase 2+ uses ctx)."""
         if self.purge_ast_after_n_passes \
                 and i == self.purge_ast_after_n_passes - 1:
@@ -565,7 +566,8 @@ class PassPipeline:
         diffed across builds (audit 3.11); otherwise only ctx field length
         summaries are written (the historical lightweight form).
         """
-        import json, os
+        import json
+        import os
         os.makedirs(self.debug_dir, exist_ok=True)
         fname = f"pass_{idx:02d}_{pass_name}.json"
         fpath = os.path.join(self.debug_dir, fname)

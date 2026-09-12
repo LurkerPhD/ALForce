@@ -8,7 +8,7 @@ using compiler flags (``-i8``, ``-r8``) as parameters.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 
 # ── Base ────────────────────────────────────────────────────────────
@@ -19,7 +19,7 @@ class CppType:
     pass
 
 
-def is_void_cpp_type(t) -> bool:
+def is_void_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is void/None.
 
     CppArrayType, CppStringType etc. do NOT have a ``.name`` attribute.
@@ -32,7 +32,7 @@ def is_void_cpp_type(t) -> bool:
     return False
 
 
-def is_char_cpp_type(t) -> bool:
+def is_char_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the C++ ``char`` scalar (CHARACTER storage slot).
 
     Fortran CHARACTER variables without an explicit length map to the
@@ -42,7 +42,7 @@ def is_char_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "char"
 
 
-def is_auto_cpp_type(t) -> bool:
+def is_auto_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the ``auto`` placeholder type.
 
     EQUIVALENCE view aliases are declared as ``auto x = f2c::arr<...>(ptr,
@@ -53,7 +53,7 @@ def is_auto_cpp_type(t) -> bool:
     return isinstance(t, CppFundamentalType) and t.name == "auto"
 
 
-def is_i8_cpp_type(t) -> bool:
+def is_i8_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is the explicit INTEGER*8 fundamental (``f2c_i8``).
 
     Cray-pointer variables are stored as ``f2c_i8`` regardless of the -i8
@@ -74,7 +74,7 @@ _INTEGER_FUNDAMENTAL_NAMES = frozenset({
 })
 
 
-def is_integer_cpp_type(t) -> bool:
+def is_integer_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran integer fundamental type.
 
     Covers every explicit integer kind the generator emits.
@@ -89,7 +89,7 @@ _FLOAT_FUNDAMENTAL_NAMES = frozenset({
 })
 
 
-def is_float_cpp_type(t) -> bool:
+def is_float_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran real/floating-point fundamental type.
 
     Covers the real kinds ``f2c_r4/r8/r16``.  Structural predicate (sibling of
@@ -108,7 +108,7 @@ _COMPLEX_FUNDAMENTAL_NAMES = frozenset({
 })
 
 
-def is_logical_cpp_type(t) -> bool:
+def is_logical_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran logical fundamental type."""
     return isinstance(t, CppFundamentalType) and t.name in _LOGICAL_FUNDAMENTAL_NAMES
 
@@ -126,7 +126,7 @@ _ALIASED_LOGICAL_FUNDAMENTAL_NAMES = frozenset({
 })
 
 
-def is_aliased_logical_cpp_type(t) -> bool:
+def is_aliased_logical_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a LOGICAL kind whose C++ type aliases an INTEGER.
 
     Structural predicate (sibling of ``is_logical_cpp_type``) so lowering
@@ -137,7 +137,7 @@ def is_aliased_logical_cpp_type(t) -> bool:
         and t.name in _ALIASED_LOGICAL_FUNDAMENTAL_NAMES
 
 
-def is_complex_cpp_type(t) -> bool:
+def is_complex_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran complex fundamental type."""
     return isinstance(t, CppFundamentalType) and t.name in _COMPLEX_FUNDAMENTAL_NAMES
 
@@ -148,7 +148,7 @@ _NUMERIC_FUNDAMENTAL_NAMES = (
 )
 
 
-def is_numeric_fundamental_cpp_type(t) -> bool:
+def is_numeric_fundamental_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran arithmetic/logical fundamental type.
 
     Integer + real + complex + logical — the numeric fundamental vocabulary
@@ -226,7 +226,7 @@ class CppStringType(CppType):
                             # allocatable/pointer; renders f2c::fstring_dyn
 
 
-def is_fortran_character_cpp_type(t) -> bool:
+def is_fortran_character_cpp_type(t: Optional[CppType]) -> bool:
     """Check if a CppType is a Fortran CHARACTER type (scalar or array).
 
     A scalar ``CHARACTER*N`` is a ``CppStringType``; a ``CHARACTER*N arr(M)``
@@ -317,7 +317,7 @@ class CppNamedType(CppType):
     size: int = 0  # bytes (0 = unknown / incomplete)
 
 
-def collect_named_type_names(cpp_type, into: Set[str]) -> None:
+def collect_named_type_names(cpp_type: Optional[CppType], into: Set[str]) -> None:
     """Recursively collect derived-type (``CppNamedType``) names from a C++ type.
 
     A declaration's type may be a derived type directly (``TYPE(T) :: x``)
@@ -347,7 +347,7 @@ _TYPE_KIND_MAP: Dict[str, type] = {
 }
 
 
-def cpp_type_to_dict(t: CppType) -> dict:
+def cpp_type_to_dict(t: Any) -> Any:
     """Serialize a ``CppType`` to a JSON-compatible dict."""
     if not isinstance(t, CppType):
         return t  # pass-through for strings
@@ -364,7 +364,7 @@ def cpp_type_to_dict(t: CppType) -> dict:
     return d
 
 
-def cpp_type_from_dict(d: dict) -> CppType:
+def cpp_type_from_dict(d: Any) -> Any:
     """Deserialize a ``CppType`` from a dict."""
     if not isinstance(d, dict) or "__type__" not in d:
         return d  # pass-through

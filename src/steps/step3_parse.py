@@ -7,12 +7,13 @@ PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 import os
 
 import argparse
+from typing import Any, Dict
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.lexer.lexer import FortranLexer
 from src.parser.parser import FortranParser, ParseError
 
 
-def ast_to_dict(node) -> dict:
+def ast_to_dict(node: Any) -> Any:
     """Convert an AST node to a JSON-serializable dict."""
     if node is None:
         return None
@@ -32,7 +33,7 @@ def ast_to_dict(node) -> dict:
     return {}
 
 
-def _dataclass_to_dict(node) -> dict:
+def _dataclass_to_dict(node: Any) -> Dict[str, Any]:
     """Serialize a dataclass AST node (declared fields + dynamic attrs)."""
     # Use __type__ if set in __dict__ (e.g. PAUSE), else use class name.
     result = {"__type__": node.__dict__.get("__type__", type(node).__name__)}
@@ -68,7 +69,7 @@ def _dataclass_to_dict(node) -> dict:
     return result
 
 
-def _plain_to_dict(node) -> dict:
+def _plain_to_dict(node: Any) -> Dict[str, Any]:
     """Serialize a plain (non-dataclass) AST node with ``__dict__``."""
     result = {}
     for key, value in node.__dict__.items():

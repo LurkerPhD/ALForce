@@ -42,7 +42,7 @@ def main() -> None:
     print(f"Discovered {len(files)} Fortran file(s)")
 
 
-def _load_config(args) -> dict:
+def _load_config(args: argparse.Namespace) -> dict:
     """Load the optional JSON config file."""
     if not args.config:
         return {}
@@ -51,7 +51,7 @@ def _load_config(args) -> dict:
         return json.load(f)
 
 
-def _resolve_input_paths(args, config: dict) -> list:
+def _resolve_input_paths(args: argparse.Namespace, config: dict) -> list:
     """Resolve input paths from CLI args or config."""
     paths = args.paths if args.paths else config.get("paths_input", [])
     if not paths and "f" in config:
@@ -59,7 +59,7 @@ def _resolve_input_paths(args, config: dict) -> list:
     return paths
 
 
-def _build_manifest(paths, args, files) -> dict:
+def _build_manifest(paths: list, args: argparse.Namespace, files: list) -> dict:
     """Build the discovery manifest dict with per-file metadata."""
     manifest = {
         "step": "discover",

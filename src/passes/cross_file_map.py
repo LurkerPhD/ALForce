@@ -17,7 +17,7 @@ import os
 from typing import Dict, Set
 
 from src.passes.infrastructure import Pass, PassContext, PassResult
-from src.hir.nodes import HirUnitKind
+from src.hir.nodes import HirUnit, HirUnitKind
 
 
 class CrossFileMapPass(Pass):
@@ -82,7 +82,7 @@ class CrossFileMapPass(Pass):
         ctx.file_id_to_header = file_id_to_header
         return PassResult.success(input_data)
 
-    def _scan_contains(self, hu, fid: str, func_def_file: Dict[str, str]) -> None:
+    def _scan_contains(self, hu: HirUnit, fid: str, func_def_file: Dict[str, str]) -> None:
         for child in getattr(hu, 'contains', []):
             if child.name:
                 func_def_file[child.name.lower()] = fid

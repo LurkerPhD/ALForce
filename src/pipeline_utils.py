@@ -267,7 +267,7 @@ def collect_fortran_files(paths: list) -> list:
 _INT_LITERAL_RE = re.compile(r"^[+-]?\d+$")
 
 
-def try_int(s) -> Optional[int]:
+def try_int(s: object) -> Optional[int]:
     """Parse ``s`` as a plain integer literal, or return None if symbolic.
 
     Single shared implementation of the plain-integer parse used across the

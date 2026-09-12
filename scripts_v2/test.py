@@ -182,7 +182,7 @@ def cmd_run(args) -> int:
 
 def cmd_report(args) -> int:
     if not runner.RESULTS_YAML.exists():
-        log.action(f"no fingerprints file — run `run` first",
+        log.action("no fingerprints file — run `run` first",
                    action=Action.INFO)
         return 1
     results = runner.cached_results()

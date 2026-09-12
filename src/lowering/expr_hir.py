@@ -8,11 +8,15 @@ never via mutable instance state.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, List, Optional, Any, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Any, Set, Tuple
 import re
 
 if TYPE_CHECKING:
-    from src.hir.nodes import HirExpr  # annotations only (audit round 9 F4)
+    from src.hir.nodes import (  # annotations only (audit round 9 F4)
+        HirExpr, HirSymbol, HirArrayRef, HirSubstringRef,
+        HirBinaryOp, HirUnaryOp, HirFunctionCall, HirLiteral,
+        HirImpliedDo, HirMemberAccess, HirVariable,
+    )
 
 from src.cpp_ir.expressions import (
     CppExpression, CppLiteral, CppVariableRef,
@@ -43,6 +47,7 @@ from src.abi.names import (int_cast_type_name, real_cast_type_name,
                            default_real_type_name, F2C_REAL_CTOR,
                            F2C_INTEGER_CTOR)
 from src.hir.dim_expr import dim_bound_to_str, cpp_name_of
+from src.symbol_table import ScopedSymbolTable
 from src.hir.const_expr import eval_kind_constant
 
 
@@ -180,7 +185,8 @@ def _is_unit_param(name: str, ctx: LowerContext) -> bool:
     return ctx.global_symbols.is_dummy_param(name)
 
 
-def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
+def lower_expr(expr: Optional[HirExpr],
+               ctx: LowerContext) -> Optional[CppExpression]:
     """Convert a HIR expression to a CppExpression node.
 
     This is the single entry point replacing ``_hir_expr_str``.
@@ -192,7 +198,8 @@ def lower_expr(expr, ctx: LowerContext) -> Optional[CppExpression]:
     return result
 
 
-def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
+def _lower_expr_impl(expr: Optional[HirExpr],
+                     ctx: LowerContext) -> Optional[CppExpression]:
     """Lower a HIR expression without source-location propagation."""
     if expr is None:
         return None
@@ -239,7 +246,7 @@ def _lower_expr_impl(expr, ctx: LowerContext) -> Optional[CppExpression]:
 # Literal
 # ═══════════════════════════════════════════════════════════════════
 
-def _get_hollerith_template_type(expr, int_width: int = 4) -> str:
+def _get_hollerith_template_type(expr: Any, int_width: int = 4) -> str:
     """Determine the C++ template type for a HOLLERITH literal.
 
     Uses the ``cpp_type`` field on the HirLiteral (set by upstream passes)
@@ -274,7 +281,7 @@ def _strip_kind_suffix(v: str) -> str:
     return split_literal_kind_suffix(v)[0]
 
 
-def _lower_char_literal(value) -> CppStringLiteral:
+def _lower_char_literal(value: Any) -> CppStringLiteral:
     """Lower a CHARACTER literal (strip quotes, unescape)."""
     s = str(value)
     if (s.startswith("'") and s.endswith("'")) \
@@ -286,7 +293,8 @@ def _lower_char_literal(value) -> CppStringLiteral:
     return CppStringLiteral(value=f'"{s}"')
 
 
-def _lower_complex_literal(value, lit_type: str, ctx) -> CppExpression:
+def _lower_complex_literal(value: Any, lit_type: str,
+                           ctx: LowerContext) -> CppExpression:
     """Lower a COMPLEX literal to ``f2c_c8(real, imag)``."""
     if isinstance(value, list) and len(value) >= 2:
         func_name = complex_ctor_name(lit_type == "DOUBLE_COMPLEX")
@@ -297,7 +305,8 @@ def _lower_complex_literal(value, lit_type: str, ctx) -> CppExpression:
     return CppLiteral(value=str(value))
 
 
-def _lower_hollerith_literal(expr, ctx: LowerContext = None) -> CppExpression:
+def _lower_hollerith_literal(expr: Any,
+                             ctx: Optional[LowerContext] = None) -> CppExpression:
     """Lower a HOLLERITH literal via the ``f2c::hollerith<T>`` template."""
     chars = hollerith_chars(str(expr.value))
     if chars is None:
@@ -310,7 +319,8 @@ def _lower_hollerith_literal(expr, ctx: LowerContext = None) -> CppExpression:
         args=[CppStringLiteral(value=f'"{chars}"')])
 
 
-def _lower_literal(expr, ctx: LowerContext = None) -> CppExpression:
+def _lower_literal(expr: HirLiteral,
+                   ctx: Optional[LowerContext] = None) -> CppExpression:
     """Convert HirLiteral to CppLiteral / CppStringLiteral."""
     lit_type = expr.lit_type.upper() if expr.lit_type else "INTEGER"
     value = expr.value
@@ -390,9 +400,10 @@ def resolve_rename(name: str, ctx: LowerContext) -> str:
 # Variable reference
 # ═══════════════════════════════════════════════════════════════════
 
-def external_module_var_info(name: str, external_module_use, file_id: str,
+def external_module_var_info(name: str, external_module_use: Optional[Dict],
+                             file_id: str,
                              unit_name: str, parent_unit_name: str = "",
-                             symbols=None) -> Optional[Dict]:
+                             symbols: Optional[ScopedSymbolTable] = None) -> Optional[Dict]:
     """Look up a USE-imported external-module variable's ``{module, name}`` info.
 
     Returns ``None`` when *name* is not a USE-imported external-module variable
@@ -435,7 +446,7 @@ def external_module_var_info(name: str, external_module_use, file_id: str,
 
 
 def _unit_use_search_chain(unit_name: str, parent_unit_name: str,
-                           symbols) -> List[str]:
+                           symbols: Optional[ScopedSymbolTable]) -> List[str]:
     """Units whose USE imports *name* may resolve through, innermost first.
 
     The chain is: the unit itself, then each enclosing host via the scoped
@@ -461,8 +472,9 @@ def _unit_use_search_chain(unit_name: str, parent_unit_name: str,
     return chain
 
 
-def _external_module_var_info_shadowed(info: Optional[Dict], name: str,
-                                       symbols) -> Optional[Dict]:
+def _external_module_var_info_shadowed(
+        info: Optional[Dict], name: str,
+        symbols: Optional[ScopedSymbolTable]) -> Optional[Dict]:
     """Apply the scoping-shadow rule to a found USE-imported-variable lookup.
 
     Returns ``None`` when the symbol table resolves *name* to a real local
@@ -501,7 +513,7 @@ def _external_module_var_info_shadowed(info: Optional[Dict], name: str,
     return None
 
 
-def _is_declared_entity(sym) -> bool:
+def _is_declared_entity(sym: HirSymbol) -> bool:
     """True when *sym* carries a real declaration attribute.
 
     SymbolCollector registers every real local declaration (explicit or
@@ -588,7 +600,7 @@ def external_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariabl
     return CppVariableRef(name=info["name"], module_name=info["module"])
 
 
-def is_descriptor_view(cat) -> bool:
+def is_descriptor_view(cat: Any) -> bool:
     """True when *cat* is the native-Fortran descriptor view of a module array.
 
     The single named predicate for "a USE-imported cross-file module
@@ -601,7 +613,7 @@ def is_descriptor_view(cat) -> bool:
     return isinstance(cat, _CAT) and cat.is_assumed_shape
 
 
-def is_bare_array_view(cat) -> bool:
+def is_bare_array_view(cat: Any) -> bool:
     """True when *cat* is the bare C-array view of a module explicit-shape array.
 
     Counterpart of :func:`is_descriptor_view`: explicit-shape
@@ -720,8 +732,9 @@ def external_module_var_is_bare_array(name: str, ctx: LowerContext) -> bool:
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
-def _own_module_var_ref_for(name: str, own_module_vars,
-                            symbols=None) -> Optional[CppVariableRef]:
+def _own_module_var_ref_for(name: str, own_module_vars: Optional[Dict],
+                            symbols: Optional[ScopedSymbolTable] = None
+                            ) -> Optional[CppVariableRef]:
     """Context-free own-module variable lookup: mangled ref, or None.
 
     A CONTAINS child of a module references the host module's PUBLIC
@@ -743,9 +756,10 @@ def _own_module_var_ref_for(name: str, own_module_vars,
     return None
 
 
-def _mangle_extent_token(token: str, external_module_use, file_id: str,
-                         unit_name: str, parent_unit_name: str,
-                         symbols=None, own_module_vars=None) -> str:
+def _mangle_extent_token(token: str, external_module_use: Optional[Dict],
+                         file_id: str, unit_name: str, parent_unit_name: str,
+                         symbols: Optional[ScopedSymbolTable] = None,
+                         own_module_vars: Optional[Dict] = None) -> str:
     """Render one identifier token inside an extent expression.
 
     Returns the Fortran-mangled ``F2C_ABI_MODULE(mod, name)`` reference for a
@@ -780,10 +794,13 @@ def _mangle_extent_token(token: str, external_module_use, file_id: str,
     return token
 
 
-def mangle_external_module_extents(cpp_type: CppType, external_module_use,
+def mangle_external_module_extents(cpp_type: CppType,
+                                   external_module_use: Optional[Dict],
                                    file_id: str, unit_name: str,
                                    parent_unit_name: str = "",
-                                   symbols=None, own_module_vars=None) -> CppType:
+                                   symbols: Optional[ScopedSymbolTable] = None,
+                                   own_module_vars: Optional[Dict] = None
+                                   ) -> CppType:
     """Rewrite CppArrayType extents referencing USE-imported external-module vars.
 
     Array extents are captured as raw expression strings during type resolution
@@ -836,7 +853,7 @@ def mangle_external_module_extents(cpp_type: CppType, external_module_use,
         view_base=cpp_type.view_base)
 
 
-def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
+def _lower_variable(expr: HirVariable, ctx: LowerContext) -> CppExpression:
     """Convert HirVariable to CppVariableRef with name mangling.
 
     Handles:
@@ -915,7 +932,7 @@ def _lower_variable(expr, ctx: LowerContext) -> CppExpression:
     return CppVariableRef(name=name)
 
 
-def _lower_optional_param_ref(name, ctx) -> CppExpression:
+def _lower_optional_param_ref(name: str, ctx: LowerContext) -> CppExpression:
     """Lower an OPTIONAL param reference as an inline void* deref cast."""
     from src.abi.calling import param_void_ptr_name as _pvn
     from src.abi.mangle import safe_ident as _si
@@ -931,7 +948,7 @@ def _lower_optional_param_ref(name, ctx) -> CppExpression:
     return CppPtrDeref(ptr_name=ptr_name, target_type=target_type)
 
 
-def _ret_var_name(name, ctx) -> Optional[str]:
+def _ret_var_name(name: str, ctx: LowerContext) -> Optional[str]:
     """Map a function/ENTRY/RESULT name to its mangled return variable."""
     if name == ctx.unit_name or name in ctx.entry_names:
         return f"_ret_{name}_"
@@ -942,7 +959,7 @@ def _ret_var_name(name, ctx) -> Optional[str]:
     return None
 
 
-def _cpp_var_ref(name, ctx) -> Optional[CppVariableRef]:
+def _cpp_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef]:
     """Resolve a variable's cpp_name (DeclResolutionPass) as a reference."""
     sym = ctx.global_symbols.get(name)
     if sym and sym.cpp_name:
@@ -976,7 +993,7 @@ def _own_module_var_ref(name: str, ctx: LowerContext) -> Optional[CppVariableRef
                                    ctx.global_symbols)
 
 
-def _emit_type_str(cpp_type) -> str:
+def _emit_type_str(cpp_type: Optional[CppType]) -> str:
     """Helper: convert a CppType to its C++ type name string."""
     from src.abi.types import type_to_string as _ts
     return _ts(cpp_type)
@@ -986,7 +1003,8 @@ def _emit_type_str(cpp_type) -> str:
 # Array reference
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpression:
+def _lower_array_slice(expr: HirExpr, sym: HirSymbol, ctx: LowerContext,
+                       safe_name: str) -> CppExpression:
     """Lower a multi-dimensional slice: ``.slice({lo1, hi1}, {lo2, hi2})``.
 
     A USE-imported external-module explicit-shape array is flat column-major
@@ -1155,7 +1173,7 @@ def _lower_array_slice(expr, sym, ctx: LowerContext, safe_name: str) -> CppExpre
     return CppSliceRef(name=safe_name, slices=slice_args)
 
 
-def _flatten_adj(adj, extents) -> List[CppExpression]:
+def _flatten_adj(adj: list, extents: list) -> List[CppExpression]:
     """Flatten multi-dimensional indices to a single C-style [] index."""
     if len(adj) <= 1:
         return adj
@@ -1170,7 +1188,7 @@ def _flatten_adj(adj, extents) -> List[CppExpression]:
     return [CppLiteral(value=flat)]
 
 
-def _lower_cstyle_ref(name: str, indices: List[CppExpression], sym,
+def _lower_cstyle_ref(name: str, indices: List[CppExpression], sym: HirSymbol,
                       ctx: LowerContext, safe_name: str,
                       is_param: bool) -> Optional[CppExpression]:
     """Lower array access via C-style ``[]`` subscript.
@@ -1204,7 +1222,7 @@ def _lower_cstyle_ref(name: str, indices: List[CppExpression], sym,
     return CppArrayRef(name=safe_name, indices=_flatten_adj(adj_indices, _ext))
 
 
-def _param_subscript_info(_cpp_t, is_param) -> tuple:
+def _param_subscript_info(_cpp_t: Any, is_param: bool) -> tuple:
     """Extract ``(lbs, extents, param_is_arr, is_assumed_ptr)`` for a param.
 
     Param dims come from the symbol's own CppArrayType (resolved for this
@@ -1226,7 +1244,7 @@ def _param_subscript_info(_cpp_t, is_param) -> tuple:
     return lbs, _param_extents, _param_is_arr, is_assumed_ptr
 
 
-def _elem_is_numeric(cpp_type) -> bool:
+def _elem_is_numeric(cpp_type: Optional[CppType]) -> bool:
     """True when a CppArrayType's element is a fundamental numeric type.
 
     Mirrors the runtime's Eigen-type set (arithmetic + complex + logical)
@@ -1245,7 +1263,7 @@ def _elem_is_numeric(cpp_type) -> bool:
     return is_numeric_fundamental_cpp_type(elem)
 
 
-def _arr_extents_constant_nonzero(cat) -> bool:
+def _arr_extents_constant_nonzero(cat: Any) -> bool:
     """True if every extent of an f2c::arr CppArrayType is a compile-time
     positive integer literal.
 
@@ -1271,7 +1289,9 @@ def _arr_extents_constant_nonzero(cat) -> bool:
     return True
 
 
-def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
+def _use_cstyle_subscript(sym: HirSymbol, is_param: bool,
+                          name: Optional[str] = None,
+                          ctx: Optional[LowerContext] = None) -> bool:
     """True when C-style ``[]`` subscripting applies to this variable.
 
     Applies only to types that are NOT runtime array wrappers: scalar
@@ -1317,7 +1337,7 @@ def _use_cstyle_subscript(sym, is_param, name=None, ctx=None) -> bool:
             or (isinstance(_cpp_t, _CAT) and is_param))
 
 
-def _param_view_data_ok(cat, indices) -> bool:
+def _param_view_data_ok(cat: Any, indices: list) -> bool:
     """True when a param f2c::arr view element access may emit ``data()[i-1]``.
 
     Narrow gate — every other shape keeps ``operator()``.  Gate: single 1-D
@@ -1366,8 +1386,10 @@ def _param_view_data_ok(cat, indices) -> bool:
     return True
 
 
-def _lower_cstyle_param(safe_name, sym, indices, adj_indices,
-                        is_assumed_ptr, param_is_arr, param_extents) -> CppExpression:
+def _lower_cstyle_param(safe_name: str, sym: HirSymbol,
+                        indices: List[CppExpression], adj_indices: list,
+                        is_assumed_ptr: bool, param_is_arr: bool,
+                        param_extents: list) -> CppExpression:
     """Lower a C-style parameter subscript (raw ptr / arr view / ptr arith)."""
     _cpp_t = getattr(sym, 'cpp_type', None) if sym else None
     if is_assumed_ptr:
@@ -1461,7 +1483,7 @@ def _lower_external_module_array(ext_info: Dict, indices: List[CppExpression]) -
         name=ext_info["name"], module_name=module, indices=flat)
 
 
-def _lower_array_ref(expr, ctx: LowerContext) -> CppExpression:
+def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
     """Convert HirArrayRef to CppFortranArrayRef or CppSliceRef."""
     indices: List[CppExpression] = []
     has_range = any(isinstance(i, (list, tuple)) for i in expr.indices)
@@ -1557,7 +1579,7 @@ def _safe_array_name(name: str) -> str:
 # Substring reference
 # ═══════════════════════════════════════════════════════════════════
 
-def _sym_is_char_array(sym) -> bool:
+def _sym_is_char_array(sym: HirSymbol) -> bool:
     """True if *sym* is a character-element array (array of CppStringType)."""
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
     if sym and sym.cpp_type and isinstance(sym.cpp_type, _CppArrType):
@@ -1565,7 +1587,8 @@ def _sym_is_char_array(sym) -> bool:
     return False
 
 
-def _host_associated_symbol(name: str, ctx: LowerContext):
+def _host_associated_symbol(name: str,
+                            ctx: LowerContext) -> Optional[HirSymbol]:
     """Resolve *name* through host association (CONTAINS child → host scope).
 
     ``ctx.global_symbols.get()`` resolves the current unit's scope then the
@@ -1590,7 +1613,8 @@ def _host_associated_symbol(name: str, ctx: LowerContext):
         gs.set_current_unit(saved)
 
 
-def _char_array_is_assumed_size(sym, ctx, sname) -> bool:
+def _char_array_is_assumed_size(sym: HirSymbol, ctx: LowerContext,
+                                sname: str) -> bool:
     """True if a character-element array is an assumed-size raw pointer."""
     from src.cpp_ir.cpp_types import CppArrayType as _CppArrType
     if isinstance(sym.cpp_type, _CppArrType) \
@@ -1602,7 +1626,8 @@ def _char_array_is_assumed_size(sym, ctx, sname) -> bool:
     return False
 
 
-def _lower_substring_ref(expr, ctx: LowerContext) -> CppExpression:
+def _lower_substring_ref(expr: HirSubstringRef,
+                         ctx: LowerContext) -> CppExpression:
     """Convert HirSubstringRef to CppSubstringRef.
 
     Handles:
@@ -1910,7 +1935,8 @@ def _widen_int_literal(e: Optional[CppExpression],
     return e
 
 
-def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
+def _hir_expr_cpp_type(expr: Optional[HirExpr],
+                       ctx: LowerContext) -> Optional[CppType]:
     """Best-effort scalar integer C++ type of a HIR expression.
 
     Used ONLY by the integer wrap-around decision in ``_lower_binary_op``.
@@ -1967,7 +1993,8 @@ def _hir_expr_cpp_type(expr, ctx: LowerContext) -> Optional[CppType]:
     return None
 
 
-def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
+def _lower_binary_op(expr: HirBinaryOp,
+                     ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirBinaryOp to CppBinaryOp or CppFunctionCall (for **)."""
     left = lower_expr(expr.left, ctx)
     right = lower_expr(expr.right, ctx)
@@ -2012,7 +2039,7 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
         # == ALLOCATED_ARRAY_NAMES(I)(J:J) per char) — thousands of substr
         # constructions per deck eliminated.
         import dataclasses
-        def _sc(sr: CppExpression):
+        def _sc(sr: CppExpression) -> CppExpression:
             """Return sr rewritten to the char access s(J) if it is a
             bounded single-char substring s(J:J), else None."""
             if not isinstance(sr, CppSubstringRef):
@@ -2094,7 +2121,8 @@ def _lower_binary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
     return CppBinaryOp(left=left, op=cpp_op, right=right)
 
 
-def _lower_unary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
+def _lower_unary_op(expr: HirUnaryOp,
+                    ctx: LowerContext) -> Optional[CppExpression]:
     """Convert HirUnaryOp to CppUnaryOp."""
     operand = lower_expr(expr.operand, ctx)
     if operand is None:
@@ -2115,7 +2143,7 @@ def _lower_unary_op(expr, ctx: LowerContext) -> Optional[CppExpression]:
 # Function call (the most complex case)
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
+def _lower_function_call(expr: HirExpr, ctx: LowerContext) -> CppExpression:
     """Convert HirFunctionCall to CppFunctionCall / CppF2CAbiCall / etc.
 
     Handles:
@@ -2181,7 +2209,7 @@ def _lower_function_call(expr, ctx: LowerContext) -> CppExpression:
     return _lower_user_call(name, expr.args, ctx)
 
 
-def _call_args_exprs(args) -> list:
+def _call_args_exprs(args: list) -> list:
     """Extract HirExpr list from HirCallArg list."""
     return [(a.expr if hasattr(a, 'expr') else a) for a in args]
 
@@ -2200,7 +2228,7 @@ def _has_array_arg(raw_args: list, ctx: LowerContext) -> bool:
     return False
 
 
-def _elemental_loop_size(raw_args, gs) -> int:
+def _elemental_loop_size(raw_args: list, gs: Dict[str, Any]) -> int:
     """Determine the ``f2c::ido`` loop size from the first array argument."""
     from src.hir.nodes import HirVariable as _HirVar
     for a in raw_args:
@@ -2215,7 +2243,8 @@ def _elemental_loop_size(raw_args, gs) -> int:
     return 0
 
 
-def _elemental_call_args(raw_args, ctx, loop_var) -> list:
+def _elemental_call_args(raw_args: list, ctx: LowerContext,
+                         loop_var: str) -> list:
     """Build ABI call args: array args indexed by *loop_var*, scalars as-is."""
     from src.hir.nodes import HirVariable as _HirVar
     gs = ctx.global_symbols
@@ -2279,7 +2308,7 @@ def _has_array_expr_arg(raw_args: list, ctx: LowerContext) -> bool:
     from src.hir.nodes import HirVariable as _HirVar, HirFunctionCall as _HFC
     gs = ctx.global_symbols
 
-    def _is_array_expr(e) -> bool:
+    def _is_array_expr(e: Any) -> bool:
         if isinstance(e, _HirVar) and e.name:
             sym = gs.get(e.name.lower())
             return bool(sym and sym.is_array and not sym.is_procedure)
@@ -2293,7 +2322,7 @@ def _has_array_expr_arg(raw_args: list, ctx: LowerContext) -> bool:
                for a in raw_args)
 
 
-def _elementalize_expr(expr, ctx: LowerContext,
+def _elementalize_expr(expr: HirExpr, ctx: LowerContext,
                        loop_var: CppExpression) -> CppExpression:
     """Element-wise scalar form of an array expression.
 
@@ -2340,7 +2369,7 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext) -> CppExpressio
     from src.hir.nodes import HirVariable as _HirVar, HirFunctionCall as _HFC
     gs = ctx.global_symbols
 
-    def _first_array_var(e):
+    def _first_array_var(e: Any) -> Any:
         if isinstance(e, _HirVar) and e.name:
             sym = gs.get(e.name.lower())
             if sym and sym.is_array and not sym.is_procedure:
@@ -2411,7 +2440,7 @@ def _lower_elemental_expr_call(name: str, raw_args: list, ctx: LowerContext) -> 
     )
 
 
-def _intrinsic_kind_arg(arg, ctx: LowerContext) -> Optional[int]:
+def _intrinsic_kind_arg(arg: Any, ctx: LowerContext) -> Optional[int]:
     """Resolve an intrinsic kind-selector argument to its integer value.
 
     The selector may be an intrinsic-module kind name (``INT(x, C_INT)`` —
@@ -2512,7 +2541,8 @@ def _fold_const_size(expr_name: str, raw_args: list,
     return CppLiteral(value=ext_strs[d - 1], lit_type="INTEGER")
 
 
-def _lower_intrinsic_call(name: str, expr, raw_args: list, ctx: LowerContext) -> CppExpression:
+def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
+                          raw_args: list, ctx: LowerContext) -> CppExpression:
     """Lower an intrinsic function call to C++ runtime call."""
     from src.hir.nodes import HirVariable as _HirVar
     args_exprs = []
@@ -2687,8 +2717,10 @@ def _lower_array_as_call(name: str, raw_args: list, ctx: LowerContext) -> CppExp
                             ctx)
 
 
-def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
-                            callee_info, ctx: LowerContext):
+def _collect_call_arg_exprs(name: str, raw_args: list,
+                            callee_params: Any, is_stmt_func: bool,
+                            callee_info: Any,
+                            ctx: LowerContext) -> Tuple[list, list]:
     """Wrap call arguments with ABI data-pointer/f2c_arg handling.
 
     *raw_args* may be ``HirCallArg`` nodes — carrying the ABI class and
@@ -2702,7 +2734,7 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
     args_with_len: List[CppExpression] = []
     hidden_len_args: List[CppExpression] = []
 
-    def _get_callee_param(i) -> Optional[Any]:
+    def _get_callee_param(i: int) -> Optional[Any]:
         if callee_params and i < len(callee_params):
             return callee_params[i]
         return None
@@ -2788,8 +2820,10 @@ def _collect_call_arg_exprs(name, raw_args, callee_params, is_stmt_func,
                                  callee_info, gs, ctx, hidden_len_args)
     return args_with_len, hidden_len_args
 
-def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len,
-                                ctx=None) -> None:
+def _collect_assumed_shape_dims(a: Any, i: int,
+                                _get_callee_param: Callable[[int], Optional[Any]],
+                                args_with_len: list,
+                                ctx: LowerContext = None) -> None:
     """Append the descriptor argument for an assumed-shape callee dummy.
 
     The unified assumed-shape ABI: the slot is a pointer to
@@ -2844,8 +2878,10 @@ def _collect_assumed_shape_dims(a, i, _get_callee_param, args_with_len,
             inner=CppVariableRef(name=_tname)))
 
 
-def _collect_hidden_char_len(ea, abi, char_len, is_char_callee, callee_info,
-                             gs, ctx, hidden_len_args) -> None:
+def _collect_hidden_char_len(ea: Any, abi: Any, char_len: int,
+                             is_char_callee: bool, callee_info: Any,
+                             gs: Dict[str, Any], ctx: LowerContext,
+                             hidden_len_args: list) -> None:
     """Collect hidden CHARACTER length argument for one call arg.
 
     The ABI class comes from ``HirCallArg.arg_abi`` (CallABIClassifierPass
@@ -2954,13 +2990,15 @@ def _is_stmt_func_call(name: str, ctx: LowerContext) -> bool:
     _sf_sym = ctx.global_symbols.lookup(name)
     return _sf_sym is not None and getattr(_sf_sym, 'is_stmt_func', False)
 
-def _lower_entry_call(name: str, args_with_len, ctx: LowerContext) -> CppExpression:
+def _lower_entry_call(name: str, args_with_len: list,
+                      ctx: LowerContext) -> CppExpression:
     """Subroutine ENTRY (returns void) → wrap in comma expression."""
     mod_name = ctx.module_proc_map.get(name, "")
     call = CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
     return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
-def _lower_func_ptr_call(name: str, args_with_len, ctx: LowerContext) -> CppExpression:
+def _lower_func_ptr_call(name: str, args_with_len: list,
+                         ctx: LowerContext) -> CppExpression:
     """Function pointer parameter → call through its void* slot."""
     from src.abi.calling import param_void_ptr_name as _pvn
     from src.cpp_ir.nodes import CppParam as _CppParam
@@ -2975,7 +3013,8 @@ def _lower_func_ptr_call(name: str, args_with_len, ctx: LowerContext) -> CppExpr
         ptr_name=ptr_name, return_type=ret_type,
         n_args=max(len(args_with_len), 1), call_args=args_with_len)
 
-def _char_ret_result_len(raw_args, ctx: LowerContext) -> Optional[int]:
+def _char_ret_result_len(raw_args: list,
+                         ctx: LowerContext) -> Optional[int]:
     """Statically-known result length for a CHARACTER*(*) return call.
 
     The common pattern is ``character(len=len(param)) result`` — the result
@@ -3017,7 +3056,7 @@ def is_retbuf_name(name: str) -> bool:
     return name.startswith("_f2c_retbuf_")
 
 
-def _char_ret_prelude(pending) -> List[CppStatement]:
+def _char_ret_prelude(pending: list) -> List[CppStatement]:
     """Build ``[temp_decl, call_stmt, ...]`` for pending hidden-ret calls.
 
     Each entry is ``(temp_name, temp_type, call_expr)`` — an array-valued
@@ -3040,8 +3079,10 @@ def _char_ret_prelude(pending) -> List[CppStatement]:
     return stmts
 
 
-def _lower_char_ret_call(name: str, args_with_len, ret_target_name,
-                         ctx: LowerContext, result_len=None
+def _lower_char_ret_call(name: str, args_with_len: list,
+                         ret_target_name: Optional[str],
+                         ctx: LowerContext,
+                         result_len: Optional[int] = None
                          ) -> Optional[CppExpression]:
     """Prepend the hidden result buffer + length for a CHARACTER*(*) return.
 
@@ -3098,7 +3139,9 @@ def _array_ret_temp_name(name: str, ctx: LowerContext) -> str:
     return f"_f2c_retbuf_{name}_{n}"
 
 
-def _array_result_slot_expr(data_expr, extents_shape, lbound_shape) -> CppExpression:
+def _array_result_slot_expr(data_expr: CppExpression,
+                            extents_shape: _CAT,
+                            lbound_shape: _CAT) -> CppExpression:
     """Build the hidden result slot expression for an array-valued return.
 
     gfortran passes the result through a hidden FIRST descriptor argument
@@ -3127,7 +3170,8 @@ def _array_result_slot_expr(data_expr, extents_shape, lbound_shape) -> CppExpres
         method="abi_arg")
 
 
-def _array_result_static_shape_check(items, what: str, name: str) -> None:
+def _array_result_static_shape_check(items: list, what: str,
+                                     name: str) -> None:
     """Fail loudly when a descriptor extent/lower bound is not a literal.
 
     The hidden result descriptor is built in the CALLER's scope, so any
@@ -3150,7 +3194,8 @@ def _array_result_static_shape_check(items, what: str, name: str) -> None:
                 f"result descriptor cannot be built")
 
 
-def _lower_array_ret_call(name: str, args_with_len, ret_target_name,
+def _lower_array_ret_call(name: str, args_with_len: list,
+                          ret_target_name: Optional[str],
                           ctx: LowerContext) -> Optional[CppExpression]:
     """Prepend the hidden result slot for an array-valued function return.
 
@@ -3244,7 +3289,7 @@ def _lower_array_ret_call(name: str, args_with_len, ret_target_name,
     return CppVariableRef(name=temp_name)
 
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
-                     ret_target_name: str = None) -> CppExpression:
+                     ret_target_name: Optional[str] = None) -> CppExpression:
     """Lower a user-defined function/subroutine call with ABI wrapping.
 
     Args:
@@ -3363,7 +3408,8 @@ def _is_subroutine_entry(name: str, ctx: LowerContext) -> bool:
 # Array constructor, Implied DO, Member access
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
+def _lower_array_constructor(expr: HirExpr,
+                             ctx: LowerContext) -> CppExpression:
     """Convert HirArrayConstructor to CppInitializerList.
 
     When all elements are scalar expressions, wraps in a CppInitializerList
@@ -3378,7 +3424,8 @@ def _lower_array_constructor(expr, ctx: LowerContext) -> CppExpression:
     return CppInitializerList(elements=elements)
 
 
-def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
+def _lower_implied_do(expr: HirImpliedDo,
+                      ctx: LowerContext) -> CppExpression:
     """Convert HirImpliedDo to f2c::ido(...)/f2c::ido_ref(...) runtime call.
 
     Generates::
@@ -3423,14 +3470,16 @@ def _lower_implied_do(expr, ctx: LowerContext) -> CppExpression:
     return CppFunctionCall(name=_rn("ido"), args=ido_args, is_intrinsic=True)
 
 
-def _is_implied_do_bare_var(body_exprs, expr) -> bool:
+def _is_implied_do_bare_var(body_exprs: list, expr: Any) -> bool:
     """True when the single body item is the implied-DO loop variable."""
     return (len(body_exprs) == 1 and expr.var
             and isinstance(body_exprs[0], CppVariableRef)
             and body_exprs[0].name == expr.var.lower())
 
 
-def _lower_implied_do_ref(expr, start, end, step) -> CppExpression:
+def _lower_implied_do_ref(expr: CppExpression, start: CppExpression,
+                          end: CppExpression,
+                          step: Optional[CppExpression]) -> CppExpression:
     """Lower a bare-variable implied-DO to ``f2c::ido_ref`` (WRITE only)."""
     ido_args = [start, end]
     if step is not None and not is_one_literal(step):
@@ -3462,7 +3511,8 @@ def _implied_do_var_type(var_name: str, ctx: LowerContext) -> str:
     return "int"
 
 
-def _implied_do_lambda(body_exprs, expr, ctx) -> CppLambdaExpr:
+def _implied_do_lambda(body_exprs: list, expr: Any,
+                       ctx: LowerContext) -> CppLambdaExpr:
     """Build the f2c::ido lambda for an implied-DO.
 
     READ must write results back into the original variables, so it uses
@@ -3565,7 +3615,7 @@ def _collect_bare_c_array_names(hir_exprs: List[HirExpr], ctx: LowerContext
                         return _safe_ident(_h_local)
         return _safe_ident(lname)
 
-    def _walk(val) -> None:
+    def _walk(val: Any) -> None:
         if val is None:
             return
         if isinstance(val, (HirVariable, HirArrayRef,
@@ -3585,7 +3635,7 @@ def _collect_bare_c_array_names(hir_exprs: List[HirExpr], ctx: LowerContext
     return names
 
 
-def _symbol_struct_name(ctx, name: str) -> Optional[str]:
+def _symbol_struct_name(ctx: LowerContext, name: str) -> Optional[str]:
     """Struct name a symbol (possibly an array of the derived type) refers to."""
     sym = ctx.global_symbols.get(name)
     t = getattr(sym, 'cpp_type', None) if sym else None
@@ -3594,7 +3644,7 @@ def _symbol_struct_name(ctx, name: str) -> Optional[str]:
     return t.name if isinstance(t, CppNamedType) else None
 
 
-def _resolve_struct_name(ctx, expr) -> Optional[str]:
+def _resolve_struct_name(ctx: LowerContext, expr: Any) -> Optional[str]:
     """Resolve the struct name a member-access TARGET expression refers to,
     following the member chain: ``o%items(2)%flags`` — the struct holding
     ``flags`` is the one ``o%items(2)`` yields, i.e. ``inner`` for
@@ -3619,7 +3669,8 @@ def _resolve_struct_name(ctx, expr) -> Optional[str]:
     return None
 
 
-def _member_array_info(ctx, target_expr, member):
+def _member_array_info(ctx: LowerContext, target_expr: Any,
+                       member: str) -> Optional[Tuple[str, Optional[list]]]:
     """Return ``(elem_cpp_type_str, extents)`` for a struct array member
     ``<target_expr>%member``, or None when the member is not a known array
     member of the resolved struct.
@@ -3645,7 +3696,8 @@ def _member_array_info(ctx, target_expr, member):
     return _tts(elem), list(extents) if extents else []
 
 
-def _member_is_scalar_string(ctx, target_expr, member) -> bool:
+def _member_is_scalar_string(ctx: LowerContext, target_expr: Any,
+                             member: str) -> bool:
     """True when ``<target_expr>%member`` is a CHARACTER SCALAR member.
 
     A ``(lo:hi)`` range on such a member is a Fortran SUBSTRING
@@ -3668,8 +3720,8 @@ def _member_is_scalar_string(ctx, target_expr, member) -> bool:
     return isinstance(mtype, CppStringType)
 
 
-def _member_c_array_extents(ctx, target_expr, member: str
-                            ) -> Optional[list]:
+def _member_c_array_extents(ctx: LowerContext, target_expr: Any,
+                            member: str) -> Optional[list]:
     """Return the C-array extents of ``<target_expr>%member`` when it is a
     plain C array struct member (``T member[N]``), else None.
 
@@ -3685,7 +3737,8 @@ def _member_c_array_extents(ctx, target_expr, member: str
     return list(extents) if extents else None
 
 
-def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
+def _lower_member_access(expr: HirMemberAccess,
+                         ctx: LowerContext) -> CppExpression:
     """Convert HirMemberAccess to CppMemberAccess."""
     target = lower_expr(expr.target, ctx)
     if target is None:
@@ -3782,7 +3835,8 @@ def _lower_member_access(expr, ctx: LowerContext) -> CppExpression:
 # Convenience: render expression to string (for callers that need it)
 # ═══════════════════════════════════════════════════════════════════
 
-def expr_to_str(expr, ctx: LowerContext) -> Optional[str]:
+def expr_to_str(expr: Optional[HirExpr],
+                ctx: LowerContext) -> Optional[str]:
     """Lower an expression and render it to a C++ string.
 
     Convenience wrapper for callers that still need string output.

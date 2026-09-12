@@ -4,10 +4,11 @@ Step 2: PREPROCESS — Fortran source preprocessing.
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import sys, os
+import sys
+import os
 
 import argparse
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from src.pipeline_utils import read_json, write_json, setup_logging
 from src.compile_commands import FileCompileFlags
 
@@ -270,7 +271,7 @@ def _expand_fixed_form_tabs(line: str, fc: str, truncate_at: int = 0) -> str:
     return ''.join(out)
 
 
-def _expand_fixed_tab(col, fc, in_str, out) -> int:
+def _expand_fixed_tab(col: int, fc: str, in_str: bool, out: List[str]) -> int:
     """Expand one tab per the compiler's column rules; returns the new col."""
     if in_str:
         # Literal tab inside a string value: preserve the character, but
@@ -286,7 +287,8 @@ def _expand_fixed_tab(col, fc, in_str, out) -> int:
     return col + 1
 
 
-def _append_fixed_string_char(ch, line, i, str_q, out, col) -> tuple:
+def _append_fixed_string_char(ch: str, line: str, i: int, str_q: str,
+                              out: List[str], col: int) -> Tuple[int, int, bool]:
     """Append a char inside a string literal; returns (i, col, in_str)."""
     out.append(ch)
     if ch != str_q:
@@ -298,9 +300,10 @@ def _append_fixed_string_char(ch, line, i, str_q, out, col) -> tuple:
     return i + 1, col + 1, False
 
 
-def _merge_fixed_continuation(line, result, cont_char, prev_in_string,
-                             prev_pad, cur_pad, prev_overflow, cur_overflow,
-                             fc, fpp):
+def _merge_fixed_continuation(line: str, result: List[str], cont_char: str,
+                             prev_in_string: bool, prev_pad: int, cur_pad: int,
+                             prev_overflow: int, cur_overflow: int,
+                             fc: str, fpp: bool) -> Tuple[str, List[str], int, int]:
     """Merge one fixed-format continuation into the logical line.
 
     Returns ``(line, result, prev_pad, prev_overflow)`` with the
@@ -333,8 +336,9 @@ def _merge_fixed_continuation(line, result, cont_char, prev_in_string,
     return line, result, prev_pad, prev_overflow
 
 
-def _strip_cont_filler(result, stmt, prev_pad, cur_pad, prev_overflow,
-                       fc, fpp, inside_string) -> tuple:
+def _strip_cont_filler(result: List[str], stmt: str, prev_pad: int,
+                       cur_pad: int, prev_overflow: int, fc: str, fpp: bool,
+                       inside_string: bool) -> Tuple[str, int]:
     """Strip column-72 filler of a continued character context (ifort rules).
 
     Cols 73+ (sequence area) are never part of the literal value.  Filler
@@ -377,7 +381,8 @@ def _normalize_fixed_lines(lines: List[str], fc: str) -> List[str]:
     return processed
 
 
-def _analyze_fixed_line(line: str, result) -> Optional[tuple]:
+def _analyze_fixed_line(line: str, result: List[str]
+                        ) -> Optional[Tuple[str, str, bool, int, int]]:
     """Per-line column analysis for the continuation join.
 
     Returns ``(line, cont_char, prev_in_string, cur_pad, cur_overflow)``
@@ -441,8 +446,8 @@ def _join_fixed_format(lines: List[str], fc: str = "gfortran",
             line, result, cont_char, prev_in_string,
             prev_pad, cur_pad, prev_overflow, cur_overflow, fc, fpp)
 
-    result = [l.rstrip(chr(36)) for l in result]
-    return [l + '\n' for l in result]
+    result = [ln.rstrip(chr(36)) for ln in result]
+    return [ln + '\n' for ln in result]
 
 
 
@@ -460,7 +465,7 @@ def _extract_quoted_filename(text: str) -> Optional[str]:
     return None
 
 
-def _parse_include_line(line: str) -> Optional[tuple]:
+def _parse_include_line(line: str) -> Optional[Tuple[str, bool]]:
     """Parse an INCLUDE / #include directive line.
 
     Returns ``(filename, search_source_dir)`` or None when the line is
@@ -563,7 +568,7 @@ def _inline_includes(text: str, filepath: str, include_dirs: List[str]) -> Tuple
     resolved = []
     unresolved = []
 
-    def _inline_lines(lines, chain) -> List[str]:
+    def _inline_lines(lines: List[str], chain: Set[str]) -> List[str]:
         out: List[str] = []
         for line in lines:
             if _parse_include_line(line) is None:
@@ -689,7 +694,7 @@ def preprocess_file(filepath: str, include_dirs: Optional[List[str]] = None,
     }
 
 
-def _detect_fpp(raw_text) -> bool:
+def _detect_fpp(raw_text: str) -> bool:
     """Detect whether ifort -fpp preprocessing applies.
 
     ifort's -fpp rewrites the column-72 filler of a continued character
@@ -705,7 +710,7 @@ def _detect_fpp(raw_text) -> bool:
     return True
 
 
-def _collect_include_names(text) -> list:
+def _collect_include_names(text: str) -> List[str]:
     """Collect INCLUDE names from the resolved text (after inlining)."""
     includes = []
     for line in text.split("\n"):
@@ -717,7 +722,7 @@ def _collect_include_names(text) -> list:
     return includes
 
 
-def _build_line_map(text, filepath) -> list:
+def _build_line_map(text: str, filepath: str) -> List[Dict[str, Any]]:
     """Build the output-line → source-info mapping."""
     line_map = []
     for i in range(1, len(text.split("\n")) + 1):

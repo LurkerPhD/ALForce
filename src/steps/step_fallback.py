@@ -13,7 +13,8 @@ Output: fallback.json (manifest of generated headers)
 
 PYTHONPATH is inherited from the pipeline runner (run_pipeline.py).
 """
-import os, re
+import os
+import re
 
 import argparse
 from src.pipeline_utils import read_json, write_json, setup_logging, PipelineError
@@ -39,7 +40,7 @@ def _rel_output_path(source_path: str) -> str:
 
 
 def _fallback_header(filename: str, func_names: list,
-                     common_blocks: list = None) -> str:
+                     common_blocks: list | None = None) -> str:
     """Generate a .h file with ABI-compatible extern 'C' declarations
     and COMMON block extern references."""
     guard = filename.replace(".", "_").replace("-", "_").upper()
@@ -76,7 +77,8 @@ def _fallback_header(filename: str, func_names: list,
     return "\n".join(lines)
 
 
-def _fallback_cpp(filename: str, func_names: list, rel_base: str = None) -> str:
+def _fallback_cpp(filename: str, func_names: list,
+                  rel_base: str | None = None) -> str:
     """Generate a placeholder .cpp to accompany the fallback .h."""
     base = os.path.splitext(filename)[0]
     inc_path = (rel_base or base) + '.h'
@@ -162,7 +164,7 @@ def main() -> None:
     print(f"Generated {len(outputs)} fallback file(s)")
 
 
-def _collect_failed_files(parse_result) -> list:
+def _collect_failed_files(parse_result: dict) -> list:
     """Identify files that failed to parse from parse.json."""
     failed_files = []
     for f_info in parse_result.get("files", []):
@@ -179,7 +181,7 @@ def _collect_failed_files(parse_result) -> list:
     return failed_files
 
 
-def _collect_file_common_blocks(survey, src_filename) -> set:
+def _collect_file_common_blocks(survey: dict, src_filename: str) -> set:
     """COMMON blocks referenced by a file (from the survey data)."""
     common_blocks = set()
     for f_info in survey.get("files", []):
@@ -193,7 +195,7 @@ def _collect_file_common_blocks(survey, src_filename) -> set:
     return common_blocks
 
 
-def _emit_fallback_file(ff, survey, output_dir) -> dict:
+def _emit_fallback_file(ff: dict, survey: dict, output_dir: str) -> dict:
     """Write one failed file's fallback .h/.cpp; returns the output record."""
     source_path = ff["source_path"]
     src_filename = ff["filename"]

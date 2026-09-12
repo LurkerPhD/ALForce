@@ -3910,24 +3910,36 @@ inline write_builder write(int unit, f2c_i4 fmt_val) {
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
 
-// ── Hollerith format from integer array ──
-// Generic on the element type: a format array is the file's default INTEGER,
-// which is 8 bytes under -i8 — so the packed bytes are read at THAT width.
+// ── Hollerith format from a numeric array ──
+// Generic on the element type, and the element WIDTH is NOT the number of
+// format characters: the array holds Hollerith constants, each packed into
+// the low bytes of an element (``4H(I5`` in a REAL*8 array occupies 4 of the
+// 8 bytes).  Reading sizeof(E) bytes per element would append the padding
+// after each constant — which corrupted the format (a trailing space inside
+// ``(I5 `` widened the field, so `` 42`` printed as ``42``).  Scan bytes
+// until the element's own terminator, exactly as the Hollerith packer wrote
+// them.
 template<typename E, int N>
 inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
     static thread_local std::string _fmt_buf;
     _fmt_buf.clear();
     int cap = fmt_arr.capacity();
     for (int ai = 0; ai < cap; ++ai) {
-        uint64_t val = static_cast<uint64_t>(static_cast<long long>(fmt_arr[ai]));
+        // Read the element's bytes AS BYTES.  A Hollerith constant is a
+        // character sequence stored in the element's storage; how the packer
+        // put it there differs by element type (bit shifts for an integral
+        // element, a byte copy for a floating one), so reinterpreting the
+        // element as an integer loses a floating element's characters
+        // entirely.  memcpy is the inverse of either packing.
+        unsigned char raw[sizeof(E)];
+        E elem = fmt_arr[ai];
+        std::memcpy(raw, &elem, sizeof(E));
         for (int bi = 0; bi < static_cast<int>(sizeof(E)); ++bi) {
-            char c = static_cast<char>((val >> (bi * 8)) & 0xFF);
+            char c = static_cast<char>(raw[bi]);
             if (c == '\0') break;
             _fmt_buf.push_back(c);
         }
     }
-    // Trim trailing spaces
-    while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }

@@ -538,41 +538,48 @@ inline f2c_l8 operator||(f2c_l8 a, common_ref<f2c_l8> b) {
 // Fortran bitwise intrinsics: AND, OR, XOR, NOT, IAND, IOR, IEOR
 // AND/IAND, OR/IOR, XOR/IEOR are respectively identical (Fortran generic vs specific).
 // IAND/IOR/IEOR just forward to AND/OR/XOR.
-// constexpr for use in PARAMETER initializers (Fortran named constants)
-constexpr f2c_i4 bit_and(f2c_i4 a, f2c_i4 b) { return a & b; }
-constexpr f2c_i4 bit_or(f2c_i4 a, f2c_i4 b) { return a | b; }
-constexpr f2c_i4 bit_xor(f2c_i4 a, f2c_i4 b) { return a ^ b; }
-constexpr f2c_i4 bit_not(f2c_i4 a) { return ~a; }
-constexpr f2c_i4 bit_iand(f2c_i4 a, f2c_i4 b) { return bit_and(a, b); }
-constexpr f2c_i4 bit_ior(f2c_i4 a, f2c_i4 b) { return bit_or(a, b); }
-constexpr f2c_i4 bit_ieor(f2c_i4 a, f2c_i4 b) { return bit_xor(a, b); }
+//
+// TEMPLATED on the operand type: a bit operation is defined on the KIND it
+// is given, and the result carries that kind.  Fixed at f2c_i4 these silently
+// narrowed an 8-byte operand under -i8 — `NOT(0)` folded to 2**31-1 instead
+// of 2**63-1 (parameter_has_function).  constexpr so they still fold in
+// PARAMETER initializers.
+template<typename T> constexpr T bit_and(T a, T b)
+    { static_assert(std::is_integral<T>::value, "bitwise op needs an integer"); return a & b; }
+template<typename T> constexpr T bit_or(T a, T b) { return a | b; }
+template<typename T> constexpr T bit_xor(T a, T b) { return a ^ b; }
+template<typename T> constexpr T bit_not(T a) { return static_cast<T>(~a); }
+template<typename T> constexpr T bit_iand(T a, T b) { return bit_and<T>(a, b); }
+template<typename T> constexpr T bit_ior(T a, T b) { return bit_or<T>(a, b); }
+template<typename T> constexpr T bit_ieor(T a, T b) { return bit_xor<T>(a, b); }
 
 // Fortran BTEST(i, pos): test bit at position pos
-constexpr f2c_l4 btest(f2c_i4 i, f2c_i4 pos) {
+template<typename T> constexpr f2c_l4 btest(T i, T pos) {
     return f2c_l4((i >> pos) & 1);
 }
 
 // Fortran IBCLR(i, pos): clear (set to 0) bit at position pos
-constexpr f2c_i4 ibclr(f2c_i4 i, f2c_i4 pos) {
-    return i & ~(static_cast<f2c_i4>(1) << pos);
+template<typename T> constexpr T ibclr(T i, T pos) {
+    return static_cast<T>(i & ~(static_cast<T>(1) << pos));
 }
 
 // Fortran IBSET(i, pos): set (to 1) bit at position pos
-constexpr f2c_i4 ibset(f2c_i4 i, f2c_i4 pos) {
-    return i | (static_cast<f2c_i4>(1) << pos);
+template<typename T> constexpr T ibset(T i, T pos) {
+    return static_cast<T>(i | (static_cast<T>(1) << pos));
 }
 
 // Fortran ISHFT(i, shift): logical shift. shift>0 → left, shift<0 → right
 // Fortran semantics: ISHFT(i, shift) returns 0 when |shift| >= bit_size(i).
-constexpr f2c_i4 ishft(f2c_i4 i, f2c_i4 shift) {
-    using UT = std::make_unsigned<f2c_i4>::type;
-    constexpr int bits = static_cast<int>(sizeof(f2c_i4) * 8);
+template<typename T>
+constexpr T ishft(T i, T shift) {
+    using UT = typename std::make_unsigned<T>::type;
+    constexpr int bits = static_cast<int>(sizeof(T) * 8);
     if (shift > 0) {
         if (shift >= bits) return 0;
-        return static_cast<f2c_i4>(static_cast<UT>(i) << shift);
+        return static_cast<T>(static_cast<UT>(i) << shift);
     } else if (shift < 0) {
         if (-shift >= bits) return 0;
-        return static_cast<f2c_i4>(static_cast<UT>(i) >> -shift);
+        return static_cast<T>(static_cast<UT>(i) >> -shift);
     }
     return i;
 }

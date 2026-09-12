@@ -149,3 +149,46 @@ def test_a_subroutine_name_does_not_claim_a_module_name(tmp_path):
     assert 'shared_mod' in info, f'modules in zzz.f90: {sorted(info)}'
     assert 'payload' in info['shared_mod']['vars'], (
         'the real module\'s exports were dropped')
+
+
+def test_an_unrelated_module_cannot_supply_a_derived_type(tmp_path):
+    """The shared context is limited to the USE closure — not the whole tree.
+
+    Path A's module-variable scope is first-declaration-wins, so lowering
+    unrelated modules into one shared context lets a like-named variable
+    supply the type for another module's.  Here a sibling directory (outside
+    the converted unit's tree, as the index's parent tier reaches) declares
+    an ARRAY ``x``; deriving b_mod through the full index would take that
+    array's shape for b_mod's scalar ``integer :: x``.
+
+    ``_closure_sources`` must exclude the sibling: it is not reachable from
+    ``b_mod`` through USE.
+    """
+    work = tmp_path / 'work'
+    sib = tmp_path / 'sibling'
+    work.mkdir()
+    sib.mkdir()
+    (work / 'b_mod.f90').write_text(
+        'module b_mod\n  implicit none\n  integer :: x = 7\nend module b_mod\n')
+    # Not reachable from b_mod; would collide on the name `x`.
+    (sib / 'other_mod.f90').write_text(
+        'module other_mod\n  implicit none\n  real(8) :: x(4)\n'
+        'end module other_mod\n')
+
+    mup = ModuleUsePass()
+    parsed: dict = {}
+    sources: dict = {}
+    mup._index_native_sources({str(work), str(sib)}, set(), parsed, sources)
+    assert 'other_mod' in sources, f'index should see the sibling: {sources}'
+
+    closure = mup._closure_sources(parsed, sources, {'b_mod'})
+    assert closure == {str(work / 'b_mod.f90')}, (
+        f'the unrelated sibling leaked into the closure: {sorted(closure)}')
+
+    ctx = PassContext()
+    by_path = mup._build_indexed(ctx, parsed, sources, {'b_mod'})
+    info = by_path[str(work / 'b_mod.f90')]['b_mod']
+    cpp_type = info['vars']['x']['cpp_type']
+    assert (cpp_type.name, cpp_type.size) == ('f2c_integer', 4), (
+        f"b_mod.x derived as {cpp_type!r} — an unrelated module's array `x` "
+        f'supplied the type')

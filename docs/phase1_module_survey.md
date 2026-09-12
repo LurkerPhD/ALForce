@@ -158,9 +158,48 @@ HIR context**）→ `_collect_module_vars` + `KindResolutionPass` +
 
 ### 7.5 验收与语料核对
 
-- **全量 e2e**：_待最终 run 确认后填入_（合并前基线 1547 tests / 1518 PASS /
-  0 DIFF / 0 FAIL / 29 skip；新增 3 个单测 + 1 个 e2e）。
+- **全量 e2e**：1549 tests / **1520 PASS / 0 DIFF / 0 FAIL** / 29 skip
+  （合并前基线 1547 tests / 1518 PASS；新增 5 个单测 + 1 个 e2e）。
+  注意：中途曾有 3 个 DIFF（`gap_use_transitive_module_var(_2)`、
+  `gap_module_var_subscript_ref`）—— 见 §7.6，那是共享 context 的范围缺陷。
 - **语料核对**（`tests/e2e_multi` + `e2e_single`，779 文件 / 182 module）：
   **0 个 module 丢失**。唯一在"单文件入口 vs 索引"间有差异的 18 处，**全部**是
   **必须**跨文件解析才能得到的事实（D1 类 kind 选择符、对他 module CHARACTER 的
   `LEN()` 查询、`INTEGER(LONG)`）—— 即索引**新增**的能力。
+
+### 7.6 合并暴露的第三个缺陷：共享 context 的范围（本次最重要）
+
+**现象**：共享 context 的 phase 2 曾 lower **索引到的每一个文件**。而索引会跨到
+**兄弟目录**（module 可以与被转换单元并列，不在其下），于是"每个文件"是几千个
+**无关 module**。Path A 的全局 module 作用域是**先声明先得**：
+
+```
+b_mod:                  integer :: x = 7
+<另一个测试目录>:        real(8) :: x(4)
+```
+→ `b_mod.x` 被推导成 `CppArrayType(f2c_r8, extents=['(0)-(0)+1'])` ——
+**一个标量整数变成了 8 字节实型数组**，于是生成的
+`extern f2c_r8 F2C_ABI_MODULE(b_mod, x)[]` 读到垃圾（Fortran 读 7）。
+3 个 e2e 抓到：`gap_use_transitive_module_var(_2)`、`gap_module_var_subscript_ref`。
+
+**为什么 legacy 没事**：legacy 虽然也全树**查找**路径，但它是**按需逐文件**推导，
+无关文件从不同处一个 context。所以这是**新设计引入的**缺陷，不是继承的。
+
+**修法**：phase 2 只 lower 从被引用 module 出发、经 USE **可达的闭包**
+（`_closure_sources`）。这是**正确性边界，不是优化**：闭包恰好是"符号必须互相可见"
+的集合（选择符的值可能在 used module 自己 USE 的 module 里），闭包之外不可能影响结果。
+闭包未覆盖的 module 仍可按需单文件解析（已有 docstring 记录其局限）。
+
+实测：ARPACK deck 上单文件回退调用 **0 次**，0.9s。
+
+### 7.7 教训（本轮三次"看着对、其实没做"）
+
+同一类错误犯了三次，都是**代码看起来做了这件事、实际没有**，且都被测试而非阅读发现：
+
+1. `except Exception: pass` 吞掉 resolver 失败 → 静默产出默认宽度（§7.4 的 W048）
+2. `native = self._build_indexed(...)` 紧随一个未使用的
+   `native: Dict[...] = {}` 标注 → **遮蔽**了闭包结果，每次查找都退回单文件路径
+3. `_index_native_sources` 记录**所有** unit 的 `name`（含 SUBROUTINE）→ 抢注 module 名
+
+**结论**：这三处的共同点是"错误的默认行为不报错"。凡是降级路径，都必须
+**显式报告 + 让结果为空**，而不是继续产出看起来正常的事实。

@@ -92,28 +92,60 @@ def test_native_module_widths_follow_the_session_config(
             f'real_width={real_width}')
 
 
-def test_native_module_widths_agree_with_the_single_file_scanner(
+def test_native_module_widths_agree_across_the_two_entry_points(
         native_module_dir):
-    """The shared-context producer must not disagree with the legacy scanner.
+    """The index and the single-file entry point are the SAME derivation.
 
-    The legacy per-file scanner reads the widths off the same session context,
-    so it is the reference for what the derived facts ought to be.  A
-    divergence here means the two derivations disagree about the SAME file —
-    exactly the drift the shared derivation exists to remove.
+    ``_scan_module_file`` (one file, for a source the index did not reach) and
+    ``_derive_native_modules`` (the shared-context index) must not disagree
+    about the same file — that is the drift the single derivation exists to
+    remove.  Both are exercised here on the same source and config.
     """
     for int_width, real_width in ((4, 4), (8, 8)):
         ctx = PassContext()
         ctx.int_width = int_width
         ctx.real_width = real_width
-        legacy = ModuleUsePass()._scan_module_file_ast(
+        single = ModuleUsePass()._scan_module_file(
             os.path.join(native_module_dir, 'm_w.f90'), ctx)
         shared = _derive(native_module_dir, ctx)
 
-        legacy_vars = legacy['m_w']['vars']
-        for var, info in legacy_vars.items():
+        assert set(single) == {'m_w'}, f'modules {sorted(single)}'
+        single_vars = single['m_w']['vars']
+        assert set(single_vars) == set(shared), (
+            f'variables {sorted(single_vars)} vs {sorted(shared)}')
+        for var, info in single_vars.items():
             got = shared[var]['cpp_type']
             want = info['cpp_type']
             assert (got.name, got.size) == (want.name, want.size), (
                 f'{var} under int_width={int_width} real_width={real_width}: '
-                f'shared derivation says {got.name}/{got.size}B, legacy '
-                f'scanner says {want.name}/{want.size}B')
+                f'index says {got.name}/{got.size}B, single-file entry point '
+                f'says {want.name}/{want.size}B')
+
+
+def test_a_subroutine_name_does_not_claim_a_module_name(tmp_path):
+    """Only MODULE units enter the module→file table.
+
+    A SUBROUTINE/FUNCTION/PROGRAM unit also has a ``name``.  Recording it
+    would let a file walked earlier claim a name a real MODULE elsewhere
+    owns, so that module's exports would be silently dropped — the using
+    unit then lowers against no type info at all.
+
+    ``aaa.f90`` sorts before ``zzz.f90``, so without the MODULE-only guard
+    the subroutine wins the name and the real module disappears.
+    """
+    (tmp_path / 'aaa.f90').write_text(
+        'subroutine shared_mod()\n  implicit none\nend subroutine shared_mod\n')
+    (tmp_path / 'zzz.f90').write_text(
+        'module shared_mod\n  implicit none\n  integer :: payload = 42\n'
+        'end module shared_mod\n')
+
+    ctx = PassContext()
+    by_path, sources = ModuleUsePass()._build_native_module_index(
+        ctx, {str(tmp_path)}, set())
+
+    assert sources.get('shared_mod') == str(tmp_path / 'zzz.f90'), (
+        f"the module name was claimed by {sources.get('shared_mod')!r}")
+    info = by_path.get(str(tmp_path / 'zzz.f90'), {})
+    assert 'shared_mod' in info, f'modules in zzz.f90: {sorted(info)}'
+    assert 'payload' in info['shared_mod']['vars'], (
+        'the real module\'s exports were dropped')

@@ -1790,3 +1790,105 @@ lowering+hir / passes 前半 / passes 后半 / cpp_ir+abi+steps / src 顶层+par
 **证明确实有害的调用方**;必须**自我证伪**后才上报;手工覆盖测试盲区
 (`abi/→hir/`、`cpp_ir/→lowering/`、`passes/→cpp_ir/`)。排序用
 `scripts_v2/util/audit_hotspots.py`(榜首 `cpp_ir/expressions.py::render`,22 修复/32 触碰)。
+
+---
+
+## Round 20 — 修复（C-6 / C-5 / D-2 / E-1 / C-1 / A-1）
+
+Round 20 是**全项目**审计（105 个文件，5 组独立只读审计员），回报 **11 条 🔴**。
+本轮逐条复核后闭环的六条。每条都先写复现，再改 `src/`。
+
+### A-1 外部模块段写丢步长 — `d746f688`（红 `052aaf8b`）
+
+### C-1 HIR 遍历漏字段 — `abc8bcba`（红 `f5363ffd`）
+
+三份手写属性表互相不一致，`condition` / `target` / `expression` /
+`while_condition` / `computed_expr` / `mask` 在部分 walker 里缺失，于是
+「一个调用能否被发现」取决于碰巧是哪个 walker 看到它。收敛到
+`hir_utils` 的单一属性表。
+
+### E-1 ALLOCATE triplet 三层全错 — `2eebb019`
+
+审计只报了 parser 那一层；实测是**三层都错**：parser 丢上界、`ast_to_hir`
+把 triplet 转成 `None`、`lowering` 把界对当成单个 extent。修完生成的是
+`v.resize(nrow2 + 1 - nrow1)` + `v.set_lbound(0, nrow1)`（修前是
+`resize(0)`、下界恒为 1）。MYSTRAN 以变量上界走到这条路径
+（`ALLOCATE(LOGICAL_VEC(NROW1:NROW2),STAT=IERR)`）。
+
+### D-2 验证器遍历缺口 — `23b01ca1`
+
+`_validate_labels` 递归进 Compound/For/If/Switch 却没有 `CppWhile`，
+DO WHILE 体里的孤儿 goto 静默不报 V001。用类型枚举查出审计**没报**的三个
+（`CppForallStmt` / `CppWhereStmt` / `CppLambda`），并把两处实现合并到单一权威
+`_stmt_child_bodies`。
+
+### C-6 泛型接口调用原样发射 — `f5005d9e`（红 `0b629029`）
+
+```
+interface gen
+  module procedure gi
+end interface
+k = gen(j) + 1
+```
+
+gfortran 把它解析成 `__gm_MOD_gi`（`nm -u` 实测），我们发射 `gen(j)` ——
+**一个根本不存在的符号**，`error: 'gen' was not declared in this scope`。
+
+一条报告背后是**四个独立缺陷**，每个都在新夹具里可见：
+
+1. `GenericInterfaceResolvePass` 只走 `stmt` 自身、`stmt.value`（且只有 value
+   **就是**那个调用时）和 I/O list。`gen(j) + 1` 把调用放在赋值的 `left`
+   子树里，于是永远不被改写。**这正是 C-1 round-20 修复漏掉的另一半**：
+   那次补齐了 `hir_utils` 里 call *扫描器* 的属性表，却把这个*改写器*留在
+   后面 —— 正是铁律 #8 禁止的重复权威。列表现在只存在一处
+   （`HIR_EXPR_CHILD_ATTRS` / `HIR_EXPR_ITEM_ATTRS`），两半都读它。
+2. `ctx.interface_map` 把每个单元的 INTERFACE 块并成一张平表，A 单元可以
+   解析到 B 单元的泛型接口。现在一个单元只看到自己树里的块 + 它 USE 的模块的块，
+   具体过程表同样收窄。
+3. 定义在**另一个文件**里的具体过程不在 `contained_index` 里，拿不到签名，
+   于是什么都不匹配。现在当没有任何候选有可达签名时，`module_proc_map`
+   （过程 → 所属模块，来自原生模块源码）证明那唯一的名字**就是**模块过程 ——
+   一个名字是无歧义的。两个及以上则不动它：猜会静默绑错过程。
+4. `ExprTypeResolutionPass` 把改写后的调用留成无类型：改写发生在
+   SymbolCollectorPass **之后**，新名字没有符号，H008 于是在 lowering 前中止转换。
+   解析后的名字所指的正是调用方直接写出来时会指的那个过程，因此现在走
+   与直接调用相同的默认隐式规则。
+
+**范围**：MYSTRAN 与 NASTRAN-95 语料里 `MODULE PROCEDURE` 出现 **0 次**，
+两个语料都无法触及这些路径；已转换语料里唯一的出现是 lapack 的
+`la_xisnan.F90`。夹具转换 `consumer.f90` + `gm_m.f90`，接口块、具体过程、
+调用方都在 C++ 侧。
+
+### C-5 COMMON 元素尺寸兜底 4 — `02653b76`（ASan 证实 global-buffer-overflow）
+
+`_elem_byte_size` 从已解析的 C++ 类型推等价变量的字节步长，兜底是
+`return 4`（INTEGER 宽度）。守住这个兜底的 CHARACTER 分支写的是：
+
+```python
+if hasattr(t, 'length') and t.length and t.length > 0:
+    return t.length
+```
+
+`CppStringType` 用 `length` 承载长度，而管线用**非正数**标记「长度未知」：
+`-1` 是假定长度标记（`CHARACTER(LEN=*)` 哑元与延迟长度结果 ——
+`char_len_resolution` 正是为它们写 `CppStringType(length=-1)`），`0` 是运行时
+才定的长度。两者都不是 `> 0`，于是双双掉到 `4`：每个覆盖这类变量的
+EQUIVALENCE 别名拿到四倍于另一视图的元素宽度步长，别名走出缓冲区。
+
+改为显式判类型而非 duck-type `length`：已知长度取 `length` 字节，否则取
+**1 字节**（`fstring_dyn` 对步长的贡献就是 1，其载荷在堆上）。没有可用
+`size` 的非 CHARACTER 类型仍然拿 4 字节兜底，不变。
+
+### 待办（本轮剩余 🔴）
+
+**C-2**（CHARACTER 隐藏长度槽）、**C-3**（`module_proc_map` 由 set 迭代序决定 →
+同一构建两次运行可能链接到不同的子程序，**确定性**问题）、**C-4**（无界向上
+递归扫描文件系统 → 静默挂死）、**D-1**（`_diag` 无源位置）。
+
+C-4 在本次会话被完整复现并取到栈：deck 放在 `/tmp` 下时 tier-2 原生模块索引
+会走 `os.path.dirname(unit_dir)`，即以 `/tmp` 为根向下遍历 —— 实测该树下有
+**244,131 个 Fortran 文件**，于是 `transpile` 无限期地 lex 且不产出任何 `.cpp`。
+```
+module_use_pass.py:1198 _index_native_sources   (lexing)
+module_use_pass.py:724  _collect_external_module_vars
+```

@@ -1923,3 +1923,55 @@ driver 检查首尾元素。修法是在 `fortran_array` 上补 `set_lbound`,按
 
 验证两条:新夹具 PASS,且**原先失败的那个 MYSTRAN 翻译单元**
 (`g++ -fsyntax-only` 跑生成 overlay)rc=0。
+
+### C-3 复核:审计的描述不成立,但真因可用合法 Fortran 复现
+
+> 我把这一节写在此处时**修复尚未落地** —— 夹具已写好待提交,但
+> 门禁正在运行(本会话的铁律:门禁运行中不碰树)。下面记录的是**已实测**
+> 的部分,不是计划。
+
+审计的描述是「同名跨模块过程 → `module_proc_map` 由 set 迭代序决定 →
+可能链接到不同子程序」。复核时先验证**可达性**,结果与描述不符:
+
+**裸调用不成立。** 两个模块都导出 `shared`、调用方两个都裸 USE 时,
+`k = shared(x)` 是**非法 Fortran**,gfortran 直接拒绝:
+
+```
+Error: Name 'shared' at (1) is an ambiguous reference to 'shared' from module 'a_m'
+```
+
+所以「同一调用点解析到两个候选」这种形状**不存在**。
+
+**但重命名导入成立。** F2018 11.2.2 要求两个都导入时必须重命名至少一个,
+于是下面这段是**合法**的,且两个调用点都在同一单元里:
+
+```fortran
+use a_m, only: shared_a => shared
+use b_m, only: shared_b => shared
+k  = shared_a(x)      ! gfortran: __a_m_MOD_shared
+k2 = shared_b(x)      ! gfortran: __b_m_MOD_shared   (nm -u 实证)
+```
+
+实测 deepf2c 的输出:
+
+```
+k  = F2C_ABI_MODULE(b_m, shared)(f2c_arg(x));
+k2 = F2C_ABI_MODULE(b_m, shared)(f2c_arg(x));
+```
+
+**两处都错**,而且**两处永远是同一个模块** —— 不只是「可能不同」。
+跨 `PYTHONHASHSEED` 跑 6 次:`b, a, a, a, b, a` —— 确认非确定性,
+且 `a` 的那几次里 `shared_a` 对、`shared_b` 错,反之亦然。**没有任何一次运行
+是两个都对**。
+
+根因在 `_collect_external_module_vars` 的收尾循环:
+
+```python
+for mname in external_names:     # external_names 是 SET comprehension
+    all_procs.update(procs)      # name -> module,后写者胜
+```
+
+`module_proc_map` 按构造就是多对一,set 迭代序决定谁活下来。
+修法方向:按 `(本地名, 单元)` 建键,让别名承担消歧;别名→模块的绑定必须
+在扫描 USE 的地方(`_scan_hir_use` 已经算出 `rename_updates`)记录,
+不在 lowering 里重新推导。

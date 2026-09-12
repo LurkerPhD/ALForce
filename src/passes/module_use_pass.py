@@ -755,6 +755,12 @@ class ModuleUsePass(Pass):
                     if self._use_imports_name(use, pname):
                         procs.setdefault(pname, owner)
             self._resolve_char_lengths(exports)
+            # A MODULE-SCOPE declaration may carry a USE-imported kind
+            # selector (REAL(dp)); resolve it against the assembled export
+            # set exactly as the members below are.  Ordering matters: the
+            # selector's own value must be resolvable first, and
+            # ``_resolve_char_lengths`` above may have just supplied it.
+            self._resolve_module_var_kinds(exports, flags)
             # A derived-type member may use a USE-imported kind selector
             # (REAL(DOUBLE)); the single-file scanner cannot fold it, but the
             # assembled export set can — the native-module analogue of
@@ -852,6 +858,64 @@ class ModuleUsePass(Pass):
                 info["cpp_type"] = ModuleUsePass._with_char_len(
                     info["cpp_type"], new_len)
                 info["length_name"] = ""  # resolved — clear the marker
+                changed = True
+
+    @staticmethod
+    def _resolve_module_var_kinds(exports: Dict[str, Any], flags) -> None:
+        """Rewrite ``cpp_type`` of MODULE-SCOPE variables whose kind selector
+        is a symbol.
+
+        A native module may declare ``REAL(dp) :: x`` where ``dp`` is a
+        PARAMETER imported via USE from another module.  The single-file
+        scanner (``_scan_module_file``) cannot see ``dp``, so it maps the
+        declaration with the default width; here the full export set is
+        assembled, so the selector resolves to the target PARAMETER's
+        ``init_value`` — the same authority ``_resolve_struct_kinds`` uses for
+        derived-type MEMBERS, and the same shape as ``_resolve_char_lengths``
+        for CHARACTER lengths (the native-module analogue of
+        ``KindResolutionPass``).
+
+        Without this, a module-scope declaration kept the default width while
+        a member was resolved correctly — the divergence
+        ``gap_native_module_scope_kind`` pins, which is invisible in exactly
+        the configurations where the default happens to match the selector.
+        """
+        from src.type_mapping import fortran_to_cpp_type
+        from src.ast_nodes import FortranType
+        # Iterate: a selector may itself be defined in terms of another.
+        changed = True
+        while changed:
+            changed = False
+            for info in exports.values():
+                kname = info.get("kind_name") or ""
+                if not kname:
+                    continue
+                target = exports.get(kname)
+                if target is None:
+                    continue          # not visible here — leave unresolved
+                init = target.get("init_value")
+                try:
+                    kind = int(init) if init is not None else None
+                except (ValueError, TypeError):
+                    kind = None
+                if not kind:
+                    continue
+                var_type = info.get("_var_type") or ""
+                if not var_type:
+                    continue
+                try:
+                    new_type = fortran_to_cpp_type(
+                        FortranType.from_decl(
+                            var_type, kind, info.get("_length", 0),
+                            info.get("_dims") or [],
+                            deferred=bool(info.get("_deferred", False))),
+                        flags)
+                except Exception:
+                    continue
+                if new_type is None:
+                    continue
+                info["cpp_type"] = new_type
+                info["kind_name"] = ""   # resolved — clear the marker
                 changed = True
 
     @staticmethod
@@ -1284,6 +1348,24 @@ class ModuleUsePass(Pass):
                     length_name = (getattr(stmt, 'length_name', '') or '').lower()
                     vars_[vname] = {
                         "cpp_type": cpp_type,
+                        # A kind selector that is a SYMBOL the single-file
+                        # scanner cannot fold (``REAL(dp)`` with ``dp``
+                        # USE-imported).  Carried forward exactly like
+                        # ``length_name`` below: the caller assembles the
+                        # transitive export set and resolves it there — the
+                        # native-module analogue of KindResolutionPass.
+                        # Without this a MODULE-SCOPE declaration silently
+                        # keeps the default width while a derived-type MEMBER
+                        # is resolved, which is the D1 divergence
+                        # (gap_native_module_scope_kind).
+                        "kind_name": (getattr(stmt, 'kind_name', '') or '').lower(),
+                        # Raw inputs the resolver replays once the selector
+                        # resolves — the module-scope analogue of the member
+                        # fields ``_ast_struct_kinds`` carries.
+                        "_var_type": var_type,
+                        "_length": getattr(stmt, 'length', 0) or 0,
+                        "_dims": dims,
+                        "_deferred": bool(getattr(stmt, 'length_deferred', False)),
                         "is_parameter": is_param,
                         "init_value": init_str,
                         "lit_type": lit_type,

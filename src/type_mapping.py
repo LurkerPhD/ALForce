@@ -831,7 +831,27 @@ def _map_array_type(ft: FortranType, flags: TypeMappingFlags) -> CppArrayType:
                         lower_bounds=lower_bounds)
 
 
-def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
+def _fold_bound(bound, resolve_bound):
+    """Fold one dimension bound through *resolve_bound* when it is a symbol.
+
+    A numeric bound passes through untouched; a symbolic one (``"n"``) is
+    offered to the caller's resolver, which returns an int when the symbol is
+    a PARAMETER with a known value.  Unresolvable symbols are returned as-is
+    so the caller keeps its previous (symbolic) behaviour.
+    """
+    if isinstance(bound, dict):
+        bound = bound.get('value', bound)
+    if isinstance(bound, (int, float)):
+        return int(bound)
+    if resolve_bound is None:
+        return bound
+    name = str(bound).strip()
+    value = resolve_bound(name)
+    return value if value is not None else bound
+
+
+def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None,
+                                      resolve_bound=None):
     """Map one derived-type member to a ``CppStructMember``.
 
     ``member`` exposes the fields shared by ``TypeMember`` (AST, from the
@@ -841,6 +861,14 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
     type-mapping authority instead of being duplicated in ``TypeDeclPass``
     (converted modules) and ``ModuleUsePass`` (external modules whose
     derived-type definition stays native Fortran).
+
+    ``resolve_bound(name)`` folds a symbolic bound to its integer value.  It
+    is optional because this function has no symbol table: a caller that has
+    one (``TypeDeclPass`` via ``ctx``, ``ModuleUsePass`` via its export set)
+    passes a resolver so ``real :: a(1:n)`` emits ``a[4]`` for a PARAMETER
+    ``n``.  Returning ``None`` keeps the symbolic form, which is only usable
+    when the name is in scope at the declaration site — for a struct emitted
+    into a header it usually is not.
 
     The member name is lower-cased on output so a native-Fortran ``TYPE``
     block and a converted ``TYPE`` block emit byte-identical ``struct`` field
@@ -858,14 +886,41 @@ def derived_type_member_to_cpp_member(member, flags: TypeMappingFlags = None):
         ft = FortranType.from_decl(member.var_type, member.kind, member.char_len)
         cpp_elem = fortran_to_cpp_type(ft, flags)
 
+    # Extents, built the same way as the non-member array path above: the
+    # shape is the bound *difference plus one* (F2018 8.5.8.3), and a bound
+    # may be a SYMBOL rather than a number — `a(1:n)` with `n` an INTEGER,
+    # PARAMETER parses to `[1, "n"]`.  Folding only numeric bounds left
+    # `extents` empty for a symbolic one, which silently degraded the member
+    # to a SCALAR while the use site kept emitting `v.a(i)` (F14).  Mirroring
+    # the sibling path keeps one rule for both: a literal stays a literal, and
+    # a symbol is emitted as the arithmetic expression textually (the emitter
+    # renders the folded constant, and the constant's value lives in the
+    # symbol table).
     extents: List[str] = []
     for d in (member.dimension or []):
         if isinstance(d, list) and len(d) >= 2:
             lo, hi = d[0], d[-1]
+            if isinstance(lo, dict):
+                lo = lo.get('value', lo)
+            if isinstance(hi, dict):
+                hi = hi.get('value', hi)
             if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
                 extents.append(str(int(hi) - int(lo) + 1))
+            else:
+                lo_sym = _fold_bound(lo, resolve_bound)
+                hi_sym = _fold_bound(hi, resolve_bound)
+                if isinstance(lo_sym, int) and isinstance(hi_sym, int):
+                    extents.append(str(hi_sym - lo_sym + 1))
+                else:
+                    lo_str = str(lo_sym).strip().lower()
+                    hi_str = str(hi_sym).strip().lower()
+                    # A default lower bound of 1 makes the extent the plain
+                    # upper bound (hi - 1 + 1 = hi), matching the sibling path.
+                    extents.append(hi_str if lo_str == "1"
+                                   else f"({hi_str})-({lo_str})+1")
         elif isinstance(d, list) and len(d) == 1:
-            extents.append(str(d[0]))
+            folded = _fold_bound(d[0], resolve_bound)
+            extents.append(str(folded).strip().lower())
         elif isinstance(d, (int, float)):
             extents.append(str(int(d)))
 

@@ -69,7 +69,7 @@ class TypeDeclPass(Pass):
 
             # Collect STRUCTURE/TYPE definitions per file
             file_structs = self._collect_hir_structs(hu, flags,
-                                                     abi_struct_names)
+                                                     abi_struct_names, ctx)
             if file_structs:
                 fid = hu.file_id
                 if fid not in all_struct_defs:
@@ -211,7 +211,8 @@ class TypeDeclPass(Pass):
             declared[vname] = new_type
 
     def _collect_hir_structs(self, hu, flags: TypeMappingFlags,
-                             abi_struct_names: Set[str]) -> List[CppStructDef]:
+                             abi_struct_names: Set[str],
+                             ctx=None) -> List[CppStructDef]:
         """Scan a HIR unit for Structure/Type definitions and produce CppStructDef nodes.
 
         ``abi_struct_names`` are structs typed by module-level variables
@@ -231,16 +232,64 @@ class TypeDeclPass(Pass):
                                           real_width=flags.real_width,
                                           compiler=flags.compiler,
                                           mixed_build=True)
+            # A member bound may be a PARAMETER symbol (`real :: a(1:n)`),
+            # which must fold to its value here: the struct is emitted into a
+            # header where `n` is not in scope (F14).
+            resolve_bound = self._bound_resolver(ctx)
             members = [
-                derived_type_member_to_cpp_member(m, sflags)
+                derived_type_member_to_cpp_member(m, sflags, resolve_bound)
                 for m in stmt.members
             ]
             result.append(CppStructDef(name=stmt.name, members=members))
 
         for child in getattr(hu, 'contains', []):
             result.extend(self._collect_hir_structs(child, flags,
-                                                    abi_struct_names))
+                                                    abi_struct_names, ctx))
         return result
+
+    @staticmethod
+    def _fold_int(value, gs=None):
+        """Fold a PARAMETER's ``init_value`` to an int, or None.
+
+        ``init_value`` is an HIR expression (usually ``HirLiteral``), not a
+        Python scalar, so the constant-folding authority is consulted rather
+        than poking at the node — the same path kind/length resolution uses.
+        """
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        try:
+            from src.hir.const_expr import eval_kind_constant
+            got = eval_kind_constant(value, gs)
+            return got if isinstance(got, int) and not isinstance(got, bool) \
+                else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _bound_resolver(ctx):
+        """Fold a symbolic dimension bound to its integer value.
+
+        Looks the name up in ``ctx.global_symbols`` and accepts only an
+        INTEGER PARAMETER with a known numeric value — the same restriction
+        the rest of the pipeline applies to specification expressions
+        (F2018 8.5.8.2).  Returns ``None`` for anything else so the member
+        mapper keeps its previous behaviour rather than inventing a value.
+        """
+        if ctx is None:
+            return None
+        gs = getattr(ctx, 'global_symbols', None)
+        if gs is None:
+            return None
+
+        def resolve(name: str):
+            sym = gs.get(str(name).strip().lower())
+            if sym is None or not getattr(sym, 'is_parameter', False):
+                return None
+            return TypeDeclPass._fold_int(getattr(sym, 'init_value', None), gs)
+
+        return resolve
 
     def _module_var_struct_names(self, ctx) -> Set[str]:
         """Struct names a module-level variable is typed by (cross-unit shared).

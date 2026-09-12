@@ -2335,13 +2335,13 @@ inline read_builder read(int unit, const f2c::arr<E, N>& fmt_arr) {
     // below; a Fortran READ statement's format does not nest.
     static thread_local std::string buf;
     buf.clear();
-    // 1-based, like Fortran and like arr's own operator(): `frmt(1)` is the
-    // first element.  Iterating from 0 read past the end and skipped the
-    // first constant.
+    // operator[] is the 0-based flat accessor (operator() is the 1-based
+    // Fortran one); the WRITE-side decoder uses it the same way.  Using the
+    // 1-based form here skipped the last element and read one past the end.
     int cap = fmt_arr.capacity();
-    for (int ai = 1; ai <= cap; ++ai) {
+    for (int ai = 0; ai < cap; ++ai) {
         unsigned char raw[sizeof(E)];
-        E e = fmt_arr(ai);
+        E e = fmt_arr[ai];
         std::memcpy(raw, &e, sizeof(E));
         int nc = 0;
         while (nc < static_cast<int>(sizeof(E)) && raw[nc] != '\0' && raw[nc] != ' ')

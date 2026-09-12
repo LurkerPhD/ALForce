@@ -24,7 +24,7 @@ from src.hir.nodes import HirSubstringRef
 from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
-from src.abi.names import F2C_INTEGER_CTOR
+from src.abi.names import default_int_type_name
 
 
 # ── Sentinel ──────────────────────────────────────────────────────
@@ -606,7 +606,7 @@ def _lower_elemental_call(name: str, stmt, ctx: LowerContext) -> Optional[List[C
     # is a lazy implied-DO (it only executes when consumed by for_each),
     # so emit a plain for loop over the element indices instead.
     return [CppFor(
-        init=f"{F2C_INTEGER_CTOR} _i = 1",
+        init=f"{default_int_type_name(ctx.int_width)} _i = 1",
         cond_obj=CppBinaryOp(
             left=CppVariableRef(name="_i"),
             op=" <= ",

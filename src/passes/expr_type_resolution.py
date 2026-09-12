@@ -41,7 +41,7 @@ from src.cpp_ir.cpp_types import (
     CppNamedType, is_void_cpp_type,
 )
 from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
-                           F2C_DOUBLE_CTOR, F2C_LOGICAL_CTOR,
+                           F2C_DOUBLE_CTOR, F2C_REAL_NAME, F2C_LOGICAL_CTOR,
                            complex_ctor_name)
 from src.type_mapping import TypeMappingFlags, double_precision_size, int_type_name
 from src.cpp_ir.cpp_types import is_integer_cpp_type, is_float_cpp_type, \
@@ -366,7 +366,7 @@ class ExprTypeResolutionPass(Pass):
                 return CppFundamentalType(F2C_INTEGER_CTOR, iw)
             if lt in ("REAL", "DOUBLE"):
                 return CppFundamentalType(
-                    F2C_DOUBLE_CTOR if lt == "DOUBLE" else F2C_REAL_CTOR,
+                    F2C_DOUBLE_CTOR if lt == "DOUBLE" else F2C_REAL_NAME,
                     rw)
         if isinstance(expr, (HirBinaryOp, HirUnaryOp)):
             for child in (getattr(expr, 'left', None), getattr(expr, 'right', None),

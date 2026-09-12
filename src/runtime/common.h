@@ -93,12 +93,16 @@ struct iostat_var {
 
     // The value's type is whatever the CALLER computed in (f2c_i4, f2c_i8,
     // or a plain int); the WIDTH to store through comes from the bound
-    // variable's own size, so an 8-byte IOSTAT target is written correctly.
+    // variable's own size.  The 8-byte case is first: f2c_i4 IS int32_t, so
+    // testing it before the 64-bit size would shadow an IOSTAT target under
+    // -i8 (whose variable is f2c_i8 and whose size is 8) and silently store
+    // NOTHING — the target kept its initial value, which read as "IOSTAT
+    // always 0" (open_status, write_iostat, read_iostat_* under -i8).
     template<typename V>
     void assign(V val) {
         if (!ptr) return;
-        if (elem_size == sizeof(f2c_i4)) {
-            *static_cast<f2c_i4*>(ptr) = static_cast<f2c_i4>(val);
+        if (elem_size == sizeof(int64_t)) {
+            *static_cast<int64_t*>(ptr) = static_cast<int64_t>(val);
         } else if (elem_size == sizeof(int32_t)) {
             *static_cast<int32_t*>(ptr) = static_cast<int32_t>(val);
         } else if (elem_size == sizeof(int16_t)) {

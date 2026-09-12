@@ -1099,7 +1099,8 @@ def _emit_type_str(cpp_type: CppType) -> str:
 # Array reference
 # ═══════════════════════════════════════════════════════════════════
 
-def _lower_array_slice(expr: HirArrayRef, sym: HirSymbol, ctx: LowerContext,
+def _lower_array_slice(expr: HirArrayRef, sym: Optional[HirSymbol],
+                       ctx: LowerContext,
                        safe_name: str) -> CppExpression:
     """Lower a multi-dimensional slice: ``.slice({lo1, hi1}, {lo2, hi2})``.
 
@@ -1292,7 +1293,8 @@ def _flatten_adj(adj: list, extents: list) -> List[CppExpression]:
     return [CppLiteral(value=flat)]
 
 
-def _lower_cstyle_ref(name: str, indices: List[CppExpression], sym: HirSymbol,
+def _lower_cstyle_ref(name: str, indices: List[CppExpression],
+                      sym: Optional[HirSymbol],
                       ctx: LowerContext, safe_name: str,
                       is_param: bool) -> Optional[CppExpression]:
     """Lower array access via C-style ``[]`` subscript.
@@ -1393,7 +1395,7 @@ def _arr_extents_constant_nonzero(cat: Any) -> bool:
     return True
 
 
-def _use_cstyle_subscript(sym: HirSymbol, is_param: bool,
+def _use_cstyle_subscript(sym: Optional[HirSymbol], is_param: bool,
                           name: Optional[str] = None,
                           ctx: Optional[LowerContext] = None) -> bool:
     """True when C-style ``[]`` subscripting applies to this variable.
@@ -1490,7 +1492,7 @@ def _param_view_data_ok(cat: Any, indices: list) -> bool:
     return True
 
 
-def _lower_cstyle_param(safe_name: str, sym: HirSymbol,
+def _lower_cstyle_param(safe_name: str, sym: Optional[HirSymbol],
                         indices: List[CppExpression], adj_indices: list,
                         is_assumed_ptr: bool, param_is_arr: bool,
                         param_extents: list) -> CppExpression:
@@ -1618,12 +1620,13 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
     safe_name = sym.cpp_name if sym and sym.cpp_name else _safe_array_name(name)
 
     if has_range:
-        # A ranged subscript is only ever well-formed on a declared array, so
-        # the symbol table must resolve one; the unresolved case is handled
-        # below by the bare-name fallback (a scalar symbol here would be a
-        # malformed reference, not a section).  Stated locally rather than
-        # annotated away so the narrowed type is checked.
-        assert sym is not None, "array section on an unresolved name"
+        # ``sym`` may legitimately be None here: a USE-imported array from a
+        # module that stays native Fortran has no entry in this unit's symbol
+        # table — it is resolved through the ``external_module_use`` authority
+        # inside ``_lower_array_slice`` (which is why that function guards
+        # every one of its ``sym`` reads).  An assert added here made that
+        # whole path unreachable and killed conversion outright
+        # (gap_module_row_slice_assign_1d, all four configs).
         return _lower_array_slice(expr, sym, ctx, safe_name)
 
     # Scalar indices
@@ -1680,7 +1683,12 @@ def _lower_array_ref(expr: HirArrayRef, ctx: LowerContext) -> CppExpression:
                     args=[CppVariableRef(name=safe_name)] + indices,
                 )
 
-    assert sym is not None, "array subscript on an unresolved name"
+    # ``sym`` may legitimately be None: a USE-imported array from a module
+    # that stays native Fortran has no entry in this unit's symbol table (it
+    # is resolved through the ``external_module_use`` authority earlier in
+    # this function).  ``_lower_cstyle_ref`` accepts Optional and guards every
+    # read, so an assert here only removed a working path — it broke
+    # conversion outright for gap_contains_host_local_common.
     cstyle = _lower_cstyle_ref(name, indices, sym, ctx, safe_name, is_param)
     if cstyle is not None:
         return cstyle

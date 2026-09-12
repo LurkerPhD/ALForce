@@ -588,12 +588,17 @@ def _lower_strided_ctor_write_1d(stmt: HirAssignment, ctx: LowerContext, sym: An
     never emit wrong code.
     """
     from src.cpp_ir.cpp_types import CppArrayType as _CAT
-    from src.cpp_ir.expressions import CppInitializerList as _CIL
-    from src.hir.nodes import HirImpliedDo
+    from src.hir.nodes import HirArrayConstructor as _HAC, HirImpliedDo
     _ct = getattr(sym, 'cpp_type', None) if sym is not None else None
     if not isinstance(_ct, _CAT) or not _ct.extents or len(_ct.extents) != 1:
         return None   # not a 1-D owning arr → caller falls to contiguous emit
-    if not isinstance(stmt.value, _CIL):
+    # ``stmt.value`` is a HIR expression here, so the constructor test must be
+    # the HIR node.  An earlier version tested ``CppInitializerList`` — the
+    # CPPIR class — which no HIR value ever is, making the guard always true
+    # and turning this whole strided-write path into dead code
+    # (slice_1d_ctor_strided: silently fell through to the contiguous emit,
+    # ignoring the step).
+    if not isinstance(stmt.value, _HAC):
         return None   # caller routes only array constructors here
     if sym is not None and (sym.is_common or sym.is_equivalence
                             or sym.is_dummy or sym.is_allocatable
@@ -1240,6 +1245,15 @@ def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], in
     callers use the result as a statement list, never as a None sentinel).
     """
     result_loop: List[CppStatement] = []
+    # The body of the NEXT loop out.  Starts as the caller's statement list,
+    # because the FIRST iteration (the innermost loop) must contain it.
+    # This replaced a ``result_loop is None`` sentinel test: an earlier
+    # type-driven edit initialized ``result_loop`` to ``[]`` instead of
+    # ``None``, so the sentinel was never true again and the innermost loop
+    # got an EMPTY body — silently dropping the assignment for every
+    # multi-range section write (slice_whole_array_rhs: ``X(1:5,1:5) = A``
+    # emitted an empty loop nest, leaving X unassigned).
+    body: List[CppStatement] = inner_body
     for loop_var, lo_s, hi_s, step_s, _ in reversed(loop_vars):
         # step_s is None for the default stride 1 (set structurally at the
         # append site) — emit ++; otherwise += step.  The loop CONDITION must
@@ -1256,9 +1270,9 @@ def _nest_slice_loops(loop_vars: List[tuple], inner_body: List[CppStatement], in
             init=f"{default_int_type_name(int_width)} {loop_var} = {lo_s}",
             cond_obj=_section_step_cond(loop_var, hi_s, step_s),
             incr=incr,
-            body=inner_body if result_loop is None else result_loop)
+            body=body)
         result_loop = [loop]
-        inner_body = result_loop
+        body = result_loop
     return result_loop
 
 

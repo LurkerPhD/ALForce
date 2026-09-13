@@ -2926,3 +2926,37 @@ out/m.cpp:37:42: error: 'add' was not declared in this scope
 条目 → 泛型解析候选集变大,需全量 e2e + 生成树 diff 复核。
 
 **两条(O1/O3)都先写红测试再改** —— 本轮的既定流程。
+
+### O2 结案:指针数组 + 数组 intrinsic → 无匹配重载(🔴 构建失败)
+
+`f2c::ptr_array<T>`(`src/runtime/f2c_ptr_array.h`)是 POINTER 数组的运行时类,
+而 `array_intrinsics_v2.h` 的数组 intrinsic **只对 `f2c::arr<T,N>` 有重载**
+(`sum` 在 `:20`、`shape` 等)。实测最小复现:
+
+```fortran
+integer, pointer :: a(:)
+integer, target  :: t(3) = [10, 20, 30]
+a => t
+s = sum(a)
+```
+
+gfortran 参考:`sum=60` ✓。转换侧 `Generated 1 file(s), 0 error(s)`,产物
+`out/p.cpp` 形状**正确**(`f2c::ptr_array<f2c_i4> a;` / `a.bind_to(t);` /
+`s = f2c::sum(a);`),但编译:
+
+```
+out/p.cpp:18:17: error: no matching function for call to 'sum(f2c::ptr_array<int>&)'
+  candidate: template<class T, int N> T f2c::sum(const arr<T, N>&)
+```
+
+⇒ **转换器正确、运行时头缺重载**。注意 `common.h:835` 的注释已经把
+`f2c_ptr_array` 与 `f2c::arr`、`slice_proxy` 并列为"暴露 `data()` 的数组视图",
+且 trait `f2c_has_data_ptr`(`:838-843`)**确实认得出 `ptr_array`** ——
+即运行时**知道**它是数组,只是 intrinsics 没跟上。修法:**给数组 intrinsic 加
+`ptr_array` 重载**(或按 `f2c_has_data_ptr` 收一个通用模板)。
+
+**可达性**:MYSTRAN/NASTRAN 两语料 **0 个 POINTER 声明**(9 处 `pointer` 命中
+全是注释/FORMAT 文本),所以现有语料测不到;但这是合法且常见的 F90 用法,
+外部输入可触发。**属运行时头改动 ⇒ 必须重测性能**(头一变,全体 TU 布局重排)。
+
+**O1/O2/O3 三条都先写红测试再改** —— 本轮的既定流程。

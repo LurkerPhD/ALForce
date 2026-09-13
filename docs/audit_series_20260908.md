@@ -2067,3 +2067,102 @@ array-as-call 分支用的同一张),而且要**两种拼写都查** —— USE 
 **另一处我该记的错**:中途我用 `g++ -fsyntax-only ... | head` 后读 `$?`
 判"编译通过" —— 那测的是 `head` 的退出码,不是 `g++` 的。真正的 rc 是 1。
 **验证必须是验证本身**,不是它的管道。
+
+
+---
+
+## Round 20 续 — C-2 / D-1 收口
+
+### C-2 审计的描述是症状,真因是遍历权威分裂
+
+审计报的是「CHARACTER 隐藏长度槽漏算」。我先按规矩复现,得到的是更宽的
+事实 —— **同一次调用,换个容器就少一个 ABI 槽位**:
+
+```fortran
+      CHARACTER*4 C
+      C = 'ab'
+      X = FF(C)          ! X = FF(C):  f2c_r4 F2C_ABI_PROC(ff)(void*, void*);
+      PRINT *, FF(C)     ! PRINT 列表: f2c_r4 F2C_ABI_PROC(ff)(void*);
+```
+
+两者同在一个文件里时,生成文件**编译不过**:
+
+```
+error: too many arguments to function 'f2c_r4 ff_(void*)'
+```
+
+根因不是 CHARACTER,是**两份各自手写的子表达式属性表**:
+`src/hir/call_counts._scan`(决定 callee 声明槽位数)与
+`CallABIClassifierPass._classify_stmt`(决定 CHARACTER 实参要不要隐藏长度槽)
+都漏了 `io_list` / `fmt_expr` / `file_expr`。这正是 round-20 上一条(C-6)的
+同一机制:修好了 `hir_utils` 里那一份,兄弟 walker 留在原地。
+
+**比编译失败更坏的是另一种形态**:当 I/O 列表是**唯一**调用点时,计数缩到与
+它一致,构建**成功**,于是 callee 去读调用方根本没压入的长度槽 —— 静默,
+而不是报错。所以修复必须同时覆盖计数与分类两条路。
+
+修法不是往两张表里各补三个名字,而是把权威**上移到 HIR 层**
+(`src/hir/nodes.py`,紧挨它所描述的 dataclass),`hir_utils` 改为再导出,
+两个 walker 都读它。再加一条**反射式守卫**
+(`tests/unit/test_hir_child_attr_completeness.py`):从 dataclass 反推「哪些字段
+持有子节点」,新增子字段而没登记就**红**。这条守卫当场抓出两个真东西:
+`base` 是个**已不存在的字段名**(陈旧条目 = 死重,还会让完整性检查以错误的
+理由通过),以及 `HirUnit.params/entries/contains` 需要显式声明其覆盖方式。
+
+- 红测试:`tests/unit/test_hir_io_list_traversal.py`(5 红 / 1 绿)
+- 守卫:`tests/unit/test_hir_child_attr_completeness.py`
+- e2e 夹具:`tests/e2e_multi/gap_io_list_call_hidden_len/`
+  (`stubs.f` 留在转化之外,IFUN 保持未定义,被测的正是 fallback 声明)
+
+### D-1 `_diag` 无源位置 —— 信息一直都在,只是没人取
+
+`src/cpp_ir/validation._diag` 构造 `Diagnostic.error(code, message)`,不传
+location,于是每个 V00n 都渲染成 `<unknown>: error[V004]: ...` —— 一个**没有
+地址的错误码**,而 `Diagnostic.render_with_source` 的 `^` 标注永远不可能触发
+(它在 `location.line` 为 0 时直接返回)。
+
+位置信息**一直是齐的**:`CppStatement.source_loc` 在 lowering 时从 HIR 语句
+盖上(`src/lowering/stmt_hir.py`),`CppTranslationUnit.source_path` 给出文件。
+兄弟 pass `callee_signature_pass` 早就在用
+`location=getattr(stmt, 'source_loc', None)` —— 所以这是一个**调用点**的缺口,
+不是能力缺失。
+
+现在的行为:V004/V001 指向具体行(V004 是最可能在真实项目上触发的一条),
+V002/V003/V005 至少给出**文件名**;什么都没有时仍退回共享的
+unknown-location 单例,绝不编造位置。
+
+- 测试:`tests/unit/test_cpp_validation_location.py`(11 条)
+
+### 我自己的一次纪律失误(记在这里)
+
+C-2 修完启动全量 e2e **之后**,我又为 D-1 改了 `src/cpp_ir/validation.py` ——
+结果不可归因。更糟的是我在 e2e 运行中又起了一次带 `--filter` 的
+`test.py run`,它在 `purge_build_dirs` 里**把正在跑的 e2e 的构建目录删掉了**,
+于是那一轮的结论(153 CONVERT_FAIL / 3 BUILD_FAIL / 3 DIFF)是**我自己造的**,
+不是回归 —— 判据是 `ctest_output.log` 里的
+`ninja: error: loading 'build.ninja': No such file or directory` 与
+`No tests were found!!!`,而不是任何转换器错误。两份产物都重跑取证后才下结论。
+
+教训与 `commit-before-running-regression` 是同一类:**门禁/e2e 运行期间不得
+再动工作树,也不得再起第二个同库运行器**。两处都已经写进记忆。
+
+### 夹具本身的一个 bug —— 而且它把「挂死」伪装成了「DIFF」
+
+新夹具第一次跑全量时,四个配置**全 DIFF**。计数、声明、调用点都已正确
+(`F2C_ABI_PROC(ifun)(void*, void*, void*)` 对 3 个实参),所以问题不在修复。
+单独跑两边: **C++ 正常输出,纯 Fortran 参考可执行文件挂死**,没有崩溃、
+没有任何输出。
+
+原因是我写的 stub 在函数里 `PRINT *`,而函数又在调用方的 `PRINT` 列表里 ——
+同一 unit 6 上的**递归 I/O**,F2018 12.6.2.2 明令禁止,gfortran 直接死锁。
+**标准禁止的用法,我却先怀疑转换器。**
+
+改成 stub 不算术、只回传 `K*100 + LEN(S)`,于是:
+- 参考输出 `R=704`,`LEN=4` —— 隐藏长度槽**按值**可观测,而不只是"槽存在";
+- 这也让夹具更严:槽少了或值错了都会 DIFF。
+
+顺手把这条纪律写进夹具注释:`stub 里不要做 I/O`。**新夹具第一次跑必须在纯
+Fortran 参考上单独验证过再进全量** —— 否则就会像我这次一样,把夹具的非法
+Fortran 记成转换器的 DIFF。
+
+修完:`test.py run --filter gap_io_list_call_hidden_len` → **4 PASS**。

@@ -1,0 +1,123 @@
+"""Generic MAX/MIN must pick the runtime helper by operand TYPE.
+
+Round-25 audit, finding F2 (🔴).  Fortran's ``MAX``/``MIN`` are generic: the
+result type follows the arguments.  deepf2c routes the name through a flat
+``name -> runtime name`` table::
+
+    "MAX": "f2c::max_double",
+    "MIN": "f2c::min_double",
+
+with no type channel, so an INTEGER ``MAX(i, j)`` also becomes
+``f2c::max_double``.  Measured against gfortran::
+
+    I = 3; J = 7
+    WRITE(*,*) MAX(I, J)
+    gfortran  : 7
+    generated : 7.0000000000000000
+
+That is a silent wrong answer — list-directed output prints the whole double,
+so an integer result is written in real format.
+
+The corpus reaches it too.  ``WRITE_EDAT.f90`` declares::
+
+    CHARACTER(16*BYTE) :: EDAT_DESCR(0:MAX(2*LGUSERIN+LSUSERIN+6,25),METYPE)
+
+which emits ``f2c::max_double(...)`` as an ``f2c::arr`` extent.  There the
+truncation through the ``int`` constructor happens to land on the right size,
+so nothing failed — the defect was invisible in the one place it is live.
+
+The intent is already written down in ``expr_hir.py``::
+
+    The generic MAX/MIN intrinsics resolve to the double-returning runtime
+    functions WHEN ANY ARGUMENT IS DOUBLE
+
+— the table simply does not implement the qualifier.  These tests pin the
+behaviour the comment describes.
+
+Which variants exist matters: ``MAX0``/``MAX1``/``AMAX0``/``AMAX1``/``DMAX1``
+(and the MIN family) are the explicit-kind forms and stay as they are; only
+the bare generic ``MAX``/``MIN`` are type-directed.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+
+def _run(src: str, tmp_path: Path) -> str:
+    """Run the real pipeline and return the emitted C++."""
+    import subprocess
+    f = tmp_path / "u.f"
+    f.write_text(src)
+    out = tmp_path / "out"
+    r = subprocess.run(
+        [sys.executable,
+         str(Path(__file__).resolve().parents[2] / "scripts_v2" / "run_pipeline.py"),
+         str(f), "-o", str(out)],
+        capture_output=True, text=True, timeout=300)
+    cpp = list(out.glob("*.cpp"))
+    assert cpp, f"no .cpp emitted (rc={r.returncode})\n{r.stdout[-1500:]}"
+    return cpp[0].read_text()
+
+
+INTEGER_MAX = """\
+      PROGRAM GAPMAX_I
+      INTEGER I, J
+      I = 3
+      J = 7
+      WRITE(*,*) MAX(I, J)
+      END
+"""
+
+REAL_MAX = """\
+      PROGRAM GAPMAX_R
+      REAL X, Y
+      X = 3.0
+      Y = 7.0
+      WRITE(*,*) MAX(X, Y)
+      END
+"""
+
+DOUBLE_MAX = """\
+      PROGRAM GAPMAX_D
+      DOUBLE PRECISION X, Y
+      X = 3.0D0
+      Y = 7.0D0
+      WRITE(*,*) MAX(X, Y)
+      END
+"""
+
+
+def test_integer_max_does_not_use_the_double_helper(tmp_path):
+    """``MAX`` on INTEGER operands must not become ``f2c::max_double``.
+
+    Red before the fix: the emitted call is ``f2c::max_double(i, j)`` and
+    list-directed output prints ``7.0000000000000000`` where gfortran prints
+    ``7``.
+    """
+    cpp = _run(INTEGER_MAX, tmp_path)
+    assert "max_double" not in cpp, (
+        "an INTEGER MAX was lowered to the double-returning helper, so the "
+        f"result is written in real format:\n{cpp}")
+
+
+def test_double_max_still_uses_the_double_helper(tmp_path):
+    """Control: DOUBLE PRECISION operands keep the double helper.
+
+    ``f2c::max_double`` is correct here — the fix must be type-directed, not
+    a blanket switch to an int helper.
+    """
+    cpp = _run(DOUBLE_MAX, tmp_path)
+    assert "max_double" in cpp, (
+        f"a DOUBLE PRECISION MAX lost its double helper:\n{cpp}")
+
+
+def test_real_max_is_not_narrowed_to_integer(tmp_path):
+    """``REAL`` (r4) operands must not be narrowed to an integer helper."""
+    cpp = _run(REAL_MAX, tmp_path)
+    assert "max_double" not in cpp, (
+        f"a REAL MAX kept the r8 helper — check it did not become an int "
+        f"helper instead:\n{cpp}")

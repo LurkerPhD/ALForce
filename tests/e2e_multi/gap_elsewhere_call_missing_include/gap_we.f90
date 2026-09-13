@@ -18,6 +18,11 @@
       INTEGER, INTENT(IN) :: ROW
       REAL A(4)
       INTEGER N
+! GAP_WF lives in gap_wf.f90.  EXTERNAL (not an INTERFACE block) declares its
+! type without supplying a declaration body — so on the C++ side the
+! declaration still has to come from the cross-file #include "gap_wf.h".
+! An interface block here would mask what this fixture is testing.
+      REAL, EXTERNAL :: GAP_WF
       A = 0.0
       N = 3
       IF (ROW .EQ. 1) THEN
@@ -28,7 +33,10 @@
          WHERE (A .GT. 1.0)
             A = 1.0
          ELSEWHERE
-            A(3) = GAP_WF ( N )
+! Whole-array target: a WHERE assignment target must be the whole array (or a
+! section), not a scalar element — "WHERE assignment target has inconsistent
+! shape" otherwise.  The scalar function result broadcasts.
+            A = GAP_WF ( N )
          END WHERE
       END IF
       WRITE(*,*) 'GAP_WE row=', ROW, ' A(1)=', A(1), ' A(3)=', A(3)

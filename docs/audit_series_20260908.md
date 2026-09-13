@@ -2750,3 +2750,42 @@ diagnostic-quality regression, not a wrong answer.
 **这已经是本轮第三次「绿测试其实没在测」**:无效 Fortran 的 PRESENT 夹具(空洞通过)、
 round-24 自己的死代码守卫(变异测试才发现)、以及这次的 `= 0` 遮蔽扫描。
 诚实记下来:每一处都是靠**主动去证伪**发现的,没有一处是靠既有测试发现的。
+
+### Round 25 — 修复(全部 test-first,每条都先复现再改)
+
+| # | 修复 | commit | 验证 |
+|---|---|---|---|
+| F2 🔴 | 泛型 `MAX`/`MIN` 按操作数类型选 helper | `f690e8e7` | gfortran 逐字节:整型 `7` vs 之前 `7.0000000000000000`;语料 `WRITE_EDAT` 的整型 `MAX` 作 `f2c::arr` extent |
+| F1 🔴 | `IMPLICIT NONE` 模块的 CONTAINS 子程序保留 USE 导入 | `720630da` | 阴影局部消失;无过度抑制(localx/undecl 仍正常) |
+| F3 🔴 | `SP`/`SS`/`S` 符号控制描述符到达输出 | `c3941edb` | gfortran 逐字节:`+42   42` vs 之前 `S   42SS   42` |
+| F4 🔴 F6 🟡 | `INQUIRE` ACTION/POSITION/DELIM/PAD 五层贯通 + 两张清单守卫 | `dffdb275` | gfortran 逐字节:`READWRITE`/`ASIS`/`NONE`/`YES` |
+| F5 🔴 | `CALL` 关键字实参绑定到对应虚参 | `a8cb1fe3` | gfortran 逐字节:`1 2 3` vs 之前 `1 3 2` |
+
+**每条的修法都转向了权威,而不是就地打补丁:**
+
+- **F2**:加了 `TYPE_DIRECTED_INTRINSICS` 类型定向权威,键是操作数的 C++
+  基本类型名;真实宽度的策略放在**表里**(`f2c_r4`→`max_real`),不在 lowering
+  里比较类型名 —— arch guard 7 禁止 lowering 里有 `name ==` 分支,它**抓住了我
+  的第一版**,这一条是它挣来的。
+- **F1**:审计说「`module_use_map` 只带裸名」,**实测不是** —— 表是对的
+  (`{('f002','kh'): ['nw']}`)。真因更窄:表按**使用方单元**建键,而 CONTAINS
+  子程序是另一个单元,查不到;跨这条边界的载体是 host association,而
+  `IMPLICIT NONE` 的提前返回只带 `_collect_declared_names(hu)`,漏了
+  `|= use_imported[key]`。**这也解释了为什么复现必须带 `IMPLICIT NONE`。**
+- **F3**:描述符跨三层,只修一层仍会打出字母 —— 三层各自单独确认过
+  (解析器已产出正确的 `%+5d`,值却仍打印 ` 42`),所以是三处修改不是一处。
+- **F4**:五层缺一不可,其中 `HirIoStmt` 那一层是我第一版**漏掉的**(改完
+  管线直接崩:`unexpected keyword argument 'action_var'`),说明「加一个字段」
+  在这个项目里是**五个地方**的事。
+- **F5**:绑定必须带到**知道被调方虚参名**的地方解析 —— 解析器不可能知道,
+  所以把 (名字, 下标) 带下去在 lowering 里对 `callee_signatures` 解析。
+  带**名字**而不是解析后的位置:`ast_to_hir` 会丢弃非 dict 实参,AST 下标会
+  与 HIR 下标错位。
+
+**这一轮我又抓到两次「假设」并纠正**:审计的 F5 复现用的是外部过程,而
+**gfortran 明确拒绝**该形式(关键字实参需要显式接口)—— 照抄会让测试空洞通过;
+换成模块过程才是合法形状。F1 的「裸名」归因同上,实测后改成更窄的真因。
+
+**守卫非空转验证**(每条都做了变异测试):F2 的表→helper 名改错、F3 的
+`case 'S'` 退回 default、F4/F6 的 `delim_var` 从 HIR 映射删掉、F5 的 reorder
+禁用 —— 全部开火。

@@ -248,6 +248,13 @@ inline std::string fortran_list_real(double val) {
     constexpr int FieldWidth = (SigDigits == 9) ? 17 : 24;
 #endif
     constexpr int ExpDigits = (SigDigits == 9) ? 2 : 3;
+    // The number of SIGNIFICANT digits gfortran prints, as opposed to
+    // ``SigDigits`` (which is the count of digits AFTER the decimal point in
+    // the E branch, and is one less for REAL*8/REAL*16).  Every branch below
+    // wants the significant-digit count: an E-format mantissa has one digit
+    // before the point, so it needs ``Sig - 1`` decimals, while the F format
+    // needs ``Sig`` significant digits overall (round-26 follow-up, R26-14).
+    constexpr int Sig = (SigDigits > 9) ? SigDigits + 1 : SigDigits;
     char buf[64];
     double absv = std::fabs(val);
 
@@ -260,10 +267,16 @@ inline std::string fortran_list_real(double val) {
         // gfortran: use F format for zero (e.g. "  0.00000000    " for REAL*4)
         // ifort:   use E format for zero (e.g. "  0.000000000E+00")
 #if defined(F2C_FC_GFORTRAN)
-        std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, 0.0);
+        // Zero is an E-format mantissa without its exponent: ``Sig - 1``
+        // decimals.  The SIGN IS PART OF THE VALUE — a negative zero is a
+        // distinct bit pattern and gfortran prints its minus sign, so this
+        // must read the sign bit rather than compare ``val < 0`` (which is
+        // false for -0.0).  The leading count is one less for a negative
+        // value so the digits still end in the same column.
+        std::snprintf(buf, sizeof(buf), "%.*f", Sig - 1, 0.0);
         std::string s(buf);
-        s = "  " + s;  // leading spaces
-        // Pad to field width
+        const bool neg = std::signbit(val);
+        s = std::string(neg ? 2 : 3, ' ') + (neg ? "-" : "") + s;
         if (static_cast<int>(s.size()) < FieldWidth) {
             s += std::string(FieldWidth - s.size(), ' ');
         }
@@ -297,12 +310,14 @@ inline std::string fortran_list_real(double val) {
     bool use_e = (absv > 0 && absv < 0.1) || (absv >= hi_thresh);
 
     if (use_e) {
-        // E format: use snprintf %e (handles subnormal values correctly)
+        // E format: use snprintf %e (handles subnormal values correctly
         // where pow(10.0, large_negative) loses precision).
-        // Use SigDigits digits after decimal to match ifort (e.g. double
-        // gets 15 digits after decimal = 16 significant figures).
+        // ``Sig - 1`` decimals: the mantissa already carries one digit before
+        // the point, so this yields exactly ``Sig`` significant digits —
+        // gfortran's count for both REAL*4 (9) and REAL*8 (17).  Using
+        // ``SigDigits`` here gave REAL*4 one digit too many (R26-14).
         char fmt_buf[80];
-        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", SigDigits, val);
+        std::snprintf(fmt_buf, sizeof(fmt_buf), "%.*e", Sig - 1, val);
         std::string e_str(fmt_buf);  // e.g. "6.0770074438473325e-322"
 
         // Split mantissa and exponent at 'e'
@@ -325,12 +340,15 @@ inline std::string fortran_list_real(double val) {
         return result;
 
     } else {
-        // F format: exactly SigDigits significant digits
+        // F format: exactly Sig significant digits (Sig = 9 for REAL*4, 17
+        // for REAL*8 — see its definition above).
         if (absv < 1.0) {
-            std::snprintf(buf, sizeof(buf), "%.*f", SigDigits, val);
+            std::snprintf(buf, sizeof(buf), "%.*f", Sig, val);
             std::string s(buf);
-            // For negative numbers, "0." becomes "-0." so we need one extra char
-            size_t sig_len = SigDigits + 2;
+            // A value below 1 has one leading zero digit ("0."), so the total
+            // text length is 2 (the "0.") plus Sig fraction digits.  The
+            // negated copy of it needs one more char for the sign.
+            size_t sig_len = Sig + 2;
             if (val < 0) sig_len += 1;  // account for leading '-'
             s = s.substr(0, std::min<size_t>(sig_len, s.size()));
             while (static_cast<int>(s.size()) < static_cast<int>(sig_len)) s += '0';

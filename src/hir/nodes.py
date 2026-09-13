@@ -570,6 +570,11 @@ _EXPR_WRAPPER_FIELDS = {
     'HirAllocate': ('allocations',),
     'HirDataStmt': ('pairs',),
     'HirCall': ('args',),
+    # HirFunctionCall.args too: an expression-form call holds its arguments in
+    # the same HirCallArg wrappers, and omitting this edge made a call's
+    # arguments invisible (caught by
+    # test_a_call_name_is_not_collected_as_a_variable).
+    'HirFunctionCall': ('args',),
     'HirSelectCase': ('cases',),
     'HirCase': ('selectors',),
     'HirForall': ('indices',),

@@ -240,3 +240,32 @@ def test_construct_heads_are_reachable_from_the_statement_dispatcher():
                                                 body=[])])
     assert "cond" in _collect_from_unit(
         [HirIf(condition=HirVariable(name="cond"))])
+
+
+# ── a CALL's name is a procedure, not a variable ─────────────────────────
+
+def test_a_call_name_is_not_collected_as_a_variable():
+    """Collecting an INTRINSIC call's name as a variable mints a symbol for it
+    and the declaration then shadows the intrinsic itself:
+
+        f2c_r4 present_ = {0};
+        if (present_(_p_y)) {   // error: 'present_' cannot be used as a function
+
+    That is what a blanket ``getattr(expr, 'name', '')`` did — a real
+    regression of my round-24 rewrite, caught only by the full e2e
+    (36 CPP_BUILD_FAIL across optional_arg / using_intrinsics / gap_mapfns_entry
+    and friends), which is the whole reason the gate is not optional.
+    """
+    names = _collect_from_unit([HirIf(condition=HirFunctionCall(
+        name="present", args=[HirVariable(name="y")]))])
+    assert "present" not in names, (
+        "an intrinsic call's name was collected as a variable — the generated "
+        "declaration will shadow the function")
+    assert "y" in names, "the call's argument must still be collected"
+
+
+def test_a_user_function_is_still_collected_as_a_call():
+    """Control: a non-intrinsic call name IS a name this unit uses."""
+    names = _collect_from_unit([HirIf(condition=HirFunctionCall(
+        name="my_func", args=[]))])
+    assert "my_func" in names

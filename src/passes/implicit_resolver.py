@@ -34,7 +34,7 @@ from src.hir.implicit import (
     collect_implicit_rules,
 )
 from src.hir.nodes import HirUnit
-from src.intrinsics import intrinsic_module_entity
+from src.intrinsics import intrinsic_module_entity, INTRINSIC_NAMES
 
 
 class ImplicitResolverPass(Pass):
@@ -619,16 +619,30 @@ class ImplicitResolverPass(Pass):
             first_locs = {}
         if expr is None:
             return
-        # The NAME of the node, when it has one (a variable, an array, a
-        # substring ref, a callee).  Kept explicit because "record the name"
-        # is this pass's own job — the authority below only says WHERE the
-        # sub-expressions are.
-        _name = getattr(expr, 'name', '')
-        if _name and isinstance(_name, str):
-            result.add(_name.lower())
-            ImplicitResolverPass._record_loc(first_locs, _name, stmt)
-        if isinstance(expr, HirFunctionCall) and not expr.is_intrinsic:
+        # The NAME is a VARIABLE reference only for nodes that ARE a variable
+        # reference.  ``name`` also exists on HirFunctionCall/HirCall, where it
+        # names a PROCEDURE — collecting it here would mint a variable symbol
+        # for an intrinsic and shadow its own declaration
+        # (``f2c_r4 present_ = {0};`` above ``present_(_p_y)`` ->
+        # "'present_' cannot be used as a function").  That is exactly what a
+        # blanket ``getattr(expr, 'name', '')`` did; the isinstance chain this
+        # replaced had the discrimination and the blanket read lost it.
+        if isinstance(expr, (HirVariable, HirArrayRef, HirSubstringRef)):
             if expr.name:
+                result.add(expr.name.lower())
+                ImplicitResolverPass._record_loc(first_locs, expr.name, stmt)
+        elif isinstance(expr, HirFunctionCall) and not expr.is_intrinsic:
+            # A procedure reference: it IS a name this unit uses (so it needs
+            # a symbol for the fallback declaration), but it is NOT a variable
+            # — see the note above about shadowing an intrinsic.  An INTRINSIC
+            # name is filtered by NAME as well as by the flag, because
+            # ``is_intrinsic`` is set from the parse node and is False for
+            # inline-handled intrinsics like PRESENT that codegen special-cases
+            # by name (expr_hir.py: the PRESENT intrinsic passes the void*
+            # directly).  Collecting it minted ``f2c_r4 present_ = {0};``
+            # above ``present_(_p_y)`` — 36 CPP_BUILD_FAIL in the full e2e.
+            if expr.name and expr.name.upper() not in INTRINSIC_NAMES:
+                result.add(expr.name.lower())
                 func_names.add(expr.name.lower())
         # EVERY sub-expression, through the class-keyed authority.  The
         # per-class isinstance chain that used to live here read only

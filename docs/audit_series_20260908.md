@@ -3699,3 +3699,52 @@ runtime 里），说明生成树/运行时确实换过、二进制却一个字�
 判据是产物同一性（+ 门禁 4/4），不是单次 wall 采样 ——
 [[archives-are-the-measurement-substrate]] 说的正是这件事。
 `all_pass` 前移到 `fb3d1acf`（旧 `9b300173`）。
+
+### 剩余 (c) 队列的精确规格（交给下一轮，不用重新定位）
+
+**① 字段溢出填星号（~190 格：F86 + G68 + PE14 + I1 + A2）**
+
+gfortran 实测规则（`WRITE(S,'(Fw.d)')`，gfortran 13，2026-09-13）：
+
+| 输入 | gfortran | 说明 |
+|---|---|---|
+| `F8.4` on 12.345 | `" 12.3450"` | 放得下 → 右对齐 |
+| `F7.4` on 12.345 | `"12.3450"` | 恰好放得下 |
+| `F8.10` on 0.0 | `"********"` | 放不下 → 整字段填 `*` |
+| `F8.6` on -0.0 | `"-.000000"` | 放不下 → 试**紧凑形**（去小数点前导 0），成了 |
+| `I3` on 123456 | `"***"` | 同规则 |
+| `I7` on 123456 | `" 123456"` | 右对齐 |
+| `E8.4` on 1.0 | `"********"` | 紧凑形也放不下 → 星 |
+
+**E/D 路径已经实现了这条规则**（`fortran_e_format` 里就有紧凑形 + `std::string(width, '*')`），
+**缺的是 F / G / PE / I / A**。根因很具体：**没有 `fortran_f_format`** ——
+描述符解析器把 `Fw.d` 变成 printf 串 `%w.df`（write.h:1068 附近的 `case 'F'`），
+写入时直接 `snprintf(part, sizeof(part), spec, val)`，**完全没有宽度检查**，
+放不下就往字段外写（在 CHARACTER 缓冲里表现为溢出）。
+
+修法：抽一个与 E 路径共用的后处理 helper，在两个写入路径
+（`write_builder` 外部 WRITE、`sprintf_builder` 内部 WRITE）对 F 系 spec 统一应用
+「放得下→右对齐 / 放不下→紧凑形 / 仍放不下→星号」，**规则只写一遍**。
+
+**② EN 工程格式（196 格）**
+
+parser 侧是对的（`case 'E'` 里认了 `ES`/`EN` 两字母码并发出 `\x01N<w>.<d>,0`），
+坏在 `fortran_marker_to_string`：
+
+```cpp
+int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+return fortran_e_format((double)val, w, d, exp_char, eff_scale);
+```
+
+**EN 被当成 ES 处理** —— 工程记数格式化器根本不存在。实测
+`EN12.4` on 12.345：gfortran `" 12.3450E+00"`，生成 `"  1.2345E+01"`。
+EN 的有效位数是 `int_digits + d`（整数部 1..3 位，指数取 3 的倍数），
+不是 E 的 `d+1`。设计稿见 `$CLAUDE_JOB_DIR/tmp/en_design.md`。
+
+**③ ES 丢前导 0（5 格）**：`ES9.4` on 0.0 → 生成 `".0000E+00"`，
+gfortran `"0.0000E+00"` —— 也正是这让以为放得下的判断失真。
+
+**共同注意**：三者都在 `src/runtime/write.h`，是**两侧语料最热的路径**。
+按仓库铁律，每条都要先写红测试、修完从 `KNOWN_DIVERGENCES` 删条目，
+并跑**真实语料 CPU A/B + 门禁**。**建议先做 ①**：一条共用规则关掉最多的格子
+（~190），而 ② 需要新写一整个格式化器。

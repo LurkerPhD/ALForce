@@ -3459,3 +3459,49 @@ R26-14 另用 **36 例扫描**验证（次正规 → 最大有限值，r4/r8 双
 > **方法论价值**：这是本轮唯一一条**审计报 🔴 而复核后不成立**的发现。
 > 复核的价值不亚于发现 —— 否则会为一个不存在的问题建权威 + 守卫，
 > 把工作量花在错误的形状上。
+
+---
+
+## 重要口径修正：MYSTRAN 的真实差距是 1.199，不是 1.035
+
+**问题**：`index.tsv` 长期记录的 `mystran_ratio` 在 1.016–1.035 之间波动，
+但那些数字的**分母**是 `build_mystran/origin_release_time.txt` 里一个**写死的参考值
+47.516s**，而不是每次实测。
+
+**根因**：64 字节对齐策略（`build_mystran.py:43` 的 rationale，measured 2026-09-12）
+要求"C++ 与 Fortran 两侧都对齐"，但当时那份 `origin_release` 建于 **2026-09-11 09:39**，
+早于策略落地，且 `ensure_origin` 对既有 origin **直接复用**
+（`bench.py:132` "already exists — using directly"），从不 reconfigure。
+⇒ 纯 Fortran 参照**一直没对齐**。
+
+**实测证据**（删掉陈旧 origin 后由门禁重建）：
+
+| | `CMAKE_Fortran_FLAGS` | build.ninja 里 `-falign-functions=64` 数 |
+|---|---|---|
+| 旧 origin（2026-09-11） | **空** | **0** |
+| 新 origin（重建后） | `-falign-functions=64` | **2286** |
+
+**后果**：未对齐的 Fortran 参照**更慢**（47.5s vs 对齐后 40.7s），
+于是比值被系统性地**压低**（显得 C++ 更接近 Fortran）。
+
+**修正后的真实差距**（提交 `9b300173`，门禁实测）：
+
+| 语料 | 纯 Fortran origin | 纯 C++ curr | ratio |
+|---|---|---|---|
+| MYSTRAN | **40.709s** | **48.806s** | **1.199** |
+| NASTRAN | 3.699s | 3.376s | **0.913** |
+
+**两侧不再对称**：NASTRAN 的 C++ 版本**已经优于** Fortran（0.913），
+而 MYSTRAN 差 **19.9%**。这个不对称本身就说明了 MYSTRAN 存在**特定缺口**，
+不是普遍的代码生成劣势 —— 与既有记忆一致（MYSTRAN 差距集中在
+tiny-deck 固定开销 + 大 deck 的 write/alloc 机制）。
+
+**处置**：
+- `all_pass` 前移 `9157c82a → 9b300173`（门禁 4/4 PASS，性能无退化）
+- 归档 `benchmarks/history/20260913-175139_9b300173_9b300173`
+- **此后所有 MYSTRAN 性能对比的分母一律用重建后的 origin（40.7s 量级）**，
+  与旧记录（47.5s 分母）**不可比**
+
+> **教训**：`origin_release_time.txt` 是一个**写死的参考值**，
+> 它让"参照实现变了"这件事在数字上不可见。参照实现自身也是被测对象的一部分 ——
+> 它的构建配置变更必须与主指标一同记录，否则比值会静默失真。

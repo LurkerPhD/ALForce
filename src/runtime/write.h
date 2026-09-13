@@ -477,6 +477,24 @@ inline std::string fortran_list_real_ld(long double val) {
     }
 }
 
+// ── Is this significand's leading zero droppable? ──
+//
+// The compact form of an overflowing numeric field removes the '0'
+// immediately before the decimal point — but ONLY when that zero is a
+// leading zero carrying no information, i.e. the integer part is exactly
+// "0" (or "-0").  A single-character test on s[dot-1] is NOT enough: it is
+// also true for "10.00", where dropping the '0' yields "1.00" — a
+// different NUMBER, not a narrower spelling of the same one.  That was a
+// real defect (G8.4 on 9.99995 printed "1.00" where gfortran fills the
+// field with asterisks).
+inline bool _leading_zero_droppable(const std::string& s, size_t dot) {
+    if (dot == 0) return false;
+    if (s[dot - 1] != '0') return false;
+    // Integer part must be just that zero (optionally signed).
+    size_t start = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    return dot - start == 1;
+}
+
 // ── Fortran E/D format ──────────────────────────────────────────
 // Formats a value using Fortran E-format convention:
 // mantissa has 0 before decimal: 0.ddd×10^exp
@@ -630,8 +648,8 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     // asterisks.  A leading zero exists only for the "0.ddd" shapes, i.e.
     // k <= 0.
     auto dot_pos = mant_str.find('.');
-    if (scale_factor <= 0 && dot_pos != std::string::npos && dot_pos > 0
-            && mant_str[dot_pos - 1] == '0') {
+    if (dot_pos != std::string::npos && _leading_zero_droppable(mant_str, dot_pos)
+            && scale_factor <= 0) {
         // Remove the '0' immediately before the decimal point
         std::string compact_mant = mant_str.substr(0, dot_pos - 1) + mant_str.substr(dot_pos);
         std::string compact_result = compact_mant + exp_result;
@@ -703,7 +721,7 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
         const int fw = width - 4;
         if ((int)s.size() > fw) {
             const size_t dot = s.find('.');
-            if (dot != std::string::npos && dot > 0 && s[dot - 1] == '0') {
+            if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
                 std::string c = s.substr(0, dot - 1) + s.substr(dot);
                 if ((int)c.size() <= fw) s = c;
                 else return std::string(width, '*');
@@ -4308,7 +4326,7 @@ inline std::string _fmt_numeric_field(const char* spec, bool is_int,
     // decimal point — only for the "0.xxx"/"-0.xxx" shapes, where that zero
     // carries no information (F7.6 on 0.0 -> ".000000").
     const size_t dot = s.find('.');
-    if (dot != std::string::npos && dot > 0 && s[dot - 1] == '0') {
+    if (dot != std::string::npos && _leading_zero_droppable(s, dot)) {
         std::string c = s.substr(0, dot - 1) + s.substr(dot);
         if ((int)c.size() <= w) return std::string(w - c.size(), ' ') + c;
     }

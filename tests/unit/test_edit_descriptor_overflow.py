@@ -73,6 +73,16 @@ CASES = [
     # preferred when it fits.
     ("0.0D0", "(-1PE12.4)"),
     ("1.0D0", "(-1PE12.4)"),
+    # A rounded CARRY into a new decade must NOT be compacted.  The
+    # significand becomes "10.00" here, whose '0' before the point is a
+    # SIGNIFICANT digit: dropping it yields "1.00" — a different number,
+    # not a narrower spelling of the same one.  gfortran asterisk-fills.
+    ("9.99995D0", "(G8.4)"),
+    ("9.99995D0", "(G12.4)"),
+    ("99.9995D0", "(G8.4)"),
+    ("100.0D0", "(G8.4)"),
+    ("100.0D0", "(G10.6)"),
+    ("100.0D0", "(F9.6)"),
 ]
 
 

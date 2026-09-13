@@ -742,10 +742,19 @@ struct read_builder {
     }
 
     // ── Formatted constructor ──
-    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _init_pread_base(); }
+    read_builder(FILE* f, const char* fm, int u = 0) : fp(f), fmt(fm), unit_num(u) { _record_buf[0] = '\0'; _record_offset = 0; _record_len = 0; _blank_mode = 0; _scale_factor = 0; _mark_transfer(); _init_pread_base(); }
 
     // ── List-directed constructor ──
-    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _init_pread_base(); }
+    explicit read_builder(FILE* f, int u = 0) : fp(f), unit_num(u) { _record_buf[0] = '\0'; _record_len = 0; _mark_transfer(); _init_pread_base(); }
+
+    // A READ is a data transfer: it ends the "just rewound, still at BOF"
+    // state that INQUIRE(POS=) reports as character 1 (round-26 audit O3).
+    // Constructing the builder IS the transfer — the conversion emits
+    // `f2c::read(u,fmt), vars...`, and a READ on an unopened unit still
+    // counts as the failed attempt gfortran sees.
+    void _mark_transfer() {
+        if (unit_num > 0) units().clear_rewind_pos(unit_num);
+    }
 
     // ── Internal-source formatted constructor ──
     // Formatted READ from an in-memory CHARACTER buffer (the ``sscanf``
@@ -2672,13 +2681,20 @@ struct inquire_unit_builder {
             if (recl_.value() <= 0) recl_.assign(40);  // default from test case
         }
         if (nextrec_.bound()) {
-            // For DIRECT access files, compute next record from file position
-            int reclen = info.recl > 0 ? info.recl : 1;
-            long pos = info.fp ? ftell(info.fp) : 0;
-            if (pos > 0 && reclen > 0) {
-                nextrec_.assign((int)(pos / reclen) + 1);
+            // NEXTREC is defined only for DIRECT access (F2018 12.11.1);
+            // gfortran answers 0 on a SEQUENTIAL or STREAM connection at every
+            // state — just opened, after a read, after REWIND.  The previous
+            // form (ftell/recl + 1) answered a record number for every
+            // connection, i.e. 1/6/11 where gfortran answers 0 (round-26
+            // audit O3).
+            std::string acc2 = info.access;
+            for (auto& c : acc2) c = toupper((unsigned char)c);
+            if (acc2 != "DIRECT") {
+                nextrec_.assign(0);
             } else {
-                nextrec_.assign(1);
+                int reclen = info.recl > 0 ? info.recl : 1;
+                long pos = info.fp ? ftell(info.fp) : 0;
+                nextrec_.assign((int)(pos / reclen) + 1);
             }
         }
         // POS=/SIZE= (round-24 audit, F-8).  POS is the current stream
@@ -2698,11 +2714,24 @@ struct inquire_unit_builder {
             // publishes), so that is the authority; ftell is the fallback for
             // a unit the runtime does not track.
             auto& in4 = units().get_info(unit);
+            std::string acc5 = in4.access;
+            for (auto& c : acc5) c = toupper((unsigned char)c);
             long long here = units().adopted_read_offset(unit);
-            if (here <= 0 && in4.fp) {
+            if (in4.fp) {
                 long t = ftell(in4.fp);
-                here = (t < 0) ? 0 : (long long)t;
+                // ftell is 0-based and, for the read path, sits at EOF where
+                // the runtime has consumed only part of the file — so it is
+                // the fallback, never the authority (see io.h read_builder).
+                if (here <= 0) here = (t < 0) ? 0 : (long long)t;
+                (void)t;
             }
+            // STREAM: POS is the position of the NEXT character, 1-based
+            // (F2018 12.11.1).  A fresh stream is at 1, and n characters
+            // written leave it at n+1.
+            if (acc5 == "STREAM") here += 1;
+            // A sequential connection that has just been rewound sits at
+            // character 1 of record 1, not at byte offset 0.
+            else if (units().at_rewind_pos(unit)) here = 1;
             pos_.assign(here);
         }
         if (size_.bound()) {

@@ -14,10 +14,13 @@ answers were plainly wrong against gfortran:
 * ``POS=`` after REWIND on a sequential connection: gfortran answers 1 (the
   connection sits at the first character of record 1), the runtime answered 0.
 
-Scope note — what this test does NOT assert, and why.  gfortran's POS for a
-sequential FORMATTED connection is NOT a rule-following value: it is
-libgfortran's internal buffer offset, and it disagrees with itself.  Measured
-on a file of records of 4, 10 and 3 characters (5, 11 and 4 bytes with their
+Scope note — what this test does NOT assert, and why.  Two POS values are
+libgfortran implementation artifacts, not rule-following answers, and chasing
+them would mean reproducing an outright bug.  Both are recorded here so the
+omission is visible rather than silent.
+
+(A) Sequential FORMATTED POS is not self-consistent in gfortran.  Measured on
+a file of records of 4, 10 and 3 characters (5, 11 and 4 bytes with their
 separators)::
 
     READ(10,'(A)')  ->  5, 16, 20      (the next record's byte offset)
@@ -26,9 +29,24 @@ separators)::
     READ(10,'(A20)')->  6              (record is 4 chars)
     READ(10,*)      ->  0              (list-directed: left unset)
 
-No single rule produces that column, so "match gfortran" is not a well-posed
-request there; the runtime keeps its own coherent answer (bytes consumed).
-This test pins only the parts that ARE well-posed.
+and reopening the same file and reading record 1 gives 6 where the first run
+gave 5 for the identical operation.  No single rule produces that column.  The
+runtime keeps one coherent answer (characters consumed, or 1 at a rewind), so
+it matches gfortran at OPEN (0), after each read (5, 10) and after REWIND (1),
+and differs only where gfortran disagrees with itself.
+
+(B) DIRECT POS is not the record offset either.  Measured, RECL=8, records
+written at REC=1 then REC=5::
+
+    after writing REC=1   POS=8    NEXTREC=2
+    after writing REC=5   POS=16   NEXTREC=6    <- not 40
+    after reading REC=2   POS=8    NEXTREC=3
+    after reading REC=3   POS=16   NEXTREC=4
+
+i.e. POS advances by exactly RECL per data transfer regardless of which record
+was addressed — it counts transfers, it is not a file position, and the
+standard gives it no such meaning.  NEXTREC (which IS well-defined for DIRECT)
+is asserted above and is correct.
 """
 
 from __future__ import annotations

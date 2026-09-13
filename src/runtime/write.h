@@ -3895,7 +3895,16 @@ struct write_builder {
 // C++ stream before C++ writes, preventing interleaving and stale-offset
 // overwrites when both C++ and Fortran write to the same unit.
 
+// A WRITE is a data transfer: it ends the "just rewound, still at BOF" state
+// that INQUIRE(POS=) reports as character 1 (round-26 audit O3).  Called from
+// every write(int, ...) factory, which is where the conversion's
+// `f2c::write(u,fmt), values...` statement begins.
+inline void _mark_write_transfer(int unit) {
+    if (unit > 0) units().clear_rewind_pos(unit);
+}
+
 inline __attribute__((noinline)) write_builder write(int unit) {
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     // Auto-detect unformatted mode from unit info
     try {
@@ -3908,6 +3917,8 @@ inline __attribute__((noinline)) write_builder write(int unit) {
 }
 
 inline write_builder write(int unit, const char* fmt) {
+    _mark_write_transfer(unit);
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), fmt, unit);
 }
@@ -3993,6 +4004,7 @@ inline write_builder write(int unit, f2c_i4 fmt_val) {
     }
     len = last_non_space + 1;
     _fmt_buf[len] = '\0';
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf, unit);
 }
@@ -4027,6 +4039,7 @@ inline write_builder write(int unit, const f2c::arr<E, N>& fmt_arr) {
             _fmt_buf.push_back(c);
         }
     }
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -4050,6 +4063,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_i4, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -4075,6 +4089,7 @@ inline write_builder write(int unit, const f2c::arr<f2c_r4, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -4097,6 +4112,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c_r4, N>& fmt_arr) {
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -4119,6 +4135,7 @@ inline write_builder write(int unit, const f2c::arr<f2c::fstring<M>, N>& fmt_arr
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }
@@ -4135,6 +4152,7 @@ inline write_builder write(int unit, const f2c::fixed_arr<f2c::fstring<M>, N>& f
     }
     // Trim trailing spaces
     while (!_fmt_buf.empty() && _fmt_buf.back() == ' ') _fmt_buf.pop_back();
+    _mark_write_transfer(unit);
     f2c_sync_position_from_fortran(unit);
     return write_builder(units().get_fp(unit), _fmt_buf.c_str(), unit);
 }

@@ -484,6 +484,12 @@ struct UnitInfo {
     // Reads on adopted streams use pread at a tracked offset instead.
     bool is_adopted = false;
     int64_t read_offset = 0;   // pread offset for adopted streams
+    // The last reposition was a REWIND and no data transfer has happened
+    // since.  A sequential connection at BOF sits at character 1 (F2018
+    // 12.11.1: INQUIRE(POS=) is 1-based), not at byte offset 0 — gfortran
+    // answers 1 after REWIND where a raw byte offset answers 0 (round-26
+    // audit O3).
+    bool bof_after_rewind = false;
     std::string pad;     // YES / NO
     long unformatted_rec_end = -1;  // ftell() after last unformatted write/read; -1 = unknown
     // ── Sequential-WRITE truncate guard ──
@@ -2011,6 +2017,7 @@ public:
         // reposition — a later WRITE from BOF is an overwrite again.
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
+        info.bof_after_rewind = true;  // INQUIRE(POS=) answers 1 next
         // Mixed build: a unit opened by C++ carries a SECOND connection
         // registered with the Fortran runtime (open_unit →
         // register_with_fortran_runtime).  Publish the reposition so a
@@ -2077,6 +2084,7 @@ public:
         // Reposition invalidates the sequential-write truncate cache.
         info.seq_trunc_end = -1;
         info.fmt_append_pos = -1;   // pure-append tracking likewise invalid
+        info.bof_after_rewind = false;
         clearerr(fp);  // prevent ferror from triggering on err= branches
         // Mixed build: publish the repositioned offset to the unit's SECOND
         // connection in the Fortran runtime (open_unit registered it), so
@@ -2164,6 +2172,19 @@ public:
 
     void set_adopted_read_offset(int unit, int64_t off) {
         get_info(unit).read_offset = off;
+    }
+
+    // True while a REWIND is the last reposition on the unit and no data
+    // transfer has followed: INQUIRE(POS=) on a sequential connection then
+    // answers 1 rather than the 0-based byte offset (round-26 audit O3).
+    bool at_rewind_pos(int unit) {
+        auto it = units_.find(unit);
+        return it != units_.end() && it->second.bof_after_rewind;
+    }
+
+    void clear_rewind_pos(int unit) {
+        auto it = units_.find(unit);
+        if (it != units_.end()) it->second.bof_after_rewind = false;
     }
 
     // Re-query the Fortran runtime's CURRENT logical position on an adopted

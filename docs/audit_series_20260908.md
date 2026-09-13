@@ -3887,3 +3887,104 @@ ABI 类、INQUIRE 目标属性名、`_CHAR_EXPR_IO_SPECS` 三项全部建成权�
 对拍矩阵那一半尤其成立：格式描述符 × 值类 × 宽度 × 位数是**有限叉积**，
 而 R26-2/8/9/10/11/12/13/14 与 R27-5 的全部格式缺陷都落在其中某一格。
 **有限即可穷尽，即可收敛。**
+
+---
+
+## Round 28 — MYSTRAN 效率归因：从 profile 到分配器
+
+**背景**：goal 的终局条款（纯 C++ MYSTRAN 快于纯 Fortran）未达成（1.173）。
+本轮先做**归因**，不动 src；归因结论决定杠杆。
+
+### R28-0 归因方法与口径
+
+用归档二进制（`7108056e` 的 `mystran_curr` / `mystran_origin`）在
+**最大单贡献 deck** `vic/10/NAS S30 mitc8 Raasch hook.bdf` 上做剖面
+（9.0s vs 8.6s，占全语料 C++ 超额 0.9s / 5.1s）。
+
+**先证 profile 有效**：perf 的 cycles 与 task-clock 自洽
+（51.46B cycles / 5.3GHz ≈ 9.7s ≈ 实测 task-clock 9.71s）。
+**第一次 callgrind 无效**：我没有 `cd` 到 deck 目录就起了 valgrind，
+它测的是一个退化运行（6.3B Ir，而真实 129.4B Ir）。**已弃用并重测**
+（[[validate-the-fixture-itself-not-the-product]] 的又一例：测量工具自身也是被测对象）。
+
+**还有一个必须记下的陷阱**：`LD_PRELOAD` 拦截 `malloc/calloc` 时，
+`__builtin_return_address(0)` 拿到的是**模块内偏移**，我按固定基址
+`0x555555554000` 解析出过错误归属（把 `qplt2_` 的 calloc 归给了
+`mitc_shape_functions_`）。**只用 `dladdr` 或反汇编交叉验证过的归属**。
+
+### R28-1 分配器是最大单一杠杆（占差距 29%）
+
+| 桶 | C++ | Fortran | 差 |
+|---|---|---|---|
+| 分配（malloc/free/calloc） | 2.08B | 0.56B | **+1.52B** |
+| 写路径（write + UnitManager + strcasecmp） | 5.47B | 2.26B(gfortran) | +3.2B |
+| 读路径 | 0.65B | — | +0.65B |
+
+分配器差 **1.52B cycles = 占该 deck 全部差距 5.31B 的 29%**（用 perf 的
+cycle 权重，不依赖上面的绝对归属）。直接计数：
+**C++ 分配 35.2M 次 / 18.4GB vs Fortran 19.4M 次 / 9.0GB**。
+
+分配点（按 `__builtin_return_address` 原始地址，仅用于相对排序）集中在
+**MITC 单元内核**：`mitc_shape_functions_` 8.16M、`mitc_covariant_basis_`
+5.14M、`mitc_covariant_strain_direct_interpolation_` 3.96M，以及
+`arr` 的切片/`transpose`/`operator+`。
+
+**这推翻了 R27-4 的前提**。R27-4 当时统计的是
+「auto / rank1 / **字面量界** / 小」= 34 处，据此判定性价比不成立。
+但实测的热分配点全是 **runtime 界**（`MITC_SHAPE_FUNCTIONS` 的
+`DUM(2,ELGP)`/`DUM2(ELGP)`、`PSH(ELGP)`、`DPSHG(2,ELGP)` —— 界是模块变量
+`ELGP`，不是字面量），而且**大头在表达式临时量**（`dum = dpshg` 的整数组赋值、
+`dum.slice(...)`、`transpose`、`operator+`），每次调用各分配一次。
+**R27-4 的 34 处口径漏掉了真正的热面。**
+
+### R28-2 `write_builder` 五个无读者成员（已落地）
+
+`write_builder` 每条执行的 WRITE 构造一次，成员初始化全在热路径上。
+反汇编显示其 `std::string group_trailing[16]` 的初始化块
+（偏移 0x110–0x310、步长 0x20）**占据 `f2c::write(int)` 采样的最大份额**。
+
+派生的扫描（从结构体自身声明文本推导，非手列）发现**五个**无读者成员：
+`group_trailing[16]`、`group_break2_spec`、`ngroups`、`cur_group`、
+`group_item_count`，以及只写不读的 `_no_data_cache_hit`
+（literal-direct WRITE 路径落地后其读者被删）。
+
+**红测试** `tests/unit/test_write_builder_no_dead_members.py`（`b57f8dca`）——
+含变异验证（伪造成员必须被判为无读者）与非平凡下界 `MIN_MEMBERS=35`
+（当前扫描到 48），避免扫描失效时空过。**修复** `494b4288`。
+
+**实测（同源交替 A/B，5 对，输出逐字节相同）**：decks 层面 ~0.4% 快。
+
+### R28-3 门禁 `494b4288`：4/4 PASS，但 MYSTRAN cycle 变差 1.9%
+
+| TEST | 结果 |
+|---|---|
+| TEST 1 e2e | PASS |
+| TEST 2 效率复现 | 13 项 0 FAIL |
+| TEST 3 NASTRAN | PASS，3.428s cpu（all_pass 3.399s） |
+| TEST 4 MYSTRAN | PASS，**49.129s cpu**（all_pass 47.751s） |
+
+**这正是 [[hot-function-speed-depends-on-64-byte-code-phase]] 第三次现身**，
+而且这次我把判别做全了 —— **指令数与 cycle 分道扬镳**：
+
+| deck | 指令数 NEW vs OLD | cycle NEW vs OLD |
+|---|---|---|
+| mitc8 Raasch hook | 214.1B vs 218.0B（**−1.8%**） | +0.2% ~ +0.6% |
+| hemisphere 4e-4 mitc4+ | 81.22B vs 82.57B（**−1.6%**） | +2.3% |
+| mitc4 Raasch SNORM | 38.88B vs 39.76B（**−2.2%**） | +3.4% |
+
+**三条 deck 的指令数全部下降 1.6–2.2%，cycle 全部上升。**
+全量交替 A/B（2 轮，各 485 deck）：
+NEW 49.049/48.930 vs OLD 48.090/48.050 → 均值比 **1.019**。
+
+**判定：不移动 `all_pass`。** 依据：
+- 门禁自身读数 49.129/47.751 = **1.029 > 1.0**，规则是「不低于 all_pass」；
+- 放宽线（[[global-64byte-alignment-is-fixed-policy]] 的 `<=1.02x`）虽覆盖了
+  1.019，但**不能一边说「真实差距是指令数」一边在 cycle 变差时前移基线** ——
+  那会让基线双向漂移。
+- 变化本身是**净正**的（指令数下降是真工作量减少，且相位效应是全局布局
+  彩票，后续改动会再掷一次），所以**保留**，只是不据它前移基线。
+
+**这是本轮最重要的方法论产出**：`write_builder` 少 424 字节改变了其后
+所有热函数的 64B 相位，使 cycle 上升 1.9% 而指令数下降 2%。
+**在此机器上，单次门禁数字（±1.4s）不足以判定这种量级的改动** ——
+必须同时看指令数，且用全量交替 A/B 而非单样本。

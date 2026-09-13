@@ -693,9 +693,25 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
             snprintf(num, sizeof(num), "%.*f", fd, val);
         }
         std::string s(num);
-        int fw = width - 4;
+        // F(w-4) is the field the digits must fit; the last 4 columns are
+        // always blanks.  gfortran's overflow rule (13.10.5.2 with the
+        // numeric-editing overflow rule): the compact form drops the '0'
+        // before the decimal point if that makes it fit (G8.4 on 0.0 ->
+        // ".000"), and a value that still does not fit asterisk-fills the
+        // WHOLE w columns.  Truncating instead silently dropped digits
+        // (G8.4 on 0.0 printed "0.00" where gfortran prints ".000").
+        const int fw = width - 4;
+        if ((int)s.size() > fw) {
+            const size_t dot = s.find('.');
+            if (dot != std::string::npos && dot > 0 && s[dot - 1] == '0') {
+                std::string c = s.substr(0, dot - 1) + s.substr(dot);
+                if ((int)c.size() <= fw) s = c;
+                else return std::string(width, '*');
+            } else {
+                return std::string(width, '*');
+            }
+        }
         if ((int)s.size() < fw) s.insert(0, fw - (int)s.size(), ' ');
-        else if ((int)s.size() > fw) s = s.substr(0, fw);
         s.append(width - (int)s.size(), ' ');
         return s;
     }

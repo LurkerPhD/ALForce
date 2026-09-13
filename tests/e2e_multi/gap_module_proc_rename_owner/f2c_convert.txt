@@ -1,0 +1,5 @@
+# gap_module_proc_rename_owner — only consumer.f90 is converted; a_m.f90 and
+# b_m.f90 stay native Fortran, which is the shape MYSTRAN's mixed build has
+# (525 converted units against ~1400 native ones) and the shape in which
+# module_proc_map is assembled by iterating a set.
+consumer.f90

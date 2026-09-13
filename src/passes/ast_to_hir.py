@@ -1187,11 +1187,26 @@ class FortranASTToHIRPass(Pass):
             )
 
         if tt == "Call":
+            # The keyword->argument binding is resolved by NAME, not carried
+            # as an index: the comprehension below drops non-dict entries, so a
+            # positional index into the AST list would drift from the HIR list
+            # (round-25 audit, F5).
+            _ast_args = node.get("args", [])
+            _kw_names = {i: n for n, i in (node.get("keyword_args") or [])}
+            _hir_args: List[HirCallArg] = []
+            _reorder: List[Any] = []
+            for _i, _a in enumerate(_ast_args):
+                if not isinstance(_a, dict):
+                    continue
+                _name = _kw_names.get(_i)
+                if _name is not None:
+                    _reorder.append((_name.lower(), len(_hir_args)))
+                _hir_args.append(HirCallArg(expr=self._convert_expr(_a)))
             return HirCall(
                 name=node.get("name", "").lower(),
-                args=[HirCallArg(expr=self._convert_expr(a)) for a in node.get("args", [])
-                      if isinstance(a, dict)],
+                args=_hir_args,
                 alt_return_labels=node.get("alternate_return_labels", []),
+                keyword_args=_reorder,
                 label=label,
             )
         return None

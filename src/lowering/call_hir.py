@@ -445,6 +445,59 @@ def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
     result = extra_stmts + alt_stmts
     return [CppCompound(stmts=result)] if len(result) > 1 else result
 
+def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
+                        callee_params: List[HirParam]) -> HirCall:
+    """Return *stmt* with ``args`` reordered so each value hits its dummy.
+
+    Fortran keyword arguments name the DUMMY a value binds to: with
+    ``SUBROUTINE SHOW(A, B, C)``, ``CALL SHOW(1, C=3, B=2)`` passes 1 to A,
+    3 to C and 2 to B.  The parser cannot resolve this (it does not know the
+    callee's dummies), so the binding is carried as (name, arg_index) and
+    resolved here against the callee signature.
+
+    The result is a purely positional call in dummy order — what the ABI
+    wrapping downstream expects.  Anything this cannot resolve with certainty
+    (an unknown keyword, a keyword before a positional argument, a duplicate
+    binding, a gap that would need a placeholder) returns the call UNCHANGED:
+    a call left as-is is at worst what the old code did, whereas a wrong
+    reorder invents new misbindings.
+    """
+    import dataclasses
+    dummy_names = [p.name.lower() for p in callee_params
+                   if getattr(p, 'name', '')]
+    if not dummy_names or not stmt.args:
+        return stmt
+
+    # A keyword may not follow a positional argument, so the positional ones
+    # occupy the first N dummy slots.
+    n_pos = len(stmt.args) - len(kw_pairs)
+    if n_pos < 0 or n_pos > len(dummy_names):
+        return stmt
+    slots: List[Optional[HirCallArg]] = [None] * len(dummy_names)
+    for i in range(n_pos):
+        slots[i] = stmt.args[i]
+
+    seen: set = set()
+    for name, arg_index in kw_pairs:
+        if name in seen or name not in dummy_names:
+            return stmt
+        seen.add(name)
+        di = dummy_names.index(name)
+        if slots[di] is not None:
+            return stmt          # keyword names an already-bound dummy
+        if arg_index >= len(stmt.args):
+            return stmt
+        slots[di] = stmt.args[arg_index]
+
+    # Drop only TRAILING unbound dummies (an unbound one in the middle cannot
+    # be omitted from a positional call, so leave the whole call alone).
+    last = max((i for i, s in enumerate(slots) if s is not None), default=-1)
+    if any(s is None for s in slots[:last + 1]):
+        return stmt
+    ordered: List[HirCallArg] = [s for s in slots[:last + 1] if s is not None]
+    return dataclasses.replace(stmt, args=ordered, keyword_args=[])
+
+
 def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]:
     """Lower a HirCall to CppStatement(s) with typed ABI wrapping."""
 
@@ -479,6 +532,17 @@ def lower_call(stmt: HirCall, ctx: LowerContext) -> Optional[List[CppStatement]]
     # ── General subroutine call ──
     callee_info = ctx.callee_signatures.get(name, {})
     callee_params = callee_info.get("params", [])
+
+    # Fortran keyword arguments: ``CALL SHOW(1, C=3, B=2)`` must pass 3 to C
+    # and 2 to B.  The parser records the keyword->argument binding; the
+    # DUMMY NAMES that resolve it live here, on the callee's own signature, so
+    # the reorder happens at this point rather than in the parser (round-25
+    # audit, F5).  Without it the keywords were passed positionally and the
+    # values were silently swapped.
+    _kw = getattr(stmt, 'keyword_args', None) or []
+    if _kw and callee_params:
+        stmt = _apply_keyword_args(stmt, _kw, callee_params)
+
     extra_stmts, call_args, n_present_visible = _build_call_args(
         stmt, ctx, callee_params, 0)
 

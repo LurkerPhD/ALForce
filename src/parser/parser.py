@@ -4027,8 +4027,9 @@ class FortranParser(_ExprMixin):
             _next = self.advance()
             name += _next.value
 
-        args = []
-        alt_labels = []
+        args: list = []
+        alt_labels: list = []
+        keyword_args: list = []
 
         if self.match(TokenKind.DELIMITER, "("):
             self.advance()
@@ -4048,10 +4049,28 @@ class FortranParser(_ExprMixin):
                                 self.advance()
                             continue
                     self.pos = save
+                # Fortran keyword argument: ``NAME = expr``.  Detected
+                # BEFORE parse_expression, which would otherwise consume
+                # ``C=3`` as a BinaryOp("=","C",3) and lose the keyword
+                # entirely — the argument then went to the first dummy by
+                # position, silently swapping values (round-25 audit, F5).
+                # Recognized only for IDENTIFIER = <not another '='>: a
+                # comparison like ``A(1) == B`` and a named-constant
+                # expression must not be mistaken for a keyword.
+                _kw = None
+                if (self.peek().kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+                        and self.pos + 1 < len(self.tokens)
+                        and self.tokens[self.pos + 1].kind == TokenKind.OPERATOR
+                        and self.tokens[self.pos + 1].value == "="):
+                    _kw = str(self.peek().value).lower()
+                    self.advance()  # the name
+                    self.advance()  # '='
                 # Regular argument: use parse_expression to handle
                 # identifiers, literals, binary ops (2*5-4), etc.
                 expr = self.parse_expression()
                 if expr is not None:
+                    if _kw is not None:
+                        keyword_args.append((_kw, len(args)))
                     args.append(expr)
                 else:
                     break
@@ -4060,7 +4079,8 @@ class FortranParser(_ExprMixin):
             if self.match(TokenKind.DELIMITER, ")"):
                 self.advance()
 
-        return Call(name=name, args=args, alternate_return_labels=alt_labels)
+        return Call(name=name, args=args, alternate_return_labels=alt_labels,
+                    keyword_args=keyword_args)
 
     # ── ALLOCATE / DEALLOCATE ──────────────────────────────────
 

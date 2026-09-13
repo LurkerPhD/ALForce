@@ -223,6 +223,11 @@ class HirCall(HirStmt):
     name: str = ""
     args: List[HirCallArg] = field(default_factory=list)
     alt_return_labels: List[int] = field(default_factory=list)
+    # Fortran keyword arguments, as (dummy_name_lower, arg_index) pairs.
+    # Lowering reorders ``args`` so each value lands on its named dummy —
+    # without this ``CALL SHOW(1, C=3, B=2)`` passed 3 to B and 2 to C,
+    # silently swapping the values (round-25 audit, F5).
+    keyword_args: List[Any] = field(default_factory=list)
 
 
 @dataclass

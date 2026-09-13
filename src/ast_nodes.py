@@ -367,6 +367,13 @@ class Call(ASTNode):
     args: list = field(default_factory=list)
     alternate_return_labels: list = field(default_factory=list)  # * label indices
     is_intrinsic: bool = False
+    # Fortran keyword arguments: a list of (local_name, arg_index) pairs, where
+    # arg_index indexes ``args``.  ``CALL SHOW(1, C=3, B=2)`` records
+    # [("c", 1), ("b", 2)].  The keyword is resolved against the CALLEE's
+    # dummy names at lowering, where the callee's parameter list is known —
+    # the parser has no way to know them (round-25 audit, F5).  Empty for a
+    # purely positional call, which is the overwhelmingly common case.
+    keyword_args: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.CALL

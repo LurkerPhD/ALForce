@@ -3239,3 +3239,98 @@ A/B 是对此的必要复核，不是可选项。结论：布局彩票在噪声�
 `test_type_decl_fold_does_not_swallow`、`test_e_edit_descriptor`、
 `test_e_descriptor_infinity`、`test_f_descriptor_nonfinite`、
 `test_list_directed_nonfinite`、`test_inquire_pos_nextrec`）。
+
+---
+
+## Round 27 — 独立全项目审计（subagent）+ 作者复核
+
+**审计范围**：`src/**/*.py` 全部 + `src/runtime/*.h`。**只读**，未改任何文件。
+**报告 9 条：2 条 (a)、4 条 (b)、3 条 (c)。4 条 🔴 全部是 (b)。**
+
+### 作者独立复核（不采信未复现的断言）
+
+| # | 审计发现 | 复核结论 |
+|---|---|---|
+| 1 | `implicit_resolver.py:688` 手写 12 项，漏 11 个 INQUIRE 目标属性 | ✅ **成立**，且作者从另一路径独立命中同一形状（`parser.py:5663` 手写 15 项，漏 7） |
+| 2 | `abi/call_lowering.py:155` 静默兜底 + 无权威 + `subroutine_dummy` 死臂 | ✅ **成立**（作者原本已确认） |
+| 3 | `type_mapping.py:389` **`IMPLICIT CHARACTER*n` 丢宽度** | ✅ **实测复现**（见下）——**这条作者没找到** |
+| 4 | `_CHAR_EXPR_IO_SPECS`（8 项）只被 OPEN 路径消费 | ✅ **成立**：唯一消费者 `parser.py:5560` |
+
+**作者对审计报告的独立发现（本轮最有价值的产出）**：
+
+```
+$ cat impc.f90
+      PROGRAM IMPC
+      IMPLICIT CHARACTER*10 (Z)
+      ZZZ = 'HELLO'
+      WRITE(*,'(A)') ZZZ
+      END
+$ gfortran impc.f90 && ./a.out | cat -A
+HELLO     $
+$ run_pipeline.py impc.f90 -o out && g++ …
+out/impc.cpp:15:11: error: invalid conversion from 'const char*' to 'char'
+   15 |     zzz = "HELLO";
+```
+**根因已定位**：`type_mapping.fortran_rule_to_cpp_type` 里 `kind` 只在
+`base in ("INTEGER","REAL","LOGICAL","COMPLEX")` 时才参与拼 spelling，
+CHARACTER 被排除，宽度就此丢失。对照：显式 `CHARACTER(LEN=10)` 正确生成
+`f2c::fstring<10>`。
+**pre-existing 已证**：从 `all_pass` 归档的 `src.tar.zst` 取出该函数，
+与工作树**逐字相同**。语料覆盖 0（三语料无 `IMPLICIT CHARACTER`），故 e2e 全绿。
+
+> **规范第一部分①的论断在本轮得到又一次实证**：4 条 🔴 全部 pre-existing，
+> 全部通过了 e2e / 门禁 / 生成树 diff 三道。
+
+### 审计员对**规范本身**的两条有效批评（已采纳并修入 SKILL）
+
+1. **铁律 16 表格的「规模」列不可复现**（INQUIRE 一项写的"72 处/5 文件"，
+   审计实测 8 或 76）——**这份表格在为它所反对的东西提供例子**。
+   **已修**：表格改为「只登记枚举型 + 每项附可复现测量命令」。
+2. **清单追踪错了链**：盯着 lexer/parser 的说明符**字面量个数**（那是**查询型**），
+   漏了真正的枚举链 —— **21 条 `*_var` 属性名跨 8 个 Python 文件 + `runtime/io.h`
+   的逐层复制**。**规范自己 2.0 节的前置判断没被应用到规范自己的清单上。**
+   **已修**：表格加「类型」列，并写明该判据。
+
+**新增规则 ③b**：「行为型测试 ≠ 全体性守卫」—— 一个 19 项手写清单的行为守卫
+（`test_inquire_char_specifiers.py`）装好之后，同一族缺陷仍连续产出发现，
+因为新成员不会出现在那份清单里。**行为测试守语义，派生守卫守完备性，两者都要有。**
+
+### 收敛信号
+
+(a) 与 (b) **未趋零**，且 4 条 🔴 **全部是 (b)** ⇒
+「已登记未建守卫的词汇表」仍是产出的主要来源，三项全部处于「已确认、未建权威」状态。
+其中 3 条（发现 1/3/4）是**同一形状**（`*_var` / `character → kind` 的逐层副本）
+在三条不同链上的实例。**修实例只让下一轮绿；建权威才让形状停止产出。**
+
+**规范判据的一半今天无法评估**：`docs/` 与 `tests/` 里**没有对拍 XFAIL 清单文件**
+（pytest 级 `xfail` 标记是散落的、非清单）。收敛条件 4.2 因此不可判定 —— 待建。
+
+---
+
+## Round 27 — MYSTRAN 效率实测（归档二进制，静默三方交替）
+
+**需求**：测最新归档二进制 `f0479e2e` 的 MYSTRAN 效率。
+
+**第一次测量（单侧 ORIGIN/CURR 交替 ×3）判定失败**：CURR 极差 6.56% vs
+ORIGIN 1.57%，round2 出现 52.677s 离群点。**成因是作者自己的操作污染** ——
+那轮期间在跑 CPU 密集的全树 AST 扫描，违反「测量须低负载」纪律。**该轮数据作废。**
+
+**第二次（静默，三方交替 ×4）**：INQUIRE 与 PREV 两版**逐字节相同的生成码**
+（1965 个 `.cpp` 全同，差异只在运行时头 ⇒ 性能差只可能来自布局相位）：
+
+| 轮 | ORIGIN(纯F) | PREV(`9157c82a`) | CURR(`f0479e2e`) | CURR/PREV |
+|---|---|---|---|---|
+| 1 | 50.389 | 49.170 | 49.122 | 0.9990 |
+| 2 | 47.109 | 48.775 | 48.944 | 1.0035 |
+| 3 | 47.079 | 48.735 | 49.376 | 1.0132 |
+| 4 | 47.154 | 49.401 | 49.386 | 0.9997 |
+
+- PREV 极差 **1.36%**、CURR 极差 **0.90%**（两侧稳定，可比）
+- **CURR/PREV 逐轮 [0.9990, 1.0132]，均值 1.0038 ± 0.0065** ⇒ **本版相对上一版无退化**
+- 485/485 deck 全 PASS
+- 供参照：PREV/ORIGIN = 1.0227（纯 Fortran 仅作负载参照）
+
+**结论**：`benchmarks/history/index.tsv` 里 `f0479e2e` 的 **53.227s / 1.120
+是单次采样的布局彩票离群点**，不是真实退化 —— 与 round-24 那批 A/B 见过的
+48.7→51.9（6.6% 轮间漂移）同源。**验收线是「不差于 all_pass」，
+而 all_pass 已前移到 `f0479e2e` 自身；与上一版直接对照 1.0038x（±0.0065），通过。**

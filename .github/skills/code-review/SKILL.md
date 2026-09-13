@@ -72,6 +72,12 @@ e2e 绿 / 门禁全绿 / 生成树逐字节 diff 0，三者都是 `HEAD vs 基�
 **③ 守卫放 `tests/unit/test_*.py`。** 自动发现、进门禁 TEST 1、阻塞。
 禁止新建脚本。
 
+**③b 行为型测试 ≠ 全体性守卫。** 「跑通全 pipeline、对 gfortran 比对」的测试很值钱，
+但如果它的待查集合是**手写的成员清单**，它就是铁律 16② 第一段要排除的那种：
+与它要守的代码副本同形。**两者都要有** —— 行为测试守语义，派生守卫守完备性。
+实证：一个 19 项手写清单的行为守卫装好之后，同一族缺陷仍连续产出发现，
+因为新成员不会出现在那份清单里。
+
 **④ 变异验证。** 写完守卫必须：回撤修复 → 确认开火；加一个未登记成员 → 确认开火。
 
 **⑤ 未知成员必须响亮**（见铁律 17）。
@@ -127,11 +133,17 @@ PY
 
 **🔴 未建守卫清单（建好一个从这里划掉）：**
 
-| 词汇表 | 规模 | 状态 |
-|---|---|---|
-| ABI 类 | 9 类 | ❌ 无权威无守卫，且兜底静默（见铁律 17）；消费侧 `wrap_call_arg` 8 臂 + 静默兜底 |
-| INQUIRE 说明符 | **72 处 / 5 文件**（lexer 27、parser 41 为主） | ❌ 无权威无守卫；`implicit_resolver.py:687-691` 手写 11 项 `_spec_attr` 清单，加一个说明符必须同步它 |
-| `_CHAR_EXPR_IO_SPECS` | 8 | ◐ OPEN 路径用了，INQUIRE 路径没用 |
+| 词汇表 | 类型 | 规模（附测量命令） | 状态 |
+|---|---|---|---|
+| ABI 类 | 枚举型 | 消费 10 臂 + 1 兜底；**`grep -rn "ABI_CLASSES\|ABI_KINDS" src/ tests/` → 0** | ❌ 无权威无守卫，兜底静默（铁律 17）；`subroutine_dummy` 是死臂 |
+| INQUIRE 目标属性名 | 枚举型 | **21 条 `*_var`，跨 8 py + 1 C++ 头**；测：反射 `HirIoStmt` 取 `endswith('_var')` | ❌ 无守卫；`implicit_resolver.py:688` 手写 12 项（漏 11），`parser.py:5663` 手写 15 项（漏 7） |
+| `_CHAR_EXPR_IO_SPECS` | 枚举型 | 8 项；`grep -n "_CHAR_EXPR_IO_SPECS" src/parser/parser.py` | ◐ 仅 `parser.py:5560`（OPEN）消费；INQUIRE 路径未用 |
+
+> **本表只登记枚举型。** 判据见 2.0 —— 例如 INQUIRE 说明符名在 lexer/parser 里的**字面量个数**是
+> **查询型**（新增一个不改 lexer 也能解析），不是风险面；真正的枚举链是 21 条 `*_var` **属性名**
+> 在 8 个 Python 文件 + `runtime/io.h` 里的逐层复制，少一层就静默丢值。
+> **规模必须附可复现的命令** —— 没有权威就没有基数，写一个复现不出的数字
+> 等于在为"无可度量"提供例子。
 
 已建成的权威可作形状参照：`HIR_EXPR_ATTRS_BY_CLASS`、`CONSTRUCT_BODY_ATTRS`、
 `cpp_stmt_body_attrs`，守卫分别在 `tests/unit/test_hir_expr_position_authority.py`、

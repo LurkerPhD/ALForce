@@ -87,6 +87,14 @@ def wrap_call_arg(abi: str, arg_expr: CppExpression,
                                int_width, real_width)
     if abi == "char_star_null":
         return _wrap_char_star_null(temp_counter)
+    if abi == "omitted":
+        # An OPTIONAL dummy omitted BETWEEN two present one (round-26 R26-1):
+        # the ABI slot must stay a bare nullptr IN ITS POSITION.  Wrapping it
+        # (f2c_arg(nullptr)) takes the address of a null pointer lvalue, which
+        # is NOT null, so the callee's PRESENT() saw TRUE.  Its hidden
+        # CHARACTER length, when the dummy reserves one, is filled as 0 by the
+        # ordinary trailing-length padding (second_arg None).
+        return CppLiteral(value="nullptr"), extra_stmts, tc, None
     if abi == "scalar":
         # The Fortran ABI (void*) has no const: INTENT(IN) is a C++ static
         # contract that must be dropped exactly at the ABI boundary when a

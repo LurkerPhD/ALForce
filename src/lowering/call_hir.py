@@ -445,6 +445,17 @@ def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
     result = extra_stmts + alt_stmts
     return [CppCompound(stmts=result)] if len(result) > 1 else result
 
+
+def _empty_arg_abi(param: HirParam) -> str:
+    """The ABI class of an omitted (OPTIONAL) dummy's placeholder slot.
+
+    ``omitted`` emits a bare ``nullptr`` for the visible slot and no hidden
+    length — the callee's hidden CHARACTER length, when the dummy reserves
+    one, is supplied as 0 by the ordinary trailing-length padding.
+    """
+    return "omitted"
+
+
 def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
                         callee_params: List[HirParam]) -> HirCall:
     """Return *stmt* with ``args`` reordered so each value hits its dummy.
@@ -489,12 +500,29 @@ def _apply_keyword_args(stmt: HirCall, kw_pairs: List[Tuple[str, int]],
             return stmt
         slots[di] = stmt.args[arg_index]
 
-    # Drop only TRAILING unbound dummies (an unbound one in the middle cannot
-    # be omitted from a positional call, so leave the whole call alone).
+    # Drop only TRAILING unbound dummies.  An unbound dummy in the MIDDLE is
+    # legal exactly when it is OPTIONAL — `CALL SHOW(1, 2, D=4)` with SHOW's
+    # C OPTIONAL omits C and the ABI slot for C must stay a nullptr IN ITS
+    # POSITION (round-26 audit, R26-1).  Compacting instead put the keyword's
+    # value in C's slot and left the required D a nullptr: measured SIGSEGV,
+    # where gfortran prints A=1 B=2 Cpr=F D=4.  The placeholder carries its own
+    # ABI class so the normal wrapping (char_star_null for a CHARACTER dummy)
+    # applies to it too.
     last = max((i for i, s in enumerate(slots) if s is not None), default=-1)
     if any(s is None for s in slots[:last + 1]):
-        return stmt
-    ordered: List[HirCallArg] = [s for s in slots[:last + 1] if s is not None]
+        optional = [p.is_optional for p in callee_params
+                    if getattr(p, 'name', '')]
+        if any(not optional[i] for i in range(last + 1)
+               if slots[i] is None):
+            # A non-OPTIONAL dummy would have to be omitted — an error
+            # Fortran rejects; leave the call alone rather than invent one.
+            return stmt
+        ordered: List[HirCallArg] = [
+            s if s is not None
+            else HirCallArg(expr=None, arg_abi=_empty_arg_abi(callee_params[i]))
+            for i, s in enumerate(slots[:last + 1])]
+        return dataclasses.replace(stmt, args=ordered, keyword_args=[])
+    ordered = [s for s in slots[:last + 1] if s is not None]
     return dataclasses.replace(stmt, args=ordered, keyword_args=[])
 
 

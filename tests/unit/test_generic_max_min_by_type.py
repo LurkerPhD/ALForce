@@ -121,3 +121,40 @@ def test_real_max_is_not_narrowed_to_integer(tmp_path):
     assert "max_double" not in cpp, (
         f"a REAL MAX kept the r8 helper — check it did not become an int "
         f"helper instead:\n{cpp}")
+
+
+# ── the authority itself ─────────────────────────────────────────────────
+
+def test_the_type_directed_table_covers_every_runtime_helper_it_names():
+    """Each helper the table names must exist in the runtime.
+
+    A typo here would emit a call to a function that does not compile, and
+    the failure would surface as a corpus CPP_BUILD_FAIL rather than as a
+    unit failure — so pin the linkage against the header.
+    """
+    from src.intrinsics import TYPE_DIRECTED_INTRINSICS
+    header = (Path(__file__).resolve().parents[2]
+              / "src" / "runtime" / "intrinsics.h").read_text()
+    missing = []
+    for _intr, _by_key in TYPE_DIRECTED_INTRINSICS.items():
+        for _key, _rt in _by_key.items():
+            _fn = _rt.split("::")[-1]
+            if f"{_fn}(" not in header:
+                missing.append(f"{_intr}[{_key}] -> {_rt}")
+    assert not missing, f"table names runtime helpers that do not exist: {missing}"
+
+
+def test_explicit_kind_max_variants_are_not_type_directed():
+    """MAX0/MAX1/AMAX0/AMAX1/DMAX1 (and MIN*) fix their result type in
+    Fortran, so they must stay on the flat table — re-routing them would
+    change a correct call.
+
+    Pins the boundary of this fix: only the bare generic names are
+    type-directed.
+    """
+    from src.intrinsics import TYPE_DIRECTED_INTRINSICS
+    for _explicit in ("MAX0", "MAX1", "AMAX0", "AMAX1", "DMAX1",
+                      "MIN0", "MIN1", "AMIN0", "AMIN1", "DMIN1"):
+        assert _explicit not in TYPE_DIRECTED_INTRINSICS, (
+            f"{_explicit} has a Fortran-fixed result type and must not be "
+            f"type-directed")

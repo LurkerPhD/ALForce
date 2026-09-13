@@ -2763,6 +2763,54 @@ def _fold_const_size(expr_name: str, raw_args: List[Optional[HirExpr]],
     return CppLiteral(value=ext_strs[d - 1], lit_type="INTEGER")
 
 
+def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optional[str]:
+    """Runtime helper for a GENERIC intrinsic, chosen by the operands' type.
+
+    Fortran's ``MAX``/``MIN`` are generic: the result type follows the
+    arguments.  ``intrinsics.TYPE_DIRECTED_INTRINSICS`` carries the mapping;
+    this resolves the key it is looked up by.
+
+    The key comes from the operands' own ``cpp_type`` — the authority
+    ``ExprTypeResolutionPass`` sets — through the structural predicates.  A
+    real operand keys on its exact type name so the AUTHORITY decides which
+    widths share a helper (``f2c_r4`` -> ``max_real``, ``f2c_r8``/``f2c_r16``
+    -> ``max_double``); this function deliberately does not compare type names
+    itself, so that policy lives in one place (铁律 1 / arch guard 7).
+
+    Returns ``None`` when the intrinsic is not type-directed or when no
+    operand carries a usable type, so the caller keeps the flat table's entry
+    rather than guessing.
+    """
+    from src.cpp_ir.cpp_types import (
+        CppArrayType, CppFundamentalType, is_integer_cpp_type,
+        is_float_cpp_type)
+    from src.intrinsics import type_directed_runtime_name
+    _keys: set = set()
+    for _a in raw_args:
+        if _a is None:
+            continue
+        _t = getattr(_a, 'cpp_type', None)
+        if isinstance(_t, CppArrayType):
+            _t = _t.element_type
+        if not isinstance(_t, CppFundamentalType):
+            continue
+        if is_integer_cpp_type(_t):
+            # Every integer width shares one helper, so the class is keyed
+            # once rather than per-width.
+            _keys.add("int")
+        elif is_float_cpp_type(_t):
+            _keys.add(_t.name or "")
+    if not _keys:
+        return None
+    # A non-integral operand makes the whole expression real, as in Fortran —
+    # and among reals the widest decides.  Ordered by the authority's own
+    # promotion rank rather than by name comparison here.
+    for _k in ("f2c_r16", "f2c_r8", "f2c_r4", "int"):
+        if _k in _keys:
+            return type_directed_runtime_name(name, _k)
+    return None
+
+
 def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
                           raw_args: List[Optional[HirExpr]],
                           ctx: LowerContext) -> CppExpression:
@@ -2796,6 +2844,18 @@ def _lower_intrinsic_call(name: str, expr: HirFunctionCall,
     # file's DEFAULT kind, so its target width comes from the file's flags —
     # resolved by the table's own authority, never re-spelled here.
     c_name = _rn(expr.name, ctx.int_width, ctx.real_width)
+
+    # A GENERIC intrinsic's runtime helper follows the operands' type, not the
+    # name alone: ``MAX``/``MIN`` map to the r8 helper in the flat table, so an
+    # INTEGER ``MAX(i, j)`` became ``f2c::max_double`` and list-directed output
+    # printed ``7.0000000000000000`` where gfortran prints ``7`` (round-25
+    # audit, F2).  The type comes from the operand's own ``cpp_type`` — the
+    # authority ExprTypeResolutionPass already set — never from rendered
+    # type-name text.  A type class the table does not cover keeps the flat
+    # entry, so an unmodelled case does not silently change.
+    _td = _type_directed_name(expr.name, raw_args)
+    if _td is not None:
+        c_name = _td
 
     # SIZE(ARR[, DIM]) — fold the compile-time-known-shape inquiry to a
     # literal (see _fold_const_size).  The fold is the root-cause fix for

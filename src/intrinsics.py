@@ -292,6 +292,53 @@ FORTRAN_INTRINSIC_TO_C = {
     "_INIT_COMMAND_ARGS": "f2c::init_command_args",
 }
 
+# ── Type-directed intrinsics ──────────────────────────────────────
+# A few intrinsics are GENERIC in Fortran: the result type follows the
+# arguments, so a single name->name entry cannot be right for every call.
+#
+# ``MAX``/``MIN`` are the live case.  The flat table maps them to the r8
+# helper, so an INTEGER ``MAX(i, j)`` became ``f2c::max_double(i, j)`` and
+# list-directed output printed ``7.0000000000000000`` where gfortran prints
+# ``7`` (round-25 audit, F2).  ``expr_hir`` already documented the intended
+# rule — "resolve to the double-returning runtime functions when any argument
+# is double" — but the flat table cannot express the qualifier.
+#
+# Keyed by (intrinsic name, the operand's element type CLASS), where the class
+# is ``int`` / ``real`` / ``double`` / ``complex``.  The explicit-kind forms
+# (MAX0/MAX1/AMAX0/AMAX1/DMAX1 and the MIN family) are NOT here: their Fortran
+# definition already fixes the result type, so the flat table is correct for
+# them and they must not be re-routed.
+TYPE_DIRECTED_INTRINSICS = {
+    "MAX": {"int": "f2c::max_int",
+            "f2c_r4": "f2c::max_real", "f2c_r8": "f2c::max_double",
+            "f2c_r16": "f2c::max_double"},
+    "MIN": {"int": "f2c::min_int",
+            "f2c_r4": "f2c::min_real", "f2c_r8": "f2c::min_double",
+            "f2c_r16": "f2c::min_double"},
+}
+
+
+def type_directed_runtime_name(fortran_name: str,
+                               type_key: str) -> str | None:
+    """Runtime name for a GENERIC intrinsic given its operands' type key.
+
+    *type_key* is the operand's C++ fundamental type name (``f2c_i4``,
+    ``f2c_r4``, ...) for a numeric operand, or the literal ``"int"`` for the
+    INTEGER class — its kinds (``f2c_i1/i2/i4/i8/i16``) all share one helper,
+    so the table keys the class once instead of listing every width.
+
+    Returns ``None`` when the intrinsic is not type-directed, or when the key
+    is one this table does not cover — the caller then falls back to the flat
+    table, so an unmodelled case keeps its existing behaviour rather than
+    silently picking a wrong helper.
+
+    ``complex`` is deliberately absent: the runtime has no complex MAX/MIN,
+    and gfortran rejects ``MAX`` on complex operands, so there is no correct
+    answer to fall back to and adding a guess would be worse than the
+    existing behaviour.
+    """
+    return TYPE_DIRECTED_INTRINSICS.get(fortran_name.upper(), {}).get(type_key)
+
 # ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
 # Fortran integer + - * follow two's-complement wrap-around semantics, while
 # C++ signed overflow is UB.  Lowering (src/lowering/expr_hir.py) routes

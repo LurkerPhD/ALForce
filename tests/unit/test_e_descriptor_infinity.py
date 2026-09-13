@@ -55,14 +55,24 @@ CASES = [
     ("-O/ZR", "(E4.4)"),
     ("-O/ZR", "(E3.4)"),
     ("-O/ZR", "(G12.4)"),
+    # G on a NaN must route to the same character string, not to the F arm
+    # (whose snprintf prints libc's "-nan") — the classification reads
+    # (int)floor(log10(nan)), an out-of-range conversion.
+    ("ZN", "(G12.4)"),
+    ("ZN", "(G8.4)"),
+    ("ZN", "(G4.4)"),
+    ("ZN", "(G3.4)"),
+    ("ZN", "(G2.4)"),
+    ("-ZN", "(G12.4)"),
 ]
 
 PROG = """\
 PROGRAM GAPINF
-  DOUBLE PRECISION :: O, ZR
+  DOUBLE PRECISION :: O, ZR, ZN
   CHARACTER(LEN=40) S
   O = 1.0D0
   ZR = 0.0D0
+  ZN = ZR/ZR
 """ + "".join(
     f"  WRITE(S,'{f}') {v}\n  PRINT '(A)', '<{i}|'//S//'|>'\n"
     for i, (v, f) in enumerate(CASES)

@@ -454,6 +454,24 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
         return std::string(width - 3, ' ') + "NaN";
     }
 
+    // Infinity is edited as a character string — 'Inf' when the field is too
+    // narrow for 'Infinity', asterisks below 3 — sign first, right-justified,
+    // and the scale factor is ignored, all exactly as for NaN.  Without this
+    // the significand extraction below printed whatever libc's "%.*e" makes
+    // of an infinity ("0.infE+01"), and G's E branch inherited it (round-26
+    // follow-up, R26-10).  Measured against gfortran:
+    //   E12.4 inf -> "    Infinity",  E+8 -> "Infinity",
+    //   E7.4 -> "    Inf",  E3.4 -> "Inf",  E2.4 -> "**"
+    if (std::isinf(val)) {
+        const char* sign = (val < 0) ? "-" : "";
+        for (const char* txt : { "Infinity", "Inf" }) {
+            std::string s = std::string(sign) + txt;
+            if (static_cast<int>(s.size()) <= width)
+                return std::string(width - s.size(), ' ') + s;
+        }
+        return std::string(width, '*');
+    }
+
     // Check for scale factor overflow BEFORE handling zero:
     // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)
     if (scale_factor >= decimals + 2) return std::string(width, '*');
@@ -598,6 +616,15 @@ inline std::string fortran_g_format(double val, int width, int decimals) {
     // different test: it put 12.345 in the F branch with d-1 = 3 fraction
     // digits ("12.345") where gfortran prints "12.35", and it kept 0.012345 in
     // F where gfortran uses E (round-26 audit R26-2).
+    // A non-finite value has no exponent of its own, so the classification
+    // below would read `(int)std::floor(std::log10(nan))` — an out-of-range
+    // float-to-int conversion, and in practice a branch into the F arm, where
+    // snprintf prints libc's "-nan".  gfortran edits it with E, which is the
+    // same right-justified character string G shows for a finite value that
+    // cannot be F-edited (round-26 follow-up, R26-10).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_e_format(val, width, decimals, 'E');
+
     double absv = std::fabs(val);
     // Zero has no exponent of its own; gfortran prints it with d-1 fraction
     // digits (G12.4 on 0.0 -> "0.000"), which is the e == 1 shape below.

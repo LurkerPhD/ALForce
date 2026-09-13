@@ -2166,3 +2166,85 @@ Fortran 参考上单独验证过再进全量** —— 否则就会像我这次�
 Fortran 记成转换器的 DIFF。
 
 修完:`test.py run --filter gap_io_list_call_hidden_len` → **4 PASS**。
+
+---
+
+## Round 21 — 独立全量审计:8 条,同一根因的四个面
+
+第 21 轮独立审计(全项目、只读、非增量)返回 **8 条发现**,其中 **1 条 🔴**。
+审计同时指出:**我上一轮加的 `test_hir_child_attr_completeness.py` 抓不到这些**
+—— 它只校验"表达式属性",而这一轮全是**语句体属性**。
+
+### H-2 🔴 —— `elsewhere` 让调用丢掉 ABI 槽位、声明,而且什么都不说
+
+`HirWhere` 有**两个**体字段:`body` 和 `elsewhere`。权威表
+`CONSTRUCT_BODY_ATTRS` 两个都有,但**只有两个 pass 读它**,另外**八个各自手写了
+一份四字段副本**。实测复现:
+
+```fortran
+      WHERE (A .GT. 4.0)
+         A = A - 100.0
+      ELSEWHERE
+         A = IFUN(S, I)      ! S 是 CHARACTER*5,IFUN 未定义
+      END WHERE
+```
+
+修复前生成:
+
+```
+main.h     （IFUN 完全没有声明）
+main.cpp   F2C_ABI_PROC(ifun)(f2c_arg(s), f2c_arg(i))
+```
+
+而**同一个调用**放在 WHERE 体里就会生成 `(void*, void*, void*)` 声明 + 隐藏长度槽。
+两处同时失效:`call_counts._scan` 看不到这个调用(槽位数=0 → 不发 fallback 声明),
+`CallABIClassifierPass` 没分类它(不压长度槽)—— **两条路共享同一个缺口,于是它们
+彼此一致地错,而不是互相矛盾地报错**。`collect_func_calls` 同样漏了,所以连声明
+都没有。这就是这个缺陷类里"静默"的那一半。
+
+修法沿用 round-20 已确立的形状:表只在 `src/hir/nodes.py` 定义**一次**,所有
+walker 都读它。本轮迁移 11 处:`call_counts._scan`、`call_abi_classifier`、
+`collect_func_calls`、`char_to_hollerith`、`hollerith_resolve_pass`、
+`operator_overload_resolve`、`flow_analysis`、`format_collector`、
+`namelist_resolve_pass`、`callee_signature_pass`、`forward_decls` 的
+alternate-return 收集器 —— 各自对 SELECT CASE 分支、CASE DEFAULT 块、
+ELSEWHERE(或三者)是盲的(H-1/H-3/H-4/H-5/H-6)。
+
+那张表还带着 **3 个不存在的字段名**(`elseif_bodies`/`elsewhere_body`/`where_body`)。
+**陈旧名字比缺失更坏**:它让完整性检查以错误的理由通过 —— 这正是 round-20 那条守卫
+看不见任何一条的原因。
+
+### 补上缺失的约束(`test_hir_body_attr_authority.py`)
+
+权威的好坏取决于 walker **有没有义务去读它**。体属性这边此前没有这个义务。
+新增的守卫做三件事:
+
+1. **AST 源码扫描**:任何模块自己拼一个体字段列表 → 红。
+2. **反射检查**:权威表只许出现真实字段,且必须覆盖 HIR 上所有语句列表属性。
+3. **ELSEWHERE 回归测试**。
+
+已用合成违规样本验证过**非空转**:手写四字段列表被报出,已修好的形式与
+表达式属性列表都不被误报。
+
+### H-1/H-3/H-4/H-5/H-6/H-7/H-8
+
+- **H-1** CHARACTER→Hollerith 转换漏 SELECT CASE / ELSEWHERE;
+- **H-3** 运算符重载解析漏 SELECT CASE / ELSEWHERE(兄弟 `generic_interface_resolve`
+  用了权威表,是对的 —— 典型的"修了一个副本,漏了兄弟`);
+- **H-4** `flow_analysis` 漏 SELECT CASE 分支里的 `ASSIGN`(仅 ifort `-i8` 路径受影响);
+- **H-5** `forward_decls` 漏 SELECT CASE 里的带 alternate-return 的 CALL
+  → fallback 声明用了默认隐式返回类型;
+- **H-6** `format_collector` / `namelist_resolve_pass` / `callee_signature_pass`
+  各留一份私有列表;
+- **H-7/H-8** `src/cpp_ir/transform.py` 的两个 walker 不进入 `CppWhereStmt`
+  (🟢,仅影响诊断质量与去重)。
+
+H-1…H-6 全部由本轮迁移消除(它们现在读同一张表)。
+H-7/H-8 属于 CppIR 侧,**尚未修** —— 记在这里,不假装已闭环。
+
+### 夹具
+
+`tests/e2e_multi/gap_elsewhere_call_abi/` 端到端覆盖 H-2。stub 用
+`K*100 + LEN(S)` 让隐藏长度**按值**可观测(而不只是"槽存在"),`stubs.f` 留在
+转化之外以保证 fallback 声明是被测对象。参照输出 `305.0`(=300+5),
+C++ 侧一致。

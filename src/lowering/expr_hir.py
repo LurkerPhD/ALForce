@@ -2781,25 +2781,14 @@ def _type_directed_name(name: str, raw_args: List[Optional[HirExpr]]) -> Optiona
     operand carries a usable type, so the caller keeps the flat table's entry
     rather than guessing.
     """
-    from src.cpp_ir.cpp_types import (
-        CppArrayType, CppFundamentalType, is_integer_cpp_type,
-        is_float_cpp_type)
-    from src.intrinsics import type_directed_runtime_name
+    from src.intrinsics import type_directed_runtime_name, type_key_of_cpp_type
     _keys: set = set()
     for _a in raw_args:
         if _a is None:
             continue
-        _t = getattr(_a, 'cpp_type', None)
-        if isinstance(_t, CppArrayType):
-            _t = _t.element_type
-        if not isinstance(_t, CppFundamentalType):
-            continue
-        if is_integer_cpp_type(_t):
-            # Every integer width shares one helper, so the class is keyed
-            # once rather than per-width.
-            _keys.add("int")
-        elif is_float_cpp_type(_t):
-            _keys.add(_t.name or "")
+        _k = type_key_of_cpp_type(getattr(_a, 'cpp_type', None))
+        if _k is not None:
+            _keys.add(_k)
     if not _keys:
         return None
     # A non-integral operand makes the whole expression real, as in Fortran —

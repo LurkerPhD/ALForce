@@ -6,7 +6,7 @@ Extracted from ``src/ast_nodes.py`` to separate data from AST node definitions
 (architecture audit N-6).
 """
 
-from typing import Optional
+from typing import Any, Optional
 
 # ── Fortran array-valued intrinsics ───────────────────────────────
 # Fortran intrinsics whose result is an ARRAY (not a scalar) — the
@@ -338,6 +338,33 @@ def type_directed_runtime_name(fortran_name: str,
     existing behaviour.
     """
     return TYPE_DIRECTED_INTRINSICS.get(fortran_name.upper(), {}).get(type_key)
+
+
+def type_key_of_cpp_type(cpp_type: Any) -> str | None:
+    """The TYPE_DIRECTED_INTRINSICS key for a C++ operand type, or None.
+
+    The single place that maps an operand's declared type to the key the
+    type-directed table is looked up by, so every consumer agrees: the
+    expression lowering and the dimension-bound renderer both call this
+    rather than each deciding for itself (they did, and the array extent
+    said ``max_double`` while the loop over the same bound said ``max_int``).
+
+    Integer widths share one helper, so they key as "int"; a real keys on its
+    exact type name, which is what lets the TABLE decide which widths share a
+    helper instead of every caller comparing type names (铁律 1).
+    """
+    from src.cpp_ir.cpp_types import (CppArrayType, CppFundamentalType,
+                                      is_integer_cpp_type, is_float_cpp_type)
+    _t = cpp_type
+    if isinstance(_t, CppArrayType):
+        _t = _t.element_type
+    if not isinstance(_t, CppFundamentalType):
+        return None
+    if is_integer_cpp_type(_t):
+        return "int"
+    if is_float_cpp_type(_t):
+        return _t.name or None
+    return None
 
 # ── Runtime arithmetic primitives (not Fortran intrinsics) ────────
 # Fortran integer + - * follow two's-complement wrap-around semantics, while

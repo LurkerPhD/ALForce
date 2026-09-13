@@ -94,7 +94,7 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         HirLiteral, HirVariable, HirBinaryOp, HirUnaryOp, HirFunctionCall,
         HirArrayRef, HirCallArg,
     )
-    from src.intrinsics import runtime_name
+    from src.intrinsics import runtime_name, type_directed_runtime_name
 
     if expr is None:
         return None
@@ -121,6 +121,15 @@ def dim_bound_to_str(expr: Optional[HirExpr],
         return _array_element_to_str(expr, resolve_name, is_raw_array)
     if isinstance(expr, HirFunctionCall):
         c_name = runtime_name(expr.name or "")
+        # A type-directed generic (MAX/MIN) needs its operand type, which a
+        # dimension bound does not carry: the bound subset is integer
+        # arithmetic (a Fortran dimension bound is an integer expression), so
+        # the integer helper is the answer here.  Routed through the shared
+        # authority rather than re-spelling the runtime name — this path used
+        # to emit `max_double` for a bound while the DO loop over the SAME
+        # bound emitted `max_int`, because it asked only for the flat entry
+        # (round-25; the gap_char_array_decl_max_dim fixture covers it).
+        c_name = type_directed_runtime_name(expr.name or "", "int") or c_name
         if c_name == (expr.name or ""):
             # Unknown name — not a table intrinsic; the bound subset has no
             # user-function mapping here.

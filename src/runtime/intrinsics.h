@@ -174,10 +174,22 @@ inline T _min_variadic(T r, T v, Args... rest) {
 
 inline f2c_i4 max_int(f2c_i4 a, f2c_i4 b)     { return a > b ? a : b; }
 inline f2c_i8 max_int(f2c_i8 a, f2c_i8 b)     { return a > b ? a : b; }
+// Mixed INT widths: an INTEGER expression combined with an integer LITERAL
+// (``MAX(2*2+6, 25)``) is f2c_i8 vs int under -i8, and with only the two
+// same-width overloads above that call is AMBIGUOUS — the literal converts
+// equally well to f2c_i4.  This was masked while generic MAX always routed to
+// max_double (a mixed pair silently promoted to double); making MAX
+// type-directed exposed it (round-25 audit context, and the
+// gap_char_array_decl_max_dim fixture caught it in the i8 configs).
+// Widening to i8 matches Fortran's mixed-kind rule for a MAX result.
+inline f2c_i8 max_int(f2c_i8 a, int b)        { return a > b ? a : b; }
+inline f2c_i8 max_int(int a, f2c_i8 b)        { return a > b ? a : b; }
 inline f2c_r4    max_real(f2c_r4 a, f2c_r4 b)          { return a > b ? a : b; }
 inline f2c_r8  max_double(f2c_r8 a, f2c_r8 b)    { return a > b ? a : b; }
 inline f2c_i4 min_int(f2c_i4 a, f2c_i4 b)     { return a < b ? a : b; }
 inline f2c_i8 min_int(f2c_i8 a, f2c_i8 b)     { return a < b ? a : b; }
+inline f2c_i8 min_int(f2c_i8 a, int b)        { return a < b ? a : b; }
+inline f2c_i8 min_int(int a, f2c_i8 b)        { return a < b ? a : b; }
 inline f2c_r4    min_real(f2c_r4 a, f2c_r4 b)          { return a < b ? a : b; }
 inline f2c_r8  min_double(f2c_r8 a, f2c_r8 b)    { return a < b ? a : b; }
 

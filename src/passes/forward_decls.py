@@ -34,6 +34,30 @@ from src.abi.names import (F2C_INTEGER_CTOR, F2C_REAL_CTOR,
 # so they are already excluded from forward declarations at line 103 below.
 
 
+def _alias_targets_array(gs: ScopedSymbolTable, local: str, orig: str) -> bool:
+    """Whether a USE-rename alias denotes an ARRAY VARIABLE, not a procedure.
+
+    A rename binds both procedures and variables, and a module ARRAY is
+    call-shaped in the HIR (Fortran's ``name(expr)`` ambiguity: ast_to_hir
+    models an element reference as a HirFunctionCall when the array is not
+    visible to it).  Emitting a function declaration for such a name collides
+    with the variable's own extern declaration ("redeclared as different kind
+    of entity" — gap_char_ret_module_array_elem_arg_variant).  The symbol table
+    is the authority for procedure-vs-array, the same one lowering keys its
+    array-as-call branch on.
+
+    Both spellings are probed: a USE-imported entity is registered under its
+    ORIGINAL name (``tbl`` is not a symbol at all; ``table`` is, and carries
+    is_array=True).
+    """
+    for name in (local, orig):
+        sym = gs.get(name)
+        if sym is not None and getattr(sym, 'is_array', False) \
+                and not getattr(sym, 'is_procedure', False):
+            return True
+    return False
+
+
 class ForwardDeclPass(Pass):
     """Resolve forward declarations for external/cross-file calls.
 
@@ -336,13 +360,24 @@ class ForwardDeclPass(Pass):
                 u_renames = rename_map.get((unit.file_id, uname), {})
                 for local, orig in u_renames.items():
                     all_alias_names.add(local)
-                    # ONLY when this file actually CALLS the alias.  A USE
-                    # rename also covers VARIABLES (``use m, only: n => long``
-                    # for an array), which are declared by their own extern —
-                    # emitting a function declaration for them collides with
-                    # it (module_use_rename: ``extern f2c_r4 ...(long_data_
-                    # name);`` plus a bogus function of the same symbol).
+                    # ONLY when this file actually CALLS the alias, and the
+                    # target really is a procedure.  A USE rename also covers
+                    # VARIABLES — ``use names_mod2, only: tbl => table`` for an
+                    # ARRAY — and such a variable IS call-shaped in the HIR
+                    # (Fortran's ``name(expr)`` ambiguity: ast_to_hir models an
+                    # element reference as a HirFunctionCall when the array is
+                    # not visible to it).  Declaring it as a function collides
+                    # with its own extern declaration
+                    # ("redeclared as different kind of entity" —
+                    # gap_char_ret_module_array_elem_arg_variant).  The
+                    # SYMBOL TABLE is the authority for procedure-vs-array, the
+                    # same one lowering keys its array-as-call branch on.
                     if local not in called_here:
+                        continue
+                    # Probe BOTH spellings: the symbol table is keyed by the
+                    # ORIGINAL name for a USE-imported entity (``tbl`` is not
+                    # a symbol at all; ``table`` is, with is_array=True).
+                    if _alias_targets_array(gs, local, orig):
                         continue
                     owner = rename_owner.get((local, orig))
                     if owner:

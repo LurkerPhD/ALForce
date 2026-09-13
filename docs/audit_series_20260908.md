@@ -3334,3 +3334,92 @@ ORIGIN 1.57%，round2 出现 52.677s 离群点。**成因是作者自己的操�
 是单次采样的布局彩票离群点**，不是真实退化 —— 与 round-24 那批 A/B 见过的
 48.7→51.9（6.6% 轮间漂移）同源。**验收线是「不差于 all_pass」，
 而 all_pass 已前移到 `f0479e2e` 自身；与上一版直接对照 1.0038x（±0.0065），通过。**
+
+---
+
+## Round 27 — 修正批次 VERIFICATION（R27-3 + R26-14）
+
+**提交链末** = `55bc3775`。两个缺陷均**测试先行**（红测试 `33f33494` / `5a59caa4` 先行，
+修复单独提交），均**变异验证**（回撤修复确认守卫开火）。
+
+### R27-3 · `IMPLICIT CHARACTER*n` 丢宽度
+
+`fortran_rule_to_cpp_type` 对 CHARACTER **在读 kind 之前**就 return，所以
+`IMPLICIT CHARACTER*10 (Z)` 生成 `char zzz; zzz = "HI";` → `invalid conversion
+from 'const char*' to 'char'` —— **编译失败**。对照：显式 `CHARACTER(LEN=10)`
+正确生成 `f2c::fstring<10>`。pre-existing（`all_pass` 归档同函数逐字相同），
+语料 0 处 `IMPLICIT CHARACTER`，故三道门禁全绿。
+
+**修法要点**：不是把名字拼对就够 —— 必须返回结构化的 **`CppStringType`**，
+因为 emitter 用 `isinstance(t, CppStringType)` 决定零初始化等字符串专属处理。
+只把名字改成 `f2c::fstring<n>` 的 `CppFundamentalType` 会渲染出正确名字却走错
+分支（`fstring<10> zzz = {0}` 在 `fstring(char)` 与 `fstring(std::string)` 间**有歧义**）。
+
+**连带发现两处**（都已修）：
+- `ParamCollectPass._param_target_type` 有**自己一份**手写 CHARACTER 分支，
+  权威修好后两个消费者**不一致** —— 正是 `test_implicit_rule_forward_authority.py`
+  存在的意义（单向断言在变异下会通过，这里是双向才抓到）。
+- 该守卫的 `_RULES` 只列 `("CHARACTER", 0)`，**把缺陷编码成了规格**：
+  参数化只为"作者已知会保留 kind 的 base"列非默认 kind，其余列 kind 0，
+  于是新分支静默通过。现覆盖带 kind 的 CHARACTER。
+
+### R26-14 · 列表输出 REAL 位数 + 负零符号
+
+`SigDigits` 是 E 分支**小数点后**位数，比 gfortran 的有效位数
+REAL*8 少 1（16 vs 17）、REAL*4 多 1（9 vs 8）。F 分支有一个手写的
+`if constexpr (SigDigits > 9)` 补丁掩盖了这点，E 与零分支从未补上。引入派生量
+`Sig`（r4=9 / r8=17）供三个分支共用：
+
+| | 修前 | 修后 | gfortran |
+|---|---|---|---|
+| REAL*4 `1.0E-3` | `1.000000047E-03` | `1.00000005E-03` | `1.00000005E-03` |
+| REAL*4 `0.0` | `0.000000000` | `0.00000000` | `0.00000000` |
+| REAL*8 `0.5` | `0.5000000000000000` | `0.50000000000000000` | `0.50000000000000000` |
+
+零分支**从不看符号位**，故 `-0.0` 两个精度都丢负号；`val < 0` 看不见 -0.0，
+必须用 `std::signbit`，并把前导空格减一以保持数字列对齐。
+
+**注意**：ifort 专用的 `fortran_list_real_r4` **保持**自己的 `SigDigits`(7) ——
+那是另一目标、另一约定，不是同一个 bug。
+
+### ① 门禁（提交后跑，树未再动）
+
+**ALL TESTS PASSED (4/4)**：TEST 1 **1602 总 / 1573 PASS / 0 DIFF / 0 FAIL**（29 SKIP）、
+TEST 3 NASTRAN 131 deck 全 PASS、TEST 4 MYSTRAN 全 PASS。
+归档 `benchmarks/history/20260913-170331_55bc3775_55bc3775`。
+
+### ② 生成树逐字节 diff（对上一版归档，本节实测）
+
+**先证树新鲜**：提交 `55bc3775` 于 `16:32:59`，两棵树 mtime MYSTRAN `17:00` /
+NASTRAN `16:56` —— 均晚于提交，是门禁 purge+重建的产物。
+
+| 语料 | prev/cur/交集 | 内容不同 | 仅prev | 仅cur |
+|---|---|---|---|---|
+| MYSTRAN | 1965 / 1965 / **1965** | **0** | 0 | 0 |
+| NASTRAN | 1847 / 1847 / **1847** | **0** | 0 | 0 |
+
+> 比对前先去掉归档内的 `cpp_candidates/` 前缀再求交 —— 直接按相对路径建键会得到
+> **不相交的两个键集**，"0 差异"是**空的**（上一轮踩过）。
+
+**⇒ 两个修复对两语料生成码零影响**：语料既无 `IMPLICIT CHARACTER`，
+也不打印触发 E 分支的列表输出值。
+
+### ③ 性能 A/B（同源交替 ×3，对上一版归档二进制，验收线 ≤1.02）
+
+| 轮 | ORIGIN(纯F) | PREV | CURR | CURR/PREV |
+|---|---|---|---|---|
+| 1 | 47.122 | 49.005 | 48.992 | 0.9997 |
+| 2 | 47.150 | 48.800 | 49.481 | 1.0140 |
+| 3 | 47.479 | 49.254 | 48.970 | 0.9942 |
+
+- ORIGIN 极差 0.76% / PREV 0.93% / CURR 1.04%（三方均稳定，可比）
+- **CURR/PREV 均值 1.0026 ± 0.0102** ⇒ **无退化**
+- PREV/ORIGIN = 1.0374（纯 Fortran 只作负载参照）
+
+**注意**：本批改了 `src/runtime/write.h` ⇒ **全体 TU 重排**，A/B 是必要复核，
+不是可选项。
+
+### ④ 单元套件
+
+**1246 passed / 0 failed**（含本轮新增 `test_implicit_character_kind.py`）。
+R26-14 另用 **36 例扫描**验证（次正规 → 最大有限值，r4/r8 双精度）**逐字节一致**。

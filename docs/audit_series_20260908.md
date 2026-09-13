@@ -2033,3 +2033,37 @@ ruff/mypy 干净。
 **mangled symbol 本身** —— 也就是最终写进 `.cpp` 的那个符号。
 
 这一节的数字是实测的(24 小时内三次全量 e2e:97 → 11 → 待测),后面会补最终结果。
+
+### C-3 回归收口 —— 全量 e2e 从 97 回到 0
+
+三次全量 e2e 逐次收敛,每次都**只靠全量 e2e** 才能看到:
+
+| 轮次 | 失败 stem 数 | 修的是什么 |
+|---|---|---|
+| `f396d50a` 后 | **97** | (原始错误) |
+| `b992e3a1` 后 | 8 | 变量被当函数发声明 / 按名去重失效 |
+| `d54f9d27` 后 | **0** | 重命名的模块**数组**被当可调用 |
+
+最后一处的形状最值得记:
+
+```fortran
+use names_mod2, only: tbl => table    ! table 是 CHARACTER(LEN=8) :: table(2,3)
+... tbl(i,j) ...
+```
+
+`tbl(i,j)` 在 HIR 里**是 call-shaped** —— ast_to_hir 在看不到数组时把元素引用
+建模成 `HirFunctionCall`(就是 lowering 用 `sym.is_array` 化解的那个
+`name(expr)` 歧义)。所以我的 `called_here` 过滤放它过去了,把**数组**声明成了
+函数,与它自己的 extern 撞车:
+
+```
+error: 'f2c::fstring<8> __names_mod2_MOD_table [6]' redeclared as different kind of entity
+```
+
+判据必须是**符号表**(procedure-vs-array 的权威,lowering 的
+array-as-call 分支用的同一张),而且要**两种拼写都查** —— USE 导入的实体登记在
+**原名**下:`tbl` 根本不是符号,`table` 才是(且 `is_array=True`)。
+
+**另一处我该记的错**:中途我用 `g++ -fsyntax-only ... | head` 后读 `$?`
+判"编译通过" —— 那测的是 `head` 的退出码,不是 `g++` 的。真正的 rc 是 1。
+**验证必须是验证本身**,不是它的管道。

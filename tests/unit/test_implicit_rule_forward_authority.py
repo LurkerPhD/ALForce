@@ -32,7 +32,7 @@ from src.type_mapping import (
     fortran_scalar_cpp_name,
     fortran_scalar_size,
 )
-from src.cpp_ir.cpp_types import CppFundamentalType
+from src.cpp_ir.cpp_types import CppFundamentalType, CppStringType
 
 _FLAGS = [
     TypeMappingFlags(int_width=4, real_width=4),
@@ -44,6 +44,13 @@ _FLAGS = [
 # Rule values the parser can actually produce: the bare spellings, plus a
 # ``*N`` for each base the IMPLICIT parser threads a kind through
 # (COMPLEX*N is halved at parse time — component kind).
+#
+# CHARACTER*N is listed too.  It is the one base whose kind is a LENGTH
+# rather than a width, and the earlier version of this list carried only
+# ``("CHARACTER", 0)`` — so the parametrization encoded the defect as the
+# spec and stayed green while ``IMPLICIT CHARACTER*10`` silently lost its
+# length (audit R27-3).  A base whose kind the parser can carry belongs here
+# with a non-default kind, or the guard cannot see the branch at all.
 _RULES = [
     ("INTEGER", 0), ("INTEGER", 1), ("INTEGER", 2), ("INTEGER", 4),
     ("INTEGER", 8), ("INTEGER", 16),
@@ -51,7 +58,8 @@ _RULES = [
     ("LOGICAL", 0), ("LOGICAL", 1), ("LOGICAL", 2), ("LOGICAL", 4),
     ("LOGICAL", 8), ("LOGICAL", 16),
     ("COMPLEX", 0), ("COMPLEX", 4), ("COMPLEX", 8),
-    ("DOUBLE PRECISION", 0), ("DOUBLE", 0), ("CHARACTER", 0), ("BYTE", 0),
+    ("CHARACTER", 0), ("CHARACTER", 1), ("CHARACTER", 10), ("CHARACTER", 20),
+    ("DOUBLE PRECISION", 0), ("DOUBLE", 0), ("BYTE", 0),
 ]
 
 
@@ -161,7 +169,15 @@ class TestAuthority:
         assert fortran_rule_to_cpp_type(["REAL", 8], f).name == "f2c_r8"
         assert fortran_rule_to_cpp_type(("DOUBLE PRECISION", 0), f).name \
             == "f2c_r8"
-        assert fortran_rule_to_cpp_type(("CHARACTER", 0), f).name == "char"
+        # CHARACTER answers a CppStringType, not a CppFundamentalType, so it
+        # has no ``.name`` — assert the structural node and its length.  The
+        # node class matters: the emitter's string-only handling keys on
+        # ``isinstance(t, CppStringType)``, so a fundamental merely SPELLED
+        # ``f2c::fstring<n>`` would lose every one of those decisions.
+        bare = fortran_rule_to_cpp_type(("CHARACTER", 0), f)
+        assert isinstance(bare, CppStringType) and bare.length == 1
+        kinded = fortran_rule_to_cpp_type(("CHARACTER", 10), f)
+        assert isinstance(kinded, CppStringType) and kinded.length == 10
 
     def test_unknown_base_raises(self):
         from src.pipeline_utils import PipelineError

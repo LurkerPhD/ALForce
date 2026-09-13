@@ -242,11 +242,17 @@ class ParamCollectPass(Pass):
             implicit = True
         ft = ft or "INTEGER"
         if ft.upper().startswith("CHARACTER"):
-            cl = 0
-            if isinstance(sym.cpp_type, CppStringType):
-                cl = sym.cpp_type.length
-            return CppStringType(length=cl) if cl > 0 \
-                else CppFundamentalType("char", 1)
+            # An EXPLICIT CHARACTER declaration carries its length on the
+            # symbol's resolved cpp_type (the rule value does not repeat it).
+            if isinstance(sym.cpp_type, CppStringType) and sym.cpp_type.length > 0:
+                return sym.cpp_type
+            # No declared length: the length IS the rule's kind, so this must
+            # go through the SAME authority the implicit-typing consumer uses.
+            # R27-3: this branch used to answer a bare ``char`` here, so
+            # ``IMPLICIT CHARACTER*10`` kept its width in ImplicitResolverPass
+            # and lost it in ParamCollectPass — the two-consumer disagreement
+            # this file's shared authority exists to prevent.
+            return fortran_rule_to_cpp_type((ft, kind), flags)
         if implicit:
             # The rule value is the SAME shape the implicit-typing consumer
             # (ImplicitResolverPass) receives, so the conversion must be the

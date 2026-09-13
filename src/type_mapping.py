@@ -357,8 +357,13 @@ def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None],
     kinded LOGICAL always takes the ``*N`` spelling; that is the one place
     the pre-round-18 implicit resolver lost the kind's width.
 
-    ``CHARACTER`` keeps the raw ``char`` fundamental — the spelling both
-    consumers have always emitted for an ``IMPLICIT CHARACTER`` rule.
+    ``CHARACTER``'s kind is its LENGTH: ``CHARACTER*10`` → ``f2c::fstring<10>``,
+    the same spelling an explicit ``CHARACTER(LEN=10)`` gets.  A BARE
+    ``IMPLICIT CHARACTER`` (kind 0) is length 1 and keeps the raw ``char``
+    fundamental that both consumers have always emitted.  (An earlier version
+    returned ``char`` for EVERY CHARACTER rule before looking at the kind, so
+    ``IMPLICIT CHARACTER*10`` silently lost its width and emitted code that
+    did not compile — audit R27-3.)
 
     An unrecognized base raises ``PipelineError`` (via the name authority)
     rather than silently minting ``f2c_integer``.  ``flags=None`` → i4/r4.
@@ -371,7 +376,14 @@ def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None],
         base, kind = rule, 0
     base = (base or "").upper()
     if base == "CHARACTER":
-        return CppFundamentalType("char", 1)
+        # CHARACTER's rule kind is its LENGTH.  The structural answer is
+        # ``CppStringType`` — the same node an explicit ``CHARACTER(LEN=n)``
+        # maps to via ``_map_character_type`` — NOT a ``CppFundamentalType``
+        # spelled ``f2c::fstring<n>``: the emitter tests ``isinstance(t,
+        # CppStringType)`` to decide zero-initialization and other
+        # string-only handling, so a name that merely LOOKS right silently
+        # loses every structural decision.  A bare rule (kind 0) is length 1.
+        return CppStringType(length=kind if kind else 1)
     if base in ("INTEGER", "REAL") and (not kind or kind == _resolve_width(
             base, flags)):
         # Default-width rule (bare, or an explicit kind that IS the default):
@@ -386,7 +398,10 @@ def fortran_rule_to_cpp_type(rule: Union[str, Tuple[str, int], List[Any], None],
     # name/size authorities.  COMPLEX's rule kind is the COMPONENT width
     # (the parser halves ``COMPLEX*N``), while the authorities key on the
     # total byte size (COMPLEX*16 = 2 × 8-byte components).
-    if kind and base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX"):
+    if kind and base in ("INTEGER", "REAL", "LOGICAL", "COMPLEX", "CHARACTER"):
+        # CHARACTER's rule kind is the LENGTH, and ``CHARACTER*N`` is exactly
+        # how the name authority spells it (``f2c::fstring<N>``), so it takes
+        # the same path as the numeric kinds rather than a special case.
         spelling = f"COMPLEX*{kind * 2}" if base == "COMPLEX" \
             else f"{base}*{kind}"
     else:

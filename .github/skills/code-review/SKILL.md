@@ -135,9 +135,14 @@ PY
 
 | 词汇表 | 类型 | 规模（附测量命令） | 状态 |
 |---|---|---|---|
-| ABI 类 | 枚举型 | 消费 10 臂 + 1 兜底；**`grep -rn "ABI_CLASSES\|ABI_KINDS" src/ tests/` → 0** | ❌ 无权威无守卫，兜底静默（铁律 17）；`subroutine_dummy` 是死臂 |
-| INQUIRE 目标属性名 | 枚举型 | **21 条 `*_var`，跨 8 py + 1 C++ 头**；测：反射 `HirIoStmt` 取 `endswith('_var')` | ❌ 无守卫；`implicit_resolver.py:688` 手写 12 项（漏 11），`parser.py:5663` 手写 15 项（漏 7） |
-| `_CHAR_EXPR_IO_SPECS` | 枚举型 | 8 项；`grep -n "_CHAR_EXPR_IO_SPECS" src/parser/parser.py` | ◐ 仅 `parser.py:5560`（OPEN）消费；INQUIRE 路径未用 |
+| ABI 类 | 枚举型 | 消费 10 臂 + 1 兜底 | ✅ `src/abi/arg_classes.py` 权威 + `tests/unit/test_abi_class_authority.py`（四段）；未知类 raise（`9029d739`） |
+| INQUIRE 目标属性名 | 枚举型 | 22 条 `*_var` + `iolength_expr`，**从 `IoStatement` 反射派生** | ✅ `src/io_specifiers.py` 权威 + `tests/unit/test_io_specifier_authority.py`（四段）；`implicit_resolver`/`parser` 改为读权威（`86889133`） |
+| `_CHAR_EXPR_IO_SPECS` | 枚举型 | 8 项 | ✅ 同 `src/io_specifiers.py`；`parser.py` 的本地副本已删 |
+
+> **清单已清空（2026-09-13）。** 清空的关键是最后一条的前置发现：
+> `IoStatement` 自己并没有声明全部说明符 —— 9 个由 parser 用 `setattr` 动态塞入、
+> 不在 `dataclasses.fields()` 里，所以"从节点推导"这条守卫路线**原理上不可行**。
+> **先把权威补成真的可推导，守卫才可能不与被查对象同形。**
 
 > **本表只登记枚举型。** 判据见 2.0 —— 例如 INQUIRE 说明符名在 lexer/parser 里的**字面量个数**是
 > **查询型**（新增一个不改 lexer 也能解析），不是风险面；真正的枚举链是 21 条 `*_var` **属性名**

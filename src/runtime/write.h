@@ -102,18 +102,45 @@ inline thread_local _f2c_batch_memstream _f2c_batch_ms;
 
 // ── ifort REAL*4 list-directed formatting ─────────────────────
 // Matches ifort's REAL*4 list-directed output exactly.
+// How a non-finite value in a numeric edit descriptor is written: not as a
+// number at all, but as a right-justified character string — the sign, then
+// 'Infinity' if the field holds it, else 'Inf', else asterisks; and NaN,
+// always unsigned.  gfortran applies this to EVERY numeric descriptor (E, D,
+// G, F, ES, EN), with F using the whole field width and E its d-digit minimum.
+// Two code paths must agree on it — the marker formatter (E/D/G/ES/EN) and
+// the printf conversion path (F) — so the rule lives here once (round-26
+// follow-ups R26-10/R26-11).
+//
+// NaN ignores its sign bit on purpose: glibc prints "-nan" when it is set,
+// a sign gfortran never emits.
+inline std::string fortran_nonfinite_text(double val, int width) {
+    if (std::isnan(val)) {
+        if (width < 3) return std::string(width, '*');
+        return std::string(width - 3, ' ') + "NaN";
+    }
+    const char* sign = (val < 0) ? "-" : "";
+    for (const char* txt : { "Infinity", "Inf" }) {
+        std::string s = std::string(sign) + txt;
+        if (static_cast<int>(s.size()) <= width)
+            return std::string(width - s.size(), ' ') + s;
+    }
+    return std::string(width, '*');
+}
+
 // Uses 7 significant digits, 1P scale for E format, 15-char field.
 inline std::string fortran_list_real_r4(double val) {
     constexpr int FieldWidth = 15;
     constexpr int SigDigits = 7;
     double absv = std::fabs(val);
 
-    // Handle NaN
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity are written as right-justified character strings, not
+    // numbers — the same rule every numeric edit descriptor uses.  Without
+    // the infinity arm this function fell through to the exponent split
+    // below, where "%.*e" on an infinity yields "inf" with no 'e' at all and
+    // the std::stoi that reads the exponent threw std::invalid_argument out
+    // of the WRITE, aborting the program (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, FieldWidth);
 
     if (absv == 0.0) {
         // Zero: E format "0.0000000E+00" (15 chars incl 2 leading spaces)
@@ -224,12 +251,10 @@ inline std::string fortran_list_real(double val) {
     char buf[64];
     double absv = std::fabs(val);
 
-    // Handle NaN: match gfortran list-directed output (right-justified "NaN" in field)
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity as character strings — see fortran_nonfinite_text and
+    // the note in fortran_list_real_r4 (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, FieldWidth);
 
     if (absv == 0.0) {
         // gfortran: use F format for zero (e.g. "  0.00000000    " for REAL*4)
@@ -367,11 +392,10 @@ inline std::string fortran_list_real_ld(long double val) {
     char buf[128];
     long double absv = fabsl(val);
 
-    if (std::isnan(val)) {
-        int leading = FieldWidth - 3;
-        if (leading < 0) leading = 0;
-        return std::string(leading, ' ') + "NaN";
-    }
+    // NaN and infinity as character strings — see fortran_nonfinite_text and
+    // the note in fortran_list_real_r4 (round-26 follow-up, R26-12).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(static_cast<double>(val), FieldWidth);
 
     if (absv == 0.0L) {
         std::string s = "0." + std::string(SigDigits - 1, '0');
@@ -441,31 +465,6 @@ inline std::string fortran_list_real_ld(long double val) {
 // exp_char: 'E' for E format, 'D' for D format
 // width: total field width, decimals: digits after decimal
 // scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
-// How a non-finite value in a numeric edit descriptor is written: not as a
-// number at all, but as a right-justified character string — the sign, then
-// 'Infinity' if the field holds it, else 'Inf', else asterisks; and NaN,
-// always unsigned.  gfortran applies this to EVERY numeric descriptor (E, D,
-// G, F, ES, EN), with F using the whole field width and E its d-digit minimum.
-// Two code paths must agree on it — the marker formatter (E/D/G/ES/EN) and
-// the printf conversion path (F) — so the rule lives here once (round-26
-// follow-ups R26-10/R26-11).
-//
-// NaN ignores its sign bit on purpose: glibc prints "-nan" when it is set,
-// a sign gfortran never emits.
-inline std::string fortran_nonfinite_text(double val, int width) {
-    if (std::isnan(val)) {
-        if (width < 3) return std::string(width, '*');
-        return std::string(width - 3, ' ') + "NaN";
-    }
-    const char* sign = (val < 0) ? "-" : "";
-    for (const char* txt : { "Infinity", "Inf" }) {
-        std::string s = std::string(sign) + txt;
-        if (static_cast<int>(s.size()) <= width)
-            return std::string(width - s.size(), ' ') + s;
-    }
-    return std::string(width, '*');
-}
-
 inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
     char buf[256];
     double absv = std::fabs(val);
@@ -1455,25 +1454,16 @@ inline void write_default_fp(FILE* fp, T val) {
         // formatter below always applies — the historical gfortran -r8
         // long-double branch was removed with the f2c_r8 alias.
         double dval = (double)val;
-        if (std::isinf(dval) && dval > 0) {
-            // long double value exceeds double range (e.g. HUGE(long double)).
-            // Format directly with long double to avoid overflow to inf/nan.
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "%.21Le", static_cast<long double>(val));
-            // Convert lowercase 'e' to uppercase 'E' for Fortran compat
-            for (char* p = buf; *p; p++) if (*p == 'e') *p = 'E';
-            // Gfortran: no leading '+' in exponent sign
-            // snprintf with %Le gives "1.2e+4932" — remove the '+' after 'E'
-            std::string s(buf);
-            auto epos = s.find('E');
-            if (epos != std::string::npos && epos + 2 < s.size() && s[epos+1] == '+') {
-                s.erase(epos+1, 1);  // "E+4932" -> "E4932"
-            }
-            fprintf(fp, " %s", s.c_str());
-        } else {
-            std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
-            fprintf(fp, "%s", s.c_str());
-        }
+        // A positive infinity used to take a `%.21Le` branch written for a
+        // long double that had overflowed to double range.  f2c_r8 is an
+        // alias for double (common.h), so that branch was dead code whose only
+        // remaining effect was to print a positive infinity as libc's
+        // lowercase "inf" while the negative one printed "-Infinity" — and it
+        // also emitted a spurious leading blank.  A positive infinity is not a
+        // long double in disguise and is not special here (round-26 follow-up,
+        // R26-13).
+        std::string s = fortran_list_real<F2C_SIGD_R8>(dval);
+        fprintf(fp, "%s", s.c_str());
     }
     else if constexpr (std::is_same_v<T, f2c_r4>) {
         // REAL*4 (float): match target compiler's list-directed format

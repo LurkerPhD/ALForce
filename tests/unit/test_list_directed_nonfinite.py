@@ -36,10 +36,9 @@ formatted as a long double and printed lowercase `"inf"` while the negative
 one falls through to the correct `fortran_list_real`.  Recorded as R26-13 with
 its own red test rather than folded in here, so the two fixes stay separable.
 
-The fixture reaches `-inf` through a VARIABLE because the emitter rewrites
-`-(x/0.0)` to `f2c::write(6), "r8 -inf", -(d)` only for a variable; with an
-inline operand it emits a different shape that the emitter, not the runtime,
-owns.
+The fixture reaches `-inf` through a VARIABLE (and through `-R` / `-D`), but
+the inline form was checked too and behaves identically: `PRINT *,
+-(OD/0.0D0)` emits `f2c::write(6), "a", -(od / 0.0E0)` and matches gfortran.
 """
 
 from __future__ import annotations

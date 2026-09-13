@@ -2248,3 +2248,46 @@ H-7/H-8 属于 CppIR 侧,**尚未修** —— 记在这里,不假装已闭环。
 `K*100 + LEN(S)` 让隐藏长度**按值**可观测(而不只是"槽存在"),`stubs.f` 留在
 转化之外以保证 fallback 声明是被测对象。参照输出 `305.0`(=300+5),
 C++ 侧一致。
+
+### 收口:H-7/H-8 修复 + 门禁 + 性能
+
+**H-7/H-8 已修**(`0d3e3369`)。CppIR 侧原本只有
+`src/cpp_ir/validation._stmt_child_bodies` 自称"单一权威",但
+`src/cpp_ir/transform.py` 的三个 walker 各自手写容器列表、都跳过 `CppWhereStmt`:
+
+- `_has_goto_or_label` 对 WHERE 体里的 GOTO 报"没有 GOTO" —— 而它正是
+  "WRITE 提升是否需要防 GOTO 穿越"的判据;
+- `dedup_cpp_var_decls` 放过 WHERE/ELSEWHERE/FORALL 体里的重复声明;
+- `_walk_write_hoist_children` 根本不进 WHERE 体。
+
+权威现在也在**它自己那一层**(`src/cpp_ir/nodes.py` 的 `cpp_stmt_body_attrs`),
+且返回**属性名**而非列表(重写型 walker 需要写回)。三个 walker 都改读它,
+`CppCompound` 的"子作用域用 seen 副本"语义显式保留而非依赖 if/elif 顺序的巧合。
+
+两条都判 🟢:**没有观察到错误答案**(无守卫的提升仍然会跑;当前也没有临时
+CppVarDecl 落在 WHERE 体内)。修它们是因为**缺陷类**要断根,不是因为出了故障 ——
+这一点写在提交信息里,不夸大。
+
+守卫 `tests/unit/test_cpp_stmt_body_attrs.py`:9 条,含反射完整性检查。
+**非空转已验证**:从权威里去掉 `CppWhereStmt` → 9 条里 5 条变红。
+
+**门禁**:`ALL TESTS PASSED (4/4)`;NASTRAN 3.463s / MYSTRAN 49.472s CPU。
+e2e `6081 results: 5873 PASS, 0 DIFF, 0 FAIL`。
+
+**性能 A/B(与 all_pass `614c490c` 同源交替,6 轮)**:
+
+| 轮 | all_pass | curr | 比值 |
+|---|---|---|---|
+| 1 | 51.305 | 51.588 | 1.0055 |
+| 2 | 49.884 | 49.586 | 0.9940 |
+| 3 | 51.668 | 51.456 | 0.9959 |
+| 4 | 51.689 | 50.690 | 0.9807 |
+| 5 | 48.683 | 50.715 | 1.0417 |
+| 6 | 52.449 | 50.977 | 0.9719 |
+
+**均值 0.9983** —— 平价。如实记:当时负载 2.4–6.5,单次运行自身方差 ±4%,
+所以这是"**在噪声内平价**",不是一次干净的胜出;我不把它说成更强的东西。
+
+**build hash 变化值得记**:NASTRAN 三轮门禁都是 `ca9cd43864fc`(不变),
+MYSTRAN 从 `857669815825` 变成 `1059775182f1` —— 说明 CppIR 这两个 walker
+**确实改变了 MYSTRAN 的生成代码**,所以这次 A/B 是必须做的,不是形式。

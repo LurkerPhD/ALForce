@@ -514,6 +514,23 @@ class IoStatement(ASTNode):
     nextrec_var: Any = None  # variable for INQUIRE(..., NEXTREC=var)
     formatted_var: Any = None  # variable for INQUIRE(..., FORMATTED=var)
     form_var: Any = None  # variable for INQUIRE(..., FORM=var)
+    # The remaining INQUIRE result specifiers.  These were set dynamically by
+    # the parser (``setattr(io, "pos_var", ...)``) and read back with
+    # ``getattr(node, "pos_var", None)``, so they worked but were invisible
+    # to ``dataclasses.fields()``.  A vocabulary that is only half declared
+    # cannot be checked for completeness, and that is exactly how four
+    # hand-written copies of it drifted apart (round-27 findings 1 and 4;
+    # see src/io_specifiers.py).  Declared here so the node itself is the
+    # complete authority a guard can derive from.
+    pos_var: Any = None  # INQUIRE(..., POS=var) — INTEGER query
+    size_var: Any = None  # INQUIRE(..., SIZE=var) — INTEGER query
+    action_var: Any = None  # INQUIRE(..., ACTION=var) — CHARACTER query
+    position_var: Any = None  # INQUIRE(..., POSITION=var) — CHARACTER query
+    delim_var: Any = None  # INQUIRE(..., DELIM=var) — CHARACTER query
+    pad_var: Any = None  # INQUIRE(..., PAD=var) — CHARACTER query
+    unformatted_var: Any = None  # INQUIRE(..., UNFORMATTED=var) — CHARACTER
+    stream_var: Any = None  # INQUIRE(..., STREAM=var) — CHARACTER query
+    iolength_expr: Any = None  # IOLENGTH(io-list) — INTEGER result expression
 
     def __post_init__(self) -> None:
         self.node_type = NodeType.WRITE  # default, overridden by io_type

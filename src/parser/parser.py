@@ -27,6 +27,7 @@ from src.ast_nodes import (
 
 
 from src.parser._expr_mixin import _ExprMixin
+from src.io_specifiers import CHAR_EXPR_IO_SPECS as _CHAR_EXPR_IO_SPECS
 from src.kind_defaults import (
     KIND_CHARACTER as _KIND_CHARACTER,
     KIND_DEFAULT_INT as _KIND_DEFAULT_INT,
@@ -5901,13 +5902,11 @@ _TYPE_KEYWORDS = ("INTEGER", "REAL", "DOUBLE", "DOUBLEPRECISION", "COMPLEX",
 _IO_KEYWORDS = ("READ", "WRITE", "PRINT", "OPEN", "CLOSE", "REWIND",
                 "BACKSPACE", "ENDFILE", "INQUIRE")
 
-# OPEN/CLOSE specifiers whose value is a scalar-default-char-expr (F2018
-# R1209): a bare identifier is a VARIABLE reference, not a string literal.
-# (FILE= follows the same rule but is handled by ast_to_hir's
-# _resolve_io_file_expr via its quote convention, so it is not listed here.)
-_CHAR_EXPR_IO_SPECS = frozenset({
-    "status", "access", "form", "blank", "position", "action", "delim", "pad",
-})
+# ``_CHAR_EXPR_IO_SPECS`` is imported from src.io_specifiers (see the import
+# block): it is the single authority for the specifiers whose value is a
+# scalar-default-char-expr (F2018 R1209), shared with every other consumer.
+# A local copy here was one of the hand-lists that drifted (round-27
+# finding 4); tests/unit/test_io_specifier_authority.py fails if one returns.
 
 # Keyword → parser-method dispatch table for _parse_keyword_statement.
 _KEYWORD_DISPATCH = {

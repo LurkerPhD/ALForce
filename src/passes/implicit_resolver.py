@@ -682,13 +682,20 @@ class ImplicitResolverPass(Pass):
                                    func_names: Set[str],
                                    first_locs: Dict[str, SourceLocation]) -> None:
         """Collect I/O specifier variables (IOSTAT=, ERR=, INQUIRE targets)."""
+        from src.io_specifiers import INQUIRE_RESULT_VARS
         for item in stmt.io_list:
             ImplicitResolverPass._collect_from_expr(
                 item, result, func_names, first_locs, stmt)
-        for _spec_attr in ('iostat_var', 'exist_var', 'opened_var',
-                           'named_var', 'number_var', 'recl_var',
-                           'nextrec_var', 'name_var', 'sequential_var',
-                           'pos_var', 'size_var', 'iolength_expr'):
+        # Iterate the AUTHORITY, not a local copy: this list used to name 12
+        # of the specifiers by hand and silently missed the other 11, so a
+        # variable assigned by e.g. ``INQUIRE(..., ACCESS=ACC)`` was never
+        # registered here (round-27 finding 1 — reachable only because
+        # SymbolCollectorPass keeps the full IMPLICIT rules as a fallback,
+        # which is why the consequence was never observed).  Reading the
+        # authority means a specifier added to IoStatement is picked up with
+        # no edit, and tests/unit/test_io_specifier_authority.py fails if
+        # anyone reintroduces a hand-list.
+        for _spec_attr in sorted(INQUIRE_RESULT_VARS):
             _sv = getattr(stmt, _spec_attr, None)
             if isinstance(_sv, str) and _sv:
                 result.add(_sv.lower().split('(')[0])

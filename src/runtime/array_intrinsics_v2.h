@@ -16,9 +16,23 @@ inline arr<T, N> abs(const arr<T, N>& a) {
     return r;
 }
 
+// ── Array-kind accepts ───────────────────────────────────────────
+// Every rank-1 array runtime class exposes data()/capacity(), so the
+// element-wise intrinsics below are written once over that shape instead
+// of once per container.  f2c::ptr_array gained the same accessors
+// (round-26 audit O2): a POINTER array had NO overloads at all, so
+// `sum(p)` failed to compile even though the converter emitted it
+// correctly.  `array_v2` classes (arr<T,N>, fixed_arr) have capacity();
+// the ptr_array shim reports its single dimension through it too.
+template<typename A>
+using array_like_rank1 = decltype(std::declval<const A&>().data(),
+                                  std::declval<const A&>().capacity(), void());
+
 // ── SUM ─────────────────────────────────────────────────────────
-template<typename T, int N> inline T sum(const arr<T, N>& a) {
-    T s = T(0); auto* d = a.data(); for (int i = 0; i < a.capacity(); i++) s += d[i]; return s;
+template<typename A, typename = array_like_rank1<A>>
+inline auto sum(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T s = T(0); auto* d = a.data(); for (int i = 0; i < (int)a.capacity(); i++) s += d[i]; return s;
 }
 
 // ── SHAPE(a) — shape of an array (Fortran inquiry function) ──
@@ -34,37 +48,48 @@ inline arr<int, 1> shape(const arr<T, N>& a) {
 }
 
 // ── PRODUCT ─────────────────────────────────────────────────────
-template<typename T, int N> inline T product(const arr<T, N>& a) {
-    T p = T(1); auto* d = a.data(); for (int i = 0; i < a.capacity(); i++) p *= d[i]; return p;
+template<typename A, typename = array_like_rank1<A>>
+inline auto product(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T p = T(1); auto* d = a.data(); for (int i = 0; i < (int)a.capacity(); i++) p *= d[i]; return p;
 }
 
 // ── MAXVAL / MINVAL ─────────────────────────────────────────────
-template<typename T, int N> inline T maxval(const arr<T, N>& a) {
-    T m = a.data()[0]; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] > m) m = a.data()[i]; return m;
+template<typename A, typename = array_like_rank1<A>>
+inline auto maxval(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] > m) m = a.data()[i]; return m;
 }
-template<typename T, int N> inline T minval(const arr<T, N>& a) {
-    T m = a.data()[0]; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] < m) m = a.data()[i]; return m;
+template<typename A, typename = array_like_rank1<A>>
+inline auto minval(const A& a) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T m = a.data()[0]; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] < m) m = a.data()[i]; return m;
 }
 
 // ── MAXLOC / MINLOC (Fortran: 1-based) ──────────────────────────
-template<typename R = f2c_i4, typename T, int N> inline R maxloc(const arr<T, N>& a) {
-    int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] > a.data()[idx]) idx = i;
+template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
+inline R maxloc(const A& a) {
+    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] > a.data()[idx]) idx = i;
     return static_cast<R>(idx + 1);
 }
-template<typename R = f2c_i4, typename T, int N> inline R minloc(const arr<T, N>& a) {
-    int idx = 0; for (int i = 1; i < a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
+template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
+inline R minloc(const A& a) {
+    int idx = 0; for (int i = 1; i < (int)a.capacity(); i++) if (a.data()[i] < a.data()[idx]) idx = i;
     return static_cast<R>(idx + 1);
 }
 
 // ── SIZE ────────────────────────────────────────────────────────
-template<typename R = f2c_i4, typename T, int N> inline R size(const arr<T, N>& a, int dim = 0) {
-    return dim > 0 ? a.extent(dim - 1) : a.capacity();
+template<typename R = f2c_i4, typename A, typename = array_like_rank1<A>>
+inline R size(const A& a, int dim = 0) {
+    return dim > 0 ? (R)a.extent(dim - 1) : (R)a.capacity();
 }
 
 // ── DOT_PRODUCT ─────────────────────────────────────────────────
-template<typename T, int N>
-inline T dot_product(const arr<T, N>& a, const arr<T, N>& b) {
-    T s = T(0); for (int i = 0; i < a.capacity(); i++) s += a.data()[i] * b.data()[i]; return s;
+template<typename A, typename B, typename = array_like_rank1<A>,
+         typename = array_like_rank1<B>>
+inline auto dot_product(const A& a, const B& b) {
+    using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data())>>;
+    T s = T(0); for (int i = 0; i < (int)a.capacity(); i++) s += a.data()[i] * b.data()[i]; return s;
 }
 
 // ── MATMUL ──────────────────────────────────────────────────────

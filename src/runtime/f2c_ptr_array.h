@@ -174,6 +174,18 @@ struct ptr_array {
 
     // Shrink-to-fit no-op (compatibility with codegen fallback)
     void shrink_to_fit() {}
+
+    // ── array_intrinsics_v2.h compatibility ──────────────────────
+    // A POINTER array is rank-1 in this runtime, so the dimensional
+    // accessors the intrinsics share with f2c::arr report a single
+    // dimension.  They exist so the array intrinsics (sum/maxval/size/…)
+    // can be written once against the rank-1 API instead of needing a
+    // near-duplicate overload per intrinsic (round-26 audit O2: SUM on a
+    // pointer array had no matching overload at all).
+    std::size_t capacity() const { return size_; }
+    int extent(int d) const { return d == 0 ? static_cast<int>(size_) : 0; }
+    int dims() const { return 1; }
+    int shape_at(int i) const { return i == 0 ? static_cast<int>(size_) : 0; }
 };
 
 } // namespace f2c

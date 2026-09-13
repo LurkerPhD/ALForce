@@ -214,8 +214,7 @@ CASES = _build_cases()
 # directions, so this cannot rot: an entry that starts passing fails the run
 # until it is deleted, and a new divergence fails until it is recorded.
 KNOWN_DIVERGENCES: set = {
-    ("(A2)", "c_long"),
-    ("(A4)", "c_long"),
+
 }
 
 

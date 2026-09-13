@@ -4749,6 +4749,40 @@ struct sprintf_builder {
                 return *this;
             }
         }
+            // Aw on a C-string (a CHARACTER literal, or a CHARACTER dummy
+            // that lowers to const char*).  Fortran's A edit descriptor is
+            // width-based: it writes the LEFTMOST w characters, and only
+            // right-justifies when the field is wider than the value.
+            //
+            // Must precede the raw-byte arm below, which would memcpy the
+            // POINTER itself (sizeof(const char*) == 8) and never truncate —
+            // that is why A2 on 'ABCDEFGHIJ' printed all ten characters.
+            if (spec[0] == '%' && spec[std::strlen(spec) - 1] == 's'
+                    && std::strlen(spec) > 1) {
+                int w = 0;
+                const size_t slen2 = std::strlen(spec);
+                for (size_t i = 1; i + 1 < slen2; i++)
+                    if (spec[i] >= '0' && spec[i] <= '9') w = w * 10 + (spec[i] - '0');
+                const char* cs = nullptr;
+                if constexpr (std::is_same_v<std::decay_t<T>, const char*> ||
+                              std::is_same_v<std::decay_t<T>, char*>) {
+                    cs = val;
+                }
+                if (cs) {
+                    const size_t m = std::strlen(cs);
+                    if (w <= 0) w = (int)m;
+                    const size_t take = std::min((size_t)w, m);
+                    if (w > (int)take)
+                        for (int i = (int)take; i < w; i++)
+                            if (_pos < sizeof(_buf) - 1) _buf[_pos++] = ' ';
+                    if (take && _pos + take < sizeof(_buf)) {
+                        std::memcpy(_buf + _pos, cs, take);
+                        _pos += take;
+                    }
+                    _buf[_pos] = '\0';
+                    return *this;
+                }
+            }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {
             // Direct pointer test (no std::string copy): is spec "%s"-shaped?

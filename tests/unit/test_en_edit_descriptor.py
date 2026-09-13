@@ -110,3 +110,62 @@ def test_en_descriptor_matches_gfortran(tmp_path):
            for i in range(len(CASES)) if ref[i] != got[i]]
     assert not bad, ("EN edit descriptor differs from gfortran:\n"
                      + "\n".join(bad))
+
+
+# ── Aw on a CHARACTER value wider than the field ─────────────────────
+#
+# Fortran's A edit descriptor is width-based: it writes the LEFTMOST w
+# characters when the value is longer than the field, and right-justifies
+# only when the field is wider.  A CHARACTER literal lowers to const char*
+# and took the "A format for non-string types" arm, which memcpy'd the
+# POINTER (sizeof(const char*) == 8) and never truncated — so A2 on
+# 'ABCDEFGHIJ' printed all ten characters.  Covered for a literal and for a
+# variable, because they take different overloads.
+A_CASES = [
+    ("'ABCDEFGHIJ'", "(A2)"),
+    ("'ABCDEFGHIJ'", "(A4)"),
+    ("'ABCDEFGHIJ'", "(A10)"),
+    ("'ABCDEFGHIJ'", "(A12)"),
+    ("'AB'", "(A2)"),
+    ("'AB'", "(A4)"),
+    ("V", "(A2)"),
+    ("V", "(A4)"),
+    ("V", "(A10)"),
+    ("V", "(A12)"),
+]
+
+A_PROG = """\
+PROGRAM GAPAW
+  CHARACTER(LEN=12) V
+  CHARACTER(LEN=40) S
+  V = 'ABCDEFGHIJ'
+""" + "".join(
+    f"  WRITE(S,'{f}') {v}\n  PRINT '(A)', '<{i}|'//S//'|>'\n"
+    for i, (v, f) in enumerate(A_CASES)) + "END\n"
+
+
+def test_a_descriptor_width_matches_gfortran(tmp_path):
+    """Aw must take the leftmost w characters when the value is longer."""
+    f = tmp_path / "aw.f90"
+    f.write_text(A_PROG)
+    ref_exe = tmp_path / "ref_aw"
+    r = _run(["gfortran", "-o", str(ref_exe), str(f)])
+    assert r.returncode == 0, f"gfortran rejected the fixture:\n{r.stderr[:1500]}"
+    out = tmp_path / "out_aw"
+    _run([sys.executable, str(ROOT / "scripts_v2" / "run_pipeline.py"),
+          str(f), "-o", str(out)])
+    cpp = list(out.glob("*.cpp"))
+    assert cpp, "no .cpp emitted"
+    exe = tmp_path / "gen_aw"
+    r = _run(["g++", "-std=c++17", "-O1", "-I", str(out),
+              "-I", str(out / "runtime")] + [str(p) for p in cpp] +
+             ["-o", str(exe), "-lpthread"])
+    assert r.returncode == 0, f"generated C++ did not compile:\n{r.stderr[:1500]}"
+    ref = _run([str(ref_exe)], cwd=str(tmp_path)).stdout.splitlines()
+    got = _run([str(exe)], cwd=str(tmp_path)).stdout.splitlines()
+    assert len(ref) == len(got) == len(A_CASES), (
+        f"expected {len(A_CASES)} lines, gfortran {len(ref)}, generated {len(got)}")
+    bad = [f"  {A_CASES[i][0]:>16s} {A_CASES[i][1]:<8s} "
+           f"gfortran {ref[i].strip()!r} generated {got[i].strip()!r}"
+           for i in range(len(A_CASES)) if ref[i] != got[i]]
+    assert not bad, ("A edit descriptor differs from gfortran:\n" + "\n".join(bad))

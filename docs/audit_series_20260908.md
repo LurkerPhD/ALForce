@@ -2842,3 +2842,29 @@ MYSTRAN 区间 **[49.808, 50.042] vs [49.146, 49.422] 不重叠,比值 0.9861x**
 NASTRAN 只有 2 个 text/plot 工具 `.cpp` 变(`nastplot.cpp`/`text77.cpp`),而
 `write.h`/`intrinsics.h`/`io.h` 三个运行时头变了会重排**所有** TU 的代码布局。
 这正是"对齐是布局彩票"的又一次体现,按已定策略实测接受,不做特殊文件处理。
+
+### LAPACK 语料混合构建 — 工具侧 3 个缺陷(实测复现,非本机环境问题)
+
+**背景**:LAPACK 是唯一**自校验**的语料(百万级数值检查 + 精确错误计数),
+也是另两个语料只**链接**不**转换**的 BLAS/LAPACK 核心的唯一覆盖源。配置
+`f2c_lapack.json` 已提交,但按计划记载**从未跑过**混合构建(`build_lapack/curr`
+不存在)。本次实测:转换侧 **2310/2310 stem 成功生成 `.cpp`,0 error**;但
+`build_lapack.py` 的**混合构建**在 cmake configure 阶段就失败。三个缺陷都可
+独立复现,均在 `.github/skills/lapack-build/scripts/build_lapack.py`。
+
+| # | 缺陷 | 证据 | 后果 |
+|---|---|---|---|
+| L-1 | `_filter_fortran_source_lists`(`:174-206`)按**空格切 token** 后直接 `Path(token).suffix`,**未剥离尾随 `)`** | 隔离复现:输入 `set(X a.f b.f90)` / `set(Y sgesvdq.f sgedmd.f90 sgedmdq.f90)` / `set(CONSTMOD la_constants.f90)` / `7` 个 stem 全在替换集,**只 dropped 3**;`sgedmdq.f90)` 的 `suffix='.f90)'` → `_is_fortran_src` False → 保留 | 行尾/`list(APPEND ...)` 收尾处的 `.f`/`.f90` 永远不被过滤 → `Cannot find source file: sgedmdq.f90` |
+| L-2 | 该函数**只被调用在 `SRC/CMakeLists.txt`**;`BLAS/SRC/CMakeLists.txt` 从未过滤 | 2310 stem 全替换后,`BLAS/SRC/*.f` 全部消失但 `BLAS/SRC/CMakeLists.txt:121 add_library(blas_obj OBJECT ${SOURCES})` 仍引用 `isamax.f` 等 | `Cannot find source file: isamax.f` + `No SOURCES given to target: blas_obj` |
+| L-3 | 生成的 `.cpp` 被放进**悬空** OBJECT 库 `f2c_generated`(`SRC/CMakeLists.txt:591`),**无任何目标消费它** | `grep -rn f2c_generated` 全 overlay 只有那 5 行定义,`add_library(${LAPACKLIB} $<TARGET_OBJECTS:${LAPACKLIB}_obj>)` 不含它 | 即便 configure 通过,转换后的代码**不会进 liblapack.a** —— 构建"成功"也测不到 C++ 路径 |
+
+**另**:`SRC/` 被 100% 替换(`S/` 下 `.f` 剩 0)时,`add_library(lapack_obj OBJECT ${SOURCES})`
+的 `${SOURCES}` 变为空 → `No SOURCES given to target: lapack_obj`;且
+`BUILD_INDEX64_EXT_API=ON` 下 `generate_64bit_suffixed_sources` 只接受
+`.f/.F/.f90/.F90`(`ExtendedAPIHelpers.cmake:41-45`),C++ 源会被 `Skipping non-Fortran`
+跳过 —— 即"全量转换"与"混合构建驱动"在设计上不兼容。
+
+**判定**:这是 LAPACK 混合构建**驱动未实现完**(而非本机环境或转换器缺陷)。
+转换侧证据充分(2310/2310、0 error);要跑通需真正实现"token 替换 + BLAS 过滤 +
+把 `.cpp` 并入正常库目标 (+ `_64` 变体)",属独立工作量,本轮**记录并继续**
+(与 Phase 1 未达标的处置一致:不因单点阻塞整体无人值守)。

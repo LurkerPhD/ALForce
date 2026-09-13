@@ -736,6 +736,9 @@ def _emit_inquire(stmt: CppInquireStmt, lines: List[str], indent: int) -> None:
         ("exist", stmt.exist_var), ("opened", stmt.opened_var),
         ("named", stmt.named_var), ("number", stmt.number_var),
         ("recl", stmt.recl_var), ("nextrec", stmt.nextrec_var),
+        # POS=/SIZE= are INTEGER queries too (round-24 audit, F-8).
+        ("pos", getattr(stmt, 'pos_var', "")),
+        ("size", getattr(stmt, 'size_var', "")),
     ]:
         if var:
             chain += f".{spec_key}({var})"

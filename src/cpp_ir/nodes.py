@@ -509,6 +509,11 @@ class CppInquireStmt(CppStatement):
     number_var: str = ""
     recl_var: str = ""
     nextrec_var: str = ""
+    # POS=/SIZE= are INTEGER INQUIRE queries (stream position, file size in
+    # characters) — distinct from CppReadStmt.pos, the READ stream-position
+    # INPUT (round-24 audit, F-8).
+    pos_var: str = ""
+    size_var: str = ""
     # String/CHARACTER specifiers
     name_var: str = ""
     sequential_var: str = ""

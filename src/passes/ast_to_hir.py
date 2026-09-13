@@ -2023,4 +2023,9 @@ def _io_inquire_specs(node: dict) -> dict:
         "blank_var": node.get("blank_var"),
         "formatted_var": node.get("formatted_var"),
         "form_var": node.get("form_var"),
+        # POS=/SIZE= (round-24 audit, F-8): SIZE was dropped entirely here,
+        # and POS only survived because it shares a name with the READ/WRITE
+        # input field.
+        "pos_var": node.get("pos_var"),
+        "size_var": node.get("size_var"),
     }

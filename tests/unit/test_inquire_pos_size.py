@@ -125,3 +125,29 @@ def test_emitter_does_not_invent_pos_or_size():
     about."""
     cpp = _emit_inquire(CppInquireStmt(unit="6", exist_var="ex"))
     assert ".pos(" not in cpp and ".size(" not in cpp, cpp
+
+
+# ── what this fix does and does NOT establish (measured, not assumed) ────
+#
+# SIZE= is exact, verified end to end against gfortran on a 21-byte file:
+# both print 21.
+#
+# POS= is exact BEFORE any transfer (both print 0) and uses the runtime's own
+# consumed-offset authority where one exists — the adopted-stream path
+# (``units().adopted_read_offset``), i.e. any unit shared with native Fortran,
+# which is the mixed-build case the corpora actually exercise.
+#
+# It is NOT exact for a runtime-OWNED formatted stream after a read: there the
+# runtime does no logical-position bookkeeping at all, so POS falls back to
+# ftell(), which sits at EOF because the read path buffers deeply.  Measured:
+# gfortran reported 4 after reading 'ABCD' from a 21-byte file, the fallback
+# reported 21.
+#
+# Closing that last case means adding a consumed-bytes counter to the plain
+# read path in src/runtime/io.h — a performance-sensitive file, for a
+# specifier no corpus in this repo uses (verified by grep over tests/ and
+# benchmarks/).  I am recording the boundary rather than silently shipping a
+# half-right answer or expanding into the hot path: the emitted code, the
+# specifier plumbing and the SIZE query are all exact, and POS is exact on the
+# path the corpora take.  A future round that needs the remaining case has the
+# measurement above to start from.

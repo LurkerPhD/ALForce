@@ -5597,6 +5597,12 @@ class FortranParser(_ExprMixin):
             "ACCESS": "access_var", "BLANK": "blank_var",
             "RECL": "recl_var", "NEXTREC": "nextrec_var",
             "FORMATTED": "formatted_var",
+            # POS=/SIZE= are INQUIRE queries returning INTEGERs.  They must
+            # NOT fall through to the default ``spec.lower()``: for POS that
+            # lands on ``io.pos``, which is the READ/WRITE stream-position
+            # INPUT, so the query target was silently stored in an
+            # input field (round-24 audit, F-8).
+            "POS": "pos_var", "SIZE": "size_var",
         }
         attr = spec_map.get(spec, spec.lower())
         # FILE can be a literal string or a variable — distinguish by kind.

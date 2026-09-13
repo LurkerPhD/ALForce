@@ -977,6 +977,8 @@ def _lower_inquire(stmt: HirIoStmt, unit: str,
         blank_var=_var_name(getattr(stmt, 'blank_var', None)),
         formatted_var=_var_name(getattr(stmt, 'formatted_var', None)),
         form_var=_var_name(getattr(stmt, 'form_var', None)),
+        pos_var=_var_name(getattr(stmt, 'pos_var', None)),
+        size_var=_var_name(getattr(stmt, 'size_var', None)),
         err_label=getattr(stmt, 'err_label', 0) or None,
         iostat_var=_lower_iostat_spec(getattr(stmt, 'iostat_var', '') or '', ctx),
     )]

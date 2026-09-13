@@ -2550,6 +2550,8 @@ struct inquire_unit_builder {
     int   form_len      = 0;
     f2c::detail::int_sink recl_;
     f2c::detail::int_sink nextrec_;
+    f2c::detail::int_sink pos_;
+    f2c::detail::int_sink size_;
     iostat_var iostat_ptr_;
     bool _executed = false;
     bool _ok = true;
@@ -2580,6 +2582,11 @@ struct inquire_unit_builder {
     inquire_unit_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
     inquire_unit_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
     inquire_unit_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
+    // POS=/SIZE= queries (round-24 audit, F-8).
+    inquire_unit_builder& pos(int& v)          { pos_.bind(v); return *this; }
+    inquire_unit_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
+    inquire_unit_builder& size(int& v)         { size_.bind(v); return *this; }
+    inquire_unit_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
     inquire_unit_builder& name(char* buf, int len)   { name_ = buf; name_len = len; return *this; }
     inquire_unit_builder& access(char* buf, int len) { access_ = buf; access_len = len; return *this; }
     inquire_unit_builder& sequential(char* buf, int len) { sequential_ = buf; sequential_len = len; return *this; }
@@ -2649,6 +2656,41 @@ struct inquire_unit_builder {
                 nextrec_.assign(1);
             }
         }
+        // POS=/SIZE= (round-24 audit, F-8).  POS is the current stream
+        // position in the connection's own units (1-based characters for a
+        // FORMATTED stream, as gfortran reports it); SIZE is the total
+        // length.  Both read UnitInfo directly — no new cached state.
+        if (pos_.bound()) {
+            // POS= is the position of the last data transfer, NOT the 1-based
+            // stream offset: gfortran answers 0 before any I/O and the byte
+            // offset AFTER it (verified: 0 before a READ, 4 after reading
+            // 'ABCD' from a 21-byte file).
+            //
+            // ftell() alone is wrong because the read path buffers deeply: it
+            // sits at EOF (21) while the program has consumed only 4.  The
+            // runtime already tracks the logical offset it has consumed
+            // (``read_offset``, the same value the adopted-read bridge
+            // publishes), so that is the authority; ftell is the fallback for
+            // a unit the runtime does not track.
+            auto& in4 = units().get_info(unit);
+            long long here = units().adopted_read_offset(unit);
+            if (here <= 0 && in4.fp) {
+                long t = ftell(in4.fp);
+                here = (t < 0) ? 0 : (long long)t;
+            }
+            pos_.assign(here);
+        }
+        if (size_.bound()) {
+            auto& in5 = units().get_info(unit);
+            long end = 0;
+            if (in5.fp) {
+                long cur = ftell(in5.fp);
+                if (fseek(in5.fp, 0, SEEK_END) == 0) end = ftell(in5.fp);
+                if (cur >= 0) fseek(in5.fp, cur, SEEK_SET);   // restore
+            }
+            if (end < 0) end = 0;
+            size_.assign((long long)end);
+        }
         if (formatted_ && formatted_len > 0) {
             auto& info3 = units().get_info(unit);
             std::string val = (info3.form == "UNFORMATTED") ? "NO" : "YES";
@@ -2691,6 +2733,8 @@ struct inquire_file_builder {
     f2c::detail::int_sink number_;
     f2c::detail::int_sink recl_;
     f2c::detail::int_sink nextrec_;
+    f2c::detail::int_sink pos_;
+    f2c::detail::int_sink size_;
     char* name_buf   = nullptr;
     int   name_len   = 0;
     char* form_buf   = nullptr;
@@ -2733,6 +2777,11 @@ struct inquire_file_builder {
     inquire_file_builder& recl(f2c_i8& v)   { recl_.bind(v); return *this; }
     inquire_file_builder& nextrec(int& v)      { nextrec_.bind(v); return *this; }
     inquire_file_builder& nextrec(f2c_i8& v)   { nextrec_.bind(v); return *this; }
+    // POS=/SIZE= queries (round-24 audit, F-8).
+    inquire_file_builder& pos(int& v)          { pos_.bind(v); return *this; }
+    inquire_file_builder& pos(f2c_i8& v)       { pos_.bind(v); return *this; }
+    inquire_file_builder& size(int& v)         { size_.bind(v); return *this; }
+    inquire_file_builder& size(f2c_i8& v)      { size_.bind(v); return *this; }
     inquire_file_builder& name(char* buf, int len)   { name_buf = buf; name_len = len; return *this; }
     inquire_file_builder& form(char* buf, int len)   { form_buf = buf; form_len = len; return *this; }
     inquire_file_builder& access(char* buf, int len) { access_buf = buf; access_len = len; return *this; }
@@ -2821,6 +2870,20 @@ struct inquire_file_builder {
             bool _unf = (strcasecmp(info.form.c_str(), "UNFORMATTED") == 0);
             recl_.assign(info.recl / (_unf ? f2c_unformatted_recl_unit() : 1));
             nextrec_.assign(0);
+            // POS=/SIZE= for an OPEN file (round-24 audit, F-8).
+            if (pos_.bound()) {
+                // Same rule as the unit builder: 0 before any transfer, the
+                // transfer offset after it (never 1-based).
+                long here = info.fp ? ftell(info.fp) : 0;
+                pos_.assign((long long)(here < 0 ? 0 : here));
+            }
+            if (size_.bound()) {
+                long end = 0, cur = info.fp ? ftell(info.fp) : -1;
+                if (info.fp && fseek(info.fp, 0, SEEK_END) == 0)
+                    end = ftell(info.fp);
+                if (cur >= 0) fseek(info.fp, cur, SEEK_SET);
+                size_.assign((long long)(end < 0 ? 0 : end));
+            }
             // Derive access/sequential/direct from info.access
             std::string acc = info.access;
             for (auto& c : acc) c = toupper((unsigned char)c);
@@ -2837,6 +2900,16 @@ struct inquire_file_builder {
         } else {
             recl_.assign(0);
             nextrec_.assign(0);
+            // A file that is not open has no stream position; its SIZE is the
+            // on-disk length (0 when the file does not exist), which is what
+            // gfortran reports.
+            if (pos_.bound()) pos_.assign(0);
+            if (size_.bound()) {
+                long end = 0;
+                FILE* f2 = fopen(filename_.c_str(), "rb");
+                if (f2) { fseek(f2, 0, SEEK_END); end = ftell(f2); fclose(f2); }
+                size_.assign((long long)(end < 0 ? 0 : end));
+            }
             _inq_copy(form_buf, form_len, "UNDEFINED");
             _inq_copy(access_buf, access_len, "UNDEFINED");
             _inq_copy(direct_buf, direct_len, "NO");

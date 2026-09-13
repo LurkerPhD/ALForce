@@ -763,6 +763,12 @@ class HirIoStmt(HirStmt):
     blank_var: Any = None
     formatted_var: Any = None
     form_var: Any = None
+    # POS= and SIZE= are INQUIRE QUERIES (INTEGER outputs).  They are NOT
+    # ``pos`` above, which is the READ/WRITE stream-position INPUT — one name
+    # must not mean an input in one statement and an output in another
+    # (round-24 audit, F-8).
+    pos_var: Any = None
+    size_var: Any = None
     # ── OPEN specifiers ──
     newunit: str = ""
     # ── ADVANCE (non-advancing I/O) ──

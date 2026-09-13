@@ -33,7 +33,9 @@ from src.cpp_ir.nodes import (CppStatement, CppVarDecl, CppExprStmt,
                                CppFor, CppWhile, CppIf, CppCompound,
                                CppFunction, CppWriteStmt, CppSwitch,
                                CppForallStmt, CppGoto, CppLabel,
-                               CppCommonBlock)
+                               CppCommonBlock,
+                               # The body-field authority for this layer.
+                               cpp_stmt_body_attrs)
 from src.cpp_ir.cpp_types import (CppType, CppFundamentalType, CppArrayType,
                                    CppReferenceType, CppTemplateType,
                                    CppNamedType, KIND_COMMON_REF)
@@ -339,15 +341,19 @@ def dedup_cpp_var_decls(body: List[CppStatement],
             continue
         if isinstance(s, CppVarDecl):
             _seen.add(s.name.lower())
-        elif isinstance(s, CppFor):
-            s.body = dedup_cpp_var_decls(s.body or [], _seen)
-        elif isinstance(s, CppWhile):
-            s.body = dedup_cpp_var_decls(s.body or [], _seen)
-        elif isinstance(s, CppIf):
-            s.then_body = dedup_cpp_var_decls(s.then_body or [], _seen)
-            s.else_body = dedup_cpp_var_decls(s.else_body or [], _seen)
-        elif isinstance(s, CppCompound):
-            s.stmts = dedup_cpp_var_decls(s.stmts or [], set(_seen))
+        else:
+            # Every nested body, through the shared authority (src/cpp_ir/
+            # nodes.py).  The if/elif chain this replaced listed CppFor /
+            # CppWhile / CppIf / CppCompound and silently skipped
+            # CppWhereStmt, CppForallStmt and CppSwitch (round-21 audit,
+            # H-8: a duplicate declaration inside a WHERE body survived).
+            # A CppCompound gets a COPY of the seen set: a brace block is the
+            # one construct that really does scope, so a name declared in it
+            # must not suppress an outer one (preserved from the chain).
+            for _attr in cpp_stmt_body_attrs(s):
+                _children = getattr(s, _attr, None) or []
+                _sub = set(_seen) if isinstance(s, CppCompound) else _seen
+                setattr(s, _attr, dedup_cpp_var_decls(_children, _sub))
         result.append(s)
     return result
 
@@ -1215,30 +1221,23 @@ def _hoist_write(stmt: CppWriteStmt,
 
 
 def _has_goto_or_label(stmts: List[CppStatement]) -> bool:
-    """True if the statement list (recursively) contains any goto/label."""
+    """True if the statement list (recursively) contains any goto/label.
+
+    Recursion goes through the shared body authority (src/cpp_ir/nodes.py).
+    The hand-written chain this replaced listed every container EXCEPT
+    CppWhereStmt, so a GOTO inside a WHERE body was reported absent — and
+    this function is the guard that decides whether a WRITE hoist has to be
+    protected from a GOTO crossing it (round-21 audit, H-7).
+    """
     for s in stmts:
         if isinstance(s, (CppGoto, CppLabel)):
             return True
-        if isinstance(s, CppCompound):
-            if _has_goto_or_label(s.stmts):
-                return True
-        elif isinstance(s, CppWhile):
-            if s.body and _has_goto_or_label(s.body):
-                return True
-        elif isinstance(s, CppFor):
-            if s.body and _has_goto_or_label(s.body):
-                return True
-        elif isinstance(s, CppIf):
-            if s.then_body and _has_goto_or_label(s.then_body):
-                return True
-            if s.else_body and _has_goto_or_label(s.else_body):
-                return True
-        elif isinstance(s, CppSwitch):
-            for case in s.cases:
-                if _has_goto_or_label(case.body):
-                    return True
-        elif isinstance(s, CppForallStmt):
-            if s.body and _has_goto_or_label(s.body):
+        for _attr in cpp_stmt_body_attrs(s):
+            _children = getattr(s, _attr, None)
+            # ``elsewhere`` holds CppElsewhere objects, not statements — they
+            # are containers themselves, so recurse through them the same way
+            # (cpp_stmt_body_attrs knows their `body`).
+            if _children and _has_goto_or_label(_children):
                 return True
     return False
 
@@ -1263,23 +1262,14 @@ def _process_write_hoist_body(body: List[CppStatement],
 
 def _walk_write_hoist_children(stmt: CppStatement,
                                tmp_counter: Iterator[int]) -> None:
-    """Recurse into compound statements and process their bodies."""
-    if isinstance(stmt, CppCompound):
-        stmt.stmts = _process_write_hoist_body(stmt.stmts, tmp_counter)
-    elif isinstance(stmt, CppWhile):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
-    elif isinstance(stmt, CppFor):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
-    elif isinstance(stmt, CppIf):
-        if stmt.then_body:
-            stmt.then_body = _process_write_hoist_body(stmt.then_body, tmp_counter)
-        if stmt.else_body:
-            stmt.else_body = _process_write_hoist_body(stmt.else_body, tmp_counter)
-    elif isinstance(stmt, CppSwitch):
-        for case in stmt.cases:
-            case.body = _process_write_hoist_body(case.body, tmp_counter)
-    elif isinstance(stmt, CppForallStmt):
-        if stmt.body:
-            stmt.body = _process_write_hoist_body(stmt.body, tmp_counter)
+    """Recurse into compound statements and process their bodies.
+
+    Every nested body comes from the shared authority (src/cpp_ir/nodes.py):
+    the hand-written chain this replaced omitted CppWhereStmt, so a WRITE
+    inside a WHERE body was never hoisted (round-21 audit, H-7).
+    """
+    for _attr in cpp_stmt_body_attrs(stmt):
+        _children = getattr(stmt, _attr, None)
+        if _children:
+            setattr(stmt, _attr,
+                    _process_write_hoist_body(_children, tmp_counter))

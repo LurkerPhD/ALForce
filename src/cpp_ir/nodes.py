@@ -8,7 +8,7 @@ a C++ language construct that can appear in the generated output.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import List, Optional, Any, Union, TYPE_CHECKING
+from typing import List, Optional, Any, Tuple, Union, TYPE_CHECKING
 if TYPE_CHECKING:
     from src.cpp_ir.expressions import CppExpression
 from src.cpp_ir.cpp_types import CppType, CppFundamentalType
@@ -575,6 +575,56 @@ class CppElsewhere:
     """ELSEWHERE [mask] branch within a WHERE construct."""
     mask: Optional[str] = None        # mask expression (None = ELSEWHERE)
     body: List[CppStatement] = field(default_factory=list)
+
+
+# ── Statement-body attributes: the authority for "which CppIR attributes hold
+# a nested body" ─────────────────────────────────────────────────────────
+#
+# The CppIR counterpart of HIR's CONSTRUCT_BODY_ATTRS, and the field-name view
+# of the check in src/cpp_ir/validation._stmt_child_bodies.  A walker that
+# rewrites bodies needs the ATTRIBUTE NAME (to assign the rewritten list
+# back), which is why this yields names rather than lists.
+#
+# It lives here, beside the dataclasses, for the same reason the HIR one does:
+# the layer that owns the node shape must be where "which fields are bodies"
+# is decided.  Round-21 audit findings H-7/H-8 were two walkers in
+# src/cpp_ir/transform.py that spelled their own list and never descended into
+# CppWhereStmt — so a GOTO inside a WHERE body was invisible to the WRITE-hoist
+# guard, and a duplicate declaration inside one survived dedup.
+#
+# tests/unit/test_cpp_stmt_body_attrs.py re-derives this by reflection and
+# fails when a container class gains a body field that is not listed.
+_BODY_ATTRS_BY_CLASS = {
+    "CppCompound": ('stmts',),
+    "CppFor": ('body',),
+    "CppWhile": ('body',),
+    "CppForallStmt": ('body',),
+    "CppLambda": ('body',),
+    "CppIf": ('then_body', 'else_body'),
+    "CppWhereStmt": ('body', 'elsewhere'),
+    "CppElsewhere": ('body',),
+    "CppSwitch": ('cases',),          # a list of CppCase, each with .body
+    "CppCase": ('body',),
+}
+
+CPP_CONTAINER_CLASSES = tuple(_BODY_ATTRS_BY_CLASS)
+
+
+def cpp_stmt_body_attrs(stmt: object) -> Tuple[str, ...]:
+    """The attribute names of *stmt* that hold nested statement lists.
+
+    Empty for a leaf statement.  Use with ``getattr``/``setattr`` so a walker
+    never names a body field itself::
+
+        for attr in cpp_stmt_body_attrs(s):
+            children = getattr(s, attr, None) or []
+            setattr(s, attr, walk(children))
+    """
+    for cls_name, attrs in _BODY_ATTRS_BY_CLASS.items():
+        cls = globals().get(cls_name)
+        if cls is not None and isinstance(stmt, cls):
+            return attrs
+    return ()
 
 
 @dataclass

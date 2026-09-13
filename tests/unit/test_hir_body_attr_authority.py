@@ -58,11 +58,16 @@ BODY_NAMES = {"body", "then_body", "else_body", "else_if_blocks",
 _WRAPPER_BODY_NAMES = {"cases", "else_if_blocks", "elsewhere"}
 
 # Files that legitimately name body fields WITHOUT being a walker:
-#   - the HIR layer defines the node shape (and the authority itself);
-#   - lowering builds statements field by field (constructors, not traversal).
+#   - each IR layer DEFINES the authority for its own nodes (that is where the
+#     list is supposed to be spelled out — once);
+#   - hir_utils re-exports the HIR one.
+# Every other module must READ the authority.  ``cpp_ir/nodes.py`` defines the
+# CppIR counterpart (cpp_stmt_body_attrs); its own list is checked by
+# tests/unit/test_cpp_stmt_body_attrs.py instead.
 _EXEMPT = {
     "hir/nodes.py",
-    "passes/hir_utils.py",   # defines/ re-exports the authority; inspected below
+    "cpp_ir/nodes.py",
+    "passes/hir_utils.py",
 }
 
 
@@ -106,10 +111,11 @@ def test_no_walker_hand_writes_a_body_attribute_list():
             offenders.append(f"src/{rel}:{lineno} spells {names}")
     assert not offenders, (
         "these walkers spell their own body-attribute list instead of reading "
-        "CONSTRUCT_BODY_ATTRS — a body field added to the HIR will be silently "
+        "the shared authority — a body field added to the IR will be silently "
         "skipped by every one of them (this is exactly how a call in an "
         "ELSEWHERE branch lost its ABI slot):\n  " + "\n  ".join(offenders)
-        + "\n\nImport it:  from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS"
+        + "\n\nHIR walkers:  from src.passes.hir_utils import CONSTRUCT_BODY_ATTRS"
+          "\nCppIR walkers: from src.cpp_ir.nodes import cpp_stmt_body_attrs"
     )
 
 

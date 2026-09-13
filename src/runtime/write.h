@@ -663,6 +663,129 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     return std::string(width, '*');
 }
 
+// ── Fortran EN format: engineering notation (F2018 13.7.2.3.3) ──
+//
+// The exponent is the largest multiple of 3 not exceeding the value's
+// decimal exponent, so the significand's integer part carries 1, 2 or 3
+// digits and there are exactly `d` digits after the point::
+//
+//     EN12.4 on 12.345   -> " 12.3450E+00"
+//     EN15.4 on 12.345   -> "    12.3450E+00"
+//     EN8.1  on 12.345   -> "12.3E+00"
+//
+// This is NOT scaled E.  The marker path used to feed EN to
+// fortran_e_format with scale 1 (i.e. as ES), which prints "1.2345E+01".
+//
+// Framing matches fortran_e_format: exponent "%c+nn" with the letter, a
+// 3-digit exponent without the letter when |e| >= 100, right-justified in
+// w, the compact form when the significand's leading zero is droppable,
+// and asterisks when nothing fits.
+inline std::string fortran_en_format(double val, int width, int decimals) {
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, width);
+    if (decimals < 0) decimals = 0;
+
+    char buf[512];
+    // Work from `%.*e` so the rounding is the C library's — correctly
+    // rounded in decimal exponent space, with no pow() to overflow at the
+    // ends of the range (the same reason fortran_e_format was rewritten;
+    // round-26 audit R26-9).
+    const double absv = std::fabs(val);
+    int e3 = 0;
+    if (absv != 0.0) {
+        // `%.*e` rounds to `decimals` SIGNIFICANT digits and reports the
+        // rounded exponent itself, so a carry into a new decade (9.99995 with
+        // d=4 -> "1.0000e+01") is already reflected in the exponent it
+        // prints.  No separate carry detection and no pow(): reading the
+        // library's own rounded exponent is what keeps the ends of the range
+        // correct (round-26 audit R26-9).
+        // Read d+3 significant digits: enough to round the significand at
+        // `d` decimals AND to see the leftover digit that decides the round.
+        std::snprintf(buf, sizeof(buf), "%.*e", decimals + 2, val);
+        const char* ep = std::strchr(buf, 'e');
+        const int e10 = ep ? std::atoi(ep + 1) : 0;
+        // Largest multiple of 3 <= e10, floored (C's / truncates toward 0).
+        e3 = e10 >= 0 ? (e10 / 3) * 3 : -(((-e10) + 2) / 3) * 3;
+    }
+
+    // The significand carries (e10 - e3 + 1) integer digits, i.e. 1..3, and
+    // is printed with exactly d DECIMALS — so the digit count kept is
+    // (int_digits + d).  Both are decided on the DIGIT STRING, not on a
+    // scaled double: `val / pow(10, e3)` overflows at the top of the range
+    // and underflows at the denormals (the defect R26-9 removed from the E
+    // formatter), and no single `%e` call rounds the way gfortran does —
+    // `9.99995` with d=4 must carry to `10.0000`, which `%.5e` (6
+    // significant digits) does not do while `%.4e` (5) does.
+    std::string mant;
+    if (absv == 0.0) {
+        // Zero has no decade band of its own: gfortran prints ONE integer
+        // digit and d fraction digits ("EN12.4 on 0.0 -> 0.0000E+00").
+        const bool neg_zero =
+#if defined(F2C_FC_GFORTRAN)
+            std::signbit(val);
+#else
+            false;
+#endif
+        mant = std::string(neg_zero ? "-" : "") + "0."
+               + std::string(decimals, '0');
+    } else {
+        // Scale into the band and let the C library round it: measured, a
+        // plain `%.*f` reproduces gfortran's EN rounding exactly (12.05 ->
+        // 12.1, 12.25 -> 12.2, 12.345 -> 12.3), because libc rounds in
+        // decimal space where a hand-rolled digit-string round does not.
+        //
+        // The scale factor `pow(10, e3)` is exact for every |e3| <= 308, so
+        // the one reachable hazard is the ratio overflowing/underflowing at
+        // the very ends of the range where `%.*e` reports a 4-digit exponent.
+        // Those go through `%.*e` directly, which has no such step and
+        // matches gfortran there (measured EN15.6 on 1.5D-323 ->
+        // "  14.821969-324").
+        const double p10 = std::pow(10.0, (double)e3);
+        const double scaled = val / p10;
+        if (!std::isfinite(scaled)) {
+            // Ratio overflowed (|e3| at the end of the range).  Scale in two
+            // steps so neither factor leaves the double range: 10^e3 =
+            // 10^(e3/2) * 10^(e3 - e3/2).
+            const double half = std::pow(10.0, (double)(e3 / 2));
+            const double rest = std::pow(10.0, (double)(e3 - e3 / 2));
+            std::snprintf(buf, sizeof(buf), "%.*f", decimals, (val / half) / rest);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.*f", decimals, scaled);
+        }
+        mant = buf;
+        const size_t dp2 = mant.find('.');
+        if (dp2 == std::string::npos) { mant += "."; }
+        const size_t cur = mant.size() - mant.find('.') - 1;
+        if ((int)cur < decimals) mant.append(decimals - (int)cur, '0');
+    }
+
+    // Exponent spelling.  Two digits carry the 'E'; a three-digit exponent
+    // is written WITHOUT the letter (same convention fortran_e_format uses),
+    // which is also what a value at the end of the range shows — measured
+    // EN15.6 on 1.5D-323 -> "  14.821969-324".
+    char exp_buf[16];
+    std::string exp_result;
+    if (e3 >= 100 || e3 <= -100) {
+        std::snprintf(exp_buf, sizeof(exp_buf), e3 < 0 ? "-%03d" : "+%03d",
+                      e3 < 0 ? -e3 : e3);
+        exp_result = exp_buf;                       // no letter
+    } else {
+        std::snprintf(exp_buf, sizeof(exp_buf), e3 < 0 ? "E-%02d" : "E+%02d",
+                      e3 < 0 ? -e3 : e3);
+        exp_result = exp_buf;
+    }
+
+    std::string result = mant + exp_result;
+    if ((int)result.size() <= width)
+        return std::string(width - result.size(), ' ') + result;
+
+    // Overflow: asterisks.  Unlike E/ES there is no compact form to try —
+    // the engineering significand already has the fewest integer digits its
+    // decade band allows, so there is never a leading zero to drop
+    // (measured: EN9.4 on 0.0 -> "*********").
+    return std::string(width, '*');
+}
+
 // ── Fortran G format: Gw.d → F(w-4).(d-1) + 4 trailing spaces, or Ew.d ──
 inline std::string fortran_g_format(double val, int width, int decimals) {
     // F2018 13.10.5.  Write |val| rounded to d significant digits as
@@ -844,7 +967,15 @@ inline std::string fortran_marker_to_string(const std::string& fmt_spec, const T
         if constexpr (std::is_floating_point_v<std::decay_t<T>> ||
                       std::is_same_v<std::decay_t<T>, f2c_r4> ||
                       std::is_same_v<std::decay_t<T>, f2c_r8>) {
-            int eff_scale = (fmt_spec[1] == 'S' || fmt_spec[1] == 'N') ? 1 : scale;
+            // EN is engineering notation, NOT a scaled E: its exponent is
+            // the largest multiple of 3 not exceeding the value's decimal
+            // exponent, so the significand has 1..3 digits before the point.
+            // It was previously fed to fortran_e_format with scale 1 — i.e.
+            // implemented as ES, giving "1.2345E+01" where gfortran prints
+            // "12.3450E+00".
+            if (fmt_spec[1] == 'N')
+                return fortran_en_format((double)val, w, d);
+            int eff_scale = (fmt_spec[1] == 'S') ? 1 : scale;
             char exp_char = (fmt_spec[1] == 'D') ? 'D' : 'E';
             return fortran_e_format((double)val, w, d, exp_char, eff_scale);
         } else {

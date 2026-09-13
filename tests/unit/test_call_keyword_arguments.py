@@ -110,3 +110,39 @@ def test_keyword_and_positional_arguments_mix(tmp_path):
     assert got == ref, (
         "mixed positional/keyword arguments were mis-ordered\n"
         f"  gfortran  : {ref!r}\n  generated : {got!r}")
+
+
+# ── Round-26 audit, R26-1 ────────────────────────────────────────────
+# A keyword may NOT skip over an unbound dummy: the omitted middle dummy
+# is an OPTIONAL one, and the ABI slot for it must stay a nullptr IN ITS
+# POSITION.  The round-25 resolver dropped the keyword binding when it
+# saw the gap (correctly refusing to compact), but the call then went out
+# with the keyword's value still in its positional slot — so
+# `CALL SHOW(1, 2, D=4)` emitted show(1, 2, 4, nullptr): the 4 binds C
+# and the required D gets nullptr.  Measured: exit 139 (SIGSEGV), where
+# gfortran prints A=1 B=2 Cpr=F D=4.
+OPT_SKIP = """\
+      MODULE MKO
+      CONTAINS
+      SUBROUTINE SHOW(A, B, C, D)
+      INTEGER, INTENT(IN) :: A, B, D
+      INTEGER, OPTIONAL, INTENT(IN) :: C
+      WRITE(*,'("A=",I0," B=",I0," Cpr=",L1," D=",I0)') A, B, PRESENT(C), D
+      END SUBROUTINE SHOW
+      END MODULE MKO
+
+      PROGRAM GAPKWOPT
+      USE MKO
+      CALL SHOW(1, 2, D=4)
+      END
+"""
+
+
+def test_keyword_does_not_skip_an_unbound_optional_dummy(tmp_path):
+    """``CALL SHOW(1, 2, D=4)`` (C omitted) must bind D=4, not C=4."""
+    ref = _reference(OPT_SKIP, tmp_path, "optskip")
+    assert ref, "gfortran unavailable or rejects the fixture"
+    got = _generated(OPT_SKIP, tmp_path, "optskip")
+    assert got == ref, (
+        "a keyword skipped an unbound OPTIONAL dummy and the values shifted\n"
+        f"  gfortran  : {ref!r}\n  generated : {got!r}")

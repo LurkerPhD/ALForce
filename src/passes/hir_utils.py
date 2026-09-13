@@ -197,10 +197,16 @@ class _HirVarCollector:
             self._visit_expr(expr.operand)
         elif hasattr(expr, 'target'):
             self._visit_expr(expr.target)
-        elif hasattr(expr, 'base'):
-            self._visit_expr(expr.base)
-            for idx in getattr(expr, 'indices', []):
-                self._visit_expr(idx)
+        # Subscripts on ANY node that carries them.  This branch used to test
+        # ``hasattr(expr, 'base')`` — a field no HIR node defines — so the
+        # whole branch, INCLUDING the indices walk nested inside it, was
+        # dead: a variable used only as a derived-type subscript (``a%b(k)``)
+        # or in a substring-ref's ``indices`` was never collected, while the
+        # same variable as an array-ref subscript was (round-22 audit).
+        # ``HirArrayRef`` is handled by name above; this covers the rest.
+        for _idx in getattr(expr, 'indices', []) or []:
+            if _idx is not None:
+                self._visit_expr(_idx)
         # MemberAccess — target object
         if hasattr(expr, 'member') and hasattr(expr, 'target'):
             self._visit_expr(expr.target)

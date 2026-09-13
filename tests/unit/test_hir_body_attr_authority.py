@@ -163,3 +163,67 @@ def test_the_specific_elsewhere_gap_is_closed():
     assert "elsewhere" in CONSTRUCT_BODY_ATTRS, (
         "HirWhere.elsewhere is a body field; without it a call in an "
         "ELSEWHERE branch is invisible to every walker (round-21 audit, H-2)")
+
+
+# ── stale field names in hasattr guards ──────────────────────────────────
+
+# HIR-walking modules: a `hasattr`/`getattr` guard there is about an HIR node,
+# so a field name it uses must exist on one.  Deliberately an explicit list
+# rather than "every module" — `type_mapping` and the parser have their OWN
+# node vocabularies where `base` (e.g. on a FortranType) is legitimate, and a
+# blanket scan would flag them (it did, on the first run of this test).
+_HIR_WALKING_MODULES = (
+    "passes/hir_utils.py",
+    "passes/forward_decls.py",
+    "passes/call_abi_classifier.py",
+    "passes/char_to_hollerith.py",
+    "passes/hollerith_resolve_pass.py",
+    "passes/operator_overload_resolve.py",
+    "passes/flow_analysis.py",
+    "passes/generic_interface_resolve.py",
+    "passes/symbol_collector.py",
+    "hir/call_counts.py",
+)
+
+
+def test_hir_walkers_do_not_guard_on_a_field_no_hir_node_has():
+    """A ``hasattr(x, 'field')`` guard in a HIR walker naming a field no HIR
+    node defines is dead code — and if a real traversal was nested under it,
+    that traversal is dead too.  Round-22 found exactly that:
+    ``hasattr(expr, 'base')`` guarded a subscript walk, silently dropping
+    ``a%b(k)``'s ``k`` from the collected variable names."""
+    known = set()
+    for obj in vars(N).values():
+        if (inspect.isclass(obj) and dataclasses.is_dataclass(obj)
+                and getattr(obj, "__module__", "") == "src.hir.nodes"):
+            known.update(f.name for f in dataclasses.fields(obj))
+    # Non-HIR attributes a HIR walker legitimately probes.
+    ALLOW = {"is_array", "is_procedure", "is_parameter", "is_intrinsic",
+             "is_elemental", "cpp_name", "cpp_type", "source_loc", "units",
+             "file_id", "kind", "name"}
+    suspects = []
+    for path, rel in _iter_src():
+        if rel not in _HIR_WALKING_MODULES:
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ("hasattr", "getattr")
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)):
+                continue
+            fld = node.args[1].value
+            if fld in known or fld in ALLOW or fld.startswith("_"):
+                continue
+            suspects.append(f"src/{rel}:{node.lineno} probes {fld!r}")
+    assert not suspects, (
+        "these HIR walkers probe a field no HIR node defines — the branch "
+        "(and any traversal nested in it) is dead code:\n  "
+        + "\n  ".join(suspects)
+        + "\n\nIf the field belongs to another layer's node, add the module to "
+          "_HIR_WALKING_MODULES' exclusions instead of leaving the guard.")

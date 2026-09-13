@@ -705,8 +705,9 @@ class ForwardDeclPass(Pass):
                 _scan(n.operand)
             if hasattr(n, 'step'):
                 _scan(n.step)
-            if hasattr(n, 'base'):
-                _scan(n.base)
+            # ``base`` is not a field of any HIR node — the guard that named
+            # it was dead code (round-22 audit).  Subscripts live in
+            # ``indices``, which is what actually needs visiting.
             if hasattr(n, 'indices') and isinstance(n.indices, list):
                 for s in n.indices:
                     _scan(s)

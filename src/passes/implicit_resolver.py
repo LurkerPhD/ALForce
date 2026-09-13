@@ -477,9 +477,48 @@ class ImplicitResolverPass(Pass):
             elif isinstance(stmt, HirIoStmt):
                 ImplicitResolverPass._collect_io_specifier_refs(
                     stmt, result, func_names, first_locs)
+            elif isinstance(stmt, HirDeclaration):
+                # A declaration's expressions are TYPE-SPEC parts, not
+                # variable references: ``CHARACTER(1*BYTE)`` has ``BYTE`` in
+                # ``length_expr``, and it names a KIND SELECTOR, not a
+                # variable.  ``_collect_declared_names`` already handles the
+                # symbols this statement declares; its type-spec contributes
+                # nothing to ``all_refs``.
+                #
+                # The round-24 catch-all in ``_collect_stmt_leaf_refs`` walks
+                # every expression position, which includes ``length_expr``,
+                # so without this arm a declaration like the above minted an
+                # implicit variable for the selector and warned
+                # ``W001 Implicitly typed variable 'byte' as REAL`` — 22 new
+                # warnings across MYSTRAN, 0 at 7f2d0d85, with a
+                # byte-identical .cpp (the selector never reaches codegen).
+                ImplicitResolverPass._collect_decl_type_spec_refs(
+                    stmt, result, func_names, first_locs)
             else:
                 ImplicitResolverPass._collect_stmt_leaf_refs(
                     stmt, result, func_names, first_locs)
+
+    @staticmethod
+    def _collect_decl_type_spec_refs(stmt: HirDeclaration, result: Set[str],
+                                     func_names: Set[str],
+                                     first_locs: Dict[str, SourceLocation]) -> None:
+        """Collect the names a declaration's TYPE-SPEC legitimately references.
+
+        Only the bound EXPRESSIONS of an explicit shape are variable
+        references (``CHARACTER(LEN=N)``, ``REAL :: A(1:N)``): those name
+        variables and must be typed.  A kind selector (``1*BYTE``) is not —
+        it is resolved as a constant by kind resolution, and minting an
+        implicit variable for it is wrong (and warns).
+
+        ``length_expr``/``kind_name`` are therefore deliberately NOT walked;
+        ``length_inquiry`` (``LEN(X)``) keeps its own arm because ``X`` IS a
+        variable reference.
+        """
+        for _attr in ('length_inquiry',):
+            _e = getattr(stmt, _attr, None)
+            if _e is not None:
+                ImplicitResolverPass._collect_from_expr(
+                    _e, result, func_names, first_locs, stmt)
 
     @staticmethod
     def _collect_stmt_leaf_refs(stmt: HirStmt, result: Set[str],

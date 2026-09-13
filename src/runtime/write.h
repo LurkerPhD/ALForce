@@ -441,6 +441,31 @@ inline std::string fortran_list_real_ld(long double val) {
 // exp_char: 'E' for E format, 'D' for D format
 // width: total field width, decimals: digits after decimal
 // scale_factor: P scale factor (kP: multiply mantissa by 10^k, reduce exponent by k)
+// How a non-finite value in a numeric edit descriptor is written: not as a
+// number at all, but as a right-justified character string — the sign, then
+// 'Infinity' if the field holds it, else 'Inf', else asterisks; and NaN,
+// always unsigned.  gfortran applies this to EVERY numeric descriptor (E, D,
+// G, F, ES, EN), with F using the whole field width and E its d-digit minimum.
+// Two code paths must agree on it — the marker formatter (E/D/G/ES/EN) and
+// the printf conversion path (F) — so the rule lives here once (round-26
+// follow-ups R26-10/R26-11).
+//
+// NaN ignores its sign bit on purpose: glibc prints "-nan" when it is set,
+// a sign gfortran never emits.
+inline std::string fortran_nonfinite_text(double val, int width) {
+    if (std::isnan(val)) {
+        if (width < 3) return std::string(width, '*');
+        return std::string(width - 3, ' ') + "NaN";
+    }
+    const char* sign = (val < 0) ? "-" : "";
+    for (const char* txt : { "Infinity", "Inf" }) {
+        std::string s = std::string(sign) + txt;
+        if (static_cast<int>(s.size()) <= width)
+            return std::string(width - s.size(), ' ') + s;
+    }
+    return std::string(width, '*');
+}
+
 inline std::string fortran_e_format(double val, int width, int decimals, char exp_char, int scale_factor = 0) {
     char buf[256];
     double absv = std::fabs(val);
@@ -449,28 +474,12 @@ inline std::string fortran_e_format(double val, int width, int decimals, char ex
     // factor (including its overflow rule) for NaN and prints right-justified
     // "NaN" (no sign, even for negative NaN); fields narrower than 3 get
     // asterisks.  Same convention as the list-directed formatters above.
-    if (std::isnan(val)) {
-        if (width < 3) return std::string(width, '*');
-        return std::string(width - 3, ' ') + "NaN";
-    }
-
-    // Infinity is edited as a character string — 'Inf' when the field is too
-    // narrow for 'Infinity', asterisks below 3 — sign first, right-justified,
-    // and the scale factor is ignored, all exactly as for NaN.  Without this
-    // the significand extraction below printed whatever libc's "%.*e" makes
-    // of an infinity ("0.infE+01"), and G's E branch inherited it (round-26
-    // follow-up, R26-10).  Measured against gfortran:
-    //   E12.4 inf -> "    Infinity",  E+8 -> "Infinity",
-    //   E7.4 -> "    Inf",  E3.4 -> "Inf",  E2.4 -> "**"
-    if (std::isinf(val)) {
-        const char* sign = (val < 0) ? "-" : "";
-        for (const char* txt : { "Infinity", "Inf" }) {
-            std::string s = std::string(sign) + txt;
-            if (static_cast<int>(s.size()) <= width)
-                return std::string(width - s.size(), ' ') + s;
-        }
-        return std::string(width, '*');
-    }
+    // NaN and infinity are edited as character strings, not numbers — see
+    // fortran_nonfinite_text.  Without this the significand extraction below
+    // printed whatever libc's "%.*e" makes of an infinity ("0.infE+01"), and
+    // G's E branch inherited it (round-26 follow-up, R26-10).
+    if (std::isnan(val) || std::isinf(val))
+        return fortran_nonfinite_text(val, width);
 
     // Check for scale factor overflow BEFORE handling zero:
     // positive P >= d+2, negative |P| >= d (ifort uses |P| >= d for negative)
@@ -2316,6 +2325,19 @@ struct write_builder {
         }
         if (w <= 0) w = 12;
         if (d < 0) d = 6;
+        // A non-finite value has no digits to F-edit: gfortran writes a
+        // right-justified character string instead — the sign, then
+        // 'Infinity' when the field holds it, else 'Inf', else asterisks;
+        // and NaN, always without a sign (libc prints "-nan" for a
+        // negative-signed NaN, a sign gfortran never emits).  This mirrors
+        // the marker path's editing for E/D/G (round-26 follow-up, R26-11);
+        // F's effective width is the field width w itself, since F has no
+        // minimum-digits rule to clamp.
+        if (std::isnan(val) || std::isinf(val)) {
+            std::string txt = fortran_nonfinite_text(val, w);
+            fwrite(txt.data(), 1, txt.size(), fp);
+            return;
+        }
         // '+' widens the field by one digit for a positive value, so the
         // sign-aware field is w, not w+1 — %+*.*f does that itself.
         const char* _sign = plus ? "+" : "";
@@ -4418,6 +4440,36 @@ struct sprintf_builder {
             _pos += clen;
             _buf[_pos] = '\0';
             return *this;
+        }
+        // A non-finite real in a numeric edit descriptor is a right-justified
+        // character string, not a number — snprintf would print libc's
+        // spelling ("inf", and "-nan" for a negative-signed NaN, a sign
+        // gfortran never emits).  Fw.d is the one numeric descriptor that
+        // reaches this printf path; E/D/G/ES/EN arrive as markers and are
+        // handled above, but both read the same rule.  This guard stands
+        // BEFORE the dispatch chain rather than as an arm of it: f2c_r8 is an
+        // alias for double, so a non-finite real would otherwise take the
+        // arithmetic arm below, which reinterprets bytes for A format.
+        // Round-26 follow-up, R26-11.
+        if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+            if (std::isnan(static_cast<double>(val)) ||
+                std::isinf(static_cast<double>(val))) {
+                int w = 12;   // F's default field width
+                size_t slen = std::strlen(spec);
+                if (slen >= 2 && spec[0] == '%') {
+                    const char* q = spec + 1;
+                    if (*q == '+' || *q == '-' || *q == ' ') q++;
+                    int parsed = 0;
+                    while (*q >= '0' && *q <= '9') { parsed = parsed * 10 + (*q - '0'); q++; }
+                    if (parsed > 0) w = parsed;
+                }
+                std::string _nf = fortran_nonfinite_text(static_cast<double>(val), w);
+                size_t _nfclen = std::min(_nf.size(), sizeof(_buf) - _pos - 1);
+                std::memcpy(_buf + _pos, _nf.data(), _nfclen);
+                _pos += _nfclen;
+                _buf[_pos] = '\0';
+                return *this;
+            }
         }
         // Handle char + %s format: use %c to avoid undefined behavior
         if constexpr (std::is_same_v<std::decay_t<T>, char>) {

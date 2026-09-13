@@ -826,6 +826,11 @@ inline std::string fortran_format_to_printf(const char* fmt) {
     const char* p = fmt;
     int current_scale = 0; // P scale factor for E/D format
     int current_depth = 0; // group nesting depth
+    // SP/SS/ plus-or-minus sign control for the rest of the format.
+    // Sticky per statement like current_scale, and reset by S.  Only the
+    // "always +" form needs state: SS (default) is printf's normal
+    // behaviour, and S restores that default.
+    bool sign_plus = false;
 
     // Fortran ignores blank characters inside a format specification
     // (e.g. "E1 2. 4" is the same as "E12.4").  Blank-embedded numeric
@@ -941,6 +946,36 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                 if (!c || c == ')' || c == ',') break;
 
                 switch (c) {
+                    case 'S': case 's': {
+                        // Sign control — SP / SS / S.  These are MODIFIERS,
+                        // not output descriptors: SP makes the processor
+                        // print an explicit '+' for positive values for the
+                        // rest of the statement, SS restores the default
+                        // (sign only when negative), S restores the default
+                        // too.  None of them consumes a data item.
+                        //
+                        // Falling through to `default:` emitted the letters
+                        // verbatim, so '(SP,I5,SS,I5)' printed
+                        // 'S   42SS   42' instead of '  +42   42' and shifted
+                        // every following column of the record (round-25
+                        // audit, F3).
+                        //
+                        // NOTE: 'ES'/'EN' are consumed by the 'E' case below
+                        // before this one is reached, so a leading S here is
+                        // always the sign-control form.
+                        const char* q = p + 1;
+                        if (*q && toupper((unsigned char)*q) == 'P') {
+                            sign_plus = true;
+                            p = q + 1;
+                        } else if (*q && toupper((unsigned char)*q) == 'S') {
+                            sign_plus = false;
+                            p = q + 1;
+                        } else {
+                            sign_plus = false;  // bare S: back to default
+                            p = q;
+                        }
+                        break;
+                    }
                     case 'I': case 'i': {
                         int w = 0, d = -1;
                         p++; p = skip_blanks(p);
@@ -951,10 +986,10 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                             if (w == 0) {
                                 // I0: minimum width - just enough digits with no padding
                                 if (d >= 0) result += "%." + std::to_string(d) + "d";
-                                else result += "%d";
+                                else result += "%" + std::string(sign_plus ? "+" : "") + "d";
                             } else {
                                 if (d >= 0) result += "%" + std::to_string(w) + "." + std::to_string(d) + "d";
-                                else result += "%" + std::to_string(w) + "d";
+                                else result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "d";
                             }
                         }
                         break;
@@ -966,7 +1001,7 @@ inline std::string fortran_format_to_printf(const char* fmt) {
                         p = skip_blanks(p);
                         if (*p == '.') { p++; p = skip_blanks(p); while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
                         if (w == 0) w = 12; if (d == 0) d = 6;
-                        for (int r = 0; r < repeat; r++) result += "%" + std::to_string(w) + "." + std::to_string(d) + "f";
+                        for (int r = 0; r < repeat; r++) result += "%" + std::string(sign_plus ? "+" : "") + std::to_string(w) + "." + std::to_string(d) + "f";
                         break;
                     }
                     case 'E': case 'e': {
@@ -2212,19 +2247,29 @@ struct write_builder {
         // spec text is identical every time).  A hand digit scan mirrors
         // _write_fortran_int below and avoids the libc scanf machinery.
         int w = 0, d = 6;
+        bool plus = false;
         if (fmt_spec && fmt_spec[0] == '%') {
             const char* p = fmt_spec + 1;
+            // The '+' flag carries the SP sign-control descriptor, already
+            // resolved into this spec by the format parser.  This function
+            // rebuilds the field with %*.*f, so the flag must be re-emitted —
+            // dropping it silently undid '(SP,F8.2)' (round-25 audit, F3).
+            if (*p == '+') { plus = true; p++; }
             while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
             if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         if (w <= 0) w = 12;
         if (d < 0) d = 6;
+        // '+' widens the field by one digit for a positive value, so the
+        // sign-aware field is w, not w+1 — %+*.*f does that itself.
+        const char* _sign = plus ? "+" : "";
         char buf[160];
         if (w >= (int)sizeof(buf)) {
             // Very wide field: the padded output cannot fit the stack buffer.
             // Format the digits only (%.*f is bounded by the digit count) and
             // emit the leading-space padding separately — no width bound.
-            int n = std::snprintf(buf, sizeof(buf), "%.*f", d, val);
+            int n = std::snprintf(buf, sizeof(buf),
+                                  plus ? "%+.*f" : "%.*f", d, val);
             if (n < 0) return;
             if (n > w) {
                 for (int i = 0; i < w; i++) fputc('*', fp);
@@ -2238,7 +2283,10 @@ struct write_builder {
             // pad-then-digits two-step collapses into one snprintf + one
             // fwrite.  snprintf returns the would-be length; overflow (n > w)
             // means Fortran's w-asterisk field.
-            int n = std::snprintf(buf, sizeof(buf), "%*.*f", w, d, val);
+            std::string _ff = "%";
+            _ff += _sign;
+            _ff += "*.*f";
+            int n = std::snprintf(buf, sizeof(buf), _ff.c_str(), w, d, val);
             if (n < 0) return;
             if (n > w) {
                 for (int i = 0; i < w; i++) fputc('*', fp);
@@ -2335,13 +2383,23 @@ struct write_builder {
     static void _write_fortran_int(FILE* fp, const char* fmt_spec, const T& val) {
         // Extract width and precision from printf-style format spec (e.g. %9.2d)
         int w = 0, d = -1;
+        bool plus = false;
         if (fmt_spec && fmt_spec[0] == '%') {
             const char* p = fmt_spec + 1;
+            // The '+' flag carries the SP sign-control descriptor, which the
+            // format parser has already resolved into this spec.  It MUST be
+            // re-emitted here: this function rebuilds the format from scratch
+            // (to swap in %lld for type safety), so dropping the flag would
+            // silently undo '(SP,I5)' — measured: the parser produced the
+            // correct '%+5d' and the value still printed ' 42' (round-25
+            // audit, F3).
+            if (*p == '+') { plus = true; p++; }
             while (*p >= '0' && *p <= '9') { w = w * 10 + (*p - '0'); p++; }
             if (*p == '.') { p++; d = 0; while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; } }
         }
         // Build type-safe format using %lld to avoid UB from %d with int64_t
         std::string _fmt_buf = "%";
+        if (plus) _fmt_buf += "+";
         if (w > 0) _fmt_buf += std::to_string(w);
         if (d >= 0) _fmt_buf += "." + std::to_string(d);
         _fmt_buf += "lld";

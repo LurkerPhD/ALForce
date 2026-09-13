@@ -49,7 +49,8 @@ class ModuleUsePass(Pass):
     output_type = dict
     requires: Set[str] = {"hir_units", "global_symbols"}
     produces: Set[str] = {"module_vars", "module_use_map", "module_proc_map",
-                          "module_rename_map", "module_visibility", "global_symbols",
+                          "module_rename_map", "module_rename_owner",
+                          "module_visibility", "global_symbols",
                           "external_module_use", "external_struct_defs",
                           "mixed_build"}
 
@@ -87,6 +88,16 @@ class ModuleUsePass(Pass):
         module_use_map: Dict[Tuple[str, str], List[str]] = {}
         module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = {}
         external_module_use: Dict[Tuple[str, str], Dict[str, Dict]] = {}
+        # (local_alias, original_name) -> the module the alias was imported
+        # from.  A local alias names at most one module (Fortran forbids two
+        # imports of the same local name), so this pairing identifies the
+        # source module exactly where ``module_proc_map`` (original name ->
+        # module) cannot: two modules may each export a procedure of the same
+        # name, and a caller that needs both must rename one (F2018 11.2.2 —
+        # without the rename the reference is ambiguous and rejected).
+        # ``module_rename_map`` records the alias -> original half; this
+        # records the half that says WHICH module the alias came from.
+        rename_owner: Dict[Tuple[str, str], str] = {}
         # Names of modules converted in this run — anything a USE references
         # outside this set is an external (native-Fortran) module.
         converted_modules = {hu.name.lower() for hu in h_units
@@ -114,11 +125,12 @@ class ModuleUsePass(Pass):
                                module_vars, module_visibility,
                                external_module_vars, external_module_use,
                                converted_modules, module_file_map,
-                               converted_exports)
+                               converted_exports, rename_owner)
 
         ctx.module_vars = module_vars
         ctx.module_use_map = module_use_map
         ctx.module_rename_map = module_rename_map
+        ctx.module_rename_owner = rename_owner
         ctx.external_module_use = external_module_use
         # Derived-type struct definitions the using units need in their own
         # .h — the defining module stays native Fortran and never emits a
@@ -399,7 +411,8 @@ class ModuleUsePass(Pass):
                        external_module_use: Optional[Dict[Tuple[str, str], Dict[str, Dict]]] = None,
                        converted_modules: Optional[Set[str]] = None,
                        module_file_map: Optional[Dict[str, str]] = None,
-                       converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None) -> None:
+                       converted_exports: Optional[Dict[str, Dict[str, Dict]]] = None,
+                       rename_owner: Optional[Dict[Tuple[str, str], str]] = None) -> None:
         """Recursively scan a HIR unit (and its CONTAINS) for USE statements.
 
         PRIVATE module variables are never imported (Fortran visibility rules).
@@ -436,7 +449,7 @@ class ModuleUsePass(Pass):
             mod_vars = module_vars.get(module_name, [])
             visibility = module_visibility.get(module_name, {})
             imported, rename_updates = self._use_imported_names(
-                stmt, mod_vars, visibility)
+                stmt, mod_vars, visibility, rename_owner)
             if rename_updates:
                 if key not in module_rename_map:
                     module_rename_map[key] = {}
@@ -1721,10 +1734,21 @@ class ModuleUsePass(Pass):
         return rendered, (lit_type or "").upper()
 
     def _use_imported_names(self, stmt: HirUseStmt, mod_vars: List[Dict],
-                            visibility: Dict[str, str]
+                            visibility: Dict[str, str],
+                            rename_owner: Optional[Dict[Tuple[str, str], str]] = None
                             ) -> Tuple[List[str], Dict[str, str]]:
-        """Compute imported names and rename updates for one USE statement."""
+        """Compute imported names and rename updates for one USE statement.
+
+        When *rename_owner* is given, every ``local => original`` pair is
+        recorded against this USE's module, so lowering can tell WHICH module
+        an alias denotes — the question ``module_proc_map`` (original name →
+        module) cannot answer when two modules export the same original name.
+        """
         rename_pairs = stmt.rename_pairs
+        if rename_owner is not None and stmt.module_name:
+            _owner = stmt.module_name.lower()
+            for _l, _o in rename_pairs:
+                rename_owner[(_l.lower(), _o.lower())] = _owner
 
         def _is_public(mv_name: str) -> bool:
             return visibility.get(mv_name, "public") != "private"

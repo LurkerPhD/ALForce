@@ -541,7 +541,8 @@ class LowerToCppIRPass(Pass):
         "hir_units", "global_symbols", "common_blocks_ir", "file_common_blocks", "equiv_groups",
         "flow_info", "param_globals", "file_includes", "struct_defs",
         "implicit_types", "module_vars", "module_use_map",
-        "module_proc_map", "module_rename_map", "module_visibility",
+        "module_proc_map", "module_rename_map", "module_rename_owner",
+        "module_visibility",
         "external_module_use", "external_struct_defs",
         "_external_fwd_decls", "format_labels",
         "call_arg_counts", "call_arg_visible_counts", "call_arg_hidden_counts",
@@ -732,6 +733,7 @@ class LowerToCppIRPass(Pass):
             format_labels=fmt_labels,
             module_proc_map=ctx_pass.module_proc_map or {},
             module_rename_map=ctx_pass.module_rename_map or {},
+            module_rename_owner=ctx_pass.module_rename_owner or {},
             external_module_use=ctx_pass.external_module_use or {},
             interface_map=ctx_pass.interface_map or {},
             bind_c_interface_names=ctx_pass.bind_c_interface_names or {},
@@ -1257,6 +1259,15 @@ class LowerToCppIRPass(Pass):
         included_headers = {inc.strip('"') for inc in includes}
         for decl, decl_fname in ext_decls:
             if decl not in seen_fwd:
+                # ForwardDeclPass emits a compound "<name>\0<module>" key for
+                # a declaration reached through a USE-rename alias: the two
+                # halves are a distinct linker symbol each, and the plain
+                # name would collide with the other module's declaration
+                # (round-20 audit, group C finding 3).
+                if "\0" in decl_fname:
+                    forward_decls.append(decl)
+                    seen_fwd.add(decl)
+                    continue
                 if decl_fname and decl_fname in seen_fwd_names:
                     continue
                 # Skip if this function's definition header is already included

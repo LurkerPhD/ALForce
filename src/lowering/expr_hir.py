@@ -186,6 +186,11 @@ class LowerContext:
 
     # ── Module procedure mapping ──
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name → module_name
+    # (local_alias, original_name) → the module the alias was imported from.
+    # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
+    # export; an alias identifies one of them exactly.  See
+    # ModuleUsePass.run's ``rename_owner``.
+    module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
 
     # ── Pre-computed callee metadata (from CalleeSignaturePass) ──
     callee_signatures: Dict[str, Any] = field(default_factory=dict)
@@ -436,6 +441,36 @@ def _lower_literal(expr: HirLiteral,
     return CppLiteral(value=str(value))
 
 
+
+
+def module_proc_owner(name: str, ctx: LowerContext) -> str:
+    """The module whose mangled symbol a call to *name* must reach.
+
+    ``name`` is the LOCAL spelling as it appears in the source.  Its owning
+    module is:
+
+    1. the module the name was IMPORTED FROM, when ``name`` is a USE-rename
+       alias.  This is the only answer that is correct when two modules export
+       the same original name: ``module_proc_map`` keys on the ORIGINAL name
+       and holds just one of them, so a caller doing
+       ``use a_m, only: shared_a => shared`` / ``use b_m, only: shared_b =>
+       shared`` would otherwise have both calls mangled with whichever module
+       won — and which one won varied with PYTHONHASHSEED (round-20 audit,
+       group C finding 3);
+    2. otherwise, ``module_proc_map``'s owner for the name, i.e. the previous
+       behaviour for every call that does not go through an alias.
+
+    Returns "" when the name is not a module procedure (a top-level external
+    procedure keeps the bare F2C_ABI_PROC spelling).
+    """
+    if not name:
+        return ""
+    if ctx.module_rename_owner:
+        orig = resolve_rename(name, ctx)
+        owner = ctx.module_rename_owner.get((name, orig))
+        if owner:
+            return owner
+    return ctx.module_proc_map.get(resolve_rename(name, ctx), "")
 
 
 def resolve_rename(name: str, ctx: LowerContext) -> str:
@@ -2354,7 +2389,8 @@ def _lower_function_call(expr: HirFunctionCall,
 
     # ── Elemental function with array arguments ──
     if sym and sym.is_elemental and _has_array_arg(raw_args, ctx):
-        return _lower_elemental_expr_call(name, raw_args, ctx)
+        return _lower_elemental_expr_call(name, raw_args, ctx,
+                                          local_name=expr.name.lower())
 
     # ── Derived type constructor (structure constructor) ──
     if name in ctx.struct_types:
@@ -2364,7 +2400,14 @@ def _lower_function_call(expr: HirFunctionCall,
     # Pass the HirCallArg list (not the unwrapped expressions) so
     # _collect_call_arg_exprs can read arg_abi / char_len written by
     # CallABIClassifierPass — the single ABI authority.
-    return _lower_user_call(name, expr.args, ctx)
+    #
+    # ``local_name`` travels alongside: ``name`` above has already been
+    # rewritten from its rename alias to the original module name, and the
+    # ORIGINAL name does not identify a module when two modules export it.
+    # The alias does, so the owner lookup must see the spelling the source
+    # used (round-20 audit, group C finding 3).
+    return _lower_user_call(name, expr.args, ctx,
+                            local_name=expr.name.lower())
 
 
 def _call_args_exprs(args: List[HirCallArg]) -> List[Optional[HirExpr]]:
@@ -2582,7 +2625,8 @@ def _elemental_loop_size_expr(raw_args: list, ctx: LowerContext) -> CppExpressio
 
 
 def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
-                               ctx: LowerContext) -> CppExpression:
+                               ctx: LowerContext,
+                               local_name: str = "") -> CppExpression:
     """Lower an elemental function call with array args → f2c::ido wrapper."""
     gs = ctx.global_symbols
     loop_var = CppVariableRef(name="_i")
@@ -2591,11 +2635,11 @@ def _lower_elemental_expr_call(name: str, raw_args: List[Optional[HirExpr]],
 
     if array_size <= 0:
         # Fallback: emit normal call
-        return _lower_user_call(name, raw_args, ctx)
+        return _lower_user_call(name, raw_args, ctx, local_name=local_name)
 
     call_args = _elemental_call_args(raw_args, ctx, loop_var)
 
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(local_name or name, ctx)
     call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
     lambda_body = CppLambdaExpr(
@@ -3184,7 +3228,7 @@ def _is_stmt_func_call(name: str, ctx: LowerContext) -> bool:
 def _lower_entry_call(name: str, args_with_len: list,
                       ctx: LowerContext) -> CppExpression:
     """Subroutine ENTRY (returns void) → wrap in comma expression."""
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     call = CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
     return CppCommaExpr(left=call, right=CppLiteral(value="0"))
 
@@ -3319,7 +3363,7 @@ def _lower_char_ret_call(name: str, args_with_len: list,
             target_type=f2c_len_type_name()),
     ]
     args_with_len[0:0] = ret_args
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
          CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
@@ -3479,7 +3523,7 @@ def _lower_array_ret_call(name: str, args_with_len: list,
               f"std::array<int, {_rank}>{{{_lb_str}}})")
     data_expr = CppDataRef(inner=CppVariableRef(name=temp_name))
     args_with_len[0:0] = [_array_result_slot_expr(data_expr, shape, shape)]
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     ctx.pending_char_ret.append(
         (temp_name, temp_type,
          CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name),
@@ -3487,7 +3531,8 @@ def _lower_array_ret_call(name: str, args_with_len: list,
     return CppVariableRef(name=temp_name)
 
 def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
-                     ret_target_name: Optional[str] = None) -> CppExpression:
+                     ret_target_name: Optional[str] = None,
+                     local_name: str = "") -> CppExpression:
     """Lower a user-defined function/subroutine call with ABI wrapping.
 
     Args:
@@ -3553,7 +3598,7 @@ def _lower_user_call(name: str, raw_args: list, ctx: LowerContext,
             return _arr_ref
 
     # ── Normal ABI call ──
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(local_name or name, ctx)
     return CppF2CAbiCall(name=name, args=args_with_len, mod_name=mod_name)
 
 

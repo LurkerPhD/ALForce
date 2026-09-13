@@ -1,6 +1,6 @@
 ! gap_module_proc_rename_owner — native Fortran entry point.  x=0 must give
-! 100 from module A's `shared` and 200 from module B's — swapped or duplicated
-! owners are caught by either value.
+! 100 from module A's `compute` and 200 from module B's — a swapped or
+! duplicated owner fails on one of the two values.
 program driver
   implicit none
   integer :: k, k2

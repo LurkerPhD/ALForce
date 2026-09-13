@@ -236,6 +236,10 @@ class PassContext:
     module_use_map: Dict[Tuple[str, str], List[str]] = field(default_factory=dict)
     module_proc_map: Dict[str, str] = field(default_factory=dict)  # proc_name_lower → module_name_lower
     module_rename_map: Dict[Tuple[str, str], Dict[str, str]] = field(default_factory=dict)  # (file_id, unit) → {local: original}
+    # (local_alias, original_name) → the module the alias was imported from.
+    # ``module_proc_map`` keys on the ORIGINAL name, which two modules may both
+    # export; an alias identifies one of them exactly.
+    module_rename_owner: Dict[Tuple[str, str], str] = field(default_factory=dict)
     module_visibility: Dict[str, Dict[str, str]] = field(default_factory=dict)  # module → {name: "public"|"private"}
     # USE-imported variables whose defining module stays native Fortran:
     # (file_id, unit) → {local_name → {"module": mod, "name": original, "cpp_type": CppType}}

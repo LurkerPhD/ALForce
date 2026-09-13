@@ -1,17 +1,27 @@
 # gap_module_proc_rename_owner — two renamed imports of the SAME module
 # procedure name, each owned by a different module.
 #
-#   use a_m, only: shared_a => shared
-#   use b_m, only: shared_b => shared
-#   k  = shared_a(x)      -> __a_m_MOD_shared
-#   k2 = shared_b(x)      -> __b_m_MOD_shared   (verified with gfortran: nm -u)
+#   use a_m, only: calca => compute
+#   use b_m, only: calcb => compute
+#   k  = calca(x)         -> __a_m_MOD_compute
+#   k2 = calcb(x)         -> __b_m_MOD_compute   (verified with gfortran: nm -u)
 #
-# Only consumer.f90 is converted; a_m.f90 and b_m.f90 stay native Fortran — the
-# shape MYSTRAN's mixed build has, and the shape in which module_proc_map is
-# assembled by iterating a set.
+# consumer.f90 and BOTH modules are converted (so each module procedure's
+# return type comes from its own declaration rather than the implicit rule);
+# driver.f90 stays native Fortran.  The native-module build is the shape in
+# which module_proc_map is assembled by iterating a set — the fixture converts
+# the modules so the OWNER question is isolated from the separate, pre-existing
+# implicit-typing behaviour a native module would introduce.
 #
 # Baseline: FAIL (DIFF) — both calls resolve to ONE module, and which one
 # depends on PYTHONHASHSEED.  See consumer.f90.
+
+# FIXTURE NOTE: the module bodies must declare the functions with a REAL
+# result so the reference and the conversion agree on the return type...
+
+# (the names are `compute`, not something starting with i-n, because a name
+# with no visible declaration types through the implicit I..N rule — a
+# separate, pre-existing behaviour, not this finding.)
 
 include(../../cmake/deepf2c_test.cmake)
 
@@ -26,17 +36,17 @@ set_target_properties(f2c_gap_module_proc_rename_owner_${FC_COMPILER} PROPERTIES
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_ref")
 add_dependencies(all_fortran f2c_gap_module_proc_rename_owner_${FC_COMPILER})
 
-# ── 2) Convert target (pipeline — only consumer.f90 → C++) ──────
+# ── 2) Convert target (pipeline — consumer.f90 + both modules → C++) ──
 deepf2c_add_convert(gap_module_proc_rename_owner ${FORT_SRCS})
 
-# ── 3) C++ executable (driver.f90 + a_m.f90 + b_m.f90 native) ──
+# ── 3) C++ executable (driver.f90 native, consumer.cpp + modules C++) ──
 # a_m/b_m are compiled into both targets → each writes its own .mod, so the
 # module directories MUST differ or ninja reports "multiple rules generate".
-set(GENERATED_CPP "${GEN_DIR}/consumer.cpp")
+set(GENERATED_CPP "${GEN_DIR}/consumer.cpp" "${GEN_DIR}/a_m.cpp" "${GEN_DIR}/b_m.cpp")
 set_source_files_properties(${GENERATED_CPP} PROPERTIES GENERATED TRUE)
 
 add_executable(f2c_gap_module_proc_rename_owner_cpp
-    driver.f90 ${GENERATED_CPP} a_m.f90 b_m.f90)
+    driver.f90 ${GENERATED_CPP})
 set_target_properties(f2c_gap_module_proc_rename_owner_cpp PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${GEN_DIR}"
     Fortran_MODULE_DIRECTORY "${GEN_DIR}/mod_cpp"

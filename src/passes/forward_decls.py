@@ -50,7 +50,8 @@ class ForwardDeclPass(Pass):
                           "module_rename_map", "func_def_file",
                           "array_result_functions", "bind_c_interface_names",
                           "bind_c_interface_params", "callee_signatures",
-                          "entry_names", "module_proc_map"}
+                          "entry_names", "module_proc_map",
+                          "module_rename_owner"}
     produces: Set[str] = {"_external_fwd_decls"}
 
     def _emit_file_fwd_decls(self, source_path: str, file_id_map: Dict[str, str], file_call_targets: Dict[str, Set[str]],
@@ -60,8 +61,16 @@ class ForwardDeclPass(Pass):
                               param_count_by_name: Dict[str, int], result: Dict[str, List[Tuple[str, str]]], gs: ScopedSymbolTable, all_units_lower: Set[str],
                               module_proc_map: Dict[str, str],
                               bind_c_interface_names: Optional[Dict[str, str]] = None,
-                              bind_c_interface_params: Optional[Dict[str, list]] = None) -> None:
-        """Emit fallback forward declarations for one source file."""
+                              bind_c_interface_params: Optional[Dict[str, list]] = None,
+                              alias_owners: Optional[Dict[str, Set[str]]] = None) -> None:
+        """Emit fallback forward declarations for one source file.
+
+        *alias_owners* lists, for this file, the call targets reached through a
+        USE-rename alias: original name -> the modules it resolves to HERE.
+        Each (original, module) pair needs its own declaration — an alias is
+        the only thing that tells two same-named module procedures apart, and
+        the flat ``module_proc_map`` holds just one of them.
+        """
         curr_norm = os.path.normpath(source_path)
         decls: List[Tuple[str, str]] = []
         seen: Set[str] = set()
@@ -78,8 +87,41 @@ class ForwardDeclPass(Pass):
             param_count_by_name, call_arg_counts, gs, module_proc_map,
             bind_c_interface_names or {},
             bind_c_interface_params or {}))
+        decls.extend(self._alias_target_fwd_decls(
+            alias_owners or {}, gs, _resolve_ret, param_count_by_name,
+            call_arg_counts, seen))
 
         result[curr_norm] = decls
+
+    @staticmethod
+    def _alias_target_fwd_decls(alias_owners: Dict[str, Set[str]],
+                                gs: ScopedSymbolTable,
+                                _resolve_ret: Callable[[str, Optional[HirSymbol]], str],
+                                param_count_by_name: Dict[str, int],
+                                call_arg_counts: Dict[str, int],
+                                seen: Set[str]) -> List[Tuple[str, str]]:
+        """Fallback decls for call targets reached through a USE-rename alias.
+
+        One per (original name, owning module): the two are distinct linker
+        symbols and the call site emits the module-mangled spelling, so a
+        single name-keyed declaration would leave the other call undeclared.
+        """
+        decls: List[Tuple[str, str]] = []
+        for orig in sorted(alias_owners):
+            ret = _resolve_ret(orig, gs.get(orig))
+            n_args = param_count_by_name.get(
+                orig, call_arg_counts.get(orig, 1))
+            for owner in sorted(alias_owners[orig]):
+                sig = emit_abi_fwd_decl(ret, orig, n_args, mod_name=owner)
+                if sig not in seen:
+                    # The declared NAME here is deliberately not the filter
+                    # key: two modules may export the same original name, so
+                    # ``orig`` names two distinct declarations and the
+                    # consumer's name-keyed dedup would drop the second.  A
+                    # compound key keeps both while still deduping repeats.
+                    decls.append((sig, f"{orig}\0{owner}"))
+                    seen.add(sig)
+        return decls
 
     def _extern_fwd_decls(self, local_targets: Set[str], sf_call_stmts: Set[str], external_names: List[str],
                           func_def_file: Dict[str, str], all_param_names: Set[str], h_unit_names: Set[str],
@@ -236,7 +278,7 @@ class ForwardDeclPass(Pass):
         return bodies
 
     @staticmethod
-    def _collect_file_call_targets(h_units: List[HirUnit], gs: ScopedSymbolTable, ctx: PassContext, external_lower: Set[str]) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+    def _collect_file_call_targets(h_units: List[HirUnit], gs: ScopedSymbolTable, ctx: PassContext, external_lower: Set[str]) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Dict[str, Set[str]]]]:
         """Collect per-source-file CALL/function targets for fallback decls."""
         from src.intrinsics import INTRINSIC_NAMES
         # Only functions a file actually calls may get a fallback decl;
@@ -266,13 +308,37 @@ class ForwardDeclPass(Pass):
         # forward declaration (MYSTRAN SET_BLAS_THREADS
         # OPENBLAS_SET_NUM_THREADS_C → openblas_set_num_threads).
         bind_c_iface = set((ctx.bind_c_interface_names or {}).keys())
-        # Remove USE-rename aliases (e.g. "process => long_subroutine_name" —
-        # 'process' is a local alias, not an external function name).
-        # The rename resolution in lowering will translate it to the original name.
+        # USE-rename aliases (e.g. "process => long_subroutine_name") are
+        # local spellings, not external function names — but the call site
+        # lowers to the ORIGINAL name under its OWNING module, so the decl
+        # must be emitted for (owner, original), not dropped.
+        #
+        # The owner is what a flat name -> module map cannot supply when two
+        # modules export the same original name: ``shared_a => shared`` and
+        # ``shared_b => shared`` resolve to two different modules from ONE
+        # file, so the override is keyed per source file.  Which module an
+        # alias came from is recorded where the USE was scanned
+        # (ModuleUsePass.rename_owner) — never re-derived here.
         rename_map = ctx.module_rename_map or {}
+        rename_owner = ctx.module_rename_owner or {}
         all_alias_names: Set[str] = set()
-        for unit_renames in rename_map.values():
-            all_alias_names.update(unit_renames.keys())
+        # sf -> original name -> the set of modules it resolves to FROM THIS
+        # FILE.  A set, and keyed by (file, original), because one file may
+        # hold ``shared_a => shared`` (from a_m) and ``shared_b => shared``
+        # (from b_m) at once: two DISTINCT declarations are required, which a
+        # name-keyed map cannot represent.
+        file_alias_owners: Dict[str, Dict[str, Set[str]]] = {}
+        for hu in h_units:
+            sf = hu.source_file or "_unknown_"
+            for unit in [hu] + list(getattr(hu, 'contains', []) or []):
+                uname = (getattr(unit, 'name', '') or '').lower()
+                u_renames = rename_map.get((unit.file_id, uname), {})
+                for local, orig in u_renames.items():
+                    all_alias_names.add(local)
+                    owner = rename_owner.get((local, orig))
+                    if owner:
+                        file_alias_owners.setdefault(sf, {}).setdefault(
+                            orig, set()).add(owner)
         intrin_lower = {n.lower() for n in INTRINSIC_NAMES}
         for sf in list(file_call_targets):
             file_call_targets[sf] -= (set(interface_map.keys())
@@ -282,7 +348,7 @@ class ForwardDeclPass(Pass):
             # emitted for them.
             file_call_targets[sf] -= (intrin_lower - external_lower)
             file_call_targets[sf] -= all_alias_names
-        return file_call_targets, call_stmt_targets
+        return file_call_targets, call_stmt_targets, file_alias_owners
 
     @staticmethod
     def _build_indexed_lookups(h_units: List[HirUnit], impl_types: Dict[tuple, Dict[str, Any]], array_result_funcs: Set[str],
@@ -397,7 +463,8 @@ class ForwardDeclPass(Pass):
                                  param_count_by_name: Dict[str, int], gs: ScopedSymbolTable, all_units_lower: Set[str],
                                  module_proc_map: Dict[str, str],
                                  bind_c_interface_names: Optional[Dict[str, str]] = None,
-                                 bind_c_interface_params: Optional[Dict[str, list]] = None) -> Dict[str, List[Tuple[str, str]]]:
+                                 bind_c_interface_params: Optional[Dict[str, list]] = None,
+                                 file_alias_owners: Optional[Dict[str, Dict[str, Set[str]]]] = None) -> Dict[str, List[Tuple[str, str]]]:
         """Emit per-source forward declarations with memoized return types."""
         # ── Precompute EXTERNAL names (don't rescan all gs per source) ──
         external_names = [name for name, sym in gs.items()
@@ -430,7 +497,8 @@ class ForwardDeclPass(Pass):
                 struct_names, _resolve_ret, call_arg_counts,
                 param_count_by_name, result, gs, all_units_lower,
                 module_proc_map, bind_c_interface_names,
-                bind_c_interface_params)
+                bind_c_interface_params,
+                (file_alias_owners or {}).get(source_path, {}))
         return result
 
     def run(self, ctx: PassContext, input_data: dict) -> PassResult:
@@ -462,7 +530,8 @@ class ForwardDeclPass(Pass):
             self._collect_unit_and_external_names(
                 ctx.callee_signatures or {}, gs, all_param_names)
 
-        file_call_targets, call_stmt_targets = self._collect_file_call_targets(
+        (file_call_targets, call_stmt_targets,
+         file_alias_owners) = self._collect_file_call_targets(
             h_units, gs, ctx, external_lower)
         (file_id_map, unit_by_name, entry_by_name, impl_type_by_name,
          param_count_by_name) = self._build_indexed_lookups(
@@ -481,7 +550,8 @@ class ForwardDeclPass(Pass):
             file_callee_types, call_arg_counts, param_count_by_name,
             gs, all_units_lower, ctx.module_proc_map or {},
             ctx.bind_c_interface_names or {},
-            ctx.bind_c_interface_params or {})
+            ctx.bind_c_interface_params or {},
+            file_alias_owners)
 
         ctx._external_fwd_decls = result
         return PassResult.success(input_data)

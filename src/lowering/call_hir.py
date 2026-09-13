@@ -25,7 +25,8 @@ from src.hir.nodes import (
     HirCall, HirCallArg, HirExpr, HirParam, HirSubstringRef,
     HirVariable, HirVariable as _HirVar,
 )
-from src.lowering.expr_hir import lower_expr, LowerContext, resolve_rename
+from src.lowering.expr_hir import (lower_expr, LowerContext, resolve_rename,
+                                   module_proc_owner)
 from src.abi.call_lowering import wrap_call_arg
 from src.abi.calling import needs_hidden_char_len, param_void_ptr_name
 from src.abi.names import F2C_INTEGER_CTOR, default_int_type_name
@@ -340,7 +341,7 @@ def _empty_call_stmt(name: str, ctx: LowerContext) -> List[CppStatement]:
         return [CppExprStmt(expr_obj=CppFunctionPtrCall(
             ptr_name=ptr_name, return_type="void", n_args=0, call_args=[]))]
     return [CppExprStmt(expr_obj=CppF2CAbiCall(
-        name=name, args=[], mod_name=ctx.module_proc_map.get(name, "")))]
+        name=name, args=[], mod_name=module_proc_owner(name, ctx)))]
 
 def _pad_call_args(call_args: List[CppExpression], n_present_visible: int,
                    name: str, ctx: LowerContext,
@@ -421,7 +422,7 @@ def _build_call_expr(name: str, call_args: List[CppExpression],
     elif name in ctx.contained_names:
         # Contained function → direct lambda call (no ABI mangling)
         return CppFunctionCall(name=name, args=call_args)
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     return CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
 def _build_alt_return_stmts(call_expr: CppExpression, alt_returns: List[int],
@@ -668,7 +669,7 @@ def _lower_elemental_call(name: str, stmt: HirCall,
     loop_var = CppVariableRef(name="_i")
     call_args = _elemental_stmt_call_args(raw_args, ctx, loop_var)
 
-    mod_name = ctx.module_proc_map.get(name, "")
+    mod_name = module_proc_owner(name, ctx)
     call_expr = CppF2CAbiCall(name=name, args=call_args, mod_name=mod_name)
 
     # Elemental CALL must run the per-element call immediately.  f2c::ido

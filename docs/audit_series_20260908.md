@@ -2671,3 +2671,82 @@ pos/size sink。
 本轮我起了一个 e2e(16:45),随后在 **16:46–16:49 继续编辑 `src/`** ——
 该 run 测的是**混合树**,结果无意义,已杀掉重跑。纪律与「提交必须在门禁之前」
 同源:**runner 一旦起来,树就是只读的**;要改就先杀 runner。
+
+---
+
+## Round 25 — 独立全量审计(subagent):6 条,5🔴 1🟡
+
+审计对象 `module_unify_v2` @ `b5962d80`(全部用 `run_pipeline.py` 自行复现,gfortran 参考 vs g++ 生成)。
+
+# ROUND 25 VERDICT: 6 findings (5🔴 1🟡 0🟢)
+
+Audited `module_unify_v2` @ `b5962d80`.
+
+| # | 严重度 | Location | 复现证据 | 后果 |
+|---|--------|----------|----------|------|
+| F1 | 🔴 | `implicit_resolver.py:263`、`lower_to_cppir.py:3006`/`3040-3043` | `USE mod, ONLY:` 导入的 PARAMETER 在带 `IMPLICIT NONE` 的模块体内 → `constexpr f2c_i4 nw = 3;` 之上多出 `f2c_i4 nw = {0};`；输出 `-3`/`+0`。删掉那一行 `IMPLICIT NONE` → IDENTICAL | 静默错答 |
+| F2 | 🔴 | `intrinsics.py:104,110` | `max(i,j)`（整型）→ `f2c::max_double(i,j)`，输出 `7.0000000000000000` vs `7`；`c = max(i,j)` → `0`；MYSTRAN `WRITE_EDAT.cpp:27` 用整数 `MAX(...)` 当 `f2c::arr` extent | 静默错答 |
+| F3 | 🔴 | `intrinsics.py:177-188`；`write.h:1136` default | `(SP,I5,SS,I5)` → `+42    8` vs `S   42SS    8` | 静默错答 + 错位 |
+| F4 | 🔴 | `io_hir.py:945-984`、`emitter.py:727-753` | `inquire(unit,action=act)` 等 4 个 → `f2c::inquire(17);` | 静默丢值 |
+| F5 | 🔴 | `parser.py:4030-4059` | `call show(1, c=3, b=2)` → `show(1,3,2)`；Fortran `1 2 3` | 静默错答（语料 0 处） |
+| F6 | 🟡 | `ast_to_hir.py:2010-2033` | `inquire(unit=17,unformatted=uf)` → uf 保持 NUL | 两张互不识别清单 |
+
+## Clean
+abi/→hir/, cpp_ir/→lowering/, passes/→cpp_ir/ 手工查:clean。8 处 `except Exception:` 均不吞。
+HIR/CppIR 字段反射:0 CppIR 死字段;5 HIR 字段未读未写。MYSTRAN 树扫 `= {0}` 遮蔽:0 活点。
+30 fixtures 全部 byte-identical。既有守卫 35 passed。
+
+## Open questions
+- O1 comma-form `module procedure a, b`
+- O2 pointer-array + array intrinsic
+- O3 INQUIRE(POS=)/NEXTREC= after REWIND (与 io.h 注释相反)
+
+---
+
+## VERIFICATION (by round-24 author, independent of the audit)
+
+Gate `ALL TESTS PASSED (4/4)` at `5aa504be`. Timings vs the all_pass archive
+(origin binary identical and reused by both runs, so curr times compare
+directly): NASTRAN 3.386->3.452s, MYSTRAN 48.747->49.035s.
+
+Tree diff vs archive `20260913-144530_7f2d0d85_7f2d0d85`:
+  * MYSTRAN: 26 `.cpp` differ, ALL are `ierr = 0;` additions (F-7 fix) —
+    exactly the 26 files the `DEALLOCATE(..., STAT=)` grep predicted, plus
+    OU4_PARTVEC_PROC which uses `IERR_DEALLOC` as the STAT target. 27 files,
+    0 unexplained.
+  * NASTRAN: 0 `.cpp` differ.
+  * `.f2c_work` metadata: `uses` lists differ by ORDER ONLY (a Python `set`
+    serialized in hash order). This is PRE-EXISTING, not round-24: the same
+    field has a different order in d37651db (round-23 era), 7f2d0d85
+    (all_pass) and now.
+
+### SELF-INTRODUCED REGRESSION FOUND DURING VERIFICATION (not from the audit)
+
+MYSTRAN `generate.json` diagnostics went 79 -> 100: 22 new spurious
+`W001 Implicitly typed variable 'byte' as REAL` (19x `byte`, 2x `nsub`,
+1x `ntsub`). Reproduced; 0 such warnings at 7f2d0d85. Cause: the round-24
+catch-all in `_collect_stmt_leaf_refs` walks `hir_expr_positions(stmt)` for
+every leaf, and `HirDeclaration`'s expression position is `length_expr` — so
+`CHARACTER(1*BYTE)` contributes the kind-selector BYTE as an undeclared
+variable. Codegen is UNAFFECTED (the `.cpp` is byte-identical; the name is
+never emitted because it appears only in the type-spec), so this is a
+diagnostic-quality regression, not a wrong answer.
+
+### 本轮作者自检发现的回归(审计未报)
+
+在逐字节 diff 生成树 + 对照 diagnostics 时发现:**MYSTRAN `generate.json`
+非 note 诊断 79 → 100**(22 条新增 `W001 Implicitly typed variable 'byte' as REAL`,
+19× `byte`、2× `nsub`、1× `ntsub`),而 `7f2d0d85` 为 0 条。
+
+根因是 round-24 的 catch-all:`_collect_stmt_leaf_refs` 对每个 leaf 走
+`hir_expr_positions(stmt)`,而 `HirDeclaration` 的表达式位置是 `length_expr`,
+于是 `CHARACTER(1*BYTE)` 把 kind 选择符 `BYTE` 当成未声明变量、铸出隐式符号并告警。
+**生成码逐字节相同**(kind 选择符只被类型消费、从不发射),所以这是**诊断质量回归,不是错答**。
+
+修法:声明有自己的分支,只走 `length_inquiry`(`CHARACTER(LEN(X))` 里 X 确实是变量),
+`length_expr`/`kind_name` 不走。修后 MYSTRAN 回到**恰好 79**;变异掉该分支
+`byte` 告警立刻回来。commit `85b2661c`。
+
+**这已经是本轮第三次「绿测试其实没在测」**:无效 Fortran 的 PRESENT 夹具(空洞通过)、
+round-24 自己的死代码守卫(变异测试才发现)、以及这次的 `= 0` 遮蔽扫描。
+诚实记下来:每一处都是靠**主动去证伪**发现的,没有一处是靠既有测试发现的。

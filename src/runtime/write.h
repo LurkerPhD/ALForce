@@ -2181,7 +2181,6 @@ struct write_builder {
     }
     int nspec = 0;
     bool _fmt_no_data = false;           // format parsed in destructor (no data items)
-    bool _no_data_cache_hit = false;     // no-data literal bytes came from literal_cache
     bool _no_data_pure = false;          // cleaned bytes carry no \x08/\x01 (bulk-writable)
     std::string trailing;                // literal text after last spec
     bool trailing_emitted = false;       // trailing has been output during a wrap
@@ -2191,15 +2190,10 @@ struct write_builder {
     // Group tracking for format reversion with repeat counts
     std::string _outer_prefix;           // prefix before the reversion group (for reversion stripping)
     int group_break_spec = -1;           // spec index of the LAST reversion group
-    int group_break2_spec = -1;          // (unused, reserved)
     bool has_repeat_group = false;       // true if any \x02 (repeat>1 group) was seen
     int group_start_spec = -1;           // spec index of the LAST group start (for wrap)
     int group_size = 0;                  // specs per group iteration
     std::string iter_trailing;           // trailing text emitted after each complete iteration
-    std::string group_trailing[16];      // (unused, reserved)
-    int ngroups = 0;                     // number of tracked groups
-    int cur_group = 0;                   // current group index being processed
-    int group_item_count = 0;            // items consumed in current group
     // Colon tracking: colon_spec is the spec index AFTER a ':' position.
     // colon_satisfied = true if items arrived and consumed that spec.
     int colon_spec = -1;
@@ -2377,13 +2371,10 @@ struct write_builder {
           skip_prefix(other.skip_prefix),
           _outer_prefix(std::move(other._outer_prefix)),
           group_break_spec(other.group_break_spec),
-          group_break2_spec(other.group_break2_spec),
           has_repeat_group(other.has_repeat_group),
           group_start_spec(other.group_start_spec),
           group_size(other.group_size),
           iter_trailing(std::move(other.iter_trailing)),
-          ngroups(other.ngroups), cur_group(other.cur_group),
-          group_item_count(other.group_item_count),
           iostat_ptr(other.iostat_ptr),
           write_error(other.write_error),
           rec_num(other.rec_num),
@@ -2392,10 +2383,6 @@ struct write_builder {
           _unf_record_start(other._unf_record_start),
           _suppressed(other._suppressed)
     {
-        // Move remaining fixed-size member arrays
-        for (int i = 0; i < 16; i++) {
-            group_trailing[i] = std::move(other.group_trailing[i]);
-        }
         // Mark source as moved-out so its destructor won't do file I/O
         other.fp = nullptr;
         other._moved_out = true;
@@ -3856,7 +3843,6 @@ struct write_builder {
                 fmt_parsed = true;
                 _fmt_no_data = true;
                 if (const std::string* _lit = no_data_literal_cached(fmt)) {
-                    _no_data_cache_hit = true;
                     trailing = *_lit;   // copy — trailing may be mutated by wrap
                 } else {
                     // Cache full (4096): fall back to a fresh parse.
